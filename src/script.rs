@@ -1345,7 +1345,9 @@ pub fn llama_version(llama_dir: &str) -> String {
     let out = crate::proc::hidden(&server).arg("--version").output();
     match out {
         Ok(o) => {
-            let text = String::from_utf8_lossy(&o.stdout).to_string();
+            // llama-server 把 --version 打到 stderr（stdout 是空的），两边都要读
+            let mut text = String::from_utf8_lossy(&o.stdout).to_string();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
             parse_llama_version(&text)
         }
         Err(_) => String::new(),

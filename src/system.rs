@@ -166,10 +166,15 @@ impl StrataInfo {
     /// 探测 Strata 引擎的安装位置和版本号。
     /// 优先用 `strata --version` 拿版本，找不到命令则尝试常见安装目录。
     pub fn probe() -> Self {
+        Self::probe_with_hint(None)
+    }
+
+    /// 带目录提示的探测：设置页填了 strata 目录时优先用那里的可执行文件。
+    pub fn probe_with_hint(hint: Option<&str>) -> Self {
         let exe = if cfg!(target_os = "windows") { "strata.exe" } else { "strata" };
 
-        // 1. 找 strata 命令（PATH 或常见位置）
-        let bin = find_strata_bin(exe);
+        // 1. 找 strata 命令（显式目录 → PATH → 常见安装位置）
+        let bin = find_strata_bin(exe, hint);
 
         // 2. 读版本
         let version = match &bin {
@@ -195,21 +200,88 @@ impl StrataInfo {
 }
 
 /// 找 strata 可执行文件路径（PATH 优先，其次常见位置）。
-fn find_strata_bin(exe: &str) -> Option<String> {
-    // PATH 里找
+fn find_strata_bin(exe: &str, hint: Option<&str>) -> Option<String> {
+    use std::path::{Path, PathBuf};
+
+    /// 在一个目录里找 exe 本身、bin/exe、以及 engine-*/ 子目录里的 exe
+    fn look_in_dir(dir: &Path, exe: &str) -> Option<String> {
+        let direct = dir.join(exe);
+        if direct.is_file() {
+            return Some(direct.display().to_string());
+        }
+        let in_bin = dir.join("bin").join(exe);
+        if in_bin.is_file() {
+            return Some(in_bin.display().to_string());
+        }
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut subs: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+            subs.sort();
+            subs.reverse(); // 版本号大的排前面
+            for sub in subs {
+                if !sub.is_dir() {
+                    continue;
+                }
+                let cand = sub.join(exe);
+                if cand.is_file() {
+                    return Some(cand.display().to_string());
+                }
+                let cand2 = sub.join("bin").join(exe);
+                if cand2.is_file() {
+                    return Some(cand2.display().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    // 0. 设置页指定的目录优先
+    if let Some(dir) = hint {
+        let d = dir.trim();
+        if !d.is_empty() {
+            if let Some(p) = look_in_dir(Path::new(d), exe) {
+                return Some(p);
+            }
+        }
+    }
+
+    // 1. ~/.local/bin（Linux 常见安装位置）
     if let Some(home) = std::env::var_os("HOME") {
-        let path = std::path::PathBuf::from(&home)
-            .join(".local/bin")
-            .join(exe);
-        if path.exists() {
+        let path = PathBuf::from(&home).join(".local").join("bin").join(exe);
+        if path.is_file() {
             return Some(path.display().to_string());
         }
     }
-    // which/where
+
+    // 2. Windows 常见安装目录
+    #[cfg(target_os = "windows")]
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(v) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(&v).join("strata"));
+            dirs.push(PathBuf::from(&v).join("Strata"));
+        }
+        if let Some(v) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(&v).join("strata"));
+        }
+        for drive in ["D:", "C:", "E:"] {
+            dirs.push(PathBuf::from(format!("{}{}strata-official", drive, "\\")));
+            dirs.push(PathBuf::from(format!("{}{}Strata", drive, "\\")));
+            dirs.push(PathBuf::from(format!("{}{}strata", drive, "\\")));
+        }
+        for d in dirs {
+            if let Some(p) = look_in_dir(&d, exe) {
+                return Some(p);
+            }
+        }
+    }
+
+    // 3. PATH：Windows 用 where，其他用 sh -c command -v
+    #[cfg(target_os = "windows")]
+    let out = run_stdout("where", &[exe]);
+    #[cfg(not(target_os = "windows"))]
     let out = run_stdout("sh", &["-c", &format!("command -v {}", exe)]);
-    let first = out.lines().next().map(|s| s.trim().to_string());
-    if let Some(p) = first {
-        if !p.is_empty() {
+    if let Some(p) = out.lines().next().map(|s| s.trim().to_string()) {
+        if !p.is_empty() && std::path::Path::new(&p).is_file() {
             return Some(p);
         }
     }
@@ -247,11 +319,22 @@ fn infer_strata_root(bin: &str) -> String {
     let mut cur = path.parent();
     while let Some(dir) = cur {
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.eq_ignore_ascii_case("strata") {
+        let lower = name.to_ascii_lowercase();
+        // 安装根目录本身
+        if lower.contains("strata") && !lower.starts_with("engine") {
             return dir.display().to_string();
         }
-        // 检查是否在 .local/share/strata 下（terminal/current/bin 结构）
-        if dir.ends_with("share") {
+        // D:\strata-official\engine-0.1.59\strata.exe → 根目录是 engine-* 的父目录
+        if lower.starts_with("engine-") || lower.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            if let Some(parent) = dir.parent() {
+                let pname = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !pname.is_empty() {
+                    return parent.display().to_string();
+                }
+            }
+        }
+        // ~/.local/share/strata/terminal/current/bin
+        if name.eq_ignore_ascii_case("share") {
             let strata = dir.join("strata");
             if strata.is_dir() {
                 return strata.display().to_string();
@@ -356,4 +439,5 @@ mod tests {
         assert_eq!(extract_json_string(json, "nonexistent"), None);
     }
 }
+
 

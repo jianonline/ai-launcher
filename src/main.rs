@@ -99,6 +99,9 @@ struct App {
     last_click: Option<(SelectedItem, std::time::Instant)>,
     /// 模型详情页的参数编辑缓冲
     m_edit: model_store::ModelParams,
+    llama_ver: Option<(String, String)>,
+    strata_info: system::StrataInfo,
+    strata_probed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -146,6 +149,9 @@ impl App {
             edit_focus: false,
             last_click: None,
             m_edit: model_store::ModelParams::default(),
+            llama_ver: None,
+            strata_info: system::StrataInfo::default(),
+            strata_probed: false,
         }
     }
 
@@ -157,6 +163,25 @@ impl App {
             let (running, loading) = script::run_state(s, &procs);
             s.running = running;
             s.loading = loading;
+        }
+        // 同端口只让一个脚本算「运行中」：多个条目共用一个端口时，
+        // 端口监听一真全真，全显示绿点会让人以为两个都起来了。
+        // 优先保留能对上模型文件的那个，其次按编号小的。
+        {
+            let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
+            idx.sort_by_key(|&i| (self.scripts[i].model_files.is_empty(), self.scripts[i].num.clone()));
+            for i in idx {
+                if !self.scripts[i].running {
+                    continue;
+                }
+                if taken.contains(&self.scripts[i].port) {
+                    self.scripts[i].running = false;
+                    self.scripts[i].loading = false;
+                } else {
+                    taken.insert(self.scripts[i].port.clone());
+                }
+            }
         }
         self.status = SystemStatus::probe();
         // 更新日志缓存
@@ -482,6 +507,20 @@ impl App {
         );
         ui.add_space(8.0);
 
+        // llama.cpp 版本：只在路径变化后跑一次 `llama-server --version`，
+        // 原来每帧都跑一次子进程，设置页会一直卡。
+        if !self.config.llama_path.is_empty() {
+            let hit = matches!(&self.llama_ver, Some((p, _)) if p == &self.config.llama_path);
+            if !hit {
+                let v = script::llama_version(&self.config.llama_path);
+                self.llama_ver = Some((self.config.llama_path.clone(), v));
+            }
+        }
+        let llama_ver = match &self.llama_ver {
+            Some((p, v)) if p == &self.config.llama_path => v.clone(),
+            _ => String::new(),
+        };
+
         // 三个路径选择行（llama / sd / comfy）
         let mut actions: Vec<(usize, bool, bool)> = Vec::new(); // (索引, 选择, 清除)
         // 0=llama, 1=sd, 2=comfy
@@ -520,11 +559,7 @@ impl App {
 
             // llama.cpp 显示版本号（i==0 时）
             if i == 0 {
-                let ver = if path.is_empty() {
-                    String::new()
-                } else {
-                    script::llama_version(path)
-                };
+                let ver = llama_ver.clone();
                 if !ver.is_empty() {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("  版本：").weak());
@@ -585,7 +620,15 @@ impl App {
         ui.label(egui::RichText::new("自动识别已安装的 Strata 引擎和版本号").weak());
         ui.add_space(4.0);
 
-        let strata_info = system::StrataInfo::probe();
+        if !self.strata_probed {
+            self.strata_info = system::StrataInfo::probe_with_hint(if self.config.strata_path.is_empty() {
+                None
+            } else {
+                Some(self.config.strata_path.as_str())
+            });
+            self.strata_probed = true;
+        }
+        let strata_info = self.strata_info.clone();
         // 显示探测结果 + 检测最新版按钮
         let (version_text, version_color) = if !strata_info.version.is_empty() {
             (format!("版本 {}", strata_info.version), egui::Color32::from_rgb(80, 200, 120))
@@ -602,6 +645,11 @@ impl App {
 
         // 最新版检测结果
         if do_check_latest {
+            self.strata_info = system::StrataInfo::probe_with_hint(if self.config.strata_path.is_empty() {
+                None
+            } else {
+                Some(self.config.strata_path.as_str())
+            });
             self.message = "正在检测 Strata 最新版本…".to_string();
             // 同步查询（curl 有 10s 超时，网络快时毫秒级返回）
             self.strata_latest = system::check_strata_latest();
@@ -963,8 +1011,11 @@ impl eframe::App for App {
                 }
 
                 if do_import {
-                    // 用 zenity/kdialog 文件选择器选 .sh 文件
+                    // 选脚本文件（Windows 是 .bat，Linux 是 .sh）
                     let picked = pick_sh_file();
+                    if picked.is_none() {
+                        self.message = "没有选择文件（或读取到的路径无效）".to_string();
+                    }
                     if let Some(src) = picked {
                         if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
                             let dst = script::scripts_dir().join(name);
@@ -1606,24 +1657,44 @@ fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32
 }
 
 /// 用系统文件选择器选脚本文件（Linux: kdialog/zenity，Windows: PowerShell）。
+/// 走一个临时文件把 PowerShell 的结果取回来。
+///
+/// 之前直接把路径打在 stdout 上：GUI 进程没有控制台，PowerShell 会按系统 ANSI
+/// 代码页（中文机器是 GBK）输出，Rust 这边按 UTF-8 解码就成了乱码，
+/// 于是 `Path::exists()` 恒为 false —— 表现就是「选了文件但没导入」。
+/// 现在让 PowerShell 自己用 UTF-8 写文件，Rust 读文件，中文路径不会再坏。
+#[cfg(target_os = "windows")]
+fn ps_pick(ps_body: &str) -> Option<String> {
+    let out_file = std::env::temp_dir().join(format!("ai-launcher-pick-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    // PowerShell 单引号字符串是字面量：只需把单引号翻倍
+    let lit = out_file.to_string_lossy().replace('\'', "''");
+    let ps = ps_body.replace("@@OUT@@", &lit);
+    let _ = crate::proc::hidden("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &ps])
+        .output();
+    let text = std::fs::read_to_string(&out_file).ok();
+    let _ = std::fs::remove_file(&out_file);
+    let s = text?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 fn pick_sh_file() -> Option<std::path::PathBuf> {
-    
     #[cfg(target_os = "windows")]
     {
-        // Windows: 用 PowerShell 的 OpenFileDialog
         let ps = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
 $d.Filter = "批处理 (*.bat)|*.bat|所有文件|*.*"
-if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }
 "#;
-        let out = crate::proc::hidden("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            return None;
-        }
+        let path = ps_pick(ps)?;
         let p = std::path::PathBuf::from(path);
-        return if p.exists() { Some(p) } else { None };
+        return if p.is_file() { Some(p) } else { None };
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1650,22 +1721,16 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
     }
 }
 
-/// 用系统文件选择器选文件夹（Linux: kdialog/zenity --directory，Windows: PowerShell）。
 fn pick_directory() -> Option<std::path::PathBuf> {
-    
     #[cfg(target_os = "windows")]
     {
         let ps = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.FolderBrowserDialog
-$d.Description = "选择 llama.cpp 目录"
-if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
+$d.Description = "选择目录"
+if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.SelectedPath, (New-Object System.Text.UTF8Encoding($false))) }
 "#;
-        let out = crate::proc::hidden("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            return None;
-        }
+        let path = ps_pick(ps)?;
         let p = std::path::PathBuf::from(path);
         return if p.is_dir() { Some(p) } else { None };
     }
@@ -1694,24 +1759,18 @@ if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
     }
 }
 
-/// 用系统文件选择器选 .gguf 模型文件。
 fn pick_gguf_file() -> Option<std::path::PathBuf> {
-    
     #[cfg(target_os = "windows")]
     {
         let ps = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
 $d.Filter = "GGUF 模型 (*.gguf)|*.gguf|所有文件|*.*"
-if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }
 "#;
-        let out = crate::proc::hidden("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if path.is_empty() {
-            return None;
-        }
+        let path = ps_pick(ps)?;
         let p = std::path::PathBuf::from(path);
-        return if p.exists() { Some(p) } else { None };
+        return if p.is_file() { Some(p) } else { None };
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1819,5 +1878,20 @@ fn cjk_font_candidates() -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect()
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod ps_tests {
+    use super::ps_pick;
+
+    /// 不弹窗，直接让 PowerShell 按 @@OUT@@ 约定写一个中文路径，验证读回来不坏。
+    #[test]
+    fn test_ps_pick_chinese_path() {
+        let ps = r#"
+[IO.File]::WriteAllText('@@OUT@@', 'C:\Users\HERMIT\传输\测试 01.bat', (New-Object System.Text.UTF8Encoding($false)))
+"#;
+        let got = ps_pick(ps);
+        assert_eq!(got.as_deref(), Some(r"C:\Users\HERMIT\传输\测试 01.bat"));
     }
 }
