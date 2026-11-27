@@ -1,17 +1,22 @@
 //! 模型脚本扫描、解析与启停。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// 脚本目录（相对可执行文件所在目录）
 pub const SCRIPTS_DIR: &str = "scripts";
 
-/// 当前平台脚本扩展名：Linux = sh，Windows = bat。
+/// 当前平台优先的脚本扩展名（日志文件名等只要单值的场景用）。
 pub fn script_ext() -> &'static str {
+    script_exts()[0]
+}
+
+/// 当前平台可识别的脚本扩展名，按优先级排列。
+/// Windows 只认 .bat：从 Linux 侧带过来的 .sh 已弃用，模型改用「模型库」直接管理。
+pub fn script_exts() -> &'static [&'static str] {
     if cfg!(target_os = "windows") {
-        "bat"
+        &["bat"]
     } else {
-        "sh"
+        &["sh"]
     }
 }
 
@@ -103,9 +108,26 @@ pub fn scan_scripts() -> Vec<ModelScript> {
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.extension().map(|e| e == script_ext()).unwrap_or(false))
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| script_exts().iter().any(|x| x.eq_ignore_ascii_case(e)))
+                .unwrap_or(false)
+        })
         .collect();
     paths.sort();
+    // 同一编号同时存在 .bat 和 .sh 时只留排在前面的（排序后 .bat 在 .sh 前）
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    paths.retain(|p| {
+        let key: String = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .chars()
+            .take(2)
+            .collect();
+        seen.insert(key)
+    });
 
     for path in paths {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -126,8 +148,8 @@ pub fn scan_scripts() -> Vec<ModelScript> {
             .map(ScriptKind::from_str)
             .unwrap_or(ScriptKind::Llama);
         let label = parse_meta(&content, "@name").unwrap_or_else(|| {
-            let ext = format!(".{}", script_ext());
-            name[3..].trim_end_matches(&ext).to_string()
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+            stem.get(3..).unwrap_or(stem).trim().to_string()
         });
         let port = parse_port(&content).unwrap_or_else(|| "8080".to_string());
         let model_files = extract_model_files(&content);
@@ -169,7 +191,19 @@ pub fn scripts_dir() -> PathBuf {    // 1. 环境变量优先（可手动指定�
         }
         cur = dir.parent().map(|p| p.to_path_buf());
     }
-    // 3. 兜底：当前工作目录 + 常见项目根
+    // 3. Windows 应用数据目录（exe 放哪都能找到自己的脚本）
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["LOCALAPPDATA", "APPDATA"] {
+            if let Ok(base) = std::env::var(var) {
+                let p = PathBuf::from(base).join("ai-launcher").join(SCRIPTS_DIR);
+                if p.is_dir() {
+                    return p;
+                }
+            }
+        }
+    }
+    // 4. 兜底：当前工作目录 + 常见项目根
     for base in [".", "/mnt/raid0/AI", "../..", "../../.."] {
         let p = PathBuf::from(base).join(SCRIPTS_DIR);
         if p.is_dir() {
@@ -181,7 +215,18 @@ pub fn scripts_dir() -> PathBuf {    // 1. 环境变量优先（可手动指定�
 
 fn parse_meta(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {
-        let line = line.trim().trim_start_matches('#').trim();
+        let mut line = line.trim();
+        // .bat 注释前缀：rem / REM / ::，语义等同 .sh 的 #
+        if let Some(rest) = line
+            .strip_prefix("rem ")
+            .or_else(|| line.strip_prefix("REM "))
+            .or_else(|| line.strip_prefix("Rem "))
+        {
+            line = rest.trim();
+        } else if let Some(rest) = line.strip_prefix("::") {
+            line = rest.trim();
+        }
+        let line = line.trim_start_matches('#').trim();
         if let Some(rest) = line.strip_prefix(key) {
             return Some(rest.trim().to_string());
         }
@@ -288,7 +333,7 @@ fn port_listening(port: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
         // Windows: netstat -ano
-        let out = Command::new("netstat")
+        let out = crate::proc::hidden("netstat")
             .args(["-ano"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -297,7 +342,7 @@ fn port_listening(port: &str) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let out = Command::new("ss")
+        let out = crate::proc::hidden("ss")
             .args(["-ltn"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -314,6 +359,28 @@ pub struct LaunchPaths {
     pub comfy: String, // ComfyUI 工作目录
 }
 
+/// Windows 上找一个可用的 bash.exe（Git for Windows / MSYS2）。
+#[cfg(target_os = "windows")]
+fn find_bash() -> Option<String> {
+    for cand in [
+        "C:\\Program Files\\Git\\bin\\bash.exe",
+        "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+        "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+    ] {
+        if std::path::Path::new(cand).exists() {
+            return Some(cand.to_string());
+        }
+    }
+    // PATH 里的 bash.exe
+    if let Ok(out) = crate::proc::hidden("where").arg("bash.exe").output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = s.lines().map(|l| l.trim()).find(|l| !l.is_empty()) {
+            return Some(line.to_string());
+        }
+    }
+    None
+}
+
 /// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
 /// 通过环境变量覆盖脚本默认路径（llama/sd/comfy）。
 pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -> String {
@@ -328,17 +395,44 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -
 
     #[cfg(target_os = "windows")]
     let out = {
-        // Windows: cmd /c start 打开新窗口运行 .bat
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/c", "start", "", "/min"]).arg(&s.path);
-        if !paths.llama.is_empty() {
-            cmd.env("LLAMA_DIR", &paths.llama);
+        // Windows: .bat 用 cmd start 直接跑；.sh 需要 bash（Git Bash / MSYS2）
+        let is_sh = s
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("sh"))
+            .unwrap_or(false);
+        let bash = if is_sh { find_bash() } else { None };
+        if is_sh && bash.is_none() {
+            return format!(
+                "{} 是 .sh 脚本，需要 bash 才能启动：请安装 Git for Windows，或改用同编号的 .bat",
+                s.path.display()
+            );
         }
-        if !paths.sd.is_empty() {
-            cmd.env("SD_DIR", &paths.sd);
-        }
-        if !paths.comfy.is_empty() {
-            cmd.env("WORK_DIR", &paths.comfy);
+        let mut cmd = crate::proc::hidden("cmd");
+        if let Some(bash) = bash {
+            cmd.args(["/c", "start", "", "/min"]).arg(&bash).arg(&s.path);
+            // .sh 脚本认 LLAMA / SD / WORK
+            if !paths.llama.is_empty() {
+                cmd.env("LLAMA", &paths.llama);
+            }
+            if !paths.sd.is_empty() {
+                cmd.env("SD", &paths.sd);
+            }
+            if !paths.comfy.is_empty() {
+                cmd.env("WORK", &paths.comfy);
+            }
+        } else {
+            cmd.args(["/c", "start", "", "/min"]).arg(&s.path);
+            if !paths.llama.is_empty() {
+                cmd.env("LLAMA_DIR", &paths.llama);
+            }
+            if !paths.sd.is_empty() {
+                cmd.env("SD_DIR", &paths.sd);
+            }
+            if !paths.comfy.is_empty() {
+                cmd.env("WORK_DIR", &paths.comfy);
+            }
         }
         cmd.spawn()
     };
@@ -346,7 +440,7 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -
     #[cfg(not(target_os = "windows"))]
     let out = {
         // Linux: setsid bash 脱离进程组，stdin 重定向 null
-        let mut cmd = Command::new("setsid");
+        let mut cmd = crate::proc::hidden("setsid");
         cmd.arg("bash")
             .arg(&s.path)
             .env("AI_IN_TERMINAL", "1")
@@ -436,7 +530,7 @@ pub fn start_llama_direct(llama_bin_dir: &str, model: &crate::model_store::Llama
 
     #[cfg(target_os = "windows")]
     let out = {
-        let mut cmd = Command::new(&server);
+        let mut cmd = crate::proc::hidden(&server);
         cmd.args(&args);
         cmd.stdout(std::process::Stdio::null());
         cmd.stderr(std::process::Stdio::null());
@@ -445,7 +539,7 @@ pub fn start_llama_direct(llama_bin_dir: &str, model: &crate::model_store::Llama
 
     #[cfg(not(target_os = "windows"))]
     let out = {
-        let mut cmd = Command::new("setsid");
+        let mut cmd = crate::proc::hidden("setsid");
         cmd.arg(&server).args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -464,13 +558,13 @@ pub fn start_llama_direct(llama_bin_dir: &str, model: &crate::model_store::Llama
 pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("taskkill").args(["/F", "/IM", "llama-server.exe"]).output();
+        let _ = crate::proc::hidden("taskkill").args(["/F", "/IM", "llama-server.exe"]).output();
         format!("已停止 {}", model.name)
     }
     #[cfg(not(target_os = "windows"))]
     {
         let port = if model.port.is_empty() { "8081" } else { &model.port };
-        let _ = Command::new("pkill")
+        let _ = crate::proc::hidden("pkill")
             .args(["-f", &format!("llama-server .*--port {}", port)])
             .output();
         format!("已停止 {}", model.name)
@@ -510,7 +604,7 @@ pub fn stop_script(s: &ModelScript) -> String {
             ScriptKind::Sd | ScriptKind::Diffusers => "sd-server",
             ScriptKind::Llama => "llama-server",
         };
-        let _ = Command::new("taskkill")
+        let _ = crate::proc::hidden("taskkill")
             .args(["/F", "/IM", &format!("{}.exe", exe)])
             .output();
         format!("已停止 {} 号", s.num)
@@ -518,7 +612,7 @@ pub fn stop_script(s: &ModelScript) -> String {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let out = Command::new("bash")
+        let out = crate::proc::hidden("bash")
             .arg(&s.path)
             .arg("--stop")
             .output();
@@ -528,15 +622,15 @@ pub fn stop_script(s: &ModelScript) -> String {
                 // 兜底：直接 pkill
                 match s.kind {
                     ScriptKind::Strata => {
-                        let _ = Command::new("pkill").args(["-f", "strata-host"]).output();
+                        let _ = crate::proc::hidden("pkill").args(["-f", "strata-host"]).output();
                     }
                     ScriptKind::Sd | ScriptKind::Diffusers => {
-                        let _ = Command::new("pkill").args(["-f", "sd-server"]).output();
-                        let _ = Command::new("pkill").args(["-f", "_saya-proxy.py"]).output();
-                        let _ = Command::new("pkill").args(["-f", "serve_saya.py"]).output();
+                        let _ = crate::proc::hidden("pkill").args(["-f", "sd-server"]).output();
+                        let _ = crate::proc::hidden("pkill").args(["-f", "_saya-proxy.py"]).output();
+                        let _ = crate::proc::hidden("pkill").args(["-f", "serve_saya.py"]).output();
                     }
                     ScriptKind::Llama => {
-                        let _ = Command::new("pkill")
+                        let _ = crate::proc::hidden("pkill")
                             .args(["-f", &format!("llama-server .*--port {}", s.port)])
                             .output();
                     }
@@ -570,7 +664,7 @@ pub fn combo(mode: &str) -> String {
             }
         }
     };
-    let mut cmd = Command::new("bash");
+    let mut cmd = crate::proc::hidden("bash");
     cmd.arg(&script).env("AI_IN_TERMINAL", "1");
     if !arg.is_empty() {
         cmd.arg(arg);
@@ -829,6 +923,79 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     out
 }
 
+/// 读取脚本的元数据注释行值（`@name` / `@note` 等）。
+pub fn read_meta(path: &std::path::Path, key: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let mut rest = line.trim();
+        for pre in ["#", "rem ", "REM ", "Rem ", "::"] {
+            if let Some(r) = rest.strip_prefix(pre) {
+                rest = r.trim_start();
+            }
+        }
+        if let Some(v) = rest.strip_prefix(key) {
+            if v.is_empty() || v.starts_with(char::is_whitespace) || v.starts_with(':') {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 写入或替换脚本的元数据注释行（`@name` / `@note` 等）。
+/// .bat 用 `rem @key value` 前缀，其他用 `# @key value`；没有该行时插在文件开头（跳过 shebang / @echo off）。
+pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Result<()> {
+    let content = std::fs::read_to_string(path)?;
+    let is_bat = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("bat"))
+        .unwrap_or(false);
+    let prefix = if is_bat { "rem" } else { "#" };
+    let clean: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    let new_line = format!("{} {} {}", prefix, key, clean.trim());
+
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let mut replaced = false;
+    for line in lines.iter_mut() {
+        let mut rest = line.trim();
+        for pre in ["#", "rem ", "REM ", "Rem ", "::"] {
+            if let Some(r) = rest.strip_prefix(pre) {
+                rest = r.trim_start();
+            }
+        }
+        if rest.starts_with(key) {
+            *line = new_line.clone();
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        let mut at = 0usize;
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            if t.starts_with("#!") || t.eq_ignore_ascii_case("@echo off") {
+                at = i + 1;
+            } else if t.is_empty() {
+                continue;
+            } else {
+                break;
+            }
+        }
+        lines.insert(at, new_line);
+    }
+    std::fs::write(path, lines.join("\n") + "\n")
+}
+
+/// 模型库里直接启动的模型是否在跑（按端口判断）。
+pub fn model_running(model: &crate::model_store::LlamaModel) -> bool {
+    let port = if model.port.is_empty() { "8081" } else { &model.port };
+    port_listening(port)
+}
+
 /// 修改脚本端口：改写 PORT= 变量和 @port 元数据。
 pub fn update_port(content: &str, new_port: &str) -> String {
     use regex::Regex;
@@ -914,7 +1081,7 @@ pub fn bench_optimize(s: &ModelScript) -> Option<Vec<BenchPoint>> {
         } else {
             format!("CPU(ngl0) fa={}", fa)
         };
-        let mut cmd = Command::new(&llama_bin);
+        let mut cmd = crate::proc::hidden(&llama_bin);
         cmd.arg("-m").arg(&model)
             .arg("-ngl").arg(ngl.to_string())
             .arg("-fa").arg(fa)
@@ -964,7 +1131,7 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
     let mut best_tps = 0.0;
 
     for (ngl, fa) in combos {
-        let mut cmd = Command::new(&bench);
+        let mut cmd = crate::proc::hidden(&bench);
         cmd.arg("-m").arg(model_path)
             .arg("-ngl").arg(ngl.to_string())
             .arg("-fa").arg(fa)
@@ -1101,7 +1268,7 @@ pub fn llama_version(llama_dir: &str) -> String {
     if !server.exists() {
         return String::new();
     }
-    let out = Command::new(&server).arg("--version").output();
+    let out = crate::proc::hidden(&server).arg("--version").output();
     match out {
         Ok(o) => {
             let text = String::from_utf8_lossy(&o.stdout).to_string();
@@ -1179,6 +1346,48 @@ mod tests {
     }
 
     #[test]
+    fn test_meta_roundtrip() {
+        let tmp = std::env::temp_dir().join("ai-launcher-test-meta");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // .bat：已有 @name 行，改值后读回
+        let bat = tmp.join("30-x.bat");
+        std::fs::write(&bat, "@echo off\r\nrem @name 旧名字\r\nrem @port 8080\r\n").unwrap();
+        set_meta(&bat, "@name", "新名字").unwrap();
+        assert_eq!(read_meta(&bat, "@name").as_deref(), Some("新名字"));
+        let txt = std::fs::read_to_string(&bat).unwrap();
+        assert!(txt.contains("rem @name 新名字"));
+        assert!(!txt.contains("旧名字"));
+
+        // .sh：没有该行时插在 shebang 之后
+        let sh = tmp.join("31-y.sh");
+        std::fs::write(&sh, "#!/bin/bash\nPORT=8080\n").unwrap();
+        set_meta(&sh, "@note", "备注内容").unwrap();
+        assert_eq!(read_meta(&sh, "@note").as_deref(), Some("备注内容"));
+        let txt2 = std::fs::read_to_string(&sh).unwrap();
+        assert!(txt2.contains("# @note 备注内容"));
+        assert_eq!(txt2.lines().next(), Some("#!/bin/bash"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_model_rename() {
+        let mut store = crate::model_store::ModelStore::default();
+        for name in ["a", "b"] {
+            store.models.push(crate::model_store::LlamaModel {
+                name: name.to_string(),
+                ..Default::default()
+            });
+        }
+        assert!(store.rename("a", "c"));
+        assert!(store.models.iter().any(|x| x.name == "c"));
+        assert!(!store.rename("c", "b"), "重名应失败");
+        assert!(!store.rename("nope", "z"), "不存在的名字应失败");
+    }
+
+    #[test]
     fn test_update_port() {
         let content = "# @num 01\n# @port 8080\n\n#!/bin/bash\nPORT=8080\n";
         let updated = update_port(content, "8088");
@@ -1197,9 +1406,10 @@ mod tests {
     fn test_scan() {
         let scripts = scan_scripts();
         println!("扫描到 {} 个脚本", scripts.len());
-        assert!(scripts.len() >= 20, "应该扫描到至少 20 个脚本");
         for s in &scripts {
             println!("  {} [{}] :{}  {}", s.num, s.kind.label(), s.port, s.name);
+            assert_eq!(s.num.len(), 2, "编号应为两位数字");
+            assert!(!s.name.is_empty(), "名字不应为空");
         }
     }
 

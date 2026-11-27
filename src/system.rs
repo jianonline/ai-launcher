@@ -1,7 +1,6 @@
 //! 系统状态探测：显存、温度、GPU 利用率、进程列表。
 //! 跨平台：Linux 读 sysfs（AMD ROCm），Windows 读 nvidia-smi。
 
-use std::process::Command;
 
 #[derive(Default, Clone)]
 pub struct SystemStatus {
@@ -22,7 +21,7 @@ impl SystemStatus {
 
 /// 运行一个命令并返回 stdout 字符串。
 fn run_stdout(cmd: &str, args: &[&str]) -> String {
-    Command::new(cmd)
+    crate::proc::hidden(cmd)
         .args(args)
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -130,7 +129,22 @@ fn read_gpu_util() -> String {
 
 #[cfg(target_os = "windows")]
 pub fn all_processes() -> String {
-    // tasklist 列出进程名，wmic 或 powershell 拿命令行更全
+    // 必须拿到完整命令行：run_state 用 model_files 里的模型路径做指纹匹配，
+    // 而 tasklist 只有进程名，model_files 非空时永远匹配不上 → 状态永远「未运行」。
+    // wmic 在 Win11 24H2 起已移除，改用 Get-CimInstance。
+    let ps = run_stdout(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }",
+        ],
+    );
+    if !ps.trim().is_empty() {
+        return ps;
+    }
+    // 兜底：PowerShell 不可用时至少给进程名（命令行指纹会失效，但列表不至于全空）
     run_stdout("tasklist", &["/FO", "CSV"])
 }
 
@@ -270,7 +284,7 @@ pub fn check_strata_latest() -> Option<StrataLatest> {
             "try {{ (Invoke-RestMethod -Uri '{}' -TimeoutSec 10) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
             url
         );
-        let out = Command::new("powershell")
+        let out = crate::proc::hidden("powershell")
             .args(["-NoProfile", "-Command", &ps])
             .output()
             .ok()?;
@@ -282,7 +296,7 @@ pub fn check_strata_latest() -> Option<StrataLatest> {
 
     #[cfg(not(target_os = "windows"))]
     let body = {
-        let out = Command::new("curl")
+        let out = crate::proc::hidden("curl")
             .args(["-sL", "--max-time", "10", url])
             .output()
             .ok()?;

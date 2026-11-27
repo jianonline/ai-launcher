@@ -15,6 +15,8 @@ pub struct LlamaModel {
     pub port: String,
     /// 调优后的参数
     pub params: ModelParams,
+    /// 备注（详情页可编辑）
+    pub note: String,
 }
 
 /// llama.cpp 启动参数。
@@ -64,6 +66,7 @@ impl ModelStore {
                             path: get("path"),
                             mmproj: get("mmproj"),
                             port: get("port"),
+                            note: get("note"),
                             params: ModelParams {
                                 ctx: pget("ctx"),
                                 ngl: pget("ngl"),
@@ -102,7 +105,8 @@ impl ModelStore {
                         "threads": m.params.threads,
                         "batch": m.params.batch,
                         "parallel": m.params.parallel,
-                    }
+                    },
+                    "note": m.note,
                 })
             })
             .collect();
@@ -122,5 +126,22 @@ impl ModelStore {
     /// 删除一个模型（按 name）。
     pub fn remove(&mut self, name: &str) {
         self.models.retain(|m| m.name != name);
+    }
+
+    /// 重命名模型（name 是主键，重名则不生效）。
+    pub fn rename(&mut self, old: &str, new: &str) -> bool {
+        let new = new.trim();
+        if old.is_empty() || new.is_empty() || old == new {
+            return false;
+        }
+        if self.models.iter().any(|m| m.name == new) {
+            return false;
+        }
+        if let Some(m) = self.models.iter_mut().find(|m| m.name == old) {
+            m.name = new.to_string();
+            true
+        } else {
+            false
+        }
     }
 }

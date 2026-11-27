@@ -3,8 +3,12 @@
 //! 扫描 scripts/ 目录里的模型脚本，点一下启动/切换模型。
 //! 功能对齐原 Python 版：分组、启动/停止（互斥）、实时状态（显存/温度/GPU）、一键组合。
 
+// release 构建隐藏多余的控制台窗口（调试构建保留，便于看日志）
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod config;
 mod model_store;
+mod proc;
 mod script;
 mod system;
 
@@ -76,6 +80,19 @@ struct App {
     tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<(String, model_store::ModelParams)>>>>,
     /// Strata 最新版本查询结果（None=未查询，Some=已查询）
     strata_latest: Option<system::StrataLatest>,
+    /// 进程列表缓存：后台线程异步刷新（Windows 上 PowerShell 冷启动约 0.4s，同步会卡 UI）
+    procs: std::sync::Arc<std::sync::Mutex<String>>,
+    /// 后台进程探测是否还在跑，避免重复 spawn
+    procs_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 详情页编辑缓冲：当前编辑对象 key（"m:名字" / "s:编号"）
+    edit_key: Option<String>,
+    edit_port: String,
+    edit_path: String,
+    edit_note: String,
+    /// 重命名弹窗：目标条目
+    rename_open: Option<SelectedItem>,
+    /// 重命名弹窗：输入缓冲
+    rename_buf: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -111,12 +128,22 @@ impl App {
             model_store: ModelStore::load(),
             tune_result_handle: None,
             strata_latest: None,
+            // 首次同步探测一次，避免第一帧全部显示「未运行」
+            procs: std::sync::Arc::new(std::sync::Mutex::new(system::all_processes())),
+            procs_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            edit_key: None,
+            edit_port: String::new(),
+            edit_path: String::new(),
+            edit_note: String::new(),
+            rename_open: None,
+            rename_buf: String::new(),
         }
     }
 
     fn refresh(&mut self) {
         self.scripts = script::scan_scripts();
-        let procs = system::all_processes();
+        // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 clone
+        let procs = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
         for s in self.scripts.iter_mut() {
             let (running, loading) = script::run_state(s, &procs);
             s.running = running;
@@ -129,6 +156,27 @@ impl App {
         } else if let Some(m) = self.selected_model() {
             self.log_cache = script::read_model_log_tail(&m, 80);
         }
+    }
+
+    /// 在后台线程刷新进程列表。
+    /// Windows 上 `Get-CimInstance Win32_Process` 冷启动约 0.4 秒，放在 UI 线程里每 3 秒卡一次；
+    /// 改成后台 spawn，完成后写缓存并 request_repaint 让界面取到新值。
+    fn spawn_proc_probe(&self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        if self.procs_busy.swap(true, Ordering::SeqCst) {
+            return; // 上一轮还没跑完
+        }
+        let cell = self.procs.clone();
+        let busy = self.procs_busy.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let procs = system::all_processes();
+            if let Ok(mut g) = cell.lock() {
+                *g = procs;
+            }
+            busy.store(false, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
     }
 
     fn selected_script(&self) -> Option<ModelScript> {
@@ -655,18 +703,40 @@ impl App {
                     .unwrap_or("model")
                     .trim_end_matches(".gguf")
                     .to_string();
+                let path_str = model_path.display().to_string();
                 // 自动检测同目录的 mmproj（视觉）文件
-                let mmproj = script::find_mmproj(&model_path.display().to_string()).unwrap_or_default();
+                let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
+                // 端口自动避开已占用的（从 8081 起往上找）
+                let mut port = 8081u16;
+                while self.model_store.models.iter().any(|m| m.port == port.to_string()) {
+                    port += 1;
+                }
                 let model = LlamaModel {
-                    name,
-                    path: model_path.display().to_string(),
+                    name: name.clone(),
+                    path: path_str.clone(),
                     mmproj,
-                    port: "8081".to_string(),
+                    port: port.to_string(),
                     params: Default::default(),
+                    note: String::new(),
                 };
                 self.model_store.upsert(model);
                 let _ = self.model_store.save();
-                self.message = "已添加模型，可点「自动调优」生成参数".to_string();
+
+                if llama_dir.is_empty() {
+                    self.message = format!("已添加 {}（端口 {}），设置 llama.cpp 路径后可自动调优", name, port);
+                } else {
+                    // 添加即自动调优，完成后 poll_tune_result 自动保存参数
+                    self.message = format!("已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…", name, port);
+                    let llama = llama_dir.clone();
+                    let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let h2 = handle.clone();
+                    std::thread::spawn(move || {
+                        let res = script::auto_tune_model(&llama, &path_str);
+                        let mut g = h2.lock().unwrap();
+                        *g = res.map(|p| (name.clone(), p));
+                    });
+                    self.tune_result_handle = Some(handle);
+                }
             }
         }
         ui.add_space(8.0);
@@ -793,8 +863,9 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 每 3 秒刷新一次状态
+        // 每 3 秒刷新一次状态（进程列表在后台线程探测，避免 PowerShell 冷启动卡 UI）
         if self.last_refresh.elapsed().as_secs() >= 3 {
+            self.spawn_proc_probe(ctx);
             self.refresh();
             self.last_refresh = std::time::Instant::now();
         }
@@ -899,6 +970,7 @@ impl eframe::App for App {
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut to_select: Option<SelectedItem> = None;
+                    let mut rename_req: Option<(SelectedItem, String)> = None;
 
                     // 第一段：脚本条目
                     if self.filter == Filter::All {
@@ -922,9 +994,14 @@ impl eframe::App for App {
                             "{}  {}  {}   :{}",
                             dot, s.num, s.name, s.port
                         );
-                        let resp = ui.selectable_label(is_sel, egui::RichText::new(text).color(color));
+                        let resp = ui.selectable_label(is_sel, egui::RichText::new(text).color(color))
+                            .on_hover_text("双击可改名");
                         if resp.clicked() {
                             to_select = Some(SelectedItem::Script(s.num.clone()));
+                        }
+                        if resp.double_clicked() {
+                            to_select = Some(SelectedItem::Script(s.num.clone()));
+                            rename_req = Some((SelectedItem::Script(s.num.clone()), s.name.clone()));
                         }
                     }
 
@@ -937,13 +1014,21 @@ impl eframe::App for App {
                             for m in self.model_store.models.iter() {
                                 let is_sel = matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name);
                                 let port = if m.port.is_empty() { "8081" } else { &m.port };
-                                let text = format!("📦  {}   :{}", m.name, port);
-                                let resp = ui.selectable_label(
-                                    is_sel,
-                                    egui::RichText::new(text).color(egui::Color32::from_rgb(200, 180, 255)),
-                                );
+                                let running = script::model_running(m);
+                                let (dot, dot_color) = if running {
+                                    ("●", egui::Color32::from_rgb(150, 240, 190))
+                                } else {
+                                    ("○", egui::Color32::from_rgb(200, 180, 255))
+                                };
+                                let text = format!("{}  {}   :{}", dot, m.name, port);
+                                let resp = ui.selectable_label(is_sel, egui::RichText::new(text).color(dot_color))
+                                    .on_hover_text("双击可改名");
                                 if resp.clicked() {
                                     to_select = Some(SelectedItem::Model(m.name.clone()));
+                                }
+                                if resp.double_clicked() {
+                                    to_select = Some(SelectedItem::Model(m.name.clone()));
+                                    rename_req = Some((SelectedItem::Model(m.name.clone()), m.name.clone()));
                                 }
                             }
                         }
@@ -951,6 +1036,10 @@ impl eframe::App for App {
 
                     if let Some(n) = to_select {
                         self.selected = Some(n);
+                    }
+                    if let Some((item, name)) = rename_req {
+                        self.rename_open = Some(item);
+                        self.rename_buf = name;
                     }
                 });
             });
@@ -1069,6 +1158,11 @@ impl eframe::App for App {
                                 }
                             });
 
+                            if ui.button("✏ 改名").clicked() {
+                                self.rename_open = Some(SelectedItem::Script(s.num.clone()));
+                                self.rename_buf = s.name.clone();
+                            }
+
                             // 端口修改
                             let mut new_port = s.port.clone();
                             ui.horizontal(|ui| {
@@ -1113,6 +1207,28 @@ impl eframe::App for App {
                                     ui.monospace(m);
                                 }
                             }
+
+                            // 备注（写回脚本的 # @note / rem @note）
+                            ui.separator();
+                            let note_key = format!("s:{}", s.num);
+                            if self.edit_key.as_deref() != Some(note_key.as_str()) {
+                                self.edit_key = Some(note_key.clone());
+                                self.edit_note = script::read_meta(&s.path, "@note").unwrap_or_default();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("备注").weak());
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.edit_note)
+                                        .desired_rows(2)
+                                        .desired_width(430.0),
+                                );
+                            });
+                            if ui.button("💾 保存备注").clicked() {
+                                match script::set_meta(&s.path, "@note", &self.edit_note) {
+                                    Ok(_) => self.message = "备注已保存".to_string(),
+                                    Err(e) => self.message = format!("保存失败：{}", e),
+                                }
+                            }
                         });
                     }
                     Tab::Tune => {
@@ -1133,11 +1249,57 @@ impl eframe::App for App {
             } else if let Some(m) = self.selected_model() {
                 // 选中模型库模型：显示详情 + 启动/停止
                 ui.heading(format!("📦 {}", m.name));
-                ui.label(egui::RichText::new(&m.path).weak().size(12.0));
+                ui.add_space(6.0);
+
+                // 端口 / 模型路径 / 备注：都可手改后保存
+                let key = format!("m:{}", m.name);
+                if self.edit_key.as_deref() != Some(key.as_str()) {
+                    self.edit_key = Some(key.clone());
+                    self.edit_path = m.path.clone();
+                    self.edit_port = if m.port.is_empty() { "8081".to_string() } else { m.port.clone() };
+                    self.edit_note = m.note.clone();
+                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("端口").weak());
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("模型路径").weak());
+                    ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(520.0));
+                    if ui.button("浏览…").clicked() {
+                        if let Some(p) = pick_gguf_file() {
+                            self.edit_path = p.display().to_string();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("备注").weak());
+                    ui.add(egui::TextEdit::multiline(&mut self.edit_note).desired_rows(2).desired_width(430.0));
+                });
+                let mut do_save_edit = false;
+                ui.horizontal(|ui| {
+                    if ui.button("💾 保存修改").clicked() {
+                        do_save_edit = true;
+                    }
+                });
+                if do_save_edit {
+                    let np = self.edit_port.trim().to_string();
+                    let npath = self.edit_path.trim().to_string();
+                    let nnote = self.edit_note.clone();
+                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                        entry.port = np.clone();
+                        entry.path = npath.clone();
+                        entry.note = nnote.clone();
+                    }
+                    let _ = self.model_store.save();
+                    self.edit_key = None;
+                    self.message = format!("{} 已保存", m.name);
+                }
+
                 ui.add_space(8.0);
 
                 // 接口地址（点击复制）
-                let port = if m.port.is_empty() { "8081".to_string() } else { m.port.clone() };
+                let port = if self.edit_port.trim().is_empty() { "8081".to_string() } else { self.edit_port.trim().to_string() };
                 let api_url = format!("http://127.0.0.1:{}/v1", port);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("接口地址").weak());
@@ -1182,10 +1344,30 @@ impl eframe::App for App {
                         let url = format!("file://{}?port={}", chat.display(), port);
                         open_in_browser(&url);
                     }
+                    if !llama_dir.is_empty() && ui.add_sized([110.0, 40.0], egui::Button::new("🔬 调优")).clicked() {
+                        let llama = llama_dir.clone();
+                        let model_path = m.path.clone();
+                        let name = m.name.clone();
+                        self.message = format!("正在对 {} 调优（约 1~3 分钟）…", name);
+                        let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
+                        let h2 = handle.clone();
+                        std::thread::spawn(move || {
+                            let res = script::auto_tune_model(&llama, &model_path);
+                            let mut g = h2.lock().unwrap();
+                            *g = res.map(|p| (name.clone(), p));
+                        });
+                        self.tune_result_handle = Some(handle);
+                    }
                 });
 
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("提示：自动调优请到「📦 模型库」页操作").weak());
+                ui.horizontal(|ui| {
+                    if ui.button("✏ 改名").clicked() {
+                        self.rename_open = Some(SelectedItem::Model(m.name.clone()));
+                        self.rename_buf = m.name.clone();
+                    }
+                    ui.label(egui::RichText::new("双击左侧条目也可改名").weak());
+                });
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(egui::RichText::new("从左侧选择一个模型").weak());
@@ -1217,6 +1399,73 @@ impl eframe::App for App {
             });
             ui.add_space(4.0);
         });
+
+        // 重命名弹窗（左侧条目双击触发）
+        if self.rename_open.is_some() {
+            let mut close = false;
+            let mut ok = false;
+            egui::Window::new("重命名")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("新名字");
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_buf).desired_width(260.0),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            ok = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("确定").clicked() {
+                            ok = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+
+            if ok {
+                if let Some(target) = self.rename_open.clone() {
+                    let new = self.rename_buf.trim().to_string();
+                    match target {
+                        SelectedItem::Model(old) => {
+                            if self.model_store.rename(&old, &new) {
+                                let _ = self.model_store.save();
+                                if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &old) {
+                                    self.selected = Some(SelectedItem::Model(new.clone()));
+                                }
+                                self.edit_key = None;
+                                self.message = format!("已改名为 {}", new);
+                            } else {
+                                self.message = "改名失败：名字为空或重名".to_string();
+                            }
+                        }
+                        SelectedItem::Script(num) => {
+                            if new.is_empty() {
+                                self.message = "名字不能为空".to_string();
+                            } else if let Some(sc) = self.scripts.iter().find(|x| x.num == num) {
+                                match script::set_meta(&sc.path, "@name", &new) {
+                                    Ok(_) => {
+                                        self.message = format!("已改名为 {}", new);
+                                        self.refresh();
+                                    }
+                                    Err(e) => self.message = format!("改名失败：{}", e),
+                                }
+                            }
+                        }
+                    }
+                }
+                close = true;
+            }
+            if close {
+                self.rename_open = None;
+            }
+        }
     }
 }
 
@@ -1228,29 +1477,52 @@ fn filter_button(ui: &mut egui::Ui, label: &str, filter: Filter, current: &mut F
 }
 
 fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    let dark = ui.visuals().dark_mode;
+    let (fill, stroke, label_color) = if dark {
+        (
+            egui::Color32::from_rgb(38, 41, 48),
+            egui::Color32::from_rgb(74, 80, 92),
+            egui::Color32::from_rgb(180, 186, 198),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(240, 244, 250),
+            egui::Color32::from_rgb(198, 206, 218),
+            egui::Color32::from_rgb(86, 94, 108),
+        )
+    };
+    // 调用方常传 WHITE，浅色主题下会白字白底看不见，这里统一换成高对比文字色
+    let value_color = if color == egui::Color32::WHITE {
+        ui.visuals().strong_text_color()
+    } else {
+        color
+    };
+    let mut frame = egui::Frame::group(ui.style());
+    frame.fill = fill;
+    frame.stroke = egui::Stroke::new(1.0_f32, stroke);
+    frame.inner_margin = egui::Margin::symmetric(10.0, 7.0);
+    frame.show(ui, |ui| {
         ui.set_min_width(86.0);
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new(label).size(11.0).weak());
-            ui.label(egui::RichText::new(value).size(15.0).color(color).strong());
+            ui.label(egui::RichText::new(label).size(11.0).color(label_color));
+            ui.label(egui::RichText::new(value).size(15.0).color(value_color).strong());
         });
     });
 }
 
 /// 用系统文件选择器选脚本文件（Linux: kdialog/zenity，Windows: PowerShell）。
 fn pick_sh_file() -> Option<std::path::PathBuf> {
-    use std::process::Command;
-
+    
     #[cfg(target_os = "windows")]
     {
         // Windows: 用 PowerShell 的 OpenFileDialog
         let ps = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Filter = "脚本文件 (*.bat;*.sh)|*.bat;*.sh|所有文件|*.*"
+$d.Filter = "批处理 (*.bat)|*.bat|所有文件|*.*"
 if ($d.ShowDialog() -eq 'OK') { $d.FileName }
 "#;
-        let out = Command::new("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
+        let out = crate::proc::hidden("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if path.is_empty() {
             return None;
@@ -1261,12 +1533,12 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let (prog, args): (&str, &[&str]) = if Command::new("kdialog").arg("--version").output().is_ok() {
+        let (prog, args): (&str, &[&str]) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
             ("kdialog", &["--getopenfilename", ".", "*.sh *.bash"])
         } else {
             ("zenity", &["--file-selection", "--file-filter=Shell 脚本 | *.sh"])
         };
-        let out = Command::new(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -1285,8 +1557,7 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
 
 /// 用系统文件选择器选文件夹（Linux: kdialog/zenity --directory，Windows: PowerShell）。
 fn pick_directory() -> Option<std::path::PathBuf> {
-    use std::process::Command;
-
+    
     #[cfg(target_os = "windows")]
     {
         let ps = r#"
@@ -1295,7 +1566,7 @@ $d = New-Object System.Windows.Forms.FolderBrowserDialog
 $d.Description = "选择 llama.cpp 目录"
 if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
 "#;
-        let out = Command::new("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
+        let out = crate::proc::hidden("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if path.is_empty() {
             return None;
@@ -1306,12 +1577,12 @@ if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let (prog, args): (&str, &[&str]) = if Command::new("kdialog").arg("--version").output().is_ok() {
+        let (prog, args): (&str, &[&str]) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
             ("kdialog", &["--getexistingdirectory", "."])
         } else {
             ("zenity", &["--file-selection", "--directory"])
         };
-        let out = Command::new(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -1330,8 +1601,7 @@ if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
 
 /// 用系统文件选择器选 .gguf 模型文件。
 fn pick_gguf_file() -> Option<std::path::PathBuf> {
-    use std::process::Command;
-
+    
     #[cfg(target_os = "windows")]
     {
         let ps = r#"
@@ -1340,7 +1610,7 @@ $d = New-Object System.Windows.Forms.OpenFileDialog
 $d.Filter = "GGUF 模型 (*.gguf)|*.gguf|所有文件|*.*"
 if ($d.ShowDialog() -eq 'OK') { $d.FileName }
 "#;
-        let out = Command::new("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
+        let out = crate::proc::hidden("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if path.is_empty() {
             return None;
@@ -1351,12 +1621,12 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let (prog, args): (&str, &[&str]) = if Command::new("kdialog").arg("--version").output().is_ok() {
+        let (prog, args): (&str, &[&str]) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
             ("kdialog", &["--getopenfilename", ".", "*.gguf"])
         } else {
             ("zenity", &["--file-selection", "--file-filter=GGUF 模型 | *.gguf"])
         };
-        let out = Command::new(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -1377,13 +1647,13 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
 pub fn open_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
+        let _ = crate::proc::hidden("cmd")
             .args(["/c", "start", "", url])
             .spawn();
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        let _ = crate::proc::hidden("xdg-open").arg(url).spawn();
     }
 }
 
@@ -1391,17 +1661,9 @@ fn setup_fonts(ctx: &egui::Context) {
     use egui::{FontDefinitions, FontFamily};
     let mut fonts = FontDefinitions::default();
     // 尝试加载系统 CJK 字体
-    let candidates = [
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Light.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
-        "/usr/share/fonts/sarasa-gothic/Sarasa-Regular.ttc",
-        "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    ];
-    for path in candidates {
-        if std::path::Path::new(path).exists() {
+    let candidates = cjk_font_candidates();
+    for path in &candidates {
+        if std::path::Path::new(path.as_str()).exists() {
             if let Ok(bytes) = std::fs::read(path) {
                 fonts.font_data.insert(
                     "cjk".to_owned(),
@@ -1415,4 +1677,52 @@ fn setup_fonts(ctx: &egui::Context) {
         }
     }
     ctx.set_fonts(fonts);
+}
+
+/// 各平台常见的中文字体路径（按优先级排列）。
+fn cjk_font_candidates() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        [
+            "msyh.ttc",   // 微软雅黑
+            "msyhbd.ttc", // 微软雅黑 Bold
+            "simhei.ttf", // 黑体
+            "Deng.ttf",   // 等线
+            "simsun.ttc", // 宋体
+            "NotoSansCJKsc-Regular.otf",
+        ]
+        .iter()
+        .map(|f| format!("{}\\Fonts\\{}", windir, f))
+        .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        [
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Light.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+            "/usr/share/fonts/sarasa-gothic/Sarasa-Regular.ttc",
+            "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
 }
