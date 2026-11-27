@@ -1,4 +1,5 @@
 //! 系统状态探测：显存、温度、GPU 利用率、进程列表。
+//! 跨平台：Linux 读 sysfs（AMD ROCm），Windows 读 nvidia-smi。
 
 use std::process::Command;
 
@@ -19,7 +20,17 @@ impl SystemStatus {
     }
 }
 
-/// 读显存占用（AMD sysfs）。
+/// 运行一个命令并返回 stdout 字符串。
+fn run_stdout(cmd: &str, args: &[&str]) -> String {
+    Command::new(cmd)
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+// ============ Linux：AMD ROCm sysfs ============
+#[cfg(not(target_os = "windows"))]
 fn read_vram() -> String {
     for card in 0..8 {
         let used_path = format!("/sys/class/drm/card{}/device/mem_info_vram_used", card);
@@ -40,7 +51,7 @@ fn read_vram() -> String {
     "?".to_string()
 }
 
-/// 读 GPU 温度（AMD hwmon）。
+#[cfg(not(target_os = "windows"))]
 fn read_temp() -> String {
     for card in 0..8 {
         for hwmon in 0..8 {
@@ -55,7 +66,7 @@ fn read_temp() -> String {
     "-".to_string()
 }
 
-/// 读 GPU 利用率（AMD gpu_busy_percent）。
+#[cfg(not(target_os = "windows"))]
 fn read_gpu_util() -> String {
     for card in 0..8 {
         let p = format!("/sys/class/drm/card{}/device/gpu_busy_percent", card);
@@ -68,11 +79,57 @@ fn read_gpu_util() -> String {
     "-".to_string()
 }
 
-/// 获取所有进程命令行（用于运行状态指纹匹配）。
+#[cfg(not(target_os = "windows"))]
 pub fn all_processes() -> String {
-    Command::new("ps")
-        .args(["-eo", "args="])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default()
+    run_stdout("ps", &["-eo", "args="])
+}
+
+// ============ Windows：NVIDIA nvidia-smi ============
+#[cfg(target_os = "windows")]
+fn read_vram() -> String {
+    // nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits
+    let out = run_stdout(
+        "nvidia-smi",
+        &["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+    );
+    if let Some(line) = out.lines().next() {
+        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if parts.len() >= 2 {
+            if let (Ok(used), Ok(total)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                // nvidia-smi 单位是 MiB
+                return format!("{:.1} / {:.1} GB", used / 1024.0, total / 1024.0);
+            }
+        }
+    }
+    "?".to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn read_temp() -> String {
+    let out = run_stdout(
+        "nvidia-smi",
+        &["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
+    );
+    if let Some(t) = out.lines().next().and_then(|l| l.trim().parse::<f64>().ok()) {
+        return format!("{:.0}°C", t);
+    }
+    "-".to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn read_gpu_util() -> String {
+    let out = run_stdout(
+        "nvidia-smi",
+        &["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+    );
+    if let Some(u) = out.lines().next().and_then(|l| l.trim().parse::<f64>().ok()) {
+        return format!("{:.0}%", u);
+    }
+    "-".to_string()
+}
+
+#[cfg(target_os = "windows")]
+pub fn all_processes() -> String {
+    // tasklist 列出进程名，wmic 或 powershell 拿命令行更全
+    run_stdout("tasklist", &["/FO", "CSV"])
 }

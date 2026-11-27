@@ -434,6 +434,8 @@ impl eframe::App for App {
                             if let Err(e) = std::fs::copy(&src, &dst) {
                                 self.message = format!("导入失败：{}", e);
                             } else {
+                                // Linux 设可执行权限，Windows 无需
+                                #[cfg(not(target_os = "windows"))]
                                 let _ = std::fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755));
                                 self.message = format!("已导入 {}", name);
                                 self.refresh();
@@ -531,7 +533,7 @@ impl eframe::App for App {
                         if s.running && ui.add_sized([110.0, 40.0], egui::Button::new("打开网页")).clicked() {
                             let chat = script::chat_html_path();
                             let url = format!("file://{}?port={}", chat.display(), s.port);
-                            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                            open_in_browser(&url);
                         }
                     } else {
                         if ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
@@ -631,28 +633,63 @@ fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32
     });
 }
 
-/// 用 zenity/kdialog 弹文件选择器，返回选中的 .sh 文件路径。
+/// 用系统文件选择器选脚本文件（Linux: kdialog/zenity，Windows: PowerShell）。
 fn pick_sh_file() -> Option<std::path::PathBuf> {
     use std::process::Command;
-    // 优先 kdialog（KDE 环境），其次 zenity
-    let (prog, args): (&str, &[&str]) = if Command::new("kdialog").arg("--version").output().is_ok() {
-        ("kdialog", &["--getopenfilename", ".", "*.sh *.bash"])
-    } else {
-        ("zenity", &["--file-selection", "--file-filter=Shell 脚本 | *.sh"])
-    };
-    let out = Command::new(prog).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
+
+    #[cfg(target_os = "windows")]
+    {
+        // Windows: 用 PowerShell 的 OpenFileDialog
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Filter = "脚本文件 (*.bat;*.sh)|*.bat;*.sh|所有文件|*.*"
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#;
+        let out = Command::new("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        return if p.exists() { Some(p) } else { None };
     }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        return None;
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (prog, args): (&str, &[&str]) = if Command::new("kdialog").arg("--version").output().is_ok() {
+            ("kdialog", &["--getopenfilename", ".", "*.sh *.bash"])
+        } else {
+            ("zenity", &["--file-selection", "--file-filter=Shell 脚本 | *.sh"])
+        };
+        let out = Command::new(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
     }
-    let p = std::path::PathBuf::from(path);
-    if p.exists() {
-        Some(p)
-    } else {
-        None
+}
+
+/// 用系统默认浏览器打开 URL。
+pub fn open_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
 

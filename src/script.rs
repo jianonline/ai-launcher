@@ -6,6 +6,20 @@ use std::process::Command;
 /// 脚本目录（相对可执行文件所在目录）
 pub const SCRIPTS_DIR: &str = "scripts";
 
+/// 当前平台脚本扩展名：Linux = sh，Windows = bat。
+pub fn script_ext() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "bat"
+    } else {
+        "sh"
+    }
+}
+
+/// 是否为 Windows。
+pub fn is_windows() -> bool {
+    cfg!(target_os = "windows")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ScriptKind {
     Llama,
@@ -62,14 +76,19 @@ impl ModelScript {
     }
     /// 日志文件路径（llama/sd 组写入 ~/.cache/ai-launcher/，saya 组在 saya-launcher）。
     pub fn log_path(&self) -> PathBuf {
+        #[cfg(target_os = "windows")]
+        let home = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        #[cfg(not(target_os = "windows"))]
         let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+
         let dir = if self.kind == ScriptKind::Sd && self.name.contains("Saya") {
-            format!("{}/.cache/saya-launcher", home)
+            format!("{}/ai-launcher/saya-launcher", home)
         } else {
-            format!("{}/.cache/ai-launcher", home)
+            format!("{}/ai-launcher", home)
         };
         let fname = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
-        PathBuf::from(dir).join(format!("{}.log", fname.trim_end_matches(".sh")))
+        let ext = format!(".{}", script_ext());
+        PathBuf::from(dir).join(format!("{}.log", fname.trim_end_matches(&ext)))
     }
 }
 
@@ -84,7 +103,7 @@ pub fn scan_scripts() -> Vec<ModelScript> {
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.extension().map(|e| e == "sh").unwrap_or(false))
+        .filter(|p| p.extension().map(|e| e == script_ext()).unwrap_or(false))
         .collect();
     paths.sort();
 
@@ -92,7 +111,7 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        // 只处理 NN-xxx.sh 格式（两位数字开头）
+        // 只处理 NN-xxx.sh / NN-xxx.bat 格式（两位数字开头）
         let num: String = name.chars().take(2).collect();
         if num.len() != 2 || !num.chars().all(|c| c.is_ascii_digit()) {
             continue;
@@ -106,7 +125,10 @@ pub fn scan_scripts() -> Vec<ModelScript> {
             .as_deref()
             .map(ScriptKind::from_str)
             .unwrap_or(ScriptKind::Llama);
-        let label = parse_meta(&content, "@name").unwrap_or_else(|| name[3..].trim_end_matches(".sh").to_string());
+        let label = parse_meta(&content, "@name").unwrap_or_else(|| {
+            let ext = format!(".{}", script_ext());
+            name[3..].trim_end_matches(&ext).to_string()
+        });
         let port = parse_port(&content).unwrap_or_else(|| "8080".to_string());
         let model_files = extract_model_files(&content);
         out.push(ModelScript {
@@ -174,22 +196,47 @@ fn parse_port(content: &str) -> Option<String> {
             return Some(p);
         }
     }
-    // 找 PORT=xxx
+    // 找 PORT=xxx（兼容 .sh 的 PORT=8080 和 .bat 的 set "PORT=8081"）
+    if let Some(v) = extract_var(content, "PORT") {
+        // 处理 ${SAYA_PORT:-8081} 这种
+        if v.contains(":-") {
+            if let Some(start) = v.rfind(":-") {
+                let num = v[start + 2..].trim_matches('}');
+                if num.chars().all(|c| c.is_ascii_digit()) {
+                    return Some(num.to_string());
+                }
+            }
+        } else if v.chars().all(|c| c.is_ascii_digit()) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// 提取变量值，兼容两种格式：
+///   .sh:  `VAR=value` 或 `VAR="value"`
+///   .bat: `set "VAR=value"` 或 `set VAR=value`
+fn extract_var(content: &str, var: &str) -> Option<String> {
     for line in content.lines() {
         let line = line.trim();
-        if line.starts_with("PORT=") {
-            let v = line.trim_start_matches("PORT=").trim();
-            // 去掉引号
-            let v = v.trim_matches('"').trim_matches('\'');
-            // 处理 ${SAYA_PORT:-8081} 这种
-            if v.contains(":-") {
-                if let Some(start) = v.rfind(":-") {
-                    let num = v[start + 2..].trim_matches('}');
-                    if num.chars().all(|c| c.is_ascii_digit()) {
-                        return Some(num.to_string());
-                    }
+        // .bat: set "VAR=value" / set VAR=value
+        if line.starts_with("set ") || line.starts_with("SET ") {
+            let rest = line[4..].trim();
+            let rest = rest.trim_start_matches('"');
+            if let Some(stripped) = rest.strip_prefix(var) {
+                let after = stripped.trim_start();
+                if after.starts_with('=') {
+                    let v = after[1..].trim();
+                    let v = v.trim_matches('"').trim_matches('\'');
+                    return Some(v.to_string());
                 }
-            } else if v.chars().all(|c| c.is_ascii_digit()) {
+            }
+        }
+        // .sh: VAR=value
+        if line.starts_with(var) {
+            let rest = &line[var.len()..];
+            if rest.starts_with('=') {
+                let v = rest[1..].trim().trim_matches('"').trim_matches('\'');
                 return Some(v.to_string());
             }
         }
@@ -199,15 +246,11 @@ fn parse_port(content: &str) -> Option<String> {
 
 fn extract_model_files(content: &str) -> Vec<String> {
     let mut files = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        for key in ["MODEL=", "MMPROJ=", "MTP=", "DIFFUSION=", "LLM=", "VAE=", "LORA_FILE="] {
-            if line.starts_with(key) {
-                let v = line.trim_start_matches(key).trim().trim_matches('"').trim_matches('\'');
-                if let Some(name) = Path::new(v).file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".gguf") || name.ends_with(".safetensors") || name.ends_with(".bin") {
-                        files.push(name.to_string());
-                    }
+    for key in ["MODEL", "MMPROJ", "MTP", "DIFFUSION", "LLM", "VAE", "LORA_FILE"] {
+        if let Some(v) = extract_var(content, key) {
+            if let Some(name) = Path::new(&v).file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".gguf") || name.ends_with(".safetensors") || name.ends_with(".bin") {
+                    files.push(name.to_string());
                 }
             }
         }
@@ -242,15 +285,28 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
 }
 
 fn port_listening(port: &str) -> bool {
-    let out = Command::new("ss")
-        .args(["-ltn"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    out.contains(&format!(":{} ", port))
+    #[cfg(target_os = "windows")]
+    {
+        // Windows: netstat -ano
+        let out = Command::new("netstat")
+            .args(["-ano"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        out.lines().any(|l| l.contains(&format!(":{}", port)) && l.contains("LISTENING"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let out = Command::new("ss")
+            .args(["-ltn"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        out.contains(&format!(":{} ", port))
+    }
 }
 
-/// 启动脚本：先停掉其他正在运行的（互斥），然后 setsid 后台启动。
+/// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
 pub fn start_script(s: &ModelScript, all: &[ModelScript]) -> String {
     // 停掉其他正在运行的
     let mut stopped = Vec::new();
@@ -260,16 +316,29 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript]) -> String {
             stopped.push(other.num.clone());
         }
     }
-    // 用 setsid 脱离进程组，stdin 重定向到 /dev/null，避免 GUI 退出时连带杀死模型，
-    // 也避免 llama-server 读到关闭的 stdin 而退出。
-    let out = Command::new("setsid")
-        .arg("bash")
-        .arg(&s.path)
-        .env("AI_IN_TERMINAL", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+
+    #[cfg(target_os = "windows")]
+    let out = {
+        // Windows: cmd /c start 打开新窗口运行 .bat
+        Command::new("cmd")
+            .args(["/c", "start", "", "/min"])
+            .arg(&s.path)
+            .spawn()
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let out = {
+        // Linux: setsid bash 脱离进程组，stdin 重定向 null
+        Command::new("setsid")
+            .arg("bash")
+            .arg(&s.path)
+            .env("AI_IN_TERMINAL", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+
     match out {
         Ok(_) => {
             if stopped.is_empty() {
@@ -282,32 +351,49 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript]) -> String {
     }
 }
 
-/// 停止脚本。
+/// 停止脚本（按平台）。
 pub fn stop_script(s: &ModelScript) -> String {
-    let out = Command::new("bash")
-        .arg(&s.path)
-        .arg("--stop")
-        .output();
-    match out {
-        Ok(o) if o.status.success() => format!("已停止 {} 号", s.num),
-        _ => {
-            // 兜底：直接 pkill
-            match s.kind {
-                ScriptKind::Strata => {
-                    let _ = Command::new("pkill").args(["-f", "strata-host"]).output();
+    #[cfg(target_os = "windows")]
+    {
+        // Windows: taskkill 按进程名杀 llama-server.exe
+        let exe = match s.kind {
+            ScriptKind::Strata => "strata",
+            ScriptKind::Sd | ScriptKind::Diffusers => "sd-server",
+            ScriptKind::Llama => "llama-server",
+        };
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", &format!("{}.exe", exe)])
+            .output();
+        format!("已停止 {} 号", s.num)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let out = Command::new("bash")
+            .arg(&s.path)
+            .arg("--stop")
+            .output();
+        match out {
+            Ok(o) if o.status.success() => format!("已停止 {} 号", s.num),
+            _ => {
+                // 兜底：直接 pkill
+                match s.kind {
+                    ScriptKind::Strata => {
+                        let _ = Command::new("pkill").args(["-f", "strata-host"]).output();
+                    }
+                    ScriptKind::Sd | ScriptKind::Diffusers => {
+                        let _ = Command::new("pkill").args(["-f", "sd-server"]).output();
+                        let _ = Command::new("pkill").args(["-f", "_saya-proxy.py"]).output();
+                        let _ = Command::new("pkill").args(["-f", "serve_saya.py"]).output();
+                    }
+                    ScriptKind::Llama => {
+                        let _ = Command::new("pkill")
+                            .args(["-f", &format!("llama-server .*--port {}", s.port)])
+                            .output();
+                    }
                 }
-                ScriptKind::Sd | ScriptKind::Diffusers => {
-                    let _ = Command::new("pkill").args(["-f", "sd-server"]).output();
-                    let _ = Command::new("pkill").args(["-f", "_saya-proxy.py"]).output();
-                    let _ = Command::new("pkill").args(["-f", "serve_saya.py"]).output();
-                }
-                ScriptKind::Llama => {
-                    let _ = Command::new("pkill")
-                        .args(["-f", &format!("llama-server .*--port {}", s.port)])
-                        .output();
-                }
+                format!("已停止 {} 号", s.num)
             }
-            format!("已停止 {} 号", s.num)
         }
     }
 }
@@ -596,17 +682,14 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
 
 /// 从脚本内容提取模型文件的完整路径（展开 $HOME）。
 pub fn extract_model_path(content: &str) -> Option<String> {
-    for line in content.lines() {
-        let line = line.trim();
-        if line.starts_with("MODEL=") {
-            let v = line.trim_start_matches("MODEL=").trim().trim_matches('"').trim_matches('\'');
-            // 展开 $HOME
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-            let v = v.replace("$HOME", &home).replace("${HOME}", &home);
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
+    let v = extract_var(content, "MODEL")?;
+    // 展开 $HOME / %USERPROFILE%
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let v = v.replace("$HOME", &home).replace("${HOME}", &home);
+    if !v.is_empty() {
+        return Some(v);
     }
     None
 }
@@ -626,9 +709,20 @@ pub fn bench_optimize(s: &ModelScript) -> Option<Vec<BenchPoint>> {
     let content = s.read_content();
     let model = extract_model_path(&content)?;
 
+    // llama-bench 路径：优先从脚本的 LLAMA_DIR 提取，否则用默认路径
     let llama_bin = {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-        format!("{}/llama.cpp/build-v100/bin/llama-bench", home)
+        if let Some(dir) = extract_var(&content, "LLAMA_DIR") {
+            let exe = if is_windows() { "llama-bench.exe" } else { "llama-bench" };
+            format!("{}/{}", dir.trim_end_matches(['/', '\\']), exe)
+        } else {
+            #[cfg(target_os = "windows")]
+            { "llama-bench.exe".to_string() }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+                format!("{}/llama.cpp/build-v100/bin/llama-bench", home)
+            }
+        }
     };
 
     // 测试矩阵：ngl 99（全 GPU）配 fa on/off，ngl 0（纯 CPU）对照
@@ -645,17 +739,18 @@ pub fn bench_optimize(s: &ModelScript) -> Option<Vec<BenchPoint>> {
         } else {
             format!("CPU(ngl0) fa={}", fa)
         };
-        let out = Command::new(&llama_bin)
-            .arg("-m").arg(&model)
+        let mut cmd = Command::new(&llama_bin);
+        cmd.arg("-m").arg(&model)
             .arg("-ngl").arg(ngl.to_string())
             .arg("-fa").arg(fa)
             .arg("-n").arg("128")
             .arg("-p").arg("256")
             .arg("-r").arg("1")
-            .arg("--no-warmup")
-            .env("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
-            .output()
-            .ok()?;
+            .arg("--no-warmup");
+        // AMD ROCm 需要指定 GFX 版本（仅 Linux AMD）
+        #[cfg(not(target_os = "windows"))]
+        cmd.env("HSA_OVERRIDE_GFX_VERSION", "10.3.0");
+        let out = cmd.output().ok()?;
 
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let tps = parse_bench_tg(&stdout);
