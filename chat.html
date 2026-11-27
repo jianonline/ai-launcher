@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>模型对话</title>
+<style>
+:root { --bg:#1a1b1e; --panel:#232427; --border:#33353a; --text:#e8e8ea; --muted:#9a9ba3; --accent:#5b8cff; }
+* { box-sizing:border-box; margin:0; padding:0; }
+body { background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; height:100vh; display:flex; flex-direction:column; }
+header { padding:12px 16px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:12px; background:var(--panel); }
+header .t { font-size:15px; font-weight:600; }
+header .st { color:var(--muted); font-size:12px; }
+.spacer { flex:1; }
+#status { font-size:12px; color:var(--muted); }
+#chat { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:12px; }
+.msg { max-width:80%; padding:10px 14px; border-radius:12px; line-height:1.6; white-space:pre-wrap; word-break:break-word; }
+.msg.user { align-self:flex-end; background:var(--accent); color:#fff; }
+.msg.ai { align-self:flex-start; background:var(--panel); border:1px solid var(--border); }
+#inputbar { padding:12px 16px; border-top:1px solid var(--border); display:flex; gap:8px; background:var(--panel); }
+#input { flex:1; background:var(--panel); border:1px solid var(--border); color:var(--text); padding:10px 14px; border-radius:8px; font-size:14px; resize:none; }
+#send { background:var(--accent); color:#fff; border:none; padding:10px 20px; border-radius:8px; cursor:pointer; font-size:14px; }
+#send:disabled { opacity:.5; cursor:not-allowed; }
+</style>
+</head>
+<body>
+<header>
+  <span class="t">模型对话</span>
+  <span class="st" id="model">加载中…</span>
+  <span class="spacer"></span>
+  <span id="status">未连接</span>
+</header>
+<div id="chat"></div>
+<div id="inputbar">
+  <textarea id="input" rows="2" placeholder="输入消息，Ctrl+Enter 发送"></textarea>
+  <button id="send" onclick="send()">发送</button>
+</div>
+<script>
+const PORT = new URLSearchParams(location.search).get('port') || '8080';
+const API = `http://127.0.0.1:${PORT}/v1/chat/completions`;
+
+async function checkHealth() {
+  try {
+    const r = await fetch(`http://127.0.0.1:${PORT}/v1/models`);
+    if (r.ok) {
+      const d = await r.json();
+      document.getElementById('status').textContent = '已连接';
+      document.getElementById('status').style.color = '#4cc38a';
+      if (d.data && d.data[0]) {
+        document.getElementById('model').textContent = d.data[0].id;
+      }
+    }
+  } catch (e) {
+    document.getElementById('status').textContent = '未连接';
+  }
+}
+
+function addMsg(role, text) {
+  const chat = document.getElementById('chat');
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.textContent = text;
+  chat.appendChild(div);
+  chat.scrollTop = chat.scrollHeight;
+  return div;
+}
+
+async function send() {
+  const input = document.getElementById('input');
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = '';
+  addMsg('user', text);
+  const ai = addMsg('ai', '思考中…');
+  const sendBtn = document.getElementById('send');
+  sendBtn.disabled = true;
+
+  try {
+    const r = await fetch(API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: text }],
+        temperature: 0.7,
+      })
+    });
+    const d = await r.json();
+    const msg = d.choices && d.choices[0] && d.choices[0].message;
+    const reply = msg
+      ? (msg.content || msg.reasoning_content || JSON.stringify(d))
+      : JSON.stringify(d);
+    ai.textContent = reply;
+  } catch (e) {
+    ai.textContent = '请求失败：' + e;
+  } finally {
+    sendBtn.disabled = false;
+    ai.scrollIntoView();
+  }
+}
+
+document.getElementById('input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.ctrlKey) send();
+});
+
+checkHealth();
+setInterval(checkHealth, 5000);
+</script>
+</body>
+</html>

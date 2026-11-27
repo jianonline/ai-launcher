@@ -123,8 +123,14 @@ pub fn scan_scripts() -> Vec<ModelScript> {
     out
 }
 
-pub fn scripts_dir() -> PathBuf {
-    // 1. 环境变量优先（可手动指定）
+/// 聊天网页文件路径（项目根目录下的 chat.html）。
+pub fn chat_html_path() -> PathBuf {
+    let dir = scripts_dir();
+    // scripts_dir 返回 .../scripts，聊天页在上级目录
+    dir.parent().map(|p| p.join("chat.html")).unwrap_or_else(|| PathBuf::from("chat.html"))
+}
+
+pub fn scripts_dir() -> PathBuf {    // 1. 环境变量优先（可手动指定）
     if let Ok(dir) = std::env::var("AI_SCRIPTS_DIR") {
         let p = PathBuf::from(dir);
         if p.is_dir() {
@@ -354,23 +360,53 @@ pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
 }
 
 /// 从日志里提取速度信息（预填/解码速度，llama.cpp 的 print_timing 行）。
+/// 返回形如「预填 460 t/s · 解码 24 t/s」的字符串。
 pub fn extract_speed(log: &str) -> String {
-    let mut result = String::new();
+    let mut prompt = String::new(); // 预填速度
+    let mut eval = String::new();   // 解码速度
+
     for line in log.lines() {
-        let line = line.trim();
-        // llama.cpp: print_timing: ... n_gen=N, tg=X t/s
-        if line.contains("t/s") {
-            if let Some(idx) = line.find("t/s") {
-                // 截取包含 t/s 的片段
-                let start = line[..idx].rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
-                let seg = line[start..].to_string();
-                if !seg.is_empty() && seg.contains("t/s") {
-                    result = seg;
+        if !line.contains("t/s") {
+            continue;
+        }
+        // print_timing 行：找 "(NN.NN t/s)" 或 "NN.NN t/s"
+        // 判断是 prompt eval 还是 eval
+        let is_prompt = line.contains("prompt eval");
+        let is_eval = line.contains("eval time") && !line.contains("prompt eval");
+        // 提取 t/s 前的数字
+        if let Some(idx) = line.find("t/s") {
+            // 往前找数字
+            let prefix = &line[..idx];
+            let mut num = String::new();
+            for ch in prefix.chars().rev() {
+                if ch.is_ascii_digit() || ch == '.' || ch == ',' {
+                    num.push(ch);
+                } else if !num.is_empty() {
+                    break;
+                }
+            }
+            let num: String = num.chars().rev().collect();
+            if !num.is_empty() {
+                let speed = format!("{} t/s", num);
+                if is_prompt && prompt.is_empty() {
+                    prompt = speed.clone();
+                } else if is_eval && eval.is_empty() {
+                    eval = speed.clone();
+                } else if prompt.is_empty() {
+                    prompt = speed.clone();
+                } else if eval.is_empty() {
+                    eval = speed.clone();
                 }
             }
         }
     }
-    result
+
+    match (prompt.is_empty(), eval.is_empty()) {
+        (false, false) => format!("预填 {} · 解码 {}", prompt, eval),
+        (false, true) => format!("预填 {}", prompt),
+        (true, false) => format!("解码 {}", eval),
+        (true, true) => String::new(),
+    }
 }
 
 /// 调参参数（对齐 win11 版）。只针对 llama.cpp 组。

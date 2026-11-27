@@ -375,25 +375,42 @@ impl eframe::App for App {
                     status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
                 });
 
+                // 速度/解码数字（放在状态下方，直观显示）
+                if s.running || s.loading {
+                    let speed = script::extract_speed(&self.log_cache);
+                    if !speed.is_empty() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("速度").weak());
+                            ui.label(
+                                egui::RichText::new(&speed)
+                                    .color(egui::Color32::from_rgb(80, 200, 120))
+                                    .size(18.0)
+                                    .strong(),
+                            );
+                        });
+                    }
+                }
+
                 ui.add_space(12.0);
 
-                // 操作按钮
+                // 操作按钮（加大）
                 ui.horizontal(|ui| {
                     if s.running || s.loading {
-                        if ui.button("⏹ 停止").clicked() {
+                        if ui.add_sized([110.0, 40.0], egui::Button::new("⏹ 停止")).clicked() {
                             action = Some(script::stop_script(&s));
                         }
-                        if s.running && ui.button("打开网页").clicked() {
-                            let _ = std::process::Command::new("xdg-open")
-                                .arg(format!("http://127.0.0.1:{}/", s.port))
-                                .spawn();
+                        if s.running && ui.add_sized([110.0, 40.0], egui::Button::new("打开网页")).clicked() {
+                            let chat = script::chat_html_path();
+                            let url = format!("file://{}?port={}", chat.display(), s.port);
+                            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
                         }
                     } else {
-                        if ui.button("▶ 启动").clicked() {
+                        if ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
                             action = Some(script::start_script(&s, &self.scripts));
                         }
                     }
-                    if ui.button("切换到此").clicked() {
+                    if ui.add_sized([110.0, 40.0], egui::Button::new("切换到此")).clicked() {
                         action = Some(script::start_script(&s, &self.scripts));
                     }
                 });
