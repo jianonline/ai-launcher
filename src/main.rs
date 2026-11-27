@@ -41,11 +41,25 @@ struct App {
     last_refresh: std::time::Instant,
     /// 操作反馈消息
     message: String,
+    /// 右侧当前 tab
+    tab: Tab,
+    /// 调参页：正在编辑的脚本内容（None 表示未进入编辑）
+    tune_content: Option<String>,
+    /// 调参页：编辑的脚本编号
+    tune_num: Option<String>,
+    /// 日志缓存
+    log_cache: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Detail,
+    Tune,
+    Log,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // 设置中文字体
         setup_fonts(&cc.egui_ctx);
         let scripts = script::scan_scripts();
         let status = SystemStatus::probe();
@@ -56,23 +70,115 @@ impl App {
             status,
             last_refresh: std::time::Instant::now(),
             message: String::new(),
+            tab: Tab::Detail,
+            tune_content: None,
+            tune_num: None,
+            log_cache: String::new(),
         }
     }
 
     fn refresh(&mut self) {
         self.scripts = script::scan_scripts();
-        // 更新运行状态
         let procs = system::all_processes();
         for s in self.scripts.iter_mut() {
-            s.running = script::is_running(s, &procs);
+            let (running, loading) = script::run_state(s, &procs);
+            s.running = running;
+            s.loading = loading;
         }
         self.status = SystemStatus::probe();
+        // 更新日志缓存
+        if let Some(s) = self.selected_script() {
+            self.log_cache = script::read_log_tail(&s, 30);
+        }
     }
 
     fn selected_script(&self) -> Option<ModelScript> {
         self.selected.as_ref().and_then(|num| {
             self.scripts.iter().find(|s| s.num == *num).cloned()
         })
+    }
+
+    /// 调参页：展示脚本参数并允许编辑保存。
+    fn tune_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+        // 进入编辑时加载脚本内容
+        if self.tune_num.as_deref() != Some(s.num.as_str()) || self.tune_content.is_none() {
+            self.tune_num = Some(s.num.clone());
+            self.tune_content = Some(s.read_content());
+        }
+
+        ui.label(egui::RichText::new("直接编辑脚本参数，保存后下次启动生效").weak());
+        ui.add_space(4.0);
+
+        let mut save = false;
+
+        // 多行文本编辑框（显示脚本内容）
+        let content = self.tune_content.as_deref().unwrap_or("");
+        let mut text = content.to_string();
+        egui::ScrollArea::vertical()
+            .max_height(300.0)
+            .show(ui, |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(18),
+                );
+                // 记录是否在编辑（有焦点）
+                let _ = resp;
+            });
+        self.tune_content = Some(text.clone());
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("💾 保存修改").clicked() {
+                save = true;
+            }
+            if ui.button("还原").clicked() {
+                self.tune_content = Some(s.read_content());
+            }
+        });
+
+        if save {
+            if let Some(c) = &self.tune_content {
+                match s.write_content(c) {
+                    Ok(_) => {
+                        self.message = format!("已保存 {} 号脚本，下次启动生效", s.num);
+                        self.refresh();
+                    }
+                    Err(e) => self.message = format!("保存失败：{}", e),
+                }
+            }
+        }
+    }
+
+    /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
+    fn log_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+        if s.running || s.loading {
+            // 从日志提取速度
+            let speed = script::extract_speed(&self.log_cache);
+            if !speed.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("最新速度：{}", speed))
+                        .color(egui::Color32::from_rgb(80, 200, 120))
+                        .strong(),
+                );
+                ui.separator();
+            }
+            let log = if self.log_cache.is_empty() {
+                "（日志为空，模型可能还在初始化）".to_string()
+            } else {
+                self.log_cache.clone()
+            };
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    ui.monospace(log);
+                });
+        } else {
+            ui.centered_and_justified(|ui| {
+                ui.label(egui::RichText::new("模型未运行，没有日志").weak());
+            });
+        }
     }
 }
 
@@ -122,11 +228,12 @@ impl eframe::App for App {
                             }
                         }
                         let is_sel = self.selected.as_deref() == Some(s.num.as_str());
-                        let dot = if s.running { "●" } else { "○" };
-                        let color = if s.running {
-                            egui::Color32::from_rgb(70, 200, 120)
+                        let (dot, color) = if s.running {
+                            ("●", egui::Color32::from_rgb(70, 200, 120))
+                        } else if s.loading {
+                            ("◐", egui::Color32::from_rgb(230, 180, 60))
                         } else {
-                            egui::Color32::from_rgb(150, 150, 150)
+                            ("○", egui::Color32::from_rgb(150, 150, 150))
                         };
                         let text = format!(
                             "{}  {}  {}   :{}",
@@ -159,11 +266,12 @@ impl eframe::App for App {
 
                 // 状态卡片
                 ui.horizontal(|ui| {
-                    let state = if s.running { "运行中" } else { "已停止" };
-                    let sc = if s.running {
-                        egui::Color32::from_rgb(70, 200, 120)
+                    let (state, sc) = if s.running {
+                        ("运行中", egui::Color32::from_rgb(70, 200, 120))
+                    } else if s.loading {
+                        ("加载中…", egui::Color32::from_rgb(230, 180, 60))
                     } else {
-                        egui::Color32::from_rgb(150, 150, 150)
+                        ("已停止", egui::Color32::from_rgb(150, 150, 150))
                     };
                     status_card(ui, "状态", state, sc);
                     status_card(ui, "端口", &format!(":{}", s.port), egui::Color32::WHITE);
@@ -176,11 +284,11 @@ impl eframe::App for App {
 
                 // 操作按钮
                 ui.horizontal(|ui| {
-                    if s.running {
+                    if s.running || s.loading {
                         if ui.button("⏹ 停止").clicked() {
                             action = Some(script::stop_script(&s));
                         }
-                        if ui.button("打开网页").clicked() {
+                        if s.running && ui.button("打开网页").clicked() {
                             let _ = std::process::Command::new("xdg-open")
                                 .arg(format!("http://127.0.0.1:{}/", s.port))
                                 .spawn();
@@ -195,53 +303,71 @@ impl eframe::App for App {
                     }
                 });
 
-                ui.add_space(12.0);
+                ui.add_space(8.0);
+
+                // Tab 切换
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.tab, Tab::Detail, "详情");
+                    ui.selectable_value(&mut self.tab, Tab::Tune, "调参");
+                    ui.selectable_value(&mut self.tab, Tab::Log, "日志/速度");
+                });
                 ui.separator();
 
-                // 详情
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (k, v) in s.details() {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(k).weak());
-                            ui.monospace(v);
+                match self.tab {
+                    Tab::Detail => {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for (k, v) in s.details() {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(k).weak());
+                                    ui.monospace(v);
+                                });
+                            }
+                            if !s.model_files.is_empty() {
+                                ui.separator();
+                                ui.label(egui::RichText::new("模型文件").weak());
+                                for m in &s.model_files {
+                                    ui.monospace(m);
+                                }
+                            }
                         });
                     }
-                    if !s.model_files.is_empty() {
-                        ui.separator();
-                        ui.label(egui::RichText::new("模型文件").weak());
-                        for m in &s.model_files {
-                            ui.monospace(m);
-                        }
+                    Tab::Tune => {
+                        self.tune_tab(ui, &s);
                     }
-                });
+                    Tab::Log => {
+                        self.log_tab(ui, &s);
+                    }
+                }
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(egui::RichText::new("从左侧选择一个模型").weak());
                 });
             }
 
-            // 底部：一键组合按钮
-            ui.add_space(8.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("一键组合").weak());
-                if ui.button("聊天+自拍").clicked() {
-                    action = Some(script::combo("all"));
-                }
-                if ui.button("只聊天").clicked() {
-                    action = Some(script::combo("chat"));
-                }
-                if ui.button("只自拍").clicked() {
-                    action = Some(script::combo("draw"));
-                }
-                if ui.button("全部停止").clicked() {
-                    action = Some(script::combo("stop"));
-                }
-            });
-
             if let Some(msg) = action {
                 self.message = msg;
             }
+        });
+
+        // 底部：一键组合按钮
+        egui::TopBottomPanel::bottom("combo").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("一键组合").weak());
+                if ui.button("聊天+自拍").clicked() {
+                    self.message = script::combo("all");
+                }
+                if ui.button("只聊天").clicked() {
+                    self.message = script::combo("chat");
+                }
+                if ui.button("只自拍").clicked() {
+                    self.message = script::combo("draw");
+                }
+                if ui.button("全部停止").clicked() {
+                    self.message = script::combo("stop");
+                }
+            });
+            ui.add_space(4.0);
         });
     }
 }

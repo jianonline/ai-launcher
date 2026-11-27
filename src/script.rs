@@ -41,6 +41,7 @@ pub struct ModelScript {
     pub port: String,
     pub path: PathBuf,
     pub running: bool,
+    pub loading: bool,
     pub model_files: Vec<String>,
 }
 
@@ -50,6 +51,25 @@ impl ModelScript {
         v.push(("脚本".to_string(), self.path.display().to_string()));
         v.push(("编号".to_string(), self.num.clone()));
         v
+    }
+    /// 读取脚本全文（供调参页展示/编辑）。
+    pub fn read_content(&self) -> String {
+        std::fs::read_to_string(&self.path).unwrap_or_default()
+    }
+    /// 写入脚本内容。
+    pub fn write_content(&self, content: &str) -> std::io::Result<()> {
+        std::fs::write(&self.path, content)
+    }
+    /// 日志文件路径（llama/sd 组写入 ~/.cache/ai-launcher/，saya 组在 saya-launcher）。
+    pub fn log_path(&self) -> PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+        let dir = if self.kind == ScriptKind::Sd && self.name.contains("Saya") {
+            format!("{}/.cache/saya-launcher", home)
+        } else {
+            format!("{}/.cache/ai-launcher", home)
+        };
+        let fname = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
+        PathBuf::from(dir).join(format!("{}.log", fname.trim_end_matches(".sh")))
     }
 }
 
@@ -96,6 +116,7 @@ pub fn scan_scripts() -> Vec<ModelScript> {
             port,
             path,
             running: false,
+            loading: false,
             model_files,
         });
     }
@@ -188,20 +209,29 @@ fn extract_model_files(content: &str) -> Vec<String> {
     files
 }
 
-/// 判断脚本是否在运行：端口监听 + 模型文件指纹。
-pub fn is_running(s: &ModelScript, procs: &str) -> bool {
-    if !port_listening(&s.port) {
-        return false;
-    }
-    if !s.model_files.is_empty() {
-        return s.model_files.iter().all(|f| procs.contains(f.as_str()));
-    }
-    // 无模型文件时按类型判断
-    match s.kind {
-        ScriptKind::Strata => procs.contains("strata"),
-        ScriptKind::Sd => procs.contains("sd-server") || procs.contains("_saya-proxy"),
-        ScriptKind::Diffusers => procs.contains("serve_saya.py"),
-        ScriptKind::Llama => procs.contains("llama-server"),
+/// 判断脚本运行状态：返回 (running, loading)。
+/// running = 端口已监听且模型指纹命中；loading = 进程在跑但端口还没就绪。
+pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
+    let listening = port_listening(&s.port);
+    // 进程指纹：是否有对应引擎进程在跑
+    let engine_alive = if !s.model_files.is_empty() {
+        s.model_files.iter().all(|f| procs.contains(f.as_str()))
+    } else {
+        match s.kind {
+            ScriptKind::Strata => procs.contains("strata"),
+            ScriptKind::Sd => procs.contains("sd-server") || procs.contains("_saya-proxy"),
+            ScriptKind::Diffusers => procs.contains("serve_saya.py"),
+            ScriptKind::Llama => procs.contains("llama-server"),
+        }
+    };
+
+    if listening && engine_alive {
+        (true, false)
+    } else if engine_alive {
+        // 引擎在跑但端口还没监听 → 加载中
+        (false, true)
+    } else {
+        (false, false)
     }
 }
 
@@ -214,7 +244,7 @@ fn port_listening(port: &str) -> bool {
     out.contains(&format!(":{} ", port))
 }
 
-/// 启动脚本：先停掉其他正在运行的（互斥）。
+/// 启动脚本：先停掉其他正在运行的（互斥），然后 setsid 后台启动。
 pub fn start_script(s: &ModelScript, all: &[ModelScript]) -> String {
     // 停掉其他正在运行的
     let mut stopped = Vec::new();
@@ -224,16 +254,22 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript]) -> String {
             stopped.push(other.num.clone());
         }
     }
-    let out = Command::new("bash")
+    // 用 setsid 脱离进程组，stdin 重定向到 /dev/null，避免 GUI 退出时连带杀死模型，
+    // 也避免 llama-server 读到关闭的 stdin 而退出。
+    let out = Command::new("setsid")
+        .arg("bash")
         .arg(&s.path)
         .env("AI_IN_TERMINAL", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn();
     match out {
         Ok(_) => {
             if stopped.is_empty() {
-                format!("已启动 {} 号", s.num)
+                format!("已启动 {} 号（加载中，稍后自动显示运行状态）", s.num)
             } else {
-                format!("已启动 {} 号（停掉 {}）", s.num, stopped.join(","))
+                format!("已启动 {} 号（停掉 {}，加载中）", s.num, stopped.join(","))
             }
         }
         Err(e) => format!("启动失败：{}", e),
@@ -302,6 +338,39 @@ pub fn combo(mode: &str) -> String {
         Ok(_o) => format!("一键组合 {} 完成", mode),
         Err(e) => format!("失败：{}", e),
     }
+}
+
+/// 读取日志尾部（供右下角速度/日志显示）。
+pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
+    let path = s.log_path();
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+    // 取最后 N 行
+    let all: Vec<&str> = content.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..].join("\n")
+}
+
+/// 从日志里提取速度信息（预填/解码速度，llama.cpp 的 print_timing 行）。
+pub fn extract_speed(log: &str) -> String {
+    let mut result = String::new();
+    for line in log.lines() {
+        let line = line.trim();
+        // llama.cpp: print_timing: ... n_gen=N, tg=X t/s
+        if line.contains("t/s") {
+            if let Some(idx) = line.find("t/s") {
+                // 截取包含 t/s 的片段
+                let start = line[..idx].rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+                let seg = line[start..].to_string();
+                if !seg.is_empty() && seg.contains("t/s") {
+                    result = seg;
+                }
+            }
+        }
+    }
+    result
 }
 
 #[cfg(test)]
