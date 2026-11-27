@@ -88,7 +88,7 @@ impl App {
         self.status = SystemStatus::probe();
         // 更新日志缓存
         if let Some(s) = self.selected_script() {
-            self.log_cache = script::read_log_tail(&s, 30);
+            self.log_cache = script::read_log_tail(&s, 80);
         }
     }
 
@@ -205,13 +205,16 @@ impl App {
     fn log_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
         if s.running || s.loading {
             // 从日志提取速度
-            let speed = script::extract_speed(&self.log_cache);
-            if !speed.is_empty() {
-                ui.label(
-                    egui::RichText::new(format!("最新速度：{}", speed))
-                        .color(egui::Color32::from_rgb(80, 200, 120))
-                        .strong(),
-                );
+            let (prompt, eval) = script::extract_speed(&self.log_cache);
+            if !prompt.is_empty() || !eval.is_empty() {
+                let pv = if prompt.is_empty() { "--".to_string() } else { prompt.clone() };
+                let ev = if eval.is_empty() { "--".to_string() } else { eval.clone() };
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("预填").weak());
+                    ui.label(egui::RichText::new(pv).color(egui::Color32::from_rgb(80, 200, 120)).strong());
+                    ui.label(egui::RichText::new("· 解码").weak());
+                    ui.label(egui::RichText::new(ev).color(egui::Color32::from_rgb(80, 200, 120)).strong());
+                });
                 ui.separator();
             }
             let log = if self.log_cache.is_empty() {
@@ -375,21 +378,19 @@ impl eframe::App for App {
                     status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
                 });
 
-                // 速度/解码数字（放在状态下方，直观显示）
+                // 速度/解码数字（放在状态下方，始终显示，直观看到数字）
                 if s.running || s.loading {
-                    let speed = script::extract_speed(&self.log_cache);
-                    if !speed.is_empty() {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("速度").weak());
-                            ui.label(
-                                egui::RichText::new(&speed)
-                                    .color(egui::Color32::from_rgb(80, 200, 120))
-                                    .size(18.0)
-                                    .strong(),
-                            );
-                        });
-                    }
+                    let (prompt, eval) = script::extract_speed(&self.log_cache);
+                    let pv = if prompt.is_empty() { "--" } else { &prompt };
+                    let ev = if eval.is_empty() { "--" } else { &eval };
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        status_card(ui, "预填速度", pv, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, "解码速度", ev, egui::Color32::from_rgb(80, 200, 120));
+                        if prompt.is_empty() && eval.is_empty() {
+                            ui.label(egui::RichText::new("（发送一条消息后显示）").weak());
+                        }
+                    });
                 }
 
                 ui.add_space(12.0);

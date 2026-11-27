@@ -360,53 +360,77 @@ pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
 }
 
 /// 从日志里提取速度信息（预填/解码速度，llama.cpp 的 print_timing 行）。
-/// 返回形如「预填 460 t/s · 解码 24 t/s」的字符串。
-pub fn extract_speed(log: &str) -> String {
+/// 返回 (预填速度, 解码速度)，未推理过则为空字符串。
+/// llama.cpp 格式：`prompt eval time = ... (170.69 tokens per second)` / `eval time = ... (56.25 tokens per second)`。
+pub fn extract_speed(log: &str) -> (String, String) {
     let mut prompt = String::new(); // 预填速度
     let mut eval = String::new();   // 解码速度
 
     for line in log.lines() {
-        if !line.contains("t/s") {
-            continue;
-        }
-        // print_timing 行：找 "(NN.NN t/s)" 或 "NN.NN t/s"
-        // 判断是 prompt eval 还是 eval
+        // 匹配 "tokens per second" 或 "t/s"
         let is_prompt = line.contains("prompt eval");
         let is_eval = line.contains("eval time") && !line.contains("prompt eval");
-        // 提取 t/s 前的数字
-        if let Some(idx) = line.find("t/s") {
-            // 往前找数字
-            let prefix = &line[..idx];
-            let mut num = String::new();
-            for ch in prefix.chars().rev() {
-                if ch.is_ascii_digit() || ch == '.' || ch == ',' {
-                    num.push(ch);
-                } else if !num.is_empty() {
-                    break;
+
+        let speed = if line.contains("tokens per second") {
+            // 找 "NNN.NN tokens per second"，提取 NNN.NN
+            if let Some(idx) = line.find("tokens per second") {
+                let prefix = &line[..idx];
+                let mut num = String::new();
+                for ch in prefix.chars().rev() {
+                    if ch.is_ascii_digit() || ch == '.' {
+                        num.push(ch);
+                    } else if !num.is_empty() {
+                        break;
+                    }
                 }
+                let num: String = num.chars().rev().collect();
+                if num.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} t/s", num))
+                }
+            } else {
+                None
             }
-            let num: String = num.chars().rev().collect();
-            if !num.is_empty() {
-                let speed = format!("{} t/s", num);
-                if is_prompt && prompt.is_empty() {
-                    prompt = speed.clone();
-                } else if is_eval && eval.is_empty() {
-                    eval = speed.clone();
-                } else if prompt.is_empty() {
-                    prompt = speed.clone();
-                } else if eval.is_empty() {
-                    eval = speed.clone();
+        } else if line.contains("t/s") {
+            // 兜底：兼容 "t/s" 格式
+            if let Some(idx) = line.find("t/s") {
+                let prefix = &line[..idx];
+                let mut num = String::new();
+                for ch in prefix.chars().rev() {
+                    if ch.is_ascii_digit() || ch == '.' {
+                        num.push(ch);
+                    } else if !num.is_empty() {
+                        break;
+                    }
                 }
+                let num: String = num.chars().rev().collect();
+                if num.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} t/s", num))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(sp) = speed {
+            if is_prompt && prompt.is_empty() {
+                prompt = sp;
+            } else if is_eval && eval.is_empty() {
+                eval = sp;
+            } else if prompt.is_empty() {
+                prompt = sp;
+            } else if eval.is_empty() {
+                eval = sp;
             }
         }
     }
 
-    match (prompt.is_empty(), eval.is_empty()) {
-        (false, false) => format!("预填 {} · 解码 {}", prompt, eval),
-        (false, true) => format!("预填 {}", prompt),
-        (true, false) => format!("解码 {}", eval),
-        (true, true) => String::new(),
-    }
+    (prompt, eval)
 }
 
 /// 调参参数（对齐 win11 版）。只针对 llama.cpp 组。
@@ -519,6 +543,16 @@ mod tests {
         for s in &scripts {
             println!("  {} [{}] :{}  {}", s.num, s.kind.label(), s.port, s.name);
         }
+    }
+
+    #[test]
+    fn test_extract_speed() {
+        let log = r#"0.06.528.701 I slot print_timing: id 0 | task 0 | prompt eval time = 82.02 ms / 14 tokens ( 5.86 ms per token, 170.69 tokens per second)
+0.06.528.705 I slot print_timing: id 0 | task 0 | eval time = 515.51 ms / 30 tokens ( 17.78 ms per token, 56.25 tokens per second)
+"#;
+        let (prompt, eval) = extract_speed(log);
+        assert_eq!(prompt, "170.69 t/s", "预填速度应为 170.69 t/s，实际: {}", prompt);
+        assert_eq!(eval, "56.25 t/s", "解码速度应为 56.25 t/s，实际: {}", eval);
     }
 
     #[test]
