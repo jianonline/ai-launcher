@@ -461,6 +461,21 @@ impl App {
                 ui.monospace(&cur);
             });
 
+            // llama.cpp 显示版本号（i==0 时）
+            if i == 0 {
+                let ver = if path.is_empty() {
+                    String::new()
+                } else {
+                    script::llama_version(path)
+                };
+                if !ver.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("  版本：").weak());
+                        ui.label(egui::RichText::new(&ver).color(egui::Color32::from_rgb(80, 200, 120)));
+                    });
+                }
+            }
+
             let mut pick = false;
             let mut clear = false;
             ui.horizontal(|ui| {

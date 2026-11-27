@@ -1094,6 +1094,37 @@ pub fn resolve_sd_dir(root: &str) -> String {
     find_exec_dir(root, &format!("sd-server{}", exe_suffix()))
 }
 
+/// 获取 llama.cpp 版本号：运行 llama-server --version 并解析。
+/// 返回版本字符串（如 "1.0.0-dev (build 1, commit b1b770d)"），找不到返回空。
+pub fn llama_version(llama_dir: &str) -> String {
+    let server = std::path::Path::new(llama_dir).join(format!("llama-server{}", exe_suffix()));
+    if !server.exists() {
+        return String::new();
+    }
+    let out = Command::new(&server).arg("--version").output();
+    match out {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout).to_string();
+            parse_llama_version(&text)
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// 从 llama-server --version 输出解析版本号。
+/// 格式：`version: 1.0.0-dev (build 1, commit b1b770d)`
+fn parse_llama_version(out: &str) -> String {
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("version:") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                return v.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 /// 检测模型是否支持视觉：检查同目录是否有 mmproj 文件。
 /// 返回找到的 mmproj 路径（None = 不支持视觉）。
 pub fn find_mmproj(model_path: &str) -> Option<String> {
@@ -1154,6 +1185,12 @@ mod tests {
         assert!(updated.contains("# @port 8088"), "元数据 @port 应改为 8088");
         assert!(updated.contains("PORT=8088"), "PORT 变量应改为 8088");
         assert!(!updated.contains("8080"), "不应残留 8080");
+    }
+
+    #[test]
+    fn test_parse_llama_version() {
+        let out = "version: 1.0.0-dev (build 1, commit b1b770d)\nbuilt with Clang 22.0.0 for Linux x86_64\n";
+        assert_eq!(parse_llama_version(out), "1.0.0-dev (build 1, commit b1b770d)");
     }
 
     #[test]
