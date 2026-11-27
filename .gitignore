@@ -1,0 +1,11 @@
+# 编译产物
+/target/
+
+# 编译好的二进制
+/ai-launcher
+
+# 桌面图标（本机路径相关，不上传）
+*.desktop
+
+# 系统文件
+.DS_Store
