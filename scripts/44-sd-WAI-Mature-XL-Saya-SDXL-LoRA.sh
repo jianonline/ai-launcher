@@ -10,7 +10,7 @@
 # 老版本（sd.cpp / Vulkan fp16）备份在 44-....sh.bak-sdcpp-20261118
 NAME="WAI-Mature-illustrious v3 + Saya LoRA（diffusers）"
 PORT=8081
-WORK=/mnt/raid0/dsh/ai
+WORK=${WORK:-/mnt/raid0/dsh/ai}
 
 for arg in "$@"; do
   case "$arg" in

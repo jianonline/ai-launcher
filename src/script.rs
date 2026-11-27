@@ -306,9 +306,17 @@ fn port_listening(port: &str) -> bool {
     }
 }
 
+/// 启动时用到的可覆盖路径（来自设置页配置）。
+#[derive(Clone, Default)]
+pub struct LaunchPaths {
+    pub llama: String, // llama.cpp bin 目录
+    pub sd: String,    // sd.cpp 目录
+    pub comfy: String, // ComfyUI 工作目录
+}
+
 /// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
-/// `llama_path` 非空时通过 LLAMA 环境变量覆盖脚本默认的 llama.cpp 路径。
-pub fn start_script(s: &ModelScript, all: &[ModelScript], llama_path: &str) -> String {
+/// 通过环境变量覆盖脚本默认路径（llama/sd/comfy）。
+pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -> String {
     // 停掉其他正在运行的
     let mut stopped = Vec::new();
     for other in all {
@@ -323,8 +331,14 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], llama_path: &str) -> S
         // Windows: cmd /c start 打开新窗口运行 .bat
         let mut cmd = Command::new("cmd");
         cmd.args(["/c", "start", "", "/min"]).arg(&s.path);
-        if !llama_path.is_empty() {
-            cmd.env("LLAMA_DIR", llama_path);
+        if !paths.llama.is_empty() {
+            cmd.env("LLAMA_DIR", &paths.llama);
+        }
+        if !paths.sd.is_empty() {
+            cmd.env("SD_DIR", &paths.sd);
+        }
+        if !paths.comfy.is_empty() {
+            cmd.env("WORK_DIR", &paths.comfy);
         }
         cmd.spawn()
     };
@@ -339,8 +353,14 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], llama_path: &str) -> S
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        if !llama_path.is_empty() {
-            cmd.env("LLAMA", llama_path);
+        if !paths.llama.is_empty() {
+            cmd.env("LLAMA", &paths.llama);
+        }
+        if !paths.sd.is_empty() {
+            cmd.env("SD", &paths.sd);
+        }
+        if !paths.comfy.is_empty() {
+            cmd.env("WORK", &paths.comfy);
         }
         cmd.spawn()
     };
@@ -801,9 +821,101 @@ fn parse_bench_tg(md: &str) -> f64 {
     0.0
 }
 
+/// 自动识别根目录：从给定根目录找含目标可执行文件的目录。
+/// 规则：先看根目录本身，再看 bin/ 子目录，再递归查找（最多 2 层）。
+/// 返回找到的目录（含可执行文件），找不到返回原根目录。
+pub fn find_exec_dir(root: &str, exe: &str) -> String {
+    use std::path::Path;
+    let root_path = Path::new(root);
+    if !root_path.is_dir() {
+        return root.to_string();
+    }
+
+    // 1. 根目录本身
+    if root_path.join(exe).exists() {
+        return root.to_string();
+    }
+
+    // 2. 递归查找（最多 2 层深），优先 bin/ 目录
+    let mut found_bin: Option<std::path::PathBuf> = None;
+    let mut found_other: Option<std::path::PathBuf> = None;
+    let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root_path.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 2 {
+            continue;
+        }
+        let ok = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in ok.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if p.join(exe).exists() {
+                let is_bin = p.file_name().map(|n| n == "bin").unwrap_or(false);
+                if is_bin && found_bin.is_none() {
+                    found_bin = Some(p.clone());
+                } else if found_other.is_none() {
+                    found_other = Some(p.clone());
+                }
+            }
+            stack.push((p, depth + 1));
+        }
+    }
+
+    if let Some(p) = found_bin {
+        return p.display().to_string();
+    }
+    if let Some(p) = found_other {
+        return p.display().to_string();
+    }
+
+    // 找不到就返回原根目录（用户自己判断）
+    root.to_string()
+}
+
+/// 平台当前的可执行文件后缀。
+fn exe_suffix() -> &'static str {
+    if is_windows() {
+        ".exe"
+    } else {
+        ""
+    }
+}
+
+/// 找 llama.cpp 目录（自动识别 bin，含 llama-server）。
+pub fn resolve_llama_dir(root: &str) -> String {
+    find_exec_dir(root, &format!("llama-server{}", exe_suffix()))
+}
+
+/// 找 sd.cpp 目录（含 sd-server）。
+pub fn resolve_sd_dir(root: &str) -> String {
+    find_exec_dir(root, &format!("sd-server{}", exe_suffix()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_find_exec_dir() {
+        // 用临时目录模拟：root/build-v100/bin/llama-server
+        let tmp = std::env::temp_dir().join("ai-launcher-test-find");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("build-v100/bin")).unwrap();
+        std::fs::create_dir_all(tmp.join("build/bin")).unwrap();
+        std::fs::write(tmp.join("build-v100/bin/llama-server"), "x").unwrap();
+        std::fs::write(tmp.join("build/bin/llama-server"), "x").unwrap();
+
+        let root = tmp.display().to_string();
+        let found = find_exec_dir(&root, "llama-server");
+        // 应找到某个 bin 目录（含 llama-server）
+        assert!(found.contains("bin"), "应找到 bin 子目录，实际: {}", found);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn test_scan() {

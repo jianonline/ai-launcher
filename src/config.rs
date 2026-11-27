@@ -6,6 +6,10 @@ use std::path::PathBuf;
 pub struct Config {
     /// 用户指定的 llama.cpp bin 目录（空 = 用脚本默认值）
     pub llama_path: String,
+    /// 用户指定的 sd.cpp 目录（空 = 用脚本默认值）
+    pub sd_path: String,
+    /// 用户指定的 ComfyUI 工作目录（空 = 用脚本默认值）
+    pub comfy_path: String,
 }
 
 impl Config {
@@ -22,12 +26,14 @@ impl Config {
         let path = Self::config_path();
         if let Ok(content) = std::fs::read_to_string(&path) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                let llama_path = v
-                    .get("llama_path")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                return Config { llama_path };
+                let get = |k: &str| -> String {
+                    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+                };
+                return Config {
+                    llama_path: get("llama_path"),
+                    sd_path: get("sd_path"),
+                    comfy_path: get("comfy_path"),
+                };
             }
         }
         Config::default()
@@ -41,6 +47,8 @@ impl Config {
         }
         let json = serde_json::json!({
             "llama_path": self.llama_path,
+            "sd_path": self.sd_path,
+            "comfy_path": self.comfy_path,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
     }

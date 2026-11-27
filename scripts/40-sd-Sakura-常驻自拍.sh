@@ -32,7 +32,7 @@
 # 换 WAI 底模：SAYA_BASE=models/diffusers/wai-mature-xl SAYA_TAG="" bash 本脚本
 NAME="Saya 常驻自拍（diffusers / Pony V6 XL + SDXL LoRA）"
 PORT="${SAYA_PORT:-8081}"
-WORK=/mnt/raid0/dsh/ai
+WORK=${WORK:-/mnt/raid0/dsh/ai}
 
 # 面板会传 --plain / --no-browser，忽略即可；--stop 用于面板的停止按钮
 for arg in "$@"; do

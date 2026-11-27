@@ -359,66 +359,99 @@ impl App {
         }
     }
 
-    /// 设置页：指定 llama.cpp 路径等。
+    /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("llama.cpp 路径").strong());
+        ui.label(egui::RichText::new("程序路径").strong());
         ui.label(
-            egui::RichText::new(
-                "双平台 llama.cpp 版本不同，可在此指定要用的版本目录（含 llama-server / llama-bench 的 bin 目录）",
-            )
-            .weak(),
+            egui::RichText::new("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；留空则用脚本默认值").weak(),
         );
         ui.add_space(8.0);
 
-        // 当前路径显示
-        let cur = if self.config.llama_path.is_empty() {
-            "（未指定，用脚本默认值）".to_string()
-        } else {
-            self.config.llama_path.clone()
-        };
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("当前路径：").weak());
-            ui.monospace(&cur);
-        });
+        // 三个路径选择行（llama / sd / comfy）
+        let mut actions: Vec<(usize, bool, bool)> = Vec::new(); // (索引, 选择, 清除)
+        // 0=llama, 1=sd, 2=comfy
+        let mut path_rows: Vec<(String, String, &mut String)> = vec![
+            ("llama.cpp".to_string(), "含 llama-server 的目录".to_string(), &mut self.config.llama_path),
+            ("sd.cpp".to_string(), "含 sd-server 的目录".to_string(), &mut self.config.sd_path),
+            ("ComfyUI".to_string(), "ComfyUI 工作目录".to_string(), &mut self.config.comfy_path),
+        ];
 
-        ui.add_space(8.0);
+        for (i, (_label, _hint, path)) in path_rows.iter_mut().enumerate() {
+            ui.separator();
+            let name = match i {
+                0 => "llama.cpp",
+                1 => "sd.cpp",
+                _ => "ComfyUI",
+            };
+            let hint = match i {
+                0 => "含 llama-server 的目录",
+                1 => "含 sd-server 的目录",
+                _ => "ComfyUI 工作目录",
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(name).strong());
+                ui.label(egui::RichText::new(hint).weak());
+            });
 
-        // 选择文件夹 + 清除
-        let mut do_pick = false;
-        let mut do_clear = false;
-        ui.horizontal(|ui| {
-            if ui.add_sized([140.0, 32.0], egui::Button::new("📁 选择文件夹")).clicked() {
-                do_pick = true;
-            }
-            if !self.config.llama_path.is_empty() && ui.button("清除").clicked() {
-                do_clear = true;
-            }
-        });
-
-        if do_pick {
-            if let Some(dir) = pick_directory() {
-                self.config.llama_path = dir.display().to_string();
-                if let Err(e) = self.config.save() {
-                    self.message = format!("保存配置失败：{}", e);
-                } else {
-                    self.message = format!("已设置 llama.cpp 路径：{}", self.config.llama_path);
-                }
-            }
-        }
-        if do_clear {
-            self.config.llama_path.clear();
-            if let Err(e) = self.config.save() {
-                self.message = format!("保存配置失败：{}", e);
+            let cur = if path.is_empty() {
+                "（未指定，用默认值）".to_string()
             } else {
-                self.message = "已清除，恢复脚本默认值".to_string();
+                path.clone()
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("  路径：").weak());
+                ui.monospace(&cur);
+            });
+
+            let mut pick = false;
+            let mut clear = false;
+            ui.horizontal(|ui| {
+                if ui.add_sized([140.0, 30.0], egui::Button::new("📁 选择文件夹")).clicked() {
+                    pick = true;
+                }
+                if !path.is_empty() && ui.button("清除").clicked() {
+                    clear = true;
+                }
+            });
+            actions.push((i, pick, clear));
+        }
+
+        // 处理动作（在借用结束后）
+        for (i, pick, clear) in actions {
+            if clear {
+                match i {
+                    0 => self.config.llama_path.clear(),
+                    1 => self.config.sd_path.clear(),
+                    _ => self.config.comfy_path.clear(),
+                }
+                let _ = self.config.save();
+                self.message = "已清除，恢复默认值".to_string();
+            } else if pick {
+                if let Some(dir) = pick_directory() {
+                    let resolved = match i {
+                        0 => script::resolve_llama_dir(&dir.display().to_string()),
+                        1 => script::resolve_sd_dir(&dir.display().to_string()),
+                        _ => dir.display().to_string(), // ComfyUI 不识别，直接用所选目录
+                    };
+                    match i {
+                        0 => self.config.llama_path = resolved,
+                        1 => self.config.sd_path = resolved,
+                        _ => self.config.comfy_path = resolved,
+                    }
+                    if let Err(e) = self.config.save() {
+                        self.message = format!("保存配置失败：{}", e);
+                    } else {
+                        self.message = "路径已保存".to_string();
+                    }
+                }
             }
         }
 
         ui.add_space(12.0);
         ui.separator();
         ui.label(egui::RichText::new("说明").weak());
-        ui.label("· 指定后，启动模型时用该目录的 llama-server");
-        ui.label("· 目录里需包含 llama-server（Windows 为 llama-server.exe）");
+        ui.label("· 选根目录时，llama.cpp 和 sd.cpp 会自动识别含可执行文件的子目录");
+        ui.label("· ComfyUI 直接使用所选目录（不自动识别）");
         ui.label("· 留空则用脚本里写死的默认版本");
         ui.label("· 配置保存在项目根目录 config.json");
     }
@@ -610,6 +643,11 @@ impl eframe::App for App {
                 ui.add_space(12.0);
 
                 // 操作按钮（加大）
+                let paths = script::LaunchPaths {
+                    llama: self.config.llama_path.clone(),
+                    sd: self.config.sd_path.clone(),
+                    comfy: self.config.comfy_path.clone(),
+                };
                 ui.horizontal(|ui| {
                     if s.running || s.loading {
                         if ui.add_sized([110.0, 40.0], egui::Button::new("⏹ 停止")).clicked() {
@@ -622,11 +660,11 @@ impl eframe::App for App {
                         }
                     } else {
                         if ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
-                            action = Some(script::start_script(&s, &self.scripts, &self.config.llama_path));
+                            action = Some(script::start_script(&s, &self.scripts, &paths));
                         }
                     }
                     if ui.add_sized([110.0, 40.0], egui::Button::new("切换到此")).clicked() {
-                        action = Some(script::start_script(&s, &self.scripts, &self.config.llama_path));
+                        action = Some(script::start_script(&s, &self.scripts, &paths));
                     }
                 });
 

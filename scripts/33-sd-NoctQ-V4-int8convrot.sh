@@ -20,7 +20,7 @@ if [ "${1:-}" = "--stop" ]; then
   exit 0
 fi
 # ---- 内联启动逻辑（替代 _sd-run.sh）----
-SD="/mnt/raid0/data/sdcpp/vulkan-sd"
+SD="${SD:-"/mnt/raid0/data/sdcpp/vulkan-sd"}"
 if ss -ltn 2>/dev/null | grep -q ":$PORT "; then
   echo "[!] 端口 $PORT 已被占用，先停掉：bash $0 --stop"; exit 1
 fi

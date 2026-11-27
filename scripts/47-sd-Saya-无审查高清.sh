@@ -51,7 +51,7 @@ if [ "${1:-}" = "--stop" ]; then
   exit 0
 fi
 # ---- 内联启动逻辑（替代 _saya-run.sh：代理 8081 -> 8090）----
-SD="/mnt/raid0/data/sdcpp/vulkan-sd"
+SD="${SD:-"/mnt/raid0/data/sdcpp/vulkan-sd"}"
 PROXY="$HOME/Desktop/AI/_saya-proxy.py"
 if ss -ltn 2>/dev/null | grep -q ":8081 "; then
   echo "[!] 端口 8081 已被占用，先停掉：bash $0 --stop"; exit 1
