@@ -887,6 +887,51 @@ impl eframe::App for App {
                 match self.tab {
                     Tab::Detail => {
                         egui::ScrollArea::vertical().show(ui, |ui| {
+                            // 接口地址（点击复制）
+                            let api_url = format!("http://127.0.0.1:{}/v1", s.port);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("接口地址").weak());
+                                if ui
+                                    .selectable_label(false, egui::RichText::new(&api_url).color(egui::Color32::from_rgb(120, 170, 255)))
+                                    .on_hover_text("点击复制")
+                                    .clicked()
+                                {
+                                    ui.output_mut(|o| o.copied_text = api_url.clone());
+                                    self.message = format!("已复制 {}", api_url);
+                                }
+                            });
+
+                            // 端口修改
+                            let mut new_port = s.port.clone();
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("端口").weak());
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut new_port)
+                                        .desired_width(80.0),
+                                );
+                                let mut do_save_port = false;
+                                if ui.button("保存端口").clicked() {
+                                    do_save_port = true;
+                                }
+                                // 回车也保存
+                                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    do_save_port = true;
+                                }
+                                if do_save_port {
+                                    let content = s.read_content();
+                                    let new_content = script::update_port(&content, new_port.trim());
+                                    match s.write_content(&new_content) {
+                                        Ok(_) => {
+                                            self.message = format!("端口已改为 {}，下次启动生效", new_port.trim());
+                                            self.refresh();
+                                        }
+                                        Err(e) => self.message = format!("保存失败：{}", e),
+                                    }
+                                }
+                            });
+
+                            ui.separator();
+
                             for (k, v) in s.details() {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(k).weak());

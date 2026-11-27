@@ -817,6 +817,32 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     out
 }
 
+/// 修改脚本端口：改写 PORT= 变量和 @port 元数据。
+pub fn update_port(content: &str, new_port: &str) -> String {
+    use regex::Regex;
+    let mut out = content.to_string();
+
+    // 1. 改 @port 元数据
+    let meta = Regex::new(r"(?m)^# @port \d+\s*$").unwrap();
+    if meta.is_match(&out) {
+        out = meta.replace(&out, format!("# @port {}", new_port)).to_string();
+    } else {
+        // 没有 @port 元数据就在文件开头加（简单起见跳过，靠 PORT= 变量）
+    }
+
+    // 2. 改 PORT= 变量（.sh: PORT=8080 / .bat: set "PORT=8081"）
+    let sh = Regex::new(r"(?m)^PORT=\d+\s*$").unwrap();
+    if sh.is_match(&out) {
+        out = sh.replace(&out, format!("PORT={}", new_port)).to_string();
+    }
+    let bat = Regex::new(r#"(?m)^(set\s+")?PORT=\d+(")?\s*$"#).unwrap();
+    if bat.is_match(&out) {
+        out = bat.replace(&out, format!("PORT={}", new_port)).to_string();
+    }
+
+    out
+}
+
 /// 从脚本内容提取模型文件的完整路径（展开 $HOME）。
 pub fn extract_model_path(content: &str) -> Option<String> {
     let v = extract_var(content, "MODEL")?;
@@ -1107,6 +1133,15 @@ mod tests {
         assert!(found.unwrap().contains("mmproj"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_update_port() {
+        let content = "# @num 01\n# @port 8080\n\n#!/bin/bash\nPORT=8080\n";
+        let updated = update_port(content, "8088");
+        assert!(updated.contains("# @port 8088"), "元数据 @port 应改为 8088");
+        assert!(updated.contains("PORT=8088"), "PORT 变量应改为 8088");
+        assert!(!updated.contains("8080"), "不应残留 8080");
     }
 
     #[test]
