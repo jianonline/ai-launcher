@@ -594,6 +594,112 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     out
 }
 
+/// 从脚本内容提取模型文件的完整路径（展开 $HOME）。
+pub fn extract_model_path(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with("MODEL=") {
+            let v = line.trim_start_matches("MODEL=").trim().trim_matches('"').trim_matches('\'');
+            // 展开 $HOME
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+            let v = v.replace("$HOME", &home).replace("${HOME}", &home);
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// 基准测试单组结果。
+#[derive(Clone, Debug)]
+pub struct BenchPoint {
+    pub label: String,
+    pub ngl: i32,
+    pub fa: String,
+    pub tps: f64, // tokens per second（tg 生成速度）
+}
+
+/// 实测基准优化：跑 llama-bench 测多组参数，返回结果列表（按 tps 降序）。
+/// 返回 None 表示无法获取模型路径。
+pub fn bench_optimize(s: &ModelScript) -> Option<Vec<BenchPoint>> {
+    let content = s.read_content();
+    let model = extract_model_path(&content)?;
+
+    let llama_bin = {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+        format!("{}/llama.cpp/build-v100/bin/llama-bench", home)
+    };
+
+    // 测试矩阵：ngl 99（全 GPU）配 fa on/off，ngl 0（纯 CPU）对照
+    let combos: Vec<(i32, &str)> = vec![
+        (99, "on"),
+        (99, "off"),
+        (0, "on"),
+    ];
+
+    let mut results = Vec::new();
+    for (ngl, fa) in combos {
+        let label = if ngl == 99 {
+            format!("GPU(ngl99) fa={}", fa)
+        } else {
+            format!("CPU(ngl0) fa={}", fa)
+        };
+        let out = Command::new(&llama_bin)
+            .arg("-m").arg(&model)
+            .arg("-ngl").arg(ngl.to_string())
+            .arg("-fa").arg(fa)
+            .arg("-n").arg("128")
+            .arg("-p").arg("256")
+            .arg("-r").arg("1")
+            .arg("--no-warmup")
+            .env("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
+            .output()
+            .ok()?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let tps = parse_bench_tg(&stdout);
+        results.push(BenchPoint {
+            label,
+            ngl,
+            fa: fa.to_string(),
+            tps,
+        });
+    }
+
+    // 按 tps 降序
+    results.sort_by(|a, b| b.tps.partial_cmp(&a.tps).unwrap_or(std::cmp::Ordering::Equal));
+    Some(results)
+}
+
+/// 从 llama-bench 的 md 输出解析生成速度（tg 行的 t/s）。
+fn parse_bench_tg(md: &str) -> f64 {
+    // md 表格数据行形如：
+    // | model | size | params | backend | 99 | 1 | tg128 | 57.85 ± 0.00 |
+    for line in md.lines() {
+        if !line.contains("tg") {
+            continue;
+        }
+        // 排除表头行（含 "test" 或 "t/s"）
+        if line.contains("test") || line.contains("t/s") {
+            continue;
+        }
+        // 取最后一个 |...| 单元格的数值
+        let cells: Vec<&str> = line.split('|').collect();
+        if let Some(last) = cells.iter().rev().find(|c| !c.trim().is_empty()) {
+            let last = last.trim();
+            // 提取数字（可能带 ± 误差，取第一个数字）
+            let num: String = last.chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(v) = num.parse::<f64>() {
+                return v;
+            }
+        }
+    }
+    0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,6 +736,17 @@ mod tests {
         assert_eq!(stats.eval_speed, "56.51 t/s");
         assert_eq!(stats.draft_accept, "75.9%");
         assert_eq!(stats.kv_ctx, "256K");
+    }
+
+    #[test]
+    fn test_parse_bench_tg() {
+        let md = r#"| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |
+| qwen35 9B Q6_K                 |   7.03 GiB |     9.20 B | ROCm       |  99 |   1 |           pp256 |        893.16 ± 0.00 |
+| qwen35 9B Q6_K                 |   7.03 GiB |     9.20 B | ROCm       |  99 |   1 |           tg128 |         57.85 ± 0.00 |
+"#;
+        let tps = parse_bench_tg(md);
+        assert_eq!(tps, 57.85, "应解析出 tg128 的 57.85，实际: {}", tps);
     }
 
     #[test]

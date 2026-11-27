@@ -7,7 +7,7 @@ mod script;
 mod system;
 
 use eframe::egui;
-use script::{ModelScript, ScriptKind, TuneParams};
+use script::{BenchPoint, ModelScript, ScriptKind, TuneParams};
 use system::SystemStatus;
 
 fn main() -> eframe::Result {
@@ -49,6 +49,14 @@ struct App {
     tune_num: Option<String>,
     /// 日志缓存
     log_cache: String,
+    /// 一键优化：bench 结果
+    bench_results: Option<Vec<BenchPoint>>,
+    /// 一键优化：是否正在跑
+    bench_running: bool,
+    /// 一键优化：进度消息
+    bench_msg: String,
+    /// 一键优化：后台任务结果句柄（Arc<Mutex<Option<结果>>>）
+    bench_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<BenchPoint>>>>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,6 +82,10 @@ impl App {
             tune_params: None,
             tune_num: None,
             log_cache: String::new(),
+            bench_results: None,
+            bench_running: false,
+            bench_msg: String::new(),
+            bench_handle: None,
         }
     }
 
@@ -99,7 +111,8 @@ impl App {
     }
 
     /// 调参页：win11 式表单（开关 + 输入框），默认加载脚本原值，改动标黄。
-    fn tune_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+    /// 返回 Some(脚本) 表示用户点了「一键优化」。
+    fn tune_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<ModelScript> {
         // 切换脚本时重新加载该脚本的当前参数
         if self.tune_num.as_deref() != Some(s.num.as_str()) {
             self.tune_num = Some(s.num.clone());
@@ -199,6 +212,112 @@ impl App {
             }
         });
         ui.label(egui::RichText::new("注意：vision/fa 等开关改动后，需重启模型才生效").weak());
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(egui::RichText::new("一键优化（实测基准）").strong());
+        ui.label(egui::RichText::new("跑 llama-bench 对比 GPU/CPU、FlashAttn 开关的实测速度，选最优").weak());
+        ui.add_space(4.0);
+
+        let mut do_bench = false;
+        // 一键优化按钮
+        if self.bench_running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(&self.bench_msg);
+            });
+        } else {
+            if ui.add_sized([160.0, 36.0], egui::Button::new("🔬 一键优化")).clicked() {
+                do_bench = true;
+            }
+        }
+
+        // 结果展示
+        if let Some(results) = &self.bench_results {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("实测结果（按生成速度降序）").weak());
+            let mut apply_best: Option<(i32, String)> = None;
+            for (i, r) in results.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let mark = if i == 0 { "🏆" } else { "  " };
+                    let color = if i == 0 {
+                        egui::Color32::from_rgb(80, 200, 120)
+                    } else {
+                        egui::Color32::WHITE
+                    };
+                    ui.label(egui::RichText::new(format!(
+                        "{} {} : {:.1} t/s", mark, r.label, r.tps
+                    )).color(color));
+                });
+            }
+            if !results.is_empty() {
+                let best = &results[0];
+                ui.horizontal(|ui| {
+                    if ui.button(format!("应用最优（{}）", best.label)).clicked() {
+                        apply_best = Some((best.ngl, best.fa.clone()));
+                    }
+                });
+            }
+            if let Some((ngl, fa)) = apply_best {
+                // 把最优 ngl/fa 写入调参表单，用户再点保存，或直接写脚本
+                params.ngl = ngl.to_string();
+                params.fa = fa.clone();
+                self.message = format!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa);
+                self.bench_results = None;
+            }
+        }
+
+        if do_bench {
+            Some(s.clone())
+        } else {
+            None
+        }
+    }
+
+    /// 启动一键优化（后台线程跑 bench）。
+    fn start_bench(&mut self, s: ModelScript) {
+        use std::sync::{Arc, Mutex};
+        self.bench_running = true;
+        self.bench_msg = "正在跑基准测试（先停模型释放显存，约需 1~3 分钟）…".to_string();
+        self.bench_results = None;
+
+        // 先停掉当前运行的模型（释放显存，避免 bench OOM）
+        let all = self.scripts.clone();
+        for other in &all {
+            if other.running || other.loading {
+                script::stop_script(other);
+            }
+        }
+
+        let handle = Arc::new(Mutex::new(None));
+        let h2 = handle.clone();
+        std::thread::spawn(move || {
+            // 等显存释放
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let res = script::bench_optimize(&s);
+            let mut guard = h2.lock().unwrap();
+            *guard = res;
+        });
+        self.bench_handle = Some(handle);
+    }
+
+    /// 轮询 bench 结果（在 update 里调用）。
+    fn poll_bench(&mut self) {
+        if let Some(handle) = self.bench_handle.take() {
+            let done = {
+                let guard = handle.lock().unwrap();
+                guard.is_some()
+            };
+            if done {
+                let res = handle.lock().unwrap().take();
+                self.bench_results = res;
+                self.bench_running = false;
+                self.bench_msg = "基准测试完成".to_string();
+            } else {
+                // 还没完成，放回继续轮询
+                self.bench_handle = Some(handle);
+            }
+        }
     }
 
     /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
@@ -241,6 +360,12 @@ impl eframe::App for App {
         if self.last_refresh.elapsed().as_secs() >= 3 {
             self.refresh();
             self.last_refresh = std::time::Instant::now();
+        }
+
+        // 轮询 bench 结果
+        if self.bench_running {
+            self.poll_bench();
+            ctx.request_repaint(); // bench 期间持续刷新
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
@@ -447,7 +572,9 @@ impl eframe::App for App {
                         });
                     }
                     Tab::Tune => {
-                        self.tune_tab(ui, &s);
+                        if let Some(bench_s) = self.tune_tab(ui, &s) {
+                            self.start_bench(bench_s);
+                        }
                     }
                     Tab::Log => {
                         self.log_tab(ui, &s);
