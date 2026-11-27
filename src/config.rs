@@ -10,6 +10,8 @@ pub struct Config {
     pub sd_path: String,
     /// 用户指定的 ComfyUI 工作目录（空 = 用脚本默认值）
     pub comfy_path: String,
+    /// 用户指定的 Strata 引擎安装根目录（空 = 自动探测）
+    pub strata_path: String,
 }
 
 impl Config {
@@ -33,6 +35,7 @@ impl Config {
                     llama_path: get("llama_path"),
                     sd_path: get("sd_path"),
                     comfy_path: get("comfy_path"),
+                    strata_path: get("strata_path"),
                 };
             }
         }
@@ -49,6 +52,7 @@ impl Config {
             "llama_path": self.llama_path,
             "sd_path": self.sd_path,
             "comfy_path": self.comfy_path,
+            "strata_path": self.strata_path,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
     }

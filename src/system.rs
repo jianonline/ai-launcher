@@ -133,3 +133,137 @@ pub fn all_processes() -> String {
     // tasklist 列出进程名，wmic 或 powershell 拿命令行更全
     run_stdout("tasklist", &["/FO", "CSV"])
 }
+
+// ============ Strata 引擎探测（跨平台） ============
+
+/// Strata 引擎探测结果。
+#[derive(Clone, Debug, Default)]
+pub struct StrataInfo {
+    /// 安装根目录（如 ~/.local/share/strata）
+    pub root: String,
+    /// 版本号（如 0.2.22 或 build 0.1.69）
+    pub version: String,
+    /// 可执行文件路径（预留，供以后直接启动 Strata 用）
+    #[allow(dead_code)]
+    pub bin: String,
+}
+
+impl StrataInfo {
+    /// 探测 Strata 引擎的安装位置和版本号。
+    /// 优先用 `strata --version` 拿版本，找不到命令则尝试常见安装目录。
+    pub fn probe() -> Self {
+        let exe = if cfg!(target_os = "windows") { "strata.exe" } else { "strata" };
+
+        // 1. 找 strata 命令（PATH 或常见位置）
+        let bin = find_strata_bin(exe);
+
+        // 2. 读版本
+        let version = match &bin {
+            Some(b) => {
+                let out = run_stdout(b, &["--version"]);
+                parse_strata_version(&out)
+            }
+            None => String::new(),
+        };
+
+        // 3. 解析安装根目录（从 bin 路径往上找含 "strata" 的目录）
+        let root = match &bin {
+            Some(b) => infer_strata_root(b),
+            None => String::new(),
+        };
+
+        StrataInfo {
+            root,
+            version,
+            bin: bin.unwrap_or_default(),
+        }
+    }
+}
+
+/// 找 strata 可执行文件路径（PATH 优先，其次常见位置）。
+fn find_strata_bin(exe: &str) -> Option<String> {
+    // PATH 里找
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = std::path::PathBuf::from(&home)
+            .join(".local/bin")
+            .join(exe);
+        if path.exists() {
+            return Some(path.display().to_string());
+        }
+    }
+    // which/where
+    let out = run_stdout("sh", &["-c", &format!("command -v {}", exe)]);
+    let first = out.lines().next().map(|s| s.trim().to_string());
+    if let Some(p) = first {
+        if !p.is_empty() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 从 `strata --version` 输出解析版本号。
+/// 格式：`strata 0.2.22 (build 0.1.69; python 3.12.15 ...)`
+fn parse_strata_version(out: &str) -> String {
+    // 找 "strata X.Y.Z" 或 "build X.Y.Z"
+    for line in out.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("strata ") {
+            let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        if line.contains("build ") {
+            if let Some(idx) = line.find("build ") {
+                let rest = &line[idx + 6..];
+                let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                if !v.is_empty() {
+                    return format!("build {}", v);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// 从 bin 路径推断安装根目录：往上找名字含 "strata" 的目录。
+fn infer_strata_root(bin: &str) -> String {
+    let path = std::path::Path::new(bin);
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.eq_ignore_ascii_case("strata") {
+            return dir.display().to_string();
+        }
+        // 检查是否在 .local/share/strata 下（terminal/current/bin 结构）
+        if dir.ends_with("share") {
+            let strata = dir.join("strata");
+            if strata.is_dir() {
+                return strata.display().to_string();
+            }
+        }
+        cur = dir.parent();
+    }
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_strata_version() {
+        let out = "strata 0.2.22 (build 0.1.69; python 3.12.15 at /home/x/.local/share/strata/components/control/0.1.69/python/bin/python3.12)";
+        assert_eq!(parse_strata_version(out), "0.2.22");
+    }
+
+    #[test]
+    fn test_infer_strata_root() {
+        // 模拟 ~/.local/share/strata/terminal/current/bin/strata
+        let bin = "/home/x/.local/share/strata/terminal/current/bin/strata";
+        let root = infer_strata_root(bin);
+        assert_eq!(root, "/home/x/.local/share/strata");
+    }
+}
+

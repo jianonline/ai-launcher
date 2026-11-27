@@ -504,9 +504,68 @@ impl App {
 
         ui.add_space(12.0);
         ui.separator();
+
+        // Strata 引擎（自动探测安装位置 + 版本号）
+        ui.label(egui::RichText::new("Strata 引擎").strong());
+        ui.label(egui::RichText::new("自动识别已安装的 Strata 引擎和版本号").weak());
+        ui.add_space(4.0);
+
+        let strata_info = system::StrataInfo::probe();
+        // 显示探测结果
+        let (version_text, version_color) = if !strata_info.version.is_empty() {
+            (format!("版本 {}", strata_info.version), egui::Color32::from_rgb(80, 200, 120))
+        } else {
+            ("未检测到 Strata".to_string(), egui::Color32::from_rgb(200, 160, 80))
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(version_text).color(version_color).strong());
+        });
+
+        // 路径显示（用户指定的优先，否则显示探测到的）
+        let strata_cur = if !self.config.strata_path.is_empty() {
+            self.config.strata_path.clone()
+        } else if !strata_info.root.is_empty() {
+            format!("{}（自动识别）", strata_info.root)
+        } else {
+            "（未指定，也未检测到）".to_string()
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("  路径：").weak());
+            ui.monospace(&strata_cur);
+        });
+
+        let mut strata_pick = false;
+        let mut strata_clear = false;
+        ui.horizontal(|ui| {
+            if ui.add_sized([140.0, 30.0], egui::Button::new("📁 选择文件夹")).clicked() {
+                strata_pick = true;
+            }
+            if !self.config.strata_path.is_empty() && ui.button("清除").clicked() {
+                strata_clear = true;
+            }
+        });
+
+        if strata_clear {
+            self.config.strata_path.clear();
+            let _ = self.config.save();
+            self.message = "已清除 Strata 路径，恢复自动识别".to_string();
+        } else if strata_pick {
+            if let Some(dir) = pick_directory() {
+                self.config.strata_path = dir.display().to_string();
+                if let Err(e) = self.config.save() {
+                    self.message = format!("保存配置失败：{}", e);
+                } else {
+                    self.message = "Strata 路径已保存".to_string();
+                }
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
         ui.label(egui::RichText::new("说明").weak());
         ui.label("· 选根目录时，llama.cpp 和 sd.cpp 会自动识别含可执行文件的子目录");
         ui.label("· ComfyUI 直接使用所选目录（不自动识别）");
+        ui.label("· Strata 自动探测安装目录和版本号，也可手动指定");
         ui.label("· 留空则用脚本里写死的默认版本");
         ui.label("· 配置保存在项目根目录 config.json");
     }
