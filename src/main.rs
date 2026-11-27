@@ -7,7 +7,7 @@ mod script;
 mod system;
 
 use eframe::egui;
-use script::{ModelScript, ScriptKind};
+use script::{ModelScript, ScriptKind, TuneParams};
 use system::SystemStatus;
 
 fn main() -> eframe::Result {
@@ -43,9 +43,9 @@ struct App {
     message: String,
     /// 右侧当前 tab
     tab: Tab,
-    /// 调参页：正在编辑的脚本内容（None 表示未进入编辑）
-    tune_content: Option<String>,
-    /// 调参页：编辑的脚本编号
+    /// 调参页：当前脚本的调参状态（None 表示未加载）
+    tune_params: Option<TuneParams>,
+    /// 调参页：调参状态对应的脚本编号
     tune_num: Option<String>,
     /// 日志缓存
     log_cache: String,
@@ -71,7 +71,7 @@ impl App {
             last_refresh: std::time::Instant::now(),
             message: String::new(),
             tab: Tab::Detail,
-            tune_content: None,
+            tune_params: None,
             tune_num: None,
             log_cache: String::new(),
         }
@@ -98,57 +98,107 @@ impl App {
         })
     }
 
-    /// 调参页：展示脚本参数并允许编辑保存。
+    /// 调参页：win11 式表单（开关 + 输入框），默认加载脚本原值，改动标黄。
     fn tune_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
-        // 进入编辑时加载脚本内容
-        if self.tune_num.as_deref() != Some(s.num.as_str()) || self.tune_content.is_none() {
+        // 切换脚本时重新加载该脚本的当前参数
+        if self.tune_num.as_deref() != Some(s.num.as_str()) {
             self.tune_num = Some(s.num.clone());
-            self.tune_content = Some(s.read_content());
+            let content = s.read_content();
+            self.tune_params = Some(TuneParams::from_content(&content));
         }
+        let params = self.tune_params.as_mut().unwrap();
 
-        ui.label(egui::RichText::new("直接编辑脚本参数，保存后下次启动生效").weak());
-        ui.add_space(4.0);
+        ui.label(egui::RichText::new("只填想改的项，留空 = 用脚本原值；改动会标黄").weak());
+        ui.add_space(6.0);
 
-        let mut save = false;
+        // 当前脚本原值（用于对比标黄）
+        let origin = TuneParams::from_content(&s.read_content());
 
-        // 多行文本编辑框（显示脚本内容）
-        let content = self.tune_content.as_deref().unwrap_or("");
-        let mut text = content.to_string();
-        egui::ScrollArea::vertical()
-            .max_height(300.0)
+        // 布局：每行 [标签 | 输入框 | 原值提示]
+        egui::Grid::new("tune_grid")
+            .num_columns(3)
+            .spacing([12.0, 8.0])
             .show(ui, |ui| {
-                let resp = ui.add(
-                    egui::TextEdit::multiline(&mut text)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(18),
-                );
-                // 记录是否在编辑（有焦点）
-                let _ = resp;
+                let mut fields: Vec<(&str, &mut String, &str, bool)> = Vec::new();
+                fields.push(("上下文 ctx", &mut params.ctx, &origin.ctx, true));
+                fields.push(("KV 缓存 kv", &mut params.kv, &origin.kv, false));
+                fields.push(("GPU 层数 ngl", &mut params.ngl, &origin.ngl, false));
+                fields.push(("线程 threads", &mut params.threads, &origin.threads, false));
+                fields.push(("批大小 batch", &mut params.batch, &origin.batch, false));
+                fields.push(("并行槽 parallel", &mut params.parallel, &origin.parallel, false));
+
+                for (label, val, origin_val, _is_num) in fields {
+                    ui.label(label);
+                    // 判断是否改动（标黄）
+                    let changed = !val.is_empty() && val != origin_val;
+                    let text_color = if changed {
+                        egui::Color32::from_rgb(230, 180, 60)
+                    } else {
+                        egui::Color32::WHITE
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(val)
+                            .hint_text("留空=原值")
+                            .text_color(text_color)
+                            .desired_width(120.0),
+                    );
+                    ui.label(egui::RichText::new(format!("原值: {}", if origin_val.is_empty() { "无" } else { origin_val })).weak());
+                    ui.end_row();
+                }
+
+                // FA 开关
+                ui.label("FlashAttn fa");
+                let mut fa_on = params.fa == "on" || params.fa == "1";
+                let fa_changed = !params.fa.is_empty() && params.fa != origin.fa;
+                let resp = ui.checkbox(&mut fa_on, if fa_changed { "开（已改）" } else { "开" });
+                if resp.changed() {
+                    params.fa = if fa_on { "on".to_string() } else { "off".to_string() };
+                }
+                ui.label(egui::RichText::new(format!("原值: {}", if origin.fa.is_empty() { "无" } else { &origin.fa })).weak());
+                ui.end_row();
+
+                // think 开关
+                ui.label("思考 think");
+                let mut think_on = params.think == "on" || params.think == "1";
+                let think_changed = !params.think.is_empty() && params.think != origin.think;
+                let resp = ui.checkbox(&mut think_on, if think_changed { "开（已改）" } else { "开" });
+                if resp.changed() {
+                    params.think = if think_on { "on".to_string() } else { "off".to_string() };
+                }
+                ui.label(egui::RichText::new(format!("原值: {}", if origin.think.is_empty() { "无" } else { &origin.think })).weak());
+                ui.end_row();
+
+                // vision 开关
+                ui.label("视觉 vision");
+                let mut vision_on = params.vision == "on";
+                let vision_changed = !params.vision.is_empty() && params.vision != origin.vision;
+                let resp = ui.checkbox(&mut vision_on, if vision_changed { "开（已改）" } else { "开" });
+                if resp.changed() {
+                    params.vision = if vision_on { "on".to_string() } else { "off".to_string() };
+                }
+                ui.label(egui::RichText::new(format!("原值: {}", if origin.vision.is_empty() { "无" } else { &origin.vision })).weak());
+                ui.end_row();
             });
-        self.tune_content = Some(text.clone());
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("💾 保存修改").clicked() {
-                save = true;
-            }
-            if ui.button("还原").clicked() {
-                self.tune_content = Some(s.read_content());
-            }
-        });
-
-        if save {
-            if let Some(c) = &self.tune_content {
-                match s.write_content(c) {
+            if ui.button("💾 保存并应用").clicked() {
+                let content = s.read_content();
+                let new_content = script::apply_tune(&content, params);
+                match s.write_content(&new_content) {
                     Ok(_) => {
-                        self.message = format!("已保存 {} 号脚本，下次启动生效", s.num);
-                        self.refresh();
+                        self.message = format!("已保存 {} 号参数，下次启动生效", s.num);
+                        // 重置调参缓存
+                        self.tune_num = None;
                     }
                     Err(e) => self.message = format!("保存失败：{}", e),
                 }
             }
-        }
+            if ui.button("还原").clicked() {
+                self.tune_num = None; // 触发重新加载原值
+            }
+        });
+        ui.label(egui::RichText::new("注意：vision/fa 等开关改动后，需重启模型才生效").weak());
     }
 
     /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
@@ -218,6 +268,51 @@ impl eframe::App for App {
                     filter_button(ui, "diffusers", Filter::Kind(ScriptKind::Diffusers), &mut self.filter);
                 });
                 ui.separator();
+
+                // 删除/导入按钮
+                let mut do_delete = false;
+                let mut do_import = false;
+                ui.horizontal(|ui| {
+                    if ui.button("🗑 删除选中").clicked() {
+                        do_delete = true;
+                    }
+                    if ui.button("📥 导入脚本").clicked() {
+                        do_import = true;
+                    }
+                });
+
+                if do_delete {
+                    if let Some(num) = self.selected.clone() {
+                        if let Some(s) = self.scripts.iter().find(|x| x.num == num) {
+                            if s.running || s.loading {
+                                self.message = "模型在运行，先停止再删除".to_string();
+                            } else if let Err(e) = std::fs::remove_file(&s.path) {
+                                self.message = format!("删除失败：{}", e);
+                            } else {
+                                self.message = format!("已删除 {} 号脚本", s.num);
+                                self.selected = None;
+                                self.refresh();
+                            }
+                        }
+                    }
+                }
+
+                if do_import {
+                    // 用 zenity/kdialog 文件选择器选 .sh 文件
+                    let picked = pick_sh_file();
+                    if let Some(src) = picked {
+                        if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
+                            let dst = script::scripts_dir().join(name);
+                            if let Err(e) = std::fs::copy(&src, &dst) {
+                                self.message = format!("导入失败：{}", e);
+                            } else {
+                                let _ = std::fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+                                self.message = format!("已导入 {}", name);
+                                self.refresh();
+                            }
+                        }
+                    }
+                }
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut to_select: Option<String> = None;
@@ -387,6 +482,31 @@ fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32
             ui.label(egui::RichText::new(value).size(18.0).color(color).strong());
         });
     });
+}
+
+/// 用 zenity/kdialog 弹文件选择器，返回选中的 .sh 文件路径。
+fn pick_sh_file() -> Option<std::path::PathBuf> {
+    use std::process::Command;
+    // 优先 kdialog（KDE 环境），其次 zenity
+    let (prog, args): (&str, &[&str]) = if Command::new("kdialog").arg("--version").output().is_ok() {
+        ("kdialog", &["--getopenfilename", ".", "*.sh *.bash"])
+    } else {
+        ("zenity", &["--file-selection", "--file-filter=Shell 脚本 | *.sh"])
+    };
+    let out = Command::new(prog).args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() {
+        return None;
+    }
+    let p = std::path::PathBuf::from(path);
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
 }
 
 fn setup_fonts(ctx: &egui::Context) {

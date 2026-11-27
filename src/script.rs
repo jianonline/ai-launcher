@@ -123,7 +123,7 @@ pub fn scan_scripts() -> Vec<ModelScript> {
     out
 }
 
-fn scripts_dir() -> PathBuf {
+pub fn scripts_dir() -> PathBuf {
     // 1. 环境变量优先（可手动指定）
     if let Ok(dir) = std::env::var("AI_SCRIPTS_DIR") {
         let p = PathBuf::from(dir);
@@ -373,6 +373,104 @@ pub fn extract_speed(log: &str) -> String {
     result
 }
 
+/// 调参参数（对齐 win11 版）。只针对 llama.cpp 组。
+#[derive(Clone, Default)]
+pub struct TuneParams {
+    pub ctx: String,        // -c / --ctx-size
+    pub kv: String,         // -ctk/-ctv
+    pub fa: String,         // -fa on/off
+    pub ngl: String,        // -ngl
+    pub threads: String,    // -t
+    pub batch: String,      // -b
+    pub parallel: String,   // -np
+    pub think: String,      // --reasoning on/off 或 -rea
+    pub vision: String,     // --mmproj 有无
+}
+
+impl TuneParams {
+    /// 从脚本内容解析当前参数值（未设置则空字符串）。
+    pub fn from_content(content: &str) -> Self {
+        let get_flag = |flags: &[&str]| -> String {
+            // 返回标志后面的值，或 "on"（开关型）
+            for line in content.lines() {
+                let line = line.trim();
+                for f in flags {
+                    if line.starts_with(f) {
+                        let rest = line.trim_start_matches(f).trim();
+                        // 取第一个 token
+                        let val = rest.split_whitespace().next().unwrap_or("").trim_matches('"').trim_matches('\'');
+                        if val.is_empty() {
+                            return "on".to_string();
+                        }
+                        return val.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+        let get_num = |flags: &[&str]| -> String {
+            get_flag(flags).trim_matches(|c: char| !c.is_ascii_digit()).to_string()
+        };
+
+        // ctx
+        let ctx = get_num(&["--ctx-size", "-c "]);
+        // kv: 从 -ctk/-ctv 取值（两者通常一致）
+        let kv = get_flag(&["-ctk ", "-ctv ", "--cache-type-k "]);
+        // fa
+        let fa = get_flag(&["-fa ", "--flash-attn "]);
+        // ngl
+        let ngl = get_num(&["-ngl ", "--gpu-layers "]);
+        // threads
+        let threads = get_num(&["-t ", "--threads "]);
+        // batch
+        let batch = get_num(&["-b ", "--batch-size "]);
+        // parallel
+        let parallel = get_num(&["-np ", "--parallel "]);
+        // think: --reasoning 或 -rea
+        let think = get_flag(&["--reasoning ", "-rea "]);
+        // vision: 是否有 --mmproj
+        let vision = if content.contains("--mmproj") { "on".to_string() } else { "off".to_string() };
+
+        TuneParams { ctx, kv, fa, ngl, threads, batch, parallel, think, vision }
+    }
+}
+
+/// 把调参结果写回脚本（只改 llama.cpp 组，用正则替换 ARGS 里的参数值）。
+/// 返回新的脚本内容。
+pub fn apply_tune(content: &str, p: &TuneParams) -> String {
+    use regex::Regex;
+    let mut out = content.to_string();
+
+    // (参数名, 新值)；新值非空才替换
+    let flag_value: Vec<(&str, &str)> = vec![
+        ("--ctx-size", &p.ctx),
+        ("-ctk", &p.kv),
+        ("-ctv", &p.kv),
+        ("-fa", &p.fa),
+        ("-ngl", &p.ngl),
+        ("-t", &p.threads),
+        ("-b", &p.batch),
+        ("-np", &p.parallel),
+        ("--reasoning", &p.think),
+    ];
+
+    for (flag, val) in flag_value {
+        if val.trim().is_empty() {
+            continue;
+        }
+        let re = Regex::new(&format!(r"{}\s+\S+", regex::escape(flag))).unwrap();
+        out = re.replace(&out, format!("{} {}", flag, val.trim())).to_string();
+    }
+
+    // vision 开关：off 时摘掉 --mmproj 行
+    if p.vision == "off" {
+        let re = Regex::new(r#"(?m)^\s*--mmproj\s+\S+.*\n"#).unwrap();
+        out = re.replace_all(&out, "").to_string();
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,5 +483,30 @@ mod tests {
         for s in &scripts {
             println!("  {} [{}] :{}  {}", s.num, s.kind.label(), s.port, s.name);
         }
+    }
+
+    #[test]
+    fn test_tune_parse_and_apply() {
+        let content = r#"ARGS=(
+  --ctx-size 8192
+  -ngl 99
+  -fa on
+  -t 6
+)
+"#;
+        let p = TuneParams::from_content(content);
+        assert_eq!(p.ctx, "8192");
+        assert_eq!(p.ngl, "99");
+        assert_eq!(p.fa, "on");
+        assert_eq!(p.threads, "6");
+
+        // 修改 ctx 和 threads
+        let mut p2 = p.clone();
+        p2.ctx = "16384".to_string();
+        p2.threads = "8".to_string();
+        let out = apply_tune(content, &p2);
+        assert!(out.contains("--ctx-size 16384"), "ctx 应替换为 16384，实际: {}", out);
+        assert!(out.contains("-t 8"), "threads 应替换为 8，实际: {}", out);
+        assert!(out.contains("-ngl 99"), "未改的 ngl 应保留");
     }
 }

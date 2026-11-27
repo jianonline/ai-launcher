@@ -7,6 +7,7 @@ description = "本地模型启动器（Rust 版）- 扫描 scripts/ 目录的模
 [dependencies]
 eframe = "0.29"
 egui = "0.29"
+regex = "1"
 
 [profile.release]
 opt-level = 2

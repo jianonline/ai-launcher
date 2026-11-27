@@ -48,6 +48,7 @@ if [ -n "$OTHER" ]; then
   echo "[!] 已有 llama-server 在跑：$OTHER（16G 显存只够一个）"
   exit 1
 fi
+LLAMA="${LLAMA:-$HOME/llama.cpp/build-v100/bin}"
 export LD_LIBRARY_PATH="/home/hermit/llama.cpp/build-v100/bin:${LD_LIBRARY_PATH:-}"
 LOGDIR="$HOME/.cache/ai-launcher"
 mkdir -p "$LOGDIR"
