@@ -36,9 +36,16 @@ enum Filter {
     Kind(ScriptKind),
 }
 
+/// 左侧选中的条目：脚本（scripts/ 里的）或模型库模型（models.json）。
+#[derive(Clone, PartialEq)]
+enum SelectedItem {
+    Script(String), // 脚本编号
+    Model(String),  // 模型库模型名
+}
+
 struct App {
     scripts: Vec<ModelScript>,
-    selected: Option<String>,
+    selected: Option<SelectedItem>,
     filter: Filter,
     status: SystemStatus,
     /// 上次刷新状态的时间
@@ -116,13 +123,27 @@ impl App {
         // 更新日志缓存
         if let Some(s) = self.selected_script() {
             self.log_cache = script::read_log_tail(&s, 80);
+        } else if let Some(m) = self.selected_model() {
+            self.log_cache = script::read_model_log_tail(&m, 80);
         }
     }
 
     fn selected_script(&self) -> Option<ModelScript> {
-        self.selected.as_ref().and_then(|num| {
-            self.scripts.iter().find(|s| s.num == *num).cloned()
-        })
+        match &self.selected {
+            Some(SelectedItem::Script(num)) => {
+                self.scripts.iter().find(|s| s.num == *num).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    fn selected_model(&self) -> Option<LlamaModel> {
+        match &self.selected {
+            Some(SelectedItem::Model(name)) => {
+                self.model_store.models.iter().find(|m| m.name == *name).cloned()
+            }
+            _ => None,
+        }
     }
 
     /// 调参页：win11 式表单（开关 + 输入框），默认加载脚本原值，改动标黄。
@@ -722,16 +743,26 @@ impl eframe::App for App {
                 });
 
                 if do_delete {
-                    if let Some(num) = self.selected.clone() {
-                        if let Some(s) = self.scripts.iter().find(|x| x.num == num) {
-                            if s.running || s.loading {
-                                self.message = "模型在运行，先停止再删除".to_string();
-                            } else if let Err(e) = std::fs::remove_file(&s.path) {
-                                self.message = format!("删除失败：{}", e);
-                            } else {
-                                self.message = format!("已删除 {} 号脚本", s.num);
+                    if let Some(sel) = self.selected.clone() {
+                        match sel {
+                            SelectedItem::Script(num) => {
+                                if let Some(s) = self.scripts.iter().find(|x| x.num == num) {
+                                    if s.running || s.loading {
+                                        self.message = "模型在运行，先停止再删除".to_string();
+                                    } else if let Err(e) = std::fs::remove_file(&s.path) {
+                                        self.message = format!("删除失败：{}", e);
+                                    } else {
+                                        self.message = format!("已删除 {} 号脚本", s.num);
+                                        self.selected = None;
+                                        self.refresh();
+                                    }
+                                }
+                            }
+                            SelectedItem::Model(name) => {
+                                self.model_store.remove(&name);
+                                let _ = self.model_store.save();
+                                self.message = format!("已删除模型 {}", name);
                                 self.selected = None;
-                                self.refresh();
                             }
                         }
                     }
@@ -757,14 +788,19 @@ impl eframe::App for App {
                 }
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut to_select: Option<String> = None;
+                    let mut to_select: Option<SelectedItem> = None;
+
+                    // 第一段：脚本条目
+                    if self.filter == Filter::All {
+                        ui.label(egui::RichText::new("— 脚本 —").weak().size(11.0));
+                    }
                     for s in self.scripts.iter() {
                         if let Filter::Kind(k) = self.filter {
                             if s.kind != k {
                                 continue;
                             }
                         }
-                        let is_sel = self.selected.as_deref() == Some(s.num.as_str());
+                        let is_sel = matches!(&self.selected, Some(SelectedItem::Script(n)) if n == &s.num);
                         let (dot, color) = if s.running {
                             ("●", egui::Color32::from_rgb(70, 200, 120))
                         } else if s.loading {
@@ -778,9 +814,31 @@ impl eframe::App for App {
                         );
                         let resp = ui.selectable_label(is_sel, egui::RichText::new(text).color(color));
                         if resp.clicked() {
-                            to_select = Some(s.num.clone());
+                            to_select = Some(SelectedItem::Script(s.num.clone()));
                         }
                     }
+
+                    // 第二段：模型库模型（只在「全部」或「llama」过滤下显示）
+                    if !self.model_store.models.is_empty() {
+                        let show = matches!(self.filter, Filter::All | Filter::Kind(ScriptKind::Llama));
+                        if show {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new("— 模型库 —").weak().size(11.0));
+                            for m in self.model_store.models.iter() {
+                                let is_sel = matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name);
+                                let port = if m.port.is_empty() { "8081" } else { &m.port };
+                                let text = format!("📦  {}   :{}", m.name, port);
+                                let resp = ui.selectable_label(
+                                    is_sel,
+                                    egui::RichText::new(text).color(egui::Color32::from_rgb(200, 180, 255)),
+                                );
+                                if resp.clicked() {
+                                    to_select = Some(SelectedItem::Model(m.name.clone()));
+                                }
+                            }
+                        }
+                    }
+
                     if let Some(n) = to_select {
                         self.selected = Some(n);
                     }
@@ -962,6 +1020,62 @@ impl eframe::App for App {
                         self.library_tab(ui);
                     }
                 }
+            } else if let Some(m) = self.selected_model() {
+                // 选中模型库模型：显示详情 + 启动/停止
+                ui.heading(format!("📦 {}", m.name));
+                ui.label(egui::RichText::new(&m.path).weak().size(12.0));
+                ui.add_space(8.0);
+
+                // 接口地址（点击复制）
+                let port = if m.port.is_empty() { "8081".to_string() } else { m.port.clone() };
+                let api_url = format!("http://127.0.0.1:{}/v1", port);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("接口地址").weak());
+                    if ui
+                        .selectable_label(false, egui::RichText::new(&api_url).color(egui::Color32::from_rgb(120, 170, 255)))
+                        .on_hover_text("点击复制")
+                        .clicked()
+                    {
+                        ui.output_mut(|o| o.copied_text = api_url.clone());
+                        self.message = format!("已复制 {}", api_url);
+                    }
+                });
+
+                // 参数摘要
+                let p = &m.params;
+                let summary = format!(
+                    "ngl={} fa={} ctx={} threads={} batch={} parallel={}",
+                    if p.ngl.is_empty() { "-" } else { &p.ngl },
+                    if p.fa.is_empty() { "-" } else { &p.fa },
+                    if p.ctx.is_empty() { "-" } else { &p.ctx },
+                    if p.threads.is_empty() { "-" } else { &p.threads },
+                    if p.batch.is_empty() { "-" } else { &p.batch },
+                    if p.parallel.is_empty() { "-" } else { &p.parallel },
+                );
+                ui.label(egui::RichText::new(summary).weak().size(11.0));
+                if !m.mmproj.is_empty() {
+                    ui.label(egui::RichText::new("视觉 ✓").color(egui::Color32::from_rgb(80, 200, 120)).size(11.0));
+                }
+
+                ui.add_space(12.0);
+
+                let llama_dir = self.config.llama_path.clone();
+                ui.horizontal(|ui| {
+                    if !llama_dir.is_empty() && ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
+                        action = Some(script::start_llama_direct(&llama_dir, &m));
+                    }
+                    if ui.add_sized([110.0, 40.0], egui::Button::new("⏹ 停止")).clicked() {
+                        action = Some(script::stop_llama_direct(&m));
+                    }
+                    if ui.add_sized([110.0, 40.0], egui::Button::new("打开网页")).clicked() {
+                        let chat = script::chat_html_path();
+                        let url = format!("file://{}?port={}", chat.display(), port);
+                        open_in_browser(&url);
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("提示：自动调优请到「📦 模型库」页操作").weak());
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(egui::RichText::new("从左侧选择一个模型").weak());

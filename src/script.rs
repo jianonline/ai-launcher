@@ -488,6 +488,18 @@ fn model_log_path(model: &crate::model_store::LlamaModel) -> PathBuf {
     PathBuf::from(format!("{}/ai-launcher", home)).join(format!("{}.log", safe_name))
 }
 
+/// 读取模型库模型的日志尾部。
+pub fn read_model_log_tail(model: &crate::model_store::LlamaModel, lines: usize) -> String {
+    let path = model_log_path(model);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(_) => return String::new(),
+    };
+    let all: Vec<&str> = content.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..].join("\n")
+}
+
 /// 停止脚本（按平台）。
 pub fn stop_script(s: &ModelScript) -> String {
     #[cfg(target_os = "windows")]
