@@ -89,10 +89,16 @@ struct App {
     edit_port: String,
     edit_path: String,
     edit_note: String,
-    /// 重命名弹窗：目标条目
-    rename_open: Option<SelectedItem>,
-    /// 重命名弹窗：输入缓冲
-    rename_buf: String,
+    /// 原地改名：正在编辑的条目（None = 没有在改名）
+    editing: Option<SelectedItem>,
+    /// 原地改名：输入缓冲
+    editing_buf: String,
+    /// 原地改名：下一帧把焦点抢到输入框（只在刚进入时抢一次，否则永远失不了焦）
+    edit_focus: bool,
+    /// 上次点击的条目和时间：自己判双击，不依赖 egui 的阈值
+    last_click: Option<(SelectedItem, std::time::Instant)>,
+    /// 模型详情页的参数编辑缓冲
+    m_edit: model_store::ModelParams,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -135,8 +141,11 @@ impl App {
             edit_port: String::new(),
             edit_path: String::new(),
             edit_note: String::new(),
-            rename_open: None,
-            rename_buf: String::new(),
+            editing: None,
+            editing_buf: String::new(),
+            edit_focus: false,
+            last_click: None,
+            m_edit: model_store::ModelParams::default(),
         }
     }
 
@@ -863,6 +872,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // egui 是按需重绘的：没有输入事件就不会调用 update 一次，
+        // 那样「每 3 秒刷新状态」的定时器永远不会到点。这里主动排一次重绘。
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+
         // 每 3 秒刷新一次状态（进程列表在后台线程探测，避免 PowerShell 冷启动卡 UI）
         if self.last_refresh.elapsed().as_secs() >= 3 {
             self.spawn_proc_probe(ctx);
@@ -906,8 +919,8 @@ impl eframe::App for App {
                     filter_button(ui, "全部", Filter::All, &mut self.filter);
                     filter_button(ui, "llama", Filter::Kind(ScriptKind::Llama), &mut self.filter);
                     filter_button(ui, "strata", Filter::Kind(ScriptKind::Strata), &mut self.filter);
-                    filter_button(ui, "出图", Filter::Kind(ScriptKind::Sd), &mut self.filter);
-                    filter_button(ui, "diffusers", Filter::Kind(ScriptKind::Diffusers), &mut self.filter);
+                    filter_button(ui, "ComfyUI", Filter::Kind(ScriptKind::Sd), &mut self.filter);
+                    filter_button(ui, "SD", Filter::Kind(ScriptKind::Diffusers), &mut self.filter);
                 });
                 ui.separator();
 
@@ -970,17 +983,37 @@ impl eframe::App for App {
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut to_select: Option<SelectedItem> = None;
-                    let mut rename_req: Option<(SelectedItem, String)> = None;
+                    let mut commit_edit: Option<SelectedItem> = None;
 
                     // 第一段：脚本条目
                     if self.filter == Filter::All {
                         ui.label(egui::RichText::new("— 脚本 —").weak().size(11.0));
                     }
-                    for s in self.scripts.iter() {
+                    let all_scripts = self.scripts.clone();
+                    for s in all_scripts.iter() {
                         if let Filter::Kind(k) = self.filter {
                             if s.kind != k {
                                 continue;
                             }
+                        }
+                        let item = SelectedItem::Script(s.num.clone());
+                        // 正在原地改名：用输入框顶掉这一行
+                        if self.editing.as_ref() == Some(&item) {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.editing_buf)
+                                    .desired_width(ui.available_width() - 12.0),
+                            );
+                            if self.edit_focus {
+                                resp.request_focus();
+                                self.edit_focus = false;
+                                continue;
+                            }
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                self.editing = None;
+                            } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) || resp.lost_focus() {
+                                commit_edit = Some(item.clone());
+                            }
+                            continue;
                         }
                         let is_sel = matches!(&self.selected, Some(SelectedItem::Script(n)) if n == &s.num);
                         let (dot, color) = if s.running {
@@ -994,14 +1027,23 @@ impl eframe::App for App {
                             "{}  {}  {}   :{}",
                             dot, s.num, s.name, s.port
                         );
-                        let resp = ui.selectable_label(is_sel, egui::RichText::new(text).color(color))
-                            .on_hover_text("双击可改名");
+                        let resp = ui.selectable_label(is_sel, egui::RichText::new(text).color(color));
                         if resp.clicked() {
                             to_select = Some(SelectedItem::Script(s.num.clone()));
-                        }
-                        if resp.double_clicked() {
-                            to_select = Some(SelectedItem::Script(s.num.clone()));
-                            rename_req = Some((SelectedItem::Script(s.num.clone()), s.name.clone()));
+                            let now = std::time::Instant::now();
+                            let dbl = matches!(
+                                &self.last_click,
+                                Some((prev, t)) if prev == &item
+                                    && now.duration_since(*t) < std::time::Duration::from_millis(500)
+                            );
+                            if dbl {
+                                self.editing = Some(item.clone());
+                                self.editing_buf = s.name.clone();
+                                self.edit_focus = true;
+                                self.last_click = None;
+                            } else {
+                                self.last_click = Some((item.clone(), now));
+                            }
                         }
                     }
 
@@ -1011,24 +1053,52 @@ impl eframe::App for App {
                         if show {
                             ui.add_space(6.0);
                             ui.label(egui::RichText::new("— 模型库 —").weak().size(11.0));
-                            for m in self.model_store.models.iter() {
+                            let models = self.model_store.models.clone();
+                            for m in models.iter() {
+                                let item = SelectedItem::Model(m.name.clone());
+                                if self.editing.as_ref() == Some(&item) {
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.editing_buf)
+                                            .desired_width(ui.available_width() - 12.0),
+                                    );
+                                    if self.edit_focus {
+                                        resp.request_focus();
+                                        self.edit_focus = false;
+                                        continue;
+                                    }
+                                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                        self.editing = None;
+                                    } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) || resp.lost_focus() {
+                                        commit_edit = Some(item.clone());
+                                    }
+                                    continue;
+                                }
                                 let is_sel = matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name);
-                                let port = if m.port.is_empty() { "8081" } else { &m.port };
+                                let mport = if m.port.is_empty() { "8081" } else { &m.port };
                                 let running = script::model_running(m);
                                 let (dot, dot_color) = if running {
                                     ("●", egui::Color32::from_rgb(150, 240, 190))
                                 } else {
                                     ("○", egui::Color32::from_rgb(200, 180, 255))
                                 };
-                                let text = format!("{}  {}   :{}", dot, m.name, port);
-                                let resp = ui.selectable_label(is_sel, egui::RichText::new(text).color(dot_color))
-                                    .on_hover_text("双击可改名");
+                                let text = format!("{}  {}   :{}", dot, m.name, mport);
+                                let resp = ui.selectable_label(is_sel, egui::RichText::new(text).color(dot_color));
                                 if resp.clicked() {
                                     to_select = Some(SelectedItem::Model(m.name.clone()));
-                                }
-                                if resp.double_clicked() {
-                                    to_select = Some(SelectedItem::Model(m.name.clone()));
-                                    rename_req = Some((SelectedItem::Model(m.name.clone()), m.name.clone()));
+                                    let now = std::time::Instant::now();
+                                    let dbl = matches!(
+                                        &self.last_click,
+                                        Some((prev, t)) if prev == &item
+                                            && now.duration_since(*t) < std::time::Duration::from_millis(500)
+                                    );
+                                    if dbl {
+                                        self.editing = Some(item.clone());
+                                        self.editing_buf = m.name.clone();
+                                        self.edit_focus = true;
+                                        self.last_click = None;
+                                    } else {
+                                        self.last_click = Some((item.clone(), now));
+                                    }
                                 }
                             }
                         }
@@ -1037,9 +1107,36 @@ impl eframe::App for App {
                     if let Some(n) = to_select {
                         self.selected = Some(n);
                     }
-                    if let Some((item, name)) = rename_req {
-                        self.rename_open = Some(item);
-                        self.rename_buf = name;
+                    if let Some(item) = commit_edit {
+                        let new = self.editing_buf.trim().to_string();
+                        self.editing = None;
+                        match &item {
+                            SelectedItem::Model(old) => {
+                                if self.model_store.rename(old, &new) {
+                                    let _ = self.model_store.save();
+                                    if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == old) {
+                                        self.selected = Some(SelectedItem::Model(new.clone()));
+                                    }
+                                    self.edit_key = None;
+                                    self.message = format!("已改名为 {}", new);
+                                } else {
+                                    self.message = "改名失败：名字为空或重名".to_string();
+                                }
+                            }
+                            SelectedItem::Script(num) => {
+                                if new.is_empty() {
+                                    self.message = "名字不能为空".to_string();
+                                } else if let Some(sc) = self.scripts.iter().find(|x| x.num == *num) {
+                                    match script::set_meta(&sc.path, "@name", &new) {
+                                        Ok(_) => {
+                                            self.message = format!("已改名为 {}", new);
+                                            self.refresh();
+                                        }
+                                        Err(e) => self.message = format!("改名失败：{}", e),
+                                    }
+                                }
+                            }
+                        }
                     }
                 });
             });
@@ -1159,8 +1256,10 @@ impl eframe::App for App {
                             });
 
                             if ui.button("✏ 改名").clicked() {
-                                self.rename_open = Some(SelectedItem::Script(s.num.clone()));
-                                self.rename_buf = s.name.clone();
+                                self.editing = Some(SelectedItem::Script(s.num.clone()));
+                                self.editing_buf = s.name.clone();
+                                self.edit_focus = true;
+                                self.filter = Filter::All;
                             }
 
                             // 端口修改
@@ -1247,104 +1346,65 @@ impl eframe::App for App {
                     }
                 }
             } else if let Some(m) = self.selected_model() {
-                // 选中模型库模型：显示详情 + 启动/停止
+                // 选中模型库模型：和脚本一样有状态卡 / 指标 / 调参
                 ui.heading(format!("📦 {}", m.name));
-                ui.add_space(6.0);
-
-                // 端口 / 模型路径 / 备注：都可手改后保存
-                let key = format!("m:{}", m.name);
-                if self.edit_key.as_deref() != Some(key.as_str()) {
-                    self.edit_key = Some(key.clone());
-                    self.edit_path = m.path.clone();
-                    self.edit_port = if m.port.is_empty() { "8081".to_string() } else { m.port.clone() };
-                    self.edit_note = m.note.clone();
-                }
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("端口").weak());
-                    ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("模型路径").weak());
-                    ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(520.0));
-                    if ui.button("浏览…").clicked() {
-                        if let Some(p) = pick_gguf_file() {
-                            self.edit_path = p.display().to_string();
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("备注").weak());
-                    ui.add(egui::TextEdit::multiline(&mut self.edit_note).desired_rows(2).desired_width(430.0));
-                });
-                let mut do_save_edit = false;
-                ui.horizontal(|ui| {
-                    if ui.button("💾 保存修改").clicked() {
-                        do_save_edit = true;
-                    }
-                });
-                if do_save_edit {
-                    let np = self.edit_port.trim().to_string();
-                    let npath = self.edit_path.trim().to_string();
-                    let nnote = self.edit_note.clone();
-                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
-                        entry.port = np.clone();
-                        entry.path = npath.clone();
-                        entry.note = nnote.clone();
-                    }
-                    let _ = self.model_store.save();
-                    self.edit_key = None;
-                    self.message = format!("{} 已保存", m.name);
-                }
-
+                let mport = if m.port.is_empty() { "8081".to_string() } else { m.port.clone() };
+                let mrunning = script::model_running(&m);
+                ui.label(egui::RichText::new(format!("llama · 端口 {}", mport)).weak());
                 ui.add_space(8.0);
 
-                // 接口地址（点击复制）
-                let port = if self.edit_port.trim().is_empty() { "8081".to_string() } else { self.edit_port.trim().to_string() };
-                let api_url = format!("http://127.0.0.1:{}/v1", port);
+                // 状态卡片（和脚本详情一致）
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("接口地址").weak());
-                    if ui
-                        .selectable_label(false, egui::RichText::new(&api_url).color(egui::Color32::from_rgb(120, 170, 255)))
-                        .on_hover_text("点击复制")
-                        .clicked()
-                    {
-                        ui.output_mut(|o| o.copied_text = api_url.clone());
-                        self.message = format!("已复制 {}", api_url);
-                    }
+                    let (state, sc) = if mrunning {
+                        ("运行中", egui::Color32::from_rgb(70, 200, 120))
+                    } else {
+                        ("已停止", egui::Color32::from_rgb(150, 150, 150))
+                    };
+                    status_card(ui, "状态", state, sc);
+                    status_card(ui, "端口", &format!(":{}", mport), egui::Color32::WHITE);
+                    status_card(ui, "显存", &self.status.vram, egui::Color32::WHITE);
+                    status_card(ui, "温度", &self.status.temp, egui::Color32::WHITE);
+                    status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
                 });
 
-                // 参数摘要
-                let p = &m.params;
-                let summary = format!(
-                    "ngl={} fa={} ctx={} threads={} batch={} parallel={}",
-                    if p.ngl.is_empty() { "-" } else { &p.ngl },
-                    if p.fa.is_empty() { "-" } else { &p.fa },
-                    if p.ctx.is_empty() { "-" } else { &p.ctx },
-                    if p.threads.is_empty() { "-" } else { &p.threads },
-                    if p.batch.is_empty() { "-" } else { &p.batch },
-                    if p.parallel.is_empty() { "-" } else { &p.parallel },
-                );
-                ui.label(egui::RichText::new(summary).weak().size(11.0));
-                if !m.mmproj.is_empty() {
-                    ui.label(egui::RichText::new("视觉 ✓").color(egui::Color32::from_rgb(80, 200, 120)).size(11.0));
+                // 运行时指标（预填 / 解码 / 草稿接受率 / KV）
+                {
+                    let stats = script::extract_stats(&self.log_cache);
+                    let dash = "-/-".to_string();
+                    let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };
+                    let ev = if stats.eval_speed.is_empty() { &dash } else { &stats.eval_speed };
+                    let da = if stats.draft_accept.is_empty() { &dash } else { &stats.draft_accept };
+                    let kv = if stats.kv_ctx.is_empty() { &dash } else { &stats.kv_ctx };
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        status_card(ui, "预填速度", pv, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, "解码速度", ev, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, "草稿接受率", da, egui::Color32::from_rgb(120, 170, 255));
+                        status_card(ui, "KV 缓存", kv, egui::Color32::from_rgb(200, 160, 255));
+                    });
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
                 let llama_dir = self.config.llama_path.clone();
                 ui.horizontal(|ui| {
-                    if !llama_dir.is_empty() && ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
+                    if !llama_dir.is_empty()
+                        && !mrunning
+                        && ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked()
+                    {
                         action = Some(script::start_llama_direct(&llama_dir, &m));
                     }
-                    if ui.add_sized([110.0, 40.0], egui::Button::new("⏹ 停止")).clicked() {
+                    if mrunning && ui.add_sized([110.0, 40.0], egui::Button::new("⏹ 停止")).clicked() {
                         action = Some(script::stop_llama_direct(&m));
                     }
                     if ui.add_sized([110.0, 40.0], egui::Button::new("打开网页")).clicked() {
                         let chat = script::chat_html_path();
-                        let url = format!("file://{}?port={}", chat.display(), port);
+                        let url = format!("file://{}?port={}", chat.display(), mport);
                         open_in_browser(&url);
                     }
-                    if !llama_dir.is_empty() && ui.add_sized([110.0, 40.0], egui::Button::new("🔬 调优")).clicked() {
+                    if !llama_dir.is_empty()
+                        && ui.add_sized([110.0, 40.0], egui::Button::new("🔬 自动调优")).clicked()
+                    {
                         let llama = llama_dir.clone();
                         let model_path = m.path.clone();
                         let name = m.name.clone();
@@ -1361,13 +1421,124 @@ impl eframe::App for App {
                 });
 
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("✏ 改名").clicked() {
-                        self.rename_open = Some(SelectedItem::Model(m.name.clone()));
-                        self.rename_buf = m.name.clone();
-                    }
-                    ui.label(egui::RichText::new("双击左侧条目也可改名").weak());
-                });
+
+                if self.tab == Tab::Log {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("🔄 刷新日志").clicked() {
+                            self.log_cache = script::read_model_log_tail(&m, 200);
+                        }
+                        ui.label(egui::RichText::new("日志文件").weak());
+                        ui.monospace(script::model_log_path_display(&m));
+                    });
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        let text = if self.log_cache.is_empty() {
+                            "（暂无日志，启动模型后写入）".to_string()
+                        } else {
+                            self.log_cache.clone()
+                        };
+                        ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)));
+                    });
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let key = format!("m:{}", m.name);
+                        if self.edit_key.as_deref() != Some(key.as_str()) {
+                            self.edit_key = Some(key.clone());
+                            self.edit_path = m.path.clone();
+                            self.edit_port = mport.clone();
+                            self.edit_note = m.note.clone();
+                            self.m_edit = m.params.clone();
+                        }
+
+                        // 接口地址（点击复制）
+                        let api_url = format!("http://127.0.0.1:{}/v1", mport);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("接口地址").weak());
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    egui::RichText::new(&api_url)
+                                        .color(egui::Color32::from_rgb(120, 170, 255)),
+                                )
+                                .on_hover_text("点击复制")
+                                .clicked()
+                            {
+                                ui.output_mut(|o| o.copied_text = api_url.clone());
+                                self.message = format!("已复制 {}", api_url);
+                            }
+                        });
+                        if ui.button("✏ 改名").clicked() {
+                            self.editing = Some(SelectedItem::Model(m.name.clone()));
+                            self.editing_buf = m.name.clone();
+                            self.edit_focus = true;
+                            self.filter = Filter::All;
+                        }
+
+                        ui.separator();
+
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("端口").weak());
+                            ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("模型路径").weak());
+                            ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(520.0));
+                            if ui.button("浏览…").clicked() {
+                                if let Some(p) = pick_gguf_file() {
+                                    self.edit_path = p.display().to_string();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("备注").weak());
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.edit_note)
+                                    .desired_rows(2)
+                                    .desired_width(430.0),
+                            );
+                        });
+                        if !m.mmproj.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("视觉 mmproj：{}", m.mmproj))
+                                    .weak()
+                                    .size(11.0),
+                            );
+                        }
+
+                        ui.separator();
+                        ui.label(egui::RichText::new("启动参数（改完点保存，下次启动生效）").weak());
+                        egui::Grid::new("model_param_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                param_row(ui, "上下文 ctx", &mut self.m_edit.ctx, "如 8192");
+                                param_row(ui, "GPU 层数 ngl", &mut self.m_edit.ngl, "如 99");
+                                param_row(ui, "KV 类型 fa", &mut self.m_edit.fa, "on / off");
+                                param_row(ui, "线程数 threads", &mut self.m_edit.threads, "如 12");
+                                param_row(ui, "批大小 batch", &mut self.m_edit.batch, "如 2048");
+                                param_row(ui, "并发 parallel", &mut self.m_edit.parallel, "如 1");
+                            });
+
+                        ui.add_space(8.0);
+                        if ui.button("💾 保存修改").clicked() {
+                            let np = self.edit_port.trim().to_string();
+                            let npath = self.edit_path.trim().to_string();
+                            let nnote = self.edit_note.clone();
+                            let nparams = self.m_edit.clone();
+                            if let Some(entry) =
+                                self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                            {
+                                entry.port = np.clone();
+                                entry.path = npath.clone();
+                                entry.note = nnote.clone();
+                                entry.params = nparams;
+                            }
+                            let _ = self.model_store.save();
+                            self.edit_key = None;
+                            self.message = format!("{} 已保存", m.name);
+                        }
+                    });
+                }
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label(egui::RichText::new("从左侧选择一个模型").weak());
@@ -1379,94 +1550,18 @@ impl eframe::App for App {
             }
         });
 
-        // 底部：一键组合按钮
-        egui::TopBottomPanel::bottom("combo").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("一键组合").weak());
-                if ui.button("聊天+自拍").clicked() {
-                    self.message = script::combo("all");
-                }
-                if ui.button("只聊天").clicked() {
-                    self.message = script::combo("chat");
-                }
-                if ui.button("只自拍").clicked() {
-                    self.message = script::combo("draw");
-                }
-                if ui.button("全部停止").clicked() {
-                    self.message = script::combo("stop");
-                }
-            });
-            ui.add_space(4.0);
-        });
-
-        // 重命名弹窗（左侧条目双击触发）
-        if self.rename_open.is_some() {
-            let mut close = false;
-            let mut ok = false;
-            egui::Window::new("重命名")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("新名字");
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.rename_buf).desired_width(260.0),
-                        );
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            ok = true;
-                        }
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("确定").clicked() {
-                            ok = true;
-                        }
-                        if ui.button("取消").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-
-            if ok {
-                if let Some(target) = self.rename_open.clone() {
-                    let new = self.rename_buf.trim().to_string();
-                    match target {
-                        SelectedItem::Model(old) => {
-                            if self.model_store.rename(&old, &new) {
-                                let _ = self.model_store.save();
-                                if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &old) {
-                                    self.selected = Some(SelectedItem::Model(new.clone()));
-                                }
-                                self.edit_key = None;
-                                self.message = format!("已改名为 {}", new);
-                            } else {
-                                self.message = "改名失败：名字为空或重名".to_string();
-                            }
-                        }
-                        SelectedItem::Script(num) => {
-                            if new.is_empty() {
-                                self.message = "名字不能为空".to_string();
-                            } else if let Some(sc) = self.scripts.iter().find(|x| x.num == num) {
-                                match script::set_meta(&sc.path, "@name", &new) {
-                                    Ok(_) => {
-                                        self.message = format!("已改名为 {}", new);
-                                        self.refresh();
-                                    }
-                                    Err(e) => self.message = format!("改名失败：{}", e),
-                                }
-                            }
-                        }
-                    }
-                }
-                close = true;
-            }
-            if close {
-                self.rename_open = None;
-            }
-        }
     }
+}
+
+/// 一行「标签 + 输入框」，用在模型参数表里。
+fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+    ui.label(egui::RichText::new(label).weak());
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .desired_width(140.0)
+            .hint_text(hint),
+    );
+    ui.end_row();
 }
 
 fn filter_button(ui: &mut egui::Ui, label: &str, filter: Filter, current: &mut Filter) {

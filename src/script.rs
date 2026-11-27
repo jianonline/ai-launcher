@@ -36,19 +36,38 @@ pub enum ScriptKind {
 impl ScriptKind {
     pub fn label(&self) -> &'static str {
         match self {
-            ScriptKind::Llama => "llama.cpp",
-            ScriptKind::Strata => "Strata",
-            ScriptKind::Sd => "出图",
-            ScriptKind::Diffusers => "diffusers",
+            ScriptKind::Llama => "llama",
+            ScriptKind::Strata => "strata",
+            ScriptKind::Sd => "ComfyUI",
+            ScriptKind::Diffusers => "SD",
         }
     }
     pub fn from_str(s: &str) -> Self {
         match s {
             "strata" => ScriptKind::Strata,
-            "sd" | "saya" => ScriptKind::Sd,
+            "sd" | "saya" | "comfyui" => ScriptKind::Sd,
             "diffusers" => ScriptKind::Diffusers,
             _ => ScriptKind::Llama,
         }
+    }
+}
+
+/// 各组默认端口：对话类（llama / strata）8080，出图类（ComfyUI / SD）8081。
+/// 脚本里没写 @port 时用它兜底，用户仍可在详情页改。
+pub fn default_port(kind: ScriptKind) -> &'static str {
+    match kind {
+        ScriptKind::Llama | ScriptKind::Strata => "8080",
+        ScriptKind::Sd | ScriptKind::Diffusers => "8081",
+    }
+}
+
+/// 互斥分组：0 = 对话类（llama / strata 只能同时开一个），
+/// 1 = 出图类（ComfyUI / SD 只能同时开一个）。
+/// 两组之间互不影响——可以各跑一个。
+pub fn kind_group(kind: ScriptKind) -> u8 {
+    match kind {
+        ScriptKind::Llama | ScriptKind::Strata => 0,
+        ScriptKind::Sd | ScriptKind::Diffusers => 1,
     }
 }
 
@@ -151,7 +170,7 @@ pub fn scan_scripts() -> Vec<ModelScript> {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
             stem.get(3..).unwrap_or(stem).trim().to_string()
         });
-        let port = parse_port(&content).unwrap_or_else(|| "8080".to_string());
+        let port = parse_port(&content).unwrap_or_else(|| default_port(kind).to_string());
         let model_files = extract_model_files(&content);
         out.push(ModelScript {
             num,
@@ -330,15 +349,26 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
 }
 
 fn port_listening(port: &str) -> bool {
+    // 先用 TCP 直连（纯 Rust，无子进程开销，对 127.0.0.1 / 0.0.0.0 上的服务都有效）
+    if let Ok(p) = port.trim().parse::<u16>() {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+        use std::time::Duration;
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p);
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(160)).is_ok() {
+            return true;
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
-        // Windows: netstat -ano
+        // 兜底：netstat -ano（服务只监听具体网卡地址时 TCP 直连会漏）
         let out = crate::proc::hidden("netstat")
             .args(["-ano"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
-        out.lines().any(|l| l.contains(&format!(":{}", port)) && l.contains("LISTENING"))
+        out.lines()
+            .any(|l| l.contains(&format!(":{}", port)) && l.contains("LISTENING"))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -384,13 +414,24 @@ fn find_bash() -> Option<String> {
 /// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
 /// 通过环境变量覆盖脚本默认路径（llama/sd/comfy）。
 pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -> String {
-    // 停掉其他正在运行的
+    // 只在同一互斥组内清场：llama/strata 一组、ComfyUI/SD 一组，两组可各跑一个
+    let group = kind_group(s.kind);
     let mut stopped = Vec::new();
     for other in all {
-        if other.num != s.num && other.running {
+        if other.num != s.num && other.running && kind_group(other.kind) == group {
             stop_script(other);
             stopped.push(other.num.clone());
         }
+    }
+    // 对话类还要清掉「模型库直接启动」的 llama-server 与残留 strata，否则端口会撞
+    #[cfg(target_os = "windows")]
+    if group == 0 {
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/IM", "llama-server.exe"])
+            .output();
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/IM", "strata.exe"])
+            .output();
     }
 
     #[cfg(target_os = "windows")]
@@ -525,29 +566,56 @@ pub fn start_llama_direct(llama_bin_dir: &str, model: &crate::model_store::Llama
         args.push(p.parallel.clone());
     }
 
-    // 日志
+    // 日志：写文件，UI 的「日志/速度」和运行指标（预填/解码）都靠它
     let log = model_log_path(model);
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
 
     #[cfg(target_os = "windows")]
     let out = {
+        // 对话类同时只能有一个引擎：先清场
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/IM", "llama-server.exe"])
+            .output();
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/IM", "strata.exe"])
+            .output();
         let mut cmd = crate::proc::hidden(&server);
         cmd.args(&args);
-        cmd.stdout(std::process::Stdio::null());
-        cmd.stderr(std::process::Stdio::null());
+        match std::fs::File::create(&log) {
+            Ok(f) => {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(std::process::Stdio::from(f2));
+                }
+                cmd.stderr(std::process::Stdio::from(f));
+            }
+            Err(_) => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+            }
+        }
         cmd.spawn()
     };
 
     #[cfg(not(target_os = "windows"))]
     let out = {
         let mut cmd = crate::proc::hidden("setsid");
-        cmd.arg(&server).args(&args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+        cmd.arg(&server).args(&args).stdin(std::process::Stdio::null());
+        match std::fs::File::create(&log) {
+            Ok(f) => {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(std::process::Stdio::from(f2));
+                }
+                cmd.stderr(std::process::Stdio::from(f));
+            }
+            Err(_) => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+            }
+        }
         cmd.spawn()
     };
-
-    let _ = log;
     match out {
         Ok(_) => format!("已启动模型 {}（端口 {}，加载中）", model.name, port),
         Err(e) => format!("启动失败：{}", e),
@@ -580,6 +648,11 @@ fn model_log_path(model: &crate::model_store::LlamaModel) -> PathBuf {
 
     let safe_name = model.name.replace(['/', '\\', ' '], "_");
     PathBuf::from(format!("{}/ai-launcher", home)).join(format!("{}.log", safe_name))
+}
+
+/// 模型日志文件路径（给 UI 显示用）。
+pub fn model_log_path_display(model: &crate::model_store::LlamaModel) -> String {
+    model_log_path(model).display().to_string()
 }
 
 /// 读取模型库模型的日志尾部。
@@ -642,6 +715,7 @@ pub fn stop_script(s: &ModelScript) -> String {
 }
 
 /// 一键组合：调用 50-一键脚本。
+#[allow(dead_code)] // 一键组合按钮已从界面移除，函数留着备用
 pub fn combo(mode: &str) -> String {
     let arg = match mode {
         "all" => "",
@@ -1412,6 +1486,7 @@ mod tests {
             assert!(!s.name.is_empty(), "名字不应为空");
         }
     }
+
 
     #[test]
     fn test_extract_speed() {
