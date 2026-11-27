@@ -518,17 +518,18 @@ impl App {
 
         if do_add {
             if let Some(model_path) = pick_gguf_file() {
-                // 问是否选 mmproj（可选，简单起见先只加模型，mmproj 留空）
                 let name = model_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("model")
                     .trim_end_matches(".gguf")
                     .to_string();
+                // 自动检测同目录的 mmproj（视觉）文件
+                let mmproj = script::find_mmproj(&model_path.display().to_string()).unwrap_or_default();
                 let model = LlamaModel {
                     name,
                     path: model_path.display().to_string(),
-                    mmproj: String::new(),
+                    mmproj,
                     port: "8081".to_string(),
                     params: Default::default(),
                 };
@@ -558,6 +559,20 @@ impl App {
                 });
                 ui.label(egui::RichText::new(&m.path).weak().size(11.0));
 
+                // 视觉状态
+                let mmproj = script::find_mmproj(&m.path);
+                let vision_supported = mmproj.is_some() || !m.mmproj.is_empty();
+                let vision_text = if !m.mmproj.is_empty() {
+                    egui::RichText::new("视觉 ✓")
+                        .color(egui::Color32::from_rgb(80, 200, 120))
+                } else if vision_supported {
+                    egui::RichText::new("视觉（可添加）")
+                        .color(egui::Color32::from_rgb(120, 170, 255))
+                } else {
+                    egui::RichText::new("不支持视觉").weak()
+                };
+                ui.label(vision_text.size(11.0));
+
                 // 参数摘要
                 let p = &m.params;
                 let summary = format!(
@@ -578,6 +593,15 @@ impl App {
                     }
                     if !llama_dir.is_empty() && ui.button("🔬 自动调优").clicked() {
                         action_idx = Some((idx, "tune"));
+                    }
+                    // 视觉按钮：支持→可点，不支持→灰色禁用
+                    if vision_supported {
+                        if ui.button("👁 添加视觉").clicked() {
+                            action_idx = Some((idx, "add_vision"));
+                        }
+                    } else {
+                        ui.add_enabled(false, egui::Button::new("👁 添加视觉"))
+                            .on_hover_text("此模型不支持视觉（无 mmproj 文件）");
                     }
                     if ui.button("🗑 删除").clicked() {
                         action_idx = Some((idx, "delete"));
@@ -617,6 +641,18 @@ impl App {
                     self.model_store.remove(&m.name);
                     let _ = self.model_store.save();
                     self.message = format!("已删除 {}", m.name);
+                }
+                "add_vision" => {
+                    // 自动找同目录 mmproj 文件并关联
+                    if let Some(mmproj) = script::find_mmproj(&m.path) {
+                        if let Some(existing) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                            existing.mmproj = mmproj.clone();
+                            let _ = self.model_store.save();
+                            self.message = format!("已为 {} 添加视觉：{}", m.name, mmproj);
+                        }
+                    } else {
+                        self.message = "未找到 mmproj 文件".to_string();
+                    }
                 }
                 _ => {}
             }

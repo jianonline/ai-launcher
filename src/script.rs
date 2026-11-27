@@ -1056,6 +1056,22 @@ pub fn resolve_sd_dir(root: &str) -> String {
     find_exec_dir(root, &format!("sd-server{}", exe_suffix()))
 }
 
+/// 检测模型是否支持视觉：检查同目录是否有 mmproj 文件。
+/// 返回找到的 mmproj 路径（None = 不支持视觉）。
+pub fn find_mmproj(model_path: &str) -> Option<String> {
+    let model = std::path::Path::new(model_path);
+    let dir = model.parent()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+        if name.ends_with(".gguf") && name.contains("mmproj") {
+            return Some(p.display().to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,6 +1090,21 @@ mod tests {
         let found = find_exec_dir(&root, "llama-server");
         // 应找到某个 bin 目录（含 llama-server）
         assert!(found.contains("bin"), "应找到 bin 子目录，实际: {}", found);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_find_mmproj() {
+        let tmp = std::env::temp_dir().join("ai-launcher-test-mmproj");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("model.gguf"), "x").unwrap();
+        std::fs::write(tmp.join("model.mmproj-Q8_0.gguf"), "x").unwrap();
+
+        let found = find_mmproj(&tmp.join("model.gguf").display().to_string());
+        assert!(found.is_some(), "应找到 mmproj 文件");
+        assert!(found.unwrap().contains("mmproj"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
