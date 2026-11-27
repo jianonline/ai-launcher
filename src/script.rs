@@ -307,7 +307,8 @@ fn port_listening(port: &str) -> bool {
 }
 
 /// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
-pub fn start_script(s: &ModelScript, all: &[ModelScript]) -> String {
+/// `llama_path` 非空时通过 LLAMA 环境变量覆盖脚本默认的 llama.cpp 路径。
+pub fn start_script(s: &ModelScript, all: &[ModelScript], llama_path: &str) -> String {
     // 停掉其他正在运行的
     let mut stopped = Vec::new();
     for other in all {
@@ -320,23 +321,28 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript]) -> String {
     #[cfg(target_os = "windows")]
     let out = {
         // Windows: cmd /c start 打开新窗口运行 .bat
-        Command::new("cmd")
-            .args(["/c", "start", "", "/min"])
-            .arg(&s.path)
-            .spawn()
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "start", "", "/min"]).arg(&s.path);
+        if !llama_path.is_empty() {
+            cmd.env("LLAMA_DIR", llama_path);
+        }
+        cmd.spawn()
     };
 
     #[cfg(not(target_os = "windows"))]
     let out = {
         // Linux: setsid bash 脱离进程组，stdin 重定向 null
-        Command::new("setsid")
-            .arg("bash")
+        let mut cmd = Command::new("setsid");
+        cmd.arg("bash")
             .arg(&s.path)
             .env("AI_IN_TERMINAL", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null());
+        if !llama_path.is_empty() {
+            cmd.env("LLAMA", llama_path);
+        }
+        cmd.spawn()
     };
 
     match out {

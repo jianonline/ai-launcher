@@ -3,10 +3,12 @@
 //! 扫描 scripts/ 目录里的模型脚本，点一下启动/切换模型。
 //! 功能对齐原 Python 版：分组、启动/停止（互斥）、实时状态（显存/温度/GPU）、一键组合。
 
+mod config;
 mod script;
 mod system;
 
 use eframe::egui;
+use config::Config;
 use script::{BenchPoint, ModelScript, ScriptKind, TuneParams};
 use system::SystemStatus;
 
@@ -57,6 +59,8 @@ struct App {
     bench_msg: String,
     /// 一键优化：后台任务结果句柄（Arc<Mutex<Option<结果>>>）
     bench_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<BenchPoint>>>>>,
+    /// 应用配置（llama.cpp 路径等）
+    config: Config,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -64,6 +68,7 @@ enum Tab {
     Detail,
     Tune,
     Log,
+    Settings,
 }
 
 impl App {
@@ -86,6 +91,7 @@ impl App {
             bench_running: false,
             bench_msg: String::new(),
             bench_handle: None,
+            config: Config::load(),
         }
     }
 
@@ -352,6 +358,70 @@ impl App {
             });
         }
     }
+
+    /// 设置页：指定 llama.cpp 路径等。
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("llama.cpp 路径").strong());
+        ui.label(
+            egui::RichText::new(
+                "双平台 llama.cpp 版本不同，可在此指定要用的版本目录（含 llama-server / llama-bench 的 bin 目录）",
+            )
+            .weak(),
+        );
+        ui.add_space(8.0);
+
+        // 当前路径显示
+        let cur = if self.config.llama_path.is_empty() {
+            "（未指定，用脚本默认值）".to_string()
+        } else {
+            self.config.llama_path.clone()
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("当前路径：").weak());
+            ui.monospace(&cur);
+        });
+
+        ui.add_space(8.0);
+
+        // 选择文件夹 + 清除
+        let mut do_pick = false;
+        let mut do_clear = false;
+        ui.horizontal(|ui| {
+            if ui.add_sized([140.0, 32.0], egui::Button::new("📁 选择文件夹")).clicked() {
+                do_pick = true;
+            }
+            if !self.config.llama_path.is_empty() && ui.button("清除").clicked() {
+                do_clear = true;
+            }
+        });
+
+        if do_pick {
+            if let Some(dir) = pick_directory() {
+                self.config.llama_path = dir.display().to_string();
+                if let Err(e) = self.config.save() {
+                    self.message = format!("保存配置失败：{}", e);
+                } else {
+                    self.message = format!("已设置 llama.cpp 路径：{}", self.config.llama_path);
+                }
+            }
+        }
+        if do_clear {
+            self.config.llama_path.clear();
+            if let Err(e) = self.config.save() {
+                self.message = format!("保存配置失败：{}", e);
+            } else {
+                self.message = "已清除，恢复脚本默认值".to_string();
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(egui::RichText::new("说明").weak());
+        ui.label("· 指定后，启动模型时用该目录的 llama-server");
+        ui.label("· 目录里需包含 llama-server（Windows 为 llama-server.exe）");
+        ui.label("· 留空则用脚本里写死的默认版本");
+        ui.label("· 配置保存在项目根目录 config.json");
+    }
 }
 
 impl eframe::App for App {
@@ -477,6 +547,21 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut action: Option<String> = None;
+
+            // 全局 tab 栏（设置页不依赖选中模型）
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Detail, "详情");
+                ui.selectable_value(&mut self.tab, Tab::Tune, "调参");
+                ui.selectable_value(&mut self.tab, Tab::Log, "日志/速度");
+                ui.selectable_value(&mut self.tab, Tab::Settings, "⚙ 设置");
+            });
+            ui.separator();
+
+            if self.tab == Tab::Settings {
+                self.settings_tab(ui);
+                return;
+            }
+
             if let Some(s) = self.selected_script() {
                 ui.heading(format!("{} 号 · {}", s.num, s.name));
                 ui.label(
@@ -537,23 +622,15 @@ impl eframe::App for App {
                         }
                     } else {
                         if ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
-                            action = Some(script::start_script(&s, &self.scripts));
+                            action = Some(script::start_script(&s, &self.scripts, &self.config.llama_path));
                         }
                     }
                     if ui.add_sized([110.0, 40.0], egui::Button::new("切换到此")).clicked() {
-                        action = Some(script::start_script(&s, &self.scripts));
+                        action = Some(script::start_script(&s, &self.scripts, &self.config.llama_path));
                     }
                 });
 
                 ui.add_space(8.0);
-
-                // Tab 切换
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Detail, "详情");
-                    ui.selectable_value(&mut self.tab, Tab::Tune, "调参");
-                    ui.selectable_value(&mut self.tab, Tab::Log, "日志/速度");
-                });
-                ui.separator();
 
                 match self.tab {
                     Tab::Detail => {
@@ -580,6 +657,9 @@ impl eframe::App for App {
                     }
                     Tab::Log => {
                         self.log_tab(ui, &s);
+                    }
+                    Tab::Settings => {
+                        self.settings_tab(ui);
                     }
                 }
             } else {
@@ -672,6 +752,51 @@ if ($d.ShowDialog() -eq 'OK') { $d.FileName }
         }
         let p = std::path::PathBuf::from(path);
         if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
+/// 用系统文件选择器选文件夹（Linux: kdialog/zenity --directory，Windows: PowerShell）。
+fn pick_directory() -> Option<std::path::PathBuf> {
+    use std::process::Command;
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.FolderBrowserDialog
+$d.Description = "选择 llama.cpp 目录"
+if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
+"#;
+        let out = Command::new("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        return if p.is_dir() { Some(p) } else { None };
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (prog, args): (&str, &[&str]) = if Command::new("kdialog").arg("--version").output().is_ok() {
+            ("kdialog", &["--getexistingdirectory", "."])
+        } else {
+            ("zenity", &["--file-selection", "--directory"])
+        };
+        let out = Command::new(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.is_dir() {
             Some(p)
         } else {
             None
