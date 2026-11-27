@@ -74,6 +74,8 @@ struct App {
     model_store: ModelStore,
     /// 模型库调优结果回传（Arc<Mutex<Option<(模型名, ModelParams)>>>）
     tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<(String, model_store::ModelParams)>>>>,
+    /// Strata 最新版本查询结果（None=未查询，Some=已查询）
+    strata_latest: Option<system::StrataLatest>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -108,6 +110,7 @@ impl App {
             config: Config::load(),
             model_store: ModelStore::load(),
             tune_result_handle: None,
+            strata_latest: None,
         }
     }
 
@@ -511,15 +514,48 @@ impl App {
         ui.add_space(4.0);
 
         let strata_info = system::StrataInfo::probe();
-        // 显示探测结果
+        // 显示探测结果 + 检测最新版按钮
         let (version_text, version_color) = if !strata_info.version.is_empty() {
             (format!("版本 {}", strata_info.version), egui::Color32::from_rgb(80, 200, 120))
         } else {
             ("未检测到 Strata".to_string(), egui::Color32::from_rgb(200, 160, 80))
         };
+        let mut do_check_latest = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(version_text).color(version_color).strong());
+            if ui.button("🔍 检测最新版").clicked() {
+                do_check_latest = true;
+            }
         });
+
+        // 最新版检测结果
+        if do_check_latest {
+            self.message = "正在检测 Strata 最新版本…".to_string();
+            // 同步查询（curl 有 10s 超时，网络快时毫秒级返回）
+            self.strata_latest = system::check_strata_latest();
+            match &self.strata_latest {
+                Some(l) => self.message = format!("检测完成，最新版 {}", l.version),
+                None => self.message = "检测失败（无网络或 GitHub API 不可达）".to_string(),
+            }
+        }
+
+        if let Some(latest) = &self.strata_latest {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("最新版：").weak());
+                ui.label(egui::RichText::new(&latest.version).color(egui::Color32::from_rgb(120, 170, 255)).strong());
+                if latest.is_newer {
+                    ui.label(egui::RichText::new("（有更新）").color(egui::Color32::from_rgb(230, 180, 60)));
+                }
+                // 点击版本号跳转下载页
+                if ui
+                    .selectable_label(false, egui::RichText::new("前往下载页面").color(egui::Color32::from_rgb(120, 170, 255)))
+                    .on_hover_text("打开 GitHub 下载页面")
+                    .clicked()
+                {
+                    open_in_browser("https://github.com/Niko1221/Strata/releases/latest");
+                }
+            });
+        }
 
         // 路径显示（用户指定的优先，否则显示探测到的）
         let strata_cur = if !self.config.strata_path.is_empty() {

@@ -248,6 +248,74 @@ fn infer_strata_root(bin: &str) -> String {
     String::new()
 }
 
+/// Strata 最新版本查询结果。
+#[derive(Clone, Debug, Default)]
+pub struct StrataLatest {
+    /// 最新版本号（如 0.2.22）
+    pub version: String,
+    /// 是否比当前已安装版本新
+    pub is_newer: bool,
+}
+
+/// 检测 Strata 最新版本：查 GitHub releases/latest API。
+/// 返回 None 表示查询失败（无网络等）。
+/// 跨平台：Windows 用 PowerShell Invoke-RestMethod，Linux 用 curl。
+pub fn check_strata_latest() -> Option<StrataLatest> {
+    let url = "https://api.github.com/repos/Niko1221/Strata/releases/latest";
+
+    #[cfg(target_os = "windows")]
+    let body = {
+        // Windows 用 PowerShell 的 Invoke-RestMethod（系统自带，无依赖）
+        let ps = format!(
+            "try {{ (Invoke-RestMethod -Uri '{}' -TimeoutSec 10) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
+            url
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let body = {
+        let out = Command::new("curl")
+            .args(["-sL", "--max-time", "10", url])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // 解析 tag_name（如 "v0.2.22"）
+    let tag = extract_json_string(&body, "tag_name")?;
+    let version = tag.trim_start_matches('v').to_string();
+
+    // 对比当前版本
+    let cur = StrataInfo::probe().version;
+    let is_newer = !cur.is_empty() && version != cur;
+
+    Some(StrataLatest { version, is_newer })
+}
+
+/// 从 JSON 文本里提取某个字符串字段的值（极简解析，够用即可）。
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let val_start = &rest[colon + 1..];
+    let val_start = val_start.trim_start();
+    if !val_start.starts_with('"') {
+        return None;
+    }
+    let after_quote = &val_start[1..];
+    let end = after_quote.find('"')?;
+    Some(after_quote[..end].to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,6 +332,14 @@ mod tests {
         let bin = "/home/x/.local/share/strata/terminal/current/bin/strata";
         let root = infer_strata_root(bin);
         assert_eq!(root, "/home/x/.local/share/strata");
+    }
+
+    #[test]
+    fn test_extract_json_string() {
+        let json = r#"{"url":"x","tag_name":"v0.2.22","name":"Strata 0.2.22"}"#;
+        assert_eq!(extract_json_string(json, "tag_name"), Some("v0.2.22".to_string()));
+        assert_eq!(extract_json_string(json, "name"), Some("Strata 0.2.22".to_string()));
+        assert_eq!(extract_json_string(json, "nonexistent"), None);
     }
 }
 
