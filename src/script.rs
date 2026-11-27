@@ -377,6 +377,117 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -
     }
 }
 
+/// 直接启动 llama 模型（不依赖脚本）：用 llama.cpp 路径 + 模型参数拼命令。
+/// `llama_bin_dir` 为含 llama-server 的目录，`model` 为模型库条目。
+pub fn start_llama_direct(llama_bin_dir: &str, model: &crate::model_store::LlamaModel) -> String {
+    let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
+    let server = std::path::Path::new(llama_bin_dir).join(exe);
+
+    if !server.exists() {
+        return format!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display());
+    }
+    if !std::path::Path::new(&model.path).exists() {
+        return format!("模型文件不存在：{}", model.path);
+    }
+
+    // 拼参数
+    let mut args: Vec<String> = Vec::new();
+    args.push("-m".into());
+    args.push(model.path.clone());
+    if !model.mmproj.is_empty() {
+        args.push("--mmproj".into());
+        args.push(model.mmproj.clone());
+    }
+    let port = if model.port.is_empty() { "8081" } else { &model.port };
+    args.push("--port".into());
+    args.push(port.to_string());
+    args.push("--host".into());
+    args.push("0.0.0.0".into());
+    args.push("--metrics".into());
+
+    let p = &model.params;
+    if !p.ctx.is_empty() {
+        args.push("--ctx-size".into());
+        args.push(p.ctx.clone());
+    }
+    if !p.ngl.is_empty() {
+        args.push("-ngl".into());
+        args.push(p.ngl.clone());
+    }
+    if !p.fa.is_empty() {
+        args.push("-fa".into());
+        args.push(p.fa.clone());
+    }
+    if !p.threads.is_empty() {
+        args.push("-t".into());
+        args.push(p.threads.clone());
+    }
+    if !p.batch.is_empty() {
+        args.push("-b".into());
+        args.push(p.batch.clone());
+    }
+    if !p.parallel.is_empty() {
+        args.push("-np".into());
+        args.push(p.parallel.clone());
+    }
+
+    // 日志
+    let log = model_log_path(model);
+
+    #[cfg(target_os = "windows")]
+    let out = {
+        let mut cmd = Command::new(&server);
+        cmd.args(&args);
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
+        cmd.spawn()
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let out = {
+        let mut cmd = Command::new("setsid");
+        cmd.arg(&server).args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn()
+    };
+
+    let _ = log;
+    match out {
+        Ok(_) => format!("已启动模型 {}（端口 {}，加载中）", model.name, port),
+        Err(e) => format!("启动失败：{}", e),
+    }
+}
+
+/// 停止直接启动的 llama 模型（按端口 pkill / taskkill）。
+pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill").args(["/F", "/IM", "llama-server.exe"]).output();
+        format!("已停止 {}", model.name)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let port = if model.port.is_empty() { "8081" } else { &model.port };
+        let _ = Command::new("pkill")
+            .args(["-f", &format!("llama-server .*--port {}", port)])
+            .output();
+        format!("已停止 {}", model.name)
+    }
+}
+
+/// 直接启动模型的日志路径。
+fn model_log_path(model: &crate::model_store::LlamaModel) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+
+    let safe_name = model.name.replace(['/', '\\', ' '], "_");
+    PathBuf::from(format!("{}/ai-launcher", home)).join(format!("{}.log", safe_name))
+}
+
 /// 停止脚本（按平台）。
 pub fn stop_script(s: &ModelScript) -> String {
     #[cfg(target_os = "windows")]
@@ -793,10 +904,60 @@ pub fn bench_optimize(s: &ModelScript) -> Option<Vec<BenchPoint>> {
     Some(results)
 }
 
+/// 对任意 .gguf 模型自动调优：跑 llama-bench 测 ngl/fa 组合，返回最优参数集。
+/// `llama_bin_dir` 为含 llama-bench 的目录，`model_path` 为 .gguf 路径。
+/// 返回 None 表示 bench 失败（如找不到 llama-bench）。
+pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::model_store::ModelParams> {
+    let exe = if is_windows() { "llama-bench.exe" } else { "llama-bench" };
+    let bench = std::path::Path::new(llama_bin_dir).join(exe);
+    if !bench.exists() {
+        return None;
+    }
+
+    // 测试矩阵
+    let combos: Vec<(i32, &str)> = vec![
+        (99, "on"),
+        (99, "off"),
+        (0, "on"),
+    ];
+
+    let mut best_ngl = 99;
+    let mut best_fa = "on".to_string();
+    let mut best_tps = 0.0;
+
+    for (ngl, fa) in combos {
+        let mut cmd = Command::new(&bench);
+        cmd.arg("-m").arg(model_path)
+            .arg("-ngl").arg(ngl.to_string())
+            .arg("-fa").arg(fa)
+            .arg("-n").arg("128")
+            .arg("-p").arg("256")
+            .arg("-r").arg("1")
+            .arg("--no-warmup");
+        #[cfg(not(target_os = "windows"))]
+        cmd.env("HSA_OVERRIDE_GFX_VERSION", "10.3.0");
+        let out = cmd.output().ok()?;
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let tps = parse_bench_tg(&stdout);
+        if tps > best_tps {
+            best_tps = tps;
+            best_ngl = ngl;
+            best_fa = fa.to_string();
+        }
+    }
+
+    Some(crate::model_store::ModelParams {
+        ctx: String::new(), // ctx 由用户填或留空用默认
+        ngl: best_ngl.to_string(),
+        fa: best_fa,
+        threads: String::new(),
+        batch: String::new(),
+        parallel: String::new(),
+    })
+}
+
 /// 从 llama-bench 的 md 输出解析生成速度（tg 行的 t/s）。
 fn parse_bench_tg(md: &str) -> f64 {
-    // md 表格数据行形如：
-    // | model | size | params | backend | 99 | 1 | tg128 | 57.85 ± 0.00 |
     for line in md.lines() {
         if !line.contains("tg") {
             continue;

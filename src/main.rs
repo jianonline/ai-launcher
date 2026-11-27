@@ -4,11 +4,13 @@
 //! 功能对齐原 Python 版：分组、启动/停止（互斥）、实时状态（显存/温度/GPU）、一键组合。
 
 mod config;
+mod model_store;
 mod script;
 mod system;
 
 use eframe::egui;
 use config::Config;
+use model_store::{LlamaModel, ModelStore};
 use script::{BenchPoint, ModelScript, ScriptKind, TuneParams};
 use system::SystemStatus;
 
@@ -61,6 +63,10 @@ struct App {
     bench_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<BenchPoint>>>>>,
     /// 应用配置（llama.cpp 路径等）
     config: Config,
+    /// 模型库（直接管理的 llama 模型）
+    model_store: ModelStore,
+    /// 模型库调优结果回传（Arc<Mutex<Option<(模型名, ModelParams)>>>）
+    tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<(String, model_store::ModelParams)>>>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -69,6 +75,7 @@ enum Tab {
     Tune,
     Log,
     Settings,
+    Library,
 }
 
 impl App {
@@ -92,6 +99,8 @@ impl App {
             bench_msg: String::new(),
             bench_handle: None,
             config: Config::load(),
+            model_store: ModelStore::load(),
+            tune_result_handle: None,
         }
     }
 
@@ -326,6 +335,31 @@ impl App {
         }
     }
 
+    /// 轮询模型库调优结果。
+    fn poll_tune_result(&mut self) {
+        if let Some(handle) = self.tune_result_handle.take() {
+            let done = {
+                let guard = handle.lock().unwrap();
+                guard.is_some()
+            };
+            if done {
+                let res = handle.lock().unwrap().take();
+                if let Some((name, params)) = res {
+                    // 把调优参数写回模型库
+                    if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
+                        m.params = params;
+                        let _ = self.model_store.save();
+                        self.message = format!("{} 调优完成，参数已保存", name);
+                    }
+                } else {
+                    self.message = "调优失败（可能找不到 llama-bench 或模型加载出错）".to_string();
+                }
+            } else {
+                self.tune_result_handle = Some(handle);
+            }
+        }
+    }
+
     /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
     fn log_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
         if s.running || s.loading {
@@ -455,6 +489,139 @@ impl App {
         ui.label("· 留空则用脚本里写死的默认版本");
         ui.label("· 配置保存在项目根目录 config.json");
     }
+
+    /// 模型库：直接添加/调优/启动 llama 模型（不依赖脚本）。
+    fn library_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("直接管理 llama 模型").strong());
+        ui.label(
+            egui::RichText::new("选 .gguf 模型文件 → 自动调优生成参数 → 保存 → 一键启动，无需脚本").weak(),
+        );
+        ui.add_space(8.0);
+
+        // 检查 llama.cpp 路径是否已设置
+        let llama_dir = if self.config.llama_path.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(230, 180, 60), "⚠ 请先在「设置」页指定 llama.cpp 路径，才能启动/调优");
+            ui.add_space(6.0);
+            String::new()
+        } else {
+            self.config.llama_path.clone()
+        };
+
+        // 添加模型按钮
+        let mut do_add = false;
+        ui.horizontal(|ui| {
+            if ui.add_sized([160.0, 32.0], egui::Button::new("➕ 添加模型")).clicked() {
+                do_add = true;
+            }
+            ui.label(egui::RichText::new("（选 .gguf 文件）").weak());
+        });
+
+        if do_add {
+            if let Some(model_path) = pick_gguf_file() {
+                // 问是否选 mmproj（可选，简单起见先只加模型，mmproj 留空）
+                let name = model_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("model")
+                    .trim_end_matches(".gguf")
+                    .to_string();
+                let model = LlamaModel {
+                    name,
+                    path: model_path.display().to_string(),
+                    mmproj: String::new(),
+                    port: "8081".to_string(),
+                    params: Default::default(),
+                };
+                self.model_store.upsert(model);
+                let _ = self.model_store.save();
+                self.message = "已添加模型，可点「自动调优」生成参数".to_string();
+            }
+        }
+        ui.add_space(8.0);
+        ui.separator();
+
+        // 模型列表
+        if self.model_store.models.is_empty() {
+            ui.label(egui::RichText::new("（模型库为空，点「添加模型」）").weak());
+            return;
+        }
+
+        // 逐个展示模型
+        let mut action_idx: Option<(usize, &'static str)> = None; // (索引, "start"/"stop"/"tune"/"delete")
+        let mut idx = 0;
+        while idx < self.model_store.models.len() {
+            let m = &self.model_store.models[idx];
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&m.name).strong());
+                    ui.label(egui::RichText::new(format!(":{}", m.port)).weak());
+                });
+                ui.label(egui::RichText::new(&m.path).weak().size(11.0));
+
+                // 参数摘要
+                let p = &m.params;
+                let summary = format!(
+                    "ngl={} fa={} ctx={} threads={}",
+                    if p.ngl.is_empty() { "-" } else { &p.ngl },
+                    if p.fa.is_empty() { "-" } else { &p.fa },
+                    if p.ctx.is_empty() { "-" } else { &p.ctx },
+                    if p.threads.is_empty() { "-" } else { &p.threads },
+                );
+                ui.label(egui::RichText::new(summary).weak().size(11.0));
+
+                ui.horizontal(|ui| {
+                    if !llama_dir.is_empty() && ui.button("▶ 启动").clicked() {
+                        action_idx = Some((idx, "start"));
+                    }
+                    if ui.button("⏹ 停止").clicked() {
+                        action_idx = Some((idx, "stop"));
+                    }
+                    if !llama_dir.is_empty() && ui.button("🔬 自动调优").clicked() {
+                        action_idx = Some((idx, "tune"));
+                    }
+                    if ui.button("🗑 删除").clicked() {
+                        action_idx = Some((idx, "delete"));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            idx += 1;
+        }
+
+        // 处理动作
+        if let Some((i, act)) = action_idx {
+            let m = self.model_store.models[i].clone();
+            match act {
+                "start" => {
+                    self.message = script::start_llama_direct(&llama_dir, &m);
+                }
+                "stop" => {
+                    self.message = script::stop_llama_direct(&m);
+                }
+                "tune" => {
+                    use std::sync::{Arc, Mutex};
+                    self.message = format!("正在对 {} 调优（约 1~3 分钟）…", m.name);
+                    let llama = llama_dir.clone();
+                    let model_path = m.path.clone();
+                    let name = m.name.clone();
+                    let handle = Arc::new(Mutex::new(None));
+                    let h2 = handle.clone();
+                    std::thread::spawn(move || {
+                        let res = script::auto_tune_model(&llama, &model_path);
+                        let mut guard = h2.lock().unwrap();
+                        *guard = res.map(|p| (name.clone(), p));
+                    });
+                    self.tune_result_handle = Some(handle);
+                }
+                "delete" => {
+                    self.model_store.remove(&m.name);
+                    let _ = self.model_store.save();
+                    self.message = format!("已删除 {}", m.name);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -469,6 +636,12 @@ impl eframe::App for App {
         if self.bench_running {
             self.poll_bench();
             ctx.request_repaint(); // bench 期间持续刷新
+        }
+
+        // 轮询模型库调优结果
+        if self.tune_result_handle.is_some() {
+            self.poll_tune_result();
+            ctx.request_repaint();
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
@@ -581,17 +754,22 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut action: Option<String> = None;
 
-            // 全局 tab 栏（设置页不依赖选中模型）
+            // 全局 tab 栏（设置页/模型库不依赖选中模型）
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Detail, "详情");
                 ui.selectable_value(&mut self.tab, Tab::Tune, "调参");
                 ui.selectable_value(&mut self.tab, Tab::Log, "日志/速度");
+                ui.selectable_value(&mut self.tab, Tab::Library, "📦 模型库");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "⚙ 设置");
             });
             ui.separator();
 
             if self.tab == Tab::Settings {
                 self.settings_tab(ui);
+                return;
+            }
+            if self.tab == Tab::Library {
+                self.library_tab(ui);
                 return;
             }
 
@@ -698,6 +876,9 @@ impl eframe::App for App {
                     }
                     Tab::Settings => {
                         self.settings_tab(ui);
+                    }
+                    Tab::Library => {
+                        self.library_tab(ui);
                     }
                 }
             } else {
@@ -835,6 +1016,51 @@ if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }
         }
         let p = std::path::PathBuf::from(path);
         if p.is_dir() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
+/// 用系统文件选择器选 .gguf 模型文件。
+fn pick_gguf_file() -> Option<std::path::PathBuf> {
+    use std::process::Command;
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Filter = "GGUF 模型 (*.gguf)|*.gguf|所有文件|*.*"
+if ($d.ShowDialog() -eq 'OK') { $d.FileName }
+"#;
+        let out = Command::new("powershell").args(["-NoProfile", "-Command", ps]).output().ok()?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        return if p.exists() { Some(p) } else { None };
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (prog, args): (&str, &[&str]) = if Command::new("kdialog").arg("--version").output().is_ok() {
+            ("kdialog", &["--getopenfilename", ".", "*.gguf"])
+        } else {
+            ("zenity", &["--file-selection", "--file-filter=GGUF 模型 | *.gguf"])
+        };
+        let out = Command::new(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.exists() {
             Some(p)
         } else {
             None

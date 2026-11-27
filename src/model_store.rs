@@ -1,0 +1,126 @@
+//! 模型库：直接管理的 llama 模型（不依赖脚本）。
+//! 存 models.json（项目根目录），模型文件本身不移动，只记录路径。
+
+use std::path::PathBuf;
+
+/// 一个 llama 模型的完整信息。
+#[derive(Clone, Debug, Default)]
+pub struct LlamaModel {
+    pub name: String,
+    /// 模型 .gguf 文件路径
+    pub path: String,
+    /// 视觉 mmproj .gguf（可选）
+    pub mmproj: String,
+    /// 端口
+    pub port: String,
+    /// 调优后的参数
+    pub params: ModelParams,
+}
+
+/// llama.cpp 启动参数。
+#[derive(Clone, Debug, Default)]
+pub struct ModelParams {
+    pub ctx: String,      // --ctx-size
+    pub ngl: String,      // -ngl
+    pub fa: String,       // -fa on/off
+    pub threads: String,  // -t
+    pub batch: String,    // -b
+    pub parallel: String, // -np
+}
+
+/// 模型库（多个 llama 模型）。
+#[derive(Clone, Debug, Default)]
+pub struct ModelStore {
+    pub models: Vec<LlamaModel>,
+}
+
+impl ModelStore {
+    pub fn store_path() -> PathBuf {
+        let dir = crate::script::scripts_dir();
+        dir.parent()
+            .map(|p| p.join("models.json"))
+            .unwrap_or_else(|| PathBuf::from("models.json"))
+    }
+
+    pub fn load() -> Self {
+        let path = Self::store_path();
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+                let mut store = ModelStore::default();
+                if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        let get = |k: &str| -> String {
+                            item.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+                        };
+                        let pget = |k: &str| -> String {
+                            item.get("params")
+                                .and_then(|p| p.get(k))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        store.models.push(LlamaModel {
+                            name: get("name"),
+                            path: get("path"),
+                            mmproj: get("mmproj"),
+                            port: get("port"),
+                            params: ModelParams {
+                                ctx: pget("ctx"),
+                                ngl: pget("ngl"),
+                                fa: pget("fa"),
+                                threads: pget("threads"),
+                                batch: pget("batch"),
+                                parallel: pget("parallel"),
+                            },
+                        });
+                    }
+                }
+                return store;
+            }
+        }
+        ModelStore::default()
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::store_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let models: Vec<serde_json::Value> = self
+            .models
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "name": m.name,
+                    "path": m.path,
+                    "mmproj": m.mmproj,
+                    "port": m.port,
+                    "params": {
+                        "ctx": m.params.ctx,
+                        "ngl": m.params.ngl,
+                        "fa": m.params.fa,
+                        "threads": m.params.threads,
+                        "batch": m.params.batch,
+                        "parallel": m.params.parallel,
+                    }
+                })
+            })
+            .collect();
+        let json = serde_json::json!({ "models": models });
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
+    }
+
+    /// 添加或更新一个模型（按 name 去重）。
+    pub fn upsert(&mut self, model: LlamaModel) {
+        if let Some(existing) = self.models.iter_mut().find(|m| m.name == model.name) {
+            *existing = model;
+        } else {
+            self.models.push(model);
+        }
+    }
+
+    /// 删除一个模型（按 name）。
+    pub fn remove(&mut self, name: &str) {
+        self.models.retain(|m| m.name != name);
+    }
+}
