@@ -433,6 +433,69 @@ pub fn extract_speed(log: &str) -> (String, String) {
     (prompt, eval)
 }
 
+/// 运行时统计（预填/解码速度、草稿接受率、KV 上下文）。
+#[derive(Clone, Default)]
+pub struct RuntimeStats {
+    pub prompt_speed: String,
+    pub eval_speed: String,
+    pub draft_accept: String,
+    pub kv_ctx: String,
+}
+
+/// 从日志提取运行时统计。各项无数据则为空字符串。
+pub fn extract_stats(log: &str) -> RuntimeStats {
+    let (prompt_speed, eval_speed) = extract_speed(log);
+
+    // 草稿接受率：draft acceptance = 0.75926 ( 41 accepted / 54 generated)
+    let mut draft_accept = String::new();
+    for line in log.lines() {
+        if line.contains("draft acceptance") {
+            if let Some(idx) = line.find("draft acceptance") {
+                let rest = &line[idx + "draft acceptance".len()..];
+                // 找 = 后面的数字
+                if let Some(eq) = rest.find('=') {
+                    let num = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
+                    if let Ok(v) = num.parse::<f64>() {
+                        draft_accept = format!("{:.1}%", v * 100.0);
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    // KV 上下文：n_ctx_slot = 262144
+    let mut kv_ctx = String::new();
+    for line in log.lines() {
+        if line.contains("n_ctx_slot") {
+            if let Some(idx) = line.find("n_ctx_slot") {
+                let rest = &line[idx + "n_ctx_slot".len()..];
+                if let Some(eq) = rest.find('=') {
+                    // 提取数字（去掉逗号等）
+                    let raw = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
+                    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if let Ok(v) = digits.parse::<u64>() {
+                        // 转成 K 显示
+                        if v % 1024 == 0 {
+                            kv_ctx = format!("{}K", v / 1024);
+                        } else {
+                            kv_ctx = format!("{}", v);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    RuntimeStats {
+        prompt_speed,
+        eval_speed,
+        draft_accept,
+        kv_ctx,
+    }
+}
+
 /// 调参参数（对齐 win11 版）。只针对 llama.cpp 组。
 #[derive(Clone, Default)]
 pub struct TuneParams {
@@ -553,6 +616,20 @@ mod tests {
         let (prompt, eval) = extract_speed(log);
         assert_eq!(prompt, "170.69 t/s", "预填速度应为 170.69 t/s，实际: {}", prompt);
         assert_eq!(eval, "56.25 t/s", "解码速度应为 56.25 t/s，实际: {}", eval);
+    }
+
+    #[test]
+    fn test_extract_stats() {
+        let log = r#"0.02.816.647 I srv load_model: initializing, n_slots = 1, n_ctx_slot = 262144, kv_unified = 'false'
+0.07.404.431 I slot print_timing: prompt eval time = 77.88 ms / 18 tokens ( 231.14 tokens per second)
+0.07.404.435 I slot print_timing: eval time = 1397.93 ms / 80 tokens ( 56.51 tokens per second)
+0.12.660.130 I slot print_timing: draft acceptance = 0.75926 ( 41 accepted / 54 generated), mean len = 3.28
+"#;
+        let stats = extract_stats(log);
+        assert_eq!(stats.prompt_speed, "231.14 t/s");
+        assert_eq!(stats.eval_speed, "56.51 t/s");
+        assert_eq!(stats.draft_accept, "75.9%");
+        assert_eq!(stats.kv_ctx, "256K");
     }
 
     #[test]

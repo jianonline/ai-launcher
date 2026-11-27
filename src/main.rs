@@ -378,18 +378,20 @@ impl eframe::App for App {
                     status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
                 });
 
-                // 速度/解码数字（放在状态下方，始终显示，直观看到数字）
-                if s.running || s.loading {
-                    let (prompt, eval) = script::extract_speed(&self.log_cache);
-                    let pv = if prompt.is_empty() { "--" } else { &prompt };
-                    let ev = if eval.is_empty() { "--" } else { &eval };
+                // 运行时指标（状态下方一排小方块，一直显示，无数据 -/-）
+                {
+                    let stats = script::extract_stats(&self.log_cache);
+                    let dash = "-/-".to_string();
+                    let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };
+                    let ev = if stats.eval_speed.is_empty() { &dash } else { &stats.eval_speed };
+                    let da = if stats.draft_accept.is_empty() { &dash } else { &stats.draft_accept };
+                    let kv = if stats.kv_ctx.is_empty() { &dash } else { &stats.kv_ctx };
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         status_card(ui, "预填速度", pv, egui::Color32::from_rgb(80, 200, 120));
                         status_card(ui, "解码速度", ev, egui::Color32::from_rgb(80, 200, 120));
-                        if prompt.is_empty() && eval.is_empty() {
-                            ui.label(egui::RichText::new("（发送一条消息后显示）").weak());
-                        }
+                        status_card(ui, "草稿接受率", da, egui::Color32::from_rgb(120, 170, 255));
+                        status_card(ui, "KV 缓存", kv, egui::Color32::from_rgb(200, 160, 255));
                     });
                 }
 
@@ -494,10 +496,10 @@ fn filter_button(ui: &mut egui::Ui, label: &str, filter: Filter, current: &mut F
 
 fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_min_width(70.0);
+        ui.set_min_width(86.0);
         ui.vertical(|ui| {
             ui.label(egui::RichText::new(label).size(11.0).weak());
-            ui.label(egui::RichText::new(value).size(18.0).color(color).strong());
+            ui.label(egui::RichText::new(value).size(15.0).color(color).strong());
         });
     });
 }
