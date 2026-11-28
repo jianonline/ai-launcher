@@ -829,6 +829,29 @@ impl App {
         );
         ui.add_space(10.0);
 
+        // —— ComfyUI 界面 ——
+        ui.label(egui::RichText::new("ComfyUI 界面").strong());
+        let mut pure = self.config.comfy_pure;
+        if ui
+            .checkbox(&mut pure, "纯净模式：不加载 FreeVideo 这类接手整个网页的插件")
+            .changed()
+        {
+            self.config.comfy_pure = pure;
+            let _ = self.config.save();
+            self.message = if pure {
+                "已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）".to_string()
+            } else {
+                "已关闭纯净模式：ComfyUI 会加载全部插件，装过 FreeVideo 的话首页会被它接管"
+                    .to_string()
+            };
+        }
+        ui.label(
+            egui::RichText::new("用 FreeVideo 自己的启动器打开时不受这里影响，仍是它的聊天界面")
+                .weak()
+                .size(11.0),
+        );
+        ui.add_space(10.0);
+
         // —— 局域网共享 ——
         ui.label(egui::RichText::new("局域网共享").strong());
         let mut lan = self.config.lan_share;
@@ -1768,6 +1791,7 @@ impl eframe::App for App {
                     llama: self.config.llama_path.clone(),
                     sd: self.config.sd_path.clone(),
                     comfy: self.config.comfy_path.clone(),
+                    comfy_pure: self.config.comfy_pure,
                 };
                 ui.horizontal(|ui| {
                     if s.running || s.loading {

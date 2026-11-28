@@ -799,6 +799,58 @@ pub struct LaunchPaths {
     pub llama: String, // llama.cpp bin 目录
     pub sd: String,    // sd.cpp 目录
     pub comfy: String, // ComfyUI 工作目录
+    /// ComfyUI 纯净模式：用白名单把 FreeVideo 这类接管网页的插件排除在外
+    pub comfy_pure: bool,
+}
+
+/// 生成「纯净 ComfyUI」的启动参数：只禁 FreeVideo，其他自定义节点照常加载。
+///
+/// FreeVideo 不是节点问题，是它往 `/` 塞了 middleware + 前端扩展，一加载就把首页换成聊天窗口，
+/// 纯 ComfyUI 启动也跟着变。ComfyUI 的 `--disable-all-custom-nodes` 会把节点全砍掉，
+/// 所以配 `--whitelist-custom-nodes` 把除 FreeVideo 以外的目录列进去。
+pub fn comfy_pure_args(root: &str) -> String {
+    let root = root.trim();
+    if root.is_empty() {
+        return String::new();
+    }
+    let base = PathBuf::from(root);
+    let dir = if base.join("custom_nodes").is_dir() {
+        base.join("custom_nodes")
+    } else if base.join("ComfyUI").join("custom_nodes").is_dir() {
+        base.join("ComfyUI").join("custom_nodes")
+    } else {
+        return String::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return String::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with('.') || n == "__pycache__" {
+            continue;
+        }
+        if n.to_ascii_lowercase().contains("freevideo") {
+            continue;
+        }
+        names.push(n);
+    }
+    if names.is_empty() {
+        return "--disable-all-custom-nodes".to_string();
+    }
+    names.sort();
+    // 命令行有长度上限，节点特别多时宁可不启用纯净模式也不要拼出跑不起来的命令
+    if names.iter().map(|n| n.len() + 1).sum::<usize>() > 6000 {
+        return String::new();
+    }
+    format!(
+        "--disable-all-custom-nodes --whitelist-custom-nodes {}",
+        names.join(" ")
+    )
 }
 
 /// Windows 上找一个可用的 bash.exe（Git for Windows / MSYS2）。
@@ -931,7 +983,21 @@ pub fn start_script(
 
     // 局域网共享 / ComfyUI 调参都是「不碰原脚本，生成一份副本再跑」：
     // 共享时改端口，调参时把 @comfy_args 追加到启动行。
-    let extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
+    let mut extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
+    // 纯净 ComfyUI：把 FreeVideo 这类接管网页的插件排除掉（用户在 @comfy_args 里
+    // 自己写了 --disable-all-custom-nodes 就尊重他的选择，不重复追加）
+    if s.kind == ScriptKind::Sd
+        && paths.comfy_pure
+        && !extra_args.contains("--disable-all-custom-nodes")
+    {
+        let pure = comfy_pure_args(&paths.comfy);
+        if !pure.is_empty() {
+            if !extra_args.trim().is_empty() {
+                extra_args.push(' ');
+            }
+            extra_args.push_str(&pure);
+        }
+    }
     let override_port = port_override
         .map(|np| np.trim().to_string())
         .filter(|np| !np.is_empty() && np != &s.port);
@@ -1971,6 +2037,31 @@ pub fn find_mmproj(model_path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_comfy_pure_args() {
+        let base = std::env::temp_dir().join("ai_launcher_pure_test");
+        let nodes = base.join("custom_nodes");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(nodes.join("FreeVideo")).unwrap();
+        std::fs::create_dir_all(nodes.join("comfyui-kjnodes")).unwrap();
+        std::fs::create_dir_all(nodes.join("ComfyUI-Manager")).unwrap();
+        std::fs::create_dir_all(nodes.join("__pycache__")).unwrap();
+
+        let args = super::comfy_pure_args(&base.to_string_lossy());
+        assert!(args.contains("--disable-all-custom-nodes"), "{}", args);
+        assert!(args.contains("--whitelist-custom-nodes"), "{}", args);
+        assert!(args.contains("comfyui-kjnodes"), "{}", args);
+        assert!(args.contains("ComfyUI-Manager"), "{}", args);
+        // FreeVideo 必须被排除在外，__pycache__ 也不该进白名单
+        assert!(!args.contains("FreeVideo"), "{}", args);
+        assert!(!args.contains("__pycache__"), "{}", args);
+
+        // 目录不存在时安静返回空串，不能 panic
+        assert_eq!(super::comfy_pure_args("C:/__no_such_dir__"), "");
+        assert_eq!(super::comfy_pure_args(""), "");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     use super::*;
 
     #[test]

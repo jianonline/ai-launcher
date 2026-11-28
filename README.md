@@ -100,6 +100,20 @@ cargo build --release --target x86_64-pc-windows-gnu
 - **端口冲突**：启动任何一个服务前都会检查目标端口；被占用时直接提示
   「端口 X 已被占用（被 python.exe PID 1234 占用）」并拒绝启动。
 
+## ComfyUI 纯净模式
+
+装过 FreeVideo 这类插件后，它会给 ComfyUI 的首页塞一个 middleware + 前端扩展，**不管谁启动**都把界面换成它的聊天窗口（纯 ComfyUI 启动也只看到一片 "Hello there"）。
+
+设置页「ComfyUI 界面 → 纯净模式」（默认开）解决这个：启动时自动加
+
+```
+--disable-all-custom-nodes --whitelist-custom-nodes <除 FreeVideo 外所有自定义节点目录>
+```
+
+只把 FreeVideo 排除在外，ComfyUI-Manager / kjnodes / WanVideo 这些照常加载。用 FreeVideo 自己的启动器打开时不受影响，仍是它的界面。
+
+> 换过来之后，浏览器里那个旧标签可能还显示聊天页——那是 FreeVideo 注册的 Service Worker 缓存，`Ctrl+Shift+R` 强刷一次就好。
+
 ## ComfyUI 调参
 
 ComfyUI 的参数和 llama-server 完全不是一套（它是 `main.py` 自己的命令行参数），

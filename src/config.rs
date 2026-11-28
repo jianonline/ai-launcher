@@ -18,6 +18,8 @@ pub struct Config {
     pub lan_port_chat: String,
     /// 局域网共享时绘图类服务用的端口（默认 8091，和本机 8081 岔开）
     pub lan_port_draw: String,
+    /// ComfyUI 纯净模式：不加载 FreeVideo 这类会接管整个网页界面的插件（默认开）
+    pub comfy_pure: bool,
 }
 
 impl Config {
@@ -51,6 +53,7 @@ impl Config {
                         let t = get("lan_port_draw");
                         if t.is_empty() { "8091".to_string() } else { t }
                     },
+                    comfy_pure: v.get("comfy_pure").and_then(|x| x.as_bool()).unwrap_or(true),
                 };
             }
         }
@@ -71,6 +74,7 @@ impl Config {
             "lan_share": self.lan_share,
             "lan_port_chat": self.lan_port_chat,
             "lan_port_draw": self.lan_port_draw,
+            "comfy_pure": self.comfy_pure,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
     }
