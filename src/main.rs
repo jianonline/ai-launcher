@@ -50,6 +50,8 @@ enum SelectedItem {
 
 struct App {
     scripts: Vec<ModelScript>,
+    /// 上一帧耗时（毫秒），设置页用来判断渲染是不是慢
+    frame_ms: f32,
     selected: Option<SelectedItem>,
     filter: Filter,
     status: SystemStatus,
@@ -140,6 +142,7 @@ impl App {
         let status = SystemStatus::probe();
         Self {
             scripts,
+            frame_ms: 0.0,
             selected: None,
             filter: Filter::All,
             status: status.clone(),
@@ -1123,6 +1126,30 @@ impl App {
             actions.push((i, pick, clear));
         }
 
+        // ---- 界面诊断 ----
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("界面").strong());
+            ui.label(
+                egui::RichText::new("渲染耗时；正常 <20ms，超过 50ms 拖动就会发顿").weak(),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("  上一帧：").weak());
+            let ms = self.frame_ms;
+            let color = if ms > 50.0 {
+                egui::Color32::from_rgb(220, 90, 90)
+            } else if ms > 20.0 {
+                theme::WARN
+            } else {
+                theme::OK
+            };
+            ui.label(egui::RichText::new(format!("{:.1} ms", ms)).color(color).strong());
+            ui.label(
+                egui::RichText::new("（静止时 2 秒才绘一帧，数值会到 1000 上下，正常）").weak(),
+            );
+        });
+
         // ---- 出图目录（可自定义；留空就用 ComfyUI 自己的 output）----
         ui.separator();
         ui.horizontal(|ui| {
@@ -1562,9 +1589,10 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_ms = ctx.input(|i| i.stable_dt) * 1000.0;
         // egui 是按需重绘的：没有输入事件就不会调用 update 一次，
         // 那样「每 3 秒刷新状态」的定时器永远不会到点。这里主动排一次重绘。
-        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        ctx.request_repaint_after(std::time::Duration::from_secs(2));
 
         // 每 3 秒刷新一次状态（进程列表在后台线程探测，避免 PowerShell 冷启动卡 UI）
         if self.last_refresh.elapsed().as_secs() >= 3 {
@@ -1604,7 +1632,7 @@ impl eframe::App for App {
                         if !self.message.is_empty() {
                             ui.label(
                                 egui::RichText::new(&self.message)
-                                    .size(12.5)
+                                    .size(12.0)
                                     .color(theme::OK),
                             );
                         }
@@ -1648,13 +1676,13 @@ impl eframe::App for App {
                 let mut do_import = false;
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new(egui::RichText::new("删除选中").size(12.5)))
+                        .add(egui::Button::new(egui::RichText::new("删除选中").size(12.0)))
                         .clicked()
                     {
                         do_delete = true;
                     }
                     if ui
-                        .add(egui::Button::new(egui::RichText::new("导入脚本").size(12.5)))
+                        .add(egui::Button::new(egui::RichText::new("导入脚本").size(12.0)))
                         .clicked()
                     {
                         do_import = true;
@@ -1940,7 +1968,7 @@ impl eframe::App for App {
             if let Some(s) = self.selected_script() {
                 ui.label(
                     egui::RichText::new(format!("{} 号 · {}", s.num, s.name))
-                        .size(21.0)
+                        .size(20.0)
                         .strong(),
                 );
                 ui.label(
@@ -2185,7 +2213,7 @@ impl eframe::App for App {
                 }
             } else if let Some(m) = self.selected_model() {
                 // 选中模型库模型：和脚本一样有状态卡 / 指标 / 调参
-                ui.label(egui::RichText::new(&m.name).size(21.0).strong());
+                ui.label(egui::RichText::new(&m.name).size(20.0).strong());
                 let mport = script::port_override_for(&format!("m:{}", m.name))
                     .unwrap_or_else(|| if m.port.is_empty() { "8081".to_string() } else { m.port.clone() });
                 let mrunning = script::model_running(&m, &procs_now);
@@ -2502,7 +2530,7 @@ fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32
                 ui.add_space(1.0);
                 ui.label(
                     egui::RichText::new(value)
-                        .size(15.5)
+                        .size(15.0)
                         .color(value_color)
                         .strong(),
                 );

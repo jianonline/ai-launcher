@@ -240,7 +240,7 @@ pub fn list_row(
     let mut x = rect.left() + 28.0;
 
     if !num.is_empty() {
-        let num_font = egui::FontId::monospace(11.5);
+        let num_font = egui::FontId::monospace(11.0);
         painter.text(
             egui::pos2(x, rect.center().y),
             egui::Align2::LEFT_CENTER,
@@ -262,7 +262,7 @@ pub fn list_row(
             .x
     };
     let name_max = (rect.right() - 12.0 - port_w - 20.0 - x).max(20.0);
-    let name_font = egui::FontId::proportional(13.5);
+    let name_font = egui::FontId::proportional(13.0);
     let full_w = painter
         .layout_no_wrap(name.to_string(), name_font.clone(), name_color)
         .size()
