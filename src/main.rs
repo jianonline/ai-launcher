@@ -79,7 +79,11 @@ struct App {
     /// 模型库调优结果回传（Arc<Mutex<Option<(模型名, ModelParams)>>>）
     tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<(String, model_store::ModelParams)>>>>,
     /// Strata 最新版本查询结果（None=未查询，Some=已查询）
-    strata_latest: Option<system::StrataLatest>,
+    strata_latest: std::sync::Arc<std::sync::Mutex<Option<system::StrataLatest>>>,
+    /// GPU 状态也在后台线程探测：nvidia-smi 冷启动几十到几百毫秒，
+    /// 每 3 秒在主线程跑一次会让界面周期性卡顿。
+    status_cache: std::sync::Arc<std::sync::Mutex<SystemStatus>>,
+    status_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 进程列表缓存：后台线程异步刷新（Windows 上 PowerShell 冷启动约 0.4s，同步会卡 UI）
     procs: std::sync::Arc<std::sync::Mutex<String>>,
     /// 后台进程探测是否还在跑，避免重复 spawn
@@ -100,8 +104,9 @@ struct App {
     /// 模型详情页的参数编辑缓冲
     m_edit: model_store::ModelParams,
     llama_ver: Option<(String, String)>,
-    strata_info: system::StrataInfo,
-    strata_probed: bool,
+    /// Strata 探测结果（后台线程写入；None = 还没探测完）
+    strata_slot: std::sync::Arc<std::sync::Mutex<Option<system::StrataInfo>>>,
+    strata_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -122,7 +127,7 @@ impl App {
             scripts,
             selected: None,
             filter: Filter::All,
-            status,
+            status: status.clone(),
             last_refresh: std::time::Instant::now(),
             message: String::new(),
             tab: Tab::Detail,
@@ -136,7 +141,9 @@ impl App {
             config: Config::load(),
             model_store: ModelStore::load(),
             tune_result_handle: None,
-            strata_latest: None,
+            strata_latest: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            status_cache: std::sync::Arc::new(std::sync::Mutex::new(status.clone())),
+            status_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             // 首次同步探测一次，避免第一帧全部显示「未运行」
             procs: std::sync::Arc::new(std::sync::Mutex::new(system::all_processes())),
             procs_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -150,9 +157,29 @@ impl App {
             last_click: None,
             m_edit: model_store::ModelParams::default(),
             llama_ver: None,
-            strata_info: system::StrataInfo::default(),
-            strata_probed: false,
+            strata_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            strata_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// GPU 状态探测也放后台：nvidia-smi 冷启动几十到几百毫秒，
+    /// 主线程每 3 秒跑一次，界面会周期性卡顿。
+    fn spawn_status_probe(&self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        if self.status_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let cell = self.status_cache.clone();
+        let busy = self.status_busy.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let s = SystemStatus::probe();
+            if let Ok(mut g) = cell.lock() {
+                *g = s;
+            }
+            busy.store(false, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
     }
 
     fn refresh(&mut self) {
@@ -183,7 +210,10 @@ impl App {
                 }
             }
         }
-        self.status = SystemStatus::probe();
+        // GPU 状态由后台线程写入（nvidia-smi 不能在主线程跑）
+        if let Ok(g) = self.status_cache.lock() {
+            self.status = g.clone();
+        }
         // 更新日志缓存
         if let Some(s) = self.selected_script() {
             self.log_cache = script::read_log_tail(&s, 80);
@@ -655,18 +685,40 @@ impl App {
         ui.label(egui::RichText::new("自动识别已安装的 Strata 引擎和版本号").weak());
         ui.add_space(4.0);
 
-        if !self.strata_probed {
-            self.strata_info = system::StrataInfo::probe_with_hint(if self.config.strata_path.is_empty() {
+        // 首次进设置页：后台探测一次，结果写回 strata_slot。
+        // 原来同步跑 probe_with_hint（要起子进程找 strata.exe），点进设置页会顿一下。
+        if self.strata_slot.lock().map(|g| g.is_none()).unwrap_or(false)
+            && !self.strata_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let slot = self.strata_slot.clone();
+            let busy = self.strata_busy.clone();
+            let hint = if self.config.strata_path.is_empty() {
                 None
             } else {
-                Some(self.config.strata_path.as_str())
+                Some(self.config.strata_path.clone())
+            };
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let info = system::StrataInfo::probe_with_hint(hint.as_deref());
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(info);
+                }
+                busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                ctx.request_repaint();
             });
-            self.strata_probed = true;
         }
-        let strata_info = self.strata_info.clone();
+        let strata_info = self
+            .strata_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
         // 显示探测结果 + 检测最新版按钮
+        let probing = self.strata_busy.load(std::sync::atomic::Ordering::SeqCst);
         let (version_text, version_color) = if !strata_info.version.is_empty() {
             (format!("版本 {}", strata_info.version), egui::Color32::from_rgb(80, 200, 120))
+        } else if probing {
+            ("检测中…".to_string(), egui::Color32::from_rgb(150, 150, 150))
         } else {
             ("未检测到 Strata".to_string(), egui::Color32::from_rgb(200, 160, 80))
         };
@@ -680,21 +732,33 @@ impl App {
 
         // 最新版检测结果
         if do_check_latest {
-            self.strata_info = system::StrataInfo::probe_with_hint(if self.config.strata_path.is_empty() {
+            // 也放后台：curl 有 10s 超时，同步跑会把整个窗口冻住
+            let slot = self.strata_slot.clone();
+            let latest_slot = self.strata_latest.clone();
+            let busy = self.strata_busy.clone();
+            let hint = if self.config.strata_path.is_empty() {
                 None
             } else {
-                Some(self.config.strata_path.as_str())
-            });
+                Some(self.config.strata_path.clone())
+            };
+            let ctx = ui.ctx().clone();
             self.message = "正在检测 Strata 最新版本…".to_string();
-            // 同步查询（curl 有 10s 超时，网络快时毫秒级返回）
-            self.strata_latest = system::check_strata_latest();
-            match &self.strata_latest {
-                Some(l) => self.message = format!("检测完成，最新版 {}", l.version),
-                None => self.message = "检测失败（无网络或 GitHub API 不可达）".to_string(),
-            }
+            std::thread::spawn(move || {
+                let info = system::StrataInfo::probe_with_hint(hint.as_deref());
+                let latest = system::check_strata_latest();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(info);
+                }
+                if let Ok(mut g) = latest_slot.lock() {
+                    *g = latest;
+                }
+                busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                ctx.request_repaint();
+            });
         }
 
-        if let Some(latest) = &self.strata_latest {
+        let latest_now = self.strata_latest.lock().ok().and_then(|g| g.clone());
+        if let Some(latest) = &latest_now {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("最新版：").weak());
                 ui.label(egui::RichText::new(&latest.version).color(egui::Color32::from_rgb(120, 170, 255)).strong());
@@ -962,6 +1026,7 @@ impl eframe::App for App {
         // 每 3 秒刷新一次状态（进程列表在后台线程探测，避免 PowerShell 冷启动卡 UI）
         if self.last_refresh.elapsed().as_secs() >= 3 {
             self.spawn_proc_probe(ctx);
+            self.spawn_status_probe(ctx);
             self.refresh();
             self.last_refresh = std::time::Instant::now();
         }

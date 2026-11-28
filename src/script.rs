@@ -193,7 +193,16 @@ pub fn chat_html_path() -> PathBuf {
     dir.parent().map(|p| p.join("chat.html")).unwrap_or_else(|| PathBuf::from("chat.html"))
 }
 
-pub fn scripts_dir() -> PathBuf {    // 1. 环境变量优先（可手动指定）
+static SCRIPTS_DIR_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 缓存版：设置页每帧都要显示数据目录，原实现每次调用都要做一串
+/// `is_dir()` 探测甚至 `create_dir_all()`，白白吃系统调用。
+pub fn scripts_dir() -> PathBuf {
+    SCRIPTS_DIR_CACHE.get_or_init(compute_scripts_dir).clone()
+}
+
+fn compute_scripts_dir() -> PathBuf {
+    // 1. 环境变量优先（可手动指定）
     if let Ok(dir) = std::env::var("AI_SCRIPTS_DIR") {
         let p = PathBuf::from(dir);
         if p.is_dir() {
@@ -667,14 +676,7 @@ pub fn model_log_path_display(model: &crate::model_store::LlamaModel) -> String 
 
 /// 读取模型库模型的日志尾部。
 pub fn read_model_log_tail(model: &crate::model_store::LlamaModel, lines: usize) -> String {
-    let path = model_log_path(model);
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return String::new(),
-    };
-    let all: Vec<&str> = content.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    all[start..].join("\n")
+    read_tail_lines(&model_log_path(model), lines)
 }
 
 /// 停止脚本（按平台）。
@@ -760,16 +762,36 @@ pub fn combo(mode: &str) -> String {
 }
 
 /// 读取日志尾部（供右下角速度/日志显示）。
-pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
-    let path = s.log_path();
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
+/// 只读文件尾部（最多 64 KiB）再取最后 N 行。
+/// 原来 `read_to_string` 把整个日志读进内存：llama-server 跑久了日志能到
+/// 几十上百 MB，而 refresh 每 3 秒在主线程调一次，界面就会一顿一顿的。
+fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(_) => return String::new(),
     };
-    // 取最后 N 行
-    let all: Vec<&str> = content.lines().collect();
-    let start = all.len().saturating_sub(lines);
-    all[start..].join("\n")
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let cap = 64 * 1024u64;
+    let start = len.saturating_sub(cap);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let all: Vec<&str> = text.lines().collect();
+    // 从中间截断时第一行可能是半行，丢掉
+    let skip = if start > 0 && all.len() > 1 { 1 } else { 0 };
+    let tail = &all[skip..];
+    let from = tail.len().saturating_sub(lines);
+    tail[from..].join("\n")
+}
+
+pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
+    read_tail_lines(&s.log_path(), lines)
 }
 
 /// 从日志里提取速度信息（预填/解码速度，llama.cpp 的 print_timing 行）。
