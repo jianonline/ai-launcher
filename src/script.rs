@@ -209,9 +209,20 @@ fn compute_scripts_dir() -> PathBuf {
             return p;
         }
     }
-    // 2. 从当前可执行文件逐级向上找含 scripts/ 的目录
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    let mut cur = exe.parent().map(|p| p.to_path_buf());
+    let exe_dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // 2. 绿色软件：exe 同级的 scripts/ 就是数据目录，整个文件夹拷走即可搬家
+    let portable = exe_dir.join(SCRIPTS_DIR);
+    if portable.is_dir() {
+        return portable;
+    }
+    // 3. 开发布局：从 exe 上一级开始向上找含 scripts/ 的目录
+    //    （cargo 的 target/release 往上会回到仓库根）
+    let mut cur = exe_dir.parent().map(|p| p.to_path_buf());
     while let Some(dir) = cur {
         let cand = dir.join(SCRIPTS_DIR);
         if cand.is_dir() {
@@ -219,9 +230,13 @@ fn compute_scripts_dir() -> PathBuf {
         }
         cur = dir.parent().map(|p| p.to_path_buf());
     }
-    // 3. 兜底：找一个可写的固定位置，并且**当场创建**。
-    //    以前最后返回相对路径 "scripts"：exe 从别的目录启动（比如 cargo 的
-    //    target/release）时，导入会 copy 到不存在的目录，直接 os error 3。
+    // 4. 绿色软件（首次）：exe 旁边当场建一个，数据跟着程序走。
+    //    旧版本把数据放在 %LOCALAPPDATA%\ai-launcher，这里顺手抄一份过来。
+    if std::fs::create_dir_all(&portable).is_ok() {
+        migrate_legacy_data(&portable);
+        return portable;
+    }
+    // 5. 兜底：exe 所在目录不可写（比如装在 Program Files）才退到 appdata
     #[cfg(target_os = "windows")]
     {
         for var in ["LOCALAPPDATA", "APPDATA"] {
@@ -233,23 +248,59 @@ fn compute_scripts_dir() -> PathBuf {
             }
         }
     }
-    // 4. 兜底：当前工作目录 + 常见项目根
+    // 6. 兜底：当前工作目录 + 常见项目根
     for base in [".", "/mnt/raid0/AI", "../..", "../../.."] {
         let p = PathBuf::from(base).join(SCRIPTS_DIR);
         if p.is_dir() {
             return p;
         }
     }
-    // 5. 最后：exe 旁边建一个（绝对路径，保证 copy 一定能落地）
-    let base = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let p = base.join(SCRIPTS_DIR);
+    // 7. 最后：exe 旁边（绝对路径，保证 copy 一定能落地）
+    let p = exe_dir.join(SCRIPTS_DIR);
     let _ = std::fs::create_dir_all(&p);
     p
 }
+
+/// 老版本的数据目录是 `%LOCALAPPDATA%\ai-launcher`；切成绿色模式后首次在
+/// exe 旁边新建 scripts/ 时，把旧数据复制一份过来（只复制不删，带标记文件防重复）。
+#[cfg(target_os = "windows")]
+fn migrate_legacy_data(portable: &std::path::Path) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return;
+    };
+    let legacy = base.join("ai-launcher");
+    if !legacy.is_dir() {
+        return;
+    }
+    let marker = portable.join(".migrated-from-appdata");
+    if marker.exists() {
+        return;
+    }
+    let root = portable.parent().unwrap_or(portable);
+    for name in ["models.json", "config.json"] {
+        let src = legacy.join(name);
+        let dst = root.join(name);
+        if src.is_file() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(legacy.join(SCRIPTS_DIR)) {
+        for e in rd.flatten() {
+            let src = e.path();
+            if !src.is_file() {
+                continue;
+            }
+            let dst = portable.join(e.file_name());
+            if !dst.exists() {
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
+    let _ = std::fs::write(&marker, "migrated from %LOCALAPPDATA%\\ai-launcher\n");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn migrate_legacy_data(_portable: &std::path::Path) {}
 
 fn parse_meta(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {

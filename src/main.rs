@@ -551,7 +551,7 @@ impl App {
             }
         });
         ui.label(
-            egui::RichText::new("导入的脚本、models.json、config.json 都在这里；exe 旁边有 scripts\\ 时优先用那个")
+            egui::RichText::new("绿色软件：脚本、models.json、config.json 都放在 exe 旁边，整个文件夹拷走即可搬家")
                 .weak()
                 .size(11.0),
         );
