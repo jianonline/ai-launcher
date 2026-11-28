@@ -80,7 +80,29 @@ fn read_gpu_util() -> String {
 
 #[cfg(not(target_os = "windows"))]
 pub fn all_processes() -> String {
-    run_stdout("ps", &["-eo", "args="])
+    // 输出 "<进程名>|<命令行>"：run_state 靠进程名精确判断引擎在不在跑，
+    // 只匹配命令行会撞上「命令行里恰好提到 llama-server」的无关进程。
+    let raw = run_stdout("ps", &["-eo", "comm=,args="]);
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let line = line.trim_start();
+        if line.is_empty() {
+            continue;
+        }
+        match line.split_once(' ') {
+            Some((name, rest)) => {
+                out.push_str(name);
+                out.push('|');
+                out.push_str(rest.trim_start());
+                out.push('\n');
+            }
+            None => {
+                out.push_str(line);
+                out.push_str("|\n");
+            }
+        }
+    }
+    out
 }
 
 // ============ Windows：NVIDIA nvidia-smi ============
@@ -138,7 +160,8 @@ pub fn all_processes() -> String {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }",
+            // 同样带上进程名："<Name>|<CommandLine>"
+            "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}' -f $_.Name, $_.CommandLine }",
         ],
     );
     if !ps.trim().is_empty() {

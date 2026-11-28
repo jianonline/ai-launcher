@@ -394,28 +394,45 @@ fn extract_model_files(content: &str) -> Vec<String> {
 
 /// 判断脚本运行状态：返回 (running, loading)。
 /// running = 端口已监听且模型指纹命中；loading = 进程在跑但端口还没就绪。
+/// 进程快照里是否有某个可执行文件在跑（比较 "名字|命令行" 的名字段）。
+fn has_proc(procs: &str, names: &[&str]) -> bool {
+    procs.lines().any(|l| {
+        let n = l.split('|').next().unwrap_or("");
+        names.iter().any(|want| n.eq_ignore_ascii_case(want))
+    })
+}
+
 pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
-    let listening = port_listening(&s.port);
-    // 进程指纹：是否有对应引擎进程在跑
+    // 端口在监听就是运行中。以前要求「端口 + 引擎指纹」同时成立，
+    // 但 ComfyUI 跑的是 python.exe，指纹对不上 → 明明起来了却显示「已停止」。
+    if port_listening(&s.port) {
+        return (true, false);
+    }
+    // 端口还没监听：再看引擎进程在不在，在就是加载中。
+    // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
+    // 恰好提到 llama-server / sd-server 的 shell、编辑器等无关进程。
     let engine_alive = if !s.model_files.is_empty() {
         s.model_files.iter().all(|f| procs.contains(f.as_str()))
     } else {
         match s.kind {
-            ScriptKind::Strata => procs.contains("strata"),
-            ScriptKind::Sd => procs.contains("sd-server") || procs.contains("_saya-proxy"),
-            ScriptKind::Diffusers => procs.contains("serve_saya.py"),
-            ScriptKind::Llama => procs.contains("llama-server"),
+            ScriptKind::Strata => has_proc(procs, &["strata.exe", "strata"]),
+            ScriptKind::Sd => {
+                has_proc(procs, &["sd-server.exe", "sd-server", "_saya-proxy"])
+                    || procs.lines().any(|l| {
+                        let (n, cmd) = l.split_once('|').unwrap_or(("", l));
+                        n.eq_ignore_ascii_case("python.exe")
+                            && cmd.contains("ComfyUI")
+                            && cmd.contains("main.py")
+                    })
+            }
+            ScriptKind::Diffusers => procs.lines().any(|l| {
+                let (n, cmd) = l.split_once('|').unwrap_or(("", l));
+                n.to_ascii_lowercase().starts_with("python") && cmd.contains("serve_saya.py")
+            }),
+            ScriptKind::Llama => has_proc(procs, &["llama-server.exe", "llama-server"]),
         }
     };
-
-    if listening && engine_alive {
-        (true, false)
-    } else if engine_alive {
-        // 引擎在跑但端口还没监听 → 加载中
-        (false, true)
-    } else {
-        (false, false)
-    }
+    (false, engine_alive)
 }
 
 fn port_listening(port: &str) -> bool {
@@ -734,7 +751,28 @@ pub fn read_model_log_tail(model: &crate::model_store::LlamaModel, lines: usize)
 pub fn stop_script(s: &ModelScript) -> String {
     #[cfg(target_os = "windows")]
     {
-        // Windows: taskkill 按进程名杀 llama-server.exe
+        // 1. 按端口找进程、再按脚本名收掉 cmd 窗口。
+        //    ComfyUI 这种跑在 python.exe 上的引擎，光按进程名杀是杀不掉的。
+        let port = s.port.as_str();
+        let script_name = s
+            .path
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .replace('\'', "''");
+        if !script_name.is_empty() {
+            let ps = format!(
+                "$ids=@(); if ('{p}' -ne '') {{ $ids += (Get-NetTCPConnection -LocalPort {p} -State Listen -ErrorAction SilentlyContinue).OwningProcess }}; \
+                 $ids += (Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{sn}*' }}).ProcessId; \
+                 $ids | Where-Object {{ $_ }} | Select-Object -Unique | ForEach-Object {{ Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}",
+                p = port,
+                sn = script_name
+            );
+            let _ = crate::proc::hidden("powershell")
+                .args(["-NoProfile", "-Command", &ps])
+                .output();
+        }
+        // 2. 按引擎名兜底
         let exe = match s.kind {
             ScriptKind::Strata => "strata",
             ScriptKind::Sd | ScriptKind::Diffusers => "sd-server",
@@ -1148,9 +1186,20 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
 }
 
 /// 模型库里直接启动的模型是否在跑（按端口判断）。
-pub fn model_running(model: &crate::model_store::LlamaModel) -> bool {
+pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> bool {
     let port = if model.port.is_empty() { "8081" } else { &model.port };
-    port_listening(port)
+    if !port_listening(port) {
+        return false;
+    }
+    // 端口可能是别的程序占着（比如 ComfyUI 也用 8081），再用模型文件名确认一下
+    let name = std::path::Path::new(&model.path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if name.is_empty() || procs.is_empty() {
+        return true;
+    }
+    procs.contains(name)
 }
 
 /// 修改脚本端口：改写 PORT= 变量和 @port 元数据。

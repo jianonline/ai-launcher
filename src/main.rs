@@ -1082,6 +1082,8 @@ impl eframe::App for App {
             });
         });
 
+        // 进程快照：列表里判断模型是否在跑要拿它核对模型文件名
+        let procs_now = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
         egui::SidePanel::left("list")
             .resizable(true)
             .default_width(320.0)
@@ -1263,7 +1265,7 @@ impl eframe::App for App {
                                 }
                                 let is_sel = matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name);
                                 let mport = if m.port.is_empty() { "8081" } else { &m.port };
-                                let running = script::model_running(m);
+                                let running = script::model_running(m, &procs_now);
                                 let (dot, dot_color) = if running {
                                     ("●", egui::Color32::from_rgb(150, 240, 190))
                                 } else {
@@ -1537,7 +1539,7 @@ impl eframe::App for App {
                 // 选中模型库模型：和脚本一样有状态卡 / 指标 / 调参
                 ui.heading(format!("📦 {}", m.name));
                 let mport = if m.port.is_empty() { "8081".to_string() } else { m.port.clone() };
-                let mrunning = script::model_running(&m);
+                let mrunning = script::model_running(&m, &procs_now);
                 ui.label(egui::RichText::new(format!("llama · 端口 {}", mport)).weak());
                 ui.add_space(8.0);
 
