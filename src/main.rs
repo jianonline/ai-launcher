@@ -1762,11 +1762,67 @@ if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.FileName, 
 fn pick_directory() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
+        // 用 IFileOpenDialog + FOS_PICKFOLDERS 拉出 Vista 之后的「选择文件夹」对话框：
+        // 带地址栏和底部「文件夹:」输入框，可以直接 Ctrl+V 粘贴路径。
+        // FolderBrowserDialog 是旧式树状框，没有地址栏，没法粘贴。
         let ps = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$d = New-Object System.Windows.Forms.FolderBrowserDialog
-$d.Description = "选择目录"
-if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.SelectedPath, (New-Object System.Text.UTF8Encoding($false))) }
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class FolderPicker {
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileDialog {
+        [PreserveSig] int Show(IntPtr parent);
+        void SetFileTypes(uint c, IntPtr p);
+        void SetFileTypeIndex(uint i);
+        void GetFileTypeIndex(out uint i);
+        void Advise(IntPtr p, out uint c);
+        void Unadvise(uint c);
+        void SetOptions(uint fos);
+        void GetOptions(out uint fos);
+        void SetDefaultFolder(IntPtr psi);
+        void SetFolder(IntPtr psi);
+        void GetFolder(out IntPtr ppsi);
+        void GetCurrentSelection(out IntPtr ppsi);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string n);
+        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string n);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string t);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string t);
+        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string l);
+        void GetResult(out IntPtr ppsi);
+    }
+
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    private class FileOpenDialog { }
+
+    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+        void GetParent(out IntPtr ppsi);
+        void GetDisplayName(uint sigdn, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+    }
+
+    public static string Pick(string title) {
+        var dlg = (IFileDialog)new FileOpenDialog();
+        uint opts;
+        dlg.GetOptions(out opts);
+        dlg.SetOptions(opts | 0x20u | 0x40u | 0x800u);
+        dlg.SetTitle(title);
+        dlg.SetOkButtonLabel("选择此文件夹");
+        if (dlg.Show(IntPtr.Zero) != 0) return null;
+        IntPtr item;
+        dlg.GetResult(out item);
+        var shell = (IShellItem)Marshal.GetObjectForIUnknown(item);
+        string path;
+        shell.GetDisplayName(0x80058000u, out path);
+        Marshal.Release(item);
+        return path;
+    }
+}
+"@
+$p = [FolderPicker]::Pick("选择目录（可直接在地址栏或「文件夹」框粘贴路径）")
+if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Encoding($false))) }
 "#;
         let path = ps_pick(ps)?;
         let p = std::path::PathBuf::from(path);
