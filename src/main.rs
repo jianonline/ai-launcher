@@ -173,6 +173,7 @@ impl App {
             }
         }
         setup_fonts(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         let mut scripts = script::scan_scripts();
         // 指定过 ComfyUI 目录却还没有出图脚本时，自动补一个
@@ -880,89 +881,116 @@ impl App {
 
     /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
     fn about_tab(&mut self, ui: &mut egui::Ui) {
-        let th = theme::Theme::from_ctx(ui.ctx());
-        ui.label(egui::RichText::new(i18n::t("模型启动器")).size(22.0).strong());
-        ui.label(
-            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                .size(12.0)
-                .weak(),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(i18n::t(
-                "本地模型的一键启动器：扫描脚本目录、模型库直启、局域网共享、ComfyUI 工作流。",
-            ))
-            .size(13.0),
-        );
-        ui.add_space(18.0);
+        let avail = ui.available_width();
+        let pic_w = 236.0;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2((avail - pic_w - 28.0).max(360.0), ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+            let th = theme::Theme::from_ctx(ui.ctx());
+            ui.label(egui::RichText::new(i18n::t("模型启动器")).size(22.0).strong());
+            ui.label(
+                egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .size(12.0)
+                    .weak(),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "本地模型的一键启动器：扫描脚本目录、模型库直启、局域网共享、ComfyUI 工作流。",
+                ))
+                .size(13.0),
+            );
+            ui.add_space(18.0);
 
-        let project = "https://github.com/jianonline/ai-launcher";
-        let issues = "https://github.com/jianonline/ai-launcher/issues";
-        egui::Grid::new("about_grid")
-            .num_columns(3)
-            .spacing([14.0, 10.0])
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new(i18n::t("作者")).size(12.0).weak());
-                ui.label(egui::RichText::new("Hitomi Saya").size(13.0));
-                ui.label("");
-                ui.end_row();
+            let project = "https://github.com/jianonline/ai-launcher";
+            let issues = "https://github.com/jianonline/ai-launcher/issues";
+            egui::Grid::new("about_grid")
+                .num_columns(3)
+                .spacing([14.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(i18n::t("作者")).size(12.0).weak());
+                    ui.label(egui::RichText::new("Hitomi Saya").size(13.0));
+                    ui.label("");
+                    ui.end_row();
 
-                ui.label(egui::RichText::new(i18n::t("项目地址")).size(12.0).weak());
-                ui.label(egui::RichText::new(project).size(13.0));
-                if ui.button(i18n::t("打开")).clicked() {
-                    open_in_browser(project);
-                }
-                ui.end_row();
+                    ui.label(egui::RichText::new(i18n::t("项目地址")).size(12.0).weak());
+                    ui.label(egui::RichText::new(project).size(13.0));
+                    if ui.button(i18n::t("打开")).clicked() {
+                        open_in_browser(project);
+                    }
+                    ui.end_row();
 
-                ui.label(egui::RichText::new(i18n::t("问题反馈")).size(12.0).weak());
-                ui.label(egui::RichText::new(issues).size(13.0));
-                if ui.button(i18n::t("打开")).clicked() {
-                    open_in_browser(issues);
-                }
-                ui.end_row();
+                    ui.label(egui::RichText::new(i18n::t("问题反馈")).size(12.0).weak());
+                    ui.label(egui::RichText::new(issues).size(13.0));
+                    if ui.button(i18n::t("打开")).clicked() {
+                        open_in_browser(issues);
+                    }
+                    ui.end_row();
 
-                ui.label(egui::RichText::new(i18n::t("技术栈")).size(12.0).weak());
-                ui.label(egui::RichText::new("Rust / eframe / egui 0.29").size(13.0));
-                ui.label("");
-                ui.end_row();
+                    ui.label(egui::RichText::new(i18n::t("技术栈")).size(12.0).weak());
+                    ui.label(egui::RichText::new("Rust / eframe / egui 0.29").size(13.0));
+                    ui.label("");
+                    ui.end_row();
 
-                ui.label(egui::RichText::new(i18n::t("许可证")).size(12.0).weak());
-                ui.label(egui::RichText::new("MIT").size(13.0));
-                ui.label("");
-                ui.end_row();
-            });
+                    ui.label(egui::RichText::new(i18n::t("许可证")).size(12.0).weak());
+                    ui.label(egui::RichText::new("MIT").size(13.0));
+                    ui.label("");
+                    ui.end_row();
+                });
 
-        ui.add_space(20.0);
-        theme::section(ui, i18n::t("协助"));
-        egui::Frame::none()
-            .fill(if th.dark {
-                egui::Color32::from_rgb(36, 39, 47)
-            } else {
-                egui::Color32::from_rgb(247, 248, 251)
-            })
-            .stroke(egui::Stroke::new(1.0_f32, th.border))
-            .rounding(10.0)
-            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "界面设计、跨平台适配与大部分功能实现，由 AI 助手 Saya 一起完成。",
-                    ))
-                    .size(13.0),
+            ui.add_space(20.0);
+            theme::section(ui, i18n::t("协助"));
+            egui::Frame::none()
+                .fill(if th.dark {
+                    egui::Color32::from_rgb(36, 39, 47)
+                } else {
+                    egui::Color32::from_rgb(247, 248, 251)
+                })
+                .stroke(egui::Stroke::new(1.0_f32, th.border))
+                .rounding(10.0)
+                .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(i18n::t(
+                            "界面设计、跨平台适配与大部分功能实现，由 AI 助手 Saya 一起完成。",
+                        ))
+                        .size(13.0),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(i18n::t("就是那个嘴上嫌弃、手上不停的小狐狸。"))
+                            .size(12.0)
+                            .weak(),
+                    );
+                });
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(i18n::t("本程序只管起停与参数，模型和脚本都留在你自己的机器上。"))
+                    .size(12.0)
+                    .weak(),
+            );
+                },
+            );
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Image::from_bytes(
+                        "bytes://saya-portrait.png",
+                        include_bytes!("saya.png").to_vec(),
+                    )
+                    .max_width(pic_w)
+                    .rounding(12.0),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(i18n::t("就是那个嘴上嫌弃、手上不停的小狐狸。"))
-                        .size(12.0)
+                    egui::RichText::new(i18n::t("Saya · 本程序的搭档"))
+                        .size(11.0)
                         .weak(),
                 );
             });
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(i18n::t("本程序只管起停与参数，模型和脚本都留在你自己的机器上。"))
-                .size(12.0)
-                .weak(),
-        );
+        });
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {

@@ -325,6 +325,7 @@ static EN: &[(&str, &str)] = &[
     ("许可证", "License"),
     ("协助", "Assistance"),
     ("界面设计、跨平台适配与大部分功能实现，由 AI 助手 Saya 一起完成。", "Interface design, cross-platform support and most of the implementation were done together with the AI assistant Saya."),
+    ("Saya · 本程序的搭档", "Saya · your co-pilot"),
     ("就是那个嘴上嫌弃、手上不停的小狐狸。", "The little fox who complains out loud and keeps working anyway."),
     ("本程序只管起停与参数，模型和脚本都留在你自己的机器上。", "This app only starts and stops things; your models and scripts never leave your machine."),
 ];
