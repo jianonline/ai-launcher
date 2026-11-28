@@ -809,7 +809,7 @@ pub struct LaunchPaths {
 
 /// Windows 上找一个可用的 bash.exe（Git for Windows / MSYS2）。
 #[cfg(target_os = "windows")]
-fn find_bash() -> Option<String> {
+pub fn find_bash() -> Option<String> {
     for cand in [
         "C:\\Program Files\\Git\\bin\\bash.exe",
         "C:\\Program Files\\Git\\usr\\bin\\bash.exe",

@@ -65,6 +65,9 @@ struct App {
     /// ComfyUI 调参页状态
     comfy_edit: script::ComfyParams,
     comfy_num: Option<String>,
+    /// 环境检测结果 / 后台任务标志
+    env_items: std::sync::Arc<std::sync::Mutex<Option<Vec<system::EnvItem>>>>,
+    env_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 日志缓存
     log_cache: String,
     /// 一键优化：bench 结果
@@ -142,6 +145,8 @@ impl App {
             tune_num: None,
             comfy_edit: script::ComfyParams::default(),
             comfy_num: None,
+            env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
             bench_results: None,
             bench_running: false,
@@ -739,6 +744,69 @@ impl App {
 
     /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("🔍 检测本机环境")
+                        .on_hover_text("系统 / CPU / 内存 / 显卡 / 磁盘 / 各引擎 / 端口 / 局域网")
+                        .clicked()
+                        && !self.env_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.env_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let slot = self.env_items.clone();
+                        let busy = self.env_busy.clone();
+                        let cfg = self.config.clone();
+                        let ctx2 = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            let items = system::env_report(&cfg);
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(items);
+                            }
+                            busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                            ctx2.request_repaint();
+                        });
+                    }
+                    if self.env_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("检测中…").weak());
+                    }
+                    let snapshot = self
+                        .env_items
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().cloned());
+                    if let Some(items) = &snapshot {
+                        if ui.button("📋 复制报告").clicked() {
+                            let mut txt = String::from("ai-launcher 环境检测\n");
+                            for it in items {
+                                txt.push_str(&format!("{}：{}\n", it.label, it.value));
+                            }
+                            ui.ctx().copy_text(txt);
+                            self.message = "环境报告已复制到剪贴板".to_string();
+                        }
+                    }
+                });
+
+                if let Some(items) = self.env_items.lock().ok().and_then(|g| g.as_ref().cloned()) {
+                    ui.add_space(4.0);
+                    egui::Grid::new("env_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 4.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for it in &items {
+                                let (icon, color) = match it.ok {
+                                    Some(true) => ("✅", egui::Color32::from_rgb(70, 170, 90)),
+                                    Some(false) => ("⚠", egui::Color32::from_rgb(210, 140, 50)),
+                                    None => ("·", ui.visuals().weak_text_color()),
+                                };
+                                ui.label(egui::RichText::new(format!("{} {}", icon, it.label)));
+                                ui.label(egui::RichText::new(&it.value).color(color));
+                                ui.end_row();
+                            }
+                        });
+                }
+
         ui.label(egui::RichText::new("数据目录").strong());
         let data_dir = script::scripts_dir();
         ui.horizontal(|ui| {
