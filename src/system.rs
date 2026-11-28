@@ -769,6 +769,34 @@ pub fn system_dark() -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        // KDE Plasma：kdeglobals 里的配色方案名一般以 Dark/BreezeDark 结尾
+        for exe in ["kreadconfig6", "kreadconfig5"] {
+            if let Ok(o) = crate::proc::hidden(exe)
+                .args(["--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"])
+                .output()
+            {
+                if o.status.success() {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_lowercase();
+                    if !s.is_empty() {
+                        return s.contains("dark");
+                    }
+                }
+            }
+        }
+        // GNOME / GTK：color-scheme 直接给 prefer-dark / default
+        if let Ok(o) = crate::proc::hidden("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&o.stdout).to_lowercase();
+            if s.contains("dark") {
+                return true;
+            }
+            if s.contains("default") || s.contains("light") {
+                return false;
+            }
+        }
+        // 认不出来就按深色（终端用户多半是深色主题）
         true
     }
 }
