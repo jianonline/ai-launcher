@@ -1128,6 +1128,37 @@ pub fn start_script(
 
 /// 直接启动 llama 模型（不依赖脚本）：用 llama.cpp 路径 + 模型参数拼命令。
 /// `llama_bin_dir` 为含 llama-server 的目录，`model` 为模型库条目。
+/// 把「额外参数」这一串拆成 argv：支持用双引号包住带空格的值，
+/// 例如 `--chat-template "chatml" --temp 0.7`。引号本身不进结果。
+pub fn parse_extra_args(extra: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut has = false;
+    for ch in extra.chars() {
+        match ch {
+            '"' => {
+                in_quote = !in_quote;
+                has = true;
+            }
+            c if c.is_whitespace() && !in_quote => {
+                if has || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 pub fn start_llama_direct(
     llama_bin_dir: &str,
     model: &crate::model_store::LlamaModel,
@@ -1188,6 +1219,8 @@ pub fn start_llama_direct(
         args.push("-np".into());
         args.push(p.parallel.clone());
     }
+    // 用户自己加的额外参数，放最后（后面的覆盖前面的，方便临时改行为）
+    args.extend(parse_extra_args(&p.extra));
 
     // 日志：写文件，UI 的「日志/速度」和运行指标（预填/解码）都靠它
     let log = model_log_path(model);
@@ -2225,6 +2258,7 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
         // 显存宽松给 2048，紧就退到 512
         batch: "2048".to_string(),
         parallel: "1".to_string(),
+        extra: String::new(),
     })
 }
 

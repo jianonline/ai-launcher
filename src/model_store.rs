@@ -30,6 +30,8 @@ pub struct ModelParams {
     pub threads: String,  // -t
     pub batch: String,    // -b
     pub parallel: String, // -np
+    /// 用户自己追加的其它 llama-server 参数（原样拼到命令行最后）
+    pub extra: String,
 }
 
 /// 模型库（多个 llama 模型）。
@@ -83,6 +85,7 @@ impl ModelStore {
                                 threads: pget("threads"),
                                 batch: pget("batch"),
                                 parallel: pget("parallel"),
+                                extra: pget("extra"),
                             },
                             tuned: ModelParams {
                                 ctx: tget("ctx"),
@@ -91,6 +94,7 @@ impl ModelStore {
                                 threads: tget("threads"),
                                 batch: tget("batch"),
                                 parallel: tget("parallel"),
+                                extra: tget("extra"),
                             },
                         });
                     }
@@ -122,6 +126,7 @@ impl ModelStore {
                         "threads": m.params.threads,
                         "batch": m.params.batch,
                         "parallel": m.params.parallel,
+                        "extra": m.params.extra,
                     },
                     "tuned": {
                         "ctx": m.tuned.ctx,
@@ -130,6 +135,7 @@ impl ModelStore {
                         "threads": m.tuned.threads,
                         "batch": m.tuned.batch,
                         "parallel": m.tuned.parallel,
+                        "extra": m.tuned.extra,
                     },
                     "note": m.note,
                 })

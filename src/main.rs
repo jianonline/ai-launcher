@@ -695,7 +695,10 @@ impl App {
                     if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
                         // 调优值另存一份：之后你自己改参数时，界面要能标出「和调优值不一样」
                         m.tuned = params.clone();
+                        // 额外参数是用户自己写的，调优不该把它清掉
+                        let keep_extra = m.params.extra.clone();
                         m.params = params;
+                        m.params.extra = keep_extra;
                         let _ = self.model_store.save();
                         self.message = format!("{} 调优完成，参数已保存", name);
                     }
@@ -2148,6 +2151,24 @@ impl eframe::App for App {
                                 param_row(ui, "批大小 batch", &mut self.m_edit.batch, "如 2048", &t.batch);
                                 param_row(ui, "并发 parallel", &mut self.m_edit.parallel, "如 1", &t.parallel);
                             });
+
+                        // 额外参数单独一行，给足宽度（这行最容易填长）
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("额外参数").weak());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.extra)
+                                    .desired_width(420.0)
+                                    .hint_text("如 --jinja --temp 0.7 --no-mmap"),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(
+                                "会原样追加到 llama-server 命令行最后；后面的参数覆盖前面的，不用改脚本",
+                            )
+                            .weak()
+                            .size(11.0),
+                        );
 
                         ui.add_space(8.0);
                         if ui.button("💾 保存修改").clicked() {
