@@ -3093,6 +3093,75 @@ pub fn find_mmproj(model_path: &str) -> Option<String> {
         }
     }
 
+/// 从 strata 脚本内容里解析 `--model XXX`（`strata tune auto` 的 target）。
+///
+/// 只认命令意义上的行（跳过 `rem` / `#` / `::` 注释），支持 `--model x` 与
+/// `--model=x` 两种写法；取不到返回空串，调用方据此禁用调参按钮。
+pub fn strata_model_of(content: &str) -> String {
+    for raw in content.lines() {
+        let t = raw.trim();
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with("::")
+            || t.to_lowercase().starts_with("rem ")
+            || t == "rem"
+        {
+            continue;
+        }
+        if let Some(pos) = t.find("--model") {
+            let mut rest = &t[pos + "--model".len()..];
+            rest = rest.trim_start();
+            if let Some(r) = rest.strip_prefix('=') {
+                rest = r.trim_start();
+            }
+            let v: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                .collect();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    String::new()
+}
+
+/// 同步跑一次 strata CLI，返回 stdout+stderr 合并文本。
+///
+/// 只用于 `--plan` / `presets list` 这类几秒钟就返回的命令；真正跑调参用
+/// 后台线程（它会跑二十分钟）。
+pub fn run_strata_cli(bin: &str, args: &[&str]) -> String {
+    let bin = bin.trim();
+    if bin.is_empty() {
+        return String::new();
+    }
+    let mut cmd = if bin.ends_with(".cmd") || bin.ends_with(".bat") {
+        let mut c = crate::proc::hidden("cmd");
+        c.arg("/c").arg(bin);
+        c
+    } else {
+        crate::proc::hidden(bin)
+    };
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    match cmd.output() {
+        Ok(o) => {
+            let mut t = String::from_utf8_lossy(&o.stdout).to_string();
+            let e = String::from_utf8_lossy(&o.stderr);
+            if !e.trim().is_empty() {
+                if !t.trim().is_empty() {
+                    t.push('\n');
+                }
+                t.push_str(&e);
+            }
+            t
+        }
+        Err(e) => format!("执行失败：{}", e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

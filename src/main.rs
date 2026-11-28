@@ -81,6 +81,20 @@ struct App {
     tune_params: Option<TuneParams>,
     /// 调参页：调参状态对应的脚本编号
     tune_num: Option<String>,
+    /// Strata 调参页：上一次「查看计划」的输出
+    strata_plan: Option<String>,
+    /// Strata 调参页：后台调参任务的输出（实时追加）
+    strata_tune_out: std::sync::Arc<std::sync::Mutex<String>>,
+    /// Strata 调参页：是否有调参任务在跑
+    strata_tune_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Strata 调参页：结束标记（Some(成功与否/耗时)）
+    strata_tune_done: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Strata 调参页：模式 quick / thorough
+    strata_mode: String,
+    /// Strata 调参页：目标 speed / room / room:2048
+    strata_goal: String,
+    /// Strata 调参页：用途 chat / coding
+    strata_use: String,
     /// ComfyUI 调参页状态
     comfy_edit: script::ComfyParams,
     comfy_num: Option<String>,
@@ -196,6 +210,13 @@ impl App {
             last_refresh: std::time::Instant::now(),
             message: String::new(),
             tab: Tab::Detail,
+            strata_plan: None,
+            strata_tune_out: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+            strata_tune_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            strata_tune_done: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            strata_mode: "quick".to_string(),
+            strata_goal: "speed".to_string(),
+            strata_use: "chat".to_string(),
             tune_params: None,
             tune_num: None,
             comfy_edit: script::ComfyParams::default(),
@@ -609,6 +630,315 @@ impl App {
             );
         }
         out
+    }
+
+    /// 读子进程输出。进度类程序用 `\r` 覆盖同一行、不跟 `\n`，
+    /// 只按 `\n` 切分会一行都拿不到（调参跑完输出区全空就是这么来的）；
+    /// 所以 `\r` 也当换行，连续相同的行只留一条，并限制总长度。
+    fn pump_output<R: std::io::Read>(mut r: R, out: std::sync::Arc<std::sync::Mutex<String>>) {
+        let mut buf = [0u8; 8192];
+        let mut cur = String::new();
+        loop {
+            let n = match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            for ch in String::from_utf8_lossy(&buf[..n]).chars() {
+                if ch == '\n' || ch == '\r' {
+                    Self::commit_line(&out, &mut cur);
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+        Self::commit_line(&out, &mut cur);
+    }
+
+    fn commit_line(out: &std::sync::Arc<std::sync::Mutex<String>>, cur: &mut String) {
+        let line = cur.trim_end().to_string();
+        cur.clear();
+        if line.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut g) = out.lock() {
+            let last = g.rsplit('\n').find(|s| !s.is_empty()).unwrap_or("");
+            if last.trim() != line.trim() {
+                g.push_str(&line);
+                g.push('\n');
+            }
+            if g.len() > 60_000 {
+                let cut = g.len() - 40_000;
+                if let Some(pos) = g[cut..].find('\n') {
+                    *g = g[cut + pos + 1..].to_string();
+                }
+            }
+        }
+    }
+
+    /// 后台探测一次 Strata 安装位置（不能同步跑：要起子进程找 strata.cmd）。
+    ///
+    /// 设置页首次进入和 Strata 调参页都会调用；已经探测过就直接跳过。
+    fn ensure_strata_probe(&self, ctx: &egui::Context) {
+        if self.strata_slot.lock().map(|g| g.is_some()).unwrap_or(true) {
+            return;
+        }
+        if self.strata_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let slot = self.strata_slot.clone();
+        let busy = self.strata_busy.clone();
+        let hint = if self.config.strata_path.is_empty() {
+            None
+        } else {
+            Some(self.config.strata_path.clone())
+        };
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let info = system::StrataInfo::probe_with_hint(hint.as_deref());
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(info);
+            }
+            busy.store(false, std::sync::atomic::Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Strata 调参页。
+    ///
+    /// 包的是 strata 自带的 `strata tune auto <模型>`：它自己测量本机、
+    /// 逐轮试单参数改动、只保留超过噪声的收益，最后存成 preset，之后每次
+    /// 启动自动应用。quick 约 20 分钟，thorough 最多 2 小时。
+    fn strata_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+        self.ensure_strata_probe(ui.ctx());
+        let content = s.read_content();
+        let model = script::strata_model_of(&content);
+        let bin = self
+            .strata_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+            .unwrap_or_default();
+        let busy = self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+
+        ui.label(
+            egui::RichText::new(i18n::t("Strata 自带调参：测量本机、逐轮试单参数、只保留超过噪声的收益，最后存成 preset，以后每次启动自动应用"))
+                .weak(),
+        );
+        ui.add_space(6.0);
+
+        if model.is_empty() {
+            ui.colored_label(
+                egui::Color32::from_rgb(210, 140, 50),
+                i18n::t("这个脚本里没找到 --model 参数，无法确定要调哪个模型"),
+            );
+            return;
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("调参对象："));
+            ui.label(egui::RichText::new(&model).strong());
+            ui.label(egui::RichText::new(crate::tf!("（引擎：{}）", if bin.is_empty() { i18n::t("未检测到") } else { bin.as_str() })).weak());
+        });
+        ui.add_space(4.0);
+
+        egui::Grid::new("strata_tune_grid")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(i18n::t("模式"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("quick", i18n::t("quick（约 20 分钟）")),
+                        ("thorough", i18n::t("thorough（最多 2 小时，更准）")),
+                    ] {
+                        if theme::pill(ui, l, self.strata_mode == v).clicked() {
+                            self.strata_mode = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("目标"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("speed", i18n::t("最快")),
+                        ("room", i18n::t("多留显存")),
+                        ("room:2048", i18n::t("留 2G 显存")),
+                    ] {
+                        if theme::pill(ui, l, self.strata_goal == v).clicked() {
+                            self.strata_goal = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("用途"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("chat", i18n::t("聊天")),
+                        ("coding", i18n::t("写代码（也算长提示词速度）")),
+                    ] {
+                        if theme::pill(ui, l, self.strata_use == v).clicked() {
+                            self.strata_use = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy && !bin.is_empty(), egui::Button::new(i18n::t("查看调参计划")))
+                .clicked()
+            {
+                let out = script::run_strata_cli(
+                    &bin,
+                    &["tune", "auto", &model, "--plan"],
+                );
+                self.strata_plan = Some(if out.trim().is_empty() {
+                    i18n::t("没有输出（引擎可能不支持调参）").to_string()
+                } else {
+                    out
+                });
+                self.message = i18n::t("已生成调参计划").to_string();
+            }
+            if ui
+                .add_enabled(
+                    !busy && !bin.is_empty(),
+                    egui::Button::new(i18n::t("开始自动调参")),
+                )
+                .clicked()
+            {
+                if script::port_listening(&s.port) {
+                    self.message = crate::tf!(
+                        "端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉",
+                        s.port
+                    );
+                } else if self.strata_tune_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.message = i18n::t("已有调参任务在跑").to_string();
+                } else {
+                    if let Ok(mut g) = self.strata_tune_out.lock() {
+                        g.clear();
+                    }
+                    if let Ok(mut g) = self.strata_tune_done.lock() {
+                        *g = None;
+                    }
+                    let args: Vec<String> = vec![
+                        "tune".into(),
+                        "auto".into(),
+                        model.clone(),
+                        "--mode".into(),
+                        self.strata_mode.clone(),
+                        "--goal".into(),
+                        self.strata_goal.clone(),
+                        "--use".into(),
+                        self.strata_use.clone(),
+                        "--output".into(),
+                        "human".into(),
+                    ];
+                    let out = self.strata_tune_out.clone();
+                    let done = self.strata_tune_done.clone();
+                    let busy_flag = self.strata_tune_busy.clone();
+                    let ctx = ui.ctx().clone();
+                    let bin2 = bin.clone();
+                    std::thread::spawn(move || {
+                        let started = std::time::Instant::now();
+                        let mut cmd = if bin2.ends_with(".cmd") || bin2.ends_with(".bat") {
+                            let mut c = crate::proc::hidden("cmd");
+                            c.arg("/c").arg(&bin2);
+                            c
+                        } else {
+                            crate::proc::hidden(&bin2)
+                        };
+                        cmd.args(&args)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped());
+                        let summary;
+                        match cmd.spawn() {
+                            Ok(mut child) => {
+                                if let Some(err) = child.stderr.take() {
+                                    let out2 = out.clone();
+                                    std::thread::spawn(move || Self::pump_output(err, out2));
+                                }
+                                if let Some(stdout) = child.stdout.take() {
+                                    Self::pump_output(stdout, out.clone());
+                                }
+                                let code = child.wait().map(|st| st.code().unwrap_or(-1)).unwrap_or(-1);
+                                summary = if code == 0 {
+                                    crate::tf!("调参完成，已保存 preset（用时 {} 分）", started.elapsed().as_secs() / 60)
+                                } else {
+                                    crate::tf!("调参失败（退出码 {}），看下面的输出", code)
+                                };
+                            }
+                            Err(e) => summary = crate::tf!("启动失败：{}", e),
+                        }
+                        if let Ok(mut g) = done.lock() {
+                            *g = Some(summary);
+                        }
+                        busy_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                        ctx.request_repaint();
+                    });
+                    self.message = crate::tf!("已开始调参（{}），会跑一段时间", self.strata_mode.clone());
+                }
+            }
+            if busy {
+                ui.spinner();
+                ui.label(egui::RichText::new(i18n::t("调参中…")).weak());
+            }
+        });
+
+        if let Some(plan) = &self.strata_plan {
+            ui.add_space(8.0);
+            theme::section(ui, i18n::t("计划"));
+            egui::ScrollArea::vertical()
+                .id_salt("strata_plan")
+                .max_height(200.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(plan).monospace().size(12.0));
+                });
+        }
+
+        let out_text = self
+            .strata_tune_out
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let done = self
+            .strata_tune_done
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if !out_text.trim().is_empty() || done.is_some() {
+            ui.add_space(8.0);
+            theme::section(ui, i18n::t("调参输出"));
+            if let Some(d) = done {
+                let ok = !d.contains("失败");
+                ui.colored_label(
+                    if ok { egui::Color32::from_rgb(70, 200, 120) } else { egui::Color32::from_rgb(210, 140, 50) },
+                    d,
+                );
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("strata_out")
+                .max_height(220.0)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(&out_text).monospace().size(11.0));
+                });
+        }
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(i18n::t("调参期间会独占显卡并反复起停引擎，别同时开别的模型；结果存成 preset 后，下次启动会自动带上"))
+                .weak()
+                .size(11.0),
+        );
     }
 
     fn tune_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<ModelScript> {
@@ -1587,26 +1917,7 @@ impl App {
 
         // 首次进设置页：后台探测一次，结果写回 strata_slot。
         // 原来同步跑 probe_with_hint（要起子进程找 strata.exe），点进设置页会顿一下。
-        if self.strata_slot.lock().map(|g| g.is_none()).unwrap_or(false)
-            && !self.strata_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            let slot = self.strata_slot.clone();
-            let busy = self.strata_busy.clone();
-            let hint = if self.config.strata_path.is_empty() {
-                None
-            } else {
-                Some(self.config.strata_path.clone())
-            };
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let info = system::StrataInfo::probe_with_hint(hint.as_deref());
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(info);
-                }
-                busy.store(false, std::sync::atomic::Ordering::SeqCst);
-                ctx.request_repaint();
-            });
-        }
+        self.ensure_strata_probe(ui.ctx());
         let strata_info = self
             .strata_slot
             .lock()
@@ -2308,7 +2619,7 @@ impl eframe::App for App {
                 .map(|s| {
                     matches!(
                         s.kind,
-                        ScriptKind::Llama | ScriptKind::Sd | ScriptKind::Diffusers
+                        ScriptKind::Llama | ScriptKind::Sd | ScriptKind::Diffusers | ScriptKind::Strata
                     )
                 })
                 .unwrap_or(false);
@@ -2569,7 +2880,9 @@ impl eframe::App for App {
                         });
                     }
                     Tab::Tune => {
-                        if s.kind == ScriptKind::Llama {
+                        if s.kind == ScriptKind::Strata {
+                            self.strata_tab(ui, &s);
+                        } else if s.kind == ScriptKind::Llama {
                             if let Some(bench_s) = self.tune_tab(ui, &s) {
                                 self.start_bench(bench_s);
                             }

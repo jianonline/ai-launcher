@@ -415,26 +415,38 @@ fn find_strata_bin(hint: Option<&str>) -> Option<String> {
 /// 从 `strata --version` 输出解析版本号。
 /// 格式：`strata 0.2.22 (build 0.1.69; python 3.12.15 ...)`
 fn parse_strata_version(out: &str) -> String {
-    // 找 "strata X.Y.Z" 或 "build X.Y.Z"
+    // `strata --version` 实际输出：`strata 0.2.22 (build 0.1.69; python 3.12.15 at ...)`
+    // 0.2.22 是应用（CLI/桌面壳）版本，0.1.69 才是真正跑推理的引擎 build，
+    // 引擎 exe 在 components/engine/0.1.69-windows-x86_64-cuda-cuda12/strata.exe。
+    // 两个都报出来，免得看到 `0.2.22` 又看到引擎日志里的 `0.1.69` 对不上。
+    let mut app = String::new();
+    let mut build = String::new();
     for line in out.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("strata ") {
-            let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if !v.is_empty() {
-                return v;
+        if app.is_empty() {
+            if let Some(rest) = line.strip_prefix("strata ") {
+                let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                if !v.is_empty() {
+                    app = v;
+                }
             }
         }
-        if line.contains("build ") {
+        if build.is_empty() {
             if let Some(idx) = line.find("build ") {
                 let rest = &line[idx + 6..];
                 let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
                 if !v.is_empty() {
-                    return format!("build {}", v);
+                    build = v;
                 }
             }
         }
     }
-    String::new()
+    match (app.is_empty(), build.is_empty()) {
+        (false, false) => format!("{} · 引擎 {}", app, build),
+        (false, true) => app,
+        (true, false) => format!("build {}", build),
+        (true, true) => String::new(),
+    }
 }
 
 /// 从 bin 路径推断安装根目录：往上找名字含 "strata" 的目录。
