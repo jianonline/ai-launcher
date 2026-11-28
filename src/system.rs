@@ -20,6 +20,20 @@ impl SystemStatus {
 }
 
 /// 运行一个命令并返回 stdout 字符串。
+/// 跑 strata 命令。Windows 上 CLI 是 .cmd，必须交给 cmd /c，否则直接 spawn 会报错。
+fn run_strata_cmd(bin: &str, args: &[&str]) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let low = bin.to_ascii_lowercase();
+        if low.ends_with(".cmd") || low.ends_with(".bat") {
+            let mut v: Vec<&str> = vec!["/c", bin];
+            v.extend_from_slice(args);
+            return run_stdout("cmd", &v);
+        }
+    }
+    run_stdout(bin, args)
+}
+
 fn run_stdout(cmd: &str, args: &[&str]) -> String {
     crate::proc::hidden(cmd)
         .args(args)
@@ -205,15 +219,13 @@ impl StrataInfo {
 
     /// 带目录提示的探测：设置页填了 strata 目录时优先用那里的可执行文件。
     pub fn probe_with_hint(hint: Option<&str>) -> Self {
-        let exe = if cfg!(target_os = "windows") { "strata.exe" } else { "strata" };
+        // 1. 找 strata 命令（显式目录 → 注册表 → 常见安装位置 → PATH）
+        let bin = find_strata_bin(hint);
 
-        // 1. 找 strata 命令（显式目录 → PATH → 常见安装位置）
-        let bin = find_strata_bin(exe, hint);
-
-        // 2. 读版本
+        // 2. 读版本（.cmd 必须经 cmd /c 才能执行）
         let version = match &bin {
             Some(b) => {
-                let out = run_stdout(b, &["--version"]);
+                let out = run_strata_cmd(b, &["--version"]);
                 parse_strata_version(&out)
             }
             None => String::new(),
@@ -233,20 +245,85 @@ impl StrataInfo {
     }
 }
 
-/// 找 strata 可执行文件路径（PATH 优先，其次常见位置）。
-fn find_strata_bin(exe: &str, hint: Option<&str>) -> Option<String> {
+/// 从 `reg query` 的一行里抠值：`    InstallLocation    REG_SZ    "C:\xxx"`
+fn reg_value_line(line: &str, name: &str) -> Option<String> {
+    let t = line.trim();
+    let rest = t.strip_prefix(name)?;
+    let rest = rest.trim_start();
+    let rest = rest
+        .strip_prefix("REG_SZ")
+        .or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))?;
+    let v = rest.trim().trim_matches('"').trim();
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+/// 从注册表的卸载信息里读 strata 的安装目录。
+/// `HKCU\...\Uninstall\Strata` 里 InstallLocation 就是真身（实测
+/// `"C:\Users\HERMIT\AppData\Local\Programs\Strata"`），这比猜目录名靠谱得多。
+#[cfg(target_os = "windows")]
+fn strata_install_from_registry() -> Option<String> {
+    const KEY: &str =
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Strata";
+    let direct = run_stdout("reg", &["query", KEY, "/v", "InstallLocation"]);
+    for line in direct.lines() {
+        if let Some(v) = reg_value_line(line, "InstallLocation") {
+            return Some(v);
+        }
+    }
+    // 键名不一定是 Strata，退一步扫整个 Uninstall 树里所有提到 strata 的项
+    for hive in [
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall",
+    ] {
+        let out = run_stdout("reg", &["query", hive, "/s", "/f", "Strata"]);
+        for line in out.lines() {
+            if let Some(v) = reg_value_line(line, "InstallLocation") {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+fn strata_install_from_registry() -> Option<String> {
+    None
+}
+
+/// 找 strata 可执行文件（PATH 优先，其次注册表与常见位置）。
+fn find_strata_bin(hint: Option<&str>) -> Option<String> {
     use std::path::{Path, PathBuf};
 
-    /// 在一个目录里找 exe 本身、bin/exe、以及 engine-*/ 子目录里的 exe
-    fn look_in_dir(dir: &Path, exe: &str) -> Option<String> {
-        let direct = dir.join(exe);
-        if direct.is_file() {
-            return Some(direct.display().to_string());
+    // 新版 strata 的 CLI 是 control\bin\strata.cmd，引擎才是 strata.exe。
+    let names: &[&str] = if cfg!(target_os = "windows") {
+        &["strata.cmd", "strata.exe", "strata.bat", "strata"]
+    } else {
+        &["strata"]
+    };
+
+    /// 在一个目录里找：直接、bin/、control/bin/、term/bin/、以及版本子目录
+    fn look_in_dir(dir: &Path, names: &[&str]) -> Option<String> {
+        let mut tries: Vec<PathBuf> = vec![dir.to_path_buf()];
+        for sub in [&["bin"][..], &["control", "bin"][..], &["control"][..], &["term", "bin"][..]] {
+            let mut p = dir.to_path_buf();
+            for seg in sub {
+                p = p.join(seg);
+            }
+            tries.push(p);
         }
-        let in_bin = dir.join("bin").join(exe);
-        if in_bin.is_file() {
-            return Some(in_bin.display().to_string());
+        for t in &tries {
+            for n in names {
+                let cand = t.join(n);
+                if cand.is_file() {
+                    return Some(cand.display().to_string());
+                }
+            }
         }
+        // 版本号子目录：engine-0.1.69 / 0.1.69 之类
         if let Ok(rd) = std::fs::read_dir(dir) {
             let mut subs: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
             subs.sort();
@@ -255,13 +332,13 @@ fn find_strata_bin(exe: &str, hint: Option<&str>) -> Option<String> {
                 if !sub.is_dir() {
                     continue;
                 }
-                let cand = sub.join(exe);
-                if cand.is_file() {
-                    return Some(cand.display().to_string());
-                }
-                let cand2 = sub.join("bin").join(exe);
-                if cand2.is_file() {
-                    return Some(cand2.display().to_string());
+                for t in [sub.clone(), sub.join("bin"), sub.join("control").join("bin")] {
+                    for n in names {
+                        let cand = t.join(n);
+                        if cand.is_file() {
+                            return Some(cand.display().to_string());
+                        }
+                    }
                 }
             }
         }
@@ -271,52 +348,65 @@ fn find_strata_bin(exe: &str, hint: Option<&str>) -> Option<String> {
     // 0. 设置页指定的目录优先
     if let Some(dir) = hint {
         let d = dir.trim();
-        if !d.is_empty() {
-            if let Some(p) = look_in_dir(Path::new(d), exe) {
+        if !d.is_empty() && Path::new(d).is_dir() {
+            if let Some(p) = look_in_dir(Path::new(d), names) {
                 return Some(p);
             }
         }
     }
 
-    // 1. ~/.local/bin（Linux 常见安装位置）
-    if let Some(home) = std::env::var_os("HOME") {
-        let path = PathBuf::from(&home).join(".local").join("bin").join(exe);
-        if path.is_file() {
-            return Some(path.display().to_string());
+    // 1. 注册表里的安装目录（最准）
+    if let Some(root) = strata_install_from_registry() {
+        if let Some(p) = look_in_dir(Path::new(&root), names) {
+            return Some(p);
         }
     }
 
-    // 2. Windows 常见安装目录
+    // 2. ~/.local/bin（Linux 常见安装位置）
+    if let Some(home) = std::env::var_os("HOME") {
+        for n in names {
+            let path = PathBuf::from(&home).join(".local").join("bin").join(n);
+            if path.is_file() {
+                return Some(path.display().to_string());
+            }
+        }
+    }
+
+    // 3. Windows 常见安装目录（Programs\Strata 是当前版本装的地方）
     #[cfg(target_os = "windows")]
     {
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(v) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(&v).join("strata"));
+            dirs.push(PathBuf::from(&v).join("Programs").join("Strata"));
+            dirs.push(PathBuf::from(&v).join("Programs").join("strata"));
             dirs.push(PathBuf::from(&v).join("Strata"));
+            dirs.push(PathBuf::from(&v).join("strata"));
         }
         if let Some(v) = std::env::var_os("APPDATA") {
             dirs.push(PathBuf::from(&v).join("strata"));
         }
-        for drive in ["D:", "C:", "E:"] {
+        for drive in ["C:", "D:", "E:"] {
             dirs.push(PathBuf::from(format!("{}{}strata-official", drive, "\\")));
             dirs.push(PathBuf::from(format!("{}{}Strata", drive, "\\")));
             dirs.push(PathBuf::from(format!("{}{}strata", drive, "\\")));
         }
         for d in dirs {
-            if let Some(p) = look_in_dir(&d, exe) {
+            if let Some(p) = look_in_dir(&d, names) {
                 return Some(p);
             }
         }
     }
 
-    // 3. PATH：Windows 用 where，其他用 sh -c command -v
-    #[cfg(target_os = "windows")]
-    let out = run_stdout("where", &[exe]);
-    #[cfg(not(target_os = "windows"))]
-    let out = run_stdout("sh", &["-c", &format!("command -v {}", exe)]);
-    if let Some(p) = out.lines().next().map(|s| s.trim().to_string()) {
-        if !p.is_empty() && std::path::Path::new(&p).is_file() {
-            return Some(p);
+    // 4. PATH
+    for n in names {
+        #[cfg(target_os = "windows")]
+        let out = run_stdout("where", &[n]);
+        #[cfg(not(target_os = "windows"))]
+        let out = run_stdout("sh", &["-c", &format!("command -v {}", n)]);
+        if let Some(p) = out.lines().next().map(|s| s.trim().to_string()) {
+            if !p.is_empty() && Path::new(&p).is_file() {
+                return Some(p);
+            }
         }
     }
     None
@@ -798,5 +888,14 @@ pub fn system_dark() -> bool {
         }
         // 认不出来就按深色（终端用户多半是深色主题）
         true
+    }
+}
+
+#[cfg(test)]
+mod strata_probe_tests {
+    #[test]
+    fn test_probe_strata() {
+        let info = super::StrataInfo::probe_with_hint(None);
+        println!("ROOT=[{}] VER=[{}] BIN=[{}]", info.root, info.version, info.bin);
     }
 }
