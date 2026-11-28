@@ -90,6 +90,8 @@ struct App {
     env_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 日志缓存
     log_cache: String,
+    /// 已经下发给窗口的置顶状态（只在变化时发 ViewportCommand）
+    applied_top: bool,
     /// 一键优化：bench 结果
     bench_results: Option<Vec<BenchPoint>>,
     /// 一键优化：是否正在跑
@@ -199,6 +201,7 @@ impl App {
             env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
+            applied_top: cfg0.always_on_top,
             bench_results: None,
             bench_running: false,
             bench_msg: String::new(),
@@ -938,6 +941,18 @@ impl App {
             theme::apply(ui.ctx());
             let _ = self.config.save();
         }
+        ui.horizontal(|ui| {
+            let mut top = self.config.always_on_top;
+            if ui.checkbox(&mut top, i18n::t("窗口置顶")).changed() {
+                self.config.always_on_top = top;
+                let _ = self.config.save();
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("保持窗口一直在最前面"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
         ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -1718,6 +1733,16 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let _probe = FrameProbe(std::time::Instant::now(), "update");
+        if self.applied_top != self.config.always_on_top {
+            self.applied_top = self.config.always_on_top;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                if self.applied_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                },
+            ));
+        }
         self.frame_ms = ctx.input(|i| i.stable_dt) * 1000.0;
         if !self.fonts_warmed {
             self.fonts_warmed = true;

@@ -117,6 +117,8 @@ macro_rules! tf {
 
 /// 英文表：(中文原文, 英文译文)。中文原文必须与实际调用处一字不差。
 static EN: &[(&str, &str)] = &[
+    ("窗口置顶", "Always on top"),
+    ("保持窗口一直在最前面", "Keep this window above all others"),
     ("路径已保存，并自动生成启动项：{}", "Path saved, launcher created: {}"),
     ("自动生成 ComfyUI 启动项失败：{}", "Failed to create the ComfyUI launcher: {}"),
     ("状态", "Status"),

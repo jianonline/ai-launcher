@@ -26,6 +26,8 @@ pub struct Config {
     pub lang: String,
     /// 主题："light" / "dark"（空 = 跟随系统）
     pub theme: String,
+    /// 窗口是否置顶（一直浮在其他窗口上方）
+    pub always_on_top: bool,
 }
 
 impl Config {
@@ -63,6 +65,10 @@ impl Config {
                     output_path: get("output_path"),
                     lang: get("lang"),
                     theme: get("theme"),
+                    always_on_top: v
+                        .get("always_on_top")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
                 };
             }
         }
@@ -87,6 +93,7 @@ impl Config {
             "output_path": self.output_path,
             "lang": self.lang,
             "theme": self.theme,
+            "always_on_top": self.always_on_top,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
     }

@@ -1034,6 +1034,12 @@ pub fn find_bash() -> Option<String> {
     None
 }
 
+/// 非 Windows 平台没有 bash 探测需求（脚本本身就是 .sh，直接 setsid 起）。
+#[cfg(not(target_os = "windows"))]
+pub fn find_bash() -> Option<String> {
+    None
+}
+
 /// 把脚本里的端口写法替换成新端口。
 /// 脚本自己 `set "PORT=8080"` 是硬编码的，环境变量盖不住，只能改文本。
 fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {

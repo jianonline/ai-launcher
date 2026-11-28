@@ -56,7 +56,7 @@ impl Theme {
     pub fn card(&self) -> egui::Frame {
         egui::Frame::none()
             .fill(self.surface)
-            .stroke(Stroke::new(1.0, self.border))
+            .stroke(Stroke::new(1.0_f32, self.border))
             .rounding(self.rounding())
             .inner_margin(egui::Margin::symmetric(14.0, 10.0))
     }
@@ -90,10 +90,10 @@ pub fn apply(ctx: &egui::Context) {
     v.override_text_color = Some(t.text);
     v.hyperlink_color = ACCENT;
     v.selection.bg_fill = t.accent_soft;
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     v.warn_fg_color = WARN;
     v.error_fg_color = Color32::from_rgb(220, 80, 80);
-    v.window_stroke = Stroke::new(1.0, t.border);
+    v.window_stroke = Stroke::new(1.0_f32, t.border);
     v.window_rounding = Rounding::same(12.0);
     v.menu_rounding = Rounding::same(10.0);
     v.button_frame = true;
@@ -114,8 +114,8 @@ pub fn apply(ctx: &egui::Context) {
     let r = Rounding::same(8.0);
     v.widgets.noninteractive.bg_fill = t.surface;
     v.widgets.noninteractive.weak_bg_fill = t.bg;
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.text);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, t.border);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text);
     v.widgets.noninteractive.rounding = r;
 
     v.widgets.inactive.bg_fill = if dark {
@@ -128,8 +128,8 @@ pub fn apply(ctx: &egui::Context) {
     } else {
         Color32::from_rgb(247, 248, 251)
     };
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, t.border);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, t.text);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t.border);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text);
     v.widgets.inactive.rounding = r;
     v.widgets.inactive.expansion = 0.0;
 
@@ -139,22 +139,22 @@ pub fn apply(ctx: &egui::Context) {
         Color32::from_rgb(244, 245, 250)
     };
     v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, if dark { Color32::from_rgb(72, 78, 95) } else { Color32::from_rgb(205, 211, 222) });
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, if dark { Color32::from_rgb(72, 78, 95) } else { Color32::from_rgb(205, 211, 222) });
     v.widgets.hovered.fg_stroke = Stroke::new(1.5, t.text);
     v.widgets.hovered.rounding = r;
     v.widgets.hovered.expansion = 0.0;
 
     v.widgets.active.bg_fill = t.accent_soft;
     v.widgets.active.weak_bg_fill = t.accent_soft;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     v.widgets.active.fg_stroke = Stroke::new(1.5, if dark { Color32::WHITE } else { t.text });
     v.widgets.active.rounding = r;
     v.widgets.active.expansion = 0.0;
 
     v.widgets.open.bg_fill = v.widgets.inactive.bg_fill;
     v.widgets.open.weak_bg_fill = v.widgets.inactive.weak_bg_fill;
-    v.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT);
-    v.widgets.open.fg_stroke = Stroke::new(1.0, t.text);
+    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, t.text);
     v.widgets.open.rounding = r;
 
     style.visuals = v;
@@ -188,7 +188,7 @@ pub fn pill(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(14.0), fill);
     if !selected {
-        painter.rect_stroke(rect, Rounding::same(14.0), Stroke::new(1.0, t.border));
+        painter.rect_stroke(rect, Rounding::same(14.0), Stroke::new(1.0_f32, t.border));
     }
     let color = if selected { Color32::WHITE } else { t.text };
     painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, font, color);
