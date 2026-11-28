@@ -1911,6 +1911,28 @@ impl eframe::App for App {
                             }
                         }
                     }
+
+                    // 当前筛选下没有脚本时给个提示，避免以为脚本丢了
+                    if self.filter != Filter::All {
+                        let n = self
+                            .scripts
+                            .iter()
+                            .filter(|s| matches!(self.filter, Filter::Kind(k) if s.kind == k))
+                            .count();
+                        if n == 0 {
+                            ui.add_space(14.0);
+                            ui.label(
+                                egui::RichText::new("这个筛选下没有脚本")
+                                    .size(12.0)
+                                    .color(th.text_weak),
+                            );
+                            ui.label(
+                                egui::RichText::new("点上面的「全部」看全部脚本")
+                                    .size(11.0)
+                                    .color(th.text_weak),
+                            );
+                        }
+                    }
                 });
             });
 

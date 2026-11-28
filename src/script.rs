@@ -136,16 +136,16 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         })
         .collect();
     paths.sort();
-    // 同一编号同时存在 .bat 和 .sh 时只留排在前面的（排序后 .bat 在 .sh 前）
+    // 同一个文件名同时存在 .bat 和 .sh 时只留排在前面的（排序后 .bat 在 .sh 前）。
+    // 注意：不能按「编号」去重——不同来源的脚本完全可能都用 01（比如翻译脚本和工作流出图脚本），
+    // 按编号去重会让其中一个凭空消失。
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     paths.retain(|p| {
-        let key: String = p
-            .file_name()
+        let key = p
+            .file_stem()
             .and_then(|n| n.to_str())
             .unwrap_or("")
-            .chars()
-            .take(2)
-            .collect();
+            .to_ascii_lowercase();
         seen.insert(key)
     });
 
