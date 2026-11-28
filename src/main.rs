@@ -1058,6 +1058,7 @@ impl App {
             ("ComfyUI".to_string(), "ComfyUI 工作目录".to_string(), &mut self.config.comfy_path),
         ];
 
+        let mut out_open = false;
         for (i, (_label, _hint, path)) in path_rows.iter_mut().enumerate() {
             ui.separator();
             let name = match i {
@@ -1118,6 +1119,71 @@ impl App {
                 }
             });
             actions.push((i, pick, clear));
+        }
+
+        // ---- 出图目录（可自定义；留空就用 ComfyUI 自己的 output）----
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("出图目录").strong());
+            ui.label(
+                egui::RichText::new("ComfyUI 生成的图片放这里；留空 = 用 ComfyUI 自带的 output")
+                    .weak(),
+            );
+        });
+        let resolved_out = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("  当前：").weak());
+            if resolved_out.is_empty() {
+                ui.label(egui::RichText::new("（先设置 ComfyUI 目录）").weak());
+            } else {
+                ui.monospace(&resolved_out);
+            }
+            if !resolved_out.is_empty() && ui.button("📂 打开").clicked() {
+                out_open = true;
+            }
+        });
+        {
+            let mut out_buf = self.config.output_path.clone();
+            let mut do_save = false;
+            let mut do_pick = false;
+            let mut do_clear = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("  自定义：").weak());
+                ui.add_sized([520.0, 24.0], egui::TextEdit::singleline(&mut out_buf));
+                if ui.button("💾 保存").clicked() {
+                    do_save = true;
+                }
+                if ui.button("📁 选择").clicked() {
+                    do_pick = true;
+                }
+                if !out_buf.trim().is_empty() && ui.button("清除").clicked() {
+                    do_clear = true;
+                }
+            });
+            if do_pick {
+                if let Some(d) = pick_directory() {
+                    out_buf = d.display().to_string();
+                    do_save = true;
+                }
+            }
+            if do_clear {
+                out_buf.clear();
+                do_save = true;
+            }
+            if do_save {
+                self.config.output_path = out_buf.trim().to_string();
+                match self.config.save() {
+                    Ok(_) => {
+                        let now = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
+                        self.message = format!("出图目录已保存：{}", now);
+                    }
+                    Err(e) => self.message = format!("保存失败：{}", e),
+                }
+            }
+        }
+        if out_open {
+            let d = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
+            self.message = script::open_folder(&d);
         }
 
         // 处理动作（在借用结束后）
@@ -1895,6 +1961,24 @@ impl eframe::App for App {
                     }
                     if ui.add_sized([110.0, 40.0], egui::Button::new("切换到此")).clicked() {
                         action = Some(script::start_script(&s, &self.scripts, &paths, self.lan_port_for(s.kind).as_deref()));
+                    }
+                    // 出图类脚本：直接开它的出图文件夹
+                    if matches!(s.kind, script::ScriptKind::Sd | script::ScriptKind::Diffusers) {
+                        let out_dir = script::resolve_output_dir(
+                            &self.config.comfy_path,
+                            &self.config.output_path,
+                        );
+                        if ui
+                            .add_sized([130.0, 40.0], egui::Button::new("📂 出图文件夹"))
+                            .on_hover_text(if out_dir.is_empty() {
+                                "先在设置里填 ComfyUI 目录，或指定出图目录".to_string()
+                            } else {
+                                out_dir.clone()
+                            })
+                            .clicked()
+                        {
+                            action = Some(script::open_folder(&out_dir));
+                        }
                     }
                 });
 

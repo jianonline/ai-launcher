@@ -1223,6 +1223,57 @@ pub fn comfy_url_with_workflow_at(port: &str, workflow: Option<&str>) -> String 
     }
 }
 
+/// 出图目录：用户没指定就用 ComfyUI 自带的 output 文件夹（两种常见布局都试）
+pub fn resolve_output_dir(comfy_path: &str, configured: &str) -> String {
+    let cfg = configured.trim();
+    if !cfg.is_empty() {
+        return cfg.to_string();
+    }
+    let root = comfy_path.trim().trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return String::new();
+    }
+    let direct = format!("{}\\output", root);
+    if std::path::Path::new(&direct).is_dir() {
+        return direct;
+    }
+    let nested = format!("{}\\ComfyUI\\output", root);
+    if std::path::Path::new(&nested).is_dir() {
+        return nested;
+    }
+    direct
+}
+
+/// 在文件管理器里打开一个目录（拿不到就退回打开它的父目录）
+pub fn open_folder(path: &str) -> String {
+    let p = path.trim();
+    if p.is_empty() {
+        return "还没设置出图目录".to_string();
+    }
+    let path_obj = std::path::Path::new(p);
+    let target = if path_obj.is_dir() {
+        path_obj.to_path_buf()
+    } else if let Some(parent) = path_obj.parent() {
+        if parent.is_dir() {
+            parent.to_path_buf()
+        } else {
+            return format!("目录不存在：{}", p);
+        }
+    } else {
+        return format!("目录不存在：{}", p);
+    };
+    let t = target.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::proc::hidden("explorer").arg(&t).spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = crate::proc::hidden("xdg-open").arg(&t).spawn();
+    }
+    format!("已打开 {}", t)
+}
+
 pub fn make_workflow_script(
     base: &ModelScript,
     file: &str,
@@ -2708,6 +2759,17 @@ mod tests {
         assert_eq!(txt2.lines().next(), Some("#!/bin/bash"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_output_dir() {
+        // 用户指定了就原样用（前后空白会被去掉）
+        assert_eq!(resolve_output_dir("C:\\X", "  D:\\pics  "), "D:\\pics");
+        // 没指定 + 目录不存在：仍然给出 <root>\output 这个约定路径
+        let auto = resolve_output_dir("C:\\definitely-not-here-9x8", "");
+        assert!(auto.ends_with("output"), "got {auto}");
+        // 连 ComfyUI 目录都没设 → 空
+        assert_eq!(resolve_output_dir("", ""), "");
     }
 
     #[test]

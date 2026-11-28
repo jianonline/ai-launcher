@@ -20,6 +20,8 @@ pub struct Config {
     pub lan_port_draw: String,
     /// ComfyUI 纯净模式：不加载 FreeVideo 这类会接管整个网页界面的插件（默认开）
     pub comfy_pure: bool,
+    /// 出图目录（空 = 自动用 ComfyUI 的 output 文件夹）
+    pub output_path: String,
 }
 
 impl Config {
@@ -54,6 +56,7 @@ impl Config {
                         if t.is_empty() { "8091".to_string() } else { t }
                     },
                     comfy_pure: v.get("comfy_pure").and_then(|x| x.as_bool()).unwrap_or(true),
+                    output_path: get("output_path"),
                 };
             }
         }
@@ -75,6 +78,7 @@ impl Config {
             "lan_port_chat": self.lan_port_chat,
             "lan_port_draw": self.lan_port_draw,
             "comfy_pure": self.comfy_pure,
+            "output_path": self.output_path,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
     }
