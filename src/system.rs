@@ -441,3 +441,116 @@ mod tests {
 }
 
 
+
+
+fn truncate_utf8(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+/// 读 .git/HEAD 猜版本：返回 7 位 commit。
+fn git_head_short(base: &std::path::Path) -> Option<String> {
+    let head = base.join(".git").join("HEAD");
+    let s = std::fs::read_to_string(head).ok()?;
+    let s = s.trim();
+    if let Some(r) = s.strip_prefix("ref: ") {
+        let p = base.join(".git").join(r);
+        let t = std::fs::read_to_string(&p).ok()?;
+        let t = t.trim();
+        if t.len() >= 7 {
+            return Some(t[..7].to_string());
+        }
+        None
+    } else if s.len() >= 7 {
+        Some(s[..7].to_string())
+    } else {
+        None
+    }
+}
+
+/// ComfyUI 版本：优先 `comfyui_version.py` 的 `__version__`
+/// （便携版里它位于 `ComfyUI/` 子目录），没有就退到 .git/HEAD 的短 commit。
+pub fn comfyui_version(root: &str) -> String {
+    let root = root.trim();
+    if root.is_empty() {
+        return String::new();
+    }
+    let root = std::path::Path::new(root);
+    for base in [root.to_path_buf(), root.join("ComfyUI")] {
+        if let Ok(s) = std::fs::read_to_string(base.join("comfyui_version.py")) {
+            for line in s.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("__version__") {
+                    let v = rest.trim_start().trim_start_matches('=').trim();
+                    let v = v.trim_matches(|c| c == '"' || c == '\'');
+                    if !v.is_empty() {
+                        return v.to_string();
+                    }
+                }
+            }
+        }
+        if let Some(c) = git_head_short(&base) {
+            return c;
+        }
+    }
+    String::new()
+}
+
+/// stable-diffusion.cpp 版本：跑 sd-server / sd 的 `--version`
+/// （和 llama.cpp 一样，版本走在 stderr 上，两边都要看），
+/// 找不到可执行文件就退到 .git/HEAD。
+pub fn sd_version(root: &str) -> String {
+    let root = root.trim();
+    if root.is_empty() {
+        return String::new();
+    }
+    let root = std::path::Path::new(root);
+    let names: &[&str] = if cfg!(target_os = "windows") {
+        &["sd-server.exe", "sd.exe"]
+    } else {
+        &["sd-server", "sd"]
+    };
+    for name in names {
+        for base in [root.to_path_buf(), root.join("bin")] {
+            let exe = base.join(name);
+            if !exe.is_file() {
+                continue;
+            }
+            if let Ok(o) = crate::proc::hidden(&exe).arg("--version").output() {
+                let txt = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                if let Some(v) = pick_version_line(&txt) {
+                    return v;
+                }
+            }
+        }
+    }
+    git_head_short(root).unwrap_or_default()
+}
+
+fn pick_version_line(text: &str) -> Option<String> {
+    let mut first: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if first.is_none() {
+            first = Some(truncate_utf8(t, 80));
+        }
+        let low = t.to_lowercase();
+        if low.contains("version") || low.contains("build") {
+            return Some(truncate_utf8(t, 80));
+        }
+    }
+    first
+}

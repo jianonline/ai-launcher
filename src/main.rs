@@ -104,6 +104,8 @@ struct App {
     /// 模型详情页的参数编辑缓冲
     m_edit: model_store::ModelParams,
     llama_ver: Option<(String, String)>,
+    sd_ver: Option<(String, String)>,
+    comfy_ver: Option<(String, String)>,
     /// Strata 探测结果（后台线程写入；None = 还没探测完）
     strata_slot: std::sync::Arc<std::sync::Mutex<Option<system::StrataInfo>>>,
     strata_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -157,6 +159,8 @@ impl App {
             last_click: None,
             m_edit: model_store::ModelParams::default(),
             llama_ver: None,
+            sd_ver: None,
+            comfy_ver: None,
             strata_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -572,6 +576,29 @@ impl App {
             Some((p, v)) if p == &self.config.llama_path => v.clone(),
             _ => String::new(),
         };
+        // sd.cpp / ComfyUI 版本同理：只在路径变化时算一次
+        if !self.config.sd_path.is_empty() {
+            let hit = matches!(&self.sd_ver, Some((p, _)) if p == &self.config.sd_path);
+            if !hit {
+                let v = system::sd_version(&self.config.sd_path);
+                self.sd_ver = Some((self.config.sd_path.clone(), v));
+            }
+        }
+        let sd_ver = match &self.sd_ver {
+            Some((p, v)) if p == &self.config.sd_path => v.clone(),
+            _ => String::new(),
+        };
+        if !self.config.comfy_path.is_empty() {
+            let hit = matches!(&self.comfy_ver, Some((p, _)) if p == &self.config.comfy_path);
+            if !hit {
+                let v = system::comfyui_version(&self.config.comfy_path);
+                self.comfy_ver = Some((self.config.comfy_path.clone(), v));
+            }
+        }
+        let comfy_ver = match &self.comfy_ver {
+            Some((p, v)) if p == &self.config.comfy_path => v.clone(),
+            _ => String::new(),
+        };
 
         // 三个路径选择行（llama / sd / comfy）
         let mut actions: Vec<(usize, bool, bool)> = Vec::new(); // (索引, 选择, 清除)
@@ -609,29 +636,27 @@ impl App {
                 ui.monospace(&cur);
             });
 
-            // llama.cpp 显示版本号（i==0 时）
-            if i == 0 {
-                let ver = llama_ver.clone();
-                if !ver.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("  版本：").weak());
-                        ui.label(egui::RichText::new(&ver).color(egui::Color32::from_rgb(80, 200, 120)));
-                    });
+            // 三个程序都显示版本号
+            let cur_ver = match i {
+                0 => llama_ver.clone(),
+                1 => sd_ver.clone(),
+                _ => comfy_ver.clone(),
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("  版本：").weak());
+                if !cur_ver.is_empty() {
+                    ui.label(egui::RichText::new(&cur_ver).color(egui::Color32::from_rgb(80, 200, 120)));
                 } else if path.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("  版本：").weak());
-                        ui.label(egui::RichText::new("选择文件夹后自动检测").weak());
-                    });
+                    ui.label(egui::RichText::new("选择文件夹后自动检测").weak());
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("  版本：").weak());
-                        ui.label(
-                            egui::RichText::new("⚠ 该目录下没找到 llama-server.exe（会向下找两层）")
-                                .color(egui::Color32::from_rgb(220, 160, 60)),
-                        );
-                    });
+                    let hint = match i {
+                        0 => "⚠ 该目录下没找到 llama-server.exe（会向下找两层）",
+                        1 => "⚠ 该目录下没找到 sd-server / sd",
+                        _ => "⚠ 该目录下没找到 comfyui_version.py",
+                    };
+                    ui.label(egui::RichText::new(hint).color(egui::Color32::from_rgb(220, 160, 60)));
                 }
-            }
+            });
 
             let mut pick = false;
             let mut clear = false;
@@ -1067,8 +1092,17 @@ impl eframe::App for App {
                     filter_button(ui, "全部", Filter::All, &mut self.filter);
                     filter_button(ui, "llama", Filter::Kind(ScriptKind::Llama), &mut self.filter);
                     filter_button(ui, "strata", Filter::Kind(ScriptKind::Strata), &mut self.filter);
-                    filter_button(ui, "ComfyUI", Filter::Kind(ScriptKind::Sd), &mut self.filter);
-                    filter_button(ui, "SD", Filter::Kind(ScriptKind::Diffusers), &mut self.filter);
+                    // 路径没指定、列表里也没这种条目时，标签就不占地方
+                    let has_comfy = !self.config.comfy_path.is_empty()
+                        || self.scripts.iter().any(|s| s.kind == ScriptKind::Sd);
+                    if has_comfy {
+                        filter_button(ui, "ComfyUI", Filter::Kind(ScriptKind::Sd), &mut self.filter);
+                    }
+                    let has_sd = !self.config.sd_path.is_empty()
+                        || self.scripts.iter().any(|s| s.kind == ScriptKind::Diffusers);
+                    if has_sd {
+                        filter_button(ui, "SD", Filter::Kind(ScriptKind::Diffusers), &mut self.filter);
+                    }
                 });
                 ui.separator();
 
