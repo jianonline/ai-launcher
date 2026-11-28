@@ -22,6 +22,10 @@ pub struct Config {
     pub comfy_pure: bool,
     /// 出图目录（空 = 自动用 ComfyUI 的 output 文件夹）
     pub output_path: String,
+    /// 界面语言："zh" / "en"（空 = 启动时按宿主机语言自动判定）
+    pub lang: String,
+    /// 主题："light" / "dark"（空 = 跟随系统）
+    pub theme: String,
 }
 
 impl Config {
@@ -57,6 +61,8 @@ impl Config {
                     },
                     comfy_pure: v.get("comfy_pure").and_then(|x| x.as_bool()).unwrap_or(true),
                     output_path: get("output_path"),
+                    lang: get("lang"),
+                    theme: get("theme"),
                 };
             }
         }
@@ -79,6 +85,8 @@ impl Config {
             "lan_port_draw": self.lan_port_draw,
             "comfy_pure": self.comfy_pure,
             "output_path": self.output_path,
+            "lang": self.lang,
+            "theme": self.theme,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
     }

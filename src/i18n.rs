@@ -1,0 +1,313 @@
+//! 极简 i18n：中文原文当 key，查英文表；没收录的英文版会回落成中文。
+//!
+//! 用法：
+//! - 静态文案：`i18n::t("详情")`
+//! - 带占位符：`tf!("已导入 {}（{}）", src, dst)` —— `{}` 按顺序填。
+//!
+//! 语言在启动时按宿主机判定（Windows 读 `GetUserDefaultUILanguage`），
+//! 也能在设置页手动覆盖（存 config.json 的 `lang`）。
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Zh,
+    En,
+}
+
+impl Lang {
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Zh => "zh",
+            Lang::En => "en",
+        }
+    }
+    pub fn from_code(s: &str) -> Option<Lang> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "zh" | "zh-cn" | "zh_cn" | "chinese" => Some(Lang::Zh),
+            "en" | "en-us" | "en_us" | "english" => Some(Lang::En),
+            _ => None,
+        }
+    }
+}
+
+static LANG: AtomicU8 = AtomicU8::new(0); // 0 = 中文, 1 = English
+
+pub fn set(l: Lang) {
+    LANG.store(if l == Lang::En { 1 } else { 0 }, Ordering::Relaxed);
+}
+
+pub fn lang() -> Lang {
+    if LANG.load(Ordering::Relaxed) == 1 {
+        Lang::En
+    } else {
+        Lang::Zh
+    }
+}
+
+/// 按宿主机语言判定默认值。中文系统 → 中文，其它一律英文。
+pub fn detect() -> Lang {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // 主语言 ID 在低 10 位，0x04 = 中文（简繁都在内）
+        let lcid = unsafe { GetUserDefaultUILanguage() };
+        let primary = lcid & 0x3ff;
+        return if primary == 0x04 { Lang::Zh } else { Lang::En };
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 公告：LANG/LC_ALL 形如 zh_CN.UTF-8 / en_US.UTF-8
+        let env = std::env::var("LC_ALL")
+            .or_else(|_| std::env::var("LC_MESSAGES"))
+            .or_else(|_| std::env::var("LANG"))
+            .unwrap_or_default();
+        let env = env.to_ascii_lowercase();
+        if env.starts_with("zh") {
+            Lang::Zh
+        } else if env.is_empty() {
+            Lang::Zh
+        } else {
+            Lang::En
+        }
+    }
+}
+
+/// 翻译一条静态文案。中文版原样返回，英文版查表，查不到回落中文。
+pub fn t(zh: &'static str) -> &'static str {
+    if lang() == Lang::Zh {
+        return zh;
+    }
+    for (k, v) in EN {
+        if *k == zh {
+            return v;
+        }
+    }
+    zh
+}
+
+/// 把模板里的 `{}` 按顺序替换成参数。
+pub fn fill(tpl: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let mut out = String::with_capacity(tpl.len() + 16);
+    let mut rest = tpl;
+    for a in args {
+        match rest.find("{}") {
+            Some(i) => {
+                out.push_str(&rest[..i]);
+                out.push_str(&a.to_string());
+                rest = &rest[i + 2..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 带占位符的文案：`tf!("已导入 {}（{}）", src, dst)`
+#[macro_export]
+macro_rules! tf {
+    ($tpl:literal $(, $arg:expr)* $(,)?) => {{
+        $crate::i18n::fill($crate::i18n::t($tpl), &[$(&$arg as &dyn ::std::fmt::Display),*])
+    }};
+}
+
+/// 英文表：(中文原文, 英文译文)。中文原文必须与实际调用处一字不差。
+static EN: &[(&str, &str)] = &[
+    ("状态", "Status"),
+    ("显存", "VRAM"),
+    ("温度", "Temp"),
+    ("预填速度", "Prefill"),
+    ("解码速度", "Decode"),
+    ("草稿接受率", "Draft accept"),
+    ("KV 缓存", "KV cache"),
+    ("ComfyUI · 端口 {}", "ComfyUI · port {}"),
+    ("全部", "All"),
+    ("脚本", "Scripts"),
+    ("模型库", "Models"),
+    ("详情", "Detail"),
+    ("调参", "Tune"),
+    ("日志/速度", "Log / Speed"),
+    ("设置", "Settings"),
+    ("运行中", "Running"),
+    ("已停止", "Stopped"),
+    (" 上一帧：", " Last frame: "),
+    (" 当前：", " Current: "),
+    (" 版本：", " Version: "),
+    (" 自定义：", " Custom: "),
+    (" 路径：", " Path: "),
+    ("ComfyUI 生成的图片放这里；留空 = 用 ComfyUI 自带的 output", "Where ComfyUI saves images; empty = ComfyUI's built-in output folder"),
+    ("ComfyUI 界面", "ComfyUI UI"),
+    ("Strata 引擎", "Strata engine"),
+    ("VAE 精度", "VAE precision"),
+    ("llama · 端口 {}", "llama · port {}"),
+    ("{} / {:.1} GB 显存 / 驱动 {}", "{} / {:.1} GB VRAM / driver {}"),
+    ("{} 号 · {}", "No. {} · {}"),
+    ("{} 已保存", "{} saved"),
+    ("{} 调优完成，参数已保存", "{} tuned, parameters saved"),
+    ("{}（自动识别）", "{} (auto-detected)"),
+    ("· ComfyUI 直接使用所选目录（不自动识别）", "· ComfyUI uses the selected directory as-is (no auto-detection)"),
+    ("· Strata 自动探测安装目录和版本号，也可手动指定", "· Strata auto-detects its install dir and version; you can also set it manually"),
+    ("· 留空则用脚本里写死的默认版本", "· Leave empty to use the version hard-coded in the script"),
+    ("· 解码", "· decode"),
+    ("· 选根目录时，llama.cpp 和 sd.cpp 会自动识别含可执行文件的子目录", "· When you pick a root dir, llama.cpp and sd.cpp auto-detect the subdirectory that holds the executables"),
+    ("· 配置保存在项目根目录 config.json", "· Config is stored in config.json next to the executable"),
+    ("▶ 启动", "▶ Start"),
+    ("一键优化", "Auto-tune"),
+    ("一键优化（实测基准）", "Auto-tune (benchmark)"),
+    ("一键组合 {} 完成", "Combo {} done"),
+    ("不支持视觉", "No vision support"),
+    ("主题", "Theme"),
+    ("从左侧选一个模型或脚本", "Pick a model or script on the left"),
+    ("保存", "Save"),
+    ("保存修改", "Save changes"),
+    ("保存参数", "Save params"),
+    ("保存后需要重新启动该脚本才生效", "Restart the script after saving for changes to apply"),
+    ("保存备注", "Save note"),
+    ("保存失败：{}", "Save failed: {}"),
+    ("保存并应用", "Save & apply"),
+    ("保存端口", "Save port"),
+    ("保存配置失败：{}", "Failed to save config: {}"),
+    ("停止", "Stop"),
+    ("允许局域网内其他设备访问（服务监听 0.0.0.0）", "Allow other devices on the LAN (services listen on 0.0.0.0)"),
+    ("共享时服务跑在独立端口上（不和本机 8080/8081 抢），本机仍走原端口", "In shared mode services run on separate ports (8090/8091) so local 8080/8081 stay free"),
+    ("共扫到 {} 个工作流", "{} workflows found"),
+    ("其他开关", "Other toggles"),
+    ("内存缓存", "RAM cache"),
+    ("出图文件夹", "Output folder"),
+    ("出图目录", "Output directory"),
+    ("出图目录已保存：{}", "Output directory saved: {}"),
+    ("切换到此", "Switch to this"),
+    ("删除", "Delete"),
+    ("删除失败：{}", "Delete failed: {}"),
+    ("删除选中", "Delete selected"),
+    ("刷新 IP", "Refresh IPs"),
+    ("刷新日志", "Reload log"),
+    ("前往下载页面", "Open download page"),
+    ("原值: {}", "Original: {}"),
+    ("双击条目可以原地改名", "Double-click an entry to rename it in place"),
+    ("只填想改的项，留空 = 用脚本原值；改动会标黄", "Fill only what you want to change; empty = script default; edits are highlighted"),
+    ("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；留空则用脚本默认值", "Set the directory of each engine; picking a root dir auto-detects bin subfolders; empty = script default"),
+    ("启动参数（改完点保存，下次启动生效）", "Launch parameters (save, then applies on next start)"),
+    ("启动失败（{}）：{}", "Launch failed ({}): {}"),
+    ("启动失败：{}", "Launch failed: {}"),
+    ("备注", "Note"),
+    ("复制报告", "Copy report"),
+    ("失败：{}", "Failed: {}"),
+    ("实测结果（按生成速度降序）", "Benchmark results (fastest generation first)"),
+    ("对话端口", "Chat port"),
+    ("导入失败（目标目录 {}）：{}", "Import failed (target dir {}): {}"),
+    ("导入脚本", "Import script"),
+    ("将要追加到启动行：", "Appended to the launch line:"),
+    ("局域网", "LAN"),
+    ("局域网共享", "LAN sharing"),
+    ("工作流", "Workflow"),
+    ("已为 {} 添加视觉：{}", "Added vision to {}: {}"),
+    ("已保存 ComfyUI 参数：{}", "ComfyUI parameters saved: {}"),
+    ("已保存 {} 号参数，下次启动生效", "Saved parameters for No. {}, applies on next start"),
+    ("已停止 {}", "Stopped {}"),
+    ("已停止 {} 号", "Stopped No. {}"),
+    ("已删除 {}", "Deleted {}"),
+    ("已删除 {} 号脚本", "Deleted script No. {}"),
+    ("已删除模型 {}", "Deleted model {}"),
+    ("已启动 {} 号{}（加载中，稍后自动显示运行状态）", "Started No. {}{} (loading; status updates automatically)"),
+    ("已启动 {} 号（停掉 {}，加载中）", "Started No. {} (stopped {}, loading)"),
+    ("已启动模型 {}（端口 {}，加载中）", "Started model {} (port {}, loading)"),
+    ("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", "Filled best params ngl={} fa={}; click \"Save & apply\""),
+    ("已复制 {}", "Copied {}"),
+    ("已导入 {}（{}）", "Imported {} ({})"),
+    ("已打开 {}", "Opened {}"),
+    ("已改名为 {}", "Renamed to {}"),
+    ("已放行 TCP {}（规则名 ai-launcher-lan）", "Allowed TCP {} (rule ai-launcher-lan)"),
+    ("已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…", "Added {} (port {}), auto-tuning now (1-3 min)..."),
+    ("已添加 {}（端口 {}），设置 llama.cpp 路径后可自动调优", "Added {} (port {}); set the llama.cpp path to enable auto-tune"),
+    ("已生成启动项：{}（启动后自动打开该工作流）", "Created launcher: {} (opens this workflow after start)"),
+    ("应用最优（{}）", "Apply best ({})"),
+    ("思考 think", "think"),
+    ("打开", "Open"),
+    ("打开 GitHub 下载页面", "Open GitHub releases"),
+    ("打开网页", "Open in browser"),
+    ("扫描工作流", "Scan workflows"),
+    ("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", "{} not found - set the correct llama.cpp path in Settings"),
+    ("接口地址", "Endpoint"),
+    ("改名", "Rename"),
+    ("改名失败：{}", "Rename failed: {}"),
+    ("放行防火墙", "Allow through firewall"),
+    ("放行防火墙失败（可能需要在管理员权限下运行）：{}", "Firewall rule failed (may need admin): {}"),
+    ("数据目录", "Data directory"),
+    ("日志文件", "Log file"),
+    ("显存 {}", "VRAM {}"),
+    ("显存模式", "VRAM mode"),
+    ("最新版：", "Latest: "),
+    ("检测中…", "Checking..."),
+    ("检测最新版", "Check latest"),
+    ("模型启动器", "Model Launcher"),
+    ("模型文件", "Model file"),
+    ("模型文件不存在：{}", "Model file not found: {}"),
+    ("模型未运行，没有日志", "Model not running - no log yet"),
+    ("模型路径", "Model path"),
+    ("正在对 {} 调优（约 1~3 分钟）…", "Tuning {} (1-3 min)..."),
+    ("此模型不支持视觉（无 mmproj 文件）", "This model has no vision support (no mmproj file)"),
+    ("没检测到局域网 IP（网线/无线没连？）", "No LAN IP detected (network disconnected?)"),
+    ("注意：vision/fa 等开关改动后，需重启模型才生效", "Note: vision/fa changes take effect after restarting the model"),
+    ("浅色", "Light"),
+    ("浏览…", "Browse..."),
+    ("深色", "Dark"),
+    ("添加模型", "Add model"),
+    ("添加视觉", "Add vision"),
+    ("清空", "Clear"),
+    ("清除", "Reset"),
+    ("渲染耗时；正常 <20ms，超过 50ms 拖动就会发顿", "Frame time; under 20ms is normal, above 50ms makes dragging stutter"),
+    ("点上面的「全部」看全部脚本", "Click \"All\" above to see every script"),
+    ("点击复制", "Click to copy"),
+    ("版本 {}", "Version {}"),
+    ("生成为启动项", "Create launcher"),
+    ("生成启动副本失败：{}", "Failed to create launcher copy: {}"),
+    ("生成失败：{}", "Generation failed: {}"),
+    ("用第三方启动器打开时不受这里影响，仍走它自己的界面", "Opening through the vendor's own launcher is unaffected and keeps its own UI"),
+    ("界面", "Interface"),
+    ("目录不存在：{}", "Directory not found: {}"),
+    ("直接管理 llama 模型", "Manage llama models directly"),
+    ("程序路径", "Program path"),
+    ("端口", "Port"),
+    ("端口已改为 {}，下次启动生效", "Port set to {}, applies on next start"),
+    ("系统 / CPU / 内存 / 显卡 / 磁盘 / 各引擎 / 端口 / 局域网", "OS / CPU / RAM / GPU / disk / engines / ports / LAN"),
+    ("纯净模式：不加载会接管整个网页界面的插件", "Clean mode: skip plugins that take over the whole web UI"),
+    ("绘图端口", "Image port"),
+    ("绿色软件：脚本、models.json、config.json 都放在 exe 旁边，整个文件夹拷走即可搬家", "Portable: scripts, models.json and config.json live next to the exe - copy the folder to move everything"),
+    ("自动识别已安装的 Strata 引擎和版本号", "Auto-detect the installed Strata engine and version"),
+    ("自动调优", "Auto-tune"),
+    ("视觉 mmproj：{}", "Vision mmproj: {}"),
+    ("视觉 vision", "vision"),
+    ("视觉 ✓", "Vision OK"),
+    ("视觉（可添加）", "Vision (can add)"),
+    ("语言", "Language"),
+    ("说明", "Notes"),
+    ("跑 llama-bench 对比 GPU/CPU、FlashAttn 开关的实测速度，选最优", "Runs llama-bench over GPU/CPU and FlashAttn combos and keeps the fastest"),
+    ("跟随系统", "System"),
+    ("还原", "Revert"),
+    ("这个筛选下没有脚本", "No scripts match this filter"),
+    ("退出码 {}", "exit code {}"),
+    ("选 .gguf 模型文件 → 自动调优生成参数 → 保存 → 一键启动，无需脚本", "Pick a .gguf -> auto-tune -> save -> one-click start, no scripts needed"),
+    ("选择", "Choose"),
+    ("选择文件夹", "Choose folder"),
+    ("选择文件夹后自动检测", "Auto-detected after choosing a folder"),
+    ("采样预览", "Preview method"),
+    ("预填", "prefill"),
+    ("预留显存(G)", "Reserved VRAM (G)"),
+    ("额外参数", "Extra args"),
+    ("驱动支持 CUDA {}", "Driver supports CUDA {}"),
+    ("（先设置 ComfyUI 目录）", "(set the ComfyUI directory first)"),
+    ("（共 {} 张）", " ({} GPUs)"),
+    ("（有更新）", " (update available)"),
+    ("（模型库为空，点「添加模型」）", "(model library empty - click \"Add model\")"),
+    ("（被 PID {} 占用）", " (held by PID {})"),
+    ("（被 {} PID {} 占用）", " (held by {} PID {})"),
+    ("（被 {} 占用）", " (held by {})"),
+    ("（选 .gguf 文件）", "(choose a .gguf)"),
+    ("（静止时 2 秒才绘一帧，数值会到 1000 上下，正常）", "(when idle it draws once every 2s, so ~1000 is normal)"),
+    ("，局域网端口 {}", ", LAN port {}"),
+];

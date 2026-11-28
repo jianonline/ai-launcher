@@ -626,9 +626,9 @@ pub fn open_firewall(port_range: &str) -> String {
         );
         let low = out.to_lowercase();
         if low.contains("确定") || low.contains("ok") || low.contains("okay") || low.contains("done") {
-            format!("已放行 TCP {}（规则名 ai-launcher-lan）", port_range)
+            crate::tf!("已放行 TCP {}（规则名 ai-launcher-lan）", port_range)
         } else {
-            format!("放行防火墙失败（可能需要在管理员权限下运行）：{}", out.trim())
+            crate::tf!("放行防火墙失败（可能需要在管理员权限下运行）：{}", out.trim())
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -679,9 +679,9 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
         let parts: Vec<&str> = first.split(',').map(|x| x.trim()).collect();
         if parts.len() >= 3 {
             let mb: f64 = parts[1].parse().unwrap_or(0.0);
-            let mut v = format!("{} / {:.1} GB 显存 / 驱动 {}", parts[0], mb / 1024.0, parts[2]);
+            let mut v = crate::tf!("{} / {:.1} GB 显存 / 驱动 {}", parts[0], mb / 1024.0, parts[2]);
             if count > 1 {
-                v.push_str(&format!("（共 {} 张）", count));
+                v.push_str(&crate::tf!("（共 {} 张）", count));
             }
             items.push(EnvItem::good("显卡", v));
         } else {
@@ -711,7 +711,7 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
         let mut val = if cuda.is_empty() {
             "驱动可用，但读不出支持的 CUDA 版本".to_string()
         } else {
-            format!("驱动支持 CUDA {}", cuda)
+            crate::tf!("驱动支持 CUDA {}", cuda)
         };
         if nvcc_ver.is_empty() {
             val.push_str("；未装 nvcc（跑预编译 llama.cpp 不需要，自己编译才要）");
@@ -743,3 +743,32 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
     items
 }
 
+/// 系统是不是深色模式（Windows 读注册表 AppsUseLightTheme；其它平台按深色算）。
+pub fn system_dark() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let out = crate::proc::hidden("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "/v",
+                "AppsUseLightTheme",
+            ])
+            .output();
+        if let Ok(o) = out {
+            let s = String::from_utf8_lossy(&o.stdout);
+            if let Some(pos) = s.find("AppsUseLightTheme") {
+                let tail = &s[pos..];
+                if let Some(idx) = tail.find("0x") {
+                    let v: String = tail[idx + 2..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+                    return u32::from_str_radix(&v, 16).map(|n| n == 0).unwrap_or(false);
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}

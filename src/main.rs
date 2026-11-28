@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod i18n;
 mod model_store;
 mod proc;
 mod script;
@@ -24,11 +25,17 @@ fn main() -> eframe::Result {
     let vsync = std::env::var("AI_LAUNCHER_VSYNC")
         .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
         .unwrap_or(true);
+    // 语言要在建窗之前定下来，窗口标题跟着走
+    let cfg_head = config::Config::load();
+    i18n::set(match i18n::Lang::from_code(&cfg_head.lang) {
+        Some(l) => l,
+        None => i18n::detect(),
+    });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 780.0])
             .with_min_inner_size([860.0, 620.0])
-            .with_title("模型启动器"),
+            .with_title(i18n::t("模型启动器")),
         vsync,
         ..Default::default()
     };
@@ -143,6 +150,25 @@ enum Tab {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // 语言：config 里指定就听它的，否则按宿主机语言自动判定
+        let cfg0 = Config::load();
+        i18n::set(match i18n::Lang::from_code(&cfg0.lang) {
+            Some(l) => l,
+            None => i18n::detect(),
+        });
+        // 主题：light / dark 明确指定，空则跟随系统
+        // egui 0.29 用 ThemePreference 决定用哪套 style，set_visuals 会被它盖回去
+        match cfg0.theme.as_str() {
+            "light" => cc.egui_ctx.set_theme(egui::ThemePreference::Light),
+            "dark" => cc.egui_ctx.set_theme(egui::ThemePreference::Dark),
+            _ => {
+                if system::system_dark() {
+                    cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+                } else {
+                    cc.egui_ctx.set_theme(egui::ThemePreference::Light);
+                }
+            }
+        }
         setup_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
         let scripts = script::scan_scripts();
@@ -354,7 +380,7 @@ impl App {
             .num_columns(2)
             .spacing([12.0, 10.0])
             .show(ui, |ui| {
-                ui.label("显存模式");
+                ui.label(i18n::t("显存模式"));
                 egui::ComboBox::from_id_salt("cvram")
                     .selected_text(if p.vram.is_empty() { "默认（自动）" } else { p.vram.as_str() })
                     .width(220.0)
@@ -368,7 +394,7 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label("预留显存(G)");
+                ui.label(i18n::t("预留显存(G)"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.comfy_edit.reserve)
                         .hint_text("空=默认，例如 1.5")
@@ -391,7 +417,7 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label("内存缓存");
+                ui.label(i18n::t("内存缓存"));
                 egui::ComboBox::from_id_salt("ccache")
                     .selected_text(match p.cache.as_str() {
                         "ram" => "--cache-ram",
@@ -410,7 +436,7 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label("VAE 精度");
+                ui.label(i18n::t("VAE 精度"));
                 egui::ComboBox::from_id_salt("cvae")
                     .selected_text(if p.vae.is_empty() { "默认" } else { p.vae.as_str() })
                     .width(220.0)
@@ -423,7 +449,7 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label("采样预览");
+                ui.label(i18n::t("采样预览"));
                 egui::ComboBox::from_id_salt("cprev")
                     .selected_text(if p.preview.is_empty() { "默认" } else { p.preview.as_str() })
                     .width(220.0)
@@ -451,7 +477,7 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label("其他开关");
+                ui.label(i18n::t("其他开关"));
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.comfy_edit.fast, "--fast");
                     ui.checkbox(&mut self.comfy_edit.no_smart_memory, "--disable-smart-memory");
@@ -460,7 +486,7 @@ impl App {
                 });
                 ui.end_row();
 
-                ui.label("额外参数");
+                ui.label(i18n::t("额外参数"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.comfy_edit.extra)
                         .hint_text("原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend")
@@ -471,7 +497,7 @@ impl App {
 
         let args = self.comfy_edit.to_args();
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("将要追加到启动行：").weak());
+        ui.label(egui::RichText::new(i18n::t("将要追加到启动行：")).weak());
         ui.label(
             egui::RichText::new(if args.is_empty() { "（无参数，按原脚本启动）".to_string() } else { args.clone() })
                 .monospace()
@@ -480,20 +506,20 @@ impl App {
         ui.add_space(8.0);
         let mut out: Option<String> = None;
         ui.horizontal(|ui| {
-            if ui.button("保存参数").clicked() {
+            if ui.button(i18n::t("保存参数")).clicked() {
                 out = Some(args.clone());
             }
-            if ui.button("清空").clicked() {
+            if ui.button(i18n::t("清空")).clicked() {
                 self.comfy_edit = script::ComfyParams::default();
                 out = Some(String::new());
             }
-            ui.label(egui::RichText::new("保存后需要重新启动该脚本才生效").weak());
+            ui.label(egui::RichText::new(i18n::t("保存后需要重新启动该脚本才生效")).weak());
         });
 
         // ---- 工作流：选中一个就生成独立启动项 ----
         ui.add_space(10.0);
         ui.separator();
-        ui.label(egui::RichText::new("工作流").strong());
+        ui.label(egui::RichText::new(i18n::t("工作流")).strong());
         ui.label(
             egui::RichText::new(
                 "选一个工作流生成独立条目：启动它就是启动 ComfyUI，并在浏览器里直接打开这个工作流。",
@@ -508,7 +534,7 @@ impl App {
             self.comfy_wf_sel = 0;
         }
         ui.horizontal(|ui| {
-            if ui.button("扫描工作流").clicked() {
+            if ui.button(i18n::t("扫描工作流")).clicked() {
                 self.comfy_wf = script::list_comfy_workflows(&self.config.comfy_path);
                 self.comfy_wf_sel = 0;
             }
@@ -536,7 +562,7 @@ impl App {
             let picked = self.comfy_wf.get(self.comfy_wf_sel).cloned();
             let can = picked.is_some();
             if ui
-                .add_enabled(can, egui::Button::new("生成为启动项"))
+                .add_enabled(can, egui::Button::new(i18n::t("生成为启动项")))
                 .clicked()
             {
                 if let Some(w) = picked {
@@ -547,17 +573,17 @@ impl App {
                                 .and_then(|x| x.to_str())
                                 .unwrap_or("")
                                 .to_string();
-                            self.message = format!("已生成启动项：{}（启动后自动打开该工作流）", fname);
+                            self.message = crate::tf!("已生成启动项：{}（启动后自动打开该工作流）", fname);
                             self.refresh();
                         }
-                        Err(e) => self.message = format!("生成失败：{}", e),
+                        Err(e) => self.message = crate::tf!("生成失败：{}", e),
                     }
                 }
             }
         });
         if !self.comfy_wf.is_empty() {
             ui.label(
-                egui::RichText::new(format!("共扫到 {} 个工作流", self.comfy_wf.len()))
+                egui::RichText::new(crate::tf!("共扫到 {} 个工作流", self.comfy_wf.len()))
                     .weak()
                     .size(11.0),
             );
@@ -574,7 +600,7 @@ impl App {
         }
         let params = self.tune_params.as_mut().unwrap();
 
-        ui.label(egui::RichText::new("只填想改的项，留空 = 用脚本原值；改动会标黄").weak());
+        ui.label(egui::RichText::new(i18n::t("只填想改的项，留空 = 用脚本原值；改动会标黄")).weak());
         ui.add_space(6.0);
 
         // 当前脚本原值（用于对比标黄）
@@ -608,7 +634,7 @@ impl App {
                             .text_color(text_color)
                             .desired_width(120.0),
                     );
-                    ui.label(egui::RichText::new(format!("原值: {}", if origin_val.is_empty() { "无" } else { origin_val })).weak());
+                    ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin_val.is_empty() { "无" } else { origin_val })).weak());
                     ui.end_row();
                 }
 
@@ -620,56 +646,56 @@ impl App {
                 if resp.changed() {
                     params.fa = if fa_on { "on".to_string() } else { "off".to_string() };
                 }
-                ui.label(egui::RichText::new(format!("原值: {}", if origin.fa.is_empty() { "无" } else { &origin.fa })).weak());
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.fa.is_empty() { "无" } else { &origin.fa })).weak());
                 ui.end_row();
 
                 // think 开关
-                ui.label("思考 think");
+                ui.label(i18n::t("思考 think"));
                 let mut think_on = params.think == "on" || params.think == "1";
                 let think_changed = !params.think.is_empty() && params.think != origin.think;
                 let resp = ui.checkbox(&mut think_on, if think_changed { "开（已改）" } else { "开" });
                 if resp.changed() {
                     params.think = if think_on { "on".to_string() } else { "off".to_string() };
                 }
-                ui.label(egui::RichText::new(format!("原值: {}", if origin.think.is_empty() { "无" } else { &origin.think })).weak());
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.think.is_empty() { "无" } else { &origin.think })).weak());
                 ui.end_row();
 
                 // vision 开关
-                ui.label("视觉 vision");
+                ui.label(i18n::t("视觉 vision"));
                 let mut vision_on = params.vision == "on";
                 let vision_changed = !params.vision.is_empty() && params.vision != origin.vision;
                 let resp = ui.checkbox(&mut vision_on, if vision_changed { "开（已改）" } else { "开" });
                 if resp.changed() {
                     params.vision = if vision_on { "on".to_string() } else { "off".to_string() };
                 }
-                ui.label(egui::RichText::new(format!("原值: {}", if origin.vision.is_empty() { "无" } else { &origin.vision })).weak());
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.vision.is_empty() { "无" } else { &origin.vision })).weak());
                 ui.end_row();
             });
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("保存并应用").clicked() {
+            if ui.button(i18n::t("保存并应用")).clicked() {
                 let content = s.read_content();
                 let new_content = script::apply_tune(&content, params);
                 match s.write_content(&new_content) {
                     Ok(_) => {
-                        self.message = format!("已保存 {} 号参数，下次启动生效", s.num);
+                        self.message = crate::tf!("已保存 {} 号参数，下次启动生效", s.num);
                         // 重置调参缓存
                         self.tune_num = None;
                     }
-                    Err(e) => self.message = format!("保存失败：{}", e),
+                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
                 }
             }
-            if ui.button("还原").clicked() {
+            if ui.button(i18n::t("还原")).clicked() {
                 self.tune_num = None; // 触发重新加载原值
             }
         });
-        ui.label(egui::RichText::new("注意：vision/fa 等开关改动后，需重启模型才生效").weak());
+        ui.label(egui::RichText::new(i18n::t("注意：vision/fa 等开关改动后，需重启模型才生效")).weak());
 
         ui.add_space(12.0);
         ui.separator();
-        ui.label(egui::RichText::new("一键优化（实测基准）").strong());
-        ui.label(egui::RichText::new("跑 llama-bench 对比 GPU/CPU、FlashAttn 开关的实测速度，选最优").weak());
+        ui.label(egui::RichText::new(i18n::t("一键优化（实测基准）")).strong());
+        ui.label(egui::RichText::new(i18n::t("跑 llama-bench 对比 GPU/CPU、FlashAttn 开关的实测速度，选最优")).weak());
         ui.add_space(4.0);
 
         let mut do_bench = false;
@@ -680,7 +706,7 @@ impl App {
                 ui.label(&self.bench_msg);
             });
         } else {
-            if ui.add_sized([160.0, 36.0], egui::Button::new("一键优化")).clicked() {
+            if ui.add_sized([160.0, 36.0], egui::Button::new(i18n::t("一键优化"))).clicked() {
                 do_bench = true;
             }
         }
@@ -688,7 +714,7 @@ impl App {
         // 结果展示
         if let Some(results) = &self.bench_results {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("实测结果（按生成速度降序）").weak());
+            ui.label(egui::RichText::new(i18n::t("实测结果（按生成速度降序）")).weak());
             let mut apply_best: Option<(i32, String)> = None;
             for (i, r) in results.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -706,7 +732,7 @@ impl App {
             if !results.is_empty() {
                 let best = &results[0];
                 ui.horizontal(|ui| {
-                    if ui.button(format!("应用最优（{}）", best.label)).clicked() {
+                    if ui.button(crate::tf!("应用最优（{}）", best.label)).clicked() {
                         apply_best = Some((best.ngl, best.fa.clone()));
                     }
                 });
@@ -715,7 +741,7 @@ impl App {
                 // 把最优 ngl/fa 写入调参表单，用户再点保存，或直接写脚本
                 params.ngl = ngl.to_string();
                 params.fa = fa.clone();
-                self.message = format!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa);
+                self.message = crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa);
                 self.bench_results = None;
             }
         }
@@ -792,7 +818,7 @@ impl App {
                         m.params = params;
                         m.params.extra = keep_extra;
                         let _ = self.model_store.save();
-                        self.message = format!("{} 调优完成，参数已保存", name);
+                        self.message = crate::tf!("{} 调优完成，参数已保存", name);
                     }
                 } else {
                     self.message = "调优失败（可能找不到 llama-bench 或模型加载出错）".to_string();
@@ -812,9 +838,9 @@ impl App {
                 let pv = if prompt.is_empty() { "--".to_string() } else { prompt.clone() };
                 let ev = if eval.is_empty() { "--".to_string() } else { eval.clone() };
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("预填").weak());
+                    ui.label(egui::RichText::new(i18n::t("预填")).weak());
                     ui.label(egui::RichText::new(pv).color(egui::Color32::from_rgb(80, 200, 120)).strong());
-                    ui.label(egui::RichText::new("· 解码").weak());
+                    ui.label(egui::RichText::new(i18n::t("· 解码")).weak());
                     ui.label(egui::RichText::new(ev).color(egui::Color32::from_rgb(80, 200, 120)).strong());
                 });
                 ui.separator();
@@ -831,7 +857,7 @@ impl App {
                 });
         } else {
             ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new("模型未运行，没有日志").weak());
+                ui.label(egui::RichText::new(i18n::t("模型未运行，没有日志")).weak());
             });
         }
     }
@@ -845,7 +871,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui
                         .button("检测本机环境")
-                        .on_hover_text("系统 / CPU / 内存 / 显卡 / 磁盘 / 各引擎 / 端口 / 局域网")
+                        .on_hover_text(i18n::t("系统 / CPU / 内存 / 显卡 / 磁盘 / 各引擎 / 端口 / 局域网"))
                         .clicked()
                         && !self.env_busy.load(std::sync::atomic::Ordering::SeqCst)
                     {
@@ -865,7 +891,7 @@ impl App {
                     }
                     if self.env_busy.load(std::sync::atomic::Ordering::SeqCst) {
                         ui.spinner();
-                        ui.label(egui::RichText::new("检测中…").weak());
+                        ui.label(egui::RichText::new(i18n::t("检测中…")).weak());
                     }
                     let snapshot = self
                         .env_items
@@ -873,7 +899,7 @@ impl App {
                         .ok()
                         .and_then(|g| g.as_ref().cloned());
                     if let Some(items) = &snapshot {
-                        if ui.button("复制报告").clicked() {
+                        if ui.button(i18n::t("复制报告")).clicked() {
                             let mut txt = String::from("ai-launcher 环境检测\n");
                             for it in items {
                                 txt.push_str(&format!("{}：{}\n", it.label, it.value));
@@ -904,11 +930,11 @@ impl App {
                         });
                 }
 
-        ui.label(egui::RichText::new("数据目录").strong());
+        ui.label(egui::RichText::new(i18n::t("数据目录")).strong());
         let data_dir = script::scripts_dir();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(data_dir.display().to_string()).weak().size(12.0));
-            if ui.small_button("打开").clicked() {
+            if ui.small_button(i18n::t("打开")).clicked() {
                 #[cfg(target_os = "windows")]
                 {
                     let _ = crate::proc::hidden("explorer").arg(&data_dir).spawn();
@@ -920,17 +946,17 @@ impl App {
             }
         });
         ui.label(
-            egui::RichText::new("绿色软件：脚本、models.json、config.json 都放在 exe 旁边，整个文件夹拷走即可搬家")
+            egui::RichText::new(i18n::t("绿色软件：脚本、models.json、config.json 都放在 exe 旁边，整个文件夹拷走即可搬家"))
                 .weak()
                 .size(11.0),
         );
         ui.add_space(10.0);
 
         // —— ComfyUI 界面 ——
-        ui.label(egui::RichText::new("ComfyUI 界面").strong());
+        ui.label(egui::RichText::new(i18n::t("ComfyUI 界面")).strong());
         let mut pure = self.config.comfy_pure;
         if ui
-            .checkbox(&mut pure, "纯净模式：不加载会接管整个网页界面的插件")
+            .checkbox(&mut pure, i18n::t("纯净模式：不加载会接管整个网页界面的插件"))
             .changed()
         {
             self.config.comfy_pure = pure;
@@ -943,17 +969,17 @@ impl App {
             };
         }
         ui.label(
-            egui::RichText::new("用第三方启动器打开时不受这里影响，仍走它自己的界面")
+            egui::RichText::new(i18n::t("用第三方启动器打开时不受这里影响，仍走它自己的界面"))
                 .weak()
                 .size(11.0),
         );
         ui.add_space(10.0);
 
         // —— 局域网共享 ——
-        ui.label(egui::RichText::new("局域网共享").strong());
+        ui.label(egui::RichText::new(i18n::t("局域网共享")).strong());
         let mut lan = self.config.lan_share;
         if ui
-            .checkbox(&mut lan, "允许局域网内其他设备访问（服务监听 0.0.0.0）")
+            .checkbox(&mut lan, i18n::t("允许局域网内其他设备访问（服务监听 0.0.0.0）"))
             .changed()
         {
             self.config.lan_share = lan;
@@ -966,12 +992,12 @@ impl App {
             };
         }
         ui.label(
-            egui::RichText::new("共享时服务跑在独立端口上（不和本机 8080/8081 抢），本机仍走原端口")
+            egui::RichText::new(i18n::t("共享时服务跑在独立端口上（不和本机 8080/8081 抢），本机仍走原端口"))
                 .weak()
                 .size(11.0),
         );
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("对话端口").weak());
+            ui.label(egui::RichText::new(i18n::t("对话端口")).weak());
             let mut c = self.config.lan_port_chat.clone();
             if ui
                 .add(egui::TextEdit::singleline(&mut c).desired_width(64.0))
@@ -981,7 +1007,7 @@ impl App {
                 let _ = self.config.save();
             }
             ui.add_space(14.0);
-            ui.label(egui::RichText::new("绘图端口").weak());
+            ui.label(egui::RichText::new(i18n::t("绘图端口")).weak());
             let mut d = self.config.lan_port_draw.clone();
             if ui
                 .add(egui::TextEdit::singleline(&mut d).desired_width(64.0))
@@ -991,18 +1017,18 @@ impl App {
                 let _ = self.config.save();
             }
             ui.add_space(14.0);
-            if ui.small_button("放行防火墙").clicked() {
+            if ui.small_button(i18n::t("放行防火墙")).clicked() {
                 let r = system::open_firewall("8080-8099");
                 self.message = r;
             }
-            if ui.small_button("刷新 IP").clicked() {
+            if ui.small_button(i18n::t("刷新 IP")).clicked() {
                 self.lan_ips = system::lan_ips();
             }
         });
         if self.config.lan_share {
             if self.lan_ips.is_empty() {
                 ui.label(
-                    egui::RichText::new("没检测到局域网 IP（网线/无线没连？）")
+                    egui::RichText::new(i18n::t("没检测到局域网 IP（网线/无线没连？）"))
                         .color(egui::Color32::from_rgb(210, 150, 70))
                         .size(12.0),
                 );
@@ -1022,9 +1048,9 @@ impl App {
 
         ui.add_space(10.0);
 
-        ui.label(egui::RichText::new("程序路径").strong());
+        ui.label(egui::RichText::new(i18n::t("程序路径")).strong());
         ui.label(
-            egui::RichText::new("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；留空则用脚本默认值").weak(),
+            egui::RichText::new(i18n::t("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；留空则用脚本默认值")).weak(),
         );
         ui.add_space(8.0);
 
@@ -1098,7 +1124,7 @@ impl App {
                 path.clone()
             };
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("  路径：").weak());
+                ui.label(egui::RichText::new(i18n::t("  路径：")).weak());
                 ui.monospace(&cur);
             });
 
@@ -1109,11 +1135,11 @@ impl App {
                 _ => comfy_ver.clone(),
             };
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("  版本：").weak());
+                ui.label(egui::RichText::new(i18n::t("  版本：")).weak());
                 if !cur_ver.is_empty() {
                     ui.label(egui::RichText::new(&cur_ver).color(egui::Color32::from_rgb(80, 200, 120)));
                 } else if path.is_empty() {
-                    ui.label(egui::RichText::new("选择文件夹后自动检测").weak());
+                    ui.label(egui::RichText::new(i18n::t("选择文件夹后自动检测")).weak());
                 } else {
                     let hint = match i {
                         0 => "⚠ 该目录下没找到 llama-server.exe（会向下找两层）",
@@ -1127,26 +1153,92 @@ impl App {
             let mut pick = false;
             let mut clear = false;
             ui.horizontal(|ui| {
-                if ui.add_sized([140.0, 30.0], egui::Button::new("选择文件夹")).clicked() {
+                if ui.add_sized([140.0, 30.0], egui::Button::new(i18n::t("选择文件夹"))).clicked() {
                     pick = true;
                 }
-                if !path.is_empty() && ui.button("清除").clicked() {
+                if !path.is_empty() && ui.button(i18n::t("清除")).clicked() {
                     clear = true;
                 }
             });
             actions.push((i, pick, clear));
         }
 
+        // ---- 界面：语言 / 主题 ----
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("界面")).strong());
+        ui.add_space(4.0);
+        let mut lang_change: Option<i18n::Lang> = None;
+        let mut theme_change: Option<String> = None;
+        let cur_lang = match i18n::Lang::from_code(&self.config.lang) {
+            Some(l) => l,
+            None => i18n::lang(),
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("{}：", i18n::t("语言")));
+            for (l, label) in [(i18n::Lang::Zh, "中文"), (i18n::Lang::En, "English")] {
+                if theme::pill(ui, label, cur_lang == l).clicked() {
+                    lang_change = Some(l);
+                }
+            }
+        });
+        let cur_theme = if self.config.theme.is_empty() {
+            i18n::t("跟随系统")
+        } else if self.config.theme == "light" {
+            i18n::t("浅色")
+        } else {
+            i18n::t("深色")
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("{}：", i18n::t("主题")));
+            for key in ["", "light", "dark"] {
+                let label = match key {
+                    "" => i18n::t("跟随系统"),
+                    "light" => i18n::t("浅色"),
+                    _ => i18n::t("深色"),
+                };
+                if theme::pill(ui, label, self.config.theme == key).clicked() {
+                    theme_change = Some(key.to_string());
+                }
+            }
+            ui.label(egui::RichText::new(format!("（{}）", cur_theme)).weak().size(11.0));
+        });
+        if let Some(l) = lang_change {
+            self.config.lang = l.code().to_string();
+            i18n::set(l);
+            let _ = self.config.save();
+            self.message = match l {
+                i18n::Lang::Zh => "已切换到中文".to_string(),
+                i18n::Lang::En => "Switched to English".to_string(),
+            };
+        }
+        if let Some(key) = theme_change {
+            self.config.theme = key.clone();
+            match key.as_str() {
+                "light" => ui.ctx().set_theme(egui::ThemePreference::Light),
+                "dark" => ui.ctx().set_theme(egui::ThemePreference::Dark),
+                _ => {
+                    if system::system_dark() {
+                        ui.ctx().set_theme(egui::ThemePreference::Dark);
+                    } else {
+                        ui.ctx().set_theme(egui::ThemePreference::Light);
+                    }
+                }
+            }
+            theme::apply(ui.ctx());
+            let _ = self.config.save();
+        }
+        ui.add_space(6.0);
+
         // ---- 界面诊断 ----
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("界面").strong());
+            ui.label(egui::RichText::new(i18n::t("界面")).strong());
             ui.label(
-                egui::RichText::new("渲染耗时；正常 <20ms，超过 50ms 拖动就会发顿").weak(),
+                egui::RichText::new(i18n::t("渲染耗时；正常 <20ms，超过 50ms 拖动就会发顿")).weak(),
             );
         });
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("  上一帧：").weak());
+            ui.label(egui::RichText::new(i18n::t("  上一帧：")).weak());
             let ms = self.frame_ms;
             let color = if ms > 50.0 {
                 egui::Color32::from_rgb(220, 90, 90)
@@ -1157,28 +1249,28 @@ impl App {
             };
             ui.label(egui::RichText::new(format!("{:.1} ms", ms)).color(color).strong());
             ui.label(
-                egui::RichText::new("（静止时 2 秒才绘一帧，数值会到 1000 上下，正常）").weak(),
+                egui::RichText::new(i18n::t("（静止时 2 秒才绘一帧，数值会到 1000 上下，正常）")).weak(),
             );
         });
 
         // ---- 出图目录（可自定义；留空就用 ComfyUI 自己的 output）----
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("出图目录").strong());
+            ui.label(egui::RichText::new(i18n::t("出图目录")).strong());
             ui.label(
-                egui::RichText::new("ComfyUI 生成的图片放这里；留空 = 用 ComfyUI 自带的 output")
+                egui::RichText::new(i18n::t("ComfyUI 生成的图片放这里；留空 = 用 ComfyUI 自带的 output"))
                     .weak(),
             );
         });
         let resolved_out = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("  当前：").weak());
+            ui.label(egui::RichText::new(i18n::t("  当前：")).weak());
             if resolved_out.is_empty() {
-                ui.label(egui::RichText::new("（先设置 ComfyUI 目录）").weak());
+                ui.label(egui::RichText::new(i18n::t("（先设置 ComfyUI 目录）")).weak());
             } else {
                 ui.monospace(&resolved_out);
             }
-            if !resolved_out.is_empty() && ui.button("打开").clicked() {
+            if !resolved_out.is_empty() && ui.button(i18n::t("打开")).clicked() {
                 out_open = true;
             }
         });
@@ -1188,15 +1280,15 @@ impl App {
             let mut do_pick = false;
             let mut do_clear = false;
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("  自定义：").weak());
+                ui.label(egui::RichText::new(i18n::t("  自定义：")).weak());
                 ui.add_sized([520.0, 24.0], egui::TextEdit::singleline(&mut out_buf));
-                if ui.button("保存").clicked() {
+                if ui.button(i18n::t("保存")).clicked() {
                     do_save = true;
                 }
-                if ui.button("选择").clicked() {
+                if ui.button(i18n::t("选择")).clicked() {
                     do_pick = true;
                 }
-                if !out_buf.trim().is_empty() && ui.button("清除").clicked() {
+                if !out_buf.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
                     do_clear = true;
                 }
             });
@@ -1215,9 +1307,9 @@ impl App {
                 match self.config.save() {
                     Ok(_) => {
                         let now = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
-                        self.message = format!("出图目录已保存：{}", now);
+                        self.message = crate::tf!("出图目录已保存：{}", now);
                     }
-                    Err(e) => self.message = format!("保存失败：{}", e),
+                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
                 }
             }
         }
@@ -1249,7 +1341,7 @@ impl App {
                         _ => self.config.comfy_path = resolved,
                     }
                     if let Err(e) = self.config.save() {
-                        self.message = format!("保存配置失败：{}", e);
+                        self.message = crate::tf!("保存配置失败：{}", e);
                     } else {
                         self.message = "路径已保存".to_string();
                     }
@@ -1261,8 +1353,8 @@ impl App {
         ui.separator();
 
         // Strata 引擎（自动探测安装位置 + 版本号）
-        ui.label(egui::RichText::new("Strata 引擎").strong());
-        ui.label(egui::RichText::new("自动识别已安装的 Strata 引擎和版本号").weak());
+        ui.label(egui::RichText::new(i18n::t("Strata 引擎")).strong());
+        ui.label(egui::RichText::new(i18n::t("自动识别已安装的 Strata 引擎和版本号")).weak());
         ui.add_space(4.0);
 
         // 首次进设置页：后台探测一次，结果写回 strata_slot。
@@ -1296,7 +1388,7 @@ impl App {
         // 显示探测结果 + 检测最新版按钮
         let probing = self.strata_busy.load(std::sync::atomic::Ordering::SeqCst);
         let (version_text, version_color) = if !strata_info.version.is_empty() {
-            (format!("版本 {}", strata_info.version), egui::Color32::from_rgb(80, 200, 120))
+            (crate::tf!("版本 {}", strata_info.version), egui::Color32::from_rgb(80, 200, 120))
         } else if probing {
             ("检测中…".to_string(), egui::Color32::from_rgb(150, 150, 150))
         } else {
@@ -1305,7 +1397,7 @@ impl App {
         let mut do_check_latest = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(version_text).color(version_color).strong());
-            if ui.button("检测最新版").clicked() {
+            if ui.button(i18n::t("检测最新版")).clicked() {
                 do_check_latest = true;
             }
         });
@@ -1340,15 +1432,15 @@ impl App {
         let latest_now = self.strata_latest.lock().ok().and_then(|g| g.clone());
         if let Some(latest) = &latest_now {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("最新版：").weak());
+                ui.label(egui::RichText::new(i18n::t("最新版：")).weak());
                 ui.label(egui::RichText::new(&latest.version).color(egui::Color32::from_rgb(120, 170, 255)).strong());
                 if latest.is_newer {
-                    ui.label(egui::RichText::new("（有更新）").color(egui::Color32::from_rgb(230, 180, 60)));
+                    ui.label(egui::RichText::new(i18n::t("（有更新）")).color(egui::Color32::from_rgb(230, 180, 60)));
                 }
                 // 点击版本号跳转下载页
                 if ui
-                    .selectable_label(false, egui::RichText::new("前往下载页面").color(egui::Color32::from_rgb(120, 170, 255)))
-                    .on_hover_text("打开 GitHub 下载页面")
+                    .selectable_label(false, egui::RichText::new(i18n::t("前往下载页面")).color(egui::Color32::from_rgb(120, 170, 255)))
+                    .on_hover_text(i18n::t("打开 GitHub 下载页面"))
                     .clicked()
                 {
                     open_in_browser("https://github.com/Niko1221/Strata/releases/latest");
@@ -1360,22 +1452,22 @@ impl App {
         let strata_cur = if !self.config.strata_path.is_empty() {
             self.config.strata_path.clone()
         } else if !strata_info.root.is_empty() {
-            format!("{}（自动识别）", strata_info.root)
+            crate::tf!("{}（自动识别）", strata_info.root)
         } else {
             "（未指定，也未检测到）".to_string()
         };
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("  路径：").weak());
+            ui.label(egui::RichText::new(i18n::t("  路径：")).weak());
             ui.monospace(&strata_cur);
         });
 
         let mut strata_pick = false;
         let mut strata_clear = false;
         ui.horizontal(|ui| {
-            if ui.add_sized([140.0, 30.0], egui::Button::new("选择文件夹")).clicked() {
+            if ui.add_sized([140.0, 30.0], egui::Button::new(i18n::t("选择文件夹"))).clicked() {
                 strata_pick = true;
             }
-            if !self.config.strata_path.is_empty() && ui.button("清除").clicked() {
+            if !self.config.strata_path.is_empty() && ui.button(i18n::t("清除")).clicked() {
                 strata_clear = true;
             }
         });
@@ -1388,7 +1480,7 @@ impl App {
             if let Some(dir) = pick_directory() {
                 self.config.strata_path = dir.display().to_string();
                 if let Err(e) = self.config.save() {
-                    self.message = format!("保存配置失败：{}", e);
+                    self.message = crate::tf!("保存配置失败：{}", e);
                 } else {
                     self.message = "Strata 路径已保存".to_string();
                 }
@@ -1397,20 +1489,20 @@ impl App {
 
         ui.add_space(12.0);
         ui.separator();
-        ui.label(egui::RichText::new("说明").weak());
-        ui.label("· 选根目录时，llama.cpp 和 sd.cpp 会自动识别含可执行文件的子目录");
-        ui.label("· ComfyUI 直接使用所选目录（不自动识别）");
-        ui.label("· Strata 自动探测安装目录和版本号，也可手动指定");
-        ui.label("· 留空则用脚本里写死的默认版本");
-        ui.label("· 配置保存在项目根目录 config.json");
+        ui.label(egui::RichText::new(i18n::t("说明")).weak());
+        ui.label(i18n::t("· 选根目录时，llama.cpp 和 sd.cpp 会自动识别含可执行文件的子目录"));
+        ui.label(i18n::t("· ComfyUI 直接使用所选目录（不自动识别）"));
+        ui.label(i18n::t("· Strata 自动探测安装目录和版本号，也可手动指定"));
+        ui.label(i18n::t("· 留空则用脚本里写死的默认版本"));
+        ui.label(i18n::t("· 配置保存在项目根目录 config.json"));
         });
     }
 
     /// 模型库：直接添加/调优/启动 llama 模型（不依赖脚本）。
     fn library_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("直接管理 llama 模型").strong());
+        ui.label(egui::RichText::new(i18n::t("直接管理 llama 模型")).strong());
         ui.label(
-            egui::RichText::new("选 .gguf 模型文件 → 自动调优生成参数 → 保存 → 一键启动，无需脚本").weak(),
+            egui::RichText::new(i18n::t("选 .gguf 模型文件 → 自动调优生成参数 → 保存 → 一键启动，无需脚本")).weak(),
         );
         ui.add_space(8.0);
 
@@ -1426,10 +1518,10 @@ impl App {
         // 添加模型按钮
         let mut do_add = false;
         ui.horizontal(|ui| {
-            if ui.add_sized([160.0, 32.0], egui::Button::new("添加模型")).clicked() {
+            if ui.add_sized([160.0, 32.0], egui::Button::new(i18n::t("添加模型"))).clicked() {
                 do_add = true;
             }
-            ui.label(egui::RichText::new("（选 .gguf 文件）").weak());
+            ui.label(egui::RichText::new(i18n::t("（选 .gguf 文件）")).weak());
         });
 
         if do_add {
@@ -1461,10 +1553,10 @@ impl App {
                 let _ = self.model_store.save();
 
                 if llama_dir.is_empty() {
-                    self.message = format!("已添加 {}（端口 {}），设置 llama.cpp 路径后可自动调优", name, port);
+                    self.message = crate::tf!("已添加 {}（端口 {}），设置 llama.cpp 路径后可自动调优", name, port);
                 } else {
                     // 添加即自动调优，完成后 poll_tune_result 自动保存参数
-                    self.message = format!("已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…", name, port);
+                    self.message = crate::tf!("已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…", name, port);
                     let llama = llama_dir.clone();
                     let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
                     let h2 = handle.clone();
@@ -1482,7 +1574,7 @@ impl App {
 
         // 模型列表
         if self.model_store.models.is_empty() {
-            ui.label(egui::RichText::new("（模型库为空，点「添加模型」）").weak());
+            ui.label(egui::RichText::new(i18n::t("（模型库为空，点「添加模型」）")).weak());
             return;
         }
 
@@ -1502,13 +1594,13 @@ impl App {
                 let mmproj = script::find_mmproj(&m.path);
                 let vision_supported = mmproj.is_some() || !m.mmproj.is_empty();
                 let vision_text = if !m.mmproj.is_empty() {
-                    egui::RichText::new("视觉 ✓")
+                    egui::RichText::new(i18n::t("视觉 ✓"))
                         .color(egui::Color32::from_rgb(80, 200, 120))
                 } else if vision_supported {
-                    egui::RichText::new("视觉（可添加）")
+                    egui::RichText::new(i18n::t("视觉（可添加）"))
                         .color(egui::Color32::from_rgb(120, 170, 255))
                 } else {
-                    egui::RichText::new("不支持视觉").weak()
+                    egui::RichText::new(i18n::t("不支持视觉")).weak()
                 };
                 ui.label(vision_text.size(11.0));
 
@@ -1524,25 +1616,25 @@ impl App {
                 ui.label(egui::RichText::new(summary).weak().size(11.0));
 
                 ui.horizontal(|ui| {
-                    if !llama_dir.is_empty() && ui.button("▶ 启动").clicked() {
+                    if !llama_dir.is_empty() && ui.button(i18n::t("▶ 启动")).clicked() {
                         action_idx = Some((idx, "start"));
                     }
-                    if ui.button("停止").clicked() {
+                    if ui.button(i18n::t("停止")).clicked() {
                         action_idx = Some((idx, "stop"));
                     }
-                    if !llama_dir.is_empty() && ui.button("自动调优").clicked() {
+                    if !llama_dir.is_empty() && ui.button(i18n::t("自动调优")).clicked() {
                         action_idx = Some((idx, "tune"));
                     }
                     // 视觉按钮：支持→可点，不支持→灰色禁用
                     if vision_supported {
-                        if ui.button("添加视觉").clicked() {
+                        if ui.button(i18n::t("添加视觉")).clicked() {
                             action_idx = Some((idx, "add_vision"));
                         }
                     } else {
-                        ui.add_enabled(false, egui::Button::new("添加视觉"))
-                            .on_hover_text("此模型不支持视觉（无 mmproj 文件）");
+                        ui.add_enabled(false, egui::Button::new(i18n::t("添加视觉")))
+                            .on_hover_text(i18n::t("此模型不支持视觉（无 mmproj 文件）"));
                     }
-                    if ui.button("删除").clicked() {
+                    if ui.button(i18n::t("删除")).clicked() {
                         action_idx = Some((idx, "delete"));
                     }
                 });
@@ -1563,7 +1655,7 @@ impl App {
                 }
                 "tune" => {
                     use std::sync::{Arc, Mutex};
-                    self.message = format!("正在对 {} 调优（约 1~3 分钟）…", m.name);
+                    self.message = crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name);
                     let llama = llama_dir.clone();
                     let model_path = m.path.clone();
                     let name = m.name.clone();
@@ -1579,7 +1671,7 @@ impl App {
                 "delete" => {
                     self.model_store.remove(&m.name);
                     let _ = self.model_store.save();
-                    self.message = format!("已删除 {}", m.name);
+                    self.message = crate::tf!("已删除 {}", m.name);
                 }
                 "add_vision" => {
                     // 自动找同目录 mmproj 文件并关联
@@ -1587,7 +1679,7 @@ impl App {
                         if let Some(existing) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
                             existing.mmproj = mmproj.clone();
                             let _ = self.model_store.save();
-                            self.message = format!("已为 {} 添加视觉：{}", m.name, mmproj);
+                            self.message = crate::tf!("已为 {} 添加视觉：{}", m.name, mmproj);
                         }
                     } else {
                         self.message = "未找到 mmproj 文件".to_string();
@@ -1647,9 +1739,9 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("模型启动器").size(17.0).strong());
+                    ui.label(egui::RichText::new(i18n::t("模型启动器")).size(17.0).strong());
                     ui.add_space(12.0);
-                    theme::chip(ui, &format!("显存 {}", self.status.vram), th.text_weak);
+                    theme::chip(ui, &crate::tf!("显存 {}", self.status.vram), th.text_weak);
                     theme::chip(ui, &self.status.temp, th.text_weak);
                     theme::chip(ui, &format!("GPU {}", self.status.util), th.text_weak);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1678,7 +1770,7 @@ impl eframe::App for App {
                 ui.add_space(4.0);
                 // 分组过滤按钮
                 ui.horizontal(|ui| {
-                    filter_button(ui, "全部", Filter::All, &mut self.filter);
+                    filter_button(ui, i18n::t("全部"), Filter::All, &mut self.filter);
                     filter_button(ui, "llama", Filter::Kind(ScriptKind::Llama), &mut self.filter);
                     filter_button(ui, "strata", Filter::Kind(ScriptKind::Strata), &mut self.filter);
                     // 路径没指定、列表里也没这种条目时，标签就不占地方
@@ -1700,13 +1792,13 @@ impl eframe::App for App {
                 let mut do_import = false;
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new(egui::RichText::new("删除选中").size(12.0)))
+                        .add(egui::Button::new(egui::RichText::new(i18n::t("删除选中")).size(12.0)))
                         .clicked()
                     {
                         do_delete = true;
                     }
                     if ui
-                        .add(egui::Button::new(egui::RichText::new("导入脚本").size(12.0)))
+                        .add(egui::Button::new(egui::RichText::new(i18n::t("导入脚本")).size(12.0)))
                         .clicked()
                     {
                         do_import = true;
@@ -1721,9 +1813,9 @@ impl eframe::App for App {
                                     if s.running || s.loading {
                                         self.message = "模型在运行，先停止再删除".to_string();
                                     } else if let Err(e) = std::fs::remove_file(&s.path) {
-                                        self.message = format!("删除失败：{}", e);
+                                        self.message = crate::tf!("删除失败：{}", e);
                                     } else {
-                                        self.message = format!("已删除 {} 号脚本", s.num);
+                                        self.message = crate::tf!("已删除 {} 号脚本", s.num);
                                         self.selected = None;
                                         self.refresh();
                                     }
@@ -1732,7 +1824,7 @@ impl eframe::App for App {
                             SelectedItem::Model(name) => {
                                 self.model_store.remove(&name);
                                 let _ = self.model_store.save();
-                                self.message = format!("已删除模型 {}", name);
+                                self.message = crate::tf!("已删除模型 {}", name);
                                 self.selected = None;
                             }
                         }
@@ -1752,12 +1844,12 @@ impl eframe::App for App {
                             let copied = std::fs::create_dir_all(&dir)
                                 .and_then(|_| std::fs::copy(&src, &dst));
                             if let Err(e) = copied {
-                                self.message = format!("导入失败（目标目录 {}）：{}", dir.display(), e);
+                                self.message = crate::tf!("导入失败（目标目录 {}）：{}", dir.display(), e);
                             } else {
                                 // Linux 设可执行权限，Windows 无需
                                 #[cfg(not(target_os = "windows"))]
                                 let _ = std::fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755));
-                                self.message = format!("已导入 {}（{}）", name, dir.display());
+                                self.message = crate::tf!("已导入 {}（{}）", name, dir.display());
                                 self.refresh();
                             }
                         }
@@ -1770,7 +1862,7 @@ impl eframe::App for App {
 
                     // 第一段：脚本条目
                     if self.filter == Filter::All {
-                        theme::section(ui, "脚本");
+                        theme::section(ui, i18n::t("脚本"));
                     }
                     let all_scripts = self.scripts.clone();
                     for s in all_scripts.iter() {
@@ -1839,7 +1931,7 @@ impl eframe::App for App {
                         let show = matches!(self.filter, Filter::All | Filter::Kind(ScriptKind::Llama));
                         if show {
                             ui.add_space(6.0);
-                            theme::section(ui, "模型库");
+                            theme::section(ui, i18n::t("模型库"));
                             let models = self.model_store.models.clone();
                             for m in models.iter() {
                                 let item = SelectedItem::Model(m.name.clone());
@@ -1915,7 +2007,7 @@ impl eframe::App for App {
                                         self.selected = Some(SelectedItem::Model(new.clone()));
                                     }
                                     self.edit_key = None;
-                                    self.message = format!("已改名为 {}", new);
+                                    self.message = crate::tf!("已改名为 {}", new);
                                 } else {
                                     self.message = "改名失败：名字为空或重名".to_string();
                                 }
@@ -1926,10 +2018,10 @@ impl eframe::App for App {
                                 } else if let Some(sc) = self.scripts.iter().find(|x| x.num == *num) {
                                     match script::set_meta(&sc.path, "@name", &new) {
                                         Ok(_) => {
-                                            self.message = format!("已改名为 {}", new);
+                                            self.message = crate::tf!("已改名为 {}", new);
                                             self.refresh();
                                         }
-                                        Err(e) => self.message = format!("改名失败：{}", e),
+                                        Err(e) => self.message = crate::tf!("改名失败：{}", e),
                                     }
                                 }
                             }
@@ -1946,12 +2038,12 @@ impl eframe::App for App {
                         if n == 0 {
                             ui.add_space(14.0);
                             ui.label(
-                                egui::RichText::new("这个筛选下没有脚本")
+                                egui::RichText::new(i18n::t("这个筛选下没有脚本"))
                                     .size(12.0)
                                     .color(th.text_weak),
                             );
                             ui.label(
-                                egui::RichText::new("点上面的「全部」看全部脚本")
+                                egui::RichText::new(i18n::t("点上面的「全部」看全部脚本"))
                                     .size(11.0)
                                     .color(th.text_weak),
                             );
@@ -1986,11 +2078,11 @@ impl eframe::App for App {
             }
             ui.horizontal(|ui| {
                 for (tab, label) in [
-                    (Tab::Detail, "详情"),
-                    (Tab::Tune, "调参"),
-                    (Tab::Log, "日志/速度"),
-                    (Tab::Library, "模型库"),
-                    (Tab::Settings, "设置"),
+                    (Tab::Detail, i18n::t("详情")),
+                    (Tab::Tune, i18n::t("调参")),
+                    (Tab::Log, i18n::t("日志/速度")),
+                    (Tab::Library, i18n::t("模型库")),
+                    (Tab::Settings, i18n::t("设置")),
                 ] {
                     if tab == Tab::Tune && !tune_ok {
                         continue;
@@ -2017,7 +2109,7 @@ impl eframe::App for App {
 
             if let Some(s) = self.selected_script() {
                 ui.label(
-                    egui::RichText::new(format!("{} 号 · {}", s.num, s.name))
+                    egui::RichText::new(crate::tf!("{} 号 · {}", s.num, s.name))
                         .size(20.0)
                         .strong(),
                 );
@@ -2034,16 +2126,16 @@ impl eframe::App for App {
                 // 状态卡片
                 ui.horizontal(|ui| {
                     let (state, sc) = if s.running {
-                        ("运行中", egui::Color32::from_rgb(70, 200, 120))
+                        (i18n::t("运行中"), egui::Color32::from_rgb(70, 200, 120))
                     } else if s.loading {
                         ("加载中…", egui::Color32::from_rgb(230, 180, 60))
                     } else {
-                        ("已停止", egui::Color32::from_rgb(150, 150, 150))
+                        (i18n::t("已停止"), egui::Color32::from_rgb(150, 150, 150))
                     };
-                    status_card(ui, "状态", state, sc);
-                    status_card(ui, "端口", &format!(":{}", s.port), egui::Color32::WHITE);
-                    status_card(ui, "显存", &self.status.vram, egui::Color32::WHITE);
-                    status_card(ui, "温度", &self.status.temp, egui::Color32::WHITE);
+                    status_card(ui, i18n::t("状态"), state, sc);
+                    status_card(ui, i18n::t("端口"), &format!(":{}", s.port), egui::Color32::WHITE);
+                    status_card(ui, i18n::t("显存"), &self.status.vram, egui::Color32::WHITE);
+                    status_card(ui, i18n::t("温度"), &self.status.temp, egui::Color32::WHITE);
                     status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
                 });
 
@@ -2059,10 +2151,10 @@ impl eframe::App for App {
                     let kv = if stats.kv_ctx.is_empty() { &dash } else { &stats.kv_ctx };
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        status_card(ui, "预填速度", pv, egui::Color32::from_rgb(80, 200, 120));
-                        status_card(ui, "解码速度", ev, egui::Color32::from_rgb(80, 200, 120));
-                        status_card(ui, "草稿接受率", da, egui::Color32::from_rgb(120, 170, 255));
-                        status_card(ui, "KV 缓存", kv, egui::Color32::from_rgb(200, 160, 255));
+                        status_card(ui, i18n::t("预填速度"), pv, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, i18n::t("解码速度"), ev, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, i18n::t("草稿接受率"), da, egui::Color32::from_rgb(120, 170, 255));
+                        status_card(ui, i18n::t("KV 缓存"), kv, egui::Color32::from_rgb(200, 160, 255));
                     });
                 }
 
@@ -2077,20 +2169,20 @@ impl eframe::App for App {
                 };
                 ui.horizontal(|ui| {
                     if s.running || s.loading {
-                        if ui.add_sized([110.0, 40.0], egui::Button::new("停止")).clicked() {
+                        if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("停止"))).clicked() {
                             action = Some(script::stop_script(&s));
                         }
-                        if s.running && ui.add_sized([110.0, 40.0], egui::Button::new("打开网页")).clicked() {
+                        if s.running && ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("打开网页"))).clicked() {
                             // 直接开服务自己带的网页（ComfyUI 是它的前端，llama/strata 是内置页），
                             // 不再用程序内置的 chat.html
                             open_in_browser(&comfy_url_with_workflow(&s));
                         }
                     } else {
-                        if ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
+                        if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("▶ 启动"))).clicked() {
                             action = Some(script::start_script(&s, &self.scripts, &paths, self.lan_port_for(s.kind).as_deref()));
                         }
                     }
-                    if ui.add_sized([110.0, 40.0], egui::Button::new("切换到此")).clicked() {
+                    if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("切换到此"))).clicked() {
                         action = Some(script::start_script(&s, &self.scripts, &paths, self.lan_port_for(s.kind).as_deref()));
                     }
                     // 出图类脚本：直接开它的出图文件夹
@@ -2100,7 +2192,7 @@ impl eframe::App for App {
                             &self.config.output_path,
                         );
                         if ui
-                            .add_sized([130.0, 40.0], egui::Button::new("出图文件夹"))
+                            .add_sized([130.0, 40.0], egui::Button::new(i18n::t("出图文件夹")))
                             .on_hover_text(if out_dir.is_empty() {
                                 "先在设置里填 ComfyUI 目录，或指定出图目录".to_string()
                             } else {
@@ -2121,14 +2213,14 @@ impl eframe::App for App {
                             // 接口地址（点击复制）
                             let api_url = format!("http://127.0.0.1:{}/v1", s.port);
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("接口地址").weak());
+                                ui.label(egui::RichText::new(i18n::t("接口地址")).weak());
                                 if ui
                                     .selectable_label(false, egui::RichText::new(&api_url).color(egui::Color32::from_rgb(120, 170, 255)))
-                                    .on_hover_text("点击复制")
+                                    .on_hover_text(i18n::t("点击复制"))
                                     .clicked()
                                 {
                                     ui.output_mut(|o| o.copied_text = api_url.clone());
-                                    self.message = format!("已复制 {}", api_url);
+                                    self.message = crate::tf!("已复制 {}", api_url);
                                 }
                             });
                             if self.config.lan_share {
@@ -2138,24 +2230,24 @@ impl eframe::App for App {
                                         .unwrap_or_else(|| s.port.clone());
                                     let lan_url = format!("http://{}:{}/v1", ip, lp);
                                     ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new("局域网").weak());
+                                        ui.label(egui::RichText::new(i18n::t("局域网")).weak());
                                         if ui
                                             .selectable_label(
                                                 false,
                                                 egui::RichText::new(&lan_url)
                                                     .color(egui::Color32::from_rgb(120, 170, 255)),
                                             )
-                                            .on_hover_text("点击复制")
+                                            .on_hover_text(i18n::t("点击复制"))
                                             .clicked()
                                         {
                                             ui.output_mut(|o| o.copied_text = lan_url.clone());
-                                            self.message = format!("已复制 {}", lan_url);
+                                            self.message = crate::tf!("已复制 {}", lan_url);
                                         }
                                     });
                                 }
                             }
 
-                            if ui.button("改名").clicked() {
+                            if ui.button(i18n::t("改名")).clicked() {
                                 self.editing = Some(SelectedItem::Script(s.num.clone()));
                                 self.editing_buf = s.name.clone();
                                 self.edit_focus = true;
@@ -2165,13 +2257,13 @@ impl eframe::App for App {
                             // 端口修改
                             let mut new_port = s.port.clone();
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("端口").weak());
+                                ui.label(egui::RichText::new(i18n::t("端口")).weak());
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut new_port)
                                         .desired_width(80.0),
                                 );
                                 let mut do_save_port = false;
-                                if ui.button("保存端口").clicked() {
+                                if ui.button(i18n::t("保存端口")).clicked() {
                                     do_save_port = true;
                                 }
                                 // 回车也保存
@@ -2183,10 +2275,10 @@ impl eframe::App for App {
                                     let new_content = script::update_port(&content, new_port.trim());
                                     match s.write_content(&new_content) {
                                         Ok(_) => {
-                                            self.message = format!("端口已改为 {}，下次启动生效", new_port.trim());
+                                            self.message = crate::tf!("端口已改为 {}，下次启动生效", new_port.trim());
                                             self.refresh();
                                         }
-                                        Err(e) => self.message = format!("保存失败：{}", e),
+                                        Err(e) => self.message = crate::tf!("保存失败：{}", e),
                                     }
                                 }
                             });
@@ -2201,7 +2293,7 @@ impl eframe::App for App {
                             }
                             if !s.model_files.is_empty() {
                                 ui.separator();
-                                ui.label(egui::RichText::new("模型文件").weak());
+                                ui.label(egui::RichText::new(i18n::t("模型文件")).weak());
                                 for m in &s.model_files {
                                     ui.monospace(m);
                                 }
@@ -2215,17 +2307,17 @@ impl eframe::App for App {
                                 self.edit_note = script::read_meta(&s.path, "@note").unwrap_or_default();
                             }
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("备注").weak());
+                                ui.label(egui::RichText::new(i18n::t("备注")).weak());
                                 ui.add(
                                     egui::TextEdit::multiline(&mut self.edit_note)
                                         .desired_rows(2)
                                         .desired_width(430.0),
                                 );
                             });
-                            if ui.button("保存备注").clicked() {
+                            if ui.button(i18n::t("保存备注")).clicked() {
                                 match script::set_meta(&s.path, "@note", &self.edit_note) {
                                     Ok(_) => self.message = "备注已保存".to_string(),
-                                    Err(e) => self.message = format!("保存失败：{}", e),
+                                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
                                 }
                             }
                         });
@@ -2243,10 +2335,10 @@ impl eframe::App for App {
                                         self.message = if args.trim().is_empty() {
                                             "已清空 ComfyUI 参数".to_string()
                                         } else {
-                                            format!("已保存 ComfyUI 参数：{}", args)
+                                            crate::tf!("已保存 ComfyUI 参数：{}", args)
                                         }
                                     }
-                                    Err(e) => self.message = format!("保存失败：{}", e),
+                                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
                                 }
                             }
                         }
@@ -2267,20 +2359,20 @@ impl eframe::App for App {
                 let mport = script::port_override_for(&format!("m:{}", m.name))
                     .unwrap_or_else(|| if m.port.is_empty() { "8081".to_string() } else { m.port.clone() });
                 let mrunning = script::model_running(&m, &procs_now);
-                ui.label(egui::RichText::new(format!("llama · 端口 {}", mport)).weak());
+                ui.label(egui::RichText::new(crate::tf!("llama · 端口 {}", mport)).weak());
                 ui.add_space(8.0);
 
                 // 状态卡片（和脚本详情一致）
                 ui.horizontal(|ui| {
                     let (state, sc) = if mrunning {
-                        ("运行中", egui::Color32::from_rgb(70, 200, 120))
+                        (i18n::t("运行中"), egui::Color32::from_rgb(70, 200, 120))
                     } else {
-                        ("已停止", egui::Color32::from_rgb(150, 150, 150))
+                        (i18n::t("已停止"), egui::Color32::from_rgb(150, 150, 150))
                     };
-                    status_card(ui, "状态", state, sc);
-                    status_card(ui, "端口", &format!(":{}", mport), egui::Color32::WHITE);
-                    status_card(ui, "显存", &self.status.vram, egui::Color32::WHITE);
-                    status_card(ui, "温度", &self.status.temp, egui::Color32::WHITE);
+                    status_card(ui, i18n::t("状态"), state, sc);
+                    status_card(ui, i18n::t("端口"), &format!(":{}", mport), egui::Color32::WHITE);
+                    status_card(ui, i18n::t("显存"), &self.status.vram, egui::Color32::WHITE);
+                    status_card(ui, i18n::t("温度"), &self.status.temp, egui::Color32::WHITE);
                     status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
                 });
 
@@ -2294,10 +2386,10 @@ impl eframe::App for App {
                     let kv = if stats.kv_ctx.is_empty() { &dash } else { &stats.kv_ctx };
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        status_card(ui, "预填速度", pv, egui::Color32::from_rgb(80, 200, 120));
-                        status_card(ui, "解码速度", ev, egui::Color32::from_rgb(80, 200, 120));
-                        status_card(ui, "草稿接受率", da, egui::Color32::from_rgb(120, 170, 255));
-                        status_card(ui, "KV 缓存", kv, egui::Color32::from_rgb(200, 160, 255));
+                        status_card(ui, i18n::t("预填速度"), pv, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, i18n::t("解码速度"), ev, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, i18n::t("草稿接受率"), da, egui::Color32::from_rgb(120, 170, 255));
+                        status_card(ui, i18n::t("KV 缓存"), kv, egui::Color32::from_rgb(200, 160, 255));
                     });
                 }
 
@@ -2307,23 +2399,23 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     if !llama_dir.is_empty()
                         && !mrunning
-                        && ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked()
+                        && ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("▶ 启动"))).clicked()
                     {
                         action = Some(script::start_llama_direct(&llama_dir, &m, self.lan_port_for(script::ScriptKind::Llama).as_deref()));
                     }
-                    if mrunning && ui.add_sized([110.0, 40.0], egui::Button::new("停止")).clicked() {
+                    if mrunning && ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("停止"))).clicked() {
                         action = Some(script::stop_llama_direct(&m));
                     }
-                    if ui.add_sized([110.0, 40.0], egui::Button::new("打开网页")).clicked() {
+                    if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("打开网页"))).clicked() {
                         open_in_browser(&format!("http://127.0.0.1:{}/", mport));
                     }
                     if !llama_dir.is_empty()
-                        && ui.add_sized([110.0, 40.0], egui::Button::new("自动调优")).clicked()
+                        && ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("自动调优"))).clicked()
                     {
                         let llama = llama_dir.clone();
                         let model_path = m.path.clone();
                         let name = m.name.clone();
-                        self.message = format!("正在对 {} 调优（约 1~3 分钟）…", name);
+                        self.message = crate::tf!("正在对 {} 调优（约 1~3 分钟）…", name);
                         let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
                         let h2 = handle.clone();
                         std::thread::spawn(move || {
@@ -2340,10 +2432,10 @@ impl eframe::App for App {
                 if self.tab == Tab::Log {
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("刷新日志").clicked() {
+                        if ui.button(i18n::t("刷新日志")).clicked() {
                             self.log_cache = script::read_model_log_tail(&m, 200);
                         }
-                        ui.label(egui::RichText::new("日志文件").weak());
+                        ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
                         ui.monospace(script::model_log_path_display(&m));
                     });
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -2379,21 +2471,21 @@ impl eframe::App for App {
                         // 接口地址（点击复制）
                         let api_url = format!("http://127.0.0.1:{}/v1", mport);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("接口地址").weak());
+                            ui.label(egui::RichText::new(i18n::t("接口地址")).weak());
                             if ui
                                 .selectable_label(
                                     false,
                                     egui::RichText::new(&api_url)
                                         .color(egui::Color32::from_rgb(120, 170, 255)),
                                 )
-                                .on_hover_text("点击复制")
+                                .on_hover_text(i18n::t("点击复制"))
                                 .clicked()
                             {
                                 ui.output_mut(|o| o.copied_text = api_url.clone());
-                                self.message = format!("已复制 {}", api_url);
+                                self.message = crate::tf!("已复制 {}", api_url);
                             }
                         });
-                        if ui.button("改名").clicked() {
+                        if ui.button(i18n::t("改名")).clicked() {
                             self.editing = Some(SelectedItem::Model(m.name.clone()));
                             self.editing_buf = m.name.clone();
                             self.edit_focus = true;
@@ -2403,20 +2495,20 @@ impl eframe::App for App {
                         ui.separator();
 
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("端口").weak());
+                            ui.label(egui::RichText::new(i18n::t("端口")).weak());
                             ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0));
                         });
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("模型路径").weak());
+                            ui.label(egui::RichText::new(i18n::t("模型路径")).weak());
                             ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(520.0));
-                            if ui.button("浏览…").clicked() {
+                            if ui.button(i18n::t("浏览…")).clicked() {
                                 if let Some(p) = pick_gguf_file() {
                                     self.edit_path = p.display().to_string();
                                 }
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("备注").weak());
+                            ui.label(egui::RichText::new(i18n::t("备注")).weak());
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.edit_note)
                                     .desired_rows(2)
@@ -2425,14 +2517,14 @@ impl eframe::App for App {
                         });
                         if !m.mmproj.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!("视觉 mmproj：{}", m.mmproj))
+                                egui::RichText::new(crate::tf!("视觉 mmproj：{}", m.mmproj))
                                     .weak()
                                     .size(11.0),
                             );
                         }
 
                         ui.separator();
-                        ui.label(egui::RichText::new("启动参数（改完点保存，下次启动生效）").weak());
+                        ui.label(egui::RichText::new(i18n::t("启动参数（改完点保存，下次启动生效）")).weak());
                         egui::Grid::new("model_param_grid")
                             .num_columns(3)
                             .spacing([12.0, 8.0])
@@ -2448,7 +2540,7 @@ impl eframe::App for App {
 
                         // 额外参数用多行框：参数多了能换行，不会被遮住
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new("额外参数").weak());
+                        ui.label(egui::RichText::new(i18n::t("额外参数")).weak());
                         ui.add(
                             egui::TextEdit::multiline(&mut self.m_edit.extra)
                                 .desired_rows(3)
@@ -2464,7 +2556,7 @@ impl eframe::App for App {
                         );
 
                         ui.add_space(8.0);
-                        if ui.button("保存修改").clicked() {
+                        if ui.button(i18n::t("保存修改")).clicked() {
                             let np = self.edit_port.trim().to_string();
                             let npath = self.edit_path.trim().to_string();
                             let nnote = self.edit_note.clone();
@@ -2479,7 +2571,7 @@ impl eframe::App for App {
                             }
                             let _ = self.model_store.save();
                             self.edit_key = None;
-                            self.message = format!("{} 已保存", m.name);
+                            self.message = crate::tf!("{} 已保存", m.name);
                         }
                     });
                 }
@@ -2490,13 +2582,13 @@ impl eframe::App for App {
                         ui.label(egui::RichText::new("").size(38.0).color(t.text_weak));
                         ui.add_space(10.0);
                         ui.label(
-                            egui::RichText::new("从左侧选一个模型或脚本")
+                            egui::RichText::new(i18n::t("从左侧选一个模型或脚本"))
                                 .size(14.0)
                                 .color(t.text_weak),
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("双击条目可以原地改名")
+                            egui::RichText::new(i18n::t("双击条目可以原地改名"))
                                 .size(12.0)
                                 .color(t.text_weak),
                         );

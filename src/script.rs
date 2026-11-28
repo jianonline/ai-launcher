@@ -794,9 +794,9 @@ pub fn port_owner(port: &str) -> String {
                 .unwrap_or("")
                 .to_string();
             if !name.is_empty() {
-                return format!("（被 {} PID {} 占用）", name, pid);
+                return crate::tf!("（被 {} PID {} 占用）", name, pid);
             }
-            return format!("（被 PID {} 占用）", pid);
+            return crate::tf!("（被 PID {} 占用）", pid);
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -810,7 +810,7 @@ pub fn port_owner(port: &str) -> String {
             if let Some(i) = line.find("users:((") {
                 let tail = &line[i + 8..];
                 if let Some(end) = tail.find(')') {
-                    return format!("（被 {} 占用）", tail[..end].replace('"', ""));
+                    return crate::tf!("（被 {} 占用）", tail[..end].replace('"', ""));
                 }
             }
         }
@@ -1030,7 +1030,7 @@ pub fn start_script(
         let np = override_port.unwrap_or_else(|| s.port.clone());
         match make_port_override_script(s, &np, &extra_args) {
             Ok(p) => p,
-            Err(e) => return format!("生成启动副本失败：{}", e),
+            Err(e) => return crate::tf!("生成启动副本失败：{}", e),
         }
     } else {
         s.path.clone()
@@ -1112,17 +1112,17 @@ pub fn start_script(
                 .unwrap_or(s.port.as_str());
             set_port_override(&s.num, want);
             let lan_note = if launch_path != s.path {
-                format!("，局域网端口 {}", port_override.unwrap_or("").trim())
+                crate::tf!("，局域网端口 {}", port_override.unwrap_or("").trim())
             } else {
                 String::new()
             };
             if stopped.is_empty() {
-                format!("已启动 {} 号{}（加载中，稍后自动显示运行状态）", s.num, lan_note)
+                crate::tf!("已启动 {} 号{}（加载中，稍后自动显示运行状态）", s.num, lan_note)
             } else {
-                format!("已启动 {} 号（停掉 {}，加载中）", s.num, stopped.join(","))
+                crate::tf!("已启动 {} 号（停掉 {}，加载中）", s.num, stopped.join(","))
             }
         }
-        Err(e) => format!("启动失败：{}", e),
+        Err(e) => crate::tf!("启动失败：{}", e),
     }
 }
 
@@ -1257,10 +1257,10 @@ pub fn open_folder(path: &str) -> String {
         if parent.is_dir() {
             parent.to_path_buf()
         } else {
-            return format!("目录不存在：{}", p);
+            return crate::tf!("目录不存在：{}", p);
         }
     } else {
-        return format!("目录不存在：{}", p);
+        return crate::tf!("目录不存在：{}", p);
     };
     let t = target.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
@@ -1271,7 +1271,7 @@ pub fn open_folder(path: &str) -> String {
     {
         let _ = crate::proc::hidden("xdg-open").arg(&t).spawn();
     }
-    format!("已打开 {}", t)
+    crate::tf!("已打开 {}", t)
 }
 
 pub fn make_workflow_script(
@@ -1367,10 +1367,10 @@ pub fn start_llama_direct(
     let server = std::path::Path::new(llama_bin_dir).join(exe);
 
     if !server.exists() {
-        return format!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display());
+        return crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display());
     }
     if !std::path::Path::new(&model.path).exists() {
-        return format!("模型文件不存在：{}", model.path);
+        return crate::tf!("模型文件不存在：{}", model.path);
     }
 
     // 拼参数
@@ -1499,15 +1499,15 @@ pub fn start_llama_direct(
                     .trim()
                     .to_string();
                 let code = match st.code() {
-                    Some(c) => format!("退出码 {}", c),
+                    Some(c) => crate::tf!("退出码 {}", c),
                     None => "被中断".to_string(),
                 };
-                return format!("启动失败（{}）：{}", code, last);
+                return crate::tf!("启动失败（{}）：{}", code, last);
             }
             set_port_override(&format!("m:{}", model.name), &port);
-            format!("已启动模型 {}（端口 {}，加载中）", model.name, port)
+            crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port)
         }
-        Err(e) => format!("启动失败：{}", e),
+        Err(e) => crate::tf!("启动失败：{}", e),
     }
 }
 
@@ -1517,7 +1517,7 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     #[cfg(target_os = "windows")]
     {
         let _ = crate::proc::hidden("taskkill").args(["/F", "/IM", "llama-server.exe"]).output();
-        format!("已停止 {}", model.name)
+        crate::tf!("已停止 {}", model.name)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1525,7 +1525,7 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
         let _ = crate::proc::hidden("pkill")
             .args(["-f", &format!("llama-server .*--port {}", port)])
             .output();
-        format!("已停止 {}", model.name)
+        crate::tf!("已停止 {}", model.name)
     }
 }
 
@@ -1584,7 +1584,7 @@ pub fn stop_script(s: &ModelScript) -> String {
         let _ = crate::proc::hidden("taskkill")
             .args(["/F", "/IM", &format!("{}.exe", exe)])
             .output();
-        format!("已停止 {} 号", s.num)
+        crate::tf!("已停止 {} 号", s.num)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -1594,7 +1594,7 @@ pub fn stop_script(s: &ModelScript) -> String {
             .arg("--stop")
             .output();
         match out {
-            Ok(o) if o.status.success() => format!("已停止 {} 号", s.num),
+            Ok(o) if o.status.success() => crate::tf!("已停止 {} 号", s.num),
             _ => {
                 // 兜底：直接 pkill
                 match s.kind {
@@ -1613,7 +1613,7 @@ pub fn stop_script(s: &ModelScript) -> String {
                     }
                 }
                 clear_port_override(&s.num);
-                format!("已停止 {} 号", s.num)
+                crate::tf!("已停止 {} 号", s.num)
             }
         }
     }
@@ -1649,8 +1649,8 @@ pub fn combo(mode: &str) -> String {
         cmd.arg(arg);
     }
     match cmd.output() {
-        Ok(_o) => format!("一键组合 {} 完成", mode),
-        Err(e) => format!("失败：{}", e),
+        Ok(_o) => crate::tf!("一键组合 {} 完成", mode),
+        Err(e) => crate::tf!("失败：{}", e),
     }
 }
 
