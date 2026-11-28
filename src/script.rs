@@ -944,12 +944,48 @@ pub fn port_owner(port: &str) -> String {
             if let Some(i) = line.find("users:((") {
                 let tail = &line[i + 8..];
                 if let Some(end) = tail.find(')') {
-                    return crate::tf!("（被 {} 占用）", tail[..end].replace('"', ""));
+                    let inner = tail[..end].replace('"', "");
+                    // ss 的格式是 users:(("python3",pid=14577,fd=3))
+                    let mut name = String::new();
+                    let mut pid = String::new();
+                    for part in inner.split(',') {
+                        if let Some(v) = part.strip_prefix("pid=") {
+                            pid = v.to_string();
+                        } else if !part.starts_with("fd=") && name.is_empty() {
+                            name = part.to_string();
+                        }
+                    }
+                    if !name.is_empty() && !pid.is_empty() {
+                        return crate::tf!("（被 {} PID {} 占用）", name, pid);
+                    }
+                    return crate::tf!("（被 {} 占用）", inner);
                 }
             }
         }
     }
     String::new()
+}
+
+/// 查出监听某个端口的进程 PID（Linux：ss -ltnp）。
+#[cfg(not(target_os = "windows"))]
+fn port_pid(port: &str) -> Option<String> {
+    let out = crate::proc::hidden("ss")
+        .args(["-ltnp"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    for line in out.lines() {
+        if !line.contains(&format!(":{} ", port)) {
+            continue;
+        }
+        if let Some(i) = line.find("pid=") {
+            let pid: String = line[i + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !pid.is_empty() {
+                return Some(pid);
+            }
+        }
+    }
+    None
 }
 
 /// 启动时用到的可覆盖路径（来自设置页配置）。
@@ -1081,14 +1117,27 @@ fn make_port_override_script(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("lan-{}.bat", s.num));
     let work = dir.join(&name);
-    // Windows 的 cmd 对纯 LF 换行的 .bat 会按块乱读（set "PORT=..." 被拆成碎片），
-    // 一律转成 CRLF 再写。
-    let mut crlf = String::with_capacity(rewritten.len() + rewritten.len() / 8);
-    for line in rewritten.lines() {
-        crlf.push_str(line);
-        crlf.push_str("\r\n");
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 的 cmd 对纯 LF 换行的 .bat 会按块乱读（set "PORT=..." 被拆成碎片），
+        // 一律转成 CRLF 再写。
+        let mut crlf = String::with_capacity(rewritten.len() + rewritten.len() / 8);
+        for line in rewritten.lines() {
+            crlf.push_str(line);
+            crlf.push_str("\r\n");
+        }
+        std::fs::write(&work, crlf)?;
     }
-    std::fs::write(&work, crlf)?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 反过来：Linux 的 bash 见到 CRLF 会报 bad interpreter，必须原样（LF）写。
+        std::fs::write(&work, &rewritten)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755));
+        }
+    }
 
     // 再包一层：把脚本输出落到日志里，起不来时能查原因（黑窗口一闪就没太瞎了）
     let logf = s.log_path();
@@ -1096,12 +1145,28 @@ fn make_port_override_script(
         let _ = std::fs::create_dir_all(d);
     }
     let wrap = dir.join(format!("_run-{}", name));
+    #[cfg(target_os = "windows")]
     let body = format!(
         "@echo off\r\nchcp 65001 >nul\r\ncall \"{}\" >> \"{}\" 2>&1\r\n",
         work.display(),
         logf.display()
     );
+    // 副本的 shebang 不一定在第一行（元数据注释在它前面），用 bash 显式解释最稳
+    #[cfg(not(target_os = "windows"))]
+    let body = format!(
+        "#!/bin/bash\nbash \"{}\" >> \"{}\" 2>&1\n",
+        work.display(),
+        logf.display()
+    );
     std::fs::write(&wrap, body)?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755));
+        }
+    }
     Ok(wrap)
 }
 
@@ -1732,33 +1797,37 @@ pub fn stop_script(s: &ModelScript) -> String {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let out = crate::proc::hidden("bash")
-            .arg(&s.path)
-            .arg("--stop")
-            .output();
-        match out {
-            Ok(o) if o.status.success() => crate::tf!("已停止 {} 号", s.num),
-            _ => {
-                // 兜底：直接 pkill
-                match s.kind {
-                    ScriptKind::Strata => {
-                        let _ = crate::proc::hidden("pkill").args(["-f", "strata-host"]).output();
-                    }
-                    ScriptKind::Sd | ScriptKind::Diffusers => {
-                        let _ = crate::proc::hidden("pkill").args(["-f", "sd-server"]).output();
-                        let _ = crate::proc::hidden("pkill").args(["-f", "_saya-proxy.py"]).output();
-                        let _ = crate::proc::hidden("pkill").args(["-f", "serve_saya.py"]).output();
-                    }
-                    ScriptKind::Llama => {
-                        let _ = crate::proc::hidden("pkill")
-                            .args(["-f", &format!("llama-server .*--port {}", s.port)])
-                            .output();
-                    }
+        // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
+        // 所以先按「实际监听的端口」把进程收掉。
+        let port = port_override_for(&s.num).unwrap_or_else(|| s.port.clone());
+        let mut killed = false;
+        if let Some(pid) = port_pid(&port) {
+            let _ = crate::proc::hidden("kill").args(["-TERM", &pid]).output();
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            let _ = crate::proc::hidden("kill").args(["-KILL", &pid]).output();
+            killed = true;
+        }
+        // 顺手跑脚本自己的 --stop，清掉它维护的附带状态
+        let _ = crate::proc::hidden("bash").arg(&s.path).arg("--stop").output();
+        if !killed {
+            match s.kind {
+                ScriptKind::Strata => {
+                    let _ = crate::proc::hidden("pkill").args(["-f", "strata-host"]).output();
                 }
-                clear_port_override(&s.num);
-                crate::tf!("已停止 {} 号", s.num)
+                ScriptKind::Sd | ScriptKind::Diffusers => {
+                    let _ = crate::proc::hidden("pkill").args(["-f", "sd-server"]).output();
+                    let _ = crate::proc::hidden("pkill").args(["-f", "_saya-proxy.py"]).output();
+                    let _ = crate::proc::hidden("pkill").args(["-f", "serve_saya.py"]).output();
+                }
+                ScriptKind::Llama => {
+                    let _ = crate::proc::hidden("pkill")
+                        .args(["-f", &format!("llama-server .*--port {}", port)])
+                        .output();
+                }
             }
         }
+        clear_port_override(&s.num);
+        crate::tf!("已停止 {} 号", s.num)
     }
 }
 
@@ -3100,5 +3169,120 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(5));
         assert!(!super::port_listening(&s.port), "停止后端口仍被占用");
         println!("[OK] 起停闭环通过");
+    }
+    /// 真实端口冲突测试：占住 8080 后启动应被拒绝。
+    #[test]
+    #[ignore = "需要 AI_LAUNCHER_LIVE_TEST=1"]
+    #[cfg(not(target_os = "windows"))]
+    fn test_live_port_conflict_linux() {
+        if std::env::var("AI_LAUNCHER_LIVE_TEST").is_err() {
+            println!("未设置 AI_LAUNCHER_LIVE_TEST=1，跳过");
+            return;
+        }
+        let mut hog = match std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import socket,time;s=socket.socket();s.bind(('0.0.0.0',8080));s.listen(1);time.sleep(120)",
+            ])
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                println!("python3 起不来，跳过: {}", e);
+                return;
+            }
+        };
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        // 端口缓存 TTL 1200ms，等它过期再看
+        std::thread::sleep(std::time::Duration::from_millis(1400));
+        println!("[占用检查] 8080 listening = {}", super::port_listening("8080"));
+        let all = super::scan_scripts();
+        let s = all.iter().find(|x| x.num == "01").unwrap().clone();
+        let paths = super::LaunchPaths {
+            llama: String::new(),
+            sd: String::new(),
+            comfy: String::new(),
+            comfy_pure: true,
+        };
+        let msg = super::start_script(&s, &all, &paths, None);
+        println!("[冲突提示] {}", msg);
+        let _ = hog.kill();
+        let _ = hog.wait();
+        assert!(msg.contains("已被占用"), "应提示端口冲突，实际: {}", msg);
+    }
+
+    /// 调优相关探测：物理核心、显存、GGUF 头。
+    #[test]
+    #[ignore = "需要 AI_LAUNCHER_LIVE_TEST=1"]
+    #[cfg(not(target_os = "windows"))]
+    fn test_live_tune_probe_linux() {
+        if std::env::var("AI_LAUNCHER_LIVE_TEST").is_err() {
+            println!("未设置 AI_LAUNCHER_LIVE_TEST=1，跳过");
+            return;
+        }
+        let cores = super::physical_cores();
+        let vram = super::vram_mb();
+        println!("[核心] {}", cores);
+        println!("[显存] {:?}", vram);
+        assert!(cores > 0, "物理核心数应大于 0");
+
+        let model = "/home/hermit/Documents/Strata/Models/index-mt9b/Index-Translate-9B.Q6_K.gguf";
+        if !std::path::Path::new(model).exists() {
+            println!("[gguf] {} 不存在，跳过", model);
+            return;
+        }
+        let meta = super::read_gguf_meta(model).expect("应能读出 gguf 头");
+        println!(
+            "[gguf] blocks={} heads={} heads_kv={} k={} v={} interval={} n_ctx_train={}",
+            meta.block_count,
+            meta.head_count,
+            meta.head_count_kv,
+            meta.key_length,
+            meta.value_length,
+            meta.full_attention_interval,
+            meta.context_length
+        );
+        println!("[kv] 每 token {} 字节", meta.kv_bytes_per_token());
+        assert!(meta.block_count > 0 && meta.context_length > 0);
+        let ctx = super::estimate_ctx(model, &meta);
+        println!("[估算 ctx] {:?}", ctx);
+    }
+
+    /// 局域网共享时走独立端口：应真的监听到 8090 而不是脚本里的 8080。
+    #[test]
+    #[ignore = "需要 AI_LAUNCHER_LIVE_TEST=1，会真的启动引擎"]
+    #[cfg(not(target_os = "windows"))]
+    fn test_live_lan_override_linux() {
+        if std::env::var("AI_LAUNCHER_LIVE_TEST").is_err() {
+            println!("未设置 AI_LAUNCHER_LIVE_TEST=1，跳过");
+            return;
+        }
+        let all = super::scan_scripts();
+        let s = all.iter().find(|x| x.num == "01").unwrap().clone();
+        let paths = super::LaunchPaths {
+            llama: String::new(),
+            sd: String::new(),
+            comfy: String::new(),
+            comfy_pure: true,
+        };
+        super::set_lan_share(true);
+        let msg = super::start_script(&s, &all, &paths, Some("8090"));
+        println!("[start] {}", msg);
+        let mut ok = false;
+        for i in 1..=40 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let listening = super::port_listening("8090");
+            println!("[{:2}s] 8090 listening={}", i, listening);
+            if listening {
+                ok = true;
+                break;
+            }
+        }
+        let stop_msg = super::stop_script(&s);
+        println!("[stop] {}", stop_msg);
+        super::set_lan_share(false);
+        assert!(ok, "局域网端口 8090 没监听");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!super::port_listening("8090"), "停止后 8090 仍占用");
     }
 }
