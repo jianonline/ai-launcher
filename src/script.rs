@@ -210,13 +210,15 @@ pub fn scripts_dir() -> PathBuf {    // 1. 环境变量优先（可手动指定�
         }
         cur = dir.parent().map(|p| p.to_path_buf());
     }
-    // 3. Windows 应用数据目录（exe 放哪都能找到自己的脚本）
+    // 3. 兜底：找一个可写的固定位置，并且**当场创建**。
+    //    以前最后返回相对路径 "scripts"：exe 从别的目录启动（比如 cargo 的
+    //    target/release）时，导入会 copy 到不存在的目录，直接 os error 3。
     #[cfg(target_os = "windows")]
     {
         for var in ["LOCALAPPDATA", "APPDATA"] {
             if let Ok(base) = std::env::var(var) {
                 let p = PathBuf::from(base).join("ai-launcher").join(SCRIPTS_DIR);
-                if p.is_dir() {
+                if p.is_dir() || std::fs::create_dir_all(&p).is_ok() {
                     return p;
                 }
             }
@@ -229,7 +231,15 @@ pub fn scripts_dir() -> PathBuf {    // 1. 环境变量优先（可手动指定�
             return p;
         }
     }
-    PathBuf::from(SCRIPTS_DIR)
+    // 5. 最后：exe 旁边建一个（绝对路径，保证 copy 一定能落地）
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let p = base.join(SCRIPTS_DIR);
+    let _ = std::fs::create_dir_all(&p);
+    p
 }
 
 fn parse_meta(content: &str, key: &str) -> Option<String> {
@@ -1419,6 +1429,16 @@ mod tests {
         assert!(found.unwrap().contains("mmproj"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_scripts_dir_is_usable() {
+        // 目录必须存在且可写：否则导入脚本时 std::fs::copy 会报 os error 3
+        let d = scripts_dir();
+        assert!(d.is_dir(), "scripts_dir 不存在: {}", d.display());
+        let probe = d.join(".write_probe");
+        std::fs::write(&probe, b"x").expect("scripts_dir 不可写");
+        let _ = std::fs::remove_file(&probe);
     }
 
     #[test]

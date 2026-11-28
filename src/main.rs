@@ -501,6 +501,28 @@ impl App {
 
     /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("数据目录").strong());
+        let data_dir = script::scripts_dir();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(data_dir.display().to_string()).weak().size(12.0));
+            if ui.small_button("📂 打开").clicked() {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = crate::proc::hidden("explorer").arg(&data_dir).spawn();
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = crate::proc::hidden("xdg-open").arg(&data_dir).spawn();
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new("导入的脚本、models.json、config.json 都在这里；exe 旁边有 scripts\\ 时优先用那个")
+                .weak()
+                .size(11.0),
+        );
+        ui.add_space(10.0);
+
         ui.label(egui::RichText::new("程序路径").strong());
         ui.label(
             egui::RichText::new("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；留空则用脚本默认值").weak(),
@@ -1018,14 +1040,17 @@ impl eframe::App for App {
                     }
                     if let Some(src) = picked {
                         if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
-                            let dst = script::scripts_dir().join(name);
-                            if let Err(e) = std::fs::copy(&src, &dst) {
-                                self.message = format!("导入失败：{}", e);
+                            let dir = script::scripts_dir();
+                            let dst = dir.join(name);
+                            let copied = std::fs::create_dir_all(&dir)
+                                .and_then(|_| std::fs::copy(&src, &dst));
+                            if let Err(e) = copied {
+                                self.message = format!("导入失败（目标目录 {}）：{}", dir.display(), e);
                             } else {
                                 // Linux 设可执行权限，Windows 无需
                                 #[cfg(not(target_os = "windows"))]
                                 let _ = std::fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755));
-                                self.message = format!("已导入 {}", name);
+                                self.message = format!("已导入 {}（{}）", name, dir.display());
                                 self.refresh();
                             }
                         }
