@@ -555,6 +555,18 @@ fn extract_model_files(content: &str) -> Vec<String> {
 /// 进程快照里是否有某个可执行文件在跑（比较 "名字|命令行" 的名字段）。
 /// 进程行统一格式：Windows/Linux 都是 "PID|Name|CommandLine"；
 /// 个别兜底路径（tasklist CSV）没有 PID，退化成 "Name|CommandLine"。
+/// Windows 上把裸命令名换成 System32 下的绝对路径。
+/// GUI 进程（尤其从资源管理器/其他启动器拉起时）的 PATH 未必含 System32，
+/// 裸名找不到会让端口检测静默失败——表现就是明明在跑却显示「已停止」。
+fn sys_tool(name: &str) -> String {
+    if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        format!("{}\\System32\\{}.exe", root, name)
+    } else {
+        name.to_string()
+    }
+}
+
 fn split_proc_line(l: &str) -> (&str, &str) {
     let parts: Vec<&str> = l.splitn(3, '|').collect();
     match parts.len() {
@@ -615,6 +627,22 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
 
 /// 端口上的进程是不是本类引擎。被别人占用时返回 false —— 这样状态不会假装
 /// 「运行中」，启动时的端口冲突提醒也才有机会触发。
+/// 从命令行里抠出 `--port N` / `--port=N` / `-p N`。ComfyUI 这类脚本
+/// 可能同时起好几个实例（本机就有 8081 和 8188 两个），只按进程名判
+/// 会把「别人起的那个」算成自己的，于是别的脚本条目一律显示「加载中」。
+fn cmd_port(cmd: &str) -> Option<String> {
+    let t: Vec<&str> = cmd.split_whitespace().collect();
+    for (i, w) in t.iter().enumerate() {
+        if *w == "--port" || *w == "-p" {
+            return t.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        }
+        if let Some(rest) = w.strip_prefix("--port=") {
+            return Some(rest.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
 pub fn port_owned_by_kind(port: &str, kind: ScriptKind, procs: &str) -> bool {
     let Some((pid, name)) = port_proc(port) else {
         return true;
@@ -632,7 +660,14 @@ pub fn port_owned_by_kind(port: &str, kind: ScriptKind, procs: &str) -> bool {
     let low = name.to_lowercase();
     match kind {
         ScriptKind::Llama => low.starts_with("llama-server"),
-        ScriptKind::Strata => low.starts_with("strata"),
+        // strata 的 HTTP 服务实际由它自带的 python 起（cmdline 形如
+        // `python.exe -m serve.server --engine strata --port 8080`），
+        // engine 本体 strata.exe 只是算力进程，光看名字会判成「不是我们的」。
+        ScriptKind::Strata => {
+            let is_py = low.starts_with("python") || low.starts_with("pythonw");
+            let c = cmd.to_lowercase();
+            low.starts_with("strata") || (is_py && (c.contains("strata") || c.contains("serve.server")))
+        }
         ScriptKind::Diffusers => low.starts_with("sd-server") || low == "sd.exe" || low == "sd",
         ScriptKind::Sd => {
             let is_py = low.starts_with("python") || low.starts_with("pythonw");
@@ -824,7 +859,15 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
         s.model_files.iter().all(|f| procs.contains(f.as_str()))
     } else {
         match s.kind {
-            ScriptKind::Strata => has_proc(procs, &["strata.exe", "strata"]),
+            ScriptKind::Strata => {
+                has_proc(procs, &["strata.exe", "strata"])
+                    || procs.lines().any(|l| {
+                        let (n, cmd) = split_proc_line(l);
+                        let nl = n.to_ascii_lowercase();
+                        (nl.starts_with("python") || nl.starts_with("pythonw"))
+                            && (cmd.contains("strata") || cmd.contains("serve.server"))
+                    })
+            }
             ScriptKind::Sd => {
                 has_proc(procs, &["sd-server.exe", "sd-server", "_saya-proxy"])
                     || procs.lines().any(|l| {
@@ -832,6 +875,8 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
                         n.to_ascii_lowercase().starts_with("python")
                             && cmd.contains("ComfyUI")
                             && cmd.contains("main.py")
+                            // 端口对得上才算：本机可能同时有 8081 和 8188 两个 ComfyUI
+                            && cmd_port(cmd).map_or(true, |p| p == s.port)
                     })
             }
             ScriptKind::Diffusers => procs.lines().any(|l| {
@@ -876,7 +921,10 @@ fn collect_listening_ports() -> std::collections::HashSet<String> {
     let mut set = std::collections::HashSet::new();
     #[cfg(target_os = "windows")]
     {
-        if let Ok(o) = crate::proc::hidden("netstat").args(["-ano"]).output() {
+        if let Ok(o) = crate::proc::hidden(sys_tool("netstat"))
+            .args(["-ano"])
+            .output()
+        {
             let text = String::from_utf8_lossy(&o.stdout);
             for line in text.lines() {
                 let mut it = line.split_whitespace();
@@ -895,6 +943,26 @@ fn collect_listening_ports() -> std::collections::HashSet<String> {
                 }
                 if let Some(p) = local.rsplit(':').next() {
                     set.insert(p.to_string());
+                }
+            }
+        }
+        // netstat 不可用时的兜底：PowerShell 直接列监听端口
+        if set.is_empty() {
+            if let Ok(o) = crate::proc::hidden(sys_tool("powershell"))
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-NetTCPConnection -State Listen | ForEach-Object { $_.LocalPort }",
+                ])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&o.stdout);
+                for line in text.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+                        set.insert(t.to_string());
+                    }
                 }
             }
         }
@@ -2992,6 +3060,14 @@ mod tests {
         let probe = d.join(".write_probe");
         std::fs::write(&probe, b"x").expect("scripts_dir 不可写");
         let _ = std::fs::remove_file(&probe);
+    }
+
+    #[test]
+    fn test_debug_listening_ports() {
+        let set = listening_ports();
+        let mut v: Vec<&String> = set.iter().collect();
+        v.sort();
+        println!("COUNT={} PORTS={:?}", set.len(), v);
     }
 
     #[test]
