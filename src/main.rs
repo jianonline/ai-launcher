@@ -868,6 +868,71 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(2.0);
+        // ---- 界面：语言 / 主题 ----
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("界面")).strong());
+        ui.add_space(4.0);
+        let mut lang_change: Option<i18n::Lang> = None;
+        let mut theme_change: Option<String> = None;
+        let cur_lang = match i18n::Lang::from_code(&self.config.lang) {
+            Some(l) => l,
+            None => i18n::lang(),
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("{}：", i18n::t("语言")));
+            for (l, label) in [(i18n::Lang::Zh, "中文"), (i18n::Lang::En, "English")] {
+                if theme::pill(ui, label, cur_lang == l).clicked() {
+                    lang_change = Some(l);
+                }
+            }
+        });
+        let cur_theme = if self.config.theme.is_empty() {
+            i18n::t("跟随系统")
+        } else if self.config.theme == "light" {
+            i18n::t("浅色")
+        } else {
+            i18n::t("深色")
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("{}：", i18n::t("主题")));
+            for key in ["", "light", "dark"] {
+                let label = match key {
+                    "" => i18n::t("跟随系统"),
+                    "light" => i18n::t("浅色"),
+                    _ => i18n::t("深色"),
+                };
+                if theme::pill(ui, label, self.config.theme == key).clicked() {
+                    theme_change = Some(key.to_string());
+                }
+            }
+            ui.label(egui::RichText::new(format!("（{}）", cur_theme)).weak().size(11.0));
+        });
+        if let Some(l) = lang_change {
+            self.config.lang = l.code().to_string();
+            i18n::set(l);
+            let _ = self.config.save();
+            self.message = match l {
+                i18n::Lang::Zh => "已切换到中文".to_string(),
+                i18n::Lang::En => "Switched to English".to_string(),
+            };
+        }
+        if let Some(key) = theme_change {
+            self.config.theme = key.clone();
+            match key.as_str() {
+                "light" => ui.ctx().set_theme(egui::ThemePreference::Light),
+                "dark" => ui.ctx().set_theme(egui::ThemePreference::Dark),
+                _ => {
+                    if system::system_dark() {
+                        ui.ctx().set_theme(egui::ThemePreference::Dark);
+                    } else {
+                        ui.ctx().set_theme(egui::ThemePreference::Light);
+                    }
+                }
+            }
+            theme::apply(ui.ctx());
+            let _ = self.config.save();
+        }
+        ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
                         .button("检测本机环境")
@@ -1163,71 +1228,6 @@ impl App {
             actions.push((i, pick, clear));
         }
 
-        // ---- 界面：语言 / 主题 ----
-        ui.separator();
-        ui.label(egui::RichText::new(i18n::t("界面")).strong());
-        ui.add_space(4.0);
-        let mut lang_change: Option<i18n::Lang> = None;
-        let mut theme_change: Option<String> = None;
-        let cur_lang = match i18n::Lang::from_code(&self.config.lang) {
-            Some(l) => l,
-            None => i18n::lang(),
-        };
-        ui.horizontal(|ui| {
-            ui.label(format!("{}：", i18n::t("语言")));
-            for (l, label) in [(i18n::Lang::Zh, "中文"), (i18n::Lang::En, "English")] {
-                if theme::pill(ui, label, cur_lang == l).clicked() {
-                    lang_change = Some(l);
-                }
-            }
-        });
-        let cur_theme = if self.config.theme.is_empty() {
-            i18n::t("跟随系统")
-        } else if self.config.theme == "light" {
-            i18n::t("浅色")
-        } else {
-            i18n::t("深色")
-        };
-        ui.horizontal(|ui| {
-            ui.label(format!("{}：", i18n::t("主题")));
-            for key in ["", "light", "dark"] {
-                let label = match key {
-                    "" => i18n::t("跟随系统"),
-                    "light" => i18n::t("浅色"),
-                    _ => i18n::t("深色"),
-                };
-                if theme::pill(ui, label, self.config.theme == key).clicked() {
-                    theme_change = Some(key.to_string());
-                }
-            }
-            ui.label(egui::RichText::new(format!("（{}）", cur_theme)).weak().size(11.0));
-        });
-        if let Some(l) = lang_change {
-            self.config.lang = l.code().to_string();
-            i18n::set(l);
-            let _ = self.config.save();
-            self.message = match l {
-                i18n::Lang::Zh => "已切换到中文".to_string(),
-                i18n::Lang::En => "Switched to English".to_string(),
-            };
-        }
-        if let Some(key) = theme_change {
-            self.config.theme = key.clone();
-            match key.as_str() {
-                "light" => ui.ctx().set_theme(egui::ThemePreference::Light),
-                "dark" => ui.ctx().set_theme(egui::ThemePreference::Dark),
-                _ => {
-                    if system::system_dark() {
-                        ui.ctx().set_theme(egui::ThemePreference::Dark);
-                    } else {
-                        ui.ctx().set_theme(egui::ThemePreference::Light);
-                    }
-                }
-            }
-            theme::apply(ui.ctx());
-            let _ = self.config.save();
-        }
-        ui.add_space(6.0);
 
         // ---- 界面诊断 ----
         ui.separator();
