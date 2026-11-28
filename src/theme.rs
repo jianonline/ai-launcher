@@ -9,6 +9,7 @@ pub const OK: Color32 = Color32::from_rgb(34, 197, 94);
 /// 加载中
 pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 /// 未运行
+#[allow(dead_code)]
 pub const IDLE: Color32 = Color32::from_rgb(156, 163, 175);
 
 /// 浅色 / 深色配色
@@ -48,11 +49,13 @@ impl Theme {
         }
     }
 
+    #[allow(dead_code)]
     pub fn rounding(&self) -> Rounding {
         Rounding::same(9.0)
     }
 
     /// 卡片：白底、细边、圆角、内边距
+    #[allow(dead_code)]
     pub fn card(&self) -> egui::Frame {
         egui::Frame::none()
             .fill(self.surface)
@@ -140,14 +143,14 @@ pub fn apply(ctx: &egui::Context) {
     };
     v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, if dark { Color32::from_rgb(72, 78, 95) } else { Color32::from_rgb(205, 211, 222) });
-    v.widgets.hovered.fg_stroke = Stroke::new(1.5, t.text);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, t.text);
     v.widgets.hovered.rounding = r;
     v.widgets.hovered.expansion = 0.0;
 
     v.widgets.active.bg_fill = t.accent_soft;
     v.widgets.active.weak_bg_fill = t.accent_soft;
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    v.widgets.active.fg_stroke = Stroke::new(1.5, if dark { Color32::WHITE } else { t.text });
+    v.widgets.active.fg_stroke = Stroke::new(1.5_f32, if dark { Color32::WHITE } else { t.text });
     v.widgets.active.rounding = r;
     v.widgets.active.expansion = 0.0;
 

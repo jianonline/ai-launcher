@@ -1176,6 +1176,7 @@ pub fn start_script(
         s.path.clone()
     };
 
+    #[allow(unused_variables)]
     let out = {
         // Windows: .bat 用 cmd start 直接跑；.sh 需要 bash（Git Bash / MSYS2）
         let is_sh = s
