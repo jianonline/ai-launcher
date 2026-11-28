@@ -171,7 +171,13 @@ impl App {
         }
         setup_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
-        let scripts = script::scan_scripts();
+        let mut scripts = script::scan_scripts();
+        // 指定过 ComfyUI 目录却还没有出图脚本时，自动补一个
+        if !cfg0.comfy_path.is_empty() {
+            if let Ok(Some(_)) = script::ensure_comfy_script(&cfg0.comfy_path, &scripts) {
+                scripts = script::scan_scripts();
+            }
+        }
         let status = SystemStatus::probe();
         Self {
             scripts,
@@ -1344,6 +1350,24 @@ impl App {
                         self.message = crate::tf!("保存配置失败：{}", e);
                     } else {
                         self.message = "路径已保存".to_string();
+                        // ComfyUI 目录一指定，顺手把启动脚本生成好，不用手动导入
+                        if i == 2 {
+                            match script::ensure_comfy_script(&self.config.comfy_path, &self.scripts) {
+                                Ok(Some(p)) => {
+                                    let name = p
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    self.message = crate::tf!("路径已保存，并自动生成启动项：{}", name);
+                                    self.refresh();
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    self.message = crate::tf!("自动生成 ComfyUI 启动项失败：{}", e)
+                                }
+                            }
+                        }
                     }
                 }
             }

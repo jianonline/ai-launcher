@@ -206,6 +206,88 @@ pub fn lan_share() -> bool {
 
 /// 传给脚本/引擎的监听地址。
 /// 每个条目这次实际用的端口（局域网共享时是 8090/8091）。
+/// ComfyUI 的启动入口：返回 (python 可执行文件, main.py 完整路径)
+///
+/// 便携版是 `<root>\python_embeded\python.exe` + `<root>\ComfyUI\main.py`；
+/// 也有人直接选 ComfyUI 本体目录，那时 main.py 就在 root 下。
+pub fn comfy_entry(root: &str) -> (String, String) {
+    let r = root.trim().trim_end_matches(|c| c == '/' || c == '\\').to_string();
+    let sep = std::path::MAIN_SEPARATOR;
+    let main_in_sub = format!("{}{}ComfyUI{}main.py", r, sep, sep);
+    let main_in_root = format!("{}{}main.py", r, sep);
+    let main = if std::path::Path::new(&main_in_sub).is_file() {
+        main_in_sub
+    } else if std::path::Path::new(&main_in_root).is_file() {
+        main_in_root
+    } else {
+        main_in_sub
+    };
+    let py_embedded = format!("{}{}python_embeded{}python.exe", r, sep, sep);
+    let py = if std::path::Path::new(&py_embedded).is_file() {
+        py_embedded
+    } else if cfg!(windows) {
+        "python".to_string()
+    } else {
+        "python3".to_string()
+    };
+    (py, main)
+}
+
+/// 生成 ComfyUI 启动脚本正文（纯函数，方便单测）
+pub fn render_comfy_script(root: &str, num: &str) -> String {
+    let (py, main) = comfy_entry(root);
+    let name = "出图-ComfyUI";
+    if cfg!(windows) {
+        format!(
+"@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind comfyui\r\nrem @port 8081\r\nrem @note 由「设置 - ComfyUI 路径」自动生成，端口和参数在详情页改\r\n\r\nset \"WORK_DIR={root}\"\r\nset \"PORT=8081\"\r\ncd /d \"%WORK_DIR%\"\r\n\"{py}\" -s \"{main}\" --port %PORT%\r\n"
+        )
+    } else {
+        format!(
+"#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind comfyui\n# @port 8081\n# @note 由「设置 - ComfyUI 路径」自动生成\n\nWORK_DIR=\"{root}\"\nPORT=8081\ncd \"$WORK_DIR\" || exit 1\n\"{py}\" -s \"{main}\" --port \"$PORT\"\n"
+        )
+    }
+}
+
+/// 指定了 ComfyUI 目录后，如果列表里还没有出图类脚本，就自动生成一个
+///
+/// 已经有 `kind == Sd` 的条目就不动（避免重复生成，也避免覆盖用户改过的端口）。
+pub fn ensure_comfy_script(
+    root: &str,
+    all: &[ModelScript],
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    if root.trim().is_empty() {
+        return Ok(None);
+    }
+    if all.iter().any(|s| s.kind == ScriptKind::Sd) {
+        return Ok(None);
+    }
+    let dir = scripts_dir();
+    std::fs::create_dir_all(&dir)?;
+    // 编号优先用 20（出图类惯例），被占就往后找
+    let used: Vec<String> = all.iter().map(|s| s.num.clone()).collect();
+    let mut num = String::from("99");
+    for n in 20..=99 {
+        let c = format!("{:02}", n);
+        if !used.iter().any(|u| u == &c) {
+            num = c;
+            break;
+        }
+    }
+    let file = if cfg!(windows) {
+        format!("{}-出图-ComfyUI.bat", num)
+    } else {
+        format!("{}-出图-ComfyUI.sh", num)
+    };
+    let path = dir.join(file);
+    std::fs::write(&path, render_comfy_script(root, &num))?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(Some(path))
+}
+
 /// 只记录真正启动过的，避免把同组其他条目也当成"运行中"。
 static PORT_OVERRIDES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
     std::sync::OnceLock::new();
@@ -2629,6 +2711,19 @@ pub fn find_mmproj(model_path: &str) -> Option<String> {
     }
     None
 }
+
+    #[test]
+    fn test_render_comfy_script() {
+        let body = render_comfy_script("D:\\ComfyUI_windows_portable", "20");
+        assert!(body.contains("@num 20"), "缺少编号头");
+        assert!(body.contains("@kind comfyui"), "缺少 kind 头");
+        assert!(body.contains("--port"), "缺少端口参数");
+        assert!(body.contains("ComfyUI"), "缺少 main.py 路径");
+        if cfg!(windows) {
+            assert!(body.contains("\r\n"), "bat 必须 CRLF");
+            assert!(!body.replace("\r\n", "").contains('\n'), "不能混入裸 LF");
+        }
+    }
 
 #[cfg(test)]
 mod tests {
