@@ -1036,6 +1036,7 @@ pub fn find_bash() -> Option<String> {
 
 /// 非 Windows 平台没有 bash 探测需求（脚本本身就是 .sh，直接 setsid 起）。
 #[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 pub fn find_bash() -> Option<String> {
     None
 }
@@ -1177,6 +1178,7 @@ pub fn start_script(
     };
 
     #[allow(unused_variables)]
+    #[cfg(target_os = "windows")]
     let out = {
         // Windows: .bat 用 cmd start 直接跑；.sh 需要 bash（Git Bash / MSYS2）
         let is_sh = s
@@ -3045,5 +3047,58 @@ mod tests {
         assert!(out.contains("--ctx-size 16384"), "ctx 应替换为 16384，实际: {}", out);
         assert!(out.contains("-t 8"), "threads 应替换为 8，实际: {}", out);
         assert!(out.contains("-ngl 99"), "未改的 ngl 应保留");
+    }
+    /// 真实起停测试：只在 Linux 上手动跑（会真的拉起 llama-server 读 7GB 模型）。
+    /// 用法：AI_LAUNCHER_LIVE_TEST=1 cargo test --release --target-dir ... test_live_start_stop -- --ignored --nocapture
+    #[test]
+    #[ignore = "会真的启动引擎，需要 AI_LAUNCHER_LIVE_TEST=1"]
+    #[cfg(not(target_os = "windows"))]
+    fn test_live_start_stop_linux() {
+        if std::env::var("AI_LAUNCHER_LIVE_TEST").is_err() {
+            println!("未设置 AI_LAUNCHER_LIVE_TEST=1，跳过");
+            return;
+        }
+        let all = super::scan_scripts();
+        let s = match all.iter().find(|x| x.num == "01") {
+            Some(v) => v.clone(),
+            None => {
+                println!("没有 01 号脚本，跳过");
+                return;
+            }
+        };
+        println!("[目标] {} {} :{}", s.num, s.name, s.port);
+        let paths = super::LaunchPaths {
+            llama: String::new(),
+            sd: String::new(),
+            comfy: String::new(),
+            comfy_pure: true,
+        };
+        let msg = super::start_script(&s, &all, &paths, None);
+        println!("[start] {}", msg);
+
+        let mut up = false;
+        for i in 1..=40 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let procs = crate::system::all_processes();
+            let (running, loading) = super::run_state(&s, &procs);
+            let listening = super::port_listening(&s.port);
+            println!("[{:2}s] running={} loading={} listening={}", i, running, loading, listening);
+            if running {
+                up = true;
+                break;
+            }
+        }
+        let log = s.log_path();
+        let tail = super::read_tail_lines(&log, 5);
+        if !tail.trim().is_empty() {
+            println!("[日志尾部]\n{}", tail);
+        }
+        assert!(up, "40 秒内没有起来");
+
+        let msg2 = super::stop_script(&s);
+        println!("[stop] {}", msg2);
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        assert!(!super::port_listening(&s.port), "停止后端口仍被占用");
+        println!("[OK] 起停闭环通过");
     }
 }
