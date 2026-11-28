@@ -809,39 +809,91 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
     (false, engine_alive)
 }
 
-pub fn port_listening(port: &str) -> bool {
-    // 先用 TCP 直连（纯 Rust，无子进程开销，对 127.0.0.1 / 0.0.0.0 上的服务都有效）
-    if let Ok(p) = port.trim().parse::<u16>() {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-        use std::time::Duration;
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p);
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(160)).is_ok() {
-            return true;
+/// 本机正在监听的端口集合（缓存 1.2 秒）。
+///
+/// 不能用 TcpStream::connect 探测：本机对未监听端口是丢包而不是 RST，
+/// 一次 `connect_timeout` 就要等满超时（实测 200ms），界面每帧查几个端口就卡死。
+fn listening_ports() -> std::collections::HashSet<String> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<(Instant, std::collections::HashSet<String>)>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(60),
+            std::collections::HashSet::new(),
+        ))
+    });
+    if let Ok(g) = cell.lock() {
+        if g.0.elapsed() < Duration::from_millis(1200) {
+            return g.1.clone();
         }
     }
+    let fresh = collect_listening_ports();
+    if let Ok(mut g) = cell.lock() {
+        // 采集失败（偶尔被安全软件拦）时保留上一次的结果，避免状态全灭
+        let keep = if fresh.is_empty() { g.1.clone() } else { fresh.clone() };
+        *g = (Instant::now(), keep);
+    }
+    fresh
+}
 
+fn collect_listening_ports() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
     #[cfg(target_os = "windows")]
     {
-        // 兜底：netstat -ano（服务只监听具体网卡地址时 TCP 直连会漏）
-        let out = crate::proc::hidden("netstat")
-            .args(["-ano"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-        out.lines()
-            .any(|l| l.contains(&format!(":{}", port)) && l.contains("LISTENING"))
+        if let Ok(o) = crate::proc::hidden("netstat").args(["-ano"]).output() {
+            let text = String::from_utf8_lossy(&o.stdout);
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                if it.next() != Some("TCP") {
+                    continue;
+                }
+                let local = match it.next() {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if it.next().is_none() {
+                    continue;
+                }
+                if it.next() != Some("LISTENING") {
+                    continue;
+                }
+                if let Some(p) = local.rsplit(':').next() {
+                    set.insert(p.to_string());
+                }
+            }
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let out = crate::proc::hidden("ss")
-            .args(["-ltn"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-        out.contains(&format!(":{} ", port))
+        if let Ok(o) = crate::proc::hidden("ss").args(["-ltn"]).output() {
+            let text = String::from_utf8_lossy(&o.stdout);
+            for line in text.lines().skip(1) {
+                let mut it = line.split_whitespace();
+                if it.next() != Some("LISTEN") {
+                    continue;
+                }
+                it.next();
+                it.next();
+                if let Some(local) = it.next() {
+                    if let Some(p) = local.rsplit(':').next() {
+                        set.insert(p.to_string());
+                    }
+                }
+            }
+        }
     }
+    set
 }
 
+/// 端口是否在监听。走 1.2 秒缓存的监听端口集合，微秒级。
+pub fn port_listening(port: &str) -> bool {
+    let p = port.trim();
+    if p.is_empty() {
+        return false;
+    }
+    listening_ports().contains(p)
+}
 /// 查明是谁占着端口，给「端口已占用」的提示补一句人话。
 pub fn port_owner(port: &str) -> String {
     #[cfg(target_os = "windows")]

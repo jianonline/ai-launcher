@@ -1717,6 +1717,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _probe = FrameProbe(std::time::Instant::now(), "update");
         self.frame_ms = ctx.input(|i| i.stable_dt) * 1000.0;
         if !self.fonts_warmed {
             self.fonts_warmed = true;
@@ -2969,6 +2970,15 @@ fn dbg_on() -> bool {
 }
 
 /// 某段代码超过 8ms 就记一行到数据目录的 slow.log，用来定位「切一次卡一下」到底是哪一段。
+/// 整帧耗时探针：作用域结束时交给 `dbg_slow`。
+/// 只在 `AI_LAUNCHER_DEBUG=1` 时才会真正写日志（`dbg_slow` 第一行就返回），平时只是一次 `Instant::now()`。
+struct FrameProbe(std::time::Instant, &'static str);
+impl Drop for FrameProbe {
+    fn drop(&mut self) {
+        dbg_slow(self.1, self.0);
+    }
+}
+
 fn dbg_slow(label: &str, t0: std::time::Instant) {
     if !dbg_on() {
         return;
