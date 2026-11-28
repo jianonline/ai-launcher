@@ -203,3 +203,17 @@ ComfyUI 的参数和 llama-server 完全不是一套（它是 `main.py` 自己�
 - **协助** — 界面设计、跨平台适配与大部分功能实现，由 AI 助手 **Saya** 一起完成。
 
 使用 Rust 与 [eframe / egui 0.29](https://github.com/emilk/egui) 构建，MIT 许可证。
+
+## 引擎选择
+
+模型库导入 .gguf 时读文件头的 `general.architecture`，自动决定用哪个引擎：
+
+| 架构 | 引擎 |
+| --- | --- |
+| `qwen4exp` / `qwen35moe` / `inkling2` | Strata |
+| 其余（`qwen35` / `qwen2` / `gemma4` / `hy_v3` / …） | llama.cpp |
+| 读不到 | llama.cpp（保守） |
+
+详情页「引擎」那行可以手动改成 `llama.cpp` 或 `Strata`，手选优先。旁边会写清实际用哪个、依据是什么。
+
+调参页也跟着引擎切换：llama.cpp 给 ctx / ngl / fa / threads / batch / parallel + 自动调优；Strata 只给上下文 / KV 类型 / 并行 / 启动时调参（`--tune quick`），因为它自己管显存和 KV 量化。

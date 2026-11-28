@@ -192,3 +192,17 @@ The "Workflow" section at the bottom of the tuning page scans `ComfyUI/user/defa
 - **Assistance** — interface design, cross-platform support and most of the implementation were done together with the AI assistant **Saya**.
 
 Built with Rust and [eframe / egui 0.29](https://github.com/emilk/egui). Licensed under MIT.
+
+## Engine selection
+
+When you import a `.gguf`, the launcher reads `general.architecture` from its header and picks the engine:
+
+| Architecture | Engine |
+| --- | --- |
+| `qwen4exp` / `qwen35moe` / `inkling2` | Strata |
+| anything else (`qwen35` / `qwen2` / `gemma4` / `hy_v3` / …) | llama.cpp |
+| unreadable | llama.cpp (conservative) |
+
+The **Engine** row on the detail page lets you pin `llama.cpp` or `Strata` manually; your choice wins. The row also states which engine will actually be used and why.
+
+The tuning tab follows the engine too: llama.cpp gets ctx / ngl / fa / threads / batch / parallel plus auto-tune; Strata only gets context / KV type / parallel / tune-on-launch (`--tune quick`), because Strata manages VRAM and KV quantisation itself.

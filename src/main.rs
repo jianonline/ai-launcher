@@ -709,6 +709,178 @@ impl App {
     /// 包的是 strata 自带的 `strata tune auto <模型>`：它自己测量本机、
     /// 逐轮试单参数改动、只保留超过噪声的收益，最后存成 preset，之后每次
     /// 启动自动应用。quick 约 20 分钟，thorough 最多 2 小时。
+    /// 模型库条目的调参页：按引擎切换可用参数。
+    ///
+    /// llama.cpp 那边参数多（ctx/ngl/fa/threads/batch/parallel + 额外参数），还有自动调优；
+    /// Strata 那边这几项它自己都不管，只认 context / kv / parallel，调参也只能靠启动时附带。
+    fn model_tune_tab(&mut self, ui: &mut egui::Ui, m: &model_store::LlamaModel) {
+        let eng = script::resolve_engine(m);
+        ui.label(
+            egui::RichText::new(crate::tf!("{} · 调参", m.name))
+                .size(17.0)
+                .strong(),
+        );
+        let eng_label = if eng == "strata" { "Strata" } else { "llama.cpp" };
+        ui.label(
+            egui::RichText::new(crate::tf!("当前引擎：{}", eng_label))
+                .weak()
+                .size(12.0),
+        );
+        ui.add_space(10.0);
+
+        if eng == "strata" {
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "Strata 自己分配显存、自己量化 KV，所以没有 ngl / fa / 批大小这些可调项。",
+                ))
+                .weak()
+                .size(12.0),
+            );
+            ui.add_space(8.0);
+
+            let mut ctx = m.params.ctx.clone();
+            let mut kv = m.params.kv.clone();
+            let mut parallel = m.params.parallel.clone();
+            let mut tune = m.params.tune.clone();
+            let mut dirty = false;
+
+            // 上下文
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("上下文")).weak());
+                for v in ["32k", "64k", "128k", "256k"] {
+                    let sel = ctx.trim().eq_ignore_ascii_case(v);
+                    if theme::pill(ui, v, sel).clicked() {
+                        ctx = v.to_string();
+                        dirty = true;
+                    }
+                }
+                ui.add(egui::TextEdit::singleline(&mut ctx).desired_width(90.0).hint_text("262144"));
+                ui.label(egui::RichText::new(i18n::t("可填 128k 或数字")).weak().size(11.0));
+            });
+
+            // KV 类型
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("KV 类型")).weak());
+                let cur = if kv.trim().is_empty() { "int8".to_string() } else { kv.clone() };
+                for v in ["int8", "q4_0", "k8v4", "fp16"] {
+                    if theme::pill(ui, v, cur.eq_ignore_ascii_case(v)).clicked() {
+                        kv = v.to_string();
+                        dirty = true;
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new(i18n::t("int8 最省显存（默认）；fp16 精度最高但 KV 占一倍"))
+                    .weak()
+                    .size(11.0),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("并行")).weak());
+                ui.add(egui::TextEdit::singleline(&mut parallel).desired_width(70.0).hint_text("4"));
+                ui.label(egui::RichText::new(i18n::t("同时服务的请求数")).weak().size(11.0));
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(i18n::t("启动时调参")).weak());
+            ui.horizontal(|ui| {
+                let cur = if tune.trim().is_empty() { "skip".to_string() } else { tune.clone() };
+                for (v, label) in [
+                    ("skip", i18n::t("不调参（最快启动）")),
+                    ("quick", i18n::t("quick（首次启动约 20 分钟）")),
+                ] {
+                    if theme::pill(ui, label, cur == v).clicked() {
+                        tune = v.to_string();
+                        dirty = true;
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "Strata 没有独立调参命令，它是启动时顺手测的：选 quick 后第一次启动会测一轮并存成 preset，之后启动直接套用。",
+                ))
+                .weak()
+                .size(11.0),
+            );
+
+            ui.add_space(12.0);
+            if ui.button(i18n::t("保存参数")).clicked() || dirty {
+                if let Some(entry) =
+                    self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                {
+                    entry.params.ctx = ctx.clone();
+                    entry.params.kv = kv.clone();
+                    entry.params.parallel = parallel.clone();
+                    entry.params.tune = tune.clone();
+                }
+                let _ = self.model_store.save();
+                if !dirty {
+                    self.message = crate::tf!("已保存 {} 的 Strata 参数", m.name);
+                }
+            }
+        } else {
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "llama.cpp 的参数在「详情」页的启动参数里逐项改；这里可以重跑一遍自动调优。",
+                ))
+                .weak()
+                .size(12.0),
+            );
+            ui.add_space(8.0);
+            egui::Grid::new("model_tune_view")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    let p = &m.params;
+                    let rows = [
+                        (i18n::t("上下文 ctx"), p.ctx.clone()),
+                        ("ngl", p.ngl.clone()),
+                        ("fa", p.fa.clone()),
+                        (i18n::t("线程数"), p.threads.clone()),
+                        (i18n::t("批大小"), p.batch.clone()),
+                        (i18n::t("并行"), p.parallel.clone()),
+                    ];
+                    for (k, v) in rows {
+                        ui.label(egui::RichText::new(k).weak().size(12.0));
+                        ui.label(
+                            egui::RichText::new(if v.trim().is_empty() {
+                                i18n::t("（默认）").to_string()
+                            } else {
+                                v
+                            })
+                            .size(13.0)
+                            .strong(),
+                        );
+                        ui.end_row();
+                    }
+                });
+
+            ui.add_space(12.0);
+            let llama_dir = self.config.llama_path.clone();
+            if ui.button(i18n::t("重新自动调优")).clicked() {
+                if llama_dir.is_empty() {
+                    self.message = i18n::t("请先在设置里指定 llama.cpp 目录").to_string();
+                } else {
+                    self.message = crate::tf!("正在重新调优 {}（约 1~3 分钟）…", m.name);
+                    let llama = llama_dir.clone();
+                    let path = m.path.clone();
+                    let name = m.name.clone();
+                    let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let h2 = handle.clone();
+                    std::thread::spawn(move || {
+                        let res = script::auto_tune_model(&llama, &path);
+                        let mut g = h2.lock().unwrap();
+                        *g = res.map(|p| (name.clone(), p));
+                    });
+                    self.tune_result_handle = Some(handle);
+                }
+            }
+        }
+    }
+
     fn strata_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
         self.ensure_strata_probe(ui.ctx());
         let content = s.read_content();
@@ -2647,15 +2819,21 @@ impl eframe::App for App {
             // 全局 tab 栏（设置页/模型库不依赖选中模型）
             // 「调参」只对 llama 脚本有意义（ctx/ngl/fa 那一套是 llama-server 的参数）：
             // ComfyUI / SD / Strata 没有这些参数可填，显示出来只会是空的，干脆不画。
-            let tune_ok = self
-                .selected_script()
-                .map(|s| {
-                    matches!(
-                        s.kind,
-                        ScriptKind::Llama | ScriptKind::Sd | ScriptKind::Diffusers | ScriptKind::Strata
-                    )
-                })
-                .unwrap_or(false);
+            let tune_ok = if self.selected_model().is_some() {
+                true
+            } else {
+                self.selected_script()
+                    .map(|s| {
+                        matches!(
+                            s.kind,
+                            ScriptKind::Llama
+                                | ScriptKind::Sd
+                                | ScriptKind::Diffusers
+                                | ScriptKind::Strata
+                        )
+                    })
+                    .unwrap_or(false)
+            };
             if !tune_ok && self.tab == Tab::Tune {
                 self.tab = Tab::Detail;
             }
@@ -3036,7 +3214,9 @@ impl eframe::App for App {
 
                 ui.add_space(8.0);
 
-                if self.tab == Tab::Log {
+                if self.tab == Tab::Tune {
+                    self.model_tune_tab(ui, &m);
+                } else if self.tab == Tab::Log {
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button(i18n::t("刷新日志")).clicked() {

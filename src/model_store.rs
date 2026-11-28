@@ -36,6 +36,10 @@ pub struct ModelParams {
     pub parallel: String, // -np
     /// 用户自己追加的其它 llama-server 参数（原样拼到命令行最后）
     pub extra: String,
+    /// Strata 专用：KV 缓存类型 int8 / q4_0 / k8v4 / fp16
+    pub kv: String,
+    /// Strata 专用：启动时是否附带调参 skip / quick / thorough
+    pub tune: String,
 }
 
 /// 模型库（多个 llama 模型）。
@@ -92,6 +96,8 @@ impl ModelStore {
                                 batch: pget("batch"),
                                 parallel: pget("parallel"),
                                 extra: pget("extra"),
+                                kv: pget("kv"),
+                                tune: pget("tune"),
                             },
                             tuned: ModelParams {
                                 ctx: tget("ctx"),
@@ -101,6 +107,8 @@ impl ModelStore {
                                 batch: tget("batch"),
                                 parallel: tget("parallel"),
                                 extra: tget("extra"),
+                                kv: tget("kv"),
+                                tune: tget("tune"),
                             },
                         });
                     }
@@ -135,6 +143,8 @@ impl ModelStore {
                         "batch": m.params.batch,
                         "parallel": m.params.parallel,
                         "extra": m.params.extra,
+                        "kv": m.params.kv,
+                        "tune": m.params.tune,
                     },
                     "tuned": {
                         "ctx": m.tuned.ctx,

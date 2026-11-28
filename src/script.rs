@@ -1998,6 +1998,14 @@ pub fn start_strata_direct(
         let v = m.params.parallel.trim();
         if v.is_empty() { "4".to_string() } else { v.to_string() }
     };
+    let kv = {
+        let v = m.params.kv.trim();
+        if v.is_empty() { "int8".to_string() } else { v.to_string() }
+    };
+    let tune = {
+        let v = m.params.tune.trim();
+        if v.is_empty() { "skip".to_string() } else { v.to_string() }
+    };
     let access = if lan_share() { "lan" } else { "local" };
     let preset = format!("{}-{}", m.name.replace(' ', "-"), ctx);
 
@@ -2016,7 +2024,7 @@ pub fn start_strata_direct(
         "--context".into(),
         ctx.clone(),
         "--kv".into(),
-        "int8".into(),
+        kv,
         "--access".into(),
         access.into(),
         "--port".into(),
@@ -2024,7 +2032,7 @@ pub fn start_strata_direct(
         "--parallel".into(),
         parallel,
         "--tune".into(),
-        "skip".into(),
+        tune,
         "--save-preset".into(),
         preset,
         "--no-tui".into(),
@@ -3058,6 +3066,9 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
         batch: "2048".to_string(),
         parallel: "1".to_string(),
         extra: String::new(),
+        // llama.cpp 的自动调优不碰 Strata 专用项，留空即用默认（int8 / skip）
+        kv: String::new(),
+        tune: String::new(),
     })
 }
 
