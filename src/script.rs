@@ -1286,7 +1286,25 @@ pub fn start_llama_direct(
         cmd.spawn()
     };
     match out {
-        Ok(_) => {
+        Ok(mut child) => {
+            // 参数写错（比如填了这版不认识的 flag）时 llama-server 会立刻退出，
+            // 这里等一下看它是不是还活着，别让界面傻乎乎显示「加载中」
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if let Ok(Some(st)) = child.try_wait() {
+                let tail = read_tail_lines(&log, 3);
+                let last = tail
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("没有任何输出")
+                    .trim()
+                    .to_string();
+                let code = match st.code() {
+                    Some(c) => format!("退出码 {}", c),
+                    None => "被中断".to_string(),
+                };
+                return format!("启动失败（{}）：{}", code, last);
+            }
             set_port_override(&format!("m:{}", model.name), &port);
             format!("已启动模型 {}（端口 {}，加载中）", model.name, port)
         }

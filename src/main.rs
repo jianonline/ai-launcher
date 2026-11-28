@@ -21,8 +21,8 @@ use system::SystemStatus;
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 640.0])
-            .with_min_inner_size([760.0, 520.0])
+            .with_inner_size([1120.0, 780.0])
+            .with_min_inner_size([860.0, 620.0])
             .with_title("模型启动器"),
         ..Default::default()
     };
@@ -2152,19 +2152,18 @@ impl eframe::App for App {
                                 param_row(ui, "并发 parallel", &mut self.m_edit.parallel, "如 1", &t.parallel);
                             });
 
-                        // 额外参数单独一行，给足宽度（这行最容易填长）
+                        // 额外参数用多行框：参数多了能换行，不会被遮住
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("额外参数").weak());
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.m_edit.extra)
-                                    .desired_width(420.0)
-                                    .hint_text("如 --jinja --temp 0.7 --no-mmap"),
-                            );
-                        });
+                        ui.label(egui::RichText::new("额外参数").weak());
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.m_edit.extra)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("如 --jinja --temp 0.7 --no-mmap\n可以换行写，也可以一次填很多个"),
+                        );
                         ui.label(
                             egui::RichText::new(
-                                "会原样追加到 llama-server 命令行最后；后面的参数覆盖前面的，不用改脚本",
+                                "整段原样追加到 llama-server 命令行最后；换行当空格处理，后面的参数覆盖前面的",
                             )
                             .weak()
                             .size(11.0),
@@ -2214,13 +2213,12 @@ fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, tun
 
     ui.label(egui::RichText::new(label).color(if changed { warn } else { weak }));
 
-    let mut te = egui::TextEdit::singleline(value)
-        .desired_width(190.0)
-        .hint_text(hint);
+    let mut te = egui::TextEdit::singleline(value).hint_text(hint);
     if changed {
         te = te.text_color(warn);
     }
-    ui.add(te);
+    // 在 Grid 里 desired_width 会被可用宽度压回去，用 add_sized 才能真的撑开
+    ui.add_sized([260.0, 22.0], te);
 
     // 调优后的数值直接显示出来，方便对照
     if t.is_empty() {
