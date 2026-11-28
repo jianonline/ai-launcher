@@ -292,19 +292,54 @@ pub fn ensure_comfy_script(
 static PORT_OVERRIDES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
     std::sync::OnceLock::new();
 
+/// 覆盖记录落盘：应用重启后靠它恢复「某个条目其实跑在共享端口上」的事实，
+/// 这样就不必在 refresh 里按共享端口盲猜（盲猜会把同组没启动的条目也点亮）。
+fn overrides_file() -> std::path::PathBuf {
+    scripts_dir()
+        .parent()
+        .map(|p| p.join("port_overrides.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("port_overrides.json"))
+}
+
+fn load_overrides() -> std::collections::HashMap<String, String> {
+    std::fs::read_to_string(overrides_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_overrides(g: &std::collections::HashMap<String, String>) {
+    let p = overrides_file();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(t) = serde_json::to_string_pretty(g) {
+        let _ = std::fs::write(&p, t);
+    }
+}
+
 fn overrides() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    PORT_OVERRIDES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    PORT_OVERRIDES.get_or_init(|| std::sync::Mutex::new(load_overrides()))
+}
+
+/// 端口覆盖记录的 key：用脚本的完整路径而不是编号。
+/// 不同来源的脚本可能都叫 01，用编号做 key 会互相串（实测：01 文生图 认领 8091 后，
+/// 01 翻译 也显示成 8091）。
+pub fn script_key(s: &ModelScript) -> String {
+    s.path.to_string_lossy().to_string()
 }
 
 pub fn set_port_override(key: &str, port: &str) {
     if let Ok(mut g) = overrides().lock() {
         g.insert(key.to_string(), port.to_string());
+        save_overrides(&g);
     }
 }
 
 pub fn clear_port_override(key: &str) {
     if let Ok(mut g) = overrides().lock() {
         g.remove(key);
+        save_overrides(&g);
     }
 }
 
@@ -580,8 +615,8 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
 
 /// 端口上的进程是不是本类引擎。被别人占用时返回 false —— 这样状态不会假装
 /// 「运行中」，启动时的端口冲突提醒也才有机会触发。
-fn port_owned_by_kind(s: &ModelScript, procs: &str) -> bool {
-    let Some((pid, name)) = port_proc(&s.port) else {
+pub fn port_owned_by_kind(port: &str, kind: ScriptKind, procs: &str) -> bool {
+    let Some((pid, name)) = port_proc(port) else {
         return true;
     };
     let cmd = procs
@@ -595,7 +630,7 @@ fn port_owned_by_kind(s: &ModelScript, procs: &str) -> bool {
         .map(|l| l.splitn(3, '|').nth(2).unwrap_or(""))
         .unwrap_or("");
     let low = name.to_lowercase();
-    match s.kind {
+    match kind {
         ScriptKind::Llama => low.starts_with("llama-server"),
         ScriptKind::Strata => low.starts_with("strata"),
         ScriptKind::Diffusers => low.starts_with("sd-server") || low == "sd.exe" || low == "sd",
@@ -780,7 +815,7 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
     // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
     // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
     if port_listening(&s.port) {
-        return (port_owned_by_kind(s, procs), false);
+        return (port_owned_by_kind(&s.port, s.kind, procs), false);
     }
     // 端口还没监听：再看引擎进程在不在，在就是加载中。
     // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
@@ -1318,7 +1353,7 @@ pub fn start_script(
                 .map(|p| p.trim())
                 .filter(|p| !p.is_empty())
                 .unwrap_or(s.port.as_str());
-            set_port_override(&s.num, want);
+            set_port_override(&script_key(s), want);
             let lan_note = if launch_path != s.path {
                 crate::tf!("，局域网端口 {}", port_override.unwrap_or("").trim())
             } else {
@@ -1799,7 +1834,7 @@ pub fn stop_script(s: &ModelScript) -> String {
     {
         // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
         // 所以先按「实际监听的端口」把进程收掉。
-        let port = port_override_for(&s.num).unwrap_or_else(|| s.port.clone());
+        let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
         let mut killed = false;
         if let Some(pid) = port_pid(&port) {
             let _ = crate::proc::hidden("kill").args(["-TERM", &pid]).output();
@@ -1826,7 +1861,7 @@ pub fn stop_script(s: &ModelScript) -> String {
                 }
             }
         }
-        clear_port_override(&s.num);
+        clear_port_override(&script_key(s));
         crate::tf!("已停止 {} 号", s.num)
     }
 }

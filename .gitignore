@@ -24,3 +24,4 @@
 # 临时截图
 /docs-*.png
 /slow.log
+/port_overrides.json

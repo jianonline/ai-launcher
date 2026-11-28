@@ -180,3 +180,11 @@ The "Workflow" section at the bottom of the tuning page scans `ComfyUI/user/defa
 | `AI_SCRIPTS_DIR` | Force the data directory |
 | `AI_LAUNCHER_DEBUG=1` | Enable slow-frame logging; UI work over 8 ms is appended to `slow.log` |
 | `AI_LAUNCHER_VSYNC=0` | Disable vertical sync (on by default) |
+
+## Credits
+
+- **Author** — Hitomi Saya ([jianonline](https://github.com/jianonline))
+- **Project** — <https://github.com/jianonline/ai-launcher>
+- **Assistance** — interface design, cross-platform support and most of the implementation were done together with the AI assistant **Saya**.
+
+Built with Rust and [eframe / egui 0.29](https://github.com/emilk/egui). Licensed under MIT.

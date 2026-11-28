@@ -191,3 +191,11 @@ ComfyUI 的参数和 llama-server 完全不是一套（它是 `main.py` 自己�
 | `AI_SCRIPTS_DIR` | 强制指定数据目录 |
 | `AI_LAUNCHER_DEBUG=1` | 打开慢帧日志，>8ms 的界面操作追加到 `slow.log` |
 | `AI_LAUNCHER_VSYNC=0` | 关闭垂直同步（默认开） |
+
+## 致谢
+
+- **作者** — Hitomi Saya（[jianonline](https://github.com/jianonline)）
+- **项目地址** — <https://github.com/jianonline/ai-launcher>
+- **协助** — 界面设计、跨平台适配与大部分功能实现，由 AI 助手 **Saya** 一起完成。
+
+使用 Rust 与 [eframe / egui 0.29](https://github.com/emilk/egui) 构建，MIT 许可证。

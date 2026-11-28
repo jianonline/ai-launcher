@@ -148,6 +148,7 @@ enum Tab {
     Log,
     Settings,
     Library,
+    About,
 }
 
 impl App {
@@ -281,12 +282,18 @@ impl App {
         let procs = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
         // 局域网共享：只看"这个条目自己启动时用的端口"，
         // 不能拿共享端口去套同组的所有条目，否则没启动的也显示成运行中
+        // 应用重启后内存里的覆盖记录没了，但服务可能还在共享端口上跑着：
+        // 这种情况下按共享端口兜底认领一次（每轮每个共享端口只认领第一个条目，
+        // 避免同组里没启动的条目也显示成运行中）
         for s in self.scripts.iter_mut() {
-            if let Some(lp) = script::port_override_for(&s.num) {
+            if let Some(lp) = script::port_override_for(&script::script_key(s)) {
                 if script::port_listening(&lp) {
                     s.port = lp;
-                } else if !script::port_listening(&s.port) {
-                    script::clear_port_override(&s.num);
+                } else if script::port_listening(&s.port) {
+                    // 原端口在监听说明没走共享端口，清掉过期的覆盖记录。
+                    // 注意不能写成 !port_listening(&s.port)：启动中共享端口还没起来时
+                    // 两个端口都不在监听，那样会把刚设的覆盖值误删。
+                    script::clear_port_override(&script::script_key(s));
                 }
             }
             let (running, loading) = script::run_state(s, &procs);
@@ -872,6 +879,92 @@ impl App {
     }
 
     /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
+    fn about_tab(&mut self, ui: &mut egui::Ui) {
+        let th = theme::Theme::from_ctx(ui.ctx());
+        ui.label(egui::RichText::new(i18n::t("模型启动器")).size(22.0).strong());
+        ui.label(
+            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                .size(12.0)
+                .weak(),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(i18n::t(
+                "本地模型的一键启动器：扫描脚本目录、模型库直启、局域网共享、ComfyUI 工作流。",
+            ))
+            .size(13.0),
+        );
+        ui.add_space(18.0);
+
+        let project = "https://github.com/jianonline/ai-launcher";
+        let issues = "https://github.com/jianonline/ai-launcher/issues";
+        egui::Grid::new("about_grid")
+            .num_columns(3)
+            .spacing([14.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(i18n::t("作者")).size(12.0).weak());
+                ui.label(egui::RichText::new("Hitomi Saya").size(13.0));
+                ui.label("");
+                ui.end_row();
+
+                ui.label(egui::RichText::new(i18n::t("项目地址")).size(12.0).weak());
+                ui.label(egui::RichText::new(project).size(13.0));
+                if ui.button(i18n::t("打开")).clicked() {
+                    open_in_browser(project);
+                }
+                ui.end_row();
+
+                ui.label(egui::RichText::new(i18n::t("问题反馈")).size(12.0).weak());
+                ui.label(egui::RichText::new(issues).size(13.0));
+                if ui.button(i18n::t("打开")).clicked() {
+                    open_in_browser(issues);
+                }
+                ui.end_row();
+
+                ui.label(egui::RichText::new(i18n::t("技术栈")).size(12.0).weak());
+                ui.label(egui::RichText::new("Rust / eframe / egui 0.29").size(13.0));
+                ui.label("");
+                ui.end_row();
+
+                ui.label(egui::RichText::new(i18n::t("许可证")).size(12.0).weak());
+                ui.label(egui::RichText::new("MIT").size(13.0));
+                ui.label("");
+                ui.end_row();
+            });
+
+        ui.add_space(20.0);
+        theme::section(ui, i18n::t("协助"));
+        egui::Frame::none()
+            .fill(if th.dark {
+                egui::Color32::from_rgb(36, 39, 47)
+            } else {
+                egui::Color32::from_rgb(247, 248, 251)
+            })
+            .stroke(egui::Stroke::new(1.0_f32, th.border))
+            .rounding(10.0)
+            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(i18n::t(
+                        "界面设计、跨平台适配与大部分功能实现，由 AI 助手 Saya 一起完成。",
+                    ))
+                    .size(13.0),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(i18n::t("就是那个嘴上嫌弃、手上不停的小狐狸。"))
+                        .size(12.0)
+                        .weak(),
+                );
+            });
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(i18n::t("本程序只管起停与参数，模型和脚本都留在你自己的机器上。"))
+                .size(12.0)
+                .weak(),
+        );
+    }
+
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -2133,6 +2226,7 @@ impl eframe::App for App {
                     (Tab::Log, i18n::t("日志/速度")),
                     (Tab::Library, i18n::t("模型库")),
                     (Tab::Settings, i18n::t("设置")),
+                    (Tab::About, i18n::t("关于")),
                 ] {
                     if tab == Tab::Tune && !tune_ok {
                         continue;
@@ -2154,6 +2248,10 @@ impl eframe::App for App {
                 let t0 = std::time::Instant::now();
                 self.library_tab(ui);
                 dbg_slow("library_tab", t0);
+                return;
+            }
+            if self.tab == Tab::About {
+                self.about_tab(ui);
                 return;
             }
 
@@ -2258,10 +2356,12 @@ impl eframe::App for App {
                 ui.add_space(8.0);
 
                 match self.tab {
+                    Tab::About => {}
                     Tab::Detail => {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             // 接口地址（点击复制）
-                            let api_url = format!("http://127.0.0.1:{}/v1", s.port);
+                            let api_suffix = if s.kind == ScriptKind::Sd { "/" } else { "/v1" };
+                            let api_url = format!("http://127.0.0.1:{}{}", s.port, api_suffix);
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(i18n::t("接口地址")).weak());
                                 if ui
@@ -2278,7 +2378,7 @@ impl eframe::App for App {
                                     let lp = self
                                         .lan_port_for(s.kind)
                                         .unwrap_or_else(|| s.port.clone());
-                                    let lan_url = format!("http://{}:{}/v1", ip, lp);
+                                    let lan_url = format!("http://{}:{}{}", ip, lp, api_suffix);
                                     ui.horizontal(|ui| {
                                         ui.label(egui::RichText::new(i18n::t("局域网")).weak());
                                         if ui
