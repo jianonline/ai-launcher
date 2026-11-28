@@ -225,17 +225,14 @@ impl App {
         self.scripts = script::scan_scripts();
         // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 clone
         let procs = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
-        // 局域网共享：脚本实际跑在共享端口上，用真实监听的那个端口判状态
-        let chat_lan = self.lan_port_for(script::ScriptKind::Llama);
-        let draw_lan = self.lan_port_for(script::ScriptKind::Sd);
+        // 局域网共享：只看"这个条目自己启动时用的端口"，
+        // 不能拿共享端口去套同组的所有条目，否则没启动的也显示成运行中
         for s in self.scripts.iter_mut() {
-            let lp = if script::kind_group(s.kind) == 0 { chat_lan.clone() } else { draw_lan.clone() };
-            if let Some(lp) = lp {
-                if lp != s.port
-                    && script::port_listening(&lp)
-                    && !script::port_listening(&s.port)
-                {
+            if let Some(lp) = script::port_override_for(&s.num) {
+                if script::port_listening(&lp) {
                     s.port = lp;
+                } else if !script::port_listening(&s.port) {
+                    script::clear_port_override(&s.num);
                 }
             }
             let (running, loading) = script::run_state(s, &procs);
@@ -1635,7 +1632,10 @@ impl eframe::App for App {
                                     continue;
                                 }
                                 let is_sel = matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name);
-                                let mport = if m.port.is_empty() { "8081" } else { &m.port };
+                                // 局域网共享时实际端口可能被换掉，优先用它
+                                let mport_owned = script::port_override_for(&format!("m:{}", m.name))
+                                    .unwrap_or_else(|| if m.port.is_empty() { "8081".to_string() } else { m.port.clone() });
+                                let mport = &mport_owned;
                                 let running = script::model_running(m, &procs_now);
                                 let (dot, dot_color) = if running {
                                     ("●", egui::Color32::from_rgb(150, 240, 190))
@@ -1967,7 +1967,8 @@ impl eframe::App for App {
             } else if let Some(m) = self.selected_model() {
                 // 选中模型库模型：和脚本一样有状态卡 / 指标 / 调参
                 ui.heading(format!("📦 {}", m.name));
-                let mport = if m.port.is_empty() { "8081".to_string() } else { m.port.clone() };
+                let mport = script::port_override_for(&format!("m:{}", m.name))
+                    .unwrap_or_else(|| if m.port.is_empty() { "8081".to_string() } else { m.port.clone() });
                 let mrunning = script::model_running(&m, &procs_now);
                 ui.label(egui::RichText::new(format!("llama · 端口 {}", mport)).weak());
                 ui.add_space(8.0);
@@ -2058,7 +2059,18 @@ impl eframe::App for App {
                     });
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        let key = format!("m:{}", m.name);
+                        // key 里带上生效参数：调优/保存后 params 变了就重新预填，
+                        // 用户手动改输入框不会动 params，所以不会被打断。
+                        let key = format!(
+                            "m:{}|{}|{}|{}|{}|{}|{}",
+                            m.name,
+                            m.params.ctx,
+                            m.params.ngl,
+                            m.params.fa,
+                            m.params.threads,
+                            m.params.batch,
+                            m.params.parallel
+                        );
                         if self.edit_key.as_deref() != Some(key.as_str()) {
                             self.edit_key = Some(key.clone());
                             self.edit_path = m.path.clone();
@@ -2176,7 +2188,7 @@ fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, tun
     ui.label(egui::RichText::new(label).weak());
     ui.add(
         egui::TextEdit::singleline(value)
-            .desired_width(140.0)
+            .desired_width(190.0)
             .hint_text(hint),
     );
     // 启动参数后面的小字：等于调优值 → 灰色「调优」；自己改过 → 黄色并写出调优原值
