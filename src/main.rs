@@ -62,6 +62,9 @@ struct App {
     tune_params: Option<TuneParams>,
     /// 调参页：调参状态对应的脚本编号
     tune_num: Option<String>,
+    /// ComfyUI 调参页状态
+    comfy_edit: script::ComfyParams,
+    comfy_num: Option<String>,
     /// 日志缓存
     log_cache: String,
     /// 一键优化：bench 结果
@@ -137,6 +140,8 @@ impl App {
             tab: Tab::Detail,
             tune_params: None,
             tune_num: None,
+            comfy_edit: script::ComfyParams::default(),
+            comfy_num: None,
             log_cache: String::new(),
             bench_results: None,
             bench_running: false,
@@ -304,6 +309,168 @@ impl App {
 
     /// 调参页：win11 式表单（开关 + 输入框），默认加载脚本原值，改动标黄。
     /// 返回 Some(脚本) 表示用户点了「一键优化」。
+
+    /// ComfyUI / SD 的调参页。这些参数由脚本启动时追加到 main.py 启动行，
+    /// 原脚本不动（生成 scripts/.lan 下的副本），所以随时能改回来。
+    fn comfy_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<String> {
+        if self.comfy_num.as_deref() != Some(s.num.as_str()) {
+            self.comfy_num = Some(s.num.clone());
+            let cur = script::read_meta(&s.path, "@comfy_args").unwrap_or_default();
+            self.comfy_edit = script::ComfyParams::from_args(&cur);
+        }
+        let p = self.comfy_edit.clone();
+
+        ui.label(
+            egui::RichText::new(
+                "ComfyUI 自己的启动优化参数（切到 --help 里实际存在的那些）。\
+                 留「默认」= 不加参数；保存后下次启动生效，原脚本不会被改动。",
+            )
+            .weak(),
+        );
+        ui.add_space(6.0);
+
+        egui::Grid::new("comfy_grid")
+            .num_columns(2)
+            .spacing([12.0, 10.0])
+            .show(ui, |ui| {
+                ui.label("显存模式");
+                egui::ComboBox::from_id_salt("cvram")
+                    .selected_text(if p.vram.is_empty() { "默认（自动）" } else { p.vram.as_str() })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.vram, String::new(), "默认（自动）");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "highvram".into(), "--highvram 全进显存");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "lowvram".into(), "--lowvram 省显存");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "novram".into(), "--novram 几乎全放内存");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "gpu-only".into(), "--gpu-only 只留 GPU");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "cpu".into(), "--cpu 纯 CPU");
+                    });
+                ui.end_row();
+
+                ui.label("预留显存(G)");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.comfy_edit.reserve)
+                        .hint_text("空=默认，例如 1.5")
+                        .desired_width(120.0),
+                );
+                ui.end_row();
+
+                ui.label("Attention");
+                egui::ComboBox::from_id_salt("cattn")
+                    .selected_text(if p.attention.is_empty() { "默认" } else { p.attention.as_str() })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.attention, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "pytorch".into(), "--use-pytorch-cross-attention");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "sage".into(), "--use-sage-attention（快）");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "flash".into(), "--use-flash-attention");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "split".into(), "--use-split-cross-attention");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "quad".into(), "--use-quad-cross-attention");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "ck".into(), "--use-ck-attention");
+                    });
+                ui.end_row();
+
+                ui.label("内存缓存");
+                egui::ComboBox::from_id_salt("ccache")
+                    .selected_text(match p.cache.as_str() {
+                        "ram" => "--cache-ram",
+                        "none" => "--cache-none",
+                        "high" => "--high-ram",
+                        "classic" => "--cache-classic",
+                        _ => "默认",
+                    })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.cache, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.cache, "ram".into(), "--cache-ram");
+                        ui.selectable_value(&mut self.comfy_edit.cache, "high".into(), "--high-ram");
+                        ui.selectable_value(&mut self.comfy_edit.cache, "none".into(), "--cache-none（最省内存）");
+                        ui.selectable_value(&mut self.comfy_edit.cache, "classic".into(), "--cache-classic");
+                    });
+                ui.end_row();
+
+                ui.label("VAE 精度");
+                egui::ComboBox::from_id_salt("cvae")
+                    .selected_text(if p.vae.is_empty() { "默认" } else { p.vae.as_str() })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.vae, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.vae, "fp16".into(), "--fp16-vae（省显存）");
+                        ui.selectable_value(&mut self.comfy_edit.vae, "bf16".into(), "--bf16-vae");
+                        ui.selectable_value(&mut self.comfy_edit.vae, "fp32".into(), "--fp32-vae（质量优先）");
+                        ui.selectable_value(&mut self.comfy_edit.vae, "cpu".into(), "--cpu-vae");
+                    });
+                ui.end_row();
+
+                ui.label("采样预览");
+                egui::ComboBox::from_id_salt("cprev")
+                    .selected_text(if p.preview.is_empty() { "默认" } else { p.preview.as_str() })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.preview, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.preview, "none".into(), "--preview-method none");
+                        ui.selectable_value(&mut self.comfy_edit.preview, "auto".into(), "--preview-method auto");
+                        ui.selectable_value(&mut self.comfy_edit.preview, "latent2rgb".into(), "--preview-method latent2rgb");
+                        ui.selectable_value(&mut self.comfy_edit.preview, "taesd".into(), "--preview-method taesd");
+                    });
+                ui.end_row();
+
+                ui.label("CUDA malloc");
+                egui::ComboBox::from_id_salt("cmalloc")
+                    .selected_text(match p.cuda_malloc.as_str() {
+                        "on" => "--cuda-malloc",
+                        "off" => "--disable-cuda-malloc",
+                        _ => "默认",
+                    })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.cuda_malloc, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.cuda_malloc, "on".into(), "--cuda-malloc");
+                        ui.selectable_value(&mut self.comfy_edit.cuda_malloc, "off".into(), "--disable-cuda-malloc");
+                    });
+                ui.end_row();
+
+                ui.label("其他开关");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.comfy_edit.fast, "--fast");
+                    ui.checkbox(&mut self.comfy_edit.no_smart_memory, "--disable-smart-memory");
+                    ui.checkbox(&mut self.comfy_edit.async_offload, "--async-offload");
+                    ui.checkbox(&mut self.comfy_edit.no_auto_launch, "--disable-auto-launch");
+                });
+                ui.end_row();
+
+                ui.label("额外参数");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.comfy_edit.extra)
+                        .hint_text("原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend")
+                        .desired_width(430.0),
+                );
+                ui.end_row();
+            });
+
+        let args = self.comfy_edit.to_args();
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("将要追加到启动行：").weak());
+        ui.label(
+            egui::RichText::new(if args.is_empty() { "（无参数，按原脚本启动）".to_string() } else { args.clone() })
+                .monospace()
+                .color(egui::Color32::from_rgb(80, 160, 220)),
+        );
+        ui.add_space(8.0);
+        let mut out: Option<String> = None;
+        ui.horizontal(|ui| {
+            if ui.button("💾 保存参数").clicked() {
+                out = Some(args.clone());
+            }
+            if ui.button("🧹 清空").clicked() {
+                self.comfy_edit = script::ComfyParams::default();
+                out = Some(String::new());
+            }
+            ui.label(egui::RichText::new("保存后需要重新启动该脚本才生效").weak());
+        });
+        out
+    }
+
     fn tune_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<ModelScript> {
         // 切换脚本时重新加载该脚本的当前参数
         if self.tune_num.as_deref() != Some(s.num.as_str()) {
@@ -1449,7 +1616,12 @@ impl eframe::App for App {
             // ComfyUI / SD / Strata 没有这些参数可填，显示出来只会是空的，干脆不画。
             let tune_ok = self
                 .selected_script()
-                .map(|s| s.kind == ScriptKind::Llama)
+                .map(|s| {
+                    matches!(
+                        s.kind,
+                        ScriptKind::Llama | ScriptKind::Sd | ScriptKind::Diffusers
+                    )
+                })
                 .unwrap_or(false);
             if !tune_ok && self.tab == Tab::Tune {
                 self.tab = Tab::Detail;
@@ -1667,8 +1839,24 @@ impl eframe::App for App {
                         });
                     }
                     Tab::Tune => {
-                        if let Some(bench_s) = self.tune_tab(ui, &s) {
-                            self.start_bench(bench_s);
+                        if s.kind == ScriptKind::Llama {
+                            if let Some(bench_s) = self.tune_tab(ui, &s) {
+                                self.start_bench(bench_s);
+                            }
+                        } else {
+                            // ComfyUI / SD：参数是 main.py 的，写到 @comfy_args，启动时追加
+                            if let Some(args) = self.comfy_tab(ui, &s) {
+                                match script::set_meta(&s.path, "@comfy_args", &args) {
+                                    Ok(_) => {
+                                        self.message = if args.trim().is_empty() {
+                                            "已清空 ComfyUI 参数".to_string()
+                                        } else {
+                                            format!("已保存 ComfyUI 参数：{}", args)
+                                        }
+                                    }
+                                    Err(e) => self.message = format!("保存失败：{}", e),
+                                }
+                            }
                         }
                     }
                     Tab::Log => {

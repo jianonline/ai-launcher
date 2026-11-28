@@ -506,6 +506,174 @@ fn port_owned_by_kind(s: &ModelScript, procs: &str) -> bool {
     }
 }
 
+/// ComfyUI 的启动优化参数。这些是 main.py 自己的参数（--help 实测于 0.45.2），
+/// 和 llama-server 那套完全无关，所以单独一套结构、单独一页 UI。
+#[derive(Clone, Default)]
+pub struct ComfyParams {
+    /// "" | highvram | lowvram | novram | gpu-only | cpu
+    pub vram: String,
+    /// 预留显存（GB），空 = 默认
+    pub reserve: String,
+    /// "" | split | quad | pytorch | sage | flash | ck
+    pub attention: String,
+    /// "" | ram | none | high | classic
+    pub cache: String,
+    /// "" | fp16 | fp32 | bf16 | cpu
+    pub vae: String,
+    /// "" | none | auto | latent2rgb | taesd
+    pub preview: String,
+    /// "" | on | off
+    pub cuda_malloc: String,
+    pub fast: bool,
+    pub no_smart_memory: bool,
+    pub no_auto_launch: bool,
+    pub async_offload: bool,
+    /// 原样追加的其他参数
+    pub extra: String,
+}
+
+impl ComfyParams {
+    pub fn to_args(&self) -> String {
+        let mut v: Vec<String> = Vec::new();
+        match self.vram.as_str() {
+            "highvram" => v.push("--highvram".into()),
+            "lowvram" => v.push("--lowvram".into()),
+            "novram" => v.push("--novram".into()),
+            "gpu-only" => v.push("--gpu-only".into()),
+            "cpu" => v.push("--cpu".into()),
+            _ => {}
+        }
+        if !self.reserve.trim().is_empty() {
+            v.push(format!("--reserve-vram {}", self.reserve.trim()));
+        }
+        if !self.attention.is_empty() {
+            v.push(format!("--use-{}-attention", self.attention));
+        }
+        match self.cache.as_str() {
+            "ram" => v.push("--cache-ram".into()),
+            "none" => v.push("--cache-none".into()),
+            "high" => v.push("--high-ram".into()),
+            "classic" => v.push("--cache-classic".into()),
+            _ => {}
+        }
+        match self.vae.as_str() {
+            "fp16" => v.push("--fp16-vae".into()),
+            "fp32" => v.push("--fp32-vae".into()),
+            "bf16" => v.push("--bf16-vae".into()),
+            "cpu" => v.push("--cpu-vae".into()),
+            _ => {}
+        }
+        if !self.preview.is_empty() {
+            v.push(format!("--preview-method {}", self.preview));
+        }
+        match self.cuda_malloc.as_str() {
+            "on" => v.push("--cuda-malloc".into()),
+            "off" => v.push("--disable-cuda-malloc".into()),
+            _ => {}
+        }
+        if self.fast {
+            v.push("--fast".into());
+        }
+        if self.no_smart_memory {
+            v.push("--disable-smart-memory".into());
+        }
+        if self.no_auto_launch {
+            v.push("--disable-auto-launch".into());
+        }
+        if self.async_offload {
+            v.push("--async-offload".into());
+        }
+        let extra = self.extra.trim();
+        if !extra.is_empty() {
+            v.push(extra.to_string());
+        }
+        v.join(" ")
+    }
+
+    /// 从已有参数串反推（打开调参页时用）。
+    pub fn from_args(args: &str) -> Self {
+        let mut p = ComfyParams::default();
+        let toks: Vec<&str> = args.split_whitespace().collect();
+        let mut i = 0;
+        while i < toks.len() {
+            let t = toks[i];
+            match t {
+                "--highvram" => p.vram = "highvram".into(),
+                "--lowvram" => p.vram = "lowvram".into(),
+                "--novram" => p.vram = "novram".into(),
+                "--gpu-only" => p.vram = "gpu-only".into(),
+                "--cpu" => p.vram = "cpu".into(),
+                "--reserve-vram" => {
+                    if let Some(v) = toks.get(i + 1) {
+                        p.reserve = v.to_string();
+                        i += 1;
+                    }
+                }
+                "--cache-ram" => p.cache = "ram".into(),
+                "--cache-none" => p.cache = "none".into(),
+                "--high-ram" => p.cache = "high".into(),
+                "--cache-classic" => p.cache = "classic".into(),
+                "--fp16-vae" => p.vae = "fp16".into(),
+                "--fp32-vae" => p.vae = "fp32".into(),
+                "--bf16-vae" => p.vae = "bf16".into(),
+                "--cpu-vae" => p.vae = "cpu".into(),
+                "--preview-method" => {
+                    if let Some(v) = toks.get(i + 1) {
+                        p.preview = v.to_string();
+                        i += 1;
+                    }
+                }
+                "--cuda-malloc" => p.cuda_malloc = "on".into(),
+                "--disable-cuda-malloc" => p.cuda_malloc = "off".into(),
+                "--fast" => p.fast = true,
+                "--disable-smart-memory" => p.no_smart_memory = true,
+                "--disable-auto-launch" => p.no_auto_launch = true,
+                "--async-offload" => p.async_offload = true,
+                other => {
+                    if let Some(rest) = other.strip_prefix("--use-") {
+                        if let Some(a) = rest.strip_suffix("-attention") {
+                            p.attention = a.to_string();
+                        }
+                    } else if other.starts_with("--")
+                        && other != "--port"
+                        && other != "--listen"
+                    {
+                        p.extra.push_str(other);
+                        p.extra.push(' ');
+                    }
+                }
+            }
+            i += 1;
+        }
+        p.extra = p.extra.trim().to_string();
+        p
+    }
+}
+
+/// 把额外参数塞进启动行（含 main.py 的那一行），其余行不动。
+fn inject_extra_args(content: &str, extra: &str) -> String {
+    let extra = extra.trim();
+    if extra.is_empty() {
+        return content.to_string();
+    }
+    let mut out = String::with_capacity(content.len() + extra.len() + 2);
+    for (i, line) in content.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let t = line.trim_start();
+        let is_call = line.contains("main.py") && !t.starts_with("rem") && !t.starts_with("::");
+        if is_call {
+            out.push_str(line.trim_end());
+            out.push(' ');
+            out.push_str(extra);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
     // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
     // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
@@ -688,9 +856,11 @@ fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
 fn make_port_override_script(
     s: &ModelScript,
     new_port: &str,
+    extra_args: &str,
 ) -> std::io::Result<std::path::PathBuf> {
     let content = std::fs::read_to_string(&s.path)?;
     let rewritten = rewrite_port_text(&content, &s.port, new_port);
+    let rewritten = inject_extra_args(&rewritten, extra_args);
     let dir = scripts_dir().join(".lan");
     std::fs::create_dir_all(&dir)?;
     let name = s
@@ -765,15 +935,20 @@ pub fn start_script(
         );
     }
 
-    // 局域网共享：用独立端口跑一份改过端口的副本（对话 8090 / 绘图 8091 之类）
-    let launch_path = match port_override {
-        Some(np) if !np.trim().is_empty() && np.trim() != s.port => {
-            match make_port_override_script(s, np.trim()) {
-                Ok(p) => p,
-                Err(e) => return format!("局域网端口改写失败：{}", e),
-            }
+    // 局域网共享 / ComfyUI 调参都是「不碰原脚本，生成一份副本再跑」：
+    // 共享时改端口，调参时把 @comfy_args 追加到启动行。
+    let extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
+    let override_port = port_override
+        .map(|np| np.trim().to_string())
+        .filter(|np| !np.is_empty() && np != &s.port);
+    let launch_path = if override_port.is_some() || !extra_args.trim().is_empty() {
+        let np = override_port.unwrap_or_else(|| s.port.clone());
+        match make_port_override_script(s, &np, &extra_args) {
+            Ok(p) => p,
+            Err(e) => return format!("生成启动副本失败：{}", e),
         }
-        _ => s.path.clone(),
+    } else {
+        s.path.clone()
     };
 
     let out = {

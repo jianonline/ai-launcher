@@ -100,3 +100,23 @@ cargo build --release --target x86_64-pc-windows-gnu
   点一下复制。多网卡时会列出多个地址（Docker 的 172.x 可以忽略）。
 - **端口冲突**：启动任何一个服务前都会检查目标端口；被占用时直接提示
   「端口 X 已被占用（被 python.exe PID 1234 占用）」并拒绝启动。
+
+## ComfyUI 调参
+
+ComfyUI 的参数和 llama-server 完全不是一套（它是 `main.py` 自己的命令行参数），
+所以启动器给 ComfyUI / SD 单独做了一页调参，只列 `--help` 里真实存在的项：
+
+| 项 | 对应参数 |
+|---|---|
+| 显存模式 | `--highvram` / `--lowvram` / `--novram` / `--gpu-only` / `--cpu` |
+| 预留显存 | `--reserve-vram N` |
+| Attention | `--use-[pytorch/sage/flash/split/quad/ck]-attention` |
+| 内存缓存 | `--cache-ram` / `--high-ram` / `--cache-none` / `--cache-classic` |
+| VAE 精度 | `--fp16-vae` / `--bf16-vae` / `--fp32-vae` / `--cpu-vae` |
+| 采样预览 | `--preview-method none/auto/latent2rgb/taesd` |
+| CUDA malloc | `--cuda-malloc` / `--disable-cuda-malloc` |
+| 开关 | `--fast` / `--disable-smart-memory` / `--async-offload` / `--disable-auto-launch` |
+| 额外参数 | 原样追加（`--fp8_e4m3fn-unet`、`--enable-triton-backend` 之类） |
+
+保存后写进脚本的 `rem @comfy_args ...`，启动时把这一段追加到 `main.py` 那一行。
+**原脚本不会被改动**——实际跑的是 `scripts/.lan/` 下的副本，调参和局域网共享共用这一套。
