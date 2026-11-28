@@ -1445,9 +1445,20 @@ impl eframe::App for App {
             let mut action: Option<String> = None;
 
             // 全局 tab 栏（设置页/模型库不依赖选中模型）
+            // 「调参」只对 llama 脚本有意义（ctx/ngl/fa 那一套是 llama-server 的参数）：
+            // ComfyUI / SD / Strata 没有这些参数可填，显示出来只会是空的，干脆不画。
+            let tune_ok = self
+                .selected_script()
+                .map(|s| s.kind == ScriptKind::Llama)
+                .unwrap_or(false);
+            if !tune_ok && self.tab == Tab::Tune {
+                self.tab = Tab::Detail;
+            }
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Detail, "详情");
-                ui.selectable_value(&mut self.tab, Tab::Tune, "调参");
+                if tune_ok {
+                    ui.selectable_value(&mut self.tab, Tab::Tune, "调参");
+                }
                 ui.selectable_value(&mut self.tab, Tab::Log, "日志/速度");
                 ui.selectable_value(&mut self.tab, Tab::Library, "📦 模型库");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "⚙ 设置");
@@ -1492,7 +1503,9 @@ impl eframe::App for App {
                 });
 
                 // 运行时指标（状态下方一排小方块，一直显示，无数据 -/-）
-                {
+                // 只对 llama 有意义：预填/解码/草稿/KV 都是 llama-server 的日志字段，
+                // ComfyUI 和 Strata 的日志里根本没有这些。
+                if s.kind == ScriptKind::Llama {
                     let stats = script::extract_stats(&self.log_cache);
                     let dash = "-/-".to_string();
                     let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };
