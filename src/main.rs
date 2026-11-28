@@ -201,7 +201,7 @@ impl App {
             env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
-            applied_top: cfg0.always_on_top,
+            applied_top: false,
             bench_results: None,
             bench_running: false,
             bench_msg: String::new(),
