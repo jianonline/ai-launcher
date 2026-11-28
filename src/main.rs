@@ -66,6 +66,8 @@ struct App {
     frame_ms: f32,
     /// 字体是否已预热（第一帧才做，App::new 时 egui 还没初始化字体系统）
     fonts_warmed: bool,
+    /// 脚本里引用了不存在的引擎路径（引擎搬家后体检用）
+    path_issues: Vec<script::PathIssue>,
     selected: Option<SelectedItem>,
     filter: Filter,
     status: SystemStatus,
@@ -187,6 +189,7 @@ impl App {
             scripts,
             frame_ms: 0.0,
             fonts_warmed: false,
+            path_issues: Vec::new(),
             selected: None,
             filter: Filter::All,
             status: status.clone(),
@@ -1157,6 +1160,71 @@ impl App {
                 .weak()
                 .size(11.0),
         );
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(i18n::t("脚本引用")).strong());
+        let mut do_check = false;
+        let mut do_fix = false;
+        ui.horizontal(|ui| {
+            if ui.small_button(i18n::t("检查脚本引用")).clicked() {
+                do_check = true;
+            }
+            if !self.path_issues.is_empty() && ui.small_button(i18n::t("全部修正")).clicked() {
+                do_fix = true;
+            }
+        });
+        if do_check {
+            let (lp, sp, cp, tp) = (
+                self.config.llama_path.clone(),
+                self.config.sd_path.clone(),
+                self.config.comfy_path.clone(),
+                self.config.strata_path.clone(),
+            );
+            self.path_issues = script::check_script_paths(&self.scripts, &lp, &sp, &cp, &tp);
+            self.message = if self.path_issues.is_empty() {
+                i18n::t("脚本里没有失效的引擎路径").to_string()
+            } else {
+                crate::tf!("发现 {} 处失效引用", self.path_issues.len())
+            };
+        }
+        if do_fix {
+            let issues = self.path_issues.clone();
+            let mut ok = 0usize;
+            let mut bad: Vec<String> = Vec::new();
+            for sc in self.scripts.clone() {
+                match script::fix_script_paths(&sc, &issues) {
+                    Ok(n) => ok += n,
+                    Err(e) => bad.push(format!("{}: {}", sc.name, e)),
+                }
+            }
+            self.path_issues.clear();
+            self.refresh();
+            self.message = if bad.is_empty() {
+                crate::tf!("已修正 {} 处引用（原文件已备份为 .bak）", ok)
+            } else {
+                crate::tf!("修正 {} 处，失败：{}", ok, bad.join("; "))
+            };
+        }
+        if self.path_issues.is_empty() {
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "引擎搬家后，脚本里写死的旧路径会在这里列出来，可以一键改成设置里的新路径",
+                ))
+                .weak()
+                .size(11.0),
+            );
+        } else {
+            for it in self.path_issues.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(it.file.clone()).size(12.0));
+                    ui.label(egui::RichText::new(it.engine.clone()).weak().size(11.0));
+                    ui.label(
+                        egui::RichText::new(format!("{} → {}", it.path, it.fix_to))
+                            .size(11.0)
+                            .color(crate::theme::WARN),
+                    );
+                });
+            }
+        }
         ui.add_space(10.0);
 
         // —— ComfyUI 界面 ——

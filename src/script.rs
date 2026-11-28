@@ -845,6 +845,141 @@ fn inject_extra_args(content: &str, extra: &str) -> String {
     out
 }
 
+/// 脚本里引用了已经不存在的引擎路径（把 llama.cpp / ComfyUI / strata 搬了家之后最常见）。
+#[derive(Clone, Debug)]
+pub struct PathIssue {
+    /// 脚本文件名
+    pub file: String,
+    /// 脚本里写的、现在已经不存在的路径
+    pub path: String,
+    /// 归到哪个引擎：llama / sd / comfy / strata
+    pub engine: String,
+    /// 设置页里那个引擎的当前路径
+    pub fix_to: String,
+}
+
+/// 从文本里抠出形如 `X:\...` 的绝对路径（Windows 盘符路径）。
+fn abs_paths(text: &str) -> Vec<String> {
+    let cs: Vec<char> = text.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < cs.len() {
+        let c = cs[i];
+        let is_drive = (c.is_ascii_alphabetic() || c.is_ascii_digit())
+            && cs[i + 1] == ':'
+            && (cs[i + 2] == '\\' || cs[i + 2] == '/');
+        // 排除 `http://` 之类：前一个字符不能是字母（否则是协议名的一部分）
+        let prev_ok = i == 0 || !cs[i - 1].is_alphanumeric();
+        if is_drive && prev_ok {
+            let mut j = i;
+            while j < cs.len() {
+                let d = cs[j];
+                if matches!(
+                    d,
+                    '"' | '<' | '>' | '|' | '*' | '?' | '\n' | '\r' | '%' | ')' | '(' | ';' | ' '
+                ) {
+                    break;
+                }
+                j += 1;
+            }
+            let p: String = cs[i..j].iter().collect();
+            let p = p.trim_end_matches(['\\', '/']).to_string();
+            if p.len() > 3 {
+                out.push(p);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 扫所有脚本，找出引用了「不存在的引擎路径」的地方。
+pub fn check_script_paths(
+    scripts: &[ModelScript],
+    llama: &str,
+    sd: &str,
+    comfy: &str,
+    strata: &str,
+) -> Vec<PathIssue> {
+    let rules: [(&str, &str, &[&str]); 4] = [
+        ("llama", llama.trim(), &["llama-server", "llama.cpp", "\\llama\\", "/llama/"]),
+        ("sd", sd.trim(), &["sd-server", "stable-diffusion"]),
+        ("comfy", comfy.trim(), &["comfyui"]),
+        ("strata", strata.trim(), &["strata"]),
+    ];
+    let mut out: Vec<PathIssue> = Vec::new();
+    for s in scripts {
+        let content = match std::fs::read_to_string(&s.path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        for path in abs_paths(&content) {
+            if std::path::Path::new(&path).exists() {
+                continue;
+            }
+            let low = path.to_ascii_lowercase();
+            for (engine, target, keys) in rules {
+                if target.is_empty() {
+                    continue;
+                }
+                if !keys.iter().any(|k| low.contains(k)) {
+                    continue;
+                }
+                if low.contains(&target.to_ascii_lowercase()) {
+                    continue; // 已经是新路径了，只是里面的文件缺失，不归这里管
+                }
+                out.push(PathIssue {
+                    file: s.name.clone(),
+                    path: path.clone(),
+                    engine: engine.to_string(),
+                    fix_to: target.to_string(),
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 按 check_script_paths 的结果改脚本：把失效路径换成设置里的新路径。
+/// 保留原来的换行风格（.bat 必须 CRLF），并先写一份 .bak。
+pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Result<usize> {
+    let content = std::fs::read_to_string(&s.path)?;
+    let mut fixed = content.clone();
+    let mut n = 0usize;
+    for it in issues {
+        if it.file != s.name {
+            continue;
+        }
+        let to = if it.path.contains('/') {
+            it.fix_to.replace('\\', "/")
+        } else {
+            it.fix_to.clone()
+        };
+        if fixed.contains(&it.path) {
+            fixed = fixed.replace(&it.path, &to);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let bak = s.path.with_extension("bak");
+    let _ = std::fs::copy(&s.path, &bak);
+    let crlf = content.contains("\r\n");
+    let mut out = String::new();
+    for line in fixed.replace("\r\n", "\n").lines() {
+        out.push_str(line);
+        out.push_str(if crlf { "\r\n" } else { "\n" });
+    }
+    std::fs::write(&s.path, out)?;
+    Ok(n)
+}
+
 pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
     // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
     // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
@@ -3060,6 +3195,37 @@ mod tests {
         let probe = d.join(".write_probe");
         std::fs::write(&probe, b"x").expect("scripts_dir 不可写");
         let _ = std::fs::remove_file(&probe);
+    }
+
+    #[test]
+    fn test_check_and_fix_script_paths() {
+        let dir = std::env::temp_dir().join("ail_path_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let fp = dir.join("98-test.bat");
+        std::fs::write(
+            &fp,
+            "@echo off\r\nset \"LLAMA=D:\\llama\\llama-OLD-1\"\r\n\"%LLAMA%\\llama-server.exe\"\r\n",
+        )
+        .unwrap();
+        let s = ModelScript {
+            num: "98".into(),
+            name: "98-test".into(),
+            kind: ScriptKind::Llama,
+            port: "8099".into(),
+            path: fp.clone(),
+            running: false,
+            loading: false,
+            model_files: Vec::new(),
+        };
+        let issues = check_script_paths(&[s.clone()], "D:\\llama\\llama-NEW-2", "", "", "");
+        assert_eq!(issues.len(), 1, "{:?}", issues);
+        assert!(issues[0].path.contains("llama-OLD-1"), "{:?}", issues[0]);
+        let n = fix_script_paths(&s, &issues).unwrap();
+        assert_eq!(n, 1);
+        let after = std::fs::read_to_string(&fp).unwrap();
+        assert!(after.contains("llama-NEW-2"), "{}", after);
+        assert!(after.contains("\r\n"), "必须保留 CRLF");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
