@@ -587,6 +587,19 @@ impl App {
                         ui.label(egui::RichText::new("  版本：").weak());
                         ui.label(egui::RichText::new(&ver).color(egui::Color32::from_rgb(80, 200, 120)));
                     });
+                } else if path.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("  版本：").weak());
+                        ui.label(egui::RichText::new("选择文件夹后自动检测").weak());
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("  版本：").weak());
+                        ui.label(
+                            egui::RichText::new("⚠ 该目录下没找到 llama-server.exe（会向下找两层）")
+                                .color(egui::Color32::from_rgb(220, 160, 60)),
+                        );
+                    });
                 }
             }
 
