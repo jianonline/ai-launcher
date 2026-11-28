@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/saya.png" width="300" alt="Saya">
+</p>
+
 <div align="right">
 
 **简体中文** · [English](README.md)
