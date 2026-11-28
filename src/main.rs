@@ -20,11 +20,16 @@ use script::{BenchPoint, ModelScript, ScriptKind, TuneParams};
 use system::SystemStatus;
 
 fn main() -> eframe::Result {
+    // 垂直同步默认开；拖动窗口发顿的话可以用 AI_LAUNCHER_VSYNC=0 关掉试试（会撕裂但更跟手）
+    let vsync = std::env::var("AI_LAUNCHER_VSYNC")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 780.0])
             .with_min_inner_size([860.0, 620.0])
             .with_title("模型启动器"),
+        vsync,
         ..Default::default()
     };
     eframe::run_native(
@@ -52,6 +57,8 @@ struct App {
     scripts: Vec<ModelScript>,
     /// 上一帧耗时（毫秒），设置页用来判断渲染是不是慢
     frame_ms: f32,
+    /// 字体是否已预热（第一帧才做，App::new 时 egui 还没初始化字体系统）
+    fonts_warmed: bool,
     selected: Option<SelectedItem>,
     filter: Filter,
     status: SystemStatus,
@@ -143,6 +150,7 @@ impl App {
         Self {
             scripts,
             frame_ms: 0.0,
+            fonts_warmed: false,
             selected: None,
             filter: Filter::All,
             status: status.clone(),
@@ -830,6 +838,9 @@ impl App {
 
     /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -919,7 +930,7 @@ impl App {
         ui.label(egui::RichText::new("ComfyUI 界面").strong());
         let mut pure = self.config.comfy_pure;
         if ui
-            .checkbox(&mut pure, "纯净模式：不加载 FreeVideo 这类接手整个网页的插件")
+            .checkbox(&mut pure, "纯净模式：不加载会接管整个网页界面的插件")
             .changed()
         {
             self.config.comfy_pure = pure;
@@ -927,12 +938,12 @@ impl App {
             self.message = if pure {
                 "已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）".to_string()
             } else {
-                "已关闭纯净模式：ComfyUI 会加载全部插件，装过 FreeVideo 的话首页会被它接管"
+                "已关闭纯净模式：ComfyUI 会加载全部插件，装过网页接管类插件的话首页会被它接管"
                     .to_string()
             };
         }
         ui.label(
-            egui::RichText::new("用 FreeVideo 自己的启动器打开时不受这里影响，仍是它的聊天界面")
+            egui::RichText::new("用第三方启动器打开时不受这里影响，仍走它自己的界面")
                 .weak()
                 .size(11.0),
         );
@@ -1392,6 +1403,7 @@ impl App {
         ui.label("· Strata 自动探测安装目录和版本号，也可手动指定");
         ui.label("· 留空则用脚本里写死的默认版本");
         ui.label("· 配置保存在项目根目录 config.json");
+        });
     }
 
     /// 模型库：直接添加/调优/启动 llama 模型（不依赖脚本）。
@@ -1590,6 +1602,18 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_ms = ctx.input(|i| i.stable_dt) * 1000.0;
+        if !self.fonts_warmed {
+            self.fonts_warmed = true;
+            let mut names: Vec<String> = self
+                .scripts
+                .iter()
+                .map(|s| format!("{} {}", s.num, s.name))
+                .collect();
+            for m in self.model_store.models.iter() {
+                names.push(m.name.clone());
+            }
+            warm_up_fonts(ctx, &names);
+        }
         // egui 是按需重绘的：没有输入事件就不会调用 update 一次，
         // 那样「每 3 秒刷新状态」的定时器永远不会到点。这里主动排一次重绘。
         ctx.request_repaint_after(std::time::Duration::from_secs(2));
@@ -1979,11 +2003,15 @@ impl eframe::App for App {
             ui.add_space(6.0);
 
             if self.tab == Tab::Settings {
+                let t0 = std::time::Instant::now();
                 self.settings_tab(ui);
+                dbg_slow("settings_tab", t0);
                 return;
             }
             if self.tab == Tab::Library {
+                let t0 = std::time::Instant::now();
                 self.library_tab(ui);
+                dbg_slow("library_tab", t0);
                 return;
             }
 
@@ -2779,6 +2807,74 @@ pub fn open_in_browser(url: &str) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = crate::proc::hidden("xdg-open").arg(url).spawn();
+    }
+}
+
+/// egui 的字体图集是「用到才光栅化」的：界面上第一次出现某个字时，那一帧要重新生成
+/// 字体纹理并上传，表现为「切几次标签页就卡一下」。启动时把界面里会出现的字先排一遍版，
+/// 之后就不会再有这种一次性卡顿。
+fn warm_up_fonts(ctx: &egui::Context, extra: &[String]) {
+    let mut sample = String::from(
+        "详情调参日志速度模型库设置全部脚本删除选中导入脚本启动停止切换到此出图文件夹打开网页\
+自动优改名保存修改参数清空检测本机环境数据目录绿色软件压缩包纯净模式不加会接管整个网页界面的\
+插件第三方启动器时不受这里影响仍走自己局域网共享允许内其他设备访问服务监听对话绘图口放行防火\
+墙刷新程序路径可指定各推理序的录根识别子包含留空则用默认值版本未选定后说明配置保存在项目文\
+件号已停止运行中加载中显存温度端口状态调优额外上下文线程批并接受率草稿缓存预填解码速度\
+共扫到个工作流生成为启动项扫描正在读取失败成功请先设置磁盘显存占用被进程需要重启才能生效",
+    );
+    for e in extra {
+        sample.push_str(e);
+    }
+    let ids = [
+        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(12.0),
+        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(15.0),
+        egui::FontId::proportional(17.0),
+        egui::FontId::proportional(20.0),
+        egui::FontId::monospace(11.0),
+    ];
+    ctx.fonts(|f| {
+        for id in &ids {
+            let _ = f.layout_no_wrap(sample.clone(), id.clone(), egui::Color32::WHITE);
+        }
+    });
+}
+
+/// 慢帧日志开关：设了环境变量 AI_LAUNCHER_DEBUG=1 才记录（平时零开销）。
+fn dbg_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("AI_LAUNCHER_DEBUG")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// 某段代码超过 8ms 就记一行到数据目录的 slow.log，用来定位「切一次卡一下」到底是哪一段。
+fn dbg_slow(label: &str, t0: std::time::Instant) {
+    if !dbg_on() {
+        return;
+    }
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    if ms < 8.0 {
+        return;
+    }
+    let dir = script::scripts_dir();
+    let path = dir
+        .parent()
+        .map(|p| p.join("slow.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("slow.log"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = std::io::Write::write_all(
+            &mut f,
+            format!("{} {:<16} {:>7.1} ms\n", secs, label, ms).as_bytes(),
+        );
     }
 }
 
