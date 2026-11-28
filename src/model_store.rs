@@ -13,8 +13,10 @@ pub struct LlamaModel {
     pub mmproj: String,
     /// 端口
     pub port: String,
-    /// 调优后的参数
+    /// 调优后的参数（当前生效值）
     pub params: ModelParams,
+    /// 自动调优算出来的原始值：用来对比「你改过没有」，改过就在界面上标黄
+    pub tuned: ModelParams,
     /// 备注（详情页可编辑）
     pub note: String,
 }
@@ -61,6 +63,13 @@ impl ModelStore {
                                 .unwrap_or("")
                                 .to_string()
                         };
+                        let tget = |k: &str| -> String {
+                            item.get("tuned")
+                                .and_then(|p| p.get(k))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string()
+                        };
                         store.models.push(LlamaModel {
                             name: get("name"),
                             path: get("path"),
@@ -74,6 +83,14 @@ impl ModelStore {
                                 threads: pget("threads"),
                                 batch: pget("batch"),
                                 parallel: pget("parallel"),
+                            },
+                            tuned: ModelParams {
+                                ctx: tget("ctx"),
+                                ngl: tget("ngl"),
+                                fa: tget("fa"),
+                                threads: tget("threads"),
+                                batch: tget("batch"),
+                                parallel: tget("parallel"),
                             },
                         });
                     }
@@ -105,6 +122,14 @@ impl ModelStore {
                         "threads": m.params.threads,
                         "batch": m.params.batch,
                         "parallel": m.params.parallel,
+                    },
+                    "tuned": {
+                        "ctx": m.tuned.ctx,
+                        "ngl": m.tuned.ngl,
+                        "fa": m.tuned.fa,
+                        "threads": m.tuned.threads,
+                        "batch": m.tuned.batch,
+                        "parallel": m.tuned.parallel,
                     },
                     "note": m.note,
                 })

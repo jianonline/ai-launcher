@@ -696,6 +696,8 @@ impl App {
                 if let Some((name, params)) = res {
                     // 把调优参数写回模型库
                     if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
+                        // 调优值另存一份：之后你自己改参数时，界面要能标出「和调优值不一样」
+                        m.tuned = params.clone();
                         m.params = params;
                         let _ = self.model_store.save();
                         self.message = format!("{} 调优完成，参数已保存", name);
@@ -1266,6 +1268,7 @@ impl App {
                     mmproj,
                     port: port.to_string(),
                     params: Default::default(),
+                    tuned: Default::default(),
                     note: String::new(),
                 };
                 self.model_store.upsert(model);
@@ -2122,15 +2125,16 @@ impl eframe::App for App {
                         ui.separator();
                         ui.label(egui::RichText::new("启动参数（改完点保存，下次启动生效）").weak());
                         egui::Grid::new("model_param_grid")
-                            .num_columns(2)
+                            .num_columns(3)
                             .spacing([12.0, 8.0])
                             .show(ui, |ui| {
-                                param_row(ui, "上下文 ctx", &mut self.m_edit.ctx, "如 8192");
-                                param_row(ui, "GPU 层数 ngl", &mut self.m_edit.ngl, "如 99");
-                                param_row(ui, "KV 类型 fa", &mut self.m_edit.fa, "on / off");
-                                param_row(ui, "线程数 threads", &mut self.m_edit.threads, "如 12");
-                                param_row(ui, "批大小 batch", &mut self.m_edit.batch, "如 2048");
-                                param_row(ui, "并发 parallel", &mut self.m_edit.parallel, "如 1");
+                                let t = m.tuned.clone();
+                                param_row(ui, "上下文 ctx", &mut self.m_edit.ctx, "如 8192", &t.ctx);
+                                param_row(ui, "GPU 层数 ngl", &mut self.m_edit.ngl, "如 99", &t.ngl);
+                                param_row(ui, "KV 类型 fa", &mut self.m_edit.fa, "on / off", &t.fa);
+                                param_row(ui, "线程数 threads", &mut self.m_edit.threads, "如 12", &t.threads);
+                                param_row(ui, "批大小 batch", &mut self.m_edit.batch, "如 2048", &t.batch);
+                                param_row(ui, "并发 parallel", &mut self.m_edit.parallel, "如 1", &t.parallel);
                             });
 
                         ui.add_space(8.0);
@@ -2168,13 +2172,26 @@ impl eframe::App for App {
 }
 
 /// 一行「标签 + 输入框」，用在模型参数表里。
-fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
+fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, tuned: &str) {
     ui.label(egui::RichText::new(label).weak());
     ui.add(
         egui::TextEdit::singleline(value)
             .desired_width(140.0)
             .hint_text(hint),
     );
+    // 启动参数后面的小字：等于调优值 → 灰色「调优」；自己改过 → 黄色并写出调优原值
+    let t = tuned.trim();
+    if t.is_empty() {
+        ui.label("");
+    } else if value.trim() == t {
+        ui.label(egui::RichText::new("调优").weak().size(11.0));
+    } else {
+        ui.label(
+            egui::RichText::new(format!("调优 {}", t))
+                .color(ui.visuals().warn_fg_color)
+                .size(11.0),
+        );
+    }
     ui.end_row();
 }
 
