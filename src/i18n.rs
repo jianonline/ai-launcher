@@ -328,4 +328,13 @@ static EN: &[(&str, &str)] = &[
     ("Saya · 本程序的搭档", "Saya · your co-pilot"),
     ("就是那个嘴上嫌弃、手上不停的小狐狸。", "The little fox who complains out loud and keeps working anyway."),
     ("本程序只管起停与参数，模型和脚本都留在你自己的机器上。", "This app only starts and stops things; your models and scripts never leave your machine."),
+    ("引擎", "Engine"),
+    ("自动", "Auto"),
+    ("实际用 {}（架构未知）", "Using {} (architecture unknown)"),
+    ("实际用 {}（架构 {}）", "Using {} (architecture {})"),
+    ("已手动指定 {}", "Pinned to {}"),
+    ("{} 的引擎已设为 {}", "Engine for {} set to {}"),
+    ("架构未知，默认 llama.cpp", "architecture unknown, defaulting to llama.cpp"),
+    ("架构支持 Strata，默认用 Strata", "architecture supports Strata, defaulting to Strata"),
+    ("架构只支持 llama.cpp", "architecture only supports llama.cpp"),
 ];

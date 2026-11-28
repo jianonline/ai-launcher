@@ -19,6 +19,10 @@ pub struct LlamaModel {
     pub tuned: ModelParams,
     /// 备注（详情页可编辑）
     pub note: String,
+    /// 引擎选择：auto / llama / strata（auto = 按 gguf 架构自动判断）
+    pub engine: String,
+    /// 导入时从 gguf 头读到的 general.architecture（判定引擎用，缓存下来免得每次读文件）
+    pub arch: String,
 }
 
 /// llama.cpp 启动参数。
@@ -78,6 +82,8 @@ impl ModelStore {
                             mmproj: get("mmproj"),
                             port: get("port"),
                             note: get("note"),
+                            engine: get("engine"),
+                            arch: get("arch"),
                             params: ModelParams {
                                 ctx: pget("ctx"),
                                 ngl: pget("ngl"),
@@ -119,6 +125,8 @@ impl ModelStore {
                     "path": m.path,
                     "mmproj": m.mmproj,
                     "port": m.port,
+                    "engine": m.engine,
+                    "arch": m.arch,
                     "params": {
                         "ctx": m.params.ctx,
                         "ngl": m.params.ngl,

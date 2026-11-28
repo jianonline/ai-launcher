@@ -205,8 +205,7 @@ pub struct StrataInfo {
     pub root: String,
     /// 版本号（如 0.2.22 或 build 0.1.69）
     pub version: String,
-    /// 可执行文件路径（预留，供以后直接启动 Strata 用）
-    #[allow(dead_code)]
+    /// 可执行文件路径（strata.cmd / strata.exe）
     pub bin: String,
 }
 

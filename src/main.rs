@@ -2079,6 +2079,15 @@ impl App {
                 while self.model_store.models.iter().any(|m| m.port == port.to_string()) {
                     port += 1;
                 }
+                // 读 gguf 头的架构，用来判断该用哪个引擎（读不到就留空，走 llama.cpp）
+                let arch = script::read_gguf_meta(&path_str)
+                    .map(|g| g.arch)
+                    .unwrap_or_default();
+                let auto_engine = if arch.is_empty() {
+                    "llama"
+                } else {
+                    script::engine_for_arch(&arch)
+                };
                 let model = LlamaModel {
                     name: name.clone(),
                     path: path_str.clone(),
@@ -2087,15 +2096,24 @@ impl App {
                     params: Default::default(),
                     tuned: Default::default(),
                     note: String::new(),
+                    engine: String::new(),
+                    arch: arch.clone(),
                 };
                 self.model_store.upsert(model);
                 let _ = self.model_store.save();
 
+                let eng_hint = if arch.is_empty() {
+                    i18n::t("架构未知，默认 llama.cpp")
+                } else if auto_engine == "strata" {
+                    i18n::t("架构支持 Strata，默认用 Strata")
+                } else {
+                    i18n::t("架构只支持 llama.cpp")
+                };
                 if llama_dir.is_empty() {
-                    self.message = crate::tf!("已添加 {}（端口 {}），设置 llama.cpp 路径后可自动调优", name, port);
+                    self.message = crate::tf!("已添加 {}（端口 {}）· {}，设置 llama.cpp 路径后可自动调优", name, port, eng_hint);
                 } else {
                     // 添加即自动调优，完成后 poll_tune_result 自动保存参数
-                    self.message = crate::tf!("已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…", name, port);
+                    self.message = crate::tf!("已添加 {}（端口 {}）· {}，正在自动调优（约 1~3 分钟）…", name, port, eng_hint);
                     let llama = llama_dir.clone();
                     let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
                     let h2 = handle.clone();
@@ -2187,7 +2205,22 @@ impl App {
             let m = self.model_store.models[i].clone();
             match act {
                 "start" => {
-                    self.message = script::start_llama_direct(&llama_dir, &m, self.lan_port_for(script::ScriptKind::Llama).as_deref());
+                    let eng = script::resolve_engine(&m);
+                    if eng == "strata" {
+                        let sb = self
+                            .strata_slot
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|s| s.bin.clone()))
+                            .unwrap_or_default();
+                        self.message = script::start_strata_direct(
+                            &sb,
+                            &m,
+                            self.lan_port_for(script::ScriptKind::Llama).as_deref(),
+                        );
+                    } else {
+                        self.message = script::start_llama_direct(&llama_dir, &m, self.lan_port_for(script::ScriptKind::Llama).as_deref());
+                    }
                 }
                 "stop" => {
                     self.message = script::stop_llama_direct(&m);
@@ -2960,7 +2993,22 @@ impl eframe::App for App {
                         && !mrunning
                         && ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("▶ 启动"))).clicked()
                     {
-                        action = Some(script::start_llama_direct(&llama_dir, &m, self.lan_port_for(script::ScriptKind::Llama).as_deref()));
+                        let eng = script::resolve_engine(&m);
+                        if eng == "strata" {
+                            let sb = self
+                                .strata_slot
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|s| s.bin.clone()))
+                                .unwrap_or_default();
+                            action = Some(script::start_strata_direct(
+                                &sb,
+                                &m,
+                                self.lan_port_for(script::ScriptKind::Llama).as_deref(),
+                            ));
+                        } else {
+                            action = Some(script::start_llama_direct(&llama_dir, &m, self.lan_port_for(script::ScriptKind::Llama).as_deref()));
+                        }
                     }
                     if mrunning && ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("停止"))).clicked() {
                         action = Some(script::stop_llama_direct(&m));
@@ -3053,6 +3101,45 @@ impl eframe::App for App {
 
                         ui.separator();
 
+                        // 引擎选择：自动按 gguf 架构判断，也可以手动钉死
+                        let mut engine_pick: Option<String> = None;
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(i18n::t("引擎")).weak());
+                            let cur = m.engine.clone();
+                            for (val, label) in
+                                [("", i18n::t("自动")), ("llama", "llama.cpp"), ("strata", "Strata")]
+                            {
+                                if theme::pill(ui, label, cur == val).clicked() {
+                                    engine_pick = Some(val.to_string());
+                                }
+                            }
+                            let resolved = script::resolve_engine(&m);
+                            let shown = if resolved == "strata" { "Strata" } else { "llama.cpp" };
+                            let why = if m.engine.is_empty() {
+                                if m.arch.is_empty() {
+                                    crate::tf!("实际用 {}（架构未知）", shown)
+                                } else {
+                                    crate::tf!("实际用 {}（架构 {}）", shown, m.arch)
+                                }
+                            } else {
+                                crate::tf!("已手动指定 {}", shown)
+                            };
+                            ui.label(egui::RichText::new(why).weak().size(11.0));
+                        });
+                        if let Some(v) = engine_pick {
+                            if let Some(entry) =
+                                self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                            {
+                                entry.engine = v.clone();
+                            }
+                            let _ = self.model_store.save();
+                            let shown = match v.as_str() {
+                                "llama" => "llama.cpp",
+                                "strata" => "Strata",
+                                _ => i18n::t("自动"),
+                            };
+                            self.message = crate::tf!("{} 的引擎已设为 {}", m.name, shown);
+                        }
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(i18n::t("端口")).weak());
                             ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0));

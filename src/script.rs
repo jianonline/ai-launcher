@@ -1957,6 +1957,105 @@ pub fn start_llama_direct(
     }
 }
 
+/// 用 Strata 引擎直启模型库里的模型。
+///
+/// 和 llama.cpp 那套参数完全不同：Strata 自己管 KV 量化、显存、并行，
+/// 只认 `--context / --kv / --parallel / --access`。
+pub fn start_strata_direct(
+    strata_bin: &str,
+    m: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> String {
+    if strata_bin.trim().is_empty() {
+        return "Strata 引擎路径未知，请到设置页点「检测最新版」".to_string();
+    }
+    if !std::path::Path::new(strata_bin).exists() {
+        return format!("找不到 Strata 可执行文件：{}", strata_bin);
+    }
+    if !std::path::Path::new(&m.path).exists() {
+        return format!("模型文件不存在：{}", m.path);
+    }
+
+    let port = port_override
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(m.port.as_str())
+        .to_string();
+    if port_listening(&port) {
+        return format!("端口 {} 已被占用{}", port, port_owner(&port));
+    }
+
+    // 同组互斥：llama.cpp 和 Strata 都算「对话」，同时只能有一个
+    let _ = crate::proc::hidden("taskkill").args(["-F", "-IM", "llama-server.exe"]).output();
+    let _ = crate::proc::hidden("taskkill").args(["-F", "-IM", "strata.exe"]).output();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let ctx = {
+        let v = m.params.ctx.trim();
+        if v.is_empty() { "128k".to_string() } else { v.to_string() }
+    };
+    let parallel = {
+        let v = m.params.parallel.trim();
+        if v.is_empty() { "4".to_string() } else { v.to_string() }
+    };
+    let access = if lan_share() { "lan" } else { "local" };
+    let preset = format!("{}-{}", m.name.replace(' ', "-"), ctx);
+
+    let log = model_log_path(m);
+    if let Some(parent) = std::path::Path::new(&log).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
+
+    let args: Vec<String> = vec![
+        "/c".into(),
+        strata_bin.to_string(),
+        "launch".into(),
+        "--model-path".into(),
+        m.path.clone(),
+        "--context".into(),
+        ctx.clone(),
+        "--kv".into(),
+        "int8".into(),
+        "--access".into(),
+        access.into(),
+        "--port".into(),
+        port.clone(),
+        "--parallel".into(),
+        parallel,
+        "--tune".into(),
+        "skip".into(),
+        "--save-preset".into(),
+        preset,
+        "--no-tui".into(),
+        "--yes".into(),
+    ];
+
+    let mut cmd = crate::proc::hidden("cmd");
+    cmd.args(&args);
+    if let Some(f) = out {
+        if let Ok(f2) = f.try_clone() {
+            cmd.stdout(f2);
+            cmd.stderr(f);
+        }
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            drop(child);
+            set_port_override(&format!("m:{}", m.name), &port);
+            let url = format!("http://127.0.0.1:{}/v1", port);
+            let lan_note = if lan_share() { "，局域网可访问" } else { "" };
+            format!(
+                "已用 Strata 启动 {}（端口 {}{}，PID {}），接口 {}；Strata 加载要两三分钟",
+                m.name, port, lan_note, pid, url
+            )
+        }
+        Err(e) => format!("启动失败：{}", e),
+    }
+}
+
 /// 停止直接启动的 llama 模型（按端口 pkill / taskkill）。
 pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     clear_port_override(&format!("m:{}", model.name));
@@ -2582,8 +2681,10 @@ pub fn bench_optimize(s: &ModelScript) -> Option<Vec<BenchPoint>> {
 // ============ GGUF 头解析：算 KV cache 好定 ctx ============
 
 /// GGUF 头里挑出来的、算 KV cache 用得上的几个数。
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct GgufMeta {
+    /// general.architecture，比如 qwen4exp / qwen35 / qwen35moe / gemma4 / hy_v3
+    pub arch: String,
     pub block_count: u64,
     pub head_count: u64,
     pub head_count_kv: u64,
@@ -2760,6 +2861,7 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
             _ => {}
         }
     }
+    meta.arch = arch;
     if meta.block_count == 0 || meta.head_count == 0 {
         return None;
     }
@@ -2768,6 +2870,34 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
         meta.head_count_kv = meta.head_count;
     }
     Some(meta)
+}
+
+/// gguf 架构 → 该用哪个引擎跑。
+///
+/// Strata 0.2.23 的引擎只认它自己实现过的模型类：qwen4exp / inkling2 / qwen35moe。
+/// 其它架构（qwen35 / qwen2 / gemma4 / hy_v3 / hunyuan-dense …）扔给 Strata 会直接报
+/// 「this model type is not supported by the Strata engine」，所以这些只能走 llama.cpp。
+pub fn engine_for_arch(arch: &str) -> &'static str {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "qwen4exp" | "inkling2" | "qwen35moe" => "strata",
+        _ => "llama",
+    }
+}
+
+/// 这个模型最终该用哪个引擎：用户手选优先，否则按缓存的 arch 判断（读不到就 llama.cpp，
+/// llama.cpp 覆盖面更广，失败率更低）。
+pub fn resolve_engine(m: &crate::model_store::LlamaModel) -> &'static str {
+    match m.engine.trim().to_ascii_lowercase().as_str() {
+        "llama" => "llama",
+        "strata" => "strata",
+        _ => {
+            if m.arch.is_empty() {
+                "llama"
+            } else {
+                engine_for_arch(&m.arch)
+            }
+        }
+    }
 }
 
 /// 显存（MB）：返回 (已用, 总共)。
@@ -3159,6 +3289,46 @@ pub fn run_strata_cli(bin: &str, args: &[&str]) -> String {
             t
         }
         Err(e) => format!("执行失败：{}", e),
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_for_arch() {
+        // Strata 引擎实现过的三类
+        assert_eq!(engine_for_arch("qwen4exp"), "strata");
+        assert_eq!(engine_for_arch("inkling2"), "strata");
+        assert_eq!(engine_for_arch("qwen35moe"), "strata");
+        assert_eq!(engine_for_arch("Qwen35MoE"), "strata", "大小写不敏感");
+        // 只有 llama.cpp 认识的
+        assert_eq!(engine_for_arch("qwen35"), "llama");
+        assert_eq!(engine_for_arch("qwen2"), "llama");
+        assert_eq!(engine_for_arch("gemma4"), "llama");
+        assert_eq!(engine_for_arch("hy_v3"), "llama");
+        assert_eq!(engine_for_arch("hunyuan-dense"), "llama");
+        assert_eq!(engine_for_arch(""), "llama", "架构读不到要保守退回 llama.cpp");
+    }
+
+    #[test]
+    fn test_resolve_engine() {
+        let mk = |engine: &str, arch: &str| crate::model_store::LlamaModel {
+            engine: engine.to_string(),
+            arch: arch.to_string(),
+            ..Default::default()
+        };
+        // auto：按架构
+        assert_eq!(resolve_engine(&mk("", "qwen4exp")), "strata");
+        assert_eq!(resolve_engine(&mk("", "qwen2")), "llama");
+        assert_eq!(resolve_engine(&mk("", "")), "llama");
+        // 手选优先，架构再支持也听人的
+        assert_eq!(resolve_engine(&mk("llama", "qwen4exp")), "llama");
+        // 手选 strata 就算架构不支持也照办（用户知道自己在干嘛）
+        assert_eq!(resolve_engine(&mk("strata", "qwen2")), "strata");
+        // 认不出的值当自动
+        assert_eq!(resolve_engine(&mk("whatever", "qwen35moe")), "strata");
     }
 }
 
