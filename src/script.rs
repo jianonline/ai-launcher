@@ -1128,6 +1128,154 @@ pub fn start_script(
 
 /// 直接启动 llama 模型（不依赖脚本）：用 llama.cpp 路径 + 模型参数拼命令。
 /// `llama_bin_dir` 为含 llama-server 的目录，`model` 为模型库条目。
+/// ComfyUI 的一个工作流（user/default/workflows 下的 .json）。
+#[derive(Clone, Debug)]
+pub struct ComfyWorkflow {
+    pub file: String,
+    pub name: String,
+}
+
+/// 列出 ComfyUI 的工作流。root 可以是便携版根目录，也可以是 ComfyUI/ 本身。
+pub fn list_comfy_workflows(root: &str) -> Vec<ComfyWorkflow> {
+    let root = root.trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return Vec::new();
+    }
+    let mut dirs = vec![
+        std::path::PathBuf::from(format!("{}/user/default/workflows", root)),
+        std::path::PathBuf::from(format!("{}/ComfyUI/user/default/workflows", root)),
+    ];
+    dirs.dedup();
+    let mut out: Vec<ComfyWorkflow> = Vec::new();
+    for d in dirs {
+        let rd = match std::fs::read_dir(&d) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for e in rd.flatten() {
+            let path = e.path();
+            let is_json = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("json"))
+                .unwrap_or(false);
+            if !is_json || !path.is_file() {
+                continue;
+            }
+            let file = match path.file_name().and_then(|x| x.to_str()) {
+                Some(f) => f.to_string(),
+                None => continue,
+            };
+            if out.iter().any(|w| w.file == file) {
+                continue;
+            }
+            let name = path
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .unwrap_or(&file)
+                .to_string();
+            out.push(ComfyWorkflow { file, name });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// 以某个 ComfyUI 启动脚本为模板，生成「启动后直接进入这个工作流」的独立条目。
+/// 内容原样复制（端口、--listen、纯正模式都继承），只改元数据头部；.bat 保持 CRLF。
+/// 工作流显示名：去掉开头的编号（"01_文生图…" → "文生图…"），避免生成出 "01-01_…"
+pub fn wf_display_name(display: &str) -> String {
+    let disp = display.trim();
+    let lead: usize = disp.chars().take_while(|c| c.is_ascii_digit()).count();
+    if lead > 0 && lead < disp.len() {
+        let rest = &disp[lead..];
+        if let Some(first) = rest.chars().next() {
+            if first == '_' || first == '-' || first == '.' || first == ' ' {
+                let t = rest[first.len_utf8()..].trim_start();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    disp.to_string()
+}
+
+/// 百分号编码（工作流名里有中文）
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// ComfyUI 的访问地址：指定了工作流就带 ?workflow= 参数，让前端直接打开它
+pub fn comfy_url_with_workflow_at(port: &str, workflow: Option<&str>) -> String {
+    match workflow.map(|w| w.trim()).filter(|w| !w.is_empty()) {
+        Some(w) => format!("http://127.0.0.1:{}/?workflow={}", port, url_encode(w)),
+        None => format!("http://127.0.0.1:{}/", port),
+    }
+}
+
+pub fn make_workflow_script(
+    base: &ModelScript,
+    file: &str,
+    display: &str,
+    all: &[ModelScript],
+) -> std::io::Result<std::path::PathBuf> {
+    let dir = base
+        .path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    // 找一个还没被占用的两位数编号
+    let used: std::collections::HashSet<String> = all.iter().map(|s| s.num.clone()).collect();
+    let mut num = String::new();
+    for n in 1..=99 {
+        let cand = format!("{:02}", n);
+        if !used.contains(&cand) {
+            num = cand;
+            break;
+        }
+    }
+    if num.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "编号 01-99 都占满了",
+        ));
+    }
+    let disp = wf_display_name(display);
+    let safe: String = disp
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let safe = safe.trim().to_string();
+    let ext = base
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bat");
+    let path = dir.join(format!("{}-{}.{}", num, safe, ext));
+
+    let content = std::fs::read_to_string(&base.path)?;
+    let mut out = String::new();
+    for line in content.lines() {
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    std::fs::write(&path, out)?;
+    set_meta(&path, "@num", &num)?;
+    set_meta(&path, "@name", &safe)?;
+    set_meta(&path, "@workflow", file)?;
+    Ok(path)
+}
+
 /// 把「额外参数」这一串拆成 argv：支持用双引号包住带空格的值，
 /// 例如 `--chat-template "chatml" --temp 0.7`。引号本身不进结果。
 pub fn parse_extra_args(extra: &str) -> Vec<String> {
@@ -1787,7 +1935,9 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
         }
         lines.insert(at, new_line);
     }
-    std::fs::write(path, lines.join("\n") + "\n")
+    // 保持原文件的换行风格：Windows 的 .bat 写成纯 LF 会被 cmd 按块撕行
+    let sep = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    std::fs::write(path, lines.join(sep) + sep)
 }
 
 /// 模型库里直接启动的模型是否在跑（按端口判断）。
@@ -2558,6 +2708,25 @@ mod tests {
         assert_eq!(txt2.lines().next(), Some("#!/bin/bash"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_workflow_name_strip() {
+        // 工作流文件名带编号时，生成的条目名不该重复编号
+        assert_eq!(wf_display_name("01_文生图_Z-Image-Turbo-INT8"), "文生图_Z-Image-Turbo-INT8");
+        assert_eq!(wf_display_name("10-只做立绘_狐耳少女生图"), "只做立绘_狐耳少女生图");
+        assert_eq!(wf_display_name("无编号工作流"), "无编号工作流");
+        assert_eq!(wf_display_name("01"), "01");
+    }
+
+    #[test]
+    fn test_comfy_url_with_workflow_encodes() {
+        let u = comfy_url_with_workflow_at("8081", Some("02_文生图_Qwen-Image-2.1-无审查.json"));
+        assert!(u.starts_with("http://127.0.0.1:8081/?workflow="), "{}", u);
+        assert!(u.contains("%E6%96%87"), "中文应被百分号编码: {}", u);
+        assert!(!u.contains(' '), "不该有裸空格: {}", u);
+        let plain = comfy_url_with_workflow_at("8090", None);
+        assert_eq!(plain, "http://127.0.0.1:8090/");
     }
 
     #[test]

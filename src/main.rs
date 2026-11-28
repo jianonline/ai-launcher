@@ -65,6 +65,9 @@ struct App {
     /// ComfyUI 调参页状态
     comfy_edit: script::ComfyParams,
     comfy_num: Option<String>,
+    comfy_wf: Vec<script::ComfyWorkflow>,
+    comfy_wf_root: String,
+    comfy_wf_sel: usize,
     /// 环境检测结果 / 后台任务标志
     env_items: std::sync::Arc<std::sync::Mutex<Option<Vec<system::EnvItem>>>>,
     env_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -145,6 +148,9 @@ impl App {
             tune_num: None,
             comfy_edit: script::ComfyParams::default(),
             comfy_num: None,
+            comfy_wf: Vec::new(),
+            comfy_wf_root: String::new(),
+            comfy_wf_sel: 0,
             env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
@@ -470,6 +476,79 @@ impl App {
             }
             ui.label(egui::RichText::new("保存后需要重新启动该脚本才生效").weak());
         });
+
+        // ---- 工作流：选中一个就生成独立启动项 ----
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(egui::RichText::new("工作流").strong());
+        ui.label(
+            egui::RichText::new(
+                "选一个工作流生成独立条目：启动它就是启动 ComfyUI，并在浏览器里直接打开这个工作流。",
+            )
+            .weak()
+            .size(11.0),
+        );
+        let root = self.config.comfy_path.clone();
+        if self.comfy_wf_root != root {
+            self.comfy_wf_root = root.clone();
+            self.comfy_wf = script::list_comfy_workflows(&root);
+            self.comfy_wf_sel = 0;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("🔄 扫描工作流").clicked() {
+                self.comfy_wf = script::list_comfy_workflows(&self.config.comfy_path);
+                self.comfy_wf_sel = 0;
+            }
+            let cur = self
+                .comfy_wf
+                .get(self.comfy_wf_sel)
+                .map(|w| w.name.clone())
+                .unwrap_or_else(|| {
+                    if self.config.comfy_path.trim().is_empty() {
+                        "（先在设置里填 ComfyUI 目录）".to_string()
+                    } else {
+                        "（没扫到工作流）".to_string()
+                    }
+                });
+            egui::ComboBox::from_id_salt("comfy_wf_sel")
+                .selected_text(cur)
+                .width(380.0)
+                .show_ui(ui, |ui| {
+                    let n = self.comfy_wf.len();
+                    for i in 0..n {
+                        let name = self.comfy_wf[i].name.clone();
+                        ui.selectable_value(&mut self.comfy_wf_sel, i, name);
+                    }
+                });
+            let picked = self.comfy_wf.get(self.comfy_wf_sel).cloned();
+            let can = picked.is_some();
+            if ui
+                .add_enabled(can, egui::Button::new("➕ 生成为启动项"))
+                .clicked()
+            {
+                if let Some(w) = picked {
+                    match script::make_workflow_script(s, &w.file, &w.name, &self.scripts) {
+                        Ok(path) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|x| x.to_str())
+                                .unwrap_or("")
+                                .to_string();
+                            self.message = format!("已生成启动项：{}（启动后自动打开该工作流）", fname);
+                            self.refresh();
+                        }
+                        Err(e) => self.message = format!("生成失败：{}", e),
+                    }
+                }
+            }
+        });
+        if !self.comfy_wf.is_empty() {
+            ui.label(
+                egui::RichText::new(format!("共扫到 {} 个工作流", self.comfy_wf.len()))
+                    .weak()
+                    .size(11.0),
+            );
+        }
         out
     }
 
@@ -1807,7 +1886,7 @@ impl eframe::App for App {
                         if s.running && ui.add_sized([110.0, 40.0], egui::Button::new("打开网页")).clicked() {
                             // 直接开服务自己带的网页（ComfyUI 是它的前端，llama/strata 是内置页），
                             // 不再用程序内置的 chat.html
-                            open_in_browser(&format!("http://127.0.0.1:{}/", s.port));
+                            open_in_browser(&comfy_url_with_workflow(&s));
                         }
                     } else {
                         if ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
@@ -2470,6 +2549,17 @@ if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.FileName, 
 }
 
 /// 用系统默认浏览器打开 URL。
+/// 百分号编码（工作流名字里常有中文）
+/// ComfyUI 详情页的「打开网页」：脚本带了 @workflow 就直接进那个工作流
+fn comfy_url_with_workflow(s: &ModelScript) -> String {
+    let wf = if s.kind == script::ScriptKind::Sd {
+        script::read_meta(&s.path, "@workflow")
+    } else {
+        None
+    };
+    script::comfy_url_with_workflow_at(&s.port, wf.as_deref())
+}
+
 pub fn open_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
