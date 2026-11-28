@@ -187,12 +187,6 @@ pub fn scan_scripts() -> Vec<ModelScript> {
     out
 }
 
-/// 聊天网页文件路径（项目根目录下的 chat.html）。
-pub fn chat_html_path() -> PathBuf {
-    let dir = scripts_dir();
-    // scripts_dir 返回 .../scripts，聊天页在上级目录
-    dir.parent().map(|p| p.join("chat.html")).unwrap_or_else(|| PathBuf::from("chat.html"))
-}
 
 static SCRIPTS_DIR_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 

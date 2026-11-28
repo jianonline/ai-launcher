@@ -1775,9 +1775,9 @@ impl eframe::App for App {
                             action = Some(script::stop_script(&s));
                         }
                         if s.running && ui.add_sized([110.0, 40.0], egui::Button::new("打开网页")).clicked() {
-                            let chat = script::chat_html_path();
-                            let url = format!("file://{}?port={}", chat.display(), s.port);
-                            open_in_browser(&url);
+                            // 直接开服务自己带的网页（ComfyUI 是它的前端，llama/strata 是内置页），
+                            // 不再用程序内置的 chat.html
+                            open_in_browser(&format!("http://127.0.0.1:{}/", s.port));
                         }
                     } else {
                         if ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
@@ -1990,9 +1990,7 @@ impl eframe::App for App {
                         action = Some(script::stop_llama_direct(&m));
                     }
                     if ui.add_sized([110.0, 40.0], egui::Button::new("打开网页")).clicked() {
-                        let chat = script::chat_html_path();
-                        let url = format!("file://{}?port={}", chat.display(), mport);
-                        open_in_browser(&url);
+                        open_in_browser(&format!("http://127.0.0.1:{}/", mport));
                     }
                     if !llama_dir.is_empty()
                         && ui.add_sized([110.0, 40.0], egui::Button::new("🔬 自动调优")).clicked()

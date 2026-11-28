@@ -24,7 +24,6 @@ ai-launcher/
 │   └── *.sh（Linux）       llama.cpp / Strata / sd.cpp / diffusers
 ├── models.json            ← 模型库（运行时生成，不入库）
 ├── config.json            ← llama / sd / ComfyUI / Strata 路径（运行时生成，不入库）
-├── chat.html              ← 内置聊天网页
 ├── src/
 │   ├── main.rs            界面
 │   ├── script.rs          脚本扫描 / 解析 / 启停（平台感知）
@@ -123,15 +122,12 @@ ComfyUI 的参数和 llama-server 完全不是一套（它是 `main.py` 自己�
 
 ## 本机环境检测
 
-设置页顶部「🔍 检测本机环境」一键体检，在后台线程跑（不卡界面），结果直接列在下面：
+设置页顶部「🔍 检测本机环境」，只看**跑大模型真正需要的东西**（后台线程跑，不卡界面）：
 
-- **系统**：Windows 版本 / build、CPU 型号与核数、内存总量与可用、架构
-- **显卡**：型号 / 显存 / 驱动版本（nvidia-smi；非 N 卡会标黄）
-- **磁盘**：数据目录所在盘剩余空间（少于 5 GB 标黄）
-- **引擎**：llama.cpp 版本、Strata 版本与根目录、ComfyUI 版本与 python_embeded、SD (sd.cpp)
-- **依赖**：Git Bash（.sh 脚本需要；.bat 不受影响）
-- **端口**：对话 / 绘图端口是否空闲，被占用时直接写出占用进程
-- **局域网**：本机 IPv4（已过滤 Docker 虚拟网卡）
-- **防火墙**：ai-launcher-lan 规则在不在
+| 项 | 内容 |
+|---|---|
+| 显卡 | 型号 / 显存 / 驱动版本（有多张会标数量） |
+| CUDA | 驱动支持的 CUDA 版本（新驱动叫 `CUDA UMD Version`，老驱动叫 `CUDA Version`，两种都认）；装了 nvcc 才显示 Toolkit 版本 |
+| HIP / ROCm | A 卡的 `hipconfig` 版本；N 卡没有是正常的，显示为灰色提示而不是报错 |
 
-✅ 正常 / ⚠ 有问题 / · 纯信息。「📋 复制报告」把整份结果丢进剪贴板，方便贴给问诊的人。
+✅ 正常 / ⚠ 有问题 / · 纯信息。「📋 复制报告」把结果丢进剪贴板。

@@ -658,35 +658,12 @@ impl EnvItem {
     }
 }
 
-/// 一键体检：系统 / CPU / 内存 / GPU / 磁盘 / 各引擎是否就绪 / 端口占用 / 局域网。
-/// 会起若干子进程，**必须在后台线程调用**，别放主线程。
-pub fn env_report(cfg: &crate::config::Config) -> Vec<EnvItem> {
+/// 只体检「跑大模型必需的硬件环境」：显卡 / CUDA / HIP(ROCm)。
+/// 会起子进程，必须在后台线程调用。
+pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
     let mut items: Vec<EnvItem> = Vec::new();
 
-    // ── 系统 / CPU / 内存（一条 PowerShell 全拿）────────────────
-    let ps = "#ENV\n\
-              [Console]::OutputEncoding=[Text.Encoding]::UTF8\n\
-              $os=Get-CimInstance Win32_OperatingSystem\n\
-              $cpu=Get-CimInstance Win32_Processor | Select-Object -First 1\n\
-              ('OS=' + $os.Caption + ' (build ' + $os.BuildNumber + ')').Trim()\n\
-              ('CPU=' + $cpu.Name.Trim() + ' / ' + $cpu.NumberOfCores + ' 核 ' + $cpu.NumberOfLogicalProcessors + ' 线程')\n\
-              ('MEM=' + [math]::Round($os.TotalVisibleMemorySize/1MB,1) + ' GB 总，' + [math]::Round($os.FreePhysicalMemory/1MB,1) + ' GB 可用')\n\
-              ('ARCH=' + $os.OSArchitecture)";
-    let sys = run_stdout("powershell", &["-NoProfile", "-NonInteractive", "-Command", ps]);
-    for line in sys.lines() {
-        let line = line.trim();
-        if let Some((k, v)) = line.split_once('=') {
-            match k {
-                "OS" => items.push(EnvItem::info("系统", v)),
-                "CPU" => items.push(EnvItem::info("处理器", v)),
-                "MEM" => items.push(EnvItem::info("内存", v)),
-                "ARCH" => items.push(EnvItem::info("架构", v)),
-                _ => {}
-            }
-        }
-    }
-
-    // ── GPU ────────────────────────────────────────────────────
+    // ── 显卡 ───────────────────────────────────────────────────
     let gpu = run_stdout(
         "nvidia-smi",
         &[
@@ -695,172 +672,74 @@ pub fn env_report(cfg: &crate::config::Config) -> Vec<EnvItem> {
         ],
     );
     let gpu = gpu.trim();
-    if !gpu.is_empty() {
-        let parts: Vec<&str> = gpu.lines().next().unwrap_or("").split(',').map(|x| x.trim()).collect();
+    let has_nv = !gpu.is_empty();
+    if has_nv {
+        let count = gpu.lines().count();
+        let first = gpu.lines().next().unwrap_or("");
+        let parts: Vec<&str> = first.split(',').map(|x| x.trim()).collect();
         if parts.len() >= 3 {
             let mb: f64 = parts[1].parse().unwrap_or(0.0);
-            items.push(EnvItem::good(
-                "显卡",
-                format!("{} / {:.1} GB 显存 / 驱动 {}", parts[0], mb / 1024.0, parts[2]),
-            ));
-        }
-    } else {
-        items.push(EnvItem::warn("显卡", "nvidia-smi 不可用（非 N 卡或驱动缺失）"));
-    }
-
-    // ── 数据目录所在盘剩余空间 ─────────────────────────────────
-    let dir = crate::script::scripts_dir();
-    let drive = dir
-        .to_string_lossy()
-        .chars()
-        .next()
-        .unwrap_or('C')
-        .to_ascii_uppercase();
-    let disk = run_stdout(
-        "powershell",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-                 $d=Get-PSDrive -Name {} -ErrorAction SilentlyContinue; \
-                 if ($d) {{ [math]::Round($d.Free/1GB,1) }} else {{ '' }}",
-                drive
-            ),
-        ],
-    );
-    let disk = disk.trim();
-    if !disk.is_empty() {
-        let free: f64 = disk.parse().unwrap_or(0.0);
-        if free >= 5.0 {
-            items.push(EnvItem::good("数据盘", format!("{}: 剩余 {:.1} GB", drive, free)));
-        } else {
-            items.push(EnvItem::warn("数据盘", format!("{}: 只剩 {:.1} GB，模型可能放不下", drive, free)));
-        }
-    }
-
-    // ── llama.cpp ──────────────────────────────────────────────
-    if cfg.llama_path.trim().is_empty() {
-        items.push(EnvItem::warn("llama.cpp", "还没在设置里指定目录"));
-    } else {
-        let ver = crate::script::llama_version(&cfg.llama_path);
-        if ver.is_empty() {
-            items.push(EnvItem::warn(
-                "llama.cpp",
-                format!("{} 下没找到 llama-server.exe", cfg.llama_path),
-            ));
-        } else {
-            items.push(EnvItem::good("llama.cpp", ver));
-        }
-    }
-
-    // ── Strata ─────────────────────────────────────────────────
-    let strata = StrataInfo::probe_with_hint(if cfg.strata_path.trim().is_empty() {
-        None
-    } else {
-        Some(cfg.strata_path.as_str())
-    });
-    if strata.version.is_empty() {
-        items.push(EnvItem::warn("Strata", "没探测到 strata.exe"));
-    } else {
-        items.push(EnvItem::good(
-            "Strata",
-            format!("{} · {}", strata.version, strata.root),
-        ));
-    }
-
-    // ── ComfyUI ────────────────────────────────────────────────
-    if cfg.comfy_path.trim().is_empty() {
-        items.push(EnvItem::info("ComfyUI", "还没指定目录（不设置也行，任务栏里没有 ComfyUI 标签）"));
-    } else {
-        let ver = comfyui_version(&cfg.comfy_path);
-        let py = {
-            let p = std::path::Path::new(&cfg.comfy_path)
-                .join("python_embeded")
-                .join("python.exe");
-            if p.is_file() {
-                Some(p)
-            } else {
-                let p2 = std::path::Path::new(&cfg.comfy_path).join("python_embeded").join("python");
-                if p2.is_file() { Some(p2) } else { None }
+            let mut v = format!("{} / {:.1} GB 显存 / 驱动 {}", parts[0], mb / 1024.0, parts[2]);
+            if count > 1 {
+                v.push_str(&format!("（共 {} 张）", count));
             }
+            items.push(EnvItem::good("显卡", v));
+        } else {
+            items.push(EnvItem::good("显卡", first));
+        }
+    }
+
+    // ── CUDA ───────────────────────────────────────────────────
+    if has_nv {
+        // nvidia-smi 头部那行写着驱动支持的最高 CUDA 版本
+        let head = run_stdout("nvidia-smi", &[]);
+        // 新驱动（621.x 起）把表头改叫 "CUDA UMD Version:"，老驱动是 "CUDA Version:"，两种都认
+        let cuda = head
+            .split("CUDA UMD Version:")
+            .nth(1)
+            .or_else(|| head.split("CUDA Version:").nth(1))
+            .map(|r| r.split('|').next().unwrap_or("").trim().to_string())
+            .unwrap_or_default();
+        // nvcc 只有装了 CUDA Toolkit 才有；llama.cpp 用官方预编译版不需要它
+        let nvcc = run_stdout("nvcc", &["--version"]);
+        let nvcc_ver = nvcc
+            .lines()
+            .find(|l| l.to_lowercase().contains("release"))
+            .and_then(|l| l.split("release").nth(1))
+            .map(|r| r.split(',').next().unwrap_or("").trim().to_string())
+            .unwrap_or_default();
+        let mut val = if cuda.is_empty() {
+            "驱动可用，但读不出支持的 CUDA 版本".to_string()
+        } else {
+            format!("驱动支持 CUDA {}", cuda)
         };
-        match (&ver.is_empty(), &py.is_some()) {
-            (false, true) => items.push(EnvItem::good("ComfyUI", format!("v{} · python_embeded 就绪", ver))),
-            (false, false) => items.push(EnvItem::warn("ComfyUI", format!("v{}，但没找到 python_embeded", ver))),
-            (true, true) => items.push(EnvItem::warn("ComfyUI", "找到 python_embeded，但读不到版本")),
-            (true, false) => items.push(EnvItem::warn("ComfyUI", format!("{} 下没找到 ComfyUI", cfg.comfy_path))),
-        }
-    }
-
-    // ── SD (sd.cpp) ────────────────────────────────────────────
-    if !cfg.sd_path.trim().is_empty() {
-        let ver = sd_version(&cfg.sd_path);
-        if ver.is_empty() {
-            items.push(EnvItem::warn("SD (sd.cpp)", "目录里没找到 sd-server / sd.exe"));
+        if nvcc_ver.is_empty() {
+            val.push_str("；未装 nvcc（跑预编译 llama.cpp 不需要，自己编译才要）");
         } else {
-            items.push(EnvItem::good("SD (sd.cpp)", ver));
+            val.push_str(&format!("；nvcc {}", nvcc_ver));
         }
-    }
-
-    // ── 依赖：Git Bash（.sh 脚本要它）───────────────────────────
-    if cfg!(windows) {
-        match crate::script::find_bash() {
-            Some(b) => items.push(EnvItem::good("Git Bash", b)),
-            None => items.push(EnvItem::warn("Git Bash", "没找到 bash，.sh 脚本无法启动（.bat 不受影响）")),
-        }
-    }
-
-    // ── 端口占用情况 ───────────────────────────────────────────
-    let mut occupied: Vec<String> = Vec::new();
-    let mut free: Vec<String> = Vec::new();
-    let chat = if cfg.lan_share && !cfg.lan_port_chat.is_empty() { cfg.lan_port_chat.clone() } else { "8080".into() };
-    let draw = if cfg.lan_share && !cfg.lan_port_draw.is_empty() { cfg.lan_port_draw.clone() } else { "8081".into() };
-    for p in [chat.as_str(), draw.as_str()] {
-        if crate::script::port_listening(p) {
-            occupied.push(format!("{}{}", p, crate::script::port_owner(p)));
-        } else {
-            free.push(p.to_string());
-        }
-    }
-    if occupied.is_empty() {
-        items.push(EnvItem::good("端口", format!("{} 空闲", free.join(" / "))));
+        items.push(EnvItem::good("CUDA", val));
     } else {
-        items.push(EnvItem::info("端口", format!("占用：{}；空闲：{}", occupied.join("、"), free.join(" / "))));
+        items.push(EnvItem::warn("CUDA", "没检测到 NVIDIA 驱动（nvidia-smi 不可用）"));
     }
 
-    // ── 局域网 ─────────────────────────────────────────────────
-    let ips = lan_ips();
-    let v4: Vec<String> = ips
-        .iter()
-        .filter(|ip| !ip.starts_with("172.1") && !ip.starts_with("169.254"))
-        .cloned()
-        .collect();
-    if v4.is_empty() {
-        items.push(EnvItem::info("局域网", "没检测到 IPv4（未联网或只有虚拟网卡）"));
+    // ── HIP / ROCm（A 卡）───────────────────────────────────────
+    let hip = run_stdout("hipconfig", &["--version"]);
+    let hip = hip.trim();
+    if !hip.is_empty() {
+        let line = hip.lines().next().unwrap_or(hip);
+        items.push(EnvItem::good("HIP / ROCm", truncate_utf8(line, 140)));
+    } else if cfg!(windows) && std::path::Path::new("C:/Program Files/AMD/ROCm").is_dir() {
+        items.push(EnvItem::info(
+            "HIP / ROCm",
+            "找到 C:\\Program Files\\AMD\\ROCm（hipconfig 不在 PATH，重开终端试试）",
+        ));
+    } else if has_nv {
+        items.push(EnvItem::info("HIP / ROCm", "未检测到（N 卡走 CUDA，正常）"));
     } else {
-        items.push(EnvItem::info("局域网", v4.join(" / ")));
-    }
-
-    // ── 防火墙规则 ─────────────────────────────────────────────
-    if cfg!(windows) {
-        let fw = run_stdout(
-            "netsh",
-            &[
-                "advfirewall",
-                "firewall",
-                "show",
-                "rule",
-                "name=ai-launcher-lan",
-            ],
-        );
-        if fw.contains("ai-launcher-lan") {
-            items.push(EnvItem::good("防火墙", "已有 ai-launcher-lan 放行规则"));
-        } else {
-            items.push(EnvItem::info("防火墙", "没有放行规则（局域网共享前点一下「🔓 放行防火墙」）"));
-        }
+        items.push(EnvItem::warn("HIP / ROCm", "未检测到，也没有 NVIDIA 显卡"));
     }
 
     items
 }
+
