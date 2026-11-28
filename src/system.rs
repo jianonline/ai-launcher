@@ -555,8 +555,15 @@ mod tests {
 
     #[test]
     fn test_parse_strata_version() {
+        // 应用版本在前，引擎 build 在括号里，两个都要报出来：
+        // 引擎日志里写的是 0.1.69，设置页只显示 0.2.22 会让人以为对不上。
         let out = "strata 0.2.22 (build 0.1.69; python 3.12.15 at /home/x/.local/share/strata/components/control/0.1.69/python/bin/python3.12)";
-        assert_eq!(parse_strata_version(out), "0.2.22");
+        assert_eq!(parse_strata_version(out), "0.2.22 · 引擎 0.1.69");
+        // 只有应用版本时照旧
+        assert_eq!(parse_strata_version("strata 0.2.22"), "0.2.22");
+        // 只有 build 时标出来
+        assert_eq!(parse_strata_version("strata (build 0.1.69)"), "build 0.1.69");
+        assert_eq!(parse_strata_version("nothing here"), "");
     }
 
     #[test]
