@@ -74,6 +74,8 @@ struct App {
     bench_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<BenchPoint>>>>>,
     /// 应用配置（llama.cpp 路径等）
     config: Config,
+    /// 本机局域网 IP 缓存（进设置页时不用每次跑 PowerShell）
+    lan_ips: Vec<String>,
     /// 模型库（直接管理的 llama 模型）
     model_store: ModelStore,
     /// 模型库调优结果回传（Arc<Mutex<Option<(模型名, ModelParams)>>>）
@@ -140,7 +142,12 @@ impl App {
             bench_running: false,
             bench_msg: String::new(),
             bench_handle: None,
-            config: Config::load(),
+            config: {
+                let c = Config::load();
+                script::set_lan_share(c.lan_share);
+                c
+            },
+            lan_ips: system::lan_ips(),
             model_store: ModelStore::load(),
             tune_result_handle: None,
             strata_latest: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -186,11 +193,41 @@ impl App {
         });
     }
 
+    /// 局域网共享时该互斥组用的端口（对话 8090 / 绘图 8091），没开共享返回 None。
+    fn lan_port_for(&self, kind: script::ScriptKind) -> Option<String> {
+        if !self.config.lan_share {
+            return None;
+        }
+        let p = if script::kind_group(kind) == 0 {
+            &self.config.lan_port_chat
+        } else {
+            &self.config.lan_port_draw
+        };
+        let p = p.trim();
+        if p.is_empty() {
+            None
+        } else {
+            Some(p.to_string())
+        }
+    }
+
     fn refresh(&mut self) {
         self.scripts = script::scan_scripts();
         // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 clone
         let procs = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
+        // 局域网共享：脚本实际跑在共享端口上，用真实监听的那个端口判状态
+        let chat_lan = self.lan_port_for(script::ScriptKind::Llama);
+        let draw_lan = self.lan_port_for(script::ScriptKind::Sd);
         for s in self.scripts.iter_mut() {
+            let lp = if script::kind_group(s.kind) == 0 { chat_lan.clone() } else { draw_lan.clone() };
+            if let Some(lp) = lp {
+                if lp != s.port
+                    && script::port_listening(&lp)
+                    && !script::port_listening(&s.port)
+                {
+                    s.port = lp;
+                }
+            }
             let (running, loading) = script::run_state(s, &procs);
             s.running = running;
             s.loading = loading;
@@ -555,6 +592,79 @@ impl App {
                 .weak()
                 .size(11.0),
         );
+        ui.add_space(10.0);
+
+        // —— 局域网共享 ——
+        ui.label(egui::RichText::new("局域网共享").strong());
+        let mut lan = self.config.lan_share;
+        if ui
+            .checkbox(&mut lan, "允许局域网内其他设备访问（服务监听 0.0.0.0）")
+            .changed()
+        {
+            self.config.lan_share = lan;
+            script::set_lan_share(lan);
+            let _ = self.config.save();
+            self.message = if lan {
+                "已开启局域网共享：启动后局域网设备可用下面的地址访问".to_string()
+            } else {
+                "已关闭局域网共享：服务只监听 127.0.0.1".to_string()
+            };
+        }
+        ui.label(
+            egui::RichText::new("共享时服务跑在独立端口上（不和本机 8080/8081 抢），本机仍走原端口")
+                .weak()
+                .size(11.0),
+        );
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("对话端口").weak());
+            let mut c = self.config.lan_port_chat.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut c).desired_width(64.0))
+                .changed()
+            {
+                self.config.lan_port_chat = c;
+                let _ = self.config.save();
+            }
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new("绘图端口").weak());
+            let mut d = self.config.lan_port_draw.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut d).desired_width(64.0))
+                .changed()
+            {
+                self.config.lan_port_draw = d;
+                let _ = self.config.save();
+            }
+            ui.add_space(14.0);
+            if ui.small_button("🔓 放行防火墙").clicked() {
+                let r = system::open_firewall("8080-8099");
+                self.message = r;
+            }
+            if ui.small_button("🔄 刷新 IP").clicked() {
+                self.lan_ips = system::lan_ips();
+            }
+        });
+        if self.config.lan_share {
+            if self.lan_ips.is_empty() {
+                ui.label(
+                    egui::RichText::new("没检测到局域网 IP（网线/无线没连？）")
+                        .color(egui::Color32::from_rgb(210, 150, 70))
+                        .size(12.0),
+                );
+            } else {
+                for ip in self.lan_ips.iter().take(3) {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "对话 http://{}:{}   绘图 http://{}:{}",
+                            ip, self.config.lan_port_chat, ip, self.config.lan_port_draw
+                        ))
+                        .color(egui::Color32::from_rgb(120, 170, 255))
+                        .size(12.0),
+                    );
+                }
+            }
+        }
+
         ui.add_space(10.0);
 
         ui.label(egui::RichText::new("程序路径").strong());
@@ -999,7 +1109,7 @@ impl App {
             let m = self.model_store.models[i].clone();
             match act {
                 "start" => {
-                    self.message = script::start_llama_direct(&llama_dir, &m);
+                    self.message = script::start_llama_direct(&llama_dir, &m, self.lan_port_for(script::ScriptKind::Llama).as_deref());
                 }
                 "stop" => {
                     self.message = script::stop_llama_direct(&m);
@@ -1418,11 +1528,11 @@ impl eframe::App for App {
                         }
                     } else {
                         if ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked() {
-                            action = Some(script::start_script(&s, &self.scripts, &paths));
+                            action = Some(script::start_script(&s, &self.scripts, &paths, self.lan_port_for(s.kind).as_deref()));
                         }
                     }
                     if ui.add_sized([110.0, 40.0], egui::Button::new("切换到此")).clicked() {
-                        action = Some(script::start_script(&s, &self.scripts, &paths));
+                        action = Some(script::start_script(&s, &self.scripts, &paths, self.lan_port_for(s.kind).as_deref()));
                     }
                 });
 
@@ -1444,6 +1554,29 @@ impl eframe::App for App {
                                     self.message = format!("已复制 {}", api_url);
                                 }
                             });
+                            if self.config.lan_share {
+                                if let Some(ip) = self.lan_ips.first() {
+                                    let lp = self
+                                        .lan_port_for(s.kind)
+                                        .unwrap_or_else(|| s.port.clone());
+                                    let lan_url = format!("http://{}:{}/v1", ip, lp);
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("局域网").weak());
+                                        if ui
+                                            .selectable_label(
+                                                false,
+                                                egui::RichText::new(&lan_url)
+                                                    .color(egui::Color32::from_rgb(120, 170, 255)),
+                                            )
+                                            .on_hover_text("点击复制")
+                                            .clicked()
+                                        {
+                                            ui.output_mut(|o| o.copied_text = lan_url.clone());
+                                            self.message = format!("已复制 {}", lan_url);
+                                        }
+                                    });
+                                }
+                            }
 
                             if ui.button("✏ 改名").clicked() {
                                 self.editing = Some(SelectedItem::Script(s.num.clone()));
@@ -1582,7 +1715,7 @@ impl eframe::App for App {
                         && !mrunning
                         && ui.add_sized([110.0, 40.0], egui::Button::new("▶ 启动")).clicked()
                     {
-                        action = Some(script::start_llama_direct(&llama_dir, &m));
+                        action = Some(script::start_llama_direct(&llama_dir, &m, self.lan_port_for(script::ScriptKind::Llama).as_deref()));
                     }
                     if mrunning && ui.add_sized([110.0, 40.0], egui::Button::new("⏹ 停止")).clicked() {
                         action = Some(script::stop_llama_direct(&m));

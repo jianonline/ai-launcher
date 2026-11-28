@@ -105,10 +105,11 @@ impl ModelScript {
         #[cfg(not(target_os = "windows"))]
         let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
 
+        let sep = std::path::MAIN_SEPARATOR;
         let dir = if self.kind == ScriptKind::Sd && self.name.contains("Saya") {
-            format!("{}/ai-launcher/saya-launcher", home)
+            format!("{}{}ai-launcher{}saya-launcher", home, sep, sep)
         } else {
-            format!("{}/ai-launcher", home)
+            format!("{}{}ai-launcher", home, sep)
         };
         let fname = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
         let ext = format!(".{}", script_ext());
@@ -197,6 +198,27 @@ static SCRIPTS_DIR_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::ne
 
 /// 缓存版：设置页每帧都要显示数据目录，原实现每次调用都要做一串
 /// `is_dir()` 探测甚至 `create_dir_all()`，白白吃系统调用。
+/// 局域网共享开关：开启时服务监听 0.0.0.0（局域网可连），关闭时只听 127.0.0.1。
+/// 用全局量而不是往每个函数签名里加参数——启动路径太多，容易漏一处。
+static LAN_SHARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_lan_share(on: bool) {
+    LAN_SHARE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn lan_share() -> bool {
+    LAN_SHARE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 传给脚本/引擎的监听地址。
+pub fn lan_host() -> &'static str {
+    if lan_share() {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    }
+}
+
 pub fn scripts_dir() -> PathBuf {
     SCRIPTS_DIR_CACHE.get_or_init(compute_scripts_dir).clone()
 }
@@ -395,18 +417,101 @@ fn extract_model_files(content: &str) -> Vec<String> {
 /// 判断脚本运行状态：返回 (running, loading)。
 /// running = 端口已监听且模型指纹命中；loading = 进程在跑但端口还没就绪。
 /// 进程快照里是否有某个可执行文件在跑（比较 "名字|命令行" 的名字段）。
+/// 进程行统一格式：Windows/Linux 都是 "PID|Name|CommandLine"；
+/// 个别兜底路径（tasklist CSV）没有 PID，退化成 "Name|CommandLine"。
+fn split_proc_line(l: &str) -> (&str, &str) {
+    let parts: Vec<&str> = l.splitn(3, '|').collect();
+    match parts.len() {
+        3 => (parts[1], parts[2]),
+        2 => (parts[0], parts[1]),
+        _ => ("", l),
+    }
+}
+
 fn has_proc(procs: &str, names: &[&str]) -> bool {
     procs.lines().any(|l| {
-        let n = l.split('|').next().unwrap_or("");
+        let (n, _) = split_proc_line(l);
         names.iter().any(|want| n.eq_ignore_ascii_case(want))
     })
 }
 
+/// 端口上的 LISTENING 进程：(PID, 进程名)。
+pub fn port_proc(port: &str) -> Option<(u32, String)> {
+    let needle = format!(":{}", port);
+    if cfg!(windows) {
+        let out = crate::proc::hidden("netstat").args(["-ano"]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pid = text
+            .lines()
+            .find(|l| l.contains(&needle) && l.contains("LISTENING"))
+            .and_then(|l| l.split_whitespace().last())
+            .and_then(|p| p.parse::<u32>().ok())?;
+        let tl = crate::proc::hidden("tasklist")
+            .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
+            .output()
+            .ok()?;
+        let t = String::from_utf8_lossy(&tl.stdout);
+        let name = t
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        Some((pid, name))
+    } else {
+        let out = crate::proc::hidden("ss").args(["-ltnp"]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().find(|l| l.contains(&format!("{} ", needle)))?;
+        let pid = line
+            .split("pid=")
+            .nth(1)
+            .and_then(|r| r.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok());
+        let name = line
+            .split("users:")
+            .nth(1)
+            .and_then(|r| r.split('"').nth(1))
+            .unwrap_or("")
+            .to_string();
+        pid.map(|p| (p, name))
+    }
+}
+
+/// 端口上的进程是不是本类引擎。被别人占用时返回 false —— 这样状态不会假装
+/// 「运行中」，启动时的端口冲突提醒也才有机会触发。
+fn port_owned_by_kind(s: &ModelScript, procs: &str) -> bool {
+    let Some((pid, name)) = port_proc(&s.port) else {
+        return true;
+    };
+    let cmd = procs
+        .lines()
+        .find(|l| {
+            l.split('|')
+                .next()
+                .and_then(|p| p.trim().parse::<u32>().ok())
+                == Some(pid)
+        })
+        .map(|l| l.splitn(3, '|').nth(2).unwrap_or(""))
+        .unwrap_or("");
+    let low = name.to_lowercase();
+    match s.kind {
+        ScriptKind::Llama => low.starts_with("llama-server"),
+        ScriptKind::Strata => low.starts_with("strata"),
+        ScriptKind::Diffusers => low.starts_with("sd-server") || low == "sd.exe" || low == "sd",
+        ScriptKind::Sd => {
+            let is_py = low.starts_with("python") || low.starts_with("pythonw");
+            let c = cmd.to_lowercase();
+            is_py && (c.contains("comfyui") || c.contains("main.py"))
+        }
+    }
+}
+
 pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
-    // 端口在监听就是运行中。以前要求「端口 + 引擎指纹」同时成立，
-    // 但 ComfyUI 跑的是 python.exe，指纹对不上 → 明明起来了却显示「已停止」。
+    // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
+    // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
+    // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
     if port_listening(&s.port) {
-        return (true, false);
+        return (port_owned_by_kind(s, procs), false);
     }
     // 端口还没监听：再看引擎进程在不在，在就是加载中。
     // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
@@ -419,14 +524,14 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
             ScriptKind::Sd => {
                 has_proc(procs, &["sd-server.exe", "sd-server", "_saya-proxy"])
                     || procs.lines().any(|l| {
-                        let (n, cmd) = l.split_once('|').unwrap_or(("", l));
-                        n.eq_ignore_ascii_case("python.exe")
+                        let (n, cmd) = split_proc_line(l);
+                        n.to_ascii_lowercase().starts_with("python")
                             && cmd.contains("ComfyUI")
                             && cmd.contains("main.py")
                     })
             }
             ScriptKind::Diffusers => procs.lines().any(|l| {
-                let (n, cmd) = l.split_once('|').unwrap_or(("", l));
+                let (n, cmd) = split_proc_line(l);
                 n.to_ascii_lowercase().starts_with("python") && cmd.contains("serve_saya.py")
             }),
             ScriptKind::Llama => has_proc(procs, &["llama-server.exe", "llama-server"]),
@@ -435,7 +540,7 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
     (false, engine_alive)
 }
 
-fn port_listening(port: &str) -> bool {
+pub fn port_listening(port: &str) -> bool {
     // 先用 TCP 直连（纯 Rust，无子进程开销，对 127.0.0.1 / 0.0.0.0 上的服务都有效）
     if let Ok(p) = port.trim().parse::<u16>() {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -468,6 +573,64 @@ fn port_listening(port: &str) -> bool {
     }
 }
 
+/// 查明是谁占着端口，给「端口已占用」的提示补一句人话。
+pub fn port_owner(port: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let out = crate::proc::hidden("netstat")
+            .args(["-ano"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let pid = out.lines().find_map(|l| {
+            let cols: Vec<&str> = l.split_whitespace().collect();
+            if cols.len() >= 5
+                && cols[0].eq_ignore_ascii_case("TCP")
+                && cols[1].ends_with(&format!(":{}", port))
+                && cols[3].eq_ignore_ascii_case("LISTENING")
+            {
+                Some(cols[4].to_string())
+            } else {
+                None
+            }
+        });
+        if let Some(pid) = pid {
+            let tl = crate::proc::hidden("tasklist")
+                .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            let name = tl
+                .lines()
+                .next()
+                .and_then(|l| l.trim().trim_matches('"').split("\",\"").next())
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() {
+                return format!("（被 {} PID {} 占用）", name, pid);
+            }
+            return format!("（被 PID {} 占用）", pid);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let out = crate::proc::hidden("ss")
+            .args(["-ltnp"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        if let Some(line) = out.lines().find(|l| l.contains(&format!(":{} ", port))) {
+            if let Some(i) = line.find("users:((") {
+                let tail = &line[i + 8..];
+                if let Some(end) = tail.find(')') {
+                    return format!("（被 {} 占用）", tail[..end].replace('"', ""));
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 /// 启动时用到的可覆盖路径（来自设置页配置）。
 #[derive(Clone, Default)]
 pub struct LaunchPaths {
@@ -498,9 +661,76 @@ fn find_bash() -> Option<String> {
     None
 }
 
+/// 把脚本里的端口写法替换成新端口。
+/// 脚本自己 `set "PORT=8080"` 是硬编码的，环境变量盖不住，只能改文本。
+fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
+    if old.trim().is_empty() || old == new {
+        return content.to_string();
+    }
+    let mut out = content.to_string();
+    for pat in [
+        format!("PORT=\"{}\"", old),
+        format!("PORT={}", old),
+        format!("--port {}", old),
+        format!("--port={}", old),
+        format!("-p {}", old),
+        format!("@port {}", old),
+    ] {
+        if pat.contains(old) {
+            out = out.replace(&pat, &pat.replace(old, new));
+        }
+    }
+    out
+}
+
+/// 局域网共享时用独立端口：复制一份脚本、把端口改掉，再启动这一份。
+/// 直接改原脚本会污染用户的文件，所以放 scripts/.lan/ 下。
+fn make_port_override_script(
+    s: &ModelScript,
+    new_port: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let content = std::fs::read_to_string(&s.path)?;
+    let rewritten = rewrite_port_text(&content, &s.port, new_port);
+    let dir = scripts_dir().join(".lan");
+    std::fs::create_dir_all(&dir)?;
+    let name = s
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("lan-{}.bat", s.num));
+    let work = dir.join(&name);
+    // Windows 的 cmd 对纯 LF 换行的 .bat 会按块乱读（set "PORT=..." 被拆成碎片），
+    // 一律转成 CRLF 再写。
+    let mut crlf = String::with_capacity(rewritten.len() + rewritten.len() / 8);
+    for line in rewritten.lines() {
+        crlf.push_str(line);
+        crlf.push_str("\r\n");
+    }
+    std::fs::write(&work, crlf)?;
+
+    // 再包一层：把脚本输出落到日志里，起不来时能查原因（黑窗口一闪就没太瞎了）
+    let logf = s.log_path();
+    if let Some(d) = logf.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let wrap = dir.join(format!("_run-{}", name));
+    let body = format!(
+        "@echo off\r\nchcp 65001 >nul\r\ncall \"{}\" >> \"{}\" 2>&1\r\n",
+        work.display(),
+        logf.display()
+    );
+    std::fs::write(&wrap, body)?;
+    Ok(wrap)
+}
+
 /// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
 /// 通过环境变量覆盖脚本默认路径（llama/sd/comfy）。
-pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -> String {
+pub fn start_script(
+    s: &ModelScript,
+    all: &[ModelScript],
+    paths: &LaunchPaths,
+    port_override: Option<&str>,
+) -> String {
     // 只在同一互斥组内清场：llama/strata 一组、ComfyUI/SD 一组，两组可各跑一个
     let group = kind_group(s.kind);
     let mut stopped = Vec::new();
@@ -521,7 +751,31 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -
             .output();
     }
 
-    #[cfg(target_os = "windows")]
+    // 端口冲突提醒：同组已经停了，端口还占着就是别的程序在用。
+    // 注意要检查「实际要启动的端口」——局域网共享时是共享端口，不是脚本里的原端口。
+    let want_port = port_override
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(s.port.as_str());
+    if port_listening(want_port) {
+        return format!(
+            "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情页换个端口",
+            want_port,
+            port_owner(want_port)
+        );
+    }
+
+    // 局域网共享：用独立端口跑一份改过端口的副本（对话 8090 / 绘图 8091 之类）
+    let launch_path = match port_override {
+        Some(np) if !np.trim().is_empty() && np.trim() != s.port => {
+            match make_port_override_script(s, np.trim()) {
+                Ok(p) => p,
+                Err(e) => return format!("局域网端口改写失败：{}", e),
+            }
+        }
+        _ => s.path.clone(),
+    };
+
     let out = {
         // Windows: .bat 用 cmd start 直接跑；.sh 需要 bash（Git Bash / MSYS2）
         let is_sh = s
@@ -534,12 +788,14 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -
         if is_sh && bash.is_none() {
             return format!(
                 "{} 是 .sh 脚本，需要 bash 才能启动：请安装 Git for Windows，或改用同编号的 .bat",
-                s.path.display()
+                launch_path.display()
             );
         }
         let mut cmd = crate::proc::hidden("cmd");
+        // 脚本里可以用 %LAN_HOST% 决定监听地址（局域网共享开关）
+        cmd.env("LAN_HOST", lan_host());
         if let Some(bash) = bash {
-            cmd.args(["/c", "start", "", "/min"]).arg(&bash).arg(&s.path);
+            cmd.args(["/c", "start", "", "/min"]).arg(&bash).arg(&launch_path);
             // .sh 脚本认 LLAMA / SD / WORK
             if !paths.llama.is_empty() {
                 cmd.env("LLAMA", &paths.llama);
@@ -551,7 +807,7 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -
                 cmd.env("WORK", &paths.comfy);
             }
         } else {
-            cmd.args(["/c", "start", "", "/min"]).arg(&s.path);
+            cmd.args(["/c", "start", "", "/min"]).arg(&launch_path);
             if !paths.llama.is_empty() {
                 cmd.env("LLAMA_DIR", &paths.llama);
             }
@@ -570,7 +826,8 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -
         // Linux: setsid bash 脱离进程组，stdin 重定向 null
         let mut cmd = crate::proc::hidden("setsid");
         cmd.arg("bash")
-            .arg(&s.path)
+            .env("LAN_HOST", lan_host())
+            .arg(&launch_path)
             .env("AI_IN_TERMINAL", "1")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -589,8 +846,13 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -
 
     match out {
         Ok(_) => {
+            let lan_note = if launch_path != s.path {
+                format!("，局域网端口 {}", port_override.unwrap_or("").trim())
+            } else {
+                String::new()
+            };
             if stopped.is_empty() {
-                format!("已启动 {} 号（加载中，稍后自动显示运行状态）", s.num)
+                format!("已启动 {} 号{}（加载中，稍后自动显示运行状态）", s.num, lan_note)
             } else {
                 format!("已启动 {} 号（停掉 {}，加载中）", s.num, stopped.join(","))
             }
@@ -601,7 +863,11 @@ pub fn start_script(s: &ModelScript, all: &[ModelScript], paths: &LaunchPaths) -
 
 /// 直接启动 llama 模型（不依赖脚本）：用 llama.cpp 路径 + 模型参数拼命令。
 /// `llama_bin_dir` 为含 llama-server 的目录，`model` 为模型库条目。
-pub fn start_llama_direct(llama_bin_dir: &str, model: &crate::model_store::LlamaModel) -> String {
+pub fn start_llama_direct(
+    llama_bin_dir: &str,
+    model: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> String {
     let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
     let server = std::path::Path::new(llama_bin_dir).join(exe);
 
@@ -620,11 +886,16 @@ pub fn start_llama_direct(llama_bin_dir: &str, model: &crate::model_store::Llama
         args.push("--mmproj".into());
         args.push(model.mmproj.clone());
     }
-    let port = if model.port.is_empty() { "8081" } else { &model.port };
+    // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
+    let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None if model.port.is_empty() => "8081".to_string(),
+        None => model.port.clone(),
+    };
     args.push("--port".into());
     args.push(port.to_string());
     args.push("--host".into());
-    args.push("0.0.0.0".into());
+    args.push(lan_host().to_string());
     args.push("--metrics".into());
 
     let p = &model.params;
@@ -668,7 +939,20 @@ pub fn start_llama_direct(llama_bin_dir: &str, model: &crate::model_store::Llama
         let _ = crate::proc::hidden("taskkill")
             .args(["/F", "/IM", "strata.exe"])
             .output();
-        let mut cmd = crate::proc::hidden(&server);
+        let want_port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None if model.port.is_empty() => "8081".to_string(),
+        None => model.port.clone(),
+    };
+    if port_listening(&want_port) {
+        return format!(
+            "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
+            want_port,
+            port_owner(&want_port)
+        );
+    }
+
+    let mut cmd = crate::proc::hidden(&server);
         cmd.args(&args);
         match std::fs::File::create(&log) {
             Ok(f) => {

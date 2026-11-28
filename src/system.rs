@@ -82,7 +82,7 @@ fn read_gpu_util() -> String {
 pub fn all_processes() -> String {
     // 输出 "<进程名>|<命令行>"：run_state 靠进程名精确判断引擎在不在跑，
     // 只匹配命令行会撞上「命令行里恰好提到 llama-server」的无关进程。
-    let raw = run_stdout("ps", &["-eo", "comm=,args="]);
+    let raw = run_stdout("ps", &["-eo", "pid=,comm=,args="]);
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
         let line = line.trim_start();
@@ -90,13 +90,24 @@ pub fn all_processes() -> String {
             continue;
         }
         match line.split_once(' ') {
-            Some((name, rest)) => {
-                out.push_str(name);
-                out.push('|');
-                out.push_str(rest.trim_start());
-                out.push('\n');
-            }
+            Some((pid, rest)) => match rest.trim_start().split_once(' ') {
+                Some((name, args)) => {
+                    out.push_str(pid.trim());
+                    out.push('|');
+                    out.push_str(name);
+                    out.push('|');
+                    out.push_str(args.trim_start());
+                    out.push('\n');
+                }
+                None => {
+                    out.push_str(pid.trim());
+                    out.push('|');
+                    out.push_str(rest.trim_start());
+                    out.push_str("|\n");
+                }
+            },
             None => {
+                out.push_str("|");
                 out.push_str(line);
                 out.push_str("|\n");
             }
@@ -161,7 +172,7 @@ pub fn all_processes() -> String {
             "-NonInteractive",
             "-Command",
             // 同样带上进程名："<Name>|<CommandLine>"
-            "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}' -f $_.Name, $_.CommandLine }",
+            "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.CommandLine }",
         ],
     );
     if !ps.trim().is_empty() {
@@ -576,4 +587,53 @@ fn pick_version_line(text: &str) -> Option<String> {
         }
     }
     first
+}
+
+/// 本机局域网 IPv4 地址（去掉回环和 169.254 自动地址）。
+pub fn lan_ips() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    let raw = run_stdout(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-Command",
+            "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { $_.IPAddress }",
+        ],
+    );
+    #[cfg(not(target_os = "windows"))]
+    let raw = run_stdout("hostname", &["-I"]);
+    let mut out: Vec<String> = raw
+        .split_whitespace()
+        .filter(|s| !s.is_empty() && !s.starts_with("127.") && !s.starts_with("169.254."))
+        .map(|s| s.to_string())
+        .collect();
+    out.dedup();
+    out
+}
+
+/// 让 Windows 防火墙放行一段端口（局域网共享用）。返回给用户看的提示。
+pub fn open_firewall(port_range: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let port = format!("localport={}", port_range);
+        let out = run_stdout(
+            "netsh",
+            &[
+                "advfirewall", "firewall", "add", "rule",
+                "name=ai-launcher-lan", "dir=in", "action=allow",
+                "protocol=TCP", &port, "profile=private,domain",
+            ],
+        );
+        let low = out.to_lowercase();
+        if low.contains("确定") || low.contains("ok") || low.contains("okay") || low.contains("done") {
+            format!("已放行 TCP {}（规则名 ai-launcher-lan）", port_range)
+        } else {
+            format!("放行防火墙失败（可能需要在管理员权限下运行）：{}", out.trim())
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = port_range;
+        "非 Windows 平台无需此操作，请自行检查 ufw/firewalld 规则".to_string()
+    }
 }

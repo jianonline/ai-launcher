@@ -12,6 +12,12 @@ pub struct Config {
     pub comfy_path: String,
     /// 用户指定的 Strata 引擎安装根目录（空 = 自动探测）
     pub strata_path: String,
+    /// 局域网共享：开着的话服务监听 0.0.0.0，局域网内其他设备也能连
+    pub lan_share: bool,
+    /// 局域网共享时对话类服务用的端口（默认 8090，和本机 8080 岔开）
+    pub lan_port_chat: String,
+    /// 局域网共享时绘图类服务用的端口（默认 8091，和本机 8081 岔开）
+    pub lan_port_draw: String,
 }
 
 impl Config {
@@ -36,6 +42,15 @@ impl Config {
                     sd_path: get("sd_path"),
                     comfy_path: get("comfy_path"),
                     strata_path: get("strata_path"),
+                    lan_share: v.get("lan_share").and_then(|x| x.as_bool()).unwrap_or(false),
+                    lan_port_chat: {
+                        let t = get("lan_port_chat");
+                        if t.is_empty() { "8090".to_string() } else { t }
+                    },
+                    lan_port_draw: {
+                        let t = get("lan_port_draw");
+                        if t.is_empty() { "8091".to_string() } else { t }
+                    },
                 };
             }
         }
@@ -53,6 +68,9 @@ impl Config {
             "sd_path": self.sd_path,
             "comfy_path": self.comfy_path,
             "strata_path": self.strata_path,
+            "lan_share": self.lan_share,
+            "lan_port_chat": self.lan_port_chat,
+            "lan_port_draw": self.lan_port_draw,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
     }
