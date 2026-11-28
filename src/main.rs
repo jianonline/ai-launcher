@@ -2185,24 +2185,29 @@ impl eframe::App for App {
 
 /// 一行「标签 + 输入框」，用在模型参数表里。
 fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, tuned: &str) {
-    ui.label(egui::RichText::new(label).weak());
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(190.0)
-            .hint_text(hint),
-    );
-    // 启动参数后面的小字：等于调优值 → 灰色「调优」；自己改过 → 黄色并写出调优原值
     let t = tuned.trim();
+    // 和调优值不一致 = 自己改过 → 整行变黄（标签 / 输入框文字 / 右侧原值）
+    let changed = !t.is_empty() && value.trim() != t;
+    let warn = ui.visuals().warn_fg_color;
+    let weak = ui.visuals().weak_text_color();
+
+    ui.label(egui::RichText::new(label).color(if changed { warn } else { weak }));
+
+    let mut te = egui::TextEdit::singleline(value)
+        .desired_width(190.0)
+        .hint_text(hint);
+    if changed {
+        te = te.text_color(warn);
+    }
+    ui.add(te);
+
+    // 调优后的数值直接显示出来，方便对照
     if t.is_empty() {
         ui.label("");
-    } else if value.trim() == t {
-        ui.label(egui::RichText::new("调优").weak().size(11.0));
+    } else if changed {
+        ui.label(egui::RichText::new(t).color(warn).size(12.0));
     } else {
-        ui.label(
-            egui::RichText::new(format!("调优 {}", t))
-                .color(ui.visuals().warn_fg_color)
-                .size(11.0),
-        );
+        ui.label(egui::RichText::new(t).weak().size(12.0));
     }
     ui.end_row();
 }
