@@ -28,6 +28,9 @@ pub struct Config {
     pub theme: String,
     /// 窗口是否置顶（一直浮在其他窗口上方）
     pub always_on_top: bool,
+    /// GitHub API token（可选）。填了能提高匿名调用限流上限，
+    /// 只在 strata 自带 feed 不可用、退回 GitHub API 时才用到。
+    pub github_token: String,
 }
 
 impl Config {
@@ -65,6 +68,7 @@ impl Config {
                     output_path: get("output_path"),
                     lang: get("lang"),
                     theme: get("theme"),
+                    github_token: get("github_token"),
                     always_on_top: v
                         .get("always_on_top")
                         .and_then(|x| x.as_bool())
@@ -93,6 +97,7 @@ impl Config {
             "output_path": self.output_path,
             "lang": self.lang,
             "theme": self.theme,
+            "github_token": self.github_token,
             "always_on_top": self.always_on_top,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())

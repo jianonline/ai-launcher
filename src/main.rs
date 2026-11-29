@@ -126,6 +126,8 @@ struct App {
     tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<(String, model_store::ModelParams)>>>>,
     /// Strata 最新版本查询结果（None=未查询，Some=已查询）
     strata_latest: std::sync::Arc<std::sync::Mutex<Option<system::StrataLatest>>>,
+    /// 已安装的 Strata 引擎清单（主引擎 + 各架构专用引擎），后台算一次
+    strata_engines: std::sync::Arc<std::sync::Mutex<Option<Vec<system::StrataEngine>>>>,
     /// GPU 状态也在后台线程探测：nvidia-smi 冷启动几十到几百毫秒，
     /// 每 3 秒在主线程跑一次会让界面周期性卡顿。
     status_cache: std::sync::Arc<std::sync::Mutex<SystemStatus>>,
@@ -243,6 +245,7 @@ impl App {
             model_store: ModelStore::load(),
             tune_result_handle: None,
             strata_latest: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            strata_engines: std::sync::Arc::new(std::sync::Mutex::new(None)),
             status_cache: std::sync::Arc::new(std::sync::Mutex::new(status.clone())),
             status_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             // 首次同步探测一次，避免第一帧全部显示「未运行」
@@ -1501,6 +1504,13 @@ impl App {
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("← 返回")).clicked() {
+                self.tab = Tab::Detail;
+            }
+            ui.label(egui::RichText::new(i18n::t("设置")).size(15.0).strong());
+        });
+        ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2084,13 +2094,17 @@ impl App {
         ui.add_space(12.0);
         ui.separator();
 
-        // Strata 引擎（自动探测安装位置 + 版本号）
+        // ---- Strata 引擎：按引擎分开列出 ----
+        // Strata 按模型架构分引擎：Qwen 及其他模型一套，inkling2 另一套，
+        // 版本号各自独立（本机 0.1.70 vs 0.1.71），只报一个会让人以为另一个丢了。
+        ui.separator();
         ui.label(egui::RichText::new(i18n::t("Strata 引擎")).strong());
-        ui.label(egui::RichText::new(i18n::t("自动识别已安装的 Strata 引擎和版本号")).weak());
+        ui.label(
+            egui::RichText::new(i18n::t("Strata 按模型架构分引擎，版本号各自独立，这里分开列出"))
+                .weak(),
+        );
         ui.add_space(4.0);
 
-        // 首次进设置页：后台探测一次，结果写回 strata_slot。
-        // 原来同步跑 probe_with_hint（要起子进程找 strata.exe），点进设置页会顿一下。
         self.ensure_strata_probe(ui.ctx());
         let strata_info = self
             .strata_slot
@@ -2098,26 +2112,105 @@ impl App {
             .ok()
             .and_then(|g| g.clone())
             .unwrap_or_default();
-        // 显示探测结果 + 检测最新版按钮
         let probing = self.strata_busy.load(std::sync::atomic::Ordering::SeqCst);
-        let (version_text, version_color) = if !strata_info.version.is_empty() {
-            (crate::tf!("版本 {}", strata_info.version), egui::Color32::from_rgb(80, 200, 120))
-        } else if probing {
-            ("检测中…".to_string(), egui::Color32::from_rgb(150, 150, 150))
+
+        // 首次进来：后台扫一遍引擎目录
+        if self
+            .strata_engines
+            .lock()
+            .map(|g| g.is_none())
+            .unwrap_or(false)
+        {
+            let slot = self.strata_engines.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let list = system::list_strata_engines();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(list);
+                }
+                ctx.request_repaint();
+            });
+        }
+        let engines = self
+            .strata_engines
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+
+        if engines.is_empty() {
+            let (text, color) = if probing {
+                ("检测中…".to_string(), egui::Color32::from_rgb(150, 150, 150))
+            } else {
+                (
+                    "未检测到 Strata 引擎".to_string(),
+                    egui::Color32::from_rgb(200, 160, 80),
+                )
+            };
+            ui.label(egui::RichText::new(text).color(color).strong());
         } else {
-            ("未检测到 Strata".to_string(), egui::Color32::from_rgb(200, 160, 80))
-        };
+            for e in engines.iter() {
+                ui.horizontal(|ui| {
+                    let fam_color = if e.is_primary() {
+                        egui::Color32::from_rgb(120, 170, 255)
+                    } else {
+                        egui::Color32::from_rgb(190, 150, 240)
+                    };
+                    ui.add_sized(
+                        [160.0, 18.0],
+                        egui::Label::new(
+                            egui::RichText::new(&e.family).color(fam_color).size(12.5),
+                        ),
+                    );
+                    ui.label(
+                        egui::RichText::new(&e.version)
+                            .color(egui::Color32::from_rgb(80, 200, 120))
+                            .strong(),
+                    );
+                    ui.label(egui::RichText::new(&e.variant).weak().size(11.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.monospace(
+                        egui::RichText::new(&e.path)
+                            .size(10.5)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                });
+            }
+        }
+
+        ui.add_space(6.0);
         let mut do_check_latest = false;
+        let checking = self
+            .strata_busy
+            .load(std::sync::atomic::Ordering::SeqCst);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(version_text).color(version_color).strong());
-            if ui.button(i18n::t("检测最新版")).clicked() {
+            if ui
+                .add_enabled(!checking, egui::Button::new(i18n::t("检测最新版")))
+                .clicked()
+            {
                 do_check_latest = true;
+            }
+            if checking {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new(i18n::t("查询 Strata 官方 feed…"))
+                        .weak()
+                        .size(11.5),
+                );
+            }
+            if let Some(info) = self.strata_latest.lock().ok().and_then(|g| g.clone()) {
+                ui.label(
+                    egui::RichText::new(crate::tf!("经由 {}", info.via))
+                        .weak()
+                        .size(11.0),
+                );
             }
         });
 
-        // 最新版检测结果
         if do_check_latest {
-            // 也放后台：curl 有 10s 超时，同步跑会把整个窗口冻住
+            // 走 stratum 自己的签名 feed 要起子进程，同样丢后台
             let slot = self.strata_slot.clone();
             let latest_slot = self.strata_latest.clone();
             let busy = self.strata_busy.clone();
@@ -2126,11 +2219,16 @@ impl App {
             } else {
                 Some(self.config.strata_path.clone())
             };
+            let token = if self.config.github_token.trim().is_empty() {
+                None
+            } else {
+                Some(self.config.github_token.clone())
+            };
             let ctx = ui.ctx().clone();
-            self.message = "正在检测 Strata 最新版本…".to_string();
+            busy.store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::spawn(move || {
                 let info = system::StrataInfo::probe_with_hint(hint.as_deref());
-                let latest = system::check_strata_latest();
+                let latest = system::check_strata_latest(token.as_deref(), hint.as_deref());
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(info);
                 }
@@ -2142,23 +2240,86 @@ impl App {
             });
         }
 
-        let latest_now = self.strata_latest.lock().ok().and_then(|g| g.clone());
-        if let Some(latest) = &latest_now {
+        if let Some(latest) = self.strata_latest.lock().ok().and_then(|g| g.clone()) {
+            ui.add_space(2.0);
+            let blue = egui::Color32::from_rgb(120, 170, 255);
+            let amber = egui::Color32::from_rgb(230, 180, 60);
+            let green = egui::Color32::from_rgb(80, 200, 120);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(i18n::t("最新版：")).weak());
-                ui.label(egui::RichText::new(&latest.version).color(egui::Color32::from_rgb(120, 170, 255)).strong());
-                if latest.is_newer {
-                    ui.label(egui::RichText::new(i18n::t("（有更新）")).color(egui::Color32::from_rgb(230, 180, 60)));
-                }
-                // 点击版本号跳转下载页
-                if ui
-                    .selectable_label(false, egui::RichText::new(i18n::t("前往下载页面")).color(egui::Color32::from_rgb(120, 170, 255)))
-                    .on_hover_text(i18n::t("打开 GitHub 下载页面"))
-                    .clicked()
-                {
-                    open_in_browser("https://github.com/Niko1221/Strata/releases/latest");
+                ui.add_sized(
+                    [86.0, 18.0],
+                    egui::Label::new(egui::RichText::new(i18n::t("引擎")).weak().size(12.0)),
+                );
+                ui.label(egui::RichText::new(&latest.engine_installed).strong());
+                ui.label(egui::RichText::new("→").weak());
+                if latest.engine_outdated() {
+                    ui.label(
+                        egui::RichText::new(&latest.engine_offered)
+                            .color(amber)
+                            .strong(),
+                    );
+                    ui.label(egui::RichText::new(i18n::t("（有更新）")).color(amber).size(11.0));
+                } else {
+                    ui.label(
+                        egui::RichText::new(&latest.engine_offered)
+                            .color(green)
+                            .strong(),
+                    );
+                    ui.label(egui::RichText::new(i18n::t("（已是最新）")).color(green).size(11.0));
                 }
             });
+            if !latest.control_installed.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [86.0, 18.0],
+                        egui::Label::new(egui::RichText::new("Control").weak().size(12.0)),
+                    );
+                    ui.label(egui::RichText::new(&latest.control_installed).strong());
+                    ui.label(egui::RichText::new("→").weak());
+                    if latest.control_outdated() {
+                        ui.label(
+                            egui::RichText::new(&latest.control_offered)
+                                .color(amber)
+                                .strong(),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(&latest.control_offered)
+                                .color(green)
+                                .strong(),
+                        );
+                    }
+                });
+            }
+            if !latest.app_offered.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [86.0, 18.0],
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t("桌面 App")).weak().size(12.0),
+                        ),
+                    );
+                    ui.label(egui::RichText::new(&latest.app_offered).color(blue).strong());
+                    if ui
+                        .selectable_label(
+                            false,
+                            egui::RichText::new(i18n::t("前往下载页面"))
+                                .color(blue)
+                                .size(11.5),
+                        )
+                        .clicked()
+                    {
+                        open_in_browser("https://github.com/Niko1221/Strata/releases/latest");
+                    }
+                });
+            }
+            if latest.feed_sequence > 0 {
+                ui.label(
+                    egui::RichText::new(crate::tf!("签名 feed 序号 {}", latest.feed_sequence))
+                        .weak()
+                        .size(11.0),
+                );
+            }
         }
 
         // 路径显示（用户指定的优先，否则显示探测到的）
@@ -2182,6 +2343,36 @@ impl App {
             }
             if !self.config.strata_path.is_empty() && ui.button(i18n::t("清除")).clicked() {
                 strata_clear = true;
+            }
+        });
+
+        // GitHub token：只在自带 feed 不可用、退回 GitHub API 时才用得上
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("GitHub token：")).weak());
+            ui.add_sized(
+                [300.0, 22.0],
+                egui::TextEdit::singleline(&mut self.config.github_token)
+                    .hint_text(i18n::t("可选，留空则只用 Strata 自带 feed")),
+            );
+            if ui.button(i18n::t("保存")).clicked() {
+                match self.config.save() {
+                    Ok(_) => self.message = "GitHub token 已保存".to_string(),
+                    Err(e) => self.message = crate::tf!("保存配置失败：{}", e),
+                }
+            }
+            if ui
+                .selectable_label(
+                    false,
+                    egui::RichText::new(i18n::t("怎么获取"))
+                        .color(egui::Color32::from_rgb(120, 170, 255))
+                        .size(11.5),
+                )
+                .on_hover_text(i18n::t(
+                    "GitHub → Settings → Developer settings → Personal access tokens → Generate new token，只需 public_repo 即可",
+                ))
+                .clicked()
+            {
+                open_in_browser("https://github.com/settings/tokens");
             }
         });
 
@@ -2524,6 +2715,24 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0)),
             )
             .show(ctx, |ui| {
+                // 设置入口固定在左下角：设置页越堆越多，占顶部 tab 会越来越挤
+                egui::TopBottomPanel::bottom("side_settings")
+                    .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(0.0, 6.0)))
+                    .show_inside(ui, |ui| {
+                        let mut btn = egui::Button::new(
+                            egui::RichText::new(i18n::t("设置")).size(13.0),
+                        );
+                        if self.tab == Tab::Settings {
+                            btn = btn.fill(th.accent_soft);
+                        }
+                        if ui
+                            .add_sized([ui.available_width(), 30.0], btn)
+                            .on_hover_text(i18n::t("语言、主题、路径、局域网共享都在这里"))
+                            .clicked()
+                        {
+                            self.tab = Tab::Settings;
+                        }
+                    });
                 ui.add_space(4.0);
                 // 分组过滤按钮
                 ui.horizontal(|ui| {
@@ -2879,7 +3088,6 @@ impl eframe::App for App {
                     (Tab::Tune, i18n::t("调参")),
                     (Tab::Log, i18n::t("日志/速度")),
                     (Tab::Library, i18n::t("模型库")),
-                    (Tab::Settings, i18n::t("设置")),
                     (Tab::About, i18n::t("关于")),
                 ] {
                     if tab == Tab::Tune && !tune_ok {

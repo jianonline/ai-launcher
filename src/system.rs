@@ -483,25 +483,254 @@ fn infer_strata_root(bin: &str) -> String {
 /// Strata 最新版本查询结果。
 #[derive(Clone, Debug, Default)]
 pub struct StrataLatest {
-    /// 最新版本号（如 0.2.22）
-    pub version: String,
-    /// 是否比当前已安装版本新
-    pub is_newer: bool,
+    /// feed 里给这台机器选的引擎版本（Qwen 及其他模型那套）
+    pub engine_installed: String,
+    pub engine_offered: String,
+    /// Control 组件
+    pub control_installed: String,
+    pub control_offered: String,
+    /// 桌面 App 的最新版本
+    pub app_offered: String,
+    /// 签名 feed 的序号，用来确认这次真的读到了 feed
+    pub feed_sequence: u64,
+    /// 这次走的是哪条路：`strata feed` 还是 `github api`
+    pub via: String,
 }
 
-/// 检测 Strata 最新版本：查 GitHub releases/latest API。
-/// 返回 None 表示查询失败（无网络等）。
-/// 跨平台：Windows 用 PowerShell Invoke-RestMethod，Linux 用 curl。
-pub fn check_strata_latest() -> Option<StrataLatest> {
+impl StrataLatest {
+    pub fn engine_outdated(&self) -> bool {
+        !self.engine_offered.is_empty() && self.engine_offered != self.engine_installed
+    }
+    pub fn control_outdated(&self) -> bool {
+        !self.control_offered.is_empty() && self.control_offered != self.control_installed
+    }
+}
+
+/// 一套已安装的 Strata 引擎。
+///
+/// Strata 按模型架构分引擎：Qwen 及其他模型用 `components/engine/<variant>`，
+/// inkling2 用 `components/shapes/inkling2/engine/<variant>`。
+/// 两条线的版本号经常不同（本机 0.1.70 vs 0.1.71），所以必须分开报。
+#[derive(Clone)]
+pub struct StrataEngine {
+    /// 归属：主引擎是「Qwen 及其他模型」，分架构引擎是架构名（如 "inkling2"）
+    pub family: String,
+    /// 版本号（目录名首段）
+    pub version: String,
+    /// 引擎 exe 完整路径
+    pub path: String,
+    /// 变体目录名，如 "0.1.70-windows-x86_64-cuda-cuda12"
+    pub variant: String,
+}
+
+impl StrataEngine {
+    /// 主引擎（覆盖 Qwen 及其他没有分架构专用引擎的模型）
+    pub fn is_primary(&self) -> bool {
+        self.family == "Qwen 及其他模型"
+    }
+}
+
+/// 列出本机所有已安装的 Strata 引擎：主引擎 + 每个模型架构的分引擎。
+pub fn list_strata_engines() -> Vec<StrataEngine> {
+    let mut out = Vec::new();
+    let Some(comp) = strata_components_dir() else {
+        return out;
+    };
+
+    // 主引擎：components/engine/<variant>/strata[.exe]
+    let eng_root = comp.join("engine");
+    if let Ok(rd) = std::fs::read_dir(&eng_root) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        for name in names {
+            let dir = eng_root.join(&name);
+            let exe = dir.join(if cfg!(windows) { "strata.exe" } else { "strata" });
+            if exe.is_file() {
+                out.push(StrataEngine {
+                    family: "Qwen 及其他模型".to_string(),
+                    version: version_from_dir(&name),
+                    path: exe.to_string_lossy().to_string(),
+                    variant: name,
+                });
+            }
+        }
+    }
+
+    // 分架构引擎：components/shapes/<family>/engine/<variant>/strata-<family>[.exe]
+    let shapes = comp.join("shapes");
+    if let Ok(rd) = std::fs::read_dir(&shapes) {
+        let mut fams: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        fams.sort();
+        for fam in fams {
+            let eng = shapes.join(&fam).join("engine");
+            let Ok(rd2) = std::fs::read_dir(&eng) else {
+                continue;
+            };
+            let mut variants: Vec<String> = rd2
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            variants.sort();
+            for v in variants {
+                let dir = eng.join(&v);
+                if !dir.is_dir() {
+                    continue;
+                }
+                // 先试「strata-<family>」，但目录里的名字不一定跟 family 完全一样
+                // （inkling2 的引擎叫 strata-inkling.exe），所以再扫一遍 strata* 兜底。
+                let mut found: Option<std::path::PathBuf> = None;
+                for cand in [format!("strata-{}.exe", fam), format!("strata-{}", fam)] {
+                    let p = dir.join(&cand);
+                    if p.is_file() {
+                        found = Some(p);
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    if let Ok(rd3) = std::fs::read_dir(&dir) {
+                        let mut exes: Vec<std::path::PathBuf> = rd3
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.file_name()
+                                        .map(|n| {
+                                            n.to_string_lossy()
+                                                .to_lowercase()
+                                                .starts_with("strata")
+                                        })
+                                        .unwrap_or(false)
+                            })
+                            .collect();
+                        exes.sort();
+                        found = exes.into_iter().next();
+                    }
+                }
+                if found.is_none() {
+                    let p = dir.join(if cfg!(windows) { "strata.exe" } else { "strata" });
+                    if p.is_file() {
+                        found = Some(p);
+                    }
+                }
+                if let Some(exe) = found {
+                    out.push(StrataEngine {
+                        family: fam.clone(),
+                        version: version_from_dir(&v),
+                        path: exe.to_string_lossy().to_string(),
+                        variant: v.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// 从引擎目录名（"0.1.70-windows-x86_64-cuda-cuda12"）取出版本号。
+fn version_from_dir(name: &str) -> String {
+    name.split(['-', '_']).next().unwrap_or(name).to_string()
+}
+
+/// Strata 组件目录：`%LOCALAPPDATA%\Strata\components` 或 `~/.local/share/strata/components`。
+fn strata_components_dir() -> Option<std::path::PathBuf> {
+    if let Ok(v) = std::env::var("STRATA_COMPONENTS_DIR") {
+        let p = std::path::PathBuf::from(v);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        let p = std::path::PathBuf::from(la).join("Strata").join("components");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = std::path::PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("strata")
+            .join("components");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 检测 Strata 最新版本。
+///
+/// 主路径是问 strata 自己的签名 feed（`strata update --check --output json`）：
+/// 免 API key、不受匿名调用限流影响，而且报的正是「这台机器该装什么」。
+/// 只有 strata 不在时才退回 GitHub API（可传 token 提高限额）。
+pub fn check_strata_latest(token: Option<&str>, hint: Option<&str>) -> Option<StrataLatest> {
+    check_strata_latest_feed(hint).or_else(|| check_strata_latest_github(token))
+}
+
+/// 走 strata 自带的签名 feed。返回 None 表示 strata 不可用或输出不是预期 JSON。
+fn check_strata_latest_feed(hint: Option<&str>) -> Option<StrataLatest> {
+    let info = StrataInfo::probe_with_hint(hint);
+    if info.bin.is_empty() {
+        return None;
+    }
+    let out = run_strata_cmd(&info.bin, &["update", "--check", "--output", "json"]);
+    if !out.contains("\"schema_version\"") || !out.contains("\"offered\"") {
+        return None;
+    }
+
+    let engine_installed = json_path_str(&out, &["\"engine\"", "\"installed\"", "\"version\""])
+        .unwrap_or_default();
+    let engine_offered =
+        json_path_str(&out, &["\"engine\"", "\"offered\"", "\"version\""]).unwrap_or_default();
+    let control_installed =
+        json_path_str(&out, &["\"control\"", "\"installed\""]).unwrap_or_default();
+    let control_offered = json_path_str(&out, &["\"control\"", "\"offered\""]).unwrap_or_default();
+    let app_offered = json_path_str(&out, &["\"app\"", "\"offered\""]).unwrap_or_default();
+    let feed_sequence = json_path_num(&out, "\"sequence\"").unwrap_or(0);
+
+    if engine_offered.is_empty() && app_offered.is_empty() {
+        return None;
+    }
+
+    Some(StrataLatest {
+        engine_installed,
+        engine_offered,
+        control_installed,
+        control_offered,
+        app_offered,
+        feed_sequence,
+        via: "strata feed".to_string(),
+    })
+}
+
+/// 备用：GitHub releases/latest API。匿名调用有 60 次/小时的限流，
+/// 撞上了就什么都拿不到——这正是之前「检测最新版一直没动静」的原因。
+fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
     let url = "https://api.github.com/repos/Niko1221/Strata/releases/latest";
 
     #[cfg(target_os = "windows")]
     let body = {
-        // Windows 用 PowerShell 的 Invoke-RestMethod（系统自带，无依赖）
-        let ps = format!(
-            "try {{ (Invoke-RestMethod -Uri '{}' -TimeoutSec 10) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
-            url
-        );
+        let tok = token.unwrap_or("").trim();
+        let ps = if tok.is_empty() {
+            format!(
+                "try {{ (Invoke-RestMethod -Uri '{}' -Headers @{{'User-Agent'='ai-launcher'}} -TimeoutSec 12) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
+                url
+            )
+        } else {
+            format!(
+                "try {{ (Invoke-RestMethod -Uri '{}' -Headers @{{'User-Agent'='ai-launcher';'Authorization'='Bearer {}'}} -TimeoutSec 12) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
+                url, tok
+            )
+        };
         let out = crate::proc::hidden("powershell")
             .args(["-NoProfile", "-Command", &ps])
             .output()
@@ -514,22 +743,64 @@ pub fn check_strata_latest() -> Option<StrataLatest> {
 
     #[cfg(not(target_os = "windows"))]
     let body = {
-        let out = crate::proc::hidden("curl")
-            .args(["-sL", "--max-time", "10", url])
-            .output()
-            .ok()?;
+        let mut c = crate::proc::hidden("curl");
+        c.args(["-sL", "--max-time", "12", "-H", "User-Agent: ai-launcher"]);
+        if let Some(t) = token {
+            if !t.trim().is_empty() {
+                c.args(["-H", &format!("Authorization: Bearer {}", t.trim())]);
+            }
+        }
+        let out = c.arg(url).output().ok()?;
         String::from_utf8_lossy(&out.stdout).to_string()
     };
 
-    // 解析 tag_name（如 "v0.2.22"）
     let tag = extract_json_string(&body, "tag_name")?;
     let version = tag.trim_start_matches('v').to_string();
+    Some(StrataLatest {
+        app_offered: version,
+        via: "github api".to_string(),
+        ..Default::default()
+    })
+}
 
-    // 对比当前版本
-    let cur = StrataInfo::probe().version;
-    let is_newer = !cur.is_empty() && version != cur;
+/// 按 anchors 顺序（每个都带引号）在 JSON 里逐层定位，取最后一层 key 后面的字符串值。
+fn json_path_str(json: &str, anchors: &[&str]) -> Option<String> {
+    let mut from = 0usize;
+    let mut pos;
+    for (i, needle) in anchors.iter().enumerate() {
+        let rel = json[from..].find(needle)?;
+        pos = from + rel;
+        from = pos + needle.len();
+        if i + 1 == anchors.len() {
+            return str_field_at(json, pos);
+        }
+    }
+    None
+}
 
-    Some(StrataLatest { version, is_newer })
+/// `pos` 指向 `"key"` 的位置，返回后面 `:` 之后的第一个字符串值。
+fn str_field_at(json: &str, pos: usize) -> Option<String> {
+    let after = &json[pos..];
+    let colon = after.find(':')?;
+    let rest = after[colon + 1..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let body = &rest[1..];
+    let end = body.find('"')?;
+    Some(body[..end].to_string())
+}
+
+/// 取某个 key 后面的第一个整数（feed 序号用）。
+fn json_path_num(json: &str, needle: &str) -> Option<u64> {
+    let pos = json.find(needle)?;
+    let after = &json[pos..];
+    let colon = after.find(':')?;
+    let rest = after[colon + 1..].trim_start();
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
 
 /// 从 JSON 文本里提取某个字符串字段的值（极简解析，够用即可）。
@@ -571,6 +842,33 @@ mod tests {
         let bin = "/home/x/.local/share/strata/terminal/current/bin/strata";
         let root = infer_strata_root(bin);
         assert_eq!(root, "/home/x/.local/share/strata");
+    }
+
+    #[test]
+    fn test_json_path_and_version_from_dir() {
+        // 目录名 -> 版本号
+        assert_eq!(version_from_dir("0.1.70-windows-x86_64-cuda-cuda12"), "0.1.70");
+        assert_eq!(version_from_dir("0.1.71-windows-x86_64-cuda-cuda13"), "0.1.71");
+
+        // 模拟 `strata update --check --output json` 的关键片段
+        let json = r#"{"schema_version":1,"ok":true,"feed":{"sequence":139,"channel":"stable"},"engine":{"installed":{"version":"0.1.70","platform":"windows-x86_64"},"offered":{"version":"0.1.70"},"reasons":[]},"control":{"installed":"0.1.70","offered":"0.1.70","status":"current"},"app":{"installed":null,"offered":"0.2.23","status":"unknown-installed"}}"#;
+        assert_eq!(
+            json_path_str(json, &["\"engine\"", "\"installed\"", "\"version\""]).as_deref(),
+            Some("0.1.70")
+        );
+        assert_eq!(
+            json_path_str(json, &["\"engine\"", "\"offered\"", "\"version\""]).as_deref(),
+            Some("0.1.70")
+        );
+        assert_eq!(
+            json_path_str(json, &["\"control\"", "\"installed\""]).as_deref(),
+            Some("0.1.70")
+        );
+        assert_eq!(
+            json_path_str(json, &["\"app\"", "\"offered\""]).as_deref(),
+            Some("0.2.23")
+        );
+        assert_eq!(json_path_num(json, "\"sequence\""), Some(139));
     }
 
     #[test]
