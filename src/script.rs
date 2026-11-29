@@ -1576,6 +1576,10 @@ pub fn start_script(
     };
 
     #[allow(unused_variables)]
+    #[allow(unused_mut)]
+    let mut log_err: Option<String> = None;
+
+    #[allow(unused_variables)]
     #[cfg(target_os = "windows")]
     let out = {
         // Windows: .bat 用 cmd start 直接跑；.sh 需要 bash（Git Bash / MSYS2）
@@ -1639,7 +1643,8 @@ pub fn start_script(
                 }
                 cmd.stderr(std::process::Stdio::from(f));
             }
-            Err(_) => {
+            Err(e) => {
+                log_err = Some(e.to_string());
                 cmd.stdout(std::process::Stdio::null());
                 cmd.stderr(std::process::Stdio::null());
             }
@@ -1675,7 +1680,20 @@ pub fn start_script(
     };
 
     match out {
-        Ok(_) => {
+        Ok(mut child) => {
+            // 起完等一小会儿：脚本里 cd / %WRAP% 失败会在毫秒级退出。
+            // 这时若照报「已启动」就是在骗人，把退出码直接说出来。
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            if let Ok(Some(st)) = child.try_wait() {
+                return crate::tf!(
+                    "启动后立刻退出（退出码 {}），脚本没跑起来{}",
+                    st.code().unwrap_or(-1),
+                    match &log_err {
+                        Some(e) => crate::tf!("；日志文件也打不开：{}", e),
+                        None => String::new(),
+                    }
+                );
+            }
             let want = port_override
                 .map(|p| p.trim())
                 .filter(|p| !p.is_empty())
