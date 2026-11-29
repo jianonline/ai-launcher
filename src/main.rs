@@ -1438,6 +1438,20 @@ impl App {
 
     /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
     fn log_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+        // 顶部固定一行：清空按钮 + 日志文件位置（日志每次启动已截断，这里留着手动清）
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("清空日志")).clicked() {
+                if script::clear_log(s) {
+                    self.log_cache.clear();
+                    self.message = i18n::t("日志已清空").to_string();
+                } else {
+                    self.message = i18n::t("日志被占用，等模型停稳再清").to_string();
+                }
+            }
+            ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
+            ui.monospace(egui::RichText::new(s.log_path().display().to_string()).size(10.0));
+        });
+        ui.separator();
         if s.running || s.loading {
             // 从日志提取速度
             let (prompt, eval) = script::extract_speed(&self.log_cache);
@@ -3994,6 +4008,14 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         if ui.button(i18n::t("刷新日志")).clicked() {
                             self.log_cache = script::read_model_log_tail(&m, 200);
+                        }
+                        if ui.button(i18n::t("清空日志")).clicked() {
+                            if script::clear_model_log(&m) {
+                                self.log_cache.clear();
+                                self.message = i18n::t("日志已清空").to_string();
+                            } else {
+                                self.message = i18n::t("日志被占用，等模型停稳再清").to_string();
+                            }
                         }
                         ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
                         ui.monospace(script::model_log_path_display(&m));

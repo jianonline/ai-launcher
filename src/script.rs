@@ -1571,6 +1571,16 @@ pub fn start_script(
     // 保证设置里改了路径之后，所有脚本立刻跟着走。
     let _ = write_path_env_files(paths);
 
+    // 每次启动从空日志开始：先截断上一次的追加内容，日志页就只会显示这一次。
+    // 截断失败（文件还被旧进程占着之类）不拦启动，继续追加即可。
+    {
+        let logf = s.log_path();
+        if let Some(d) = logf.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::File::create(&logf);
+    }
+
     // 局域网共享 / ComfyUI 调参都是「不碰原脚本，生成一份副本再跑」：
     // 共享时改端口，调参时把 @comfy_args 追加到启动行。
     let mut extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
@@ -2231,6 +2241,11 @@ pub fn read_model_log_tail(model: &crate::model_store::LlamaModel, lines: usize)
     read_tail_lines(&model_log_path(model), lines)
 }
 
+/// 清空模型库模型的日志文件（模型页「清空日志」按钮）。
+pub fn clear_model_log(model: &crate::model_store::LlamaModel) -> bool {
+    std::fs::File::create(model_log_path(model)).is_ok()
+}
+
 /// 停止脚本（按平台）。
 pub fn stop_script(s: &ModelScript) -> String {
     #[cfg(target_os = "windows")]
@@ -2370,6 +2385,12 @@ fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
 
 pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
     read_tail_lines(&s.log_path(), lines)
+}
+
+/// 清空某个脚本的日志文件（详情页「清空日志」按钮）。
+/// 文件被运行中的进程占着时返回 false，界面提示一下即可。
+pub fn clear_log(s: &ModelScript) -> bool {
+    std::fs::File::create(s.log_path()).is_ok()
 }
 
 /// 从日志里提取速度信息（预填/解码速度，llama.cpp 的 print_timing 行）。
