@@ -1,8 +1,11 @@
 [package]
 name = "ai-launcher"
-version = "1.0.11"
+version = "1.0.12"
 edition = "2021"
 description = "本地模型启动器（Rust 版）- 扫描 scripts/ 目录的模型脚本，点一下切换模型"
+
+[build-dependencies]
+winres = "0.1"
 
 [dependencies]
 eframe = "0.29"

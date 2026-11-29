@@ -31,11 +31,21 @@ fn main() -> eframe::Result {
         Some(l) => l,
         None => i18n::detect(),
     });
+/// 窗口/任务栏图标：assets/icon64.rgba（64x64 原始 RGBA，零依赖解码）
+fn app_icon() -> egui::IconData {
+    egui::IconData {
+        rgba: include_bytes!("../assets/icon64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    }
+}
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 780.0])
             .with_min_inner_size([860.0, 620.0])
-            .with_title(i18n::t("模型启动器")),
+            .with_title(i18n::t("模型启动器"))
+            .with_icon(app_icon()),
         vsync,
         ..Default::default()
     };
