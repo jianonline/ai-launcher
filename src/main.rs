@@ -2190,39 +2190,46 @@ impl App {
             ui.label(egui::RichText::new(text).color(color).size(FONT_BODY));
         } else {
             for e in engines.iter() {
-                let fam_color = if e.is_primary() {
-                    egui::Color32::from_rgb(120, 170, 255)
-                } else {
-                    egui::Color32::from_rgb(190, 150, 240)
-                };
+                // 架构名统一同色同字号，主/次引擎只靠「默认引擎」徽标区分
+                let fam_color = egui::Color32::from_rgb(139, 157, 255);
+                // 第一行：架构名独占一行。中文与数字拆到不同行，避免同字号下
+                // 中文 fallback 字形比拉丁数字显得更大的视觉错位。
                 ui.horizontal(|ui| {
-                    // 归属名：固定宽度列，所有引擎左对齐
-                    ui.add_sized(
-                        [168.0, 18.0],
-                        egui::Label::new(
-                            egui::RichText::new(&e.family)
-                                .color(fam_color)
-                                .size(FONT_BODY),
-                        ),
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new(&e.family)
+                            .color(fam_color)
+                            .strong()
+                            .size(FONT_TITLE_S),
                     );
-                    // 版本号：与归属名同字号，只靠颜色和粗体区分
+                });
+                // 第二行：版本 + 变体目录名，同一行同一字号（都是拉丁字符）
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
                     ui.label(
                         egui::RichText::new(&e.version)
                             .color(egui::Color32::from_rgb(80, 200, 120))
-                            .strong()
                             .size(FONT_BODY),
                     );
-                    // 变体目录名：辅助信息，小一号
-                    ui.label(egui::RichText::new(&e.variant).weak().size(FONT_HINT));
+                    ui.label(egui::RichText::new(&e.variant).weak().size(FONT_BODY));
+                    if e.is_primary() {
+                        ui.label(
+                            egui::RichText::new(i18n::t("默认引擎"))
+                                .weak()
+                                .size(FONT_HINT),
+                        );
+                    }
                 });
+                // 第三行：路径
                 ui.horizontal(|ui| {
-                    ui.add_space(12.0);
+                    ui.add_space(22.0);
                     ui.monospace(
                         egui::RichText::new(&e.path)
                             .size(FONT_PATH)
                             .color(ui.visuals().weak_text_color()),
                     );
                 });
+                ui.add_space(5.0);
             }
             // 给后续下载的引擎留位置：说明目录规则
             ui.horizontal(|ui| {

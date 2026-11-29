@@ -146,6 +146,8 @@ static EN: &[(&str, &str)] = &[
     ("ComfyUI 生成的图片放这里；留空 = 用 ComfyUI 自带的 output", "Where ComfyUI saves images; empty = ComfyUI's built-in output folder"),
     ("ComfyUI 界面", "ComfyUI UI"),
     ("Strata 引擎", "Strata engine"),
+    ("已安装引擎", "Installed engines"),
+    ("默认引擎", "default"),
     ("VAE 精度", "VAE precision"),
     ("llama · 端口 {}", "llama · port {}"),
     ("{} / {:.1} GB 显存 / 驱动 {}", "{} / {:.1} GB VRAM / driver {}"),
