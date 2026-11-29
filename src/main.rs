@@ -221,6 +221,13 @@ impl App {
         );
         // 老版本把脚本平铺在 scripts/ 根目录，这里按 @kind 挪进 llama/strata/comfyui/sd（幂等）
         script::migrate_flat_scripts();
+        // 刷新 scripts\llama-path.bat 等「路径单一来源」文件：脚本靠 call 它们取版本号
+        let _ = script::write_path_env_files(&script::LaunchPaths {
+            llama: cfg0.llama_path.clone(),
+            sd: cfg0.sd_path.clone(),
+            comfy: cfg0.comfy_path.clone(),
+            comfy_pure: cfg0.comfy_pure,
+        });
         let mut scripts = script::scan_scripts();
         // 指定过 ComfyUI 目录却还没有出图脚本时，自动补一个
         if !cfg0.comfy_path.is_empty() {

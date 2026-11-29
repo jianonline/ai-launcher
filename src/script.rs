@@ -1534,6 +1534,10 @@ pub fn start_script(
         );
     }
 
+    // 脚本里不再写死 llama.cpp 版本，统一 call scripts\llama-path.bat —— 每次启动刷新一次，
+    // 保证设置里改了路径之后，所有脚本立刻跟着走。
+    let _ = write_path_env_files(paths);
+
     // 局域网共享 / ComfyUI 调参都是「不碰原脚本，生成一份副本再跑」：
     // 共享时改端口，调参时把 @comfy_args 追加到启动行。
     let mut extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
@@ -3291,6 +3295,34 @@ pub fn llama_dir_resolved(configured: &str) -> String {
         return c.to_string();
     }
     llama_current_pointer().unwrap_or_default()
+}
+
+/// 把「版本路径」写成脚本可以 `call` 的单一来源文件。
+///
+/// 动机：llama.cpp 每升级一次，几十个脚本里写死的 `set "LLAMA_DIR=D:\llama\llama-bxxxxx-..."`
+/// 就全部过期，挨个改不现实。改成脚本统一 `call "%~dp0..\llama-path.bat"` 之后，
+/// 升级只要改 scripts\llama-path.bat 里那一行。
+///
+/// strata-path.bat **不在这里生成**：strata 的安装位置由主人自己维护，程序不覆盖它。
+pub fn write_path_env_files(paths: &LaunchPaths) -> std::io::Result<()> {
+    let dir = scripts_dir();
+    std::fs::create_dir_all(&dir)?;
+    let llama = llama_dir_resolved(&paths.llama);
+    let items = [
+        ("llama-path.bat", "LLAMA_DIR", llama),
+        ("comfy-path.bat", "WORK_DIR", paths.comfy.clone()),
+        ("sd-path.bat", "SD_DIR", paths.sd.clone()),
+    ];
+    for (name, var, val) in items {
+        let mut body = String::with_capacity(200);
+        body.push_str("@echo off\r\n");
+        body.push_str(&format!(
+            "rem 全启动器 {var} 的唯一来源：升级／搬家只改这一行，所有脚本自动跟随\r\n"
+        ));
+        body.push_str(&format!("set \"{var}={val}\"\r\n"));
+        std::fs::write(dir.join(name), body)?;
+    }
+    Ok(())
 }
 
 pub fn llama_version(llama_dir: &str) -> String {
