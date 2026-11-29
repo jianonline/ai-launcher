@@ -1490,9 +1490,19 @@ fn make_port_override_script(
     let wrap = dir.join(format!("_run-{}", name));
     #[cfg(target_os = "windows")]
     let body = format!(
-        "@echo off\r\nchcp 65001 >nul\r\ncall \"{}\" >> \"{}\" 2>&1\r\n",
-        work.display(),
-        logf.display()
+        "@echo off\r\n\
+         chcp 65001 >nul\r\n\
+         rem 上一次起的 llama-server 还活着时，它的 stdout 就直连这个日志文件，\r\n\
+         rem 句柄没释放，这里再 >> 打开会直接报 Access is denied，模型根本起不来。\r\n\
+         rem 所以先探测一次日志能不能写：锁着就退回到「不落日志」模式，启动优先。\r\n\
+         (>>\"{log}\" echo.) 2>nul\r\n\
+         if errorlevel 1 goto NOLOG\r\n\
+         call \"{work}\" >> \"{log}\" 2>&1\r\n\
+         goto :eof\r\n\
+         :NOLOG\r\n\
+         call \"{work}\"\r\n",
+        log = logf.display(),
+        work = work.display()
     );
     // 副本的 shebang 不一定在第一行（元数据注释在它前面），用 bash 显式解释最稳
     #[cfg(not(target_os = "windows"))]
