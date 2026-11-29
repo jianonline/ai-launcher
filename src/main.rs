@@ -4511,9 +4511,9 @@ mod ps_tests {
     #[test]
     fn test_ps_pick_chinese_path() {
         let ps = r#"
-[IO.File]::WriteAllText('@@OUT@@', 'C:\Users\HERMIT\传输\测试 01.bat', (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText('@@OUT@@', 'C:\Users\Test\传输\测试 01.bat', (New-Object System.Text.UTF8Encoding($false)))
 "#;
         let got = ps_pick(ps);
-        assert_eq!(got.as_deref(), Some(r"C:\Users\HERMIT\传输\测试 01.bat"));
+        assert_eq!(got.as_deref(), Some(r"C:\Users\Test\传输\测试 01.bat"));
     }
 }

@@ -262,7 +262,7 @@ fn reg_value_line(line: &str, name: &str) -> Option<String> {
 
 /// 从注册表的卸载信息里读 strata 的安装目录。
 /// `HKCU\...\Uninstall\Strata` 里 InstallLocation 就是真身（实测
-/// `"C:\Users\HERMIT\AppData\Local\Programs\Strata"`），这比猜目录名靠谱得多。
+/// `"C:\Users\you\AppData\Local\Programs\Strata"`），这比猜目录名靠谱得多。
 #[cfg(target_os = "windows")]
 fn strata_install_from_registry() -> Option<String> {
     const KEY: &str =
