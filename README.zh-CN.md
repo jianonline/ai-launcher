@@ -101,10 +101,79 @@ cargo build --release --target x86_64-pc-windows-gnu
 ## 说明
 
 - Windows `.bat` 脚本约定：`set "LLAMA_DIR=..."`、`set "MODEL=..."`、`set "PORT=..."`；脚本里可以没有元数据头，编号和名字会从文件名提取、端口从 `set "PORT="` 兜底解析
-- 元数据头：`@num` / `@name` / `@kind` / `@port` / `@note`，`.sh` 用 `# @...`，`.bat` 用 `rem @...`（也认 `REM ` / `::`）
+- 元数据头：`@num` / `@name` / `@kind` / `@port` / `@note` / `@workflow` / `@comfy_args`，`.sh` 用 `# @...`，`.bat` 用 `rem @...`（也认 `REM ` / `::`）——完整表格见下面「能导入什么」「程序会回写哪些元数据」两节
 - `@kind` 取值：`llama`、`strata`、`sd`（别名 `comfyui`）、`diffusers`，缺省按 `llama` 处理
 - Windows 的 `.bat` **必须 CRLF 换行**，LF 会被 cmd 按块撕行
 - 日志在 `$HOME/.cache/ai-launcher/<名字>.log`（Windows 为 `%LOCALAPPDATA%`），模型库直启的日志在 `$HOME/ai-launcher/saya-launcher/`
+
+### 能导入什么
+
+- **文件类型**：Windows 放 `.bat`，Linux 放 `.sh`；扩展名决定用哪个 shell 跑
+- **放哪里**：`scripts/` 根目录，或 `scripts/llama/`、`scripts/strata/`、`scripts/comfyui/`、`scripts/sd/` 四个子目录。子目录名**不影响**分组，分组只认 `@kind`
+- **怎么导入**：详情页「导入脚本」是单文件选择器，直接复制进 `scripts/`，**不检查编号冲突**——批量导入请自己先排好号，否则两个脚本抢同一个编号时列表只会显示其中一个
+- **编号**：取文件名**前两位数字**（`41-对话-xxx.bat` → `41`），没有数字则按 0 处理；`@num` 能覆盖文件名
+- **名字**：取 `@name`，否则用文件名去掉前缀编号
+- **端口**：取 `@port`，否则解析脚本里的 `set "PORT=..."`；勾了局域网共享后**一律被覆盖**（对话类 8090、绘图类 8091）
+- **模型文件**：脚本里出现 `.gguf` 路径的行会被收集到详情页的「模型文件」
+
+### 元数据头
+
+写在文件最前面，`.bat` 用 `rem @...`（也认 `REM `、`::`），`.sh` 用 `# @...`。全部可选：
+
+| 键 | 作用 | 示例 |
+|---|---|---|
+| `@num` | 覆盖编号 | `rem @num 41` |
+| `@name` | 显示名 | `rem @name 对话-Qwen35-9B-Defiant` |
+| `@kind` | 分组与引擎 | `rem @kind llama` / `strata` / `comfyui` / `sd` |
+| `@port` | 端口 | `rem @port 8081` |
+| `@note` | 备注 | `rem @note 本地测试条目` |
+| `@workflow` | 启动后直接打开该 ComfyUI 工作流 | `rem @workflow 17-文生图.json` |
+| `@comfy_args` | ComfyUI / SD 的额外参数 | `rem @comfy_args --lowvram --fp16-vae` |
+
+### 程序会回写哪些元数据
+
+界面上的改动会写回脚本本身，所以你手写的注释和命令不会被冲掉（只改对应那一行）：
+
+| 你在界面上做什么 | 写到脚本里的什么 |
+|---|---|
+| 双击改名 / 详情页改名 | `@name` |
+| 改备注 | `@note` |
+| 重新编号 | `@num` |
+| ComfyUI / SD 调参页保存 | `@comfy_args`（追加到 `main.py` 那一行） |
+| 「创建工作流启动项」 | 复制一份脚本 + `@workflow` |
+| llama 调参页「保存并应用」 | **直接改写启动行里的 `-c` / `-ngl` / `-fa` / `-t` / `-b` / `-np`**，不写元数据 |
+
+### 额外参数存在哪
+
+三类对象的额外参数位置不同，别找错地方：
+
+| 对象 | 存在哪 | 生效方式 |
+|---|---|---|
+| llama 脚本 | `.bat` 里 `llama-server` 那一行的命令行 | 下一次启动 |
+| ComfyUI / SD 脚本 | 脚本里的 `rem @comfy_args ...` | 启动时追加到 `main.py` 行尾；原脚本不改，跑的是 `scripts/.lan/` 下的副本 |
+| 模型库直启 | `models.json` 里的 `params.extra` | 生成启动命令时拼进去 |
+
+### 路径单一来源：`scripts\*-path.bat`
+
+以前每个脚本都写死 `set "LLAMA_DIR=D:\llama\llama-b12833-..."`，升级 llama.cpp 就得改几十个文件。现在改成：
+
+```bat
+call "%~dp0..\llama-path.bat"
+```
+
+`scripts\` 下有这么几个由程序维护的「路径文件」，**升级 / 搬家只改对应那一行，所有脚本立刻跟随**：
+
+| 文件 | 提供的变量 | 谁维护 |
+|---|---|---|
+| `llama-path.bat` | `LLAMA_DIR` | 程序（每次启动按设置里的路径重写） |
+| `comfy-path.bat` | `WORK_DIR` | 程序 |
+| `sd-path.bat` | `SD_DIR` | 程序 |
+| `strata-path.bat` | `STRATA_ROOT`、`STRATA` | **你自己**（程序不覆盖它，因为 Strata 装在哪由你决定） |
+
+- 程序在**每次启动脚本前**和**程序启动时**各刷新一次前面三个文件，所以设置页改了路径不用手动同步
+- `strata-path.bat` 里默认是 `%LOCALAPPDATA%\Programs\Strata`，装到别处就改这一行
+- 想让新旧脚本都能跑：脚本里写 `call "%~dp0..\llama-path.bat"` 后直接用 `%LLAMA_DIR%\llama-server.exe`，不要再自己 `set`
+- 路径写错时脚本会立刻报「系统找不到指定的路径」，不会悄悄用旧版本
 
 ## 局域网共享
 

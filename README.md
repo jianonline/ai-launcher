@@ -101,10 +101,79 @@ cargo build --release --target x86_64-pc-windows-gnu
 ## Script conventions
 
 - Windows `.bat` convention: `set "LLAMA_DIR=..."`, `set "MODEL=..."`, `set "PORT=..."`. Metadata headers are optional — the number and name are derived from the filename and the port falls back to parsing `set "PORT="`
-- Metadata headers: `@num` / `@name` / `@kind` / `@port` / `@note`, written as `# @...` in `.sh` and `rem @...` in `.bat` (`REM ` and `::` are also accepted)
+- Metadata headers: `@num` / `@name` / `@kind` / `@port` / `@note` / `@workflow` / `@comfy_args` — the full tables for "what you can import" and "what the launcher writes back" are below
 - `@kind` values: `llama`, `strata`, `sd` (alias `comfyui`), `diffusers`; anything else is treated as `llama`
 - Windows `.bat` files **must use CRLF** line endings; LF makes cmd split lines mid-token
 - Logs live in `$HOME/.cache/ai-launcher/<name>.log` (`%LOCALAPPDATA%` on Windows); models launched from the library log to `$HOME/ai-launcher/saya-launcher/`
+
+### What can be imported
+
+- **File types**: `.bat` on Windows, `.sh` on Linux; the extension picks the shell
+- **Where**: `scripts/` root or the `scripts/llama/`, `scripts/strata/`, `scripts/comfyui/`, `scripts/sd/` subdirectories. The subdirectory name does **not** decide the group — only `@kind` does
+- **How**: "Import script" in the detail page is a single-file picker that copies the file into `scripts/` and **does not check for number collisions**. Import in batches only after assigning numbers yourself, or two scripts fighting over one number will show up as one entry
+- **Number**: the **first two digits** of the filename (`41-chat-xxx.bat` → `41`), 0 if there are none; `@num` overrides it
+- **Name**: `@name`, else the filename minus the numeric prefix
+- **Port**: `@port`, else `set "PORT=..."` from the script; with LAN sharing on it is **always overridden** (chat 8090, image 8091)
+- **Model files**: any line containing a `.gguf` path is collected into the detail page's "Model files" list
+
+### Metadata headers
+
+Written at the top of the file — `rem @...` in `.bat` (`REM ` and `::` accepted too), `# @...` in `.sh`. All optional:
+
+| Key | Purpose | Example |
+|---|---|---|
+| `@num` | Override the number | `rem @num 41` |
+| `@name` | Display name | `rem @name chat-Qwen35-9B-Defiant` |
+| `@kind` | Group and engine | `rem @kind llama` / `strata` / `comfyui` / `sd` |
+| `@port` | Port | `rem @port 8081` |
+| `@note` | Note | `rem @note local test entry` |
+| `@workflow` | Open this ComfyUI workflow on start | `rem @workflow 17-txt2img.json` |
+| `@comfy_args` | Extra ComfyUI / SD flags | `rem @comfy_args --lowvram --fp16-vae` |
+
+### What the launcher writes back
+
+UI edits are saved into the script itself, so your own comments and commands survive — only the relevant line changes:
+
+| You do this | Written into the script |
+|---|---|
+| Rename (double-click or detail page) | `@name` |
+| Edit the note | `@note` |
+| Renumber | `@num` |
+| Save the ComfyUI / SD tuning page | `@comfy_args` (appended to the `main.py` line) |
+| "Create launcher" for a workflow | a copy of the script plus `@workflow` |
+| "Save and apply" on the llama tuning page | **rewrites `-c` / `-ngl` / `-fa` / `-t` / `-b` / `-np` on the launch line**, no metadata |
+
+### Where extra arguments live
+
+Three different places — do not look in the wrong one:
+
+| Target | Stored in | Takes effect |
+|---|---|---|
+| llama script | the `llama-server` command line inside the `.bat` | next start |
+| ComfyUI / SD script | `rem @comfy_args ...` in the script | appended to the `main.py` line at launch; the original is never modified — the copy under `scripts/.lan/` runs |
+| Library model | `params.extra` in `models.json` | spliced into the generated launch command |
+
+### Single source of truth for paths: `scripts\*-path.bat`
+
+Scripts used to hardcode `set "LLAMA_DIR=D:\llama\llama-b12833-..."`, so upgrading llama.cpp meant editing dozens of files. Now they just do:
+
+```bat
+call "%~dp0..\llama-path.bat"
+```
+
+The program maintains these path files under `scripts\` — **change one line and every script follows**:
+
+| File | Provides | Maintained by |
+|---|---|---|
+| `llama-path.bat` | `LLAMA_DIR` | the program (rewritten on every start from the configured path) |
+| `comfy-path.bat` | `WORK_DIR` | the program |
+| `sd-path.bat` | `SD_DIR` | the program |
+| `strata-path.bat` | `STRATA_ROOT`, `STRATA` | **you** (never overwritten — you decide where Strata is installed) |
+
+- The program refreshes the first three **before every script launch** and **at program start**, so changing the path in Settings needs no manual sync
+- `strata-path.bat` defaults to `%LOCALAPPDATA%\Programs\Strata`; edit that one line if yours lives elsewhere
+- In a script, `call` the path file and then use `%LLAMA_DIR%\llama-server.exe` — do not `set` it yourself
+- A wrong path fails loudly with "The system cannot find the path specified" instead of silently using an old build
 
 ## LAN sharing
 
