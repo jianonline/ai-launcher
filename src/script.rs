@@ -118,33 +118,117 @@ impl ModelScript {
 }
 
 /// 扫描 scripts 目录，解析所有模型脚本。
+/// 脚本按引擎分类存放的子目录名。
+pub fn kind_dir(kind: ScriptKind) -> &'static str {
+    match kind {
+        ScriptKind::Llama => "llama",
+        ScriptKind::Strata => "strata",
+        ScriptKind::Sd => "comfyui",
+        ScriptKind::Diffusers => "sd",
+    }
+}
+
+/// 全部脚本子目录（顺序固定，扫描和迁移都用它）。
+pub fn kind_dirs() -> [&'static str; 4] {
+    ["llama", "strata", "comfyui", "sd"]
+}
+
+/// 把 scripts/ 根目录下平铺的脚本，按 @kind 挪进对应子目录。
+///
+/// 幂等：根目录没有脚本就什么都不做。返回挪动的个数。
+/// 只在启动时调一次——之后新导入的脚本直接落到子目录，不会再堆在根上。
+pub fn migrate_flat_scripts() -> usize {
+    let dir = scripts_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let mut moved = 0;
+    for e in entries.filter_map(|x| x.ok()) {
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        // 两个平台的扩展名都认：Windows 上也要把遗留的 .sh 一起归位，
+        // 否则 scripts/ 根目录永远躺着几十个用不上的文件
+        let is_script = path
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| ["bat", "sh"].iter().any(|s| s.eq_ignore_ascii_case(x)))
+            .unwrap_or(false);
+        if !is_script {
+            continue;
+        }
+        // 文件名不以两位数字开头的（README 之类）不动
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        let num: String = name.chars().take(2).collect();
+        if num.len() != 2 || !num.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let kind = parse_meta(&content, "@kind")
+            .as_deref()
+            .map(ScriptKind::from_str)
+            .unwrap_or(ScriptKind::Llama);
+        let sub = dir.join(kind_dir(kind));
+        if std::fs::create_dir_all(&sub).is_err() {
+            continue;
+        }
+        let dest = sub.join(&name);
+        if dest.exists() {
+            continue; // 目标已有同名文件，不动手，免得覆盖用户的东西
+        }
+        if std::fs::rename(&path, &dest).is_ok() {
+            moved += 1;
+        }
+    }
+    moved
+}
+
 pub fn scan_scripts() -> Vec<ModelScript> {
     let dir = scripts_dir();
     let mut out = Vec::new();
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(_) => return out,
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| script_exts().iter().any(|x| x.eq_ignore_ascii_case(e)))
-                .unwrap_or(false)
-        })
-        .collect();
+    // 根目录 + 四个分类子目录。只扫一层，不动 .lan 这类隐藏目录。
+    let mut scan_dirs: Vec<PathBuf> = vec![dir.clone()];
+    for k in kind_dirs() {
+        scan_dirs.push(dir.join(k));
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for d in &scan_dirs {
+        let Ok(entries) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for e in entries.filter_map(|x| x.ok()) {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ok = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| script_exts().iter().any(|s| s.eq_ignore_ascii_case(x)))
+                .unwrap_or(false);
+            if ok {
+                paths.push(p);
+            }
+        }
+    }
     paths.sort();
-    // 同一个文件名同时存在 .bat 和 .sh 时只留排在前面的（排序后 .bat 在 .sh 前）。
-    // 注意：不能按「编号」去重——不同来源的脚本完全可能都用 01（比如翻译脚本和工作流出图脚本），
-    // 按编号去重会让其中一个凭空消失。
+    // 去重按「相对 scripts/ 的路径（去掉扩展名）」：
+    // 同一目录下的 .bat/.sh 只留排序在前的（.bat 先），但不同子目录里各自的 01 号可以并存。
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     paths.retain(|p| {
-        let key = p
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
+        let rel = p.strip_prefix(&dir).unwrap_or(p);
+        let key = rel
+            .with_extension("")
+            .to_string_lossy()
+            .replace('\\', "/")
             .to_ascii_lowercase();
         seen.insert(key)
     });
@@ -261,7 +345,7 @@ pub fn ensure_comfy_script(
     if all.iter().any(|s| s.kind == ScriptKind::Sd) {
         return Ok(None);
     }
-    let dir = scripts_dir();
+    let dir = scripts_dir().join(kind_dir(ScriptKind::Sd));
     std::fs::create_dir_all(&dir)?;
     // 编号优先用 20（出图类惯例），被占就往后找
     let used: Vec<String> = all.iter().map(|s| s.num.clone()).collect();
@@ -1726,11 +1810,9 @@ pub fn make_workflow_script(
     display: &str,
     all: &[ModelScript],
 ) -> std::io::Result<std::path::PathBuf> {
-    let dir = base
-        .path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    // ComfyUI 工作流脚本统一落在 scripts/comfyui/ 下
+    let dir = scripts_dir().join(kind_dir(ScriptKind::Sd));
+    let _ = std::fs::create_dir_all(&dir);
     // 找一个还没被占用的两位数编号
     let used: std::collections::HashSet<String> = all.iter().map(|s| s.num.clone()).collect();
     let mut num = String::new();

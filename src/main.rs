@@ -191,6 +191,8 @@ impl App {
         setup_fonts(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
+        // 老版本把脚本平铺在 scripts/ 根目录，这里按 @kind 挪进 llama/strata/comfyui/sd（幂等）
+        script::migrate_flat_scripts();
         let mut scripts = script::scan_scripts();
         // 指定过 ComfyUI 目录却还没有出图脚本时，自动补一个
         if !cfg0.comfy_path.is_empty() {
@@ -2594,7 +2596,13 @@ impl eframe::App for App {
                     }
                     if let Some(src) = picked {
                         if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
-                            let dir = script::scripts_dir();
+                            // 按 @kind 归到 llama / strata / comfyui / sd 子目录
+                            let kind = script::read_meta(&src, "@kind")
+                                .as_deref()
+                                .map(script::ScriptKind::from_str)
+                                .unwrap_or(script::ScriptKind::Llama);
+                            let root = script::scripts_dir();
+                            let dir = root.join(script::kind_dir(kind));
                             let dst = dir.join(name);
                             let copied = std::fs::create_dir_all(&dir)
                                 .and_then(|_| std::fs::copy(&src, &dst));
@@ -2620,12 +2628,38 @@ impl eframe::App for App {
                         theme::section(ui, i18n::t("脚本"));
                     }
                     let all_scripts = self.scripts.clone();
-                    for s in all_scripts.iter() {
-                        if let Filter::Kind(k) = self.filter {
-                            if s.kind != k {
-                                continue;
+                    // 按引擎分组（对应 scripts/ 下的 llama、strata、comfyui、sd 子目录）。
+                    // 选了具体标签时就只剩一组，不再重复画分组标题。
+                    let grouped = matches!(self.filter, Filter::All);
+                    let kind_order = [
+                        script::ScriptKind::Llama,
+                        script::ScriptKind::Strata,
+                        script::ScriptKind::Sd,
+                        script::ScriptKind::Diffusers,
+                    ];
+                    let groups: Vec<Option<script::ScriptKind>> = if grouped {
+                        kind_order.iter().map(|k| Some(*k)).collect()
+                    } else {
+                        vec![None]
+                    };
+                    for kind_opt in groups {
+                        let rows: Vec<&script::ModelScript> = all_scripts
+                            .iter()
+                            .filter(|s| kind_opt.map(|k| s.kind == k).unwrap_or(true))
+                            .filter(|s| match self.filter {
+                                Filter::Kind(k) => s.kind == k,
+                                _ => true,
+                            })
+                            .collect();
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        if grouped {
+                            if let Some(k) = kind_opt {
+                                theme::section(ui, k.label());
                             }
                         }
+                        for s in rows {
                         let item = SelectedItem::Script(s.num.clone());
                         // 正在原地改名：用输入框顶掉这一行
                         if self.editing.as_ref() == Some(&item) {
@@ -2679,6 +2713,8 @@ impl eframe::App for App {
                                 self.last_click = Some((item.clone(), now));
                             }
                         }
+                    }
+
                     }
 
                     // 第二段：模型库模型（只在「全部」或「llama」过滤下显示）
