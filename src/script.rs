@@ -3256,6 +3256,43 @@ pub fn resolve_sd_dir(root: &str) -> String {
 
 /// 获取 llama.cpp 版本号：运行 llama-server --version 并解析。
 /// 返回版本字符串（如 "1.0.0-dev (build 1, commit b1b770d)"），找不到返回空。
+/// llama.cpp 的「当前版本」指针：`current.txt` 里写构建目录名（如 llama-b12833-windows-cuda135-x64）。
+/// 升级 llama.cpp 只需改这一个文件，启动器不用重新配置。
+pub fn llama_current_pointer() -> Option<String> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            roots.push(d.to_path_buf());
+        }
+    }
+    roots.push(std::path::PathBuf::from(r"D:\llama"));
+    roots.push(std::path::PathBuf::from(r"C:\llama"));
+    for root in roots {
+        let ptr = root.join("current.txt");
+        let Ok(text) = std::fs::read_to_string(&ptr) else {
+            continue;
+        };
+        let name = text.trim().trim_matches('"');
+        if name.is_empty() {
+            continue;
+        }
+        let dir = root.join(name);
+        if dir.exists() {
+            return Some(dir.display().to_string());
+        }
+    }
+    None
+}
+
+/// 实际使用的 llama.cpp 目录：配置里填了就用手填的，留空则跟随 `current.txt`。
+pub fn llama_dir_resolved(configured: &str) -> String {
+    let c = configured.trim();
+    if !c.is_empty() {
+        return c.to_string();
+    }
+    llama_current_pointer().unwrap_or_default()
+}
+
 pub fn llama_version(llama_dir: &str) -> String {
     let server = std::path::Path::new(llama_dir).join(format!("llama-server{}", exe_suffix()));
     if !server.exists() {

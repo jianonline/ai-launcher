@@ -60,6 +60,12 @@ enum SelectedItem {
     Model(String),  // 模型库模型名
 }
 
+/// 统一字号：正文 / 辅助说明 / 路径等宽。界面里不再散落魔法数字。
+const FONT_BODY: f32 = 12.5;
+const FONT_HINT: f32 = 11.0;
+const FONT_PATH: f32 = 10.5;
+const FONT_TITLE_S: f32 = 13.0;
+
 struct App {
     scripts: Vec<ModelScript>,
     /// 上一帧耗时（毫秒），设置页用来判断渲染是不是慢
@@ -864,7 +870,7 @@ impl App {
                 });
 
             ui.add_space(12.0);
-            let llama_dir = self.config.llama_path.clone();
+            let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
             if ui.button(i18n::t("重新自动调优")).clicked() {
                 if llama_dir.is_empty() {
                     self.message = i18n::t("请先在设置里指定 llama.cpp 目录").to_string();
@@ -1688,7 +1694,7 @@ impl App {
         });
         if do_check {
             let (lp, sp, cp, tp) = (
-                self.config.llama_path.clone(),
+                script::llama_dir_resolved(&self.config.llama_path),
                 self.config.sd_path.clone(),
                 self.config.comfy_path.clone(),
                 self.config.strata_path.clone(),
@@ -1839,21 +1845,22 @@ impl App {
 
         ui.label(egui::RichText::new(i18n::t("程序路径")).strong());
         ui.label(
-            egui::RichText::new(i18n::t("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；留空则用脚本默认值")).weak(),
+            egui::RichText::new(i18n::t("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；llama.cpp 留空则跟随 D:\\\\llama\\\\current.txt 里的版本")).weak(),
         );
         ui.add_space(8.0);
 
         // llama.cpp 版本：只在路径变化后跑一次 `llama-server --version`，
         // 原来每帧都跑一次子进程，设置页会一直卡。
-        if !self.config.llama_path.is_empty() {
-            let hit = matches!(&self.llama_ver, Some((p, _)) if p == &self.config.llama_path);
+        let llama_dir_now = script::llama_dir_resolved(&self.config.llama_path);
+        if !llama_dir_now.is_empty() {
+            let hit = matches!(&self.llama_ver, Some((p, _)) if p == &llama_dir_now);
             if !hit {
-                let v = script::llama_version(&self.config.llama_path);
-                self.llama_ver = Some((self.config.llama_path.clone(), v));
+                let v = script::llama_version(&llama_dir_now);
+                self.llama_ver = Some((llama_dir_now.clone(), v));
             }
         }
         let llama_ver = match &self.llama_ver {
-            Some((p, v)) if p == &self.config.llama_path => v.clone(),
+            Some((p, v)) if p == &llama_dir_now => v.clone(),
             _ => String::new(),
         };
         // sd.cpp / ComfyUI 版本同理：只在路径变化时算一次
@@ -2138,46 +2145,96 @@ impl App {
             .and_then(|g| g.clone())
             .unwrap_or_default();
 
+        // 引擎列表头：刷新按钮（下载了新引擎后不用重启就能识别）
+        let mut rescan = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(i18n::t("已安装引擎"))
+                    .strong()
+                    .size(FONT_TITLE_S),
+            );
+            if ui
+                .small_button("↻")
+                .on_hover_text(i18n::t("重新扫描引擎目录"))
+                .clicked()
+            {
+                rescan = true;
+            }
+            ui.label(
+                egui::RichText::new(crate::tf!("{} 个", engines.len()))
+                    .weak()
+                    .size(FONT_HINT),
+            );
+        });
+        if rescan {
+            let slot = self.strata_engines.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let list = system::list_strata_engines();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(list);
+                }
+                ctx.request_repaint();
+            });
+        }
+
         if engines.is_empty() {
             let (text, color) = if probing {
-                ("检测中…".to_string(), egui::Color32::from_rgb(150, 150, 150))
+                (i18n::t("检测中…").to_string(), egui::Color32::from_rgb(150, 150, 150))
             } else {
                 (
-                    "未检测到 Strata 引擎".to_string(),
+                    i18n::t("未检测到 Strata 引擎").to_string(),
                     egui::Color32::from_rgb(200, 160, 80),
                 )
             };
-            ui.label(egui::RichText::new(text).color(color).strong());
+            ui.label(egui::RichText::new(text).color(color).size(FONT_BODY));
         } else {
             for e in engines.iter() {
+                let fam_color = if e.is_primary() {
+                    egui::Color32::from_rgb(120, 170, 255)
+                } else {
+                    egui::Color32::from_rgb(190, 150, 240)
+                };
                 ui.horizontal(|ui| {
-                    let fam_color = if e.is_primary() {
-                        egui::Color32::from_rgb(120, 170, 255)
-                    } else {
-                        egui::Color32::from_rgb(190, 150, 240)
-                    };
+                    // 归属名：固定宽度列，所有引擎左对齐
                     ui.add_sized(
-                        [160.0, 18.0],
+                        [168.0, 18.0],
                         egui::Label::new(
-                            egui::RichText::new(&e.family).color(fam_color).size(12.5),
+                            egui::RichText::new(&e.family)
+                                .color(fam_color)
+                                .size(FONT_BODY),
                         ),
                     );
+                    // 版本号：与归属名同字号，只靠颜色和粗体区分
                     ui.label(
                         egui::RichText::new(&e.version)
                             .color(egui::Color32::from_rgb(80, 200, 120))
-                            .strong(),
+                            .strong()
+                            .size(FONT_BODY),
                     );
-                    ui.label(egui::RichText::new(&e.variant).weak().size(11.0));
+                    // 变体目录名：辅助信息，小一号
+                    ui.label(egui::RichText::new(&e.variant).weak().size(FONT_HINT));
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.monospace(
                         egui::RichText::new(&e.path)
-                            .size(10.5)
+                            .size(FONT_PATH)
                             .color(ui.visuals().weak_text_color()),
                     );
                 });
             }
+            // 给后续下载的引擎留位置：说明目录规则
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(i18n::t(
+                        "新引擎装进 components/engine 或 components/shapes/<架构>/engine 后，点 ↻ 即可识别",
+                    ))
+                    .weak()
+                    .size(FONT_HINT),
+                );
+            });
         }
 
         ui.add_space(6.0);
@@ -2250,22 +2307,36 @@ impl App {
                     [86.0, 18.0],
                     egui::Label::new(egui::RichText::new(i18n::t("引擎")).weak().size(12.0)),
                 );
-                ui.label(egui::RichText::new(&latest.engine_installed).strong());
-                ui.label(egui::RichText::new("→").weak());
+                ui.label(
+                    egui::RichText::new(&latest.engine_installed)
+                        .strong()
+                        .size(FONT_BODY),
+                );
+                ui.label(egui::RichText::new("→").weak().size(FONT_BODY));
                 if latest.engine_outdated() {
                     ui.label(
                         egui::RichText::new(&latest.engine_offered)
                             .color(amber)
-                            .strong(),
+                            .strong()
+                            .size(FONT_BODY),
                     );
-                    ui.label(egui::RichText::new(i18n::t("（有更新）")).color(amber).size(11.0));
+                    ui.label(
+                        egui::RichText::new(i18n::t("（有更新）"))
+                            .color(amber)
+                            .size(FONT_HINT),
+                    );
                 } else {
                     ui.label(
                         egui::RichText::new(&latest.engine_offered)
                             .color(green)
-                            .strong(),
+                            .strong()
+                            .size(FONT_BODY),
                     );
-                    ui.label(egui::RichText::new(i18n::t("（已是最新）")).color(green).size(11.0));
+                    ui.label(
+                        egui::RichText::new(i18n::t("（已是最新）"))
+                            .color(green)
+                            .size(FONT_HINT),
+                    );
                 }
             });
             if !latest.control_installed.is_empty() {
@@ -2274,19 +2345,25 @@ impl App {
                         [86.0, 18.0],
                         egui::Label::new(egui::RichText::new("Control").weak().size(12.0)),
                     );
-                    ui.label(egui::RichText::new(&latest.control_installed).strong());
-                    ui.label(egui::RichText::new("→").weak());
+                    ui.label(
+                        egui::RichText::new(&latest.control_installed)
+                            .strong()
+                            .size(FONT_BODY),
+                    );
+                    ui.label(egui::RichText::new("→").weak().size(FONT_BODY));
                     if latest.control_outdated() {
                         ui.label(
                             egui::RichText::new(&latest.control_offered)
                                 .color(amber)
-                                .strong(),
+                                .strong()
+                                .size(FONT_BODY),
                         );
                     } else {
                         ui.label(
                             egui::RichText::new(&latest.control_offered)
                                 .color(green)
-                                .strong(),
+                                .strong()
+                                .size(FONT_BODY),
                         );
                     }
                 });
@@ -2411,12 +2488,18 @@ impl App {
         ui.add_space(8.0);
 
         // 检查 llama.cpp 路径是否已设置
-        let llama_dir = if self.config.llama_path.is_empty() {
-            ui.colored_label(egui::Color32::from_rgb(230, 180, 60), "⚠ 请先在「设置」页指定 llama.cpp 路径，才能启动/调优");
-            ui.add_space(6.0);
-            String::new()
-        } else {
-            self.config.llama_path.clone()
+        let llama_dir = {
+            let d = script::llama_dir_resolved(&self.config.llama_path);
+            if d.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 180, 60),
+                    i18n::t("⚠ 找不到 llama.cpp：请在「设置」页指定路径，或建好 D:\\\\llama\\\\current.txt"),
+                );
+                ui.add_space(6.0);
+                String::new()
+            } else {
+                d
+            }
         };
 
         // 添加模型按钮
@@ -2833,9 +2916,7 @@ impl eframe::App for App {
                     let mut commit_edit: Option<SelectedItem> = None;
 
                     // 第一段：脚本条目
-                    if self.filter == Filter::All {
-                        theme::section(ui, i18n::t("脚本"));
-                    }
+                    // 选了「全部」时用引擎分组标题代替大标题，避免「脚本 / llama」两级跳。
                     let all_scripts = self.scripts.clone();
                     // 按引擎分组（对应 scripts/ 下的 llama、strata、comfyui、sd 子目录）。
                     // 选了具体标签时就只剩一组，不再重复画分组标题。
@@ -3172,7 +3253,7 @@ impl eframe::App for App {
 
                 // 操作按钮（加大）
                 let paths = script::LaunchPaths {
-                    llama: self.config.llama_path.clone(),
+                    llama: script::llama_dir_resolved(&self.config.llama_path),
                     sd: self.config.sd_path.clone(),
                     comfy: self.config.comfy_path.clone(),
                     comfy_pure: self.config.comfy_pure,
@@ -3409,7 +3490,7 @@ impl eframe::App for App {
 
                 ui.add_space(10.0);
 
-                let llama_dir = self.config.llama_path.clone();
+                let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 ui.horizontal(|ui| {
                     if !llama_dir.is_empty()
                         && !mrunning
