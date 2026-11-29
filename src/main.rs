@@ -3527,6 +3527,7 @@ impl eframe::App for App {
                             &format!(":{}", s.port),
                             color,
                             is_sel,
+                            s.running,
                         );
                         if resp.clicked() {
                             to_select = Some(SelectedItem::Script(s.path.clone()));
@@ -3594,6 +3595,7 @@ impl eframe::App for App {
                                     &format!(":{}", mport),
                                     dot_color,
                                     is_sel,
+                                    running,
                                 );
                                 if resp.clicked() {
                                     to_select = Some(SelectedItem::Model(m.name.clone()));

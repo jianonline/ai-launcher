@@ -209,6 +209,7 @@ pub fn list_row(
     port: &str,
     dot: Color32,
     selected: bool,
+    running: bool,
 ) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
     let width = ui.available_width();
@@ -216,6 +217,9 @@ pub fn list_row(
 
     let fill = if selected {
         t.accent_soft
+    } else if running {
+        // 已启动的整行淡淡的绿底，扫一眼就能看出哪几行在跑
+        Color32::from_rgba_unmultiplied(70, 200, 120, 22)
     } else if resp.hovered() {
         if t.dark {
             Color32::from_rgb(44, 48, 58)
@@ -239,7 +243,16 @@ pub fn list_row(
 
     painter.circle_filled(rect.left_center() + Vec2::new(15.0, 0.0), 4.0, dot);
 
-    let name_color = if selected { ACCENT } else { t.text };
+    // 已启动：整行文字统一走亮绿，光一个小圆点不够显眼
+    let run_green = Color32::from_rgb(74, 214, 132);
+    let name_color = if selected {
+        ACCENT
+    } else if running {
+        run_green
+    } else {
+        t.text
+    };
+    let weak_color = if running && !selected { run_green } else { t.text_weak };
     let mut x = rect.left() + 28.0;
 
     if !num.is_empty() {
@@ -249,7 +262,7 @@ pub fn list_row(
             egui::Align2::LEFT_CENTER,
             num,
             num_font,
-            t.text_weak,
+            weak_color,
         );
         x += 22.0;
     }
@@ -260,7 +273,7 @@ pub fn list_row(
         0.0
     } else {
         painter
-            .layout_no_wrap(port.to_string(), port_font.clone(), t.text_weak)
+            .layout_no_wrap(port.to_string(), port_font.clone(), weak_color)
             .size()
             .x
     };
@@ -295,7 +308,7 @@ pub fn list_row(
             egui::Align2::RIGHT_CENTER,
             port,
             port_font,
-            t.text_weak,
+            weak_color,
         );
     }
 
