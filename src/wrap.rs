@@ -34,11 +34,20 @@ fn attach_console() {
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Console::{
-        AttachConsole, SetConsoleOutputCP, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
-        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        AttachConsole, GetStdHandle, SetConsoleOutputCP, SetStdHandle, ATTACH_PARENT_PROCESS,
+        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
 
     unsafe {
+        // 关键：父进程（启动器 / cmd 重定向）已经给了 stdout 时绝对不能接管。
+        // 一接管，llama-server 的全部输出就跳到控制台去了，日志页里什么都看不到，
+        // 而且 CONOUT$ 的代码页切换还会把紧挨着的 bat 行解析带偏。
+        let cur = GetStdHandle(STD_OUTPUT_HANDLE);
+        let have_out = !cur.is_null() && cur != INVALID_HANDLE_VALUE;
+        if have_out {
+            return;
+        }
+
         AttachConsole(ATTACH_PARENT_PROCESS);
         // 中文进度在 cmd 的默认 936 代码页里会变乱码，统一切到 UTF-8。
         SetConsoleOutputCP(65001);

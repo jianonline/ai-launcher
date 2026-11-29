@@ -100,6 +100,10 @@ struct App {
     last_refresh: std::time::Instant,
     /// 操作反馈消息
     message: String,
+    /// 启动/停止操作记录（日志页「启动记录」标签用）
+    launch_log: Vec<String>,
+    /// 日志页是否切到「启动记录」（false = 运行日志）
+    log_show_launch: bool,
     /// 右侧当前 tab
     tab: Tab,
     /// 调参页：当前脚本的调参状态（None 表示未加载）
@@ -269,6 +273,8 @@ impl App {
             status: status.clone(),
             last_refresh: std::time::Instant::now(),
             message: String::new(),
+            launch_log: Vec::new(),
+            log_show_launch: false,
             tab: Tab::Detail,
             strata_plan: None,
             strata_tune_out: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
@@ -1438,8 +1444,11 @@ impl App {
 
     /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
     fn log_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
-        // 顶部固定一行：清空按钮 + 日志文件位置（日志每次启动已截断，这里留着手动清）
+        // 顶部固定一行：运行日志 / 启动记录 切换 + 清空按钮 + 日志文件位置
         ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.log_show_launch, false, i18n::t("运行日志"));
+            ui.selectable_value(&mut self.log_show_launch, true, i18n::t("启动记录"));
+            ui.separator();
             if ui.button(i18n::t("清空日志")).clicked() {
                 if script::clear_log(s) {
                     self.log_cache.clear();
@@ -1452,7 +1461,20 @@ impl App {
             ui.monospace(egui::RichText::new(s.log_path().display().to_string()).size(10.0));
         });
         ui.separator();
-        if s.running || s.loading {
+        if self.log_show_launch {
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if self.launch_log.is_empty() {
+                        ui.label(egui::RichText::new(i18n::t("还没有启动记录")).weak());
+                    } else {
+                        for line in &self.launch_log {
+                            ui.monospace(egui::RichText::new(line).size(11.0));
+                        }
+                    }
+                });
+        } else if s.running || s.loading {
             // 从日志提取速度
             let (prompt, eval) = script::extract_speed(&self.log_cache);
             if !prompt.is_empty() || !eval.is_empty() {
@@ -3125,6 +3147,27 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        // 关窗口时把还在跑的脚本/模型一起收掉。否则 cmd 黑框和 llama-server
+        // 会留在后台：占着日志文件（清空按钮一直失败）、占着端口，下次启动还要手动清。
+        for s in &self.scripts {
+            if s.running {
+                let _ = script::stop_script(s);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = crate::proc::hidden("taskkill")
+                .args(["/F", "/IM", "llama-server.exe"])
+                .output();
+            let _ = crate::proc::hidden("taskkill")
+                .args(["/F", "/IM", "strata.exe"])
+                .output();
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let _probe = FrameProbe(std::time::Instant::now(), "update");
@@ -4006,6 +4049,9 @@ impl eframe::App for App {
                 } else if self.tab == Tab::Log {
                     ui.separator();
                     ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.log_show_launch, false, i18n::t("运行日志"));
+                        ui.selectable_value(&mut self.log_show_launch, true, i18n::t("启动记录"));
+                        ui.separator();
                         if ui.button(i18n::t("刷新日志")).clicked() {
                             self.log_cache = script::read_model_log_tail(&m, 200);
                         }
@@ -4021,12 +4067,22 @@ impl eframe::App for App {
                         ui.monospace(script::model_log_path_display(&m));
                     });
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                        let text = if self.log_cache.is_empty() {
-                            "（暂无日志，启动模型后写入）".to_string()
+                        if self.log_show_launch {
+                            if self.launch_log.is_empty() {
+                                ui.label(egui::RichText::new(i18n::t("还没有启动记录")).weak());
+                            } else {
+                                for line in &self.launch_log {
+                                    ui.monospace(egui::RichText::new(line).size(11.0));
+                                }
+                            }
                         } else {
-                            self.log_cache.clone()
-                        };
-                        ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)));
+                            let text = if self.log_cache.is_empty() {
+                                "（暂无日志，启动模型后写入）".to_string()
+                            } else {
+                                self.log_cache.clone()
+                            };
+                            ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)));
+                        }
                     });
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -4221,6 +4277,10 @@ impl eframe::App for App {
                 self.launching.insert(k.to_string_lossy().to_string());
             }
             if let Some(msg) = action {
+                self.launch_log.push(msg.clone());
+                if self.launch_log.len() > 200 {
+                    self.launch_log.drain(..50);
+                }
                 self.message = msg;
             }
         });

@@ -1484,45 +1484,9 @@ fn make_port_override_script(
         }
     }
 
-    // 再包一层：把脚本输出落到日志里，起不来时能查原因（黑窗口一闪就没太瞎了）
-    let logf = s.log_path();
-    if let Some(d) = logf.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let wrap = dir.join(format!("_run-{}", name));
-    #[cfg(target_os = "windows")]
-    let body = format!(
-        "@echo off\r\n\
-         chcp 65001 >nul\r\n\
-         rem 上一次起的 llama-server 还活着时，它的 stdout 就直连这个日志文件，\r\n\
-         rem 句柄没释放，这里再 >> 打开会直接报 Access is denied，模型根本起不来。\r\n\
-         rem 所以先探测一次日志能不能写：锁着就退回到「不落日志」模式，启动优先。\r\n\
-         (>>\"{log}\" echo.) 2>nul\r\n\
-         if errorlevel 1 goto NOLOG\r\n\
-         call \"{work}\" >> \"{log}\" 2>&1\r\n\
-         goto :eof\r\n\
-         :NOLOG\r\n\
-         call \"{work}\"\r\n",
-        log = logf.display(),
-        work = work.display()
-    );
-    // 副本的 shebang 不一定在第一行（元数据注释在它前面），用 bash 显式解释最稳
-    #[cfg(not(target_os = "windows"))]
-    let body = format!(
-        "#!/bin/bash\nbash \"{}\" >> \"{}\" 2>&1\n",
-        work.display(),
-        logf.display()
-    );
-    std::fs::write(&wrap, body)?;
-    #[cfg(not(target_os = "windows"))]
-    {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755));
-        }
-    }
-    Ok(wrap)
+    // 不再套 _run 包装器：启动器自己把 cmd 的 stdout/stderr 指向日志文件，
+    // 包装器里再 >> 一次会开两个句柄写同一个文件，内容会交错。
+    Ok(work)
 }
 
 /// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
@@ -1637,7 +1601,7 @@ pub fn start_script(
             if paths.open_browser { "1" } else { "0" },
         );
         if let Some(bash) = bash {
-            cmd.args(["/c", "start", "", "/min"]).arg(&bash).arg(&launch_path);
+            cmd.args(["/c"]).arg(&bash).arg(&launch_path);
             // .sh 脚本认 LLAMA / SD / WORK
             if !paths.llama.is_empty() {
                 cmd.env("LLAMA", &paths.llama);
@@ -1649,7 +1613,7 @@ pub fn start_script(
                 cmd.env("WORK", &paths.comfy);
             }
         } else {
-            cmd.args(["/c", "start", "", "/min"]).arg(&launch_path);
+            cmd.args(["/c"]).arg(&launch_path);
             if !paths.llama.is_empty() {
                 cmd.env("LLAMA_DIR", &paths.llama);
             }
@@ -1658,6 +1622,23 @@ pub fn start_script(
             }
             if !paths.comfy.is_empty() {
                 cmd.env("WORK_DIR", &paths.comfy);
+            }
+        }
+        // 不再 `start /min` 弹黑框：cmd 在自己的隐藏窗口里跑，输出直接进日志文件，
+        // 日志页就能看到原先黑框里的全部内容。stdin 给 null 是为了脚本末尾的 pause
+        // 立刻收到 EOF 退出，不会挂在后台。
+        cmd.stdin(std::process::Stdio::null());
+        let logf = s.log_path();
+        match std::fs::File::create(&logf) {
+            Ok(f) => {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(std::process::Stdio::from(f2));
+                }
+                cmd.stderr(std::process::Stdio::from(f));
+            }
+            Err(_) => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
             }
         }
         cmd.spawn()
