@@ -30,8 +30,15 @@ Copy the whole folder to a USB stick or another machine and it just works:
 ai-launcher/
 ├── ai-launcher.exe        ← the launcher itself
 ├── scripts/               ← data directory: launch scripts
-│   ├── *.bat (Windows)    llama-server.exe / ComfyUI / sd-server
-│   └── *.sh (Linux)       llama.cpp / Strata / sd.cpp / diffusers
+│   ├── llama-path.bat     ← single source: LLAMA_DIR (rewritten from Settings)
+│   ├── strata-path.bat    ← single source: STRATA_ROOT / STRATA (rewritten when a dir is set)
+│   ├── comfy-path.bat     ← single source: WORK_DIR (rewritten automatically)
+│   ├── sd-path.bat        ← single source: SD_DIR (rewritten automatically)
+│   ├── llama/             ← llama.cpp scripts (call ..\llama-path.bat)
+│   ├── strata/            ← Strata scripts (call ..\strata-path.bat)
+│   ├── comfyui/           ← ComfyUI scripts (call ..\comfy-path.bat)
+│   ├── sd/                ← sd.cpp scripts
+│   └── .lan/              ← copies generated when LAN sharing is on — do not edit
 ├── models.json            ← model library (generated at runtime, not committed)
 ├── config.json            ← llama / sd / ComfyUI / Strata paths (runtime, not committed)
 ├── src/
@@ -168,10 +175,10 @@ The program maintains these path files under `scripts\` — **change one line an
 | `llama-path.bat` | `LLAMA_DIR` | the program (rewritten on every start from the configured path) |
 | `comfy-path.bat` | `WORK_DIR` | the program |
 | `sd-path.bat` | `SD_DIR` | the program |
-| `strata-path.bat` | `STRATA_ROOT`, `STRATA` | **you** (never overwritten — you decide where Strata is installed) |
+| `strata-path.bat` | `STRATA_ROOT`, `STRATA` | the program (rewritten as soon as you pick a Strata directory in Settings; left alone if that field is empty) |
 
-- The program refreshes the first three **before every script launch** and **at program start**, so changing the path in Settings needs no manual sync
-- `strata-path.bat` defaults to `%LOCALAPPDATA%\Programs\Strata`; edit that one line if yours lives elsewhere
+- The program refreshes these files **before every script launch** and **at program start**, so changing a path in Settings needs no manual sync
+- **Strata works the same way**: pick its install directory under Settings → engine paths and save, and `strata-path.bat` is immediately rewritten with the standard `STRATA_ROOT` + `STRATA` lines; clear the field and the program stops touching it, leaving your hand-written version
 - In a script, `call` the path file and then use `%LLAMA_DIR%\llama-server.exe` — do not `set` it yourself
 - A wrong path fails loudly with "The system cannot find the path specified" instead of silently using an old build
 

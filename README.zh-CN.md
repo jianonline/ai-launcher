@@ -30,8 +30,15 @@
 ai-launcher/
 ├── ai-launcher.exe        ← 启动器本体
 ├── scripts/               ← 数据目录：模型启动脚本
-│   ├── *.bat（Windows）    llama-server.exe / ComfyUI / sd-server
-│   └── *.sh（Linux）       llama.cpp / Strata / sd.cpp / diffusers
+│   ├── llama-path.bat     ← 路径单一来源：LLAMA_DIR（程序按设置自动重写）
+│   ├── strata-path.bat    ← 路径单一来源：STRATA_ROOT / STRATA（选过目录才重写）
+│   ├── comfy-path.bat     ← 路径单一来源：WORK_DIR（程序自动重写）
+│   ├── sd-path.bat        ← 路径单一来源：SD_DIR（程序自动重写）
+│   ├── llama/             ← llama.cpp 脚本（call ..\llama-path.bat）
+│   ├── strata/            ← Strata 脚本（call ..\strata-path.bat）
+│   ├── comfyui/           ← ComfyUI 脚本（call ..\comfy-path.bat）
+│   ├── sd/                ← sd.cpp 脚本
+│   └── .lan/              ← 局域网共享时自动生成的副本，别手改
 ├── models.json            ← 模型库（运行时生成，不入库）
 ├── config.json            ← llama / sd / ComfyUI / Strata 路径（运行时生成，不入库）
 ├── src/
@@ -168,10 +175,10 @@ call "%~dp0..\llama-path.bat"
 | `llama-path.bat` | `LLAMA_DIR` | 程序（每次启动按设置里的路径重写） |
 | `comfy-path.bat` | `WORK_DIR` | 程序 |
 | `sd-path.bat` | `SD_DIR` | 程序 |
-| `strata-path.bat` | `STRATA_ROOT`、`STRATA` | **你自己**（程序不覆盖它，因为 Strata 装在哪由你决定） |
+| `strata-path.bat` | `STRATA_ROOT`、`STRATA` | 程序（设置页**选过 Strata 目录就自动重写**；留空则保留你手写的那份） |
 
-- 程序在**每次启动脚本前**和**程序启动时**各刷新一次前面三个文件，所以设置页改了路径不用手动同步
-- `strata-path.bat` 里默认是 `%LOCALAPPDATA%\Programs\Strata`，装到别处就改这一行
+- 程序在**每次启动脚本前**和**程序启动时**各刷新一次这几个文件，所以设置页改了路径不用手动同步
+- **Strata 也一样**：设置 → 引擎路径里选中 Strata 安装目录并保存，程序会立刻把 `strata-path.bat` 重写成 `STRATA_ROOT` + `STRATA` 两行的标准版本；清空那一栏则程序不再动它，你可以自己写
 - 想让新旧脚本都能跑：脚本里写 `call "%~dp0..\llama-path.bat"` 后直接用 `%LLAMA_DIR%\llama-server.exe`，不要再自己 `set`
 - 路径写错时脚本会立刻报「系统找不到指定的路径」，不会悄悄用旧版本
 

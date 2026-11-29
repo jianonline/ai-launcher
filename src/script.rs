@@ -1313,9 +1313,10 @@ fn port_pid(port: &str) -> Option<String> {
 /// 启动时用到的可覆盖路径（来自设置页配置）。
 #[derive(Clone, Default)]
 pub struct LaunchPaths {
-    pub llama: String, // llama.cpp bin 目录
-    pub sd: String,    // sd.cpp 目录
-    pub comfy: String, // ComfyUI 工作目录
+    pub llama: String,  // llama.cpp bin 目录
+    pub sd: String,     // sd.cpp 目录
+    pub comfy: String,  // ComfyUI 工作目录
+    pub strata: String, // Strata 安装目录（含 control\bin）
     /// ComfyUI 纯净模式：用白名单把 FreeVideo 这类接管网页的插件排除在外
     pub comfy_pure: bool,
 }
@@ -3322,6 +3323,22 @@ pub fn write_path_env_files(paths: &LaunchPaths) -> std::io::Result<()> {
         body.push_str(&format!("set \"{var}={val}\"\r\n"));
         std::fs::write(dir.join(name), body)?;
     }
+
+    // Strata 特殊：路径是「安装根目录」，脚本要用 STRATA_ROOT + STRATA 两个变量；
+    // 设置页选过目录就自动重写，没选（空）则保留主人手写的那份，不覆盖。
+    if !paths.strata.trim().is_empty() {
+        let root = paths.strata.trim();
+        let cmd = std::path::Path::new(root)
+            .join("control")
+            .join("bin")
+            .join("strata.cmd");
+        let mut body = String::with_capacity(320);
+        body.push_str("@echo off\r\n");
+        body.push_str("rem 全启动器 STRATA_ROOT / STRATA 的唯一来源：设置页选 Strata 目录后自动重写\r\n");
+        body.push_str(&format!("set \"STRATA_ROOT={root}\"\r\n"));
+        body.push_str(&format!("set \"STRATA={}\"\r\n", cmd.display()));
+        std::fs::write(dir.join("strata-path.bat"), body)?;
+    }
     Ok(())
 }
 
@@ -3818,6 +3835,7 @@ mod tests {
             llama: String::new(),
             sd: String::new(),
             comfy: String::new(),
+            strata: String::new(),
             comfy_pure: true,
         };
         let msg = super::start_script(&s, &all, &paths, None);
@@ -3880,6 +3898,7 @@ mod tests {
             llama: String::new(),
             sd: String::new(),
             comfy: String::new(),
+            strata: String::new(),
             comfy_pure: true,
         };
         let msg = super::start_script(&s, &all, &paths, None);
@@ -3941,6 +3960,7 @@ mod tests {
             llama: String::new(),
             sd: String::new(),
             comfy: String::new(),
+            strata: String::new(),
             comfy_pure: true,
         };
         super::set_lan_share(true);

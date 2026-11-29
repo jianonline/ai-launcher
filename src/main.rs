@@ -226,6 +226,7 @@ impl App {
             llama: cfg0.llama_path.clone(),
             sd: cfg0.sd_path.clone(),
             comfy: cfg0.comfy_path.clone(),
+            strata: cfg0.strata_path.clone(),
             comfy_pure: cfg0.comfy_pure,
         });
         let mut scripts = script::scan_scripts();
@@ -3297,6 +3298,7 @@ impl eframe::App for App {
                     llama: script::llama_dir_resolved(&self.config.llama_path),
                     sd: self.config.sd_path.clone(),
                     comfy: self.config.comfy_path.clone(),
+                    strata: self.config.strata_path.clone(),
                     comfy_pure: self.config.comfy_pure,
                 };
                 ui.horizontal(|ui| {
