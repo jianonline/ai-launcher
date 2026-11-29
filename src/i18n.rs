@@ -276,7 +276,7 @@ static EN: &[(&str, &str)] = &[
     ("用第三方启动器打开时不受这里影响，仍走它自己的界面", "Opening through the vendor's own launcher is unaffected and keeps its own UI"),
     ("界面", "Interface"),
     ("目录不存在：{}", "Directory not found: {}"),
-    ("直接管理 llama 模型", "Manage llama models directly"),
+    ("管理本地模型", "Manage local models"),
     ("程序路径", "Program path"),
     ("端口", "Port"),
     ("端口已改为 {}，下次启动生效", "Port set to {}, applies on next start"),

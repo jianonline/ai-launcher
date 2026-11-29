@@ -2969,13 +2969,21 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
 
 /// gguf 架构 → 该用哪个引擎跑。
 ///
-/// Strata 0.2.23 的引擎只认它自己实现过的模型类：qwen4exp / inkling2 / qwen35moe。
+/// Strata 只认它自己实现过的模型类，支持的架构名由
+/// `system::strata_supported_archs()` 在运行时探测（分架构引擎目录 + 主引擎内置），
 /// 其它架构（qwen35 / qwen2 / gemma4 / hy_v3 / hunyuan-dense …）扔给 Strata 会直接报
 /// 「this model type is not supported by the Strata engine」，所以这些只能走 llama.cpp。
 pub fn engine_for_arch(arch: &str) -> &'static str {
-    match arch.trim().to_ascii_lowercase().as_str() {
-        "qwen4exp" | "inkling2" | "qwen35moe" => "strata",
-        _ => "llama",
+    let a = arch.trim().to_ascii_lowercase();
+    if a.is_empty() {
+        return "llama";
+    }
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let supported = CACHE.get_or_init(crate::system::strata_supported_archs);
+    if supported.iter().any(|s| s == &a) {
+        "strata"
+    } else {
+        "llama"
     }
 }
 

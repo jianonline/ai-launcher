@@ -667,6 +667,33 @@ fn strata_components_dir() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Strata 引擎到底支持哪些 gguf 架构（`general.architecture` 的值）。
+///
+/// 没有官方机读清单，实测两条来源可用、一条不行：
+/// - **可用**：`components/shapes/<family>/` 是分架构引擎，目录名就是 gguf 架构名
+///   （本机装过 `inkling2`）。
+/// - **可用**：主引擎里编译进去的 `qwen4exp` / `qwen35moe`（`strata.exe` 二进制里
+///   能 grep 到；`qwen2` / `gemma4` / `hy_v3` / `hunyuan-dense` 一个都没有）。
+/// - **不可用**：`strata.exe --help` 只打印 `generate` 子命令的参数，不列模型架构；
+///   `engine-component.json` 里的 `archs` 是 GPU 的 `sm_XX`，不是模型架构。
+pub fn strata_supported_archs() -> Vec<String> {
+    let mut set: Vec<String> = vec!["qwen4exp".to_string(), "qwen35moe".to_string()];
+    if let Some(comp) = strata_components_dir() {
+        if let Ok(rd) = std::fs::read_dir(comp.join("shapes")) {
+            for e in rd.flatten() {
+                if e.path().is_dir() {
+                    let n = e.file_name().to_string_lossy().to_lowercase();
+                    if !n.is_empty() && !set.iter().any(|s| s == &n) {
+                        set.push(n);
+                    }
+                }
+            }
+        }
+    }
+    set.sort();
+    set
+}
+
 /// 检测 Strata 最新版本。
 ///
 /// 主路径是问 strata 自己的签名 feed（`strata update --check --output json`）：

@@ -139,7 +139,7 @@ struct App {
     config: Config,
     /// 本机局域网 IP 缓存（进设置页时不用每次跑 PowerShell）
     lan_ips: Vec<String>,
-    /// 模型库（直接管理的 llama 模型）
+    /// 模型库（直接管理的本地模型：llama.cpp / Strata 都可）
     model_store: ModelStore,
     /// 模型库调优结果回传（Arc<Mutex<Option<(模型名, ModelParams)>>>）
     tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<(String, model_store::ModelParams)>>>>,
@@ -2734,12 +2734,21 @@ impl App {
         });
     }
 
-    /// 模型库：直接添加/调优/启动 llama 模型（不依赖脚本）。
+    /// 模型库：直接添加/调优/启动本地模型（llama.cpp / Strata 自动分流，不依赖脚本）。
     fn library_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new(i18n::t("直接管理 llama 模型")).strong());
+        ui.label(egui::RichText::new(i18n::t("管理本地模型")).strong());
         ui.label(
-            egui::RichText::new(i18n::t("选 .gguf 模型文件 → 自动调优生成参数 → 保存 → 一键启动，无需脚本")).weak(),
+            egui::RichText::new(i18n::t("选 .gguf 文件 → 自动判断引擎 → 调优参数 → 一键启动，无需脚本")).weak(),
         );
+        // 当前这台机器上 Strata 能接管哪些架构（每次启动探测一次，引擎更新后重启生效）
+        let strata_archs = crate::system::strata_supported_archs();
+        if !strata_archs.is_empty() {
+            ui.label(
+                egui::RichText::new(crate::tf!("Strata 可接管：{}", strata_archs.join(" / ")))
+                    .weak()
+                    .size(11.0),
+            );
+        }
         ui.add_space(8.0);
 
         // 检查 llama.cpp 路径是否已设置
