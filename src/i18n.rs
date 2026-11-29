@@ -199,7 +199,7 @@ static EN: &[(&str, &str)] = &[
     ("刷新日志", "Reload log"),
     ("清空日志", "Clear log"),
     ("运行日志", "Runtime log"),
-    ("启动记录", "Launch history"),
+    ("操作记录", "Action history"),
     ("还没有启动记录", "No launches yet"),
     ("日志已清空", "Log cleared"),
     ("日志被占用，等模型停稳再清", "Log is locked; retry once the model settles"),

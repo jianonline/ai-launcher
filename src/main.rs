@@ -1447,7 +1447,7 @@ impl App {
         // 顶部固定一行：运行日志 / 启动记录 切换 + 清空按钮 + 日志文件位置
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.log_show_launch, false, i18n::t("运行日志"));
-            ui.selectable_value(&mut self.log_show_launch, true, i18n::t("启动记录"));
+            ui.selectable_value(&mut self.log_show_launch, true, i18n::t("操作记录"));
             ui.separator();
             if ui.button(i18n::t("清空日志")).clicked() {
                 if script::clear_log(s) {
@@ -4050,7 +4050,7 @@ impl eframe::App for App {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.selectable_value(&mut self.log_show_launch, false, i18n::t("运行日志"));
-                        ui.selectable_value(&mut self.log_show_launch, true, i18n::t("启动记录"));
+                        ui.selectable_value(&mut self.log_show_launch, true, i18n::t("操作记录"));
                         ui.separator();
                         if ui.button(i18n::t("刷新日志")).clicked() {
                             self.log_cache = script::read_model_log_tail(&m, 200);

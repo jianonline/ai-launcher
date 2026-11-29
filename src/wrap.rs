@@ -250,13 +250,20 @@ fn run_wrapped(cmd: &[String]) -> i32 {
     println!("  ========================================================");
     println!();
 
-    let mut child = match Command::new(&cmd[0])
+    let mut command = Command::new(&cmd[0]);
+    command
         .args(&cmd[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    // 引擎自己绝不能再弹一个控制台：父进程（启动器）是用 CREATE_NO_WINDOW 起的 cmd，
+    // 这里不给子进程同样的标记，Windows 就会给它单开一个黑框——里面还是空的。
+    #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
             say(&format!("❌ 启动失败：{}（命令：{}）", e, cmd[0]));
