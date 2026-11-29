@@ -2907,6 +2907,86 @@ impl App {
     }
 
     /// 模型库：直接添加/调优/启动本地模型（llama.cpp / Strata 自动分流，不依赖脚本）。
+    /// 把一个或多个 .gguf 加进模型库（「添加模型」按钮和拖拽共用）。
+    /// 多个一起拖时只入库、不自动调优——调优一次要 1~3 分钟，串着跑界面会像卡死。
+    fn add_models_from_paths(&mut self, paths: Vec<std::path::PathBuf>, llama_dir: &str) {
+        let mut added: Vec<(String, String, String)> = Vec::new(); // (name, path, port)
+        for model_path in paths {
+            let name = model_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("model")
+                .trim_end_matches(".gguf")
+                .to_string();
+            let path_str = model_path.display().to_string();
+            // 同一个文件拖两次不要变成两条
+            if self.model_store.models.iter().any(|m| m.path == path_str) {
+                continue;
+            }
+            // 自动检测同目录的 mmproj（视觉）文件
+            let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
+            // 端口自动避开已占用的（从 8081 起往上找）
+            let mut port = 8081u16;
+            while self
+                .model_store
+                .models
+                .iter()
+                .any(|m| m.port == port.to_string())
+            {
+                port += 1;
+            }
+            // 读 gguf 头的架构，用来判断该用哪个引擎（读不到就留空，走 llama.cpp）
+            let arch = script::read_gguf_meta(&path_str)
+                .map(|g| g.arch)
+                .unwrap_or_default();
+            let model = LlamaModel {
+                name: name.clone(),
+                path: path_str.clone(),
+                mmproj,
+                port: port.to_string(),
+                params: Default::default(),
+                tuned: Default::default(),
+                note: String::new(),
+                engine: String::new(),
+                arch,
+            };
+            self.model_store.upsert(model);
+            added.push((name, path_str, port.to_string()));
+        }
+
+        if added.is_empty() {
+            self.message = i18n::t("这些模型已经在库里了").to_string();
+            return;
+        }
+        let _ = self.model_store.save();
+
+        if added.len() > 1 || llama_dir.is_empty() {
+            let names: Vec<String> = added
+                .iter()
+                .map(|(n, _, p)| format!("{}(:{})", n, p))
+                .collect();
+            self.message = crate::tf!("已添加 {}", names.join("、"));
+            return;
+        }
+
+        // 单个且配置好了 llama.cpp：保持「添加即自动调优」
+        let (name, path_str, port) = added.into_iter().next().unwrap();
+        self.message = crate::tf!(
+            "已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…",
+            name,
+            port
+        );
+        let llama = llama_dir.to_string();
+        let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let h2 = handle.clone();
+        std::thread::spawn(move || {
+            let res = script::auto_tune_model(&llama, &path_str);
+            let mut g = h2.lock().unwrap();
+            *g = res.map(|p| (name.clone(), p));
+        });
+        self.tune_result_handle = Some(handle);
+    }
+
     fn library_tab(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new(i18n::t("管理本地模型")).strong());
         ui.label(
@@ -2946,69 +3026,34 @@ impl App {
             }
             ui.label(egui::RichText::new(i18n::t("（选 .gguf 文件）")).weak());
         });
+        ui.label(
+            egui::RichText::new(i18n::t("可以把 .gguf 文件直接拖进这个窗口"))
+                .weak()
+                .size(11.0),
+        );
 
         if do_add {
             if let Some(model_path) = pick_gguf_file() {
-                let name = model_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("model")
-                    .trim_end_matches(".gguf")
-                    .to_string();
-                let path_str = model_path.display().to_string();
-                // 自动检测同目录的 mmproj（视觉）文件
-                let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
-                // 端口自动避开已占用的（从 8081 起往上找）
-                let mut port = 8081u16;
-                while self.model_store.models.iter().any(|m| m.port == port.to_string()) {
-                    port += 1;
-                }
-                // 读 gguf 头的架构，用来判断该用哪个引擎（读不到就留空，走 llama.cpp）
-                let arch = script::read_gguf_meta(&path_str)
-                    .map(|g| g.arch)
-                    .unwrap_or_default();
-                let auto_engine = if arch.is_empty() {
-                    "llama"
-                } else {
-                    script::engine_for_arch(&arch)
-                };
-                let model = LlamaModel {
-                    name: name.clone(),
-                    path: path_str.clone(),
-                    mmproj,
-                    port: port.to_string(),
-                    params: Default::default(),
-                    tuned: Default::default(),
-                    note: String::new(),
-                    engine: String::new(),
-                    arch: arch.clone(),
-                };
-                self.model_store.upsert(model);
-                let _ = self.model_store.save();
-
-                let eng_hint = if arch.is_empty() {
-                    i18n::t("架构未知，默认 llama.cpp")
-                } else if auto_engine == "strata" {
-                    i18n::t("架构支持 Strata，默认用 Strata")
-                } else {
-                    i18n::t("架构只支持 llama.cpp")
-                };
-                if llama_dir.is_empty() {
-                    self.message = crate::tf!("已添加 {}（端口 {}）· {}，设置 llama.cpp 路径后可自动调优", name, port, eng_hint);
-                } else {
-                    // 添加即自动调优，完成后 poll_tune_result 自动保存参数
-                    self.message = crate::tf!("已添加 {}（端口 {}）· {}，正在自动调优（约 1~3 分钟）…", name, port, eng_hint);
-                    let llama = llama_dir.clone();
-                    let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
-                    let h2 = handle.clone();
-                    std::thread::spawn(move || {
-                        let res = script::auto_tune_model(&llama, &path_str);
-                        let mut g = h2.lock().unwrap();
-                        *g = res.map(|p| (name.clone(), p));
-                    });
-                    self.tune_result_handle = Some(handle);
-                }
+                self.add_models_from_paths(vec![model_path], &llama_dir);
             }
+        }
+
+        // 把 .gguf 文件拖进窗口就直接收下（只有停在「模型库」页时生效）
+        let dropped: Vec<std::path::PathBuf> = ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("gguf"))
+                        .unwrap_or(false)
+                })
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add_models_from_paths(dropped, &llama_dir);
         }
         ui.add_space(8.0);
         ui.separator();
