@@ -1,0 +1,586 @@
+//! `--wrap` 模式：把引擎进程包一层，把原始日志翻译成中文进度 + 实时速度。
+//!
+//! 这份能力原来由 `scripts/llama/速度显示.py`（311 行 Python）提供，bat 里靠
+//! `py -3 速度显示.py <命令行>` 调它 —— 一旦那个 .py 没跟着同步，脚本就整个起不来
+//! （`[x] 找不到 速度显示.py` + `exit /b 1`）。现在内建进 exe：
+//!
+//! ```text
+//! ai-launcher.exe --wrap "D:\...\llama-server.exe" -m model.gguf ...
+//! ```
+//!
+//! 依据命令行判断引擎类型（`server.py` / `--engine strata` → PolyStrata，否则 llama.cpp），
+//! 逐行解析两家的日志，输出「正在加载模型…」「✅ 服务就绪」「📤 输出完成：152 token，
+//! 速度 58.5 tok/s」这类中文提示，未识别的行原样缩进透传。
+//!
+//! 关闭方式：Ctrl+C 或关窗口。控制台会把 Ctrl+C 广播给同一控制台的子进程，
+//! 引擎会自己退出，不会留下孤儿。
+
+use regex::Regex;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+// ============================ 控制台接回 ============================
+
+/// release 版是 `windows_subsystem = "windows"`，自己不带控制台。
+/// 被 bat 调用时先用 `AttachConsole` 挂回父控制台，再把 stdio 指向 `CONOUT$`，
+/// 否则所有输出都会丢掉。必须在任何 `println!` 之前调用 —— Rust 的 stdout
+/// 句柄是懒取的，先打印就会把 NULL 句柄缓存下来。
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, SetConsoleOutputCP, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        // 中文进度在 cmd 的默认 936 代码页里会变乱码，统一切到 UTF-8。
+        SetConsoleOutputCP(65001);
+
+        let open = |name: &str| -> windows_sys::Win32::Foundation::HANDLE {
+            let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            CreateFileW(
+                w.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+
+        let out = open("CONOUT$");
+        if out != INVALID_HANDLE_VALUE {
+            SetStdHandle(STD_OUTPUT_HANDLE, out);
+            SetStdHandle(STD_ERROR_HANDLE, out);
+        }
+        let input = open("CONIN$");
+        if input != INVALID_HANDLE_VALUE {
+            SetStdHandle(STD_INPUT_HANDLE, input);
+        }
+    }
+}
+
+/// 本地时间 `HH:MM:SS`（不引 chrono，直接问系统）。
+#[cfg(windows)]
+fn ts() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+}
+
+#[cfg(not(windows))]
+fn ts() -> String {
+    "--:--:--".to_string()
+}
+
+fn say(msg: &str) {
+    println!("{}    {}", ts(), msg);
+}
+
+// ============================ 日志规则 ============================
+
+struct Rules {
+    // llama.cpp
+    loading: Regex,
+    loaded: Regex,
+    listen: Regex,
+    task_new: Regex,
+    prompt_ok: Regex,
+    eval_ok: Regex,
+    progress: Regex,
+    draft: Regex,
+    release: Regex,
+    cancel: Regex,
+    err: Regex,
+    ctxwarn: Regex,
+    // PolyStrata
+    st_start: Regex,
+    st_weights: Regex,
+    st_tensors: Regex,
+    st_experts: Regex,
+    st_cachef: Regex,
+    st_almost: Regex,
+    st_hybrid: Regex,
+    st_ctx: Regex,
+    st_warm: Regex,
+    st_model: Regex,
+    st_ready: Regex,
+    st_req: Regex,
+    st_idle: Regex,
+}
+
+fn rules() -> &'static Rules {
+    static R: OnceLock<Rules> = OnceLock::new();
+    R.get_or_init(|| Rules {
+        loading: Regex::new(r"(?i)loading model").unwrap(),
+        loaded: Regex::new(r"model loaded|llama_model_loader: loaded|load: model size").unwrap(),
+        listen: Regex::new(r"(?i)listening on|server is listening|starting the main loop").unwrap(),
+        task_new: Regex::new(r"launch_slot_?: id\s+(\d+) \| task\s+(\d+) \| processing task").unwrap(),
+        prompt_ok: Regex::new(
+            r"prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*([\d.]+)\s*tokens?\s*\(\s*([\d.]+)\s*ms per token,\s*([\d.]+)\s*tokens per second\)",
+        )
+        .unwrap(),
+        // Python 版用了 `(?<!prompt )` 反向前瞻，Rust regex 不支持；
+        // 改成先匹配宽泛形式，再在外面判断这行是不是 prompt eval。
+        eval_ok: Regex::new(
+            r"eval time\s*=\s*([\d.]+)\s*ms\s*/\s*([\d.]+)\s*(?:runs|tokens?)\s*\(\s*([\d.]+)\s*ms per (?:run|token),\s*([\d.]+)\s*tokens per second\)",
+        )
+        .unwrap(),
+        progress: Regex::new(r"print_timing: id\s+(\d+) \| task\s+(\d+) \| n_gen\s*=\s*(\d+), tg\s*=\s*([\d.]+) t/s").unwrap(),
+        draft: Regex::new(r"draft acceptance\s*=\s*([\d.]+) \(\s*(\d+) accepted /\s*(\d+) generated\)").unwrap(),
+        release: Regex::new(r"slot\s+release: id\s+(\d+) \| task\s+(\d+) \| stop processing: n_tokens\s*=\s*(\d+)").unwrap(),
+        cancel: Regex::new(r"stop: cancel task, id_task\s*=\s*(\d+)").unwrap(),
+        err: Regex::new(r"^\s*[\d.]+\s+E\s+").unwrap(),
+        ctxwarn: Regex::new(r"(?i)n_ctx.*(exceed|too (?:large|big))|context (?:shift|full)").unwrap(),
+
+        st_start: Regex::new(r"\[strata\] starting the engine").unwrap(),
+        st_weights: Regex::new(r"\[strata\] reading the model|\[strata\] weights").unwrap(),
+        st_tensors: Regex::new(r"(\d+) tensors \(layout checked\).*?([\d.]+) GiB on the GPU").unwrap(),
+        st_experts: Regex::new(r"\[strata\] experts loaded: (.+)$").unwrap(),
+        st_cachef: Regex::new(r"\[strata\] filling the GPU.s expert cache").unwrap(),
+        st_almost: Regex::new(r"\[strata\] almost ready").unwrap(),
+        st_hybrid: Regex::new(r"hybrid experts: (\d+) of (\d+) per layer in VRAM \(([\d.]+) GiB\)").unwrap(),
+        st_ctx: Regex::new(r"context (\d+) cells.*?, ([\d.]+) GiB of VRAM free").unwrap(),
+        st_warm: Regex::new(r"warmed up in ([\d.]+) s").unwrap(),
+        st_model: Regex::new(r"\[strata\] the model is now (\S+) \(context (\d+) tokens\)").unwrap(),
+        st_ready: Regex::new(r"^ready: (http://\S+)").unwrap(),
+        st_req: Regex::new(
+            r"\[strata\] request prompt (\d+) cached (\d+) output (\d+) prompt_read ([\d.]+) ms total ([\d.]+) ms prefill (\S+) tok/s decode (\S+) tok/s(?:, drafts accepted (\d+) of (\d+))?",
+        )
+        .unwrap(),
+        st_idle: Regex::new(r"\[strata\] the engine has said nothing for (\d+) s").unwrap(),
+    })
+}
+
+fn num(x: &str) -> Option<f64> {
+    x.parse::<f64>().ok()
+}
+
+/// `Some(v)` 就把数字格式化成一位小数，`None` 就原样回退成字符串。
+fn tps(raw: &str) -> String {
+    match num(raw) {
+        Some(v) => format!("{:.1} tok/s", v),
+        None => raw.to_string(),
+    }
+}
+
+// ============================ 状态 ============================
+
+struct State {
+    task: Option<u32>,
+    last_progress: Instant,
+    first_token_seen: bool,
+    t0: Instant,
+    last_line: Instant,
+    ready: bool,
+    req_n: u32,
+}
+
+impl State {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            task: None,
+            last_progress: now,
+            first_token_seen: false,
+            t0: now,
+            last_line: now,
+            ready: false,
+            req_n: 0,
+        }
+    }
+}
+
+// ============================ 入口 ============================
+
+/// `main()` 最开头调用：命中 `--wrap` 就接管整个进程，返回退出码；
+/// 否则返回 `None` 让 GUI 照常起来。
+pub fn maybe_run() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) != Some("--wrap") {
+        return None;
+    }
+
+    #[cfg(windows)]
+    attach_console();
+
+    let cmd = &args[1..];
+    if cmd.is_empty() {
+        println!("用法: ai-launcher.exe --wrap <要启动的命令...>");
+        println!("  例如: ai-launcher.exe --wrap \"D:\\llama\\llama-server.exe\" -m model.gguf -c 16384");
+        return Some(2);
+    }
+
+    Some(run_wrapped(cmd))
+}
+
+fn run_wrapped(cmd: &[String]) -> i32 {
+    let joined = cmd.join(" ").to_lowercase();
+    let poly = joined.contains("server.py") || joined.contains("--engine strata");
+
+    let title = if poly {
+        "PolyStrata（strata 引擎）"
+    } else {
+        "llama.cpp（llama-server）"
+    };
+
+    println!();
+    println!("  ========================================================");
+    println!("   速度显示已启动 —— 引擎：{}", title);
+    println!("   加载通常 10-60 秒，看到「✅ 服务就绪」再提问");
+    println!("  ========================================================");
+    println!();
+
+    let mut child = match Command::new(&cmd[0])
+        .args(&cmd[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            say(&format!("❌ 启动失败：{}（命令：{}）", e, cmd[0]));
+            return 1;
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let state = Arc::new(Mutex::new(State::new()));
+
+    // llama.cpp 的日志全走 stderr，strata 走 stdout —— 两边都收，统一进同一个解析器。
+    let mut handles = Vec::new();
+    if let Some(out) = stdout {
+        let st = state.clone();
+        handles.push(std::thread::spawn(move || pump(BufReader::new(out), st, poly)));
+    }
+    if let Some(err) = stderr {
+        let st = state.clone();
+        handles.push(std::thread::spawn(move || pump(BufReader::new(err), st, poly)));
+    }
+
+    // 心跳：引擎长时间没日志时提示一次，免得看着像死机。
+    loop {
+        std::thread::sleep(Duration::from_millis(1000));
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        let maybe_hint = {
+            let mut s = state.lock().unwrap();
+            let idle = s.last_line.elapsed().as_secs();
+            if s.ready && idle >= 15 {
+                let hit = if poly {
+                    idle >= 30
+                } else {
+                    // llama 空闲时不打扰，只有正在生成才提示
+                    s.task.is_some()
+                };
+                if hit {
+                    s.last_line = Instant::now();
+                    Some(idle)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(idle) = maybe_hint {
+            if poly {
+                say(&format!("⏳ {} 秒没有新日志（空闲或正在生成，引擎没死）", idle));
+            } else {
+                say(&format!(
+                    "⏳ {} 秒没有新日志……引擎还活着（生成中），速度请等这次请求结束",
+                    idle
+                ));
+            }
+        }
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let code = match child.wait() {
+        Ok(st) => st.code().unwrap_or(0),
+        Err(_) => 0,
+    };
+    say(&format!("ℹ 引擎已退出（退出码 {}）", code));
+    code
+}
+
+fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: bool) {
+    let r = rules();
+
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            continue;
+        }
+        state.lock().unwrap().last_line = Instant::now();
+
+        if poly {
+            if r.st_start.is_match(line) {
+                say("⏳ 正在启动 strata 引擎……");
+                continue;
+            }
+            if r.st_weights.is_match(line) {
+                say("⏳ 正在读取模型权重……");
+                continue;
+            }
+            if let Some(c) = r.st_tensors.captures(line) {
+                say(&format!(
+                    "✅ {} 个张量放进显存（{} GiB）",
+                    &c[1],
+                    &c[2]
+                ));
+                continue;
+            }
+            if let Some(c) = r.st_experts.captures(line) {
+                let names = &c[1];
+                let shown: String = names.chars().take(110).collect();
+                say(&format!("✅ 专家已载入：{}", shown));
+                continue;
+            }
+            if r.st_cachef.is_match(line) {
+                say("⏳ 正在填装显存里的专家缓存……");
+                continue;
+            }
+            if r.st_almost.is_match(line) {
+                say("⏳ 快好了……");
+                continue;
+            }
+            if let Some(c) = r.st_hybrid.captures(line) {
+                say(&format!(
+                    "   显存里放着每层 {}/{} 个专家（{} GiB），其余在内存",
+                    &c[1], &c[2], &c[3]
+                ));
+                continue;
+            }
+            if let Some(c) = r.st_ctx.captures(line) {
+                say(&format!(
+                    "   上下文 {} tokens，显存还空 {} GiB",
+                    &c[1], &c[2]
+                ));
+                continue;
+            }
+            if let Some(c) = r.st_warm.captures(line) {
+                say(&format!("✅ 热身完成（{} 秒）", &c[1]));
+                continue;
+            }
+            if let Some(c) = r.st_model.captures(line) {
+                say(&format!("ℹ 已切换到模型 {}（上下文 {}）", &c[1], &c[2]));
+                continue;
+            }
+            if let Some(c) = r.st_ready.captures(line) {
+                state.lock().unwrap().ready = true;
+                say(&format!("✅ 服务就绪：{}", &c[1]));
+                say("   （首次提问要预填，会慢一些；之后有缓存会快很多）");
+                continue;
+            }
+            if let Some(c) = r.st_req.captures(line) {
+                let n = {
+                    let mut s = state.lock().unwrap();
+                    s.req_n += 1;
+                    s.req_n
+                };
+                let read_ms: f64 = c[4].parse().unwrap_or(0.0);
+                let total_ms: f64 = c[5].parse().unwrap_or(0.0);
+                let read_s = read_ms / 1000.0;
+                let gen_s = ((total_ms - read_ms) / 1000.0).max(0.0);
+                say(&format!(
+                    "📥 请求 #{}：输入 {} token（复用 {}），预填 {}，用了 {:.1} 秒",
+                    n,
+                    &c[1],
+                    &c[2],
+                    tps(&c[6]),
+                    read_s
+                ));
+                say(&format!(
+                    "📤 输出 {} token，解码 {}，用了 {:.1} 秒",
+                    &c[3],
+                    tps(&c[7]),
+                    gen_s
+                ));
+                if let (Some(a), Some(b)) = (c.get(8), c.get(9)) {
+                    let a: i64 = a.as_str().parse().unwrap_or(0);
+                    let b: i64 = b.as_str().parse().unwrap_or(0);
+                    if b != 0 {
+                        say(&format!(
+                            "🎲 MTP 草稿接受率 {:.0}%（{}/{}）",
+                            100.0 * a as f64 / b as f64,
+                            a,
+                            b
+                        ));
+                    }
+                }
+                continue;
+            }
+            if let Some(c) = r.st_idle.captures(line) {
+                say(&format!(
+                    "⏳ 引擎还在算（已经 {} 秒没有新日志，不是死机）",
+                    &c[1]
+                ));
+                continue;
+            }
+            let lower = line.to_lowercase();
+            if lower.contains("[strata]")
+                && ["error", "failed", "cannot", "refused", "did not start"]
+                    .iter()
+                    .any(|k| lower.contains(k))
+            {
+                say(&format!("❌ {}", line.trim()));
+                continue;
+            }
+            println!("        {}", clip(line, 160));
+            continue;
+        }
+
+        // ===================== llama.cpp =====================
+        if r.loading.is_match(line) {
+            say("⏳ 正在加载模型……（几十秒，别急）");
+            continue;
+        }
+        if r.loaded.is_match(line) {
+            say("✅ 模型已加载进显存");
+            continue;
+        }
+        if r.listen.is_match(line) {
+            state.lock().unwrap().ready = true;
+            say("✅ 服务就绪，可以开始提问了");
+            say("   （首次提问还要预填上下文，会比后面几次慢）");
+            continue;
+        }
+
+        if let Some(c) = r.task_new.captures(line) {
+            let task: u32 = c[2].parse().unwrap_or(0);
+            {
+                let mut s = state.lock().unwrap();
+                s.task = Some(task);
+                s.first_token_seen = false;
+                s.last_progress = Instant::now();
+                s.t0 = Instant::now();
+            }
+            say(&format!("📥 收到请求 #{}，正在预填提示词……", task));
+            continue;
+        }
+
+        if let Some(c) = r.prompt_ok.captures(line) {
+            let n: f64 = c[1].parse().unwrap_or(0.0);
+            let speed = tps(&c[4]);
+            say(&format!(
+                "📊 本次输入 {} token，预填速度 {}",
+                n as i64, speed
+            ));
+            continue;
+        }
+
+        // prompt eval 那行已经被上面吃掉，能走到这里的才是输出阶段
+        if !line.contains("prompt eval time") {
+            if let Some(c) = r.eval_ok.captures(line) {
+                let n: f64 = c[1].parse().unwrap_or(0.0);
+                let speed = tps(&c[4]);
+                say(&format!("📤 输出完成：{} token，速度 {}", n as i64, speed));
+                continue;
+            }
+        }
+
+        if let Some(c) = r.progress.captures(line) {
+            let n_gen: i64 = c[3].parse().unwrap_or(0);
+            let tg: f64 = c[4].parse().unwrap_or(0.0);
+            let first = {
+                let mut s = state.lock().unwrap();
+                if s.last_progress.elapsed() >= Duration::from_millis(1000) {
+                    s.last_progress = Instant::now();
+                    if s.first_token_seen {
+                        Some(false)
+                    } else {
+                        s.first_token_seen = true;
+                        Some(true)
+                    }
+                } else {
+                    None
+                }
+            };
+            match first {
+                Some(true) => {
+                    let waited = state.lock().unwrap().t0.elapsed().as_secs_f64();
+                    say(&format!(
+                        "✅ 首个 token 出来了（等了 {:.1} 秒，模型没死）",
+                        waited
+                    ));
+                    say(&format!("📤 已生成 {} token，速度 {:.1} tok/s", n_gen, tg));
+                }
+                Some(false) => {
+                    say(&format!("📤 已生成 {} token，速度 {:.1} tok/s", n_gen, tg));
+                }
+                None => {}
+            }
+            continue;
+        }
+
+        if let Some(c) = r.release.captures(line) {
+            let n: i64 = c[3].parse().unwrap_or(0);
+            say(&format!(
+                "✅ 请求 #{} 结束，本次共处理 {} token",
+                &c[2], n
+            ));
+            state.lock().unwrap().task = None;
+            continue;
+        }
+
+        if let Some(c) = r.cancel.captures(line) {
+            say(&format!("⚠ 请求 #{} 被中断（点了停止，或者超时）", &c[1]));
+            continue;
+        }
+
+        if let Some(c) = r.draft.captures(line) {
+            let ratio: f64 = c[1].parse().unwrap_or(0.0);
+            say(&format!(
+                "🎲 MTP 草稿接受率 {:.0}%（{}/{}）",
+                ratio * 100.0,
+                &c[2],
+                &c[3]
+            ));
+            continue;
+        }
+
+        if r.err.is_match(line) {
+            say(&format!("❌ {}", line.trim()));
+            continue;
+        }
+        if r.ctxwarn.is_match(line) {
+            let shown: String = line.trim().chars().take(120).collect();
+            say(&format!("⚠ 上下文可能不够：{}", shown));
+            continue;
+        }
+        if line.contains("print_timing")
+            || line.starts_with("[spec]")
+            || line.starts_with("slot print")
+        {
+            continue;
+        }
+
+        println!("        {}", clip(line, 160));
+    }
+}
+
+/// 按字符截断（不能按字节切，否则中文会切出半个字）。
+fn clip(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}

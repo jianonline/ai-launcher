@@ -139,13 +139,14 @@ dependencies = [
 
 [[package]]
 name = "ai-launcher"
-version = "1.0.20"
+version = "1.0.21"
 dependencies = [
  "eframe",
  "egui",
  "egui_extras",
  "regex",
  "serde_json",
+ "windows-sys 0.61.2",
  "winres",
 ]
 
