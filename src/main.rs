@@ -2798,11 +2798,12 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.add_space(3.0);
                     ui.add(
-                        egui::Image::new((self.saya_logo.id(), egui::vec2(26.0, 26.0)))
-                            .rounding(egui::Rounding::same(6.0)),
+                        egui::Image::new((self.saya_logo.id(), egui::vec2(32.0, 32.0)))
+                            .rounding(egui::Rounding::same(8.0)),
                     );
-                    ui.add_space(2.0);
+                    ui.add_space(7.0);
                     ui.label(egui::RichText::new(i18n::t("模型启动器")).size(17.0).strong());
                     ui.add_space(12.0);
                     theme::chip(ui, &crate::tf!("显存 {}", self.status.vram), th.text_weak);
