@@ -1,6 +1,6 @@
 [package]
 name = "ai-launcher"
-version = "1.0.19"
+version = "1.0.20"
 edition = "2021"
 description = "本地模型启动器（Rust 版）- 扫描 scripts/ 目录的模型脚本，点一下切换模型"
 

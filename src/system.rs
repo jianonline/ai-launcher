@@ -709,7 +709,63 @@ pub fn test_proxy(proxy: &str) -> String {
 }
 
 pub fn strata_supported_archs() -> Vec<String> {
+    // 结果进程内缓存：UI 每帧都会问一次，不能每帧去 spawn 引擎。
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(compute_strata_supported_archs).clone()
+}
+
+/// 真正干活的版本：主引擎 `--families` ∪ shapes 目录名。
+/// 从 `components/engine/<ver>/strata.exe` 里挑最新的一版主引擎。
+/// 只用来问 `--families`，不加载模型，所以挑哪版都行，取最新最稳。
+fn strata_engine_exe() -> Option<std::path::PathBuf> {
+    let engines = strata_components_dir()?.join("engine");
+    let mut best: Option<(String, std::path::PathBuf)> = None;
+    for e in std::fs::read_dir(&engines).ok()?.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
+        let exe = e.path().join("strata.exe");
+        if !exe.is_file() {
+            continue;
+        }
+        // 目录名形如 0.1.70-windows-x86_64-cuda-cuda12，取第一段的版本号比较
+        let name = e.file_name().to_string_lossy().to_string();
+        let ver = name.split('-').next().unwrap_or("").to_string();
+        if best.as_ref().map(|(v, _)| ver > *v).unwrap_or(true) {
+            best = Some((ver, exe));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn compute_strata_supported_archs() -> Vec<String> {
+    // 基线是引擎历史上认过的两类。引擎自报只做**增补**，不做删减：
+    // strata 命令不在 PATH 时（首次启动、便携解压、只装了 components 没装 bin）
+    // 探测会落空，这时必须还能把 qwen4exp 判给 strata，不能退化成 llama。
     let mut set: Vec<String> = vec!["qwen4exp".to_string(), "qwen35moe".to_string()];
+    // 1) 主引擎自报：`strata.exe --families` 直接打印它认的架构名（不加载模型，秒回）。
+    //    引擎将来加新架构时靠这一条自动跟上。
+    //    注意这里直接从 components/engine 里找引擎本体，**不走 StrataInfo::probe()**：
+    //    后者找的是 PATH/安装里的 strata.cmd，很多机器只有 components 没有 bin。
+    if let Some(exe) = strata_engine_exe() {
+        let out = run_strata_cmd(&exe.to_string_lossy(), &["--families"]);
+        let line = out
+            .lines()
+            .map(|l| l.trim())
+            .find(|l| {
+                let low = l.to_ascii_lowercase();
+                !l.is_empty() && !low.contains("unknown") && !low.contains("strata generate")
+            });
+        if let Some(line) = line {
+            for tok in line.split_whitespace() {
+                let n = tok.to_lowercase();
+                if !n.is_empty() && !set.iter().any(|s| s == &n) {
+                    set.push(n);
+                }
+            }
+        }
+    }
+    // 2) 分架构引擎（shapes/<arch>/）：目录名就是它认的架构
     if let Some(comp) = strata_components_dir() {
         if let Ok(rd) = std::fs::read_dir(comp.join("shapes")) {
             for e in rd.flatten() {
