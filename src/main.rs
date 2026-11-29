@@ -77,6 +77,8 @@ const FONT_PATH: f32 = 10.5;
 const FONT_TITLE_S: f32 = 13.0;
 
 struct App {
+    /// 顶部条 logo（Saya 头像，64x64 RGBA 内嵌，零依赖）
+    saya_logo: egui::TextureHandle,
     scripts: Vec<ModelScript>,
     /// 上一帧耗时（毫秒），设置页用来判断渲染是不是慢
     frame_ms: f32,
@@ -209,6 +211,14 @@ impl App {
         setup_fonts(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
+        let saya_logo = cc.egui_ctx.load_texture(
+            "saya_logo",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [64, 64],
+                include_bytes!("../assets/logo64.rgba"),
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         // 老版本把脚本平铺在 scripts/ 根目录，这里按 @kind 挪进 llama/strata/comfyui/sd（幂等）
         script::migrate_flat_scripts();
         let mut scripts = script::scan_scripts();
@@ -221,6 +231,7 @@ impl App {
         let status = SystemStatus::probe();
         Self {
             scripts,
+            saya_logo,
             frame_ms: 0.0,
             fonts_warmed: false,
             path_issues: Vec::new(),
@@ -2787,6 +2798,11 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Image::new((self.saya_logo.id(), egui::vec2(26.0, 26.0)))
+                            .rounding(egui::Rounding::same(6.0)),
+                    );
+                    ui.add_space(2.0);
                     ui.label(egui::RichText::new(i18n::t("模型启动器")).size(17.0).strong());
                     ui.add_space(12.0);
                     theme::chip(ui, &crate::tf!("显存 {}", self.status.vram), th.text_weak);
