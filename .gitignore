@@ -25,3 +25,7 @@
 /docs-*.png
 /slow.log
 /port_overrides.json
+
+# 引擎下载（本机，几百 MB）
+/llamacpp/
+/strata/

@@ -416,4 +416,33 @@ static EN: &[(&str, &str)] = &[
     ("调参输出", "Tuner output"),
     ("这个脚本里没找到 --model 参数，无法确定要调哪个模型", "No --model argument in this script, so the target model is unknown"),
     ("（引擎：{}）", " (engine: {})"),
+    ("引擎", "Engines"),
+    (
+        "本机没有、或想升级时，直接下到程序目录的 llamacpp\\ / strata\\，装完自动改指向。",
+        "When an engine is missing or outdated, download it into llamacpp\\ / strata\\ next to the app - the path is repointed automatically.",
+    ),
+    ("检查并更新", "Check & update"),
+    (
+        "拉取最新带 Windows CUDA 二进制的 pre-release，下到 llamacpp\\",
+        "Fetch the newest pre-release that ships Windows CUDA binaries into llamacpp\\",
+    ),
+    ("指定目录", "Choose folder"),
+    ("打开目录", "Open folder"),
+    ("下载并装到程序目录", "Download into app folder"),
+    (
+        "下官方 setup.exe 并静默安装到 strata\\，校验 sha256",
+        "Download the official setup.exe and install it silently into strata\\, verifying sha256",
+    ),
+    ("完成：{}", "Done: {}"),
+    ("失败", "Failed"),
+    ("清除", "Dismiss"),
+    ("未找到", "Not found"),
+    ("依赖的开源项目", "Open-source projects used"),
+    (
+        "没有这几个项目，这个启动器没有任何东西可启动；引擎与格式都归它们所有，本项目只负责起停与参数。",
+        "Without these projects this launcher would have nothing to start; the engines and formats belong to them - this app only handles start, stop and arguments.",
+    ),
+    ("已开始下载 llama.cpp，进度见下方", "llama.cpp download started - progress below"),
+    ("已开始下载 Strata 安装包，进度见下方", "Strata installer download started - progress below"),
+    ("启动失败：{}", "Failed to start: {}"),
 ];

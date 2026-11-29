@@ -1,0 +1,321 @@
+//! 引擎（llama.cpp / Strata）的检查更新、下载与安装。
+//!
+//! 下载与解压都交给 PowerShell 做（Windows 自带，不引第三方 crate），
+//! 进度通过 `%LOCALAPPDATA%\ai-launcher\engine-job.json` 回传，界面轮询读它。
+
+use std::path::PathBuf;
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub const LLAMA_REPO: &str = "ggml-org/llama.cpp";
+pub const STRATA_REPO: &str = "Niko1221/Strata";
+
+/// 后台任务的状态，字段与 json 一一对应。
+#[derive(Clone, Debug, Default)]
+pub struct Job {
+    pub running: bool,
+    pub kind: String,
+    pub phase: String,
+    pub pct: f32,
+    pub detail: String,
+    pub done: bool,
+    pub ok: bool,
+    pub version: String,
+    pub new_path: String,
+}
+
+pub fn appdata_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(base).join("ai-launcher")
+}
+
+/// 程序自己所在的目录（引擎默认装到这里的子目录）。
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn llama_root() -> PathBuf {
+    exe_dir().join("llamacpp")
+}
+
+pub fn strata_root() -> PathBuf {
+    exe_dir().join("strata")
+}
+
+pub fn job_file() -> PathBuf {
+    appdata_dir().join("engine-job.json")
+}
+
+/// 读回进度；文件不存在或坏了都返回默认值。
+pub fn read_job() -> Job {
+    let text = std::fs::read_to_string(job_file()).unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    Job {
+        running: v["running"].as_bool().unwrap_or(false),
+        kind: v["kind"].as_str().unwrap_or("").to_string(),
+        phase: v["phase"].as_str().unwrap_or("").to_string(),
+        pct: v["pct"].as_f64().unwrap_or(0.0) as f32,
+        detail: v["detail"].as_str().unwrap_or("").to_string(),
+        done: v["done"].as_bool().unwrap_or(false),
+        ok: v["ok"].as_bool().unwrap_or(false),
+        version: v["version"].as_str().unwrap_or("").to_string(),
+        new_path: v["new_path"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+pub fn clear_job() {
+    let _ = std::fs::remove_file(job_file());
+}
+
+fn ps_quote(p: &str) -> String {
+    format!("'{}'", p.replace('\'', "''"))
+}
+
+/// llama.cpp 当前目录的版本标签（`llama-b12833-windows-cuda135-x64` → `b12833`）。
+pub fn llama_tag_of(dir: &str) -> String {
+    let name = std::path::Path::new(dir)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // 抓第一段 b<数字>
+    let bytes: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 'b' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            return bytes[i..j].iter().collect();
+        }
+        i += 1;
+    }
+    String::new()
+}
+
+fn write_script(name: &str, body: &str) -> std::io::Result<PathBuf> {
+    let dir = appdata_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    // PowerShell 5.1 读无 BOM 的 UTF-8 会把中文弄乱，带 BOM 最稳
+    let mut bytes = Vec::with_capacity(body.len() + 3);
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(body.as_bytes());
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
+fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
+    let mut cmd = Command::new("powershell");
+    cmd.arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(script);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    // 不 wait：让它在后台跑，Child 掉了进程也继续
+    let _ = cmd.spawn()?;
+    Ok(())
+}
+
+fn progress_fn(kind: &str) -> String {
+    format!(
+        r#"
+function SetProg([string]$phase, [double]$pct, [string]$detail, [bool]$done, [bool]$ok, [string]$ver, [string]$np) {{
+  $o = [ordered]@{{
+    running = (-not $done); kind = '{kind}'; phase = $phase; pct = $pct
+    detail = $detail; done = $done; ok = $ok; version = $ver; new_path = $np
+  }}
+  $json = $o | ConvertTo-Json -Compress
+  [IO.File]::WriteAllText($prog, $json, (New-Object System.Text.UTF8Encoding($false)))
+}}
+"#
+    )
+}
+
+/// 通用的分块下载（每 1 MB 回一次进度）。
+fn download_fn() -> &'static str {
+    r#"
+function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [string]$ver) {
+  Add-Type -AssemblyName System.Net.Http
+  $client = New-Object System.Net.Http.HttpClient
+  $client.Timeout = [TimeSpan]::FromHours(3)
+  $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+  $resp.EnsureSuccessStatusCode() | Out-Null
+  if ($size -le 0) { $size = [int64]$resp.Content.Headers.ContentLength }
+  $src = $resp.Content.ReadAsStreamAsync().Result
+  $fs = [IO.File]::Create($out)
+  $buf = New-Object byte[] (1048576)
+  $got = 0
+  $last = -10.0
+  while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
+    $fs.Write($buf, 0, $n)
+    $got += $n
+    $pct = 0.0
+    if ($size -gt 0) { $pct = [math]::Round($got * 100.0 / $size, 1) }
+    if (($pct - $last) -ge 1.0) {
+      $d = ('{0:N0} / {1:N0} MB' -f ($got / 1MB), ($size / 1MB))
+      SetProg $phase $pct $d $false $false $ver ''
+      $last = $pct
+    }
+  }
+  $fs.Dispose(); $src.Dispose(); $client.Dispose()
+}
+"#
+}
+
+/// 启动 llama.cpp 更新（下载最新带 Windows CUDA 13.5 二进制的 pre-release）。
+pub fn spawn_llama_update() -> std::io::Result<()> {
+    let prog = ps_quote(&job_file().to_string_lossy());
+    let root = ps_quote(&llama_root().to_string_lossy());
+    let body = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$prog = {prog}
+$root = {root}
+New-Item -ItemType Directory -Force -Path (Join-Path $root 'downloads') | Out-Null
+{progress}{download}
+try {{
+  SetProg '检查更新' 0 '正在读取 llama.cpp 的 release 列表' $false $false '' ''
+  $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20' -Headers @{{ 'User-Agent' = 'ai-launcher' }} -TimeoutSec 40
+  $pats = @('llama-b*-bin-win-cuda-13.5-x64.zip', 'llama-b*-bin-win-cuda-12.4-x64.zip', 'llama-b*-bin-win-cpu-x64.zip')
+  $pick = $null
+  foreach ($r in $rels) {{
+    foreach ($pat in $pats) {{
+      $a = $r.assets | Where-Object {{ $_.name -like $pat }} | Select-Object -First 1
+      if ($a) {{ $pick = [ordered]@{{ tag = $r.tag_name; name = $a.name; url = $a.browser_download_url; size = [int64]$a.size }}; break }}
+    }}
+    if ($pick) {{ break }}
+  }}
+  if (-not $pick) {{ throw '上游没有找到 Windows 版 llama.cpp 二进制包' }}
+  $zip = Join-Path (Join-Path $root 'downloads') $pick.name
+  $ok = $false
+  if ((Test-Path $zip) -and ((Get-Item $zip).Length -eq $pick.size)) {{
+    $ok = $true
+    SetProg '下载' 100 '压缩包已存在，跳过下载' $false $false $pick.tag ''
+  }}
+  if (-not $ok) {{
+    SetProg '下载' 0 $pick.name $false $false $pick.tag ''
+    Get-File $pick.url $zip $pick.size '下载' $pick.tag
+  }}
+  SetProg '解压' 100 '正在展开压缩包' $false $false $pick.tag ''
+  $tmp = Join-Path $root ('_tmp-' + $pick.tag)
+  if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force }}
+  Expand-Archive -Path $zip -DestinationPath $tmp -Force
+  $exe = Get-ChildItem -Path $tmp -Recurse -Filter 'llama-server.exe' | Select-Object -First 1
+  if (-not $exe) {{ throw '压缩包里没有 llama-server.exe' }}
+  $srcDir = $exe.Directory.FullName
+  $dst = Join-Path $root ('llama-' + $pick.tag)
+  if (Test-Path $dst) {{ Remove-Item $dst -Recurse -Force }}
+  New-Item -ItemType Directory -Force -Path $dst | Out-Null
+  Get-ChildItem -Path $srcDir -Force | Move-Item -Destination $dst -Force
+  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  SetProg '完成' 100 ('已安装 llama.cpp ' + $pick.tag) $true $true $pick.tag $dst
+}} catch {{
+  SetProg '失败' 0 $_.Exception.Message $true $false '' ''
+}}
+"#,
+        prog = prog,
+        root = root,
+        progress = progress_fn("llama"),
+        download = download_fn()
+    );
+    let script = write_script("engine-llama.ps1", &body)?;
+    run_hidden(&script)
+}
+
+/// 启动 Strata 安装/更新（官方 setup.exe 静默装到程序子目录）。
+pub fn spawn_strata_install() -> std::io::Result<()> {
+    let prog = ps_quote(&job_file().to_string_lossy());
+    let root = ps_quote(&strata_root().to_string_lossy());
+    let body = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$prog = {prog}
+$root = {root}
+New-Item -ItemType Directory -Force -Path $root | Out-Null
+{progress}{download}
+try {{
+  SetProg '检查更新' 0 '正在读取 Strata 最新版本信息' $false $false '' ''
+  $j = Invoke-RestMethod -Uri 'https://github.com/Niko1221/Strata/releases/latest/download/latest.json' -TimeoutSec 40
+  $p = $j.platforms.'windows-x86_64'
+  if (-not $p) {{ throw 'Strata 没有提供 Windows 安装包' }}
+  $ver = [string]$j.version
+  $exe = Join-Path $root ('Strata-' + $ver + '-windows-x64-setup.exe')
+  $size = [int64]$p.size
+  $ok = $false
+  if ((Test-Path $exe) -and ((Get-Item $exe).Length -eq $size)) {{
+    $ok = $true
+    SetProg '下载' 100 '安装包已存在，跳过下载' $false $false $ver ''
+  }}
+  if (-not $ok) {{
+    SetProg '下载' 0 ('Strata ' + $ver) $false $false $ver ''
+    Get-File $p.url $exe $size '下载' $ver
+  }}
+  SetProg '校验' 100 '正在校验 sha256' $false $false $ver ''
+  $h = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+  if ($h -ne $p.sha256.ToLower()) {{ throw ('sha256 不匹配：' + $h) }}
+  SetProg '安装' 100 '正在静默安装到程序目录' $false $false $ver ''
+  $proc = Start-Process -FilePath $exe -ArgumentList '/S', ('/D=' + $root) -Wait -PassThru
+  if ($proc.ExitCode -ne 0) {{ throw ('安装器返回 ' + $proc.ExitCode) }}
+  $cmd = Join-Path $root 'control\bin\strata.cmd'
+  if (-not (Test-Path $cmd)) {{ throw '安装完成但没找到 control\bin\strata.cmd' }}
+  SetProg '完成' 100 ('已安装 Strata ' + $ver) $true $true $ver $root
+}} catch {{
+  SetProg '失败' 0 $_.Exception.Message $true $false '' ''
+}}
+"#,
+        prog = prog,
+        root = root,
+        progress = progress_fn("strata"),
+        download = download_fn()
+    );
+    let script = write_script("engine-strata.ps1", &body)?;
+    run_hidden(&script)
+}
+
+/// 路径里是否有 llama-server.exe。
+pub fn has_llama_server(dir: &str) -> bool {
+    !dir.is_empty() && std::path::Path::new(dir).join("llama-server.exe").is_file()
+}
+
+/// 路径里是否有 control\bin\strata.cmd。
+pub fn has_strata_cmd(dir: &str) -> bool {
+    !dir.is_empty()
+        && std::path::Path::new(dir)
+            .join("control")
+            .join("bin")
+            .join("strata.cmd")
+            .is_file()
+}
+
+/// 挑一个「本机看着像装过 llama.cpp」的目录（找不到返回空）。
+pub fn guess_llama_dir() -> String {
+    let mut cands: Vec<String> = Vec::new();
+    if let Ok(v) = std::env::var("LLAMA_DIR") {
+        cands.push(v);
+    }
+    cands.push(r"D:\llama".to_string());
+    if let Ok(d) = std::fs::read_dir(r"D:\llama") {
+        for e in d.flatten() {
+            let p = e.path();
+            if p.is_dir() && p.join("llama-server.exe").is_file() {
+                cands.push(p.to_string_lossy().to_string());
+            }
+        }
+    }
+    cands
+        .into_iter()
+        .find(|c| has_llama_server(c))
+        .unwrap_or_default()
+}

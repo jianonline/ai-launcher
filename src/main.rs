@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod engine;
 mod i18n;
 mod model_store;
 mod proc;
@@ -175,6 +176,12 @@ struct App {
     /// Strata 探测结果（后台线程写入；None = 还没探测完）
     strata_slot: std::sync::Arc<std::sync::Mutex<Option<system::StrataInfo>>>,
     strata_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 引擎下载/安装的进度（由 engine.rs 的后台 PowerShell 写 json，这里轮询读）
+    engine_job: engine::Job,
+    /// 本次任务的结果是否已经落到 config 里（避免每帧重复写盘）
+    engine_applied: bool,
+    /// 上次读进度文件的时间
+    engine_poll_at: std::time::Instant,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -300,6 +307,9 @@ impl App {
             comfy_ver: None,
             strata_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            engine_job: engine::read_job(),
+            engine_applied: false,
+            engine_poll_at: std::time::Instant::now(),
         }
     }
 
@@ -1510,6 +1520,45 @@ impl App {
                             .weak(),
                     );
                 });
+            ui.add_space(14.0);
+            theme::section(ui, i18n::t("依赖的开源项目"));
+            egui::Grid::new("about_deps_grid")
+                .num_columns(4)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    for (name, repo, author, lic) in [
+                        ("llama.cpp", "ggml-org/llama.cpp", "Georgi Gerganov 与贡献者", "MIT"),
+                        ("Strata", "Niko1221/Strata", "Niko1221", "MIT"),
+                        ("ComfyUI", "comfyanonymous/ComfyUI", "comfyanonymous", "GPL-3.0"),
+                        (
+                            "stable-diffusion.cpp",
+                            "leejet/stable-diffusion.cpp",
+                            "leejet",
+                            "MIT",
+                        ),
+                    ] {
+                        ui.label(egui::RichText::new(name).size(12.5).strong());
+                        ui.label(egui::RichText::new(author).size(11.5).weak());
+                        ui.label(
+                            egui::RichText::new(format!("{} · {}", repo, lic))
+                                .size(11.0)
+                                .weak(),
+                        );
+                        if ui.small_button(i18n::t("打开")).clicked() {
+                            open_in_browser(&format!("https://github.com/{}", repo));
+                        }
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "没有这几个项目，这个启动器没有任何东西可启动；引擎与格式都归它们所有，本项目只负责起停与参数。",
+                ))
+                .size(11.5)
+                .weak(),
+            );
+
             ui.add_space(10.0);
             ui.label(
                 egui::RichText::new(i18n::t("本程序只管起停与参数，模型和脚本都留在你自己的机器上。"))
@@ -2504,6 +2553,176 @@ impl App {
             }
         }
 
+        // ---- 引擎：检查更新 / 下载安装到程序目录 ----
+        let th = theme::Theme::from_ctx(ui.ctx());
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("引擎")).strong());
+        ui.label(
+            egui::RichText::new(i18n::t(
+                "本机没有、或想升级时，直接下到程序目录的 llamacpp\\ / strata\\，装完自动改指向。",
+            ))
+            .weak()
+            .size(11.5),
+        );
+        ui.add_space(6.0);
+
+        let job = self.engine_job.clone();
+        let busy = job.running;
+        let mut act_llama = false;
+        let mut act_strata = false;
+        let mut pick_llama = false;
+        let mut pick_strata = false;
+        let mut open_dir: Option<std::path::PathBuf> = None;
+
+        let cur_llama = script::llama_dir_resolved(&self.config.llama_path);
+        let cur_tag = engine::llama_tag_of(&cur_llama);
+        let card_fill = if th.dark {
+            egui::Color32::from_rgb(36, 39, 47)
+        } else {
+            egui::Color32::from_rgb(247, 248, 251)
+        };
+        let warn = egui::Color32::from_rgb(230, 180, 60);
+
+        egui::Frame::none()
+            .fill(card_fill)
+            .stroke(egui::Stroke::new(1.0_f32, th.border))
+            .rounding(10.0)
+            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("llama.cpp").size(13.5).strong());
+                    if cur_tag.is_empty() {
+                        ui.colored_label(warn, i18n::t("未找到"));
+                    } else {
+                        ui.label(egui::RichText::new(format!("v{}", cur_tag)).size(12.5));
+                        ui.label(egui::RichText::new(&cur_llama).weak().size(11.0));
+                    }
+                });
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(i18n::t("检查并更新")))
+                        .on_hover_text(i18n::t("拉取最新带 Windows CUDA 二进制的 pre-release，下到 llamacpp\\"))
+                        .clicked()
+                    {
+                        act_llama = true;
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(i18n::t("指定目录"))).clicked() {
+                        pick_llama = true;
+                    }
+                    if ui.button(i18n::t("打开目录")).clicked() {
+                        open_dir = Some(engine::llama_root());
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+
+        let cur_strata = self.config.strata_path.clone();
+        let strata_ok = engine::has_strata_cmd(&cur_strata);
+        egui::Frame::none()
+            .fill(card_fill)
+            .stroke(egui::Stroke::new(1.0_f32, th.border))
+            .rounding(10.0)
+            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Strata").size(13.5).strong());
+                    if strata_ok {
+                        ui.label(egui::RichText::new(&cur_strata).weak().size(11.0));
+                    } else {
+                        ui.colored_label(warn, i18n::t("未找到"));
+                    }
+                });
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(i18n::t("下载并装到程序目录")))
+                        .on_hover_text(i18n::t("下官方 setup.exe 并静默安装到 strata\\，校验 sha256"))
+                        .clicked()
+                    {
+                        act_strata = true;
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(i18n::t("指定目录"))).clicked() {
+                        pick_strata = true;
+                    }
+                    if ui.button(i18n::t("打开目录")).clicked() {
+                        open_dir = Some(engine::strata_root());
+                    }
+                });
+            });
+
+        if !job.phase.is_empty() {
+            ui.add_space(8.0);
+            let text = if job.running {
+                format!("{}  {:.0}%", job.phase, job.pct)
+            } else {
+                job.phase.clone()
+            };
+            ui.add(
+                egui::ProgressBar::new((job.pct / 100.0).clamp(0.0, 1.0))
+                    .text(text)
+                    .desired_width(380.0),
+            );
+            if !job.detail.is_empty() {
+                ui.label(egui::RichText::new(&job.detail).weak().size(11.0));
+            }
+            if job.done {
+                ui.horizontal(|ui| {
+                    if job.ok {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(90, 190, 120),
+                            crate::tf!("完成：{}", job.version),
+                        );
+                    } else {
+                        ui.colored_label(egui::Color32::from_rgb(230, 110, 110), i18n::t("失败"));
+                    }
+                    if ui.small_button(i18n::t("清除")).clicked() {
+                        engine::clear_job();
+                        self.engine_job = engine::Job::default();
+                    }
+                });
+            }
+        }
+
+        if act_llama {
+            match engine::spawn_llama_update() {
+                Ok(_) => {
+                    self.engine_applied = false;
+                    self.message = "已开始下载 llama.cpp，进度见下方".to_string();
+                }
+                Err(e) => self.message = crate::tf!("启动失败：{}", e),
+            }
+        }
+        if act_strata {
+            match engine::spawn_strata_install() {
+                Ok(_) => {
+                    self.engine_applied = false;
+                    self.message = "已开始下载 Strata 安装包，进度见下方".to_string();
+                }
+                Err(e) => self.message = crate::tf!("启动失败：{}", e),
+            }
+        }
+        if pick_llama {
+            if let Some(dir) = pick_directory() {
+                self.config.llama_path = dir.display().to_string();
+                let _ = self.config.save();
+                self.message = "llama.cpp 路径已保存".to_string();
+            }
+        }
+        if pick_strata {
+            if let Some(dir) = pick_directory() {
+                self.config.strata_path = dir.display().to_string();
+                let _ = self.config.save();
+                self.message = "Strata 路径已保存".to_string();
+            }
+        }
+        if let Some(p) = open_dir {
+            let _ = std::fs::create_dir_all(&p);
+            let _ = std::process::Command::new("explorer").arg(&p).spawn();
+        }
+
         ui.add_space(12.0);
         ui.separator();
         ui.label(egui::RichText::new(i18n::t("说明")).weak());
@@ -2795,6 +3014,38 @@ impl eframe::App for App {
         if self.tune_result_handle.is_some() {
             self.poll_tune_result();
             ctx.request_repaint();
+        }
+
+        // 轮询引擎下载进度：后台 PowerShell 写 engine-job.json，这里 0.5 秒读一次
+        if self.engine_poll_at.elapsed().as_millis() >= 500 {
+            self.engine_poll_at = std::time::Instant::now();
+            let job = engine::read_job();
+            if job.running || job.done {
+                ctx.request_repaint_after(std::time::Duration::from_millis(400));
+            }
+            if job.done && job.ok && !self.engine_applied && !job.new_path.is_empty() {
+                self.engine_applied = true;
+                if job.kind == "llama" {
+                    self.config.llama_path = job.new_path.clone();
+                    self.message = crate::tf!("llama.cpp 已更新到 {}", job.version);
+                } else if job.kind == "strata" {
+                    self.config.strata_path = job.new_path.clone();
+                    self.message = crate::tf!("Strata 已就绪：{}", job.version);
+                }
+                let _ = self.config.save();
+                let _ = script::write_path_env_files(&script::LaunchPaths {
+                    llama: self.config.llama_path.clone(),
+                    sd: self.config.sd_path.clone(),
+                    comfy: self.config.comfy_path.clone(),
+                    strata: self.config.strata_path.clone(),
+                    comfy_pure: self.config.comfy_pure,
+                });
+                self.refresh();
+            }
+            if job.done && !job.ok {
+                self.engine_applied = false;
+            }
+            self.engine_job = job;
         }
 
         let th = theme::Theme::from_ctx(ctx);
