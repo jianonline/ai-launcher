@@ -1597,6 +1597,23 @@ pub fn start_script(
             );
         }
         let mut cmd = crate::proc::hidden("cmd");
+        // 显式给 cmd 定工作目录：脚本里那句 cd /d "%WORK_DIR%" 靠不住——
+        // 工作流自动生成的副本、路径带空格、行尾标点吃掉 CR 都会让它失效，
+        // 一旦失效 python.exe 就会去 D:\codex\ai-launcher\ComfyUI\main.py 找文件。
+        // 启动器自己把 cwd 定对，脚本里 cd 成不成功都不影响。
+        let want_cwd = if s.kind == ScriptKind::Sd {
+            if paths.comfy.is_empty() { None } else { Some(paths.comfy.clone()) }
+        } else if paths.llama.is_empty() {
+            None
+        } else {
+            Some(paths.llama.clone())
+        };
+        if let Some(d) = want_cwd {
+            let p = std::path::PathBuf::from(&d);
+            if p.is_dir() {
+                cmd.current_dir(p);
+            }
+        }
         // 脚本里可以用 %LAN_HOST% 决定监听地址（局域网共享开关）
         cmd.env("LAN_HOST", lan_host());
         // 脚本里的 start "" "http://..." 只在 AI_OPEN_BROWSER=1 时才执行
