@@ -676,6 +676,38 @@ fn strata_components_dir() -> Option<std::path::PathBuf> {
 ///   能 grep 到；`qwen2` / `gemma4` / `hy_v3` / `hunyuan-dense` 一个都没有）。
 /// - **不可用**：`strata.exe --help` 只打印 `generate` 子命令的参数，不列模型架构；
 ///   `engine-component.json` 里的 `archs` 是 GPU 的 `sm_XX`，不是模型架构。
+/// 测一下下载代理通不通：走代理（或直连）HEAD 一下 GitHub API。
+/// 同步阻塞，最长 10 秒，只该在点「测试」按钮时调用。
+pub fn test_proxy(proxy: &str) -> String {
+    let p = proxy.trim();
+    let ps = if p.is_empty() {
+        "$ErrorActionPreference='Stop'\ntry {\n  $r = Invoke-WebRequest -Uri 'https://api.github.com' -Method Head -TimeoutSec 8 -UseBasicParsing\n  '直连可用（HTTP ' + [int]$r.StatusCode + '）'\n} catch { '直连失败：' + $_.Exception.Message }".to_string()
+    } else {
+        format!(
+            "$ErrorActionPreference='Stop'\ntry {{\n  $r = Invoke-WebRequest -Uri 'https://api.github.com' -Method Head -TimeoutSec 8 -UseBasicParsing -Proxy '{}'\n  '代理可用（HTTP ' + [int]$r.StatusCode + '）'\n}} catch {{ '代理失败：' + $_.Exception.Message }}",
+            p.replace('\'', "''")
+        )
+    };
+    let out = crate::proc::hidden("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        .output();
+    match out {
+        Ok(o) => {
+            let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !t.is_empty() {
+                return t;
+            }
+            let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if e.is_empty() {
+                "代理测试没有输出".to_string()
+            } else {
+                format!("代理测试失败：{}", e)
+            }
+        }
+        Err(e) => format!("代理测试启动失败：{}", e),
+    }
+}
+
 pub fn strata_supported_archs() -> Vec<String> {
     let mut set: Vec<String> = vec!["qwen4exp".to_string(), "qwen35moe".to_string()];
     if let Some(comp) = strata_components_dir() {

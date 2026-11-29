@@ -145,12 +145,28 @@ function SetProg([string]$phase, [double]$pct, [string]$detail, [bool]$done, [bo
     )
 }
 
-/// 通用的分块下载（每 1 MB 回一次进度）。
+/// 设置下载代理：写进本进程环境变量，下载脚本读 `$env:AI_LAUNCHER_PROXY`。
+/// 留空则清掉（直连）。
+pub fn set_proxy(p: &str) {
+    let v = p.trim();
+    if v.is_empty() {
+        std::env::remove_var("AI_LAUNCHER_PROXY");
+    } else {
+        std::env::set_var("AI_LAUNCHER_PROXY", v);
+    }
+}
+
+/// 通用的分块下载（每 1 MB 回一次进度）。有代理就走代理。
 fn download_fn() -> &'static str {
     r#"
 function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [string]$ver) {
   Add-Type -AssemblyName System.Net.Http
-  $client = New-Object System.Net.Http.HttpClient
+  $handler = New-Object System.Net.Http.HttpClientHandler
+  if ($env:AI_LAUNCHER_PROXY) {
+    $handler.Proxy = New-Object System.Net.WebProxy($env:AI_LAUNCHER_PROXY, $true)
+    $handler.UseProxy = $true
+  }
+  $client = New-Object System.Net.Http.HttpClient($handler)
   $client.Timeout = [TimeSpan]::FromHours(3)
   $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
   $resp.EnsureSuccessStatusCode() | Out-Null
@@ -185,10 +201,12 @@ pub fn spawn_llama_update() -> std::io::Result<()> {
 $prog = {prog}
 $root = {root}
 New-Item -ItemType Directory -Force -Path (Join-Path $root 'downloads') | Out-Null
+$HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
+$HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
 {progress}{download}
 try {{
   SetProg '检查更新' 0 '正在读取 llama.cpp 的 release 列表' $false $false '' ''
-  $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20' -Headers @{{ 'User-Agent' = 'ai-launcher' }} -TimeoutSec 40
+  $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20' -Headers @{{ 'User-Agent' = 'ai-launcher' }} -TimeoutSec 40 @HT @HT
   $pats = @('llama-b*-bin-win-cuda-13.5-x64.zip', 'llama-b*-bin-win-cuda-12.4-x64.zip', 'llama-b*-bin-win-cpu-x64.zip')
   $pick = $null
   foreach ($r in $rels) {{
@@ -244,10 +262,12 @@ pub fn spawn_strata_install() -> std::io::Result<()> {
 $prog = {prog}
 $root = {root}
 New-Item -ItemType Directory -Force -Path $root | Out-Null
+$HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
+$HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
 {progress}{download}
 try {{
   SetProg '检查更新' 0 '正在读取 Strata 最新版本信息' $false $false '' ''
-  $j = Invoke-RestMethod -Uri 'https://github.com/Niko1221/Strata/releases/latest/download/latest.json' -TimeoutSec 40
+  $j = Invoke-RestMethod -Uri 'https://github.com/Niko1221/Strata/releases/latest/download/latest.json' -TimeoutSec 40 @HT @HT
   $p = $j.platforms.'windows-x86_64'
   if (-not $p) {{ throw 'Strata 没有提供 Windows 安装包' }}
   $ver = [string]$j.version

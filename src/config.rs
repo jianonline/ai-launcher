@@ -31,6 +31,8 @@ pub struct Config {
     /// GitHub API token（可选）。填了能提高匿名调用限流上限，
     /// 只在 strata 自带 feed 不可用、退回 GitHub API 时才用到。
     pub github_token: String,
+    /// 下载代理（http://127.0.0.1:7890 之类），空 = 直连
+    pub proxy: String,
 }
 
 impl Config {
@@ -69,6 +71,7 @@ impl Config {
                     lang: get("lang"),
                     theme: get("theme"),
                     github_token: get("github_token"),
+                    proxy: get("proxy"),
                     always_on_top: v
                         .get("always_on_top")
                         .and_then(|x| x.as_bool())
@@ -98,6 +101,7 @@ impl Config {
             "lang": self.lang,
             "theme": self.theme,
             "github_token": self.github_token,
+            "proxy": self.proxy,
             "always_on_top": self.always_on_top,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())

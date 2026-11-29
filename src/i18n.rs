@@ -331,6 +331,16 @@ static EN: &[(&str, &str)] = &[
     ("就是那个嘴上嫌弃、手上不停的小狐狸。", "The little fox who complains out loud and keeps working anyway."),
     ("本程序只管起停与参数，模型和脚本都留在你自己的机器上。", "This app only starts and stops things; your models and scripts never leave your machine."),
     ("引擎", "Engine"),
+    ("基本", "General"),
+    ("网络", "Network"),
+    ("下载代理", "Download proxy"),
+    ("代理：", "Proxy: "),
+    ("测试", "Test"),
+    (
+        "留空 = 直连；填 http://127.0.0.1:7890 这类地址，llama.cpp / Strata 的下载会走它",
+        "Empty = direct; fill in something like http://127.0.0.1:7890 and llama.cpp / Strata downloads go through it",
+    ),
+
     ("自动", "Auto"),
     ("实际用 {}（架构未知）", "Using {} (architecture unknown)"),
     ("实际用 {}（架构 {}）", "Using {} (architecture {})"),

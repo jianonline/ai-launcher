@@ -64,6 +64,17 @@ pub fn default_port(kind: ScriptKind) -> &'static str {
 /// 互斥分组：0 = 对话类（llama / strata 只能同时开一个），
 /// 1 = 出图类（ComfyUI / SD 只能同时开一个）。
 /// 两组之间互不影响——可以各跑一个。
+/// 编号前缀：分类目录各自从 01 起编号，扁平列表里会重号，
+/// 给非 llama 分类加一个字母前缀，左侧一眼能分清归属。
+pub fn no_prefix(kind: ScriptKind) -> &'static str {
+    match kind {
+        ScriptKind::Llama => "",
+        ScriptKind::Strata => "S",
+        ScriptKind::Sd => "D",
+        ScriptKind::Diffusers => "X",
+    }
+}
+
 pub fn kind_group(kind: ScriptKind) -> u8 {
     match kind {
         ScriptKind::Llama | ScriptKind::Strata => 0,
@@ -1064,7 +1075,7 @@ pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Resul
     Ok(n)
 }
 
-pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
+pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::HashSet<String>) -> (bool, bool) {
     // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
     // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
     // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
@@ -1075,7 +1086,14 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
     // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
     // 恰好提到 llama-server / sd-server 的 shell、编辑器等无关进程。
     let engine_alive = if !s.model_files.is_empty() {
-        s.model_files.iter().all(|f| procs.contains(f.as_str()))
+        // 命令行里带着本脚本的全部模型文件才算「自己的」进程。
+        // 但同一个 gguf 常被几个脚本共用（测试/对话各一条），子串判定会让
+        // 它们一起变「加载中」——所以命令行里能解析出端口时，必须等于本脚本端口。
+        procs.lines().any(|l| {
+            let (_, cmd) = split_proc_line(l);
+            s.model_files.iter().all(|f| cmd.contains(f.as_str()))
+                && cmd_port(cmd).map_or(true, |p| p == s.port)
+        })
     } else {
         match s.kind {
             ScriptKind::Strata => {
@@ -1105,7 +1123,9 @@ pub fn run_state(s: &ModelScript, procs: &str) -> (bool, bool) {
             ScriptKind::Llama => has_proc(procs, &["llama-server.exe", "llama-server"]),
         }
     };
-    (false, engine_alive)
+    // 「加载中」还要认启动者：同端口/同 gguf 的两个脚本共用一个进程时，
+    // 光看进程活着会让没点的那个也变黄。只有本程序点过启动的条目才认领。
+    (false, engine_alive && launching.contains(&script_key(s)))
 }
 
 /// 本机正在监听的端口集合（缓存 1.2 秒）。
@@ -3853,7 +3873,7 @@ mod tests {
         for i in 1..=40 {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let procs = crate::system::all_processes();
-            let (running, loading) = super::run_state(&s, &procs);
+            let (running, loading) = super::run_state(&s, &procs, &std::collections::HashSet::new());
             let listening = super::port_listening(&s.port);
             println!("[{:2}s] running={} loading={} listening={}", i, running, loading, listening);
             if running {
