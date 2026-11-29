@@ -1339,6 +1339,8 @@ pub struct LaunchPaths {
     pub strata: String, // Strata 安装目录（含 control\bin）
     /// ComfyUI 纯净模式：用白名单把 FreeVideo 这类接管网页的插件排除在外
     pub comfy_pure: bool,
+    /// 启动后自动打开浏览器（默认关，开关在设置页）
+    pub open_browser: bool,
 }
 
 /// 生成「纯净 ComfyUI」的启动参数：只禁 FreeVideo，其他自定义节点照常加载。
@@ -1619,6 +1621,11 @@ pub fn start_script(
         let mut cmd = crate::proc::hidden("cmd");
         // 脚本里可以用 %LAN_HOST% 决定监听地址（局域网共享开关）
         cmd.env("LAN_HOST", lan_host());
+        // 脚本里的 start "" "http://..." 只在 AI_OPEN_BROWSER=1 时才执行
+        cmd.env(
+            "AI_OPEN_BROWSER",
+            if paths.open_browser { "1" } else { "0" },
+        );
         if let Some(bash) = bash {
             cmd.args(["/c", "start", "", "/min"]).arg(&bash).arg(&launch_path);
             // .sh 脚本认 LLAMA / SD / WORK
@@ -1652,6 +1659,10 @@ pub fn start_script(
         let mut cmd = crate::proc::hidden("setsid");
         cmd.arg("bash")
             .env("LAN_HOST", lan_host())
+            .env(
+                "AI_OPEN_BROWSER",
+                if paths.open_browser { "1" } else { "0" },
+            )
             .arg(&launch_path)
             .env("AI_IN_TERMINAL", "1")
             .stdin(std::process::Stdio::null())
@@ -3875,6 +3886,7 @@ mod tests {
             comfy: String::new(),
             strata: String::new(),
             comfy_pure: true,
+            open_browser: false,
         };
         let msg = super::start_script(&s, &all, &paths, None);
         println!("[start] {}", msg);
@@ -3938,6 +3950,7 @@ mod tests {
             comfy: String::new(),
             strata: String::new(),
             comfy_pure: true,
+            open_browser: false,
         };
         let msg = super::start_script(&s, &all, &paths, None);
         println!("[冲突提示] {}", msg);
@@ -4000,6 +4013,7 @@ mod tests {
             comfy: String::new(),
             strata: String::new(),
             comfy_pure: true,
+            open_browser: false,
         };
         super::set_lan_share(true);
         let msg = super::start_script(&s, &all, &paths, Some("8090"));

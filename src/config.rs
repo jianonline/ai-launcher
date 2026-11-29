@@ -33,6 +33,9 @@ pub struct Config {
     pub github_token: String,
     /// 下载代理（http://127.0.0.1:7890 之类），空 = 直连
     pub proxy: String,
+    /// 模型启动后自动打开浏览器（默认关）。
+    /// 想开的时候脚本里也能自己设 AI_OPEN_BROWSER=1，这里只是给界面一个统一开关。
+    pub open_browser: bool,
 }
 
 impl Config {
@@ -76,6 +79,10 @@ impl Config {
                         .get("always_on_top")
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false),
+                    open_browser: v
+                        .get("open_browser")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
                 };
             }
         }
@@ -103,6 +110,7 @@ impl Config {
             "github_token": self.github_token,
             "proxy": self.proxy,
             "always_on_top": self.always_on_top,
+            "open_browser": self.open_browser,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
     }

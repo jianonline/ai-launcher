@@ -248,6 +248,7 @@ impl App {
             comfy: cfg0.comfy_path.clone(),
             strata: cfg0.strata_path.clone(),
             comfy_pure: cfg0.comfy_pure,
+            open_browser: cfg0.open_browser,
         });
         let mut scripts = script::scan_scripts();
         // 指定过 ComfyUI 目录却还没有出图脚本时，自动补一个
@@ -1753,6 +1754,21 @@ impl App {
                     .size(11.0),
             );
         });
+        ui.horizontal(|ui| {
+            let mut ob = self.config.open_browser;
+            if ui
+                .checkbox(&mut ob, i18n::t("启动后自动打开浏览器"))
+                .changed()
+            {
+                self.config.open_browser = ob;
+                let _ = self.config.save();
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("默认关；开着时模型起来后会自己开一次网页"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
         ui.add_space(6.0);
         ui.label(egui::RichText::new(i18n::t("脚本引用")).strong());
         let mut do_check = false;
@@ -3168,6 +3184,7 @@ impl eframe::App for App {
                     comfy: self.config.comfy_path.clone(),
                     strata: self.config.strata_path.clone(),
                     comfy_pure: self.config.comfy_pure,
+                    open_browser: self.config.open_browser,
                 });
                 self.refresh();
             }
@@ -3684,6 +3701,7 @@ impl eframe::App for App {
                     comfy: self.config.comfy_path.clone(),
                     strata: self.config.strata_path.clone(),
                     comfy_pure: self.config.comfy_pure,
+                    open_browser: self.config.open_browser,
                 };
                 ui.horizontal(|ui| {
                     if s.running || s.loading {

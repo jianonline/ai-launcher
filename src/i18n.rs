@@ -119,6 +119,11 @@ macro_rules! tf {
 static EN: &[(&str, &str)] = &[
     ("窗口置顶", "Always on top"),
     ("保持窗口一直在最前面", "Keep this window above all others"),
+    ("启动后自动打开浏览器", "Open the browser automatically after launch"),
+    (
+        "默认关；开着时模型起来后会自己开一次网页",
+        "Off by default; when on, the page opens once the model is up",
+    ),
     ("路径已保存，并自动生成启动项：{}", "Path saved, launcher created: {}"),
     ("自动生成 ComfyUI 启动项失败：{}", "Failed to create the ComfyUI launcher: {}"),
     ("状态", "Status"),
