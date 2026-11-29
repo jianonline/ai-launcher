@@ -3637,9 +3637,13 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(20.0, 14.0)),
             )
             .show(ctx, |ui| {
+            // 闭包里构造的 LaunchPaths 要带出去给「先停后起」用
+            let mut switch_paths: Option<script::LaunchPaths> = None;
             let mut action: Option<String> = None;
             // 这一帧点了「启动」的脚本路径（只给 launching 用）
             let mut start_key: Option<std::path::PathBuf> = None;
+            // 这一帧点了「切换到此」的脚本名：先停其它 running，再起它
+            let mut switch_to: Option<String> = None;
 
             // 全局 tab 栏（设置页/模型库不依赖选中模型）
             // 「调参」只对 llama 脚本有意义（ctx/ngl/fa 那一套是 llama-server 的参数）：
@@ -3760,6 +3764,7 @@ impl eframe::App for App {
                     comfy_pure: self.config.comfy_pure,
                     open_browser: self.config.open_browser,
                 };
+                switch_paths = Some(paths.clone());
                 ui.horizontal(|ui| {
                     if s.running || s.loading {
                         if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("停止"))).clicked() {
@@ -3778,8 +3783,8 @@ impl eframe::App for App {
                         }
                     }
                     if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("切换到此"))).clicked() {
-                        start_key = Some(s.path.clone());
-                        action = Some(script::start_script(&s, &self.scripts, &paths, self.lan_port_for(s.kind).as_deref()));
+                        // 真正的「先停别的、只留它」在闭包外面做（这里借不到 self.scripts 的写权限）
+                        switch_to = Some(s.name.clone());
                     }
                     // 出图类脚本：直接开它的出图文件夹
                     if matches!(s.kind, script::ScriptKind::Sd | script::ScriptKind::Diffusers) {
@@ -4273,6 +4278,33 @@ impl eframe::App for App {
                 });
             }
 
+            if let Some(nm) = switch_to {
+                if let Some(idx) = self.scripts.iter().position(|x| x.name == nm) {
+                    let target = self.scripts[idx].clone();
+                    let tpath = target.path.clone();
+                    // 先把其它正在跑的引擎收掉（这才会真正释放显存/端口）
+                    let mut killed: Vec<String> = Vec::new();
+                    for o in self.scripts.iter().filter(|x| x.running && x.path != tpath) {
+                        let m = script::stop_script(o);
+                        killed.push(format!("{}: {}", o.name, m));
+                    }
+                    if !killed.is_empty() {
+                        std::thread::sleep(std::time::Duration::from_millis(900));
+                    }
+                    let msg = script::start_script(
+                        &target,
+                        &self.scripts,
+                        &switch_paths.clone().unwrap_or_default(),
+                        self.lan_port_for(target.kind).as_deref(),
+                    );
+                    self.launching.insert(tpath.to_string_lossy().to_string());
+                    self.launch_log.push(msg.clone());
+                    if self.launch_log.len() > 200 {
+                        self.launch_log.drain(..50);
+                    }
+                    self.message = msg;
+                }
+            }
             if let Some(k) = start_key {
                 self.launching.insert(k.to_string_lossy().to_string());
             }

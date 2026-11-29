@@ -1613,7 +1613,13 @@ pub fn start_script(
                 cmd.env("WORK", &paths.comfy);
             }
         } else {
-            cmd.args(["/c"]).arg(&launch_path);
+            // 先把控制台代码页切成 UTF-8 再 call：脚本是 UTF-8 存的，cmd 默认 936(GBK)
+            // 解中文会把多字节拆坏，出现 `'??口' is not recognized as an internal...`。
+            // 整串自带引号，cmd /c 会剥一层后原样执行（含内层 call "路径"）。
+            cmd.args(["/c"]).arg(format!(
+                "chcp 65001>nul & call \"{}\"",
+                launch_path.display()
+            ));
             if !paths.llama.is_empty() {
                 cmd.env("LLAMA_DIR", &paths.llama);
             }
