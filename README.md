@@ -66,6 +66,7 @@ Put `ai-launcher.exe` and your `.bat` scripts in the same folder (scripts go int
 - **Direct model launch**: pick a `.gguf` → auto-tune parameters → save → one-click start, **no script needed**; the entry appears on the left automatically
 - Port, model path, note and six launch parameters (ctx, ngl, fa, threads, batch, parallel) are all editable, plus an "Extra args" box for any additional llama-server flag
 - Tuning page, log and speed page (only the last 64 KB of a log is read, so huge logs stay fast)
+- **Usage tab**: prompt / output / cache-hit token totals and draft acceptance for the running model, read from `llama-server`'s `/metrics` (enabled automatically for launcher-started models)
 - Import / delete scripts
 - Settings: directories for `llama.cpp`, `sd.cpp`, `ComfyUI`, `Strata` with **automatic version detection**; the folder dialog accepts a pasted path in its address bar
 - Default ports: `llama` → `8092`, `strata` → `8192`, `ComfyUI` / `SD` → `8292`
