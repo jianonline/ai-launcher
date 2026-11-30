@@ -200,6 +200,9 @@ struct App {
     /// 本程序点过「启动」的脚本路径：只用来认领「加载中」，
     /// 同端口/同 gguf 的另一条不会被误标成黄圈。
     launching: std::collections::HashSet<String>,
+    /// 最近一次点「启动」的脚本 key + 时间：同端口有多个脚本时优先显示它，
+    /// 否则会按编号小的把状态显示成别的脚本。
+    last_launch: Option<(String, std::time::Instant)>,
     /// 设置页当前分区：0 基本 / 1 引擎 / 2 网络 / 3 关于
     settings_section: usize,
     /// 详情页编辑缓冲：当前编辑对象 key（"m:名字" / "s:编号"）
@@ -350,6 +353,7 @@ impl App {
             procs: std::sync::Arc::new(std::sync::Mutex::new(system::all_processes())),
             procs_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             launching: std::collections::HashSet::new(),
+            last_launch: None,
             settings_section: 0,
             edit_key: None,
             edit_port: String::new(),
@@ -4667,7 +4671,8 @@ impl eframe::App for App {
                         // 4 秒连点保护也一起撤掉：失败后主人想立刻重试，不能被自己挡
                         script::clear_launch_mark(&tkey);
                     } else {
-                        self.launching.insert(tkey);
+                        self.launching.insert(tkey.clone());
+                        self.last_launch = Some((tkey, std::time::Instant::now()));
                     }
                     self.launch_log.push(msg.clone());
                     if self.launch_log.len() > 200 {
@@ -4678,7 +4683,9 @@ impl eframe::App for App {
                 }
             }
             if let Some(k) = start_key {
-                self.launching.insert(k.to_string_lossy().to_string());
+                let key = k.to_string_lossy().to_string();
+                self.launching.insert(key.clone());
+                self.last_launch = Some((key, std::time::Instant::now()));
             }
             // 启动失败：撤掉状态认领，并把这次失败的原因用红色显示
             if let Some(k) = start_fail {
