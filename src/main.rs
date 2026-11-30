@@ -467,18 +467,18 @@ impl App {
             let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
             idx.sort_by_key(|&i| {
                 let k = script::script_key(&self.scripts[i]);
+                // 最近一次点过「启动」的脚本绝对优先：同端口多脚本时不能让编号小的抢
+                let is_last = self
+                    .last_launch
+                    .as_ref()
+                    .is_some_and(|(kk, _)| kk == &k);
                 let primary = launching.contains(&k)
-                    || self
-                        .last_launch
-                        .as_ref()
-                        .is_some_and(|(kk, t)| kk == &k && t.elapsed().as_secs() < 600);
-                let mine = primary
                     || script::launch_pid_alive(&k)
                     || script::port_override_for(&k).as_deref()
                         == Some(self.scripts[i].port.as_str());
                 (
+                    !is_last,
                     !primary,
-                    !mine,
                     self.scripts[i].model_files.is_empty(),
                     self.scripts[i].num.clone(),
                 )
@@ -502,18 +502,18 @@ impl App {
             let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
             idx.sort_by_key(|&i| {
                 let k = script::script_key(&self.scripts[i]);
+                // 最近一次点过「启动」的脚本绝对优先：同端口多脚本时不能让编号小的抢
+                let is_last = self
+                    .last_launch
+                    .as_ref()
+                    .is_some_and(|(kk, _)| kk == &k);
                 let primary = launching.contains(&k)
-                    || self
-                        .last_launch
-                        .as_ref()
-                        .is_some_and(|(kk, t)| kk == &k && t.elapsed().as_secs() < 600);
-                let mine = primary
                     || script::launch_pid_alive(&k)
                     || script::port_override_for(&k).as_deref()
                         == Some(self.scripts[i].port.as_str());
                 (
+                    !is_last,
                     !primary,
-                    !mine,
                     self.scripts[i].model_files.is_empty(),
                     self.scripts[i].num.clone(),
                 )
@@ -4076,7 +4076,11 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     if s.running || s.loading {
                         if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("停止"))).clicked() {
-                            self.launching.remove(&script::script_key(&s));
+                            let stop_key = script::script_key(&s);
+                            self.launching.remove(&stop_key);
+                            if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &stop_key) {
+                                self.last_launch = None;
+                            }
                             action = Some(script::stop_script(&s));
                         }
                         if s.running && ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("打开网页"))).clicked() {
@@ -4172,6 +4176,7 @@ impl eframe::App for App {
                                                 script::stop_llama_direct(m);
                                             }
                                             self.launching.clear();
+                                            self.last_launch = None;
                                             self.tab = Tab::Detail;
                                             self.message = if n == 0 {
                                                 "没有正在运行的模型".to_string()
@@ -4687,6 +4692,9 @@ impl eframe::App for App {
                         // 没起来就不要留在 launching 里：否则 run_state 会把这条当成
                         // 「加载中」，端口上要是恰好有别人的 ComfyUI 还会被认成已启动
                         self.launching.remove(&tkey);
+                        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &tkey) {
+                            self.last_launch = None;
+                        }
                         script::clear_port_override(&tkey);
                         // 4 秒连点保护也一起撤掉：失败后主人想立刻重试，不能被自己挡
                         script::clear_launch_mark(&tkey);
@@ -4711,6 +4719,9 @@ impl eframe::App for App {
             if let Some(k) = start_fail {
                 let key = k.to_string_lossy().to_string();
                 self.launching.remove(&key);
+                if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &key) {
+                    self.last_launch = None;
+                }
                 script::clear_port_override(&key);
                 script::clear_launch_mark(&key);
             }
