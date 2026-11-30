@@ -467,11 +467,21 @@ impl App {
             let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
             idx.sort_by_key(|&i| {
                 let k = script::script_key(&self.scripts[i]);
-                let mine = launching.contains(&k)
+                let primary = launching.contains(&k)
+                    || self
+                        .last_launch
+                        .as_ref()
+                        .is_some_and(|(kk, t)| kk == &k && t.elapsed().as_secs() < 600);
+                let mine = primary
                     || script::launch_pid_alive(&k)
                     || script::port_override_for(&k).as_deref()
                         == Some(self.scripts[i].port.as_str());
-                (!mine, self.scripts[i].model_files.is_empty(), self.scripts[i].num.clone())
+                (
+                    !primary,
+                    !mine,
+                    self.scripts[i].model_files.is_empty(),
+                    self.scripts[i].num.clone(),
+                )
             });
             for i in idx {
                 if !self.scripts[i].running {
@@ -492,11 +502,21 @@ impl App {
             let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
             idx.sort_by_key(|&i| {
                 let k = script::script_key(&self.scripts[i]);
-                let mine = launching.contains(&k)
+                let primary = launching.contains(&k)
+                    || self
+                        .last_launch
+                        .as_ref()
+                        .is_some_and(|(kk, t)| kk == &k && t.elapsed().as_secs() < 600);
+                let mine = primary
                     || script::launch_pid_alive(&k)
                     || script::port_override_for(&k).as_deref()
                         == Some(self.scripts[i].port.as_str());
-                (!mine, self.scripts[i].model_files.is_empty(), self.scripts[i].num.clone())
+                (
+                    !primary,
+                    !mine,
+                    self.scripts[i].model_files.is_empty(),
+                    self.scripts[i].num.clone(),
+                )
             });
             for i in idx {
                 if !self.scripts[i].loading {
