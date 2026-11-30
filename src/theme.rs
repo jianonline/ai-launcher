@@ -6,6 +6,7 @@ use egui::{Color32, Rounding, Stroke, Vec2};
 pub const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
 /// 运行中
 pub const OK: Color32 = Color32::from_rgb(34, 197, 94);
+pub const ERR: Color32 = Color32::from_rgb(239, 68, 68);
 /// 加载中
 pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 /// 未运行

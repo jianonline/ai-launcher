@@ -420,6 +420,55 @@ fn overrides() -> &'static std::sync::Mutex<std::collections::HashMap<String, St
 /// 端口覆盖记录的 key：用脚本的完整路径而不是编号。
 /// 不同来源的脚本可能都叫 01，用编号做 key 会互相串（实测：01 文生图 认领 8091 后，
 /// 01 翻译 也显示成 8091）。
+/// 最近一次「点了启动」的时刻。
+///
+/// 补上「cmd 已拉起、python 还没出现」的那 1~3 秒空窗：这期间端口没监听、
+/// 进程指纹也对不上，界面会显示成未启动，用户一看没反应就再点一次，于是两个
+/// 实例抢同一个端口，第二个必然崩——表现出来就是「提示已启动，实际没起来」。
+fn launch_marks(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static M: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn mark_launch(key: &str) {
+    if let Ok(mut g) = launch_marks().lock() {
+        g.insert(key.to_string(), std::time::Instant::now());
+    }
+}
+
+pub fn clear_launch_mark(key: &str) {
+    if let Ok(mut g) = launch_marks().lock() {
+        g.remove(key);
+    }
+}
+
+/// 4 秒内点过启动 → 认为还在起，直接挡掉重复启动。
+pub fn launch_in_flight(key: &str) -> bool {
+    launch_marks()
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.get(key)
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(4))
+        })
+        .unwrap_or(false)
+}
+
+/// 90 秒内点过启动：cmd /c 会一直等到 python 退出，这段等待期该显示「加载中」。
+pub fn launch_recent(key: &str) -> bool {
+    launch_marks()
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.get(key)
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(90))
+        })
+        .unwrap_or(false)
+}
+
 pub fn script_key(s: &ModelScript) -> String {
     s.path.to_string_lossy().to_string()
 }
@@ -1080,7 +1129,14 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
     // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
     if port_listening(&s.port) {
-        return (port_owned_by_kind(&s.port, s.kind, procs), false);
+        // 端口上有「像本类引擎」的进程还不够：可能是别处手动起的旧实例，
+        // 也可能是刚才启动失败后残留下来的东西。只有本启动器认领过这个端口
+        // （这一帧点过启动，或上次成功启动时记下了归属）才算运行中，
+        // 否则「点了没起」也会因为别人占着端口而显示成已启动。
+        let key = script_key(s);
+        let claimed = launching.contains(&key)
+            || port_override_for(&key).as_deref() == Some(s.port.as_str());
+        return (claimed && port_owned_by_kind(&s.port, s.kind, procs), false);
     }
     // 端口还没监听：再看引擎进程在不在，在就是加载中。
     // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
@@ -1125,7 +1181,64 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     };
     // 「加载中」还要认启动者：同端口/同 gguf 的两个脚本共用一个进程时，
     // 光看进程活着会让没点的那个也变黄。只有本程序点过启动的条目才认领。
-    (false, engine_alive && launching.contains(&script_key(s)))
+    //
+    // 再补上「刚点完、python 还没出现」的空窗：这段时间 engine_alive 为假，
+    // 但用户眼里已经点过启动了，显示成未启动就会诱使他再点一次。
+    let recent = launch_recent(&script_key(s));
+    (false, (engine_alive || recent) && launching.contains(&script_key(s)))
+}
+
+/// 读日志尾部，挑一行能解释「为什么退出了」的证据。
+///
+/// ComfyUI 启动失败（端口被占、缺节点、显存不够）往往要几十秒后才退出，
+/// 350ms 的早退检查抓不到；等状态从「运行中」掉回「已停止」时用它把原因带出来。
+pub fn log_tail_reason(s: &ModelScript) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = s.log_path();
+    let mut f = std::fs::File::open(&path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(8 * 1024);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    // 去掉 ANSI 颜色码，否则返回的字符串在界面里是一堆 [32m
+    let mut clean = String::with_capacity(raw.len());
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for ch in it.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            clean.push(c);
+        }
+    }
+    // 只看「最后一个非空行」：正常退出时那里是 To see the GUI…，
+    // 崩溃时才是 OSError/ImportError/Traceback 这类行。比在末尾几行里
+    // 找关键词更准——ComfyUI 日志里常有被忽略的旧 ImportError，不能拿来定罪。
+    let last = clean.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let hit = [
+        "already in use",
+        "Traceback",
+        "Exception",
+        "Error",
+        "error",
+        "Failed",
+        "failed",
+        "失败",
+    ]
+    .iter()
+    .any(|k| last.contains(k));
+    if !hit {
+        return None;
+    }
+    Some(last.chars().take(160).collect())
 }
 
 /// 本机正在监听的端口集合（缓存 1.2 秒）。
@@ -1489,6 +1602,28 @@ fn make_port_override_script(
     Ok(work)
 }
 
+/// 调试追踪：启动流程的每个决策点落到 %TEMP%\ai-launcher-launch.log，
+/// 用来回答「点了启动、提示已启动、一会儿又变已停止」到底死在哪一步。
+pub fn trace(msg: &str) {
+    // 默认不落盘：设 AI_LAUNCHER_TRACE=1 才写，排查「点了没起」时临时打开。
+    if std::env::var_os("AI_LAUNCHER_TRACE").is_none() {
+        return;
+    }
+    let path = std::env::temp_dir().join("ai-launcher-launch.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{}] {}", ts, msg);
+    }
+}
+
 /// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
 /// 通过环境变量覆盖脚本默认路径（llama/sd/comfy）。
 pub fn start_script(
@@ -1496,7 +1631,7 @@ pub fn start_script(
     all: &[ModelScript],
     paths: &LaunchPaths,
     port_override: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     // 只在同一互斥组内清场：llama/strata 一组、ComfyUI/SD 一组，两组可各跑一个
     let group = kind_group(s.kind);
     let mut stopped = Vec::new();
@@ -1523,13 +1658,31 @@ pub fn start_script(
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
         .unwrap_or(s.port.as_str());
+    trace(&format!(
+        "[enter] num={} want_port={} override={:?}",
+        s.num,
+        want_port,
+        port_override
+    ));
     if port_listening(want_port) {
-        return format!(
+        trace(&format!("[exit] 端口 {} 已被占用 -> Err", want_port));
+        return Err(format!(
             "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情页换个端口",
             want_port,
             port_owner(want_port)
-        );
+        ));
     }
+
+    // 连点保护：从 cmd 拉起到 python 监听有 1~3 秒（ComfyUI 冷启动更久），
+    // 这期间端口还没 listen、进程指纹也对不上，界面会显示成未启动；
+    // 用户再点一次就会起第二个实例抢同一个端口，第二个必崩 → 「提示已启动却没起来」。
+    let skey = script_key(s);
+    if launch_in_flight(&skey) {
+        trace("[exit] in_flight -> Ok(正在启动中)");
+        return Ok(crate::tf!("{} 号正在启动中，请稍候…", s.num));
+    }
+    mark_launch(&skey);
+    trace("[pass] 端口空闲、非连点");
 
     // 脚本里不再写死 llama.cpp 版本，统一 call scripts\llama-path.bat —— 每次启动刷新一次，
     // 保证设置里改了路径之后，所有脚本立刻跟着走。
@@ -1569,15 +1722,11 @@ pub fn start_script(
         let np = override_port.unwrap_or_else(|| s.port.clone());
         match make_port_override_script(s, &np, &extra_args) {
             Ok(p) => p,
-            Err(e) => return crate::tf!("生成启动副本失败：{}", e),
+            Err(e) => return Err(crate::tf!("生成启动副本失败：{}", e)),
         }
     } else {
         s.path.clone()
     };
-
-    #[allow(unused_variables)]
-    #[allow(unused_mut)]
-    let mut log_err: Option<String> = None;
 
     #[allow(unused_variables)]
     #[cfg(target_os = "windows")]
@@ -1591,10 +1740,10 @@ pub fn start_script(
             .unwrap_or(false);
         let bash = if is_sh { find_bash() } else { None };
         if is_sh && bash.is_none() {
-            return format!(
+            return Err(format!(
                 "{} 是 .sh 脚本，需要 bash 才能启动：请安装 Git for Windows，或改用同编号的 .bat",
                 launch_path.display()
-            );
+            ));
         }
         let mut cmd = crate::proc::hidden("cmd");
         // 显式给 cmd 定工作目录：脚本里那句 cd /d "%WORK_DIR%" 靠不住——
@@ -1655,18 +1804,28 @@ pub fn start_script(
         let logf = s.log_path();
         match std::fs::File::create(&logf) {
             Ok(f) => {
+                trace("[log] create+truncate ok");
                 if let Ok(f2) = f.try_clone() {
                     cmd.stdout(std::process::Stdio::from(f2));
                 }
                 cmd.stderr(std::process::Stdio::from(f));
             }
             Err(e) => {
-                log_err = Some(e.to_string());
-                cmd.stdout(std::process::Stdio::null());
-                cmd.stderr(std::process::Stdio::null());
+                trace(&format!("[log] create FAIL: {}", e));
+                // 日志打不开通常意味着上次的实例还占着它。这时硬启动，输出会全被丢弃，
+                // 之后真出问题连原因都看不到——不如现在就停手、把话说清楚。
+                return Err(crate::tf!(
+                    "日志文件打不开（可能有旧实例还占着它）：{}",
+                    e
+                ));
             }
         }
-        cmd.spawn()
+        let sp = cmd.spawn();
+        match &sp {
+            Ok(c) => trace(&format!("[spawn] ok pid={:?}", c.id())),
+            Err(e) => trace(&format!("[spawn] FAIL: {}", e)),
+        }
+        sp
     };
 
     #[cfg(not(target_os = "windows"))]
@@ -1701,16 +1860,15 @@ pub fn start_script(
             // 起完等一小会儿：脚本里 cd / %WRAP% 失败会在毫秒级退出。
             // 这时若照报「已启动」就是在骗人，把退出码直接说出来。
             std::thread::sleep(std::time::Duration::from_millis(350));
-            if let Ok(Some(st)) = child.try_wait() {
-                return crate::tf!(
-                    "启动后立刻退出（退出码 {}），脚本没跑起来{}",
+            let early = child.try_wait();
+            if let Ok(Some(st)) = early {
+                trace(&format!("[exit] 350ms 内已退出 code={:?}", st.code()));
+                return Err(crate::tf!(
+                    "启动后立刻退出（退出码 {}），脚本没跑起来",
                     st.code().unwrap_or(-1),
-                    match &log_err {
-                        Some(e) => crate::tf!("；日志文件也打不开：{}", e),
-                        None => String::new(),
-                    }
-                );
+                ));
             }
+            trace("[pass] 350ms 后仍存活");
             let want = port_override
                 .map(|p| p.trim())
                 .filter(|p| !p.is_empty())
@@ -1722,12 +1880,12 @@ pub fn start_script(
                 String::new()
             };
             if stopped.is_empty() {
-                crate::tf!("已启动 {} 号{}（加载中，稍后自动显示运行状态）", s.num, lan_note)
+                Ok(crate::tf!("已发出启动 {} 号{}（加载中，起来后列表会变绿）", s.num, lan_note))
             } else {
-                crate::tf!("已启动 {} 号（停掉 {}，加载中）", s.num, stopped.join(","))
+                Ok(crate::tf!("已发出启动 {} 号（停掉 {}，加载中）", s.num, stopped.join(",")))
             }
         }
-        Err(e) => crate::tf!("启动失败：{}", e),
+        Err(e) => Err(crate::tf!("启动失败：{}", e)),
     }
 }
 
@@ -2267,6 +2425,7 @@ pub fn clear_model_log(model: &crate::model_store::LlamaModel) -> bool {
 
 /// 停止脚本（按平台）。
 pub fn stop_script(s: &ModelScript) -> String {
+    clear_launch_mark(&script_key(s));
     #[cfg(target_os = "windows")]
     {
         // 1. 按端口找进程、再按脚本名收掉 cmd 窗口。
@@ -3928,7 +4087,7 @@ mod tests {
             comfy_pure: true,
             open_browser: false,
         };
-        let msg = super::start_script(&s, &all, &paths, None);
+        let msg = super::start_script(&s, &all, &paths, None).unwrap_or_else(|e| e);
         println!("[start] {}", msg);
 
         let mut up = false;
@@ -3992,7 +4151,7 @@ mod tests {
             comfy_pure: true,
             open_browser: false,
         };
-        let msg = super::start_script(&s, &all, &paths, None);
+        let msg = super::start_script(&s, &all, &paths, None).unwrap_or_else(|e| e);
         println!("[冲突提示] {}", msg);
         let _ = hog.kill();
         let _ = hog.wait();
@@ -4056,7 +4215,7 @@ mod tests {
             open_browser: false,
         };
         super::set_lan_share(true);
-        let msg = super::start_script(&s, &all, &paths, Some("8090"));
+        let msg = super::start_script(&s, &all, &paths, Some("8090")).unwrap_or_else(|e| e);
         println!("[start] {}", msg);
         let mut ok = false;
         for i in 1..=40 {
@@ -4075,4 +4234,5 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_secs(4));
         assert!(!super::port_listening("8090"), "停止后 8090 仍占用");
     }
+
 }

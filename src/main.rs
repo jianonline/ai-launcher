@@ -100,6 +100,10 @@ struct App {
     last_refresh: std::time::Instant,
     /// 操作反馈消息
     message: String,
+    /// 操作反馈是否为错误（错误时顶部消息显示红色，别让「没起来」看起来像成功）
+    message_err: bool,
+    /// 上一帧处于「运行中」的脚本（script_key），用来发现「跑着跑着掉线」
+    was_running: std::collections::HashSet<String>,
     /// 启动/停止操作记录（日志页「启动记录」标签用）
     launch_log: Vec<String>,
     /// 日志页是否切到「启动记录」（false = 运行日志）
@@ -273,6 +277,8 @@ impl App {
             status: status.clone(),
             last_refresh: std::time::Instant::now(),
             message: String::new(),
+            message_err: false,
+            was_running: std::collections::HashSet::new(),
             launch_log: Vec::new(),
             log_show_launch: false,
             tab: Tab::Detail,
@@ -429,6 +435,37 @@ impl App {
                 }
                 if !taken.insert(self.scripts[i].port.clone()) {
                     self.scripts[i].loading = false;
+                }
+            }
+        }
+        // 运行中 → 已停止：把顶部那条「已启动」的绿字换掉。否则进程早就掉了，
+        // 界面还挂着一句「已启动 02 号…」，就是「显示已启动、实际没起来」的元凶之一。
+        // 能读到报错日志就把原因带出来，读不到就只说已停止。
+        {
+            let mut stopped: Option<String> = None;
+            for s in &self.scripts {
+                let key = script::script_key(s);
+                if s.running {
+                    self.was_running.insert(key);
+                } else if self.was_running.remove(&key) && stopped.is_none() {
+                    stopped = Some(s.num.clone());
+                }
+            }
+            if let Some(num) = stopped {
+                let reason = self
+                    .scripts
+                    .iter()
+                    .find(|s| s.num == num)
+                    .and_then(script::log_tail_reason);
+                match reason {
+                    Some(r) => {
+                        self.message = crate::tf!("{} 号意外退出：{}", num, r);
+                        self.message_err = true;
+                    }
+                    None => {
+                        self.message = crate::tf!("{} 号已停止", num);
+                        self.message_err = false;
+                    }
                 }
             }
         }
@@ -3321,7 +3358,7 @@ impl eframe::App for App {
                             ui.label(
                                 egui::RichText::new(&self.message)
                                     .size(12.0)
-                                    .color(theme::OK),
+                                    .color(if self.message_err { theme::ERR } else { theme::OK }),
                             );
                         }
                     });
@@ -3689,6 +3726,10 @@ impl eframe::App for App {
             let mut action: Option<String> = None;
             // 这一帧点了「启动」的脚本路径（只给 launching 用）
             let mut start_key: Option<std::path::PathBuf> = None;
+            // 启动失败的那一条：必须从 launching 里拿掉，否则会被当成「加载中」
+            let mut start_fail: Option<std::path::PathBuf> = None;
+            // 启动操作的返回消息（成功绿 / 失败红分开显示）
+            let mut start_msg: Option<(String, bool)> = None;
             // 这一帧点了「切换到此」的脚本名：先停其它 running，再起它
             let mut switch_to: Option<String> = None;
 
@@ -3825,8 +3866,14 @@ impl eframe::App for App {
                         }
                     } else {
                         if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("▶ 启动"))).clicked() {
-                            start_key = Some(s.path.clone());
-                            action = Some(script::start_script(&s, &self.scripts, &paths, self.lan_port_for(s.kind).as_deref()));
+                            let res = script::start_script(&s, &self.scripts, &paths, self.lan_port_for(s.kind).as_deref());
+                            let failed = res.is_err();
+                            if failed {
+                                start_fail = Some(s.path.clone());
+                            } else {
+                                start_key = Some(s.path.clone());
+                            }
+                            start_msg = Some((res.unwrap_or_else(|e| e), failed));
                         }
                     }
                     if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("切换到此"))).clicked() {
@@ -4338,22 +4385,47 @@ impl eframe::App for App {
                     if !killed.is_empty() {
                         std::thread::sleep(std::time::Duration::from_millis(900));
                     }
-                    let msg = script::start_script(
+                    let res = script::start_script(
                         &target,
                         &self.scripts,
                         &switch_paths.clone().unwrap_or_default(),
                         self.lan_port_for(target.kind).as_deref(),
                     );
-                    self.launching.insert(tpath.to_string_lossy().to_string());
+                    let failed = res.is_err();
+                    let msg = res.unwrap_or_else(|e| e);
+                    let tkey = tpath.to_string_lossy().to_string();
+                    if failed {
+                        // 没起来就不要留在 launching 里：否则 run_state 会把这条当成
+                        // 「加载中」，端口上要是恰好有别人的 ComfyUI 还会被认成已启动
+                        self.launching.remove(&tkey);
+                        script::clear_port_override(&tkey);
+                    } else {
+                        self.launching.insert(tkey);
+                    }
                     self.launch_log.push(msg.clone());
                     if self.launch_log.len() > 200 {
                         self.launch_log.drain(..50);
                     }
                     self.message = msg;
+                    self.message_err = failed;
                 }
             }
             if let Some(k) = start_key {
                 self.launching.insert(k.to_string_lossy().to_string());
+            }
+            // 启动失败：撤掉状态认领，并把这次失败的原因用红色显示
+            if let Some(k) = start_fail {
+                let key = k.to_string_lossy().to_string();
+                self.launching.remove(&key);
+                script::clear_port_override(&key);
+            }
+            if let Some((msg, failed)) = start_msg {
+                self.launch_log.push(msg.clone());
+                if self.launch_log.len() > 200 {
+                    self.launch_log.drain(..50);
+                }
+                self.message = msg;
+                self.message_err = failed;
             }
             if let Some(msg) = action {
                 self.launch_log.push(msg.clone());
