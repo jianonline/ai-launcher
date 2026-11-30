@@ -29,3 +29,4 @@
 # 引擎下载（本机，几百 MB）
 /llamacpp/
 /strata/
+launch_pids.json
