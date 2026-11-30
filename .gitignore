@@ -30,3 +30,6 @@
 /llamacpp/
 /strata/
 launch_pids.json
+
+# 本机构建目标目录（路径在 CI 上非法，不能进仓库）
+.cargo/config.toml
