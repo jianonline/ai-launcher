@@ -184,7 +184,7 @@ static EN: &[(&str, &str)] = &[
     ("保存配置失败：{}", "Failed to save config: {}"),
     ("停止", "Stop"),
     ("允许局域网内其他设备访问（服务监听 0.0.0.0）", "Allow other devices on the LAN (services listen on 0.0.0.0)"),
-    ("共享时服务跑在独立端口上（不和本机 8080/8081 抢），本机仍走原端口", "In shared mode services run on separate ports (8090/8091) so local 8080/8081 stay free"),
+    ("共享时服务跑在独立端口上（不和本机默认端口抢），本机仍走原端口", "In shared mode services run on separate ports (8090/8091) so the local defaults stay free"),
     ("共扫到 {} 个工作流", "{} workflows found"),
     ("其他开关", "Other toggles"),
     ("内存缓存", "RAM cache"),

@@ -14,9 +14,9 @@ pub struct Config {
     pub strata_path: String,
     /// 局域网共享：开着的话服务监听 0.0.0.0，局域网内其他设备也能连
     pub lan_share: bool,
-    /// 局域网共享时对话类服务用的端口（默认 8090，和本机 8080 岔开）
+    /// 局域网共享时对话类服务用的端口（默认 8090，和本机 8092 岔开）
     pub lan_port_chat: String,
-    /// 局域网共享时绘图类服务用的端口（默认 8091，和本机 8081 岔开）
+    /// 局域网共享时绘图类服务用的端口（默认 8091，和本机 8292 岔开）
     pub lan_port_draw: String,
     /// ComfyUI 纯净模式：不加载 FreeVideo 这类会接管整个网页界面的插件（默认开）
     pub comfy_pure: bool,

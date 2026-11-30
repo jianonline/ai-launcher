@@ -2847,7 +2847,7 @@ impl App {
             };
         }
         ui.label(
-            egui::RichText::new(i18n::t("共享时服务跑在独立端口上（不和本机 8080/8081 抢），本机仍走原端口"))
+            egui::RichText::new(i18n::t("共享时服务跑在独立端口上（不和本机默认端口抢），本机仍走原端口"))
                 .weak()
                 .size(11.0),
         );
@@ -2873,7 +2873,7 @@ impl App {
             }
             ui.add_space(14.0);
             if ui.small_button(i18n::t("放行防火墙")).clicked() {
-                let r = system::open_firewall("8080-8099");
+                let r = system::open_firewall("8090-8299");
                 self.message = r;
             }
             if ui.small_button(i18n::t("刷新 IP")).clicked() {
@@ -3073,8 +3073,8 @@ impl App {
             }
             // 自动检测同目录的 mmproj（视觉）文件
             let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
-            // 端口自动避开已占用的（从 8081 起往上找）
-            let mut port = 8081u16;
+            // 端口自动避开已占用的（从 8092 起往上找）
+            let mut port = 8092u16;
             while self
                 .model_store
                 .models
@@ -3727,7 +3727,7 @@ impl eframe::App for App {
                                 let is_sel = matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name);
                                 // 局域网共享时实际端口可能被换掉，优先用它
                                 let mport_owned = script::port_override_for(&format!("m:{}", m.name))
-                                    .unwrap_or_else(|| if m.port.is_empty() { "8081".to_string() } else { m.port.clone() });
+                                    .unwrap_or_else(|| if m.port.is_empty() { script::model_default_port(m).to_string() } else { m.port.clone() });
                                 let mport = &mport_owned;
                                 let running = script::model_running(m, &procs_now);
                                 let (dot, dot_color) = if running {
@@ -4218,7 +4218,7 @@ impl eframe::App for App {
                 // 选中模型库模型：和脚本一样有状态卡 / 指标 / 调参
                 ui.label(egui::RichText::new(&m.name).size(20.0).strong());
                 let mport = script::port_override_for(&format!("m:{}", m.name))
-                    .unwrap_or_else(|| if m.port.is_empty() { "8081".to_string() } else { m.port.clone() });
+                    .unwrap_or_else(|| if m.port.is_empty() { script::model_default_port(&m).to_string() } else { m.port.clone() });
                 let mrunning = script::model_running(&m, &procs_now);
                 ui.label(egui::RichText::new(crate::tf!("llama · 端口 {}", mport)).weak());
                 ui.add_space(8.0);

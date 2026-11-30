@@ -68,7 +68,7 @@ ai-launcher/
 - 调参页、日志与速度页（日志只读尾部 64KB，大日志也不卡）
 - 导入 / 删除脚本
 - 设置页：`llama.cpp`、`sd.cpp`、`ComfyUI`、`Strata` 四个目录 + **自动版本检测**；文件夹对话框支持在地址栏直接粘贴路径
-- 默认端口：`llama` / `strata` → `8080`，`ComfyUI` / `SD` → `8081`
+- 默认端口：`llama` → `8092`，`strata` → `8192`，`ComfyUI` / `SD` → `8292`
 - **Strata 运行指标**：预填/解码速度与上下文占用来自 `strata monitor`（空闲显示 `-`）；「复制 API Token」能拿到日志里被星号遮住的真 key
 - **Strata 视觉开关**（自动 / 开 / 关）与固定 **API Key** 输入框在调参页，分别写进脚本的 `@vision` / `@api_key`
 - **日志保留**：启动时清理超过 N 天（默认 3 天）的日志；设置页有「清空日志」按钮
@@ -135,7 +135,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 | `@num` | 覆盖编号 | `rem @num 41` |
 | `@name` | 显示名 | `rem @name 对话-Qwen35-9B-Defiant` |
 | `@kind` | 分组与引擎 | `rem @kind llama` / `strata` / `comfyui` / `sd` |
-| `@port` | 端口 | `rem @port 8081` |
+| `@port` | 端口 | `rem @port 8292` |
 | `@note` | 备注 | `rem @note 本地测试条目` |
 | `@workflow` | 启动后直接打开该 ComfyUI 工作流 | `rem @workflow 17-文生图.json` |
 | `@comfy_args` | ComfyUI / SD 的额外参数 | `rem @comfy_args --lowvram --fp16-vae` |
@@ -195,8 +195,8 @@ call "%~dp0..\llama-path.bat"
 局域网里的其他设备可以直接连。
 
 - **端口另行分配**：共享时对话类跑 8090、绘图类跑 8091（可在设置页改），
-  不和本机的 8080 / 8081 抢。窗口里显示的仍是共享端口。
-- **先放行防火墙**：点一次「放行防火墙」给 8080-8099 开一条入站规则，
+  不和本机的 8092 / 8192 / 8292 抢。窗口里显示的仍是共享端口。
+- **先放行防火墙**：点一次「放行防火墙」给 8090-8299 开一条入站规则，
   否则别的机器连不上（只对「专用/域」网络生效）。
 - **地址看完事**：设置页和脚本详情页会显示 `http://<本机IP>:<端口>`，
   点一下复制。多网卡时会列出多个地址（Docker 的 172.x 可以忽略）。

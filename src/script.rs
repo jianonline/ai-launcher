@@ -52,12 +52,13 @@ impl ScriptKind {
     }
 }
 
-/// 各组默认端口：对话类（llama / strata）8080，出图类（ComfyUI / SD）8081。
+/// 各组默认端口：llama 8092，strata 8192，出图类（ComfyUI / SD）8292。
 /// 脚本里没写 @port 时用它兜底，用户仍可在详情页改。
 pub fn default_port(kind: ScriptKind) -> &'static str {
     match kind {
-        ScriptKind::Llama | ScriptKind::Strata => "8080",
-        ScriptKind::Sd | ScriptKind::Diffusers => "8081",
+        ScriptKind::Llama => "8092",
+        ScriptKind::Strata => "8192",
+        ScriptKind::Sd | ScriptKind::Diffusers => "8292",
     }
 }
 
@@ -436,11 +437,11 @@ pub fn render_comfy_script(root: &str, num: &str) -> String {
     let name = "出图-ComfyUI";
     if cfg!(windows) {
         format!(
-"@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind comfyui\r\nrem @port 8081\r\nrem @note 由「设置 - ComfyUI 路径」自动生成，端口和参数在详情页改\r\n\r\nset \"WORK_DIR={root}\"\r\nset \"PORT=8081\"\r\ncd /d \"%WORK_DIR%\"\r\n\"{py}\" -s \"{main}\" --port %PORT%\r\n"
+"@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind comfyui\r\nrem @port 8292\r\nrem @note 由「设置 - ComfyUI 路径」自动生成，端口和参数在详情页改\r\n\r\nset \"WORK_DIR={root}\"\r\nset \"PORT=8292\"\r\ncd /d \"%WORK_DIR%\"\r\n\"{py}\" -s \"{main}\" --port %PORT%\r\n"
         )
     } else {
         format!(
-"#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind comfyui\n# @port 8081\n# @note 由「设置 - ComfyUI 路径」自动生成\n\nWORK_DIR=\"{root}\"\nPORT=8081\ncd \"$WORK_DIR\" || exit 1\n\"{py}\" -s \"{main}\" --port \"$PORT\"\n"
+"#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind comfyui\n# @port 8292\n# @note 由「设置 - ComfyUI 路径」自动生成\n\nWORK_DIR=\"{root}\"\nPORT=8292\ncd \"$WORK_DIR\" || exit 1\n\"{py}\" -s \"{main}\" --port \"$PORT\"\n"
         )
     }
 }
@@ -839,7 +840,7 @@ fn parse_port(content: &str) -> Option<String> {
             return Some(p);
         }
     }
-    // 找 PORT=xxx（兼容 .sh 的 PORT=8080 和 .bat 的 set "PORT=8081"）
+    // 找 PORT=xxx（兼容 .sh 的 PORT=8092 和 .bat 的 set "PORT=8292"）
     if let Some(v) = extract_var(content, "PORT") {
         // 处理 ${SAYA_PORT:-8081} 这种
         if v.contains(":-") {
@@ -1340,7 +1341,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
     //
     // 「现在真在监听的端口」不一定等于脚本里写的端口：启动时会把脚本临时改到
-    // 局域网共享端口（如脚本 @port 8081、实际跑 8091），覆盖记录才是事实。
+    // 局域网共享端口（如脚本 @port 8292、实际跑 8091），覆盖记录才是事实。
     // 只看 s.port 会把正在跑的判成「已停止」，进而误报、还会让下次启动去截断
     // 那个端口上旧进程正占着的日志。
     let key = script_key(s);
@@ -2498,7 +2499,7 @@ pub fn start_llama_direct(
     // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
     let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
         Some(p) => p.to_string(),
-        None if model.port.is_empty() => "8081".to_string(),
+        None if model.port.is_empty() => model_default_port(model).to_string(),
         None => model.port.clone(),
     };
     args.push("--port".into());
@@ -2552,7 +2553,7 @@ pub fn start_llama_direct(
             .output();
         let want_port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
         Some(p) => p.to_string(),
-        None if model.port.is_empty() => "8081".to_string(),
+        None if model.port.is_empty() => model_default_port(model).to_string(),
         None => model.port.clone(),
     };
     if port_listening(&want_port) {
@@ -2647,8 +2648,8 @@ pub fn start_strata_direct(
     let port = port_override
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
-        .unwrap_or(m.port.as_str())
-        .to_string();
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| model_default_port(m).to_string());
     if port_listening(&port) {
         return format!("端口 {} 已被占用{}", port, port_owner(&port));
     }
@@ -2742,7 +2743,11 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let port = if model.port.is_empty() { "8081" } else { &model.port };
+        let port = if model.port.is_empty() {
+            model_default_port(model)
+        } else {
+            model.port.as_str()
+        };
         let _ = crate::proc::hidden("pkill")
             .args(["-f", &format!("llama-server .*--port {}", port)])
             .output();
@@ -3330,7 +3335,7 @@ pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> boo
     let key = format!("m:{}", model.name);
     let port = match port_override_for(&key) {
         Some(p) => p,
-        None if model.port.is_empty() => "8081".to_string(),
+        None if model.port.is_empty() => model_default_port(model).to_string(),
         None => model.port.clone(),
     };
     if !port_listening(&port) {
@@ -3360,7 +3365,7 @@ pub fn update_port(content: &str, new_port: &str) -> String {
         // 没有 @port 元数据就在文件开头加（简单起见跳过，靠 PORT= 变量）
     }
 
-    // 2. 改 PORT= 变量（.sh: PORT=8080 / .bat: set "PORT=8081"）
+    // 2. 改 PORT= 变量（.sh: PORT=8092 / .bat: set "PORT=8292"）
     let sh = Regex::new(r"(?m)^PORT=\d+\s*$").unwrap();
     if sh.is_match(&out) {
         out = sh.replace(&out, format!("PORT={}", new_port)).to_string();
@@ -3690,6 +3695,15 @@ pub fn resolve_engine(m: &crate::model_store::LlamaModel) -> &'static str {
                 engine_for_arch(&m.arch)
             }
         }
+    }
+}
+
+/// 模型库条目没写端口时的默认值：按解析出的引擎给（llama 8092 / strata 8192）。
+pub fn model_default_port(m: &crate::model_store::LlamaModel) -> &'static str {
+    if resolve_engine(m) == "strata" {
+        "8192"
+    } else {
+        "8092"
     }
 }
 

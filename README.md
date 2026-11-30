@@ -68,7 +68,7 @@ Put `ai-launcher.exe` and your `.bat` scripts in the same folder (scripts go int
 - Tuning page, log and speed page (only the last 64 KB of a log is read, so huge logs stay fast)
 - Import / delete scripts
 - Settings: directories for `llama.cpp`, `sd.cpp`, `ComfyUI`, `Strata` with **automatic version detection**; the folder dialog accepts a pasted path in its address bar
-- Default ports: `llama` / `strata` → `8080`, `ComfyUI` / `SD` → `8081`
+- Default ports: `llama` → `8092`, `strata` → `8192`, `ComfyUI` / `SD` → `8292`
 - **Strata runtime metrics**: prefill / decode speed and context occupancy come from `strata monitor` (shows `-` when idle); a "Copy API token" button fetches the real key even when the log masks it
 - **Strata vision switch** (auto / on / off) and a fixed **API key** field on the tuning page — both written into the script as `@vision` / `@api_key`
 - **Log retention**: logs older than N days (default 3) are pruned at startup; Settings has a "Clear logs" button
@@ -135,7 +135,7 @@ Written at the top of the file — `rem @...` in `.bat` (`REM ` and `::` accepte
 | `@num` | Override the number | `rem @num 41` |
 | `@name` | Display name | `rem @name chat-Qwen35-9B-Defiant` |
 | `@kind` | Group and engine | `rem @kind llama` / `strata` / `comfyui` / `sd` |
-| `@port` | Port | `rem @port 8081` |
+| `@port` | Port | `rem @port 8292` |
 | `@note` | Note | `rem @note local test entry` |
 | `@workflow` | Open this ComfyUI workflow on start | `rem @workflow 17-txt2img.json` |
 | `@comfy_args` | Extra ComfyUI / SD flags | `rem @comfy_args --lowvram --fp16-vae` |
@@ -193,8 +193,8 @@ The program maintains these path files under `scripts\` — **change one line an
 
 Tick "LAN sharing" in Settings and services stop listening on 127.0.0.1 only — they bind `0.0.0.0`, so other devices on your network can connect directly.
 
-- **Separate ports**: while sharing, chat engines use 8090 and image engines use 8091 (configurable), so local 8080 / 8081 stay free. The UI shows the shared port
-- **Allow it through the firewall**: click "Allow through firewall" once to add an inbound rule for 8080-8099, otherwise other machines cannot connect (private/domain profiles only)
+- **Separate ports**: while sharing, chat engines use 8090 and image engines use 8091 (configurable), so local 8092 / 8192 / 8292 stay free. The UI shows the shared port
+- **Allow it through the firewall**: click "Allow through firewall" once to add an inbound rule for 8090-8299, otherwise other machines cannot connect (private/domain profiles only)
 - **Addresses are ready to use**: Settings and the script detail page show `http://<local IP>:<port>`; click to copy. Multiple NICs are listed (ignore Docker's 172.x)
 - **Port conflicts**: every start checks the target port first and refuses with "port X is already in use (held by python.exe PID 1234)"
 
