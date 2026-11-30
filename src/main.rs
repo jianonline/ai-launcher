@@ -4072,6 +4072,55 @@ impl eframe::App for App {
 
                 ui.add_space(8.0);
 
+                // 一键停止：不管在哪个页面，都能停掉当前所有运行中的模型/脚本。
+                if self.scripts.iter().any(|s| s.running || s.loading) {
+                    ui.horizontal(|ui| {
+                        let running: Vec<String> = self
+                            .scripts
+                            .iter()
+                            .filter(|s| s.running || s.loading)
+                            .map(|s| format!("{} 号", s.num))
+                            .take(5)
+                            .collect();
+                        let tip = if running.is_empty() {
+                            "当前没有运行中的模型".to_string()
+                        } else {
+                            format!("停止：{}", running.join("、"))
+                        };
+                        if ui
+                            .add_sized(
+                                [150.0, 32.0],
+                                egui::Button::new(
+                                    egui::RichText::new("■ 一键停止")
+                                        .color(egui::Color32::from_rgb(255, 92, 92)),
+                                )
+                                .fill(egui::Color32::from_rgb(36, 18, 18)),
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            let mut n = 0usize;
+                            for s in &self.scripts {
+                                if s.running || s.loading {
+                                    script::stop_script(s);
+                                    n += 1;
+                                }
+                            }
+                            for m in &self.model_store.models {
+                                script::stop_llama_direct(m);
+                            }
+                            self.launching.clear();
+                            self.tab = Tab::Detail;
+                            self.message = if n == 0 {
+                                "没有正在运行的模型".to_string()
+                            } else {
+                                crate::tf!("已停止 {} 个运行中的模型", n)
+                            };
+                            self.message_err = false;
+                        }
+                    });
+                }
+
                 match self.tab {
                     Tab::About => {}
                     Tab::Detail => {
