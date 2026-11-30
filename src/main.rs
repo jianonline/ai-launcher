@@ -22,12 +22,32 @@ use model_store::{LlamaModel, ModelStore};
 use script::{BenchPoint, ModelScript, ScriptKind, TuneParams};
 use system::SystemStatus;
 
+/// 单实例锁：第二个 GUI 实例拿不到锁就静默退出（防多开打架）。
+fn acquire_instance_lock() -> Option<std::fs::File> {
+    let path = std::env::temp_dir().join("ai-launcher.instance.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    if f.try_lock().is_ok() {
+        Some(f)
+    } else {
+        None
+    }
+}
+
 fn main() -> eframe::Result {
     // `--wrap` 模式：不建窗口，直接接管子进程并把日志翻译成中文进度。
     // 原来由 scripts/llama/速度显示.py 承担，现在内建进 exe。
     if let Some(code) = wrap::maybe_run() {
         std::process::exit(code);
     }
+    // 单实例：同一时间只允许一个 GUI 实例，避免两个窗口各自刷新状态、互相打架。
+    let _instance_lock = match acquire_instance_lock() {
+        Some(f) => f,
+        None => return Ok(()),
+    };
     // 垂直同步默认开；拖动窗口发顿的话可以用 AI_LAUNCHER_VSYNC=0 关掉试试（会撕裂但更跟手）
     let vsync = std::env::var("AI_LAUNCHER_VSYNC")
         .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
