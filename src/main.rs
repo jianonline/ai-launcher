@@ -463,7 +463,10 @@ impl App {
             let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
             idx.sort_by_key(|&i| {
                 let k = script::script_key(&self.scripts[i]);
-                let mine = launching.contains(&k) || script::launch_pid_alive(&k);
+                let mine = launching.contains(&k)
+                    || script::launch_pid_alive(&k)
+                    || script::port_override_for(&k).as_deref()
+                        == Some(self.scripts[i].port.as_str());
                 (!mine, self.scripts[i].model_files.is_empty(), self.scripts[i].num.clone())
             });
             for i in idx {
@@ -485,7 +488,10 @@ impl App {
             let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
             idx.sort_by_key(|&i| {
                 let k = script::script_key(&self.scripts[i]);
-                let mine = launching.contains(&k) || script::launch_pid_alive(&k);
+                let mine = launching.contains(&k)
+                    || script::launch_pid_alive(&k)
+                    || script::port_override_for(&k).as_deref()
+                        == Some(self.scripts[i].port.as_str());
                 (!mine, self.scripts[i].model_files.is_empty(), self.scripts[i].num.clone())
             });
             for i in idx {
@@ -4106,8 +4112,8 @@ impl eframe::App for App {
                                         script::ScriptKind::Diffusers => "diffusers",
                                     };
                                     let label = egui::RichText::new(format!("{} | {}", kind, s.name))
-                                        .small()
-                                        .color(egui::Color32::from_rgb(150, 150, 160));
+                                        .size(15.0)
+                                        .color(egui::Color32::from_rgb(190, 190, 200));
                                     let resp = ui
                                         .add(egui::Label::new(label).sense(egui::Sense::click()))
                                         .on_hover_text("点击复制模型名");
