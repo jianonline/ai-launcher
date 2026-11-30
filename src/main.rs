@@ -623,6 +623,13 @@ impl App {
     /// ComfyUI / SD 的调参页。这些参数由脚本启动时追加到 main.py 启动行，
     /// 原脚本不动（生成 scripts/.lan 下的副本），所以随时能改回来。
     fn comfy_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<String> {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.comfy_tab_inner(ui, s))
+            .inner
+    }
+
+    fn comfy_tab_inner(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<String> {
         if self.comfy_num.as_deref() != Some(s.num.as_str()) {
             self.comfy_num = Some(s.num.clone());
             let cur = script::read_meta(&s.path, "@comfy_args").unwrap_or_default();
