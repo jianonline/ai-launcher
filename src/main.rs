@@ -437,11 +437,15 @@ impl App {
         }
         // 同端口只让一个脚本算「运行中」：多个条目共用一个端口时，
         // 端口监听一真全真，全显示绿点会让人以为两个都起来了。
-        // 优先保留能对上模型文件的那个，其次按编号小的。
+        // 优先保留「这次点过启动 / 启动 pid 还活着」的那个，其次能对上模型文件的，再次按编号小的。
         {
             let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
-            idx.sort_by_key(|&i| (self.scripts[i].model_files.is_empty(), self.scripts[i].num.clone()));
+            idx.sort_by_key(|&i| {
+                let k = script::script_key(&self.scripts[i]);
+                let mine = launching.contains(&k) || script::launch_pid_alive(&k);
+                (!mine, self.scripts[i].model_files.is_empty(), self.scripts[i].num.clone())
+            });
             for i in idx {
                 if !self.scripts[i].running {
                     continue;
@@ -455,11 +459,15 @@ impl App {
             }
         }
         // 同端口也只让一个算「加载中」：多个脚本共用同一个 gguf 时，
-        // 一个在启动会让它们一起变黄。优先保留能对上模型文件的那个，其次编号小的。
+        // 一个在启动会让它们一起变黄。优先保留「点过启动/pid 活着」的那个，其次能对上模型文件的，再次编号小的。
         {
             let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
-            idx.sort_by_key(|&i| (self.scripts[i].model_files.is_empty(), self.scripts[i].num.clone()));
+            idx.sort_by_key(|&i| {
+                let k = script::script_key(&self.scripts[i]);
+                let mine = launching.contains(&k) || script::launch_pid_alive(&k);
+                (!mine, self.scripts[i].model_files.is_empty(), self.scripts[i].num.clone())
+            });
             for i in idx {
                 if !self.scripts[i].loading {
                     continue;
