@@ -2400,8 +2400,12 @@ pub fn make_workflow_script(
     // ComfyUI 工作流脚本统一落在 scripts/comfyui/ 下
     let dir = scripts_dir().join(kind_dir(ScriptKind::Sd));
     let _ = std::fs::create_dir_all(&dir);
-    // 找一个还没被占用的两位数编号
-    let used: std::collections::HashSet<String> = all.iter().map(|s| s.num.clone()).collect();
+    // 找一个还没被占用的两位数编号（只看 comfyui/SD 组：不同引擎的编号空间是独立的）
+    let used: std::collections::HashSet<String> = all
+        .iter()
+        .filter(|s| s.kind == ScriptKind::Sd)
+        .map(|s| s.num.clone())
+        .collect();
     let mut num = String::new();
     for n in 1..=99 {
         let cand = format!("{:02}", n);

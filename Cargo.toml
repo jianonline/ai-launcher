@@ -1,6 +1,6 @@
 [package]
 name = "ai-launcher"
-version = "1.0.54"
+version = "1.0.55"
 edition = "2021"
 description = "Local model launcher (Rust edition)"
 
