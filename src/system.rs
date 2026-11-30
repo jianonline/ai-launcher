@@ -717,7 +717,7 @@ pub fn strata_supported_archs() -> Vec<String> {
 /// 真正干活的版本：主引擎 `--families` ∪ shapes 目录名。
 /// 从 `components/engine/<ver>/strata.exe` 里挑最新的一版主引擎。
 /// 只用来问 `--families`，不加载模型，所以挑哪版都行，取最新最稳。
-fn strata_engine_exe() -> Option<std::path::PathBuf> {
+pub fn strata_engine_exe() -> Option<std::path::PathBuf> {
     let engines = strata_components_dir()?.join("engine");
     let mut best: Option<(String, std::path::PathBuf)> = None;
     for e in std::fs::read_dir(&engines).ok()?.flatten() {

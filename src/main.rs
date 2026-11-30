@@ -2608,7 +2608,11 @@ impl App {
         ui.add_space(8.0);
 
         let cur_strata = self.config.strata_path.clone();
-        let strata_ok = engine::has_strata_cmd(&cur_strata);
+        // 两套检测要对齐：「已安装引擎」扫的是 components/engine/*/strata.exe，
+        // Strata 卡片以前只认 <strata_path>/control/bin/strata.cmd，于是出现
+        // 「上面能显示 0.1.70，下面却写未找到」。这里两种都认。
+        let strata_ok = engine::has_strata_cmd(&cur_strata)
+            || crate::system::strata_engine_exe().is_some();
         egui::Frame::none()
             .fill(card_fill)
             .stroke(egui::Stroke::new(1.0_f32, th.border))
@@ -2618,7 +2622,15 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Strata").size(13.5).strong());
                     if strata_ok {
-                        ui.label(egui::RichText::new(&cur_strata).weak().size(11.0));
+                        // 没手动指定路径时，显示实际找到的引擎本体，别显示空串
+                        let shown = if cur_strata.trim().is_empty() {
+                            crate::system::strata_engine_exe()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        } else {
+                            cur_strata.clone()
+                        };
+                        ui.label(egui::RichText::new(&shown).weak().size(11.0));
                     } else {
                         ui.colored_label(warn, i18n::t("未找到"));
                     }
