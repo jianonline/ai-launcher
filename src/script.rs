@@ -1829,6 +1829,17 @@ pub fn start_script(
             .output();
     }
 
+    // 同一脚本还在「启动中/运行中」就别再起第二份：ComfyUI 冷启动要 20~30 秒，
+    // 用户等不及再点一次会拉起第二个 python，它和第一个抢 ComfyUI 自己的
+    // user/comfyui.log，两秒后报「启动后立刻退出（退出码 1）」，界面反而变回「已停止」。
+    let skey = script_key(s);
+    if launch_pid_alive(&skey) {
+        return Ok(crate::tf!(
+            "{} 号已经在启动或运行中，要重来请先点「停止」",
+            s.num
+        ));
+    }
+
     // 端口冲突提醒：同组已经停了，端口还占着就是别的程序在用。
     // 注意要检查「实际要启动的端口」——局域网共享时是共享端口，不是脚本里的原端口。
     let want_port = port_override
