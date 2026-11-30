@@ -153,6 +153,12 @@ static EN: &[(&str, &str)] = &[
         "数值为该模型本次启动以来的累计，重启模型会清零",
         "Cumulative since this model process started; resets on restart",
     ),
+    ("清空用量", "Clear usage"),
+    ("已清空用量统计", "Usage statistics cleared"),
+    (
+        "累计保存，重启启动器不丢；模型重启只累加新增部分",
+        "Saved across restarts; model restarts only add the new part",
+    ),
     ("设置", "Settings"),
     ("运行中", "Running"),
     ("已停止", "Stopped"),

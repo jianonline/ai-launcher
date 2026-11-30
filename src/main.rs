@@ -133,6 +133,8 @@ struct App {
     launch_log: Vec<String>,
     /// 日志页是否切到「启动记录」（false = 运行日志）
     log_show_launch: bool,
+    /// 用量页：1 秒级缓存（端口 → (上次读取时间, 累计值)），避免每帧同步读 /metrics
+    usage_cache: Option<(String, std::time::Instant, Option<script::TokenUsage>)>,
     /// 右侧当前 tab
     tab: Tab,
     /// 调参页：当前脚本的调参状态（None 表示未加载）
@@ -322,6 +324,7 @@ impl App {
             was_running: std::collections::HashSet::new(),
             launch_log: script::load_ops_log(cfg0.log_retention_days),
             log_show_launch: false,
+            usage_cache: None,
             tab: Tab::Detail,
             strata_plan: None,
             strata_tune_out: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
@@ -1825,10 +1828,41 @@ impl App {
     }
 
     /// 用量页：读 llama-server 的 /metrics，把 token 累计按卡片铺开。
-    /// 数据层由 script::fetch_usage 提供，这里只负责展示。
+    /// 数据层由 script::usage_tick 提供（累计持久化，这里只负责展示）。
     fn usage_tab(&mut self, ui: &mut egui::Ui, port: &str) {
-        let Some(u) = script::fetch_usage(port) else {
-            ui.add_space(8.0);
+        // 1 秒节流：每帧都同步读 /metrics 会把界面拖卡
+        let fresh = self.usage_cache.as_ref().is_some_and(|(p, t, _)| {
+            p == port && t.elapsed() < std::time::Duration::from_secs(1)
+        });
+        let u = if fresh {
+            self.usage_cache.as_ref().and_then(|(_, _, u)| u.clone())
+        } else {
+            let u = script::usage_tick(port);
+            self.usage_cache = Some((port.to_string(), std::time::Instant::now(), u.clone()));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(1000));
+            u
+        };
+
+        ui.add_space(8.0);
+        // 顶部：手动清空 + 语义说明
+        ui.horizontal(|ui| {
+            if ui.small_button(i18n::t("清空用量")).clicked() {
+                script::clear_usage();
+                self.usage_cache = None;
+                self.message = i18n::t("已清空用量统计").to_string();
+                self.message_err = false;
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("累计保存，重启启动器不丢；模型重启只累加新增部分"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
+        ui.separator();
+
+        let Some(u) = u else {
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(i18n::t(
                     "读不到 /metrics：这个模型可能没开启 metrics 采集（用启动器启动的模型会自动开启）",
@@ -1839,7 +1873,7 @@ impl App {
             return;
         };
 
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         // 第一行：输入 / 输出 / 缓存命中
         ui.horizontal(|ui| {
             status_card(
@@ -1885,7 +1919,7 @@ impl App {
 
         ui.add_space(10.0);
         ui.label(
-            egui::RichText::new(i18n::t("数值为该模型本次启动以来的累计，重启模型会清零"))
+            egui::RichText::new(i18n::t("累计保存，重启启动器不丢；模型重启只累加新增部分"))
                 .weak()
                 .size(11.0),
         );
@@ -3629,6 +3663,7 @@ impl Drop for App {
                 .args(["/F", "/IM", "strata.exe"])
                 .output();
         }
+        script::flush_usage();
     }
 }
 

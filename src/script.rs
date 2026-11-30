@@ -231,6 +231,108 @@ pub fn clear_logs() -> usize {
     n
 }
 
+/// 用量累计的落盘文件：`<日志目录>/usage.json`。
+/// 启动器重启后接着累计，只有手动「清空用量」才归零。
+fn usage_store_path() -> PathBuf {
+    log_dir().join("usage.json")
+}
+
+struct UsageState {
+    /// 每个端口上一次读到的原始 /metrics 值（用于算增量；模型重启时值会回落）
+    last: std::collections::HashMap<String, TokenUsage>,
+    /// 累计总量（持久化）
+    totals: TokenUsage,
+}
+
+static USAGE_STATE: std::sync::OnceLock<std::sync::Mutex<UsageState>> = std::sync::OnceLock::new();
+
+fn usage_state() -> &'static std::sync::Mutex<UsageState> {
+    USAGE_STATE.get_or_init(|| {
+        std::sync::Mutex::new(UsageState {
+            last: std::collections::HashMap::new(),
+            totals: load_usage_totals(),
+        })
+    })
+}
+
+fn load_usage_totals() -> TokenUsage {
+    let Ok(text) = std::fs::read_to_string(usage_store_path()) else {
+        return TokenUsage::default();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return TokenUsage::default();
+    };
+    let get = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    TokenUsage {
+        prompt: get("prompt"),
+        cached: get("cached"),
+        output: get("output"),
+        draft: get("draft"),
+        accepted: get("accepted"),
+    }
+}
+
+fn save_usage_totals(t: &TokenUsage) {
+    let path = usage_store_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let json = serde_json::json!({
+        "prompt": t.prompt,
+        "cached": t.cached,
+        "output": t.output,
+        "draft": t.draft,
+        "accepted": t.accepted,
+    });
+    if let Ok(s) = serde_json::to_string_pretty(&json) {
+        let _ = std::fs::write(&path, s);
+    }
+}
+
+/// 读某端口的 /metrics，把「相对上次的增量」累加进持久总量，返回累计总量。
+/// 端口没开返回 None（不做任何累加）。调用方应按秒级节流，不要每帧无节制调用。
+pub fn usage_tick(port: &str) -> Option<TokenUsage> {
+    let u = fetch_usage(port)?;
+    let mut st = usage_state().lock().ok()?;
+    let (dp, dc, dout, dd, da) = match st.last.get(port) {
+        // 模型进程重启：指标回落，这一段整个算新增
+        Some(p) if u.prompt < p.prompt || u.output < p.output => {
+            (u.prompt, u.cached, u.output, u.draft, u.accepted)
+        }
+        Some(p) => (
+            u.prompt.saturating_sub(p.prompt),
+            u.cached.saturating_sub(p.cached),
+            u.output.saturating_sub(p.output),
+            u.draft.saturating_sub(p.draft),
+            u.accepted.saturating_sub(p.accepted),
+        ),
+        // 第一次看到这个端口：从 0 开始记，这段也全算
+        None => (u.prompt, u.cached, u.output, u.draft, u.accepted),
+    };
+    st.totals.prompt = st.totals.prompt.saturating_add(dp);
+    st.totals.cached = st.totals.cached.saturating_add(dc);
+    st.totals.output = st.totals.output.saturating_add(dout);
+    st.totals.draft = st.totals.draft.saturating_add(dd);
+    st.totals.accepted = st.totals.accepted.saturating_add(da);
+    st.last.insert(port.to_string(), u);
+    Some(st.totals.clone())
+}
+
+/// 把内存里的累计用量写盘（停止模型 / 退出启动器时调用）。
+pub fn flush_usage() {
+    if let Ok(st) = usage_state().lock() {
+        save_usage_totals(&st.totals);
+    }
+}
+
+/// 清空累计用量（保留每端口基线，之后只累加新增部分）。
+pub fn clear_usage() {
+    if let Ok(mut st) = usage_state().lock() {
+        st.totals = TokenUsage::default();
+        save_usage_totals(&st.totals);
+    }
+}
+
 /// 从 llama-server 的 /metrics 读到的一次用量快照（该进程本次启动以来的累计）。
 #[derive(Clone, Default)]
 pub struct TokenUsage {
@@ -2942,6 +3044,7 @@ pub fn start_strata_direct(
 
 /// 停止直接启动的 llama 模型（按端口 pkill / taskkill）。
 pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
+    flush_usage();
     clear_port_override(&format!("m:{}", model.name));
     #[cfg(target_os = "windows")]
     {
@@ -2990,6 +3093,7 @@ pub fn clear_model_log(model: &crate::model_store::LlamaModel) -> bool {
 
 /// 停止脚本（按平台）。
 pub fn stop_script(s: &ModelScript) -> String {
+    flush_usage();
     clear_launch_mark(&script_key(s));
     #[cfg(target_os = "windows")]
     {
