@@ -2964,15 +2964,14 @@ fn strata_preset_from_script(s: &ModelScript) -> Option<String> {
 pub fn strata_api_key(s: &ModelScript) -> Option<String> {
     let cmd = strata_cmd_from_env()?;
     let preset = strata_preset_from_script(s)?;
+    // 注意：不能把整条命令拼成一个带引号的字符串塞进 cmd /c——Windows 会对
+    // 含引号的参数做 MSVCRT 转义（\"），而 cmd 不认反斜杠转义，会把 \" 当命令名。
+    // 分开传参，让 Rust 只给真正含空格的 strata.cmd 路径加引号。
     let key_out = crate::proc::hidden("cmd")
-        .args([
-            "/c",
-            &format!(
-                "\"{}\" launch --show-key --preset \"{}\"",
-                cmd.display(),
-                preset
-            ),
-        ])
+        .args(["/c"])
+        .arg(&cmd)
+        .args(["launch", "--show-key", "--preset"])
+        .arg(&preset)
         .output()
         .ok()?;
     let key = String::from_utf8_lossy(&key_out.stdout).trim().to_string();
@@ -2989,15 +2988,21 @@ pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
     let preset = strata_preset_from_script(s)?;
     let key = strata_api_key(s)?;
     let out = crate::proc::hidden("cmd")
+        .args(["/c"])
+        .arg(&cmd)
         .args([
-            "/c",
-            &format!(
-                "set STRATA_API_KEY={} && \"{}\" monitor --once --output json --url http://127.0.0.1:{} --credential-env STRATA_API_KEY --timeout 4",
-                key,
-                cmd.display(),
-                s.port
-            ),
+            "monitor",
+            "--once",
+            "--output",
+            "json",
+            "--url",
+            &format!("http://127.0.0.1:{}", s.port),
+            "--credential-env",
+            "STRATA_API_KEY",
+            "--timeout",
+            "4",
         ])
+        .env("STRATA_API_KEY", &key)
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
