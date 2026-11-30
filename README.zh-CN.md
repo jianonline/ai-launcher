@@ -69,6 +69,9 @@ ai-launcher/
 - 导入 / 删除脚本
 - 设置页：`llama.cpp`、`sd.cpp`、`ComfyUI`、`Strata` 四个目录 + **自动版本检测**；文件夹对话框支持在地址栏直接粘贴路径
 - 默认端口：`llama` / `strata` → `8080`，`ComfyUI` / `SD` → `8081`
+- **Strata 运行指标**：预填/解码速度与上下文占用来自 `strata monitor`（空闲显示 `-`）；「复制 API Token」能拿到日志里被星号遮住的真 key
+- **Strata 视觉开关**（自动 / 开 / 关）与固定 **API Key** 输入框在调参页，分别写进脚本的 `@vision` / `@api_key`
+- **日志保留**：启动时清理超过 N 天（默认 3 天）的日志；设置页有「清空日志」按钮
 - 界面：**跟随宿主机语言自动切中英文**（也可在设置里手动切），**浅色 / 深色 / 跟随系统**三种主题
 
 ## 界面语言与主题
@@ -108,7 +111,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ## 说明
 
 - Windows `.bat` 脚本约定：`set "LLAMA_DIR=..."`、`set "MODEL=..."`、`set "PORT=..."`；脚本里可以没有元数据头，编号和名字会从文件名提取、端口从 `set "PORT="` 兜底解析
-- 元数据头：`@num` / `@name` / `@kind` / `@port` / `@note` / `@workflow` / `@comfy_args`，`.sh` 用 `# @...`，`.bat` 用 `rem @...`（也认 `REM ` / `::`）——完整表格见下面「能导入什么」「程序会回写哪些元数据」两节
+- 元数据头：`@num` / `@name` / `@kind` / `@port` / `@note` / `@workflow` / `@comfy_args` / `@vision` / `@api_key`，`.sh` 用 `# @...`，`.bat` 用 `rem @...`（也认 `REM ` / `::`）——完整表格见下面「能导入什么」「程序会回写哪些元数据」两节
 - `@kind` 取值：`llama`、`strata`、`sd`（别名 `comfyui`）、`diffusers`，缺省按 `llama` 处理
 - Windows 的 `.bat` **必须 CRLF 换行**，LF 会被 cmd 按块撕行
 - 日志在 `$HOME/.cache/ai-launcher/<名字>.log`（Windows 为 `%LOCALAPPDATA%`），模型库直启的日志在 `$HOME/ai-launcher/saya-launcher/`
@@ -136,6 +139,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 | `@note` | 备注 | `rem @note 本地测试条目` |
 | `@workflow` | 启动后直接打开该 ComfyUI 工作流 | `rem @workflow 17-文生图.json` |
 | `@comfy_args` | ComfyUI / SD 的额外参数 | `rem @comfy_args --lowvram --fp16-vae` |
+| `@vision` | Strata 视觉：`auto` / `on` / `off` | `rem @vision off` |
+| `@api_key` | 固定 Strata API Key（留空=每次随机） | `rem @api_key sk-strata-...` |
 
 ### 程序会回写哪些元数据
 
@@ -148,6 +153,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 | 重新编号 | `@num` |
 | ComfyUI / SD 调参页保存 | `@comfy_args`（追加到 `main.py` 那一行） |
 | 「创建工作流启动项」 | 复制一份脚本 + `@workflow` |
+| 视觉开关关/开 | `@vision` |
+| 填固定 API Key | `@api_key` |
 | llama 调参页「保存并应用」 | **直接改写启动行里的 `-c` / `-ngl` / `-fa` / `-t` / `-b` / `-np`**，不写元数据 |
 
 ### 额外参数存在哪

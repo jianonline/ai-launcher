@@ -69,6 +69,9 @@ Put `ai-launcher.exe` and your `.bat` scripts in the same folder (scripts go int
 - Import / delete scripts
 - Settings: directories for `llama.cpp`, `sd.cpp`, `ComfyUI`, `Strata` with **automatic version detection**; the folder dialog accepts a pasted path in its address bar
 - Default ports: `llama` / `strata` → `8080`, `ComfyUI` / `SD` → `8081`
+- **Strata runtime metrics**: prefill / decode speed and context occupancy come from `strata monitor` (shows `-` when idle); a "Copy API token" button fetches the real key even when the log masks it
+- **Strata vision switch** (auto / on / off) and a fixed **API key** field on the tuning page — both written into the script as `@vision` / `@api_key`
+- **Log retention**: logs older than N days (default 3) are pruned at startup; Settings has a "Clear logs" button
 - UI: **automatic zh/en switching based on the host locale** (also switchable manually), and **light / dark / follow-system** themes
 
 ## Language and theme
@@ -136,6 +139,8 @@ Written at the top of the file — `rem @...` in `.bat` (`REM ` and `::` accepte
 | `@note` | Note | `rem @note local test entry` |
 | `@workflow` | Open this ComfyUI workflow on start | `rem @workflow 17-txt2img.json` |
 | `@comfy_args` | Extra ComfyUI / SD flags | `rem @comfy_args --lowvram --fp16-vae` |
+| `@vision` | Strata vision: `auto` / `on` / `off` | `rem @vision off` |
+| `@api_key` | Fixed Strata API key (empty = random per start) | `rem @api_key sk-strata-...` |
 
 ### What the launcher writes back
 
@@ -148,6 +153,8 @@ UI edits are saved into the script itself, so your own comments and commands sur
 | Renumber | `@num` |
 | Save the ComfyUI / SD tuning page | `@comfy_args` (appended to the `main.py` line) |
 | "Create launcher" for a workflow | a copy of the script plus `@workflow` |
+| Toggle Strata vision off/on | `@vision` |
+| Fill the fixed Strata API key | `@api_key` |
 | "Save and apply" on the llama tuning page | **rewrites `-c` / `-ngl` / `-fa` / `-t` / `-b` / `-np` on the launch line**, no metadata |
 
 ### Where extra arguments live
