@@ -172,6 +172,64 @@ impl ModelScript {
     }
 }
 
+/// 日志目录（脚本日志默认落在这里）。
+pub fn log_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    PathBuf::from(format!("{}{}ai-launcher", home, std::path::MAIN_SEPARATOR))
+}
+
+/// 清理 log_dir 下修改时间早于 days 天的 .log，返回删除个数。days=0 不清理。
+pub fn prune_logs(days: u32) -> usize {
+    if days == 0 {
+        return 0;
+    }
+    let dir = log_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(days as u64 * 86400))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut n = 0usize;
+    for en in entries.flatten() {
+        let p = en.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        if let Ok(md) = en.metadata() {
+            if md.is_file()
+                && md.modified().map(|m| m < cutoff).unwrap_or(false)
+                && std::fs::remove_file(&p).is_ok()
+            {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// 手动清空：删掉 log_dir 下全部 .log，返回删除个数。
+pub fn clear_logs() -> usize {
+    let dir = log_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for en in entries.flatten() {
+        let p = en.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        if en.metadata().map(|m| m.is_file()).unwrap_or(false) && std::fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// 扫描 scripts 目录，解析所有模型脚本。
 /// 脚本按引擎分类存放的子目录名。
 pub fn kind_dir(kind: ScriptKind) -> &'static str {
@@ -1126,7 +1184,10 @@ fn inject_extra_args(content: &str, extra: &str) -> String {
             out.push('\n');
         }
         let t = line.trim_start();
-        let is_call = line.contains("main.py") && !t.starts_with("rem") && !t.starts_with("::");
+        let is_call = !t.starts_with("rem")
+            && !t.starts_with("::")
+            && (line.contains("main.py")
+                || (line.contains("%STRATA%") && line.contains("launch")));
         if is_call {
             out.push_str(line.trim_end());
             out.push(' ');
@@ -1286,15 +1347,14 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     let override_port = port_override_for(&key);
     let actual = override_port.clone().unwrap_or_else(|| s.port.clone());
     if port_listening(&actual) {
-        // 端口上有「像本类引擎」的进程还不够：可能是别处手动起的旧实例，
-        // 也可能是刚才启动失败后残留下来的东西。只有本启动器认领过这个端口
-        // （这一帧点过启动，或上次成功启动时记下了归属）才算运行中，
-        // 否则「点了没起」也会因为别人占着端口而显示成已启动。
-        // 认领只能看「这个条目自己起的 cmd 还在不在」。
-        // 用端口覆盖记录认领会张冠李戴：D01/D02 都记着 8091，谁有记录谁就变绿，
-        // 于是「点 D02、D01 亮起来」。
-        let claimed = launching.contains(&key) || launch_pid_alive(&key);
-        return (claimed && port_owned_by_kind(&actual, s.kind, procs), false);
+        // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
+        // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
+        // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
+        //
+        // 不再额外要求「本条目的 cmd 还活着」：strata 的 launch 是「发命令→cmd 退出、
+        // python 服务继续跑」，只看 cmd 会把它永远判成已停止。同端口多脚本的歧义
+        // 由 refresh 的「同端口只留一个运行中」兜底。
+        return (port_owned_by_kind(&actual, s.kind, procs), false);
     }
     // 端口还没监听：再看引擎进程在不在，在就是加载中。
     // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
@@ -1343,7 +1403,11 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     // 再补上「刚点完、python 还没出现」的空窗：这段时间 engine_alive 为假，
     // 但用户眼里已经点过启动了，显示成未启动就会诱使他再点一次。
     let recent = launch_recent(&script_key(s));
-    (false, (engine_alive || recent) && launching.contains(&script_key(s)))
+    let mine = launching.contains(&script_key(s));
+    // strata 的引擎是单实例：别的 Strata 条目在跑时它也会被算成 engine_alive。
+    // 所以「加载中」必须再要求「本条目点过启动」——S40 不该因为 S65 在跑就变黄。
+    let loading = (engine_alive || recent) && mine;
+    (false, loading)
 }
 
 /// 读日志尾部，挑一行能解释「为什么退出了」的证据。
@@ -1889,6 +1953,31 @@ pub fn start_script(
     // 局域网共享 / ComfyUI 调参都是「不碰原脚本，生成一份副本再跑」：
     // 共享时改端口，调参时把 @comfy_args 追加到启动行。
     let mut extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
+    // Strata 的视觉开关：@vision 非空且不是 auto 时追加 --vision <值>（off/on/gpu/cpu）。
+    // 默认（不配置）交给 strata 自己判断：模型能读图、引擎有 picture reader 就自动开。
+    if s.kind == ScriptKind::Strata {
+        if let Some(v) = read_meta(&s.path, "@vision") {
+            let v = v.trim().to_string();
+            if !v.is_empty() && v != "auto" {
+                if !extra_args.trim().is_empty() {
+                    extra_args.push(' ');
+                }
+                extra_args.push_str("--vision ");
+                extra_args.push_str(&v);
+            }
+        }
+        // 固定 API Key：@api_key 非空时追加 --api-key <值>，否则让 strata 随机生成。
+        if let Some(k) = read_meta(&s.path, "@api_key") {
+            let k = k.trim().to_string();
+            if !k.is_empty() {
+                if !extra_args.trim().is_empty() {
+                    extra_args.push(' ');
+                }
+                extra_args.push_str("--api-key ");
+                extra_args.push_str(&k);
+            }
+        }
+    }
     // 纯净 ComfyUI：把 FreeVideo 这类接管网页的插件排除掉（用户在 @comfy_args 里
     // 自己写了 --disable-all-custom-nodes 就尊重他的选择，不重复追加）
     if s.kind == ScriptKind::Sd
@@ -2831,6 +2920,95 @@ fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
     let tail = &all[skip..];
     let from = tail.len().saturating_sub(lines);
     tail[from..].join("\n")
+}
+
+#[derive(Clone, Default)]
+pub struct StrataSnapshot {
+    pub prefill_tok_s: Option<f64>,
+    pub answer_tok_s: Option<f64>,
+    pub context: Option<u64>,
+    pub held_tokens: Option<u64>,
+    pub active: Option<u64>,
+    pub slots: Option<u64>,
+}
+
+/// 从 scripts/strata-path.bat 里取 strata.cmd 的真实路径（设置页可能填的是
+/// `<Strata 目录>/control`，`write_path_env_files` 已把它写对）。
+fn strata_cmd_from_env() -> Option<std::path::PathBuf> {
+    let bat = scripts_dir().join("strata-path.bat");
+    let text = std::fs::read_to_string(bat).ok()?;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("set \"STRATA=") {
+            let p = v.trim_end_matches('"').trim();
+            if !p.is_empty() {
+                return Some(std::path::PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+fn strata_preset_from_script(s: &ModelScript) -> Option<String> {
+    let text = std::fs::read_to_string(&s.path).ok()?;
+    let re = regex::Regex::new("--save-preset\\s+\\\"?([A-Za-z0-9_.-]+)").ok()?;
+    re.captures(&text)?.get(1).map(|m| m.as_str().to_string())
+}
+
+/// 取 strata 真实 API key（日志里是星号，用 `strata launch --show-key` 拿）。
+pub fn strata_api_key(s: &ModelScript) -> Option<String> {
+    let cmd = strata_cmd_from_env()?;
+    let preset = strata_preset_from_script(s)?;
+    let key_out = crate::proc::hidden("cmd")
+        .args([
+            "/c",
+            &format!(
+                "\"{}\" launch --show-key --preset \"{}\"",
+                cmd.display(),
+                preset
+            ),
+        ])
+        .output()
+        .ok()?;
+    let key = String::from_utf8_lossy(&key_out.stdout).trim().to_string();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+/// 拉一次 strata 服务快照（`strata monitor --once --json`）。
+pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
+    let cmd = strata_cmd_from_env()?;
+    let preset = strata_preset_from_script(s)?;
+    let key = strata_api_key(s)?;
+    let out = crate::proc::hidden("cmd")
+        .args([
+            "/c",
+            &format!(
+                "set STRATA_API_KEY={} && \"{}\" monitor --once --output json --url http://127.0.0.1:{} --credential-env STRATA_API_KEY --timeout 4",
+                key,
+                cmd.display(),
+                s.port
+            ),
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let start = text.find('{')?;
+    let v: serde_json::Value = serde_json::from_str(&text[start..]).ok()?;
+    let snap = &v["snapshot"];
+    let mut s = StrataSnapshot::default();
+    s.prefill_tok_s = snap["rates"]["prefill_tok_s"].as_f64();
+    s.answer_tok_s = snap["rates"]["answer_tok_s"].as_f64();
+    s.context = snap["model"]["context"].as_u64();
+    s.active = snap["work"]["active"].as_u64();
+    s.slots = snap["work"]["slots_effective"].as_u64();
+    s.held_tokens = snap["work"]["slots"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|x| x["held_tokens"].as_u64()).sum());
+    Some(s)
 }
 
 pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {

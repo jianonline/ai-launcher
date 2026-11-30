@@ -59,7 +59,12 @@ fn app_icon() -> egui::IconData {
     eframe::run_native(
         "ai-launcher",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(|cc| {
+            let app = App::new(cc);
+            // 启动时按保留天数清一次旧日志
+            let _ = script::prune_logs(app.config.log_retention_days);
+            Ok(Box::new(app))
+        }),
     )
 }
 
@@ -139,6 +144,9 @@ struct App {
     env_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 日志缓存
     log_cache: String,
+    /// 当前选中 strata 脚本的监控快照（后台线程拉取，避免 `strata monitor` 卡界面）
+    strata_cache: std::sync::Arc<std::sync::Mutex<Option<script::StrataSnapshot>>>,
+    strata_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 已经下发给窗口的置顶状态（只在变化时发 ViewportCommand）
     applied_top: bool,
     /// 一键优化：bench 结果
@@ -299,6 +307,8 @@ impl App {
             env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
+            strata_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            strata_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             applied_top: false,
             bench_results: None,
             bench_running: false,
@@ -355,6 +365,27 @@ impl App {
             let s = SystemStatus::probe();
             if let Ok(mut g) = cell.lock() {
                 *g = s;
+            }
+            busy.store(false, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+    }
+
+    /// strata 的指标（预填/解码/上下文/槽位）要从 `strata monitor --once --json` 拉，
+    /// 一次 1~3 秒，必须放后台，否则界面会卡。
+    fn spawn_strata_probe(&self, ctx: &egui::Context, s: &script::ModelScript) {
+        use std::sync::atomic::Ordering;
+        if self.strata_probe_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let cell = self.strata_cache.clone();
+        let busy = self.strata_probe_busy.clone();
+        let ctx = ctx.clone();
+        let s = s.clone();
+        std::thread::spawn(move || {
+            let snap = script::strata_snapshot(&s);
+            if let Ok(mut g) = cell.lock() {
+                *g = snap;
             }
             busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();
@@ -1083,6 +1114,49 @@ impl App {
                             self.strata_use = v.to_string();
                         }
                     }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("视觉"));
+                ui.horizontal(|ui| {
+                    let cur = script::read_meta(&s.path, "@vision").unwrap_or_default();
+                    for (v, l) in [
+                        ("auto", i18n::t("自动（推荐）")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭")),
+                    ] {
+                        let selected = if v == "auto" {
+                            cur.trim().is_empty() || cur.trim() == "auto"
+                        } else {
+                            cur.trim() == v
+                        };
+                        if theme::pill(ui, l, selected).clicked() {
+                            let _ = script::set_meta(
+                                &s.path,
+                                "@vision",
+                                if v == "auto" { "" } else { v },
+                            );
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("API Key"));
+                ui.horizontal(|ui| {
+                    let mut k = script::read_meta(&s.path, "@api_key").unwrap_or_default();
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut k)
+                            .desired_width(280.0)
+                            .hint_text(i18n::t("留空 = strata 自动生成")),
+                    );
+                    if r.lost_focus() || r.changed() {
+                        let _ = script::set_meta(&s.path, "@api_key", k.trim());
+                    }
+                    ui.label(
+                        egui::RichText::new(i18n::t("固定 key：填了就用它启动，留空则随机"))
+                            .weak()
+                            .size(11.0),
+                    );
                 });
                 ui.end_row();
             });
@@ -1842,6 +1916,27 @@ impl App {
             }
             ui.label(
                 egui::RichText::new(i18n::t("默认关；开着时模型起来后会自己开一次网页"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
+        // ---- 日志保留 ----
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("日志保留（天）"));
+            let mut days = self.config.log_retention_days.to_string();
+            let resp = ui.add(egui::TextEdit::singleline(&mut days).desired_width(60.0));
+            if resp.lost_focus() || resp.changed() {
+                if let Ok(v) = days.trim().parse::<u32>() {
+                    self.config.log_retention_days = v;
+                    let _ = self.config.save();
+                }
+            }
+            if ui.button(i18n::t("清空日志")).clicked() {
+                let n = script::clear_logs();
+                self.message = crate::tf!("已清空 {} 个日志文件", n);
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("启动时自动清理超过该天数的日志；0 表示不清理"))
                     .weak()
                     .size(11.0),
             );
@@ -3839,9 +3934,60 @@ impl eframe::App for App {
                 });
 
                 // 运行时指标（状态下方一排小方块，一直显示，无数据 -/-）
-                // 只对 llama 有意义：预填/解码/草稿/KV 都是 llama-server 的日志字段，
-                // ComfyUI 和 Strata 的日志里根本没有这些。
-                if s.kind == ScriptKind::Llama {
+                // llama 从日志字段解析；strata 走 `strata monitor --once --json`。
+                if s.kind == ScriptKind::Strata && (s.running || s.loading) {
+                    self.spawn_strata_probe(ui.ctx(), &s);
+                    let snap = self
+                        .strata_cache
+                        .lock()
+                        .ok()
+                        .and_then(|g| (*g).clone())
+                        .unwrap_or_default();
+                    let dash = "-/-".to_string();
+                    let pv = snap
+                        .prefill_tok_s
+                        .map(|v| format!("{:.1} t/s", v))
+                        .unwrap_or_else(|| dash.clone());
+                    let ev = snap
+                        .answer_tok_s
+                        .map(|v| format!("{:.1} t/s", v))
+                        .unwrap_or_else(|| dash.clone());
+                    let ctx_s = snap
+                        .context
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| dash.clone());
+                    let occ = match (snap.held_tokens, snap.context) {
+                        (Some(h), Some(c)) if c > 0 => {
+                            format!("{:.0}%", (h as f64 / c as f64) * 100.0)
+                        }
+                        _ => dash.clone(),
+                    };
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        status_card(ui, i18n::t("预填速度"), &pv, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, i18n::t("解码速度"), &ev, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, i18n::t("上下文占用"), &occ, egui::Color32::from_rgb(120, 170, 255));
+                        status_card(ui, i18n::t("上下文"), &ctx_s, egui::Color32::from_rgb(200, 160, 255));
+                    });
+                    ui.add_space(6.0);
+                    if ui.button(i18n::t("复制 API Token")).clicked() {
+                        let fixed = script::read_meta(&s.path, "@api_key").unwrap_or_default();
+                        let got = if !fixed.trim().is_empty() {
+                            Some(fixed.trim().to_string())
+                        } else {
+                            script::strata_api_key(&s)
+                        };
+                        match got {
+                            Some(k) => {
+                                ui.ctx().copy_text(k.clone());
+                                self.message = crate::tf!("已复制 API Token：{}", k);
+                            }
+                            None => {
+                                self.message = "取不到 API Token：脚本里没有 --save-preset，或 strata 引擎路径未配置".to_string()
+                            }
+                        }
+                    }
+                } else if s.kind == ScriptKind::Llama {
                     let stats = script::extract_stats(&self.log_cache);
                     let dash = "-/-".to_string();
                     let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };

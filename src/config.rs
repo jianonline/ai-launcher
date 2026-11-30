@@ -36,6 +36,8 @@ pub struct Config {
     /// 模型启动后自动打开浏览器（默认关）。
     /// 想开的时候脚本里也能自己设 AI_OPEN_BROWSER=1，这里只是给界面一个统一开关。
     pub open_browser: bool,
+    /// 日志保留天数：启动时清理比这更旧的 .log（默认 3；0 = 不清理）
+    pub log_retention_days: u32,
 }
 
 impl Config {
@@ -83,6 +85,11 @@ impl Config {
                         .get("open_browser")
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false),
+                    log_retention_days: v
+                        .get("log_retention_days")
+                        .and_then(|x| x.as_u64())
+                        .map(|n| n as u32)
+                        .unwrap_or(3),
                 };
             }
         }
@@ -111,6 +118,7 @@ impl Config {
             "proxy": self.proxy,
             "always_on_top": self.always_on_top,
             "open_browser": self.open_browser,
+            "log_retention_days": self.log_retention_days,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
     }
