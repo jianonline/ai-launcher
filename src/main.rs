@@ -3991,7 +3991,7 @@ impl eframe::App for App {
                                 self.message = crate::tf!("已复制 API Token：{}", k);
                             }
                             None => {
-                                self.message = "取不到 API Token：脚本里没有 --save-preset，或 strata 引擎路径未配置".to_string()
+                                self.message = "取不到 API Token：该模型还没启动过（或脚本里没有 --save-preset），先启动模型再复制".to_string()
                             }
                         }
                     }
@@ -4072,54 +4072,69 @@ impl eframe::App for App {
 
                 ui.add_space(8.0);
 
-                // 一键停止：不管在哪个页面，都能停掉当前所有运行中的模型/脚本。
-                if self.scripts.iter().any(|s| s.running || s.loading) {
-                    ui.horizontal(|ui| {
-                        let running: Vec<String> = self
-                            .scripts
-                            .iter()
-                            .filter(|s| s.running || s.loading)
-                            .map(|s| format!("{} 号", s.num))
-                            .take(5)
-                            .collect();
-                        let tip = if running.is_empty() {
-                            "当前没有运行中的模型".to_string()
-                        } else {
-                            format!("停止：{}", running.join("、"))
-                        };
-                        if ui
-                            .add_sized(
-                                [150.0, 32.0],
-                                egui::Button::new(
-                                    egui::RichText::new("■ 一键停止")
-                                        .color(egui::Color32::from_rgb(255, 92, 92)),
-                                )
-                                .fill(egui::Color32::from_rgb(36, 18, 18)),
-                            )
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            let mut n = 0usize;
-                            for s in &self.scripts {
-                                if s.running || s.loading {
-                                    script::stop_script(s);
-                                    n += 1;
+                // 右侧底部固定条：左「运行中状态」，右「一键停止」。
+                egui::TopBottomPanel::bottom("runbar")
+                    .frame(egui::Frame::none())
+                    .show_inside(ui, |ui| {
+                        if self.scripts.iter().any(|s| s.running || s.loading) {
+                            ui.horizontal(|ui| {
+                                if let Some(s) = self.scripts.iter().find(|s| s.running || s.loading) {
+                                    let kind = match s.kind {
+                                        script::ScriptKind::Llama => "llamacpp",
+                                        script::ScriptKind::Strata => "strata",
+                                        script::ScriptKind::Sd => "sd",
+                                        script::ScriptKind::Diffusers => "diffusers",
+                                    };
+                                    let label = egui::RichText::new(format!("{} | {}", kind, s.name))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(150, 150, 160));
+                                    let resp = ui
+                                        .add(egui::Label::new(label).sense(egui::Sense::click()))
+                                        .on_hover_text("点击复制模型名");
+                                    if resp.clicked() {
+                                        ui.ctx().copy_text(s.name.clone());
+                                        self.message = "已复制模型名".to_string();
+                                        self.message_err = false;
+                                    }
                                 }
-                            }
-                            for m in &self.model_store.models {
-                                script::stop_llama_direct(m);
-                            }
-                            self.launching.clear();
-                            self.tab = Tab::Detail;
-                            self.message = if n == 0 {
-                                "没有正在运行的模型".to_string()
-                            } else {
-                                crate::tf!("已停止 {} 个运行中的模型", n)
-                            };
-                            self.message_err = false;
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_sized(
+                                                [130.0, 30.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new("■ 一键停止")
+                                                        .color(egui::Color32::from_rgb(255, 92, 92)),
+                                                )
+                                                .fill(egui::Color32::from_rgb(36, 18, 18)),
+                                            )
+                                            .clicked()
+                                        {
+                                            let mut n = 0usize;
+                                            for s in &self.scripts {
+                                                if s.running || s.loading {
+                                                    script::stop_script(s);
+                                                    n += 1;
+                                                }
+                                            }
+                                            for m in &self.model_store.models {
+                                                script::stop_llama_direct(m);
+                                            }
+                                            self.launching.clear();
+                                            self.tab = Tab::Detail;
+                                            self.message = if n == 0 {
+                                                "没有正在运行的模型".to_string()
+                                            } else {
+                                                crate::tf!("已停止 {} 个运行中的模型", n)
+                                            };
+                                            self.message_err = false;
+                                        }
+                                    },
+                                );
+                            });
                         }
                     });
-                }
 
                 match self.tab {
                     Tab::About => {}
