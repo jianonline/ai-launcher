@@ -231,6 +231,206 @@ pub fn clear_logs() -> usize {
     n
 }
 
+/// 从 llama-server 的 /metrics 读到的一次用量快照（该进程本次启动以来的累计）。
+#[derive(Clone, Default)]
+pub struct TokenUsage {
+    pub prompt: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub draft: u64,
+    pub accepted: u64,
+}
+
+/// 读一个端口的 /metrics（Prometheus 文本），解析累计 token。
+/// 端口没开 / 未实现 metrics（HTTP 501）/ 解析失败时返回 None。
+pub fn fetch_usage(port: &str) -> Option<TokenUsage> {
+    let body = http_get(port, "/metrics")?;
+    let mut u = TokenUsage::default();
+    // 至少认出一条指标才算解析成功：空响应/HTML 错误页之类一律当失败
+    let mut hit = false;
+    for line in body.lines() {
+        let line = line.trim();
+        // 注释行（# HELP / # TYPE）和空行跳过
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let Some(name) = it.next() else { continue };
+        // 没有值（例如 chunked 的分块长度行）直接跳过
+        let Some(raw) = it.next() else { continue };
+        // 值可能带小数点（0、123.0），一律 f64 解析后取整；解析不了说明不是指标行
+        let Ok(v) = raw.parse::<f64>() else { continue };
+        let v = v as u64;
+        match name {
+            "llamacpp:prompt_tokens_total" => u.prompt = v,
+            "llamacpp:prompt_tokens_cached_total" => u.cached = v,
+            "llamacpp:tokens_predicted_total" => u.output = v,
+            "llamacpp:spec_decode_num_draft_tokens_total" => u.draft = v,
+            "llamacpp:spec_decode_num_accepted_tokens_total" => u.accepted = v,
+            // 其它指标（以及 chunked 编码残留的半截行）一律忽略
+            _ => continue,
+        }
+        hit = true;
+    }
+    if hit {
+        Some(u)
+    } else {
+        None
+    }
+}
+
+/// 对本机端口发一个极简 HTTP GET，只返回 200 响应体；连不上/非 200 一律 None。
+fn http_get(port: &str, path: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr = format!("127.0.0.1:{}", port);
+    let sock: SocketAddr = addr.parse().ok()?;
+    // 端口没开时本机可能丢包而不是回 RST，所以必须带超时，不能裸 connect
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_millis(500)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(800)))
+        .ok()?;
+    // 写也设个上限，避免对端不读时卡住调用线程
+    stream
+        .set_write_timeout(Some(Duration::from_millis(800)))
+        .ok()?;
+
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        path, port
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+
+    // 对端不一定按 Connection: close 收尾，读超时后 read_to_end 会返回 Err，
+    // 但已经读到的字节仍留在 buf 里，所以这里忽略错误、只看 buf。
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+
+    // 只认 200：501（未实现 metrics）等一律判失败
+    if !(text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")) {
+        return None;
+    }
+    // 头体分隔固定是 CRLFCRLF，取体；可能带 chunked 编码，交给上层按行过滤
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    Some(body.to_string())
+}
+
+/// 操作记录文件（启动/停止/失败等消息的落盘版，按保留天数管理）。
+pub fn ops_log_path() -> PathBuf {
+    log_dir().join("ops.log")
+}
+
+/// 本地「YYYY-MM-DD HH:MM:SS」时间戳。
+pub fn now_stamp() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { GetLocalTime(&mut st) };
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::new()
+    }
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// days 天前的本地日期（YYYY-MM-DD），用于按行过滤旧操作记录。
+fn cutoff_day(days: u32) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { GetLocalTime(&mut st) };
+        let (mut y, mut m, mut d) = (st.wYear as i64, st.wMonth as u32, st.wDay as u32);
+        for _ in 0..days {
+            if d > 1 {
+                d -= 1;
+            } else if m > 1 {
+                m -= 1;
+                d = days_in_month(y, m);
+            } else {
+                y -= 1;
+                m = 12;
+                d = 31;
+            }
+        }
+        format!("{:04}-{:02}-{:02}", y, m, d)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::new()
+    }
+}
+
+/// 追加一条操作记录（单行，带时间戳）。
+pub fn append_ops_log(msg: &str) {
+    let line = format!(
+        "{} | {}\n",
+        now_stamp(),
+        msg.replace('\r', " ").replace('\n', " ")
+    );
+    let _ = std::fs::create_dir_all(log_dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ops_log_path())
+    {
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 读取操作记录，剔除早于 days 天的行（days=0 不剔除）并回写文件。
+pub fn load_ops_log(days: u32) -> Vec<String> {
+    let path = ops_log_path();
+    let Ok(s) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let cutoff = if days == 0 { String::new() } else { cutoff_day(days) };
+    let mut out = Vec::new();
+    let mut dropped = false;
+    for line in s.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !cutoff.is_empty() && line.len() >= 10 && &line[..10] < cutoff.as_str() {
+            dropped = true;
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if dropped {
+        let content: String = out.iter().map(|l| format!("{}\n", l)).collect();
+        let _ = std::fs::write(&path, content);
+    }
+    out
+}
+
 /// 扫描 scripts 目录，解析所有模型脚本。
 /// 脚本按引擎分类存放的子目录名。
 pub fn kind_dir(kind: ScriptKind) -> &'static str {
@@ -2043,6 +2243,9 @@ pub fn start_script(
         }
         // 脚本里可以用 %LAN_HOST% 决定监听地址（局域网共享开关）
         cmd.env("LAN_HOST", lan_host());
+        // 让 llama-server 默认暴露 Prometheus /metrics（--metrics 的环境变量形式），
+        // 用量统计 tab 靠它读 token 累计；不支持 metrics 的引擎会忽略这个变量。
+        cmd.env("LLAMA_ARG_ENDPOINT_METRICS", "1");
         // 脚本里的 start "" "http://..." 只在 AI_OPEN_BROWSER=1 时才执行
         cmd.env(
             "AI_OPEN_BROWSER",

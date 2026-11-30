@@ -206,6 +206,10 @@ struct App {
     /// 最近一次点「启动」的脚本 key + 时间：同端口有多个脚本时优先显示它，
     /// 否则会按编号小的把状态显示成别的脚本。
     last_launch: Option<(String, std::time::Instant)>,
+    /// 顶部消息开始显示的时间（几秒后自动消失，如「llama.cpp 已更新到 …」）
+    message_since: Option<std::time::Instant>,
+    /// 上次看到的顶部消息文本（检测新消息，重新计时）
+    message_seen: String,
     /// 设置页当前分区：0 基本 / 1 引擎 / 2 网络 / 3 关于
     settings_section: usize,
     /// 详情页编辑缓冲：当前编辑对象 key（"m:名字" / "s:编号"）
@@ -242,6 +246,7 @@ enum Tab {
     Detail,
     Tune,
     Log,
+    Usage,
     Settings,
     Library,
     About,
@@ -312,8 +317,10 @@ impl App {
             last_refresh: std::time::Instant::now(),
             message: String::new(),
             message_err: false,
+            message_since: None,
+            message_seen: String::new(),
             was_running: std::collections::HashSet::new(),
-            launch_log: Vec::new(),
+            launch_log: script::load_ops_log(cfg0.log_retention_days),
             log_show_launch: false,
             tab: Tab::Detail,
             strata_plan: None,
@@ -1793,10 +1800,95 @@ impl App {
                     ui.monospace(log);
                 });
         } else {
-            ui.centered_and_justified(|ui| {
-                ui.label(egui::RichText::new(i18n::t("模型未运行，没有日志")).weak());
-            });
+            // 未运行：把磁盘上保留期内的历史日志读出来显示，不再只显示一句话
+            let hist = std::fs::read_to_string(s.log_actual_path()).unwrap_or_default();
+            if hist.trim().is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("模型未运行，没有日志")).weak());
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new(i18n::t("历史日志（模型未运行）"))
+                        .weak()
+                        .size(11.0),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(ui.available_height().max(120.0))
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.monospace(egui::RichText::new(hist).size(11.0));
+                    });
+            }
         }
+    }
+
+    /// 用量页：读 llama-server 的 /metrics，把 token 累计按卡片铺开。
+    /// 数据层由 script::fetch_usage 提供，这里只负责展示。
+    fn usage_tab(&mut self, ui: &mut egui::Ui, port: &str) {
+        let Some(u) = script::fetch_usage(port) else {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "读不到 /metrics：这个模型可能没开启 metrics 采集（用启动器启动的模型会自动开启）",
+                ))
+                .color(egui::Color32::from_rgb(220, 90, 90))
+                .size(12.0),
+            );
+            return;
+        };
+
+        ui.add_space(8.0);
+        // 第一行：输入 / 输出 / 缓存命中
+        ui.horizontal(|ui| {
+            status_card(
+                ui,
+                i18n::t("输入 Token"),
+                &fmt_num(u.prompt),
+                egui::Color32::from_rgb(80, 200, 120),
+            );
+            status_card(
+                ui,
+                i18n::t("输出 Token"),
+                &fmt_num(u.output),
+                egui::Color32::WHITE,
+            );
+            status_card(
+                ui,
+                i18n::t("缓存命中"),
+                &fmt_num(u.cached),
+                egui::Color32::from_rgb(120, 170, 255),
+            );
+        });
+        ui.add_space(4.0);
+        // 第二行：草稿 tokens 与接受率（没开投机解码时 draft = 0，接受率显示 "-"）
+        let accept = if u.draft == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.1}%", u.accepted as f64 / u.draft as f64 * 100.0)
+        };
+        ui.horizontal(|ui| {
+            status_card(
+                ui,
+                i18n::t("草稿 Tokens"),
+                &fmt_num(u.draft),
+                egui::Color32::from_rgb(200, 160, 255),
+            );
+            status_card(
+                ui,
+                i18n::t("草稿接受率"),
+                &accept,
+                egui::Color32::from_rgb(200, 160, 255),
+            );
+        });
+
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(i18n::t("数值为该模型本次启动以来的累计，重启模型会清零"))
+                .weak()
+                .size(11.0),
+        );
     }
 
     /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
@@ -3554,6 +3646,24 @@ impl eframe::App for App {
             ));
         }
         self.frame_ms = ctx.input(|i| i.stable_dt) * 1000.0;
+        // 顶部消息几秒后自动消失（「llama.cpp 已更新到 …」这类提示不该常驻）
+        if self.message != self.message_seen {
+            self.message_seen = self.message.clone();
+            self.message_since = Some(std::time::Instant::now());
+        }
+        if let Some(t) = self.message_since {
+            let window = if self.message_err {
+                std::time::Duration::from_secs(15)
+            } else {
+                std::time::Duration::from_secs(5)
+            };
+            if t.elapsed() > window {
+                self.message.clear();
+                self.message_since = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
         if !self.fonts_warmed {
             self.fonts_warmed = true;
             let mut names: Vec<String> = self
@@ -4049,6 +4159,7 @@ impl eframe::App for App {
                     (Tab::Detail, i18n::t("详情")),
                     (Tab::Tune, i18n::t("调参")),
                     (Tab::Log, i18n::t("日志/速度")),
+                    (Tab::Usage, i18n::t("用量")),
                     (Tab::Library, i18n::t("模型库")),
                     (Tab::About, i18n::t("关于")),
                 ] {
@@ -4455,6 +4566,9 @@ impl eframe::App for App {
                     Tab::Log => {
                         self.log_tab(ui, &s);
                     }
+                    Tab::Usage => {
+                        self.usage_tab(ui, &s.port);
+                    }
                     Tab::Settings => {
                         self.settings_tab(ui);
                     }
@@ -4598,6 +4712,8 @@ impl eframe::App for App {
                             ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)));
                         }
                     });
+                } else if self.tab == Tab::Usage {
+                    self.usage_tab(ui, &mport);
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         // key 里带上生效参数：调优/保存后 params 变了就重新预填，
@@ -4823,6 +4939,7 @@ impl eframe::App for App {
                         self.launching.insert(tkey.clone());
                         self.last_launch = Some((tkey, std::time::Instant::now()));
                     }
+                    script::append_ops_log(&msg);
                     self.launch_log.push(msg.clone());
                     if self.launch_log.len() > 200 {
                         self.launch_log.drain(..50);
@@ -4899,6 +5016,23 @@ fn filter_button(ui: &mut egui::Ui, label: &str, filter: Filter, current: &mut F
     if theme::pill(ui, label, active).clicked() {
         *current = filter;
     }
+}
+
+/// 整数千分位：12345 → "12,345"，小于 1000 原样输出。
+fn fmt_num(n: u64) -> String {
+    let s = n.to_string();
+    if n < 1000 {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let len = s.len();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
