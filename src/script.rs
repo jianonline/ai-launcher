@@ -126,6 +126,50 @@ impl ModelScript {
         let ext = format!(".{}", script_ext());
         PathBuf::from(dir).join(format!("{}.log", fname.trim_end_matches(&ext)))
     }
+
+    /// 读日志时该看的那个文件：主日志，或主日志被旧实例占着时写出的备用日志
+    /// （`<stem>.<pid>.log`），取修改时间最新的那份。
+    ///
+    /// 为什么需要它：ComfyUI/llama 冷启动要几十秒，这期间端口还没 listen、
+    /// 旧实例却已经独占着主日志，用户再点一次启动就会拿到 os error 5（拒绝访问）。
+    /// 这时我们改写到备用名，但如果日志页还咬住主日志，用户看到的就是上一次的旧输出，
+    /// 看起来像「新实例没打日志 / 起来又停了」。
+    pub fn log_actual_path(&self) -> PathBuf {
+        let main = self.log_path();
+        let Some(parent) = main.parent() else {
+            return main;
+        };
+        let Some(stem) = main.file_stem().and_then(|n| n.to_str()) else {
+            return main;
+        };
+        let mut best = main.clone();
+        let mut best_time = std::fs::metadata(&main).and_then(|m| m.modified()).ok();
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with(stem) || !name.ends_with(".log") {
+                    continue;
+                }
+                // 只认 `<stem>.<数字>.log`，别把别的脚本的日志认进来
+                let mid = &name[stem.len()..name.len() - 4];
+                if !(mid.len() > 1
+                    && mid.starts_with('.')
+                    && mid[1..].chars().all(|c| c.is_ascii_digit()))
+                {
+                    continue;
+                }
+                let t = e.metadata().and_then(|m| m.modified()).ok();
+                if t.gt(&best_time) {
+                    best_time = t;
+                    best = p;
+                }
+            }
+        }
+        best
+    }
 }
 
 /// 扫描 scripts 目录，解析所有模型脚本。
@@ -455,6 +499,111 @@ pub fn launch_in_flight(key: &str) -> bool {
                 .map(|t| t.elapsed() < std::time::Duration::from_secs(4))
         })
         .unwrap_or(false)
+}
+
+/// 启动记录：脚本 key → 启动它的 cmd 进程 pid。
+///
+/// 「端口在监听」不等于「这个条目在跑」：8091 上只有一个 ComfyUI，但 D01/D02
+/// 都记着 8091 的端口覆盖。光凭覆盖记录去认领，会变成「点 D02、结果 D01 变绿」。
+/// 只有真正点过启动、并且那个 cmd 进程还活着，才算这个脚本认领了这个端口。
+static LAUNCH_PIDS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u32>>,
+> = std::sync::OnceLock::new();
+
+fn launch_pids_file() -> std::path::PathBuf {
+    scripts_dir()
+        .parent()
+        .map(|p| p.join("launch_pids.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("launch_pids.json"))
+}
+
+fn load_launch_pids() -> std::collections::HashMap<String, u32> {
+    std::fs::read_to_string(launch_pids_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_launch_pids(g: &std::collections::HashMap<String, u32>) {
+    if let Ok(t) = serde_json::to_string_pretty(g) {
+        let _ = std::fs::write(launch_pids_file(), t);
+    }
+}
+
+fn launch_pids() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    LAUNCH_PIDS.get_or_init(|| std::sync::Mutex::new(load_launch_pids()))
+}
+
+pub fn record_launch_pid(key: &str, pid: u32) {
+    if let Ok(mut g) = launch_pids().lock() {
+        g.insert(key.to_string(), pid);
+        save_launch_pids(&g);
+    }
+}
+
+pub fn clear_launch_pid(key: &str) {
+    if let Ok(mut g) = launch_pids().lock() {
+        if g.remove(key).is_some() {
+            save_launch_pids(&g);
+        }
+    }
+}
+
+/// 这个脚本当初起的 cmd 还活着吗？活着才认领它占着的端口。
+pub fn launch_pid_alive(key: &str) -> bool {
+    let pid = match launch_pids().lock() {
+        Ok(g) => match g.get(key) {
+            Some(p) => *p,
+            None => return false,
+        },
+        Err(_) => return false,
+    };
+    pid_alive_cached(pid)
+}
+
+fn pid_alive_cached(pid: u32) -> bool {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<(std::time::Instant, std::collections::HashMap<u32, bool>)>,
+    > = std::sync::OnceLock::new();
+    let now = std::time::Instant::now();
+    let c = CACHE.get_or_init(|| std::sync::Mutex::new((now, Default::default())));
+    if let Ok(g) = c.lock() {
+        // 2 秒内同一个 pid 只查一次：refresh 每帧都会问，但 tasklist 不能每帧 spawn。
+        if now.duration_since(g.0) < std::time::Duration::from_millis(2000) {
+            if let Some(v) = g.1.get(&pid) {
+                return *v;
+            }
+        }
+    }
+    let alive = pid_alive(pid);
+    if let Ok(mut g) = c.lock() {
+        g.0 = now;
+        g.1.insert(pid, alive);
+    }
+    alive
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = crate::proc::hidden("tasklist")
+            .args(["/FI", &format!("PID eq {}", pid), "/NH", "/FO", "CSV"])
+            .output();
+        match out {
+            Ok(o) => {
+                let t = String::from_utf8_lossy(&o.stdout);
+                !t.is_empty() && t.contains(&pid.to_string())
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::path::Path::new(&format!("/proc/{}", pid)).exists()
+    }
 }
 
 /// 90 秒内点过启动：cmd /c 会一直等到 python 退出，这段等待期该显示「加载中」。
@@ -1128,15 +1277,24 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
     // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
     // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
-    if port_listening(&s.port) {
+    //
+    // 「现在真在监听的端口」不一定等于脚本里写的端口：启动时会把脚本临时改到
+    // 局域网共享端口（如脚本 @port 8081、实际跑 8091），覆盖记录才是事实。
+    // 只看 s.port 会把正在跑的判成「已停止」，进而误报、还会让下次启动去截断
+    // 那个端口上旧进程正占着的日志。
+    let key = script_key(s);
+    let override_port = port_override_for(&key);
+    let actual = override_port.clone().unwrap_or_else(|| s.port.clone());
+    if port_listening(&actual) {
         // 端口上有「像本类引擎」的进程还不够：可能是别处手动起的旧实例，
         // 也可能是刚才启动失败后残留下来的东西。只有本启动器认领过这个端口
         // （这一帧点过启动，或上次成功启动时记下了归属）才算运行中，
         // 否则「点了没起」也会因为别人占着端口而显示成已启动。
-        let key = script_key(s);
-        let claimed = launching.contains(&key)
-            || port_override_for(&key).as_deref() == Some(s.port.as_str());
-        return (claimed && port_owned_by_kind(&s.port, s.kind, procs), false);
+        // 认领只能看「这个条目自己起的 cmd 还在不在」。
+        // 用端口覆盖记录认领会张冠李戴：D01/D02 都记着 8091，谁有记录谁就变绿，
+        // 于是「点 D02、D01 亮起来」。
+        let claimed = launching.contains(&key) || launch_pid_alive(&key);
+        return (claimed && port_owned_by_kind(&actual, s.kind, procs), false);
     }
     // 端口还没监听：再看引擎进程在不在，在就是加载中。
     // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
@@ -1148,7 +1306,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
         procs.lines().any(|l| {
             let (_, cmd) = split_proc_line(l);
             s.model_files.iter().all(|f| cmd.contains(f.as_str()))
-                && cmd_port(cmd).map_or(true, |p| p == s.port)
+                && cmd_port(cmd).map_or(true, |p| p == actual.as_str())
         })
     } else {
         match s.kind {
@@ -1169,7 +1327,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
                             && cmd.contains("ComfyUI")
                             && cmd.contains("main.py")
                             // 端口对得上才算：本机可能同时有 8081 和 8188 两个 ComfyUI
-                            && cmd_port(cmd).map_or(true, |p| p == s.port)
+                            && cmd_port(cmd).map_or(true, |p| p == actual.as_str())
                     })
             }
             ScriptKind::Diffusers => procs.lines().any(|l| {
@@ -1194,7 +1352,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
 /// 350ms 的早退检查抓不到；等状态从「运行中」掉回「已停止」时用它把原因带出来。
 pub fn log_tail_reason(s: &ModelScript) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let path = s.log_path();
+    let path = s.log_actual_path();
     let mut f = std::fs::File::open(&path).ok()?;
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(8 * 1024);
@@ -1624,6 +1782,24 @@ pub fn trace(msg: &str) {
     }
 }
 
+/// 启动时日志降级的提示（主日志打不开 → 写了备用名），由 start_script 设置、
+/// 调用方取走拼进成功消息。放在库里是因为 start_script 里那块 Windows 分支是
+/// 独立作用域，局部变量带不出来。
+fn log_note_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub fn script_log_note(msg: String) {
+    if let Ok(mut g) = log_note_slot().lock() {
+        *g = Some(msg);
+    }
+}
+
+pub fn take_script_log_note() -> Option<String> {
+    log_note_slot().lock().ok().and_then(|mut g| g.take())
+}
+
 /// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
 /// 通过环境变量覆盖脚本默认路径（llama/sd/comfy）。
 pub fn start_script(
@@ -1633,6 +1809,7 @@ pub fn start_script(
     port_override: Option<&str>,
 ) -> Result<String, String> {
     // 只在同一互斥组内清场：llama/strata 一组、ComfyUI/SD 一组，两组可各跑一个
+    let _ = take_script_log_note();
     let group = kind_group(s.kind);
     let mut stopped = Vec::new();
     for other in all {
@@ -1802,22 +1979,93 @@ pub fn start_script(
         // 立刻收到 EOF 退出，不会挂在后台。
         cmd.stdin(std::process::Stdio::null());
         let logf = s.log_path();
-        match std::fs::File::create(&logf) {
-            Ok(f) => {
+        if let Some(dir) = logf.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let log_file: Option<std::fs::File> = match std::fs::File::create(&logf) {
+            Ok(f) => Some(f),
+            Err(first) => {
+                // 打不开的常见原因：旧实例独占着它、文件带了只读属性、安全软件短暂锁住，
+                // 或者 %LOCALAPPDATA% 目录被清理过。先删掉重建，再不行换备用文件名——
+                // 日志只是诊断手段，不该因为它把模型挡在门外。
+                let _ = std::fs::remove_file(&logf);
+                match std::fs::File::create(&logf) {
+                    Ok(f) => Some(f),
+                    Err(second) => {
+                        let alt = logf.with_file_name(format!(
+                            "{}.{}.log",
+                            logf.file_stem()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("launcher"),
+                            std::process::id()
+                        ));
+                        match std::fs::File::create(&alt) {
+                            Ok(f) => {
+                                crate::script::script_log_note(format!(
+                                    "提示：主日志被旧实例占用，本次日志写在 {}",
+                                    alt.display()
+                                ));
+                                trace(&format!("[log] fallback -> {}", alt.display()));
+                                Some(f)
+                            }
+                            Err(third) => {
+                                // 最后兜底：连日志目录整个都不可写（组策略/权限/目录被锁），
+                                // 退到临时目录。日志只是诊断手段，不该把模型挡在门外。
+                                let tmp_dir = std::env::temp_dir().join("ai-launcher");
+                                let _ = std::fs::create_dir_all(&tmp_dir);
+                                let tmp = tmp_dir.join(format!(
+                                    "{}.{}.log",
+                                    logf
+                                        .file_stem()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("launcher"),
+                                    std::process::id()
+                                ));
+                                match std::fs::File::create(&tmp) {
+                                    Ok(f) => {
+                                        crate::script::script_log_note(format!(
+                                            "提示：日志目录不可写，本次日志写在 {}",
+                                            tmp.display()
+                                        ));
+                                        trace(&format!("[log] fallback temp -> {}", tmp.display()));
+                                        Some(f)
+                                    }
+                                    Err(fourth) => {
+                                        // 四级全失败也不该挡住模型：日志只是诊断手段。
+                                        // 真遇到「刚开机就 AccessDenied」这种怪事，宁可少一份
+                                        // 日志，也不能让用户点半天起不来。
+                                        trace(&format!(
+                                            "[log] create FAIL: {} / {} / {} / {} (path {})",
+                                            first,
+                                            second,
+                                            third,
+                                            fourth,
+                                            logf.display()
+                                        ));
+                                        crate::script::script_log_note(format!(
+                                            "提示：日志文件打不开（{}），本次启动不写日志",
+                                            first
+                                        ));
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        match log_file {
+            Some(f) => {
                 trace("[log] create+truncate ok");
                 if let Ok(f2) = f.try_clone() {
                     cmd.stdout(std::process::Stdio::from(f2));
                 }
                 cmd.stderr(std::process::Stdio::from(f));
             }
-            Err(e) => {
-                trace(&format!("[log] create FAIL: {}", e));
-                // 日志打不开通常意味着上次的实例还占着它。这时硬启动，输出会全被丢弃，
-                // 之后真出问题连原因都看不到——不如现在就停手、把话说清楚。
-                return Err(crate::tf!(
-                    "日志文件打不开（可能有旧实例还占着它）：{}",
-                    e
-                ));
+            None => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
             }
         }
         let sp = cmd.spawn();
@@ -1874,15 +2122,20 @@ pub fn start_script(
                 .filter(|p| !p.is_empty())
                 .unwrap_or(s.port.as_str());
             set_port_override(&script_key(s), want);
+            // 记下这个脚本自己起的 cmd pid：以后靠它认领端口，而不是靠端口覆盖记录。
+            record_launch_pid(&script_key(s), child.id());
             let lan_note = if launch_path != s.path {
                 crate::tf!("，局域网端口 {}", port_override.unwrap_or("").trim())
             } else {
                 String::new()
             };
+            let note = take_script_log_note()
+                .map(|n| format!("；{}", n))
+                .unwrap_or_default();
             if stopped.is_empty() {
-                Ok(crate::tf!("已发出启动 {} 号{}（加载中，起来后列表会变绿）", s.num, lan_note))
+                Ok(crate::tf!("已发出启动 {} 号{}（加载中，起来后列表会变绿）{}", s.num, lan_note, note))
             } else {
-                Ok(crate::tf!("已发出启动 {} 号（停掉 {}，加载中）", s.num, stopped.join(",")))
+                Ok(crate::tf!("已发出启动 {} 号（停掉 {}，加载中）{}", s.num, stopped.join(","), note))
             }
         }
         Err(e) => Err(crate::tf!("启动失败：{}", e)),
@@ -2430,7 +2683,10 @@ pub fn stop_script(s: &ModelScript) -> String {
     {
         // 1. 按端口找进程、再按脚本名收掉 cmd 窗口。
         //    ComfyUI 这种跑在 python.exe 上的引擎，光按进程名杀是杀不掉的。
-        let port = s.port.as_str();
+        //    端口必须用「实际监听的那个」：局域网共享时脚本跑在 8091，而脚本里
+        //    写的是 8081，只看 s.port 会漏掉真正占着端口的 python——它一残留，
+        //    下次启动就会撞端口、还攥着日志句柄，于是「点启动 → 日志打不开」。
+        let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
         let script_name = s
             .path
             .file_name()
@@ -2441,6 +2697,7 @@ pub fn stop_script(s: &ModelScript) -> String {
             let ps = format!(
                 "$ids=@(); if ('{p}' -ne '') {{ $ids += (Get-NetTCPConnection -LocalPort {p} -State Listen -ErrorAction SilentlyContinue).OwningProcess }}; \
                  $ids += (Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{sn}*' }}).ProcessId; \
+                 $ids += (Get-CimInstance Win32_Process | Where-Object {{ $_.Name -like 'python*' -and $_.CommandLine -like '*ComfyUI\\main.py*' -and $_.CommandLine -like '*--port {p}*' }}).ProcessId; \
                  $ids | Where-Object {{ $_ }} | Select-Object -Unique | ForEach-Object {{ Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}",
                 p = port,
                 sn = script_name
@@ -2458,6 +2715,10 @@ pub fn stop_script(s: &ModelScript) -> String {
         let _ = crate::proc::hidden("taskkill")
             .args(["/F", "/IM", &format!("{}.exe", exe)])
             .output();
+        // 停止成功后清掉「上次跑在哪个端口」和「pid 记录」：留着它们，下次启动前
+        // 若端口被别的东西占着，会误判成「我们起的」，状态又变成假的运行中。
+        clear_port_override(&script_key(s));
+        clear_launch_pid(&script_key(s));
         crate::tf!("已停止 {} 号", s.num)
     }
 
@@ -2562,7 +2823,7 @@ fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
 }
 
 pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
-    read_tail_lines(&s.log_path(), lines)
+    read_tail_lines(&s.log_actual_path(), lines)
 }
 
 /// 清空某个脚本的日志文件（详情页「清空日志」按钮）。

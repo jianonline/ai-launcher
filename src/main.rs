@@ -1495,12 +1495,15 @@ impl App {
                 }
             }
             ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
-            ui.monospace(egui::RichText::new(s.log_path().display().to_string()).size(10.0));
+            ui.monospace(
+                egui::RichText::new(s.log_actual_path().display().to_string()).size(10.0),
+            );
         });
         ui.separator();
         if self.log_show_launch {
             egui::ScrollArea::vertical()
-                .max_height(320.0)
+                .max_height(ui.available_height().max(120.0))
+                .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     if self.launch_log.is_empty() {
@@ -1531,7 +1534,8 @@ impl App {
                 self.log_cache.clone()
             };
             egui::ScrollArea::vertical()
-                .max_height(320.0)
+                .max_height(ui.available_height().max(120.0))
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.monospace(log);
                 });
@@ -4165,7 +4169,12 @@ impl eframe::App for App {
                         ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
                         ui.monospace(script::model_log_path_display(&m));
                     });
-                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    // 用满剩余高度：日志短的时候也不会在下方留一大块空白
+                    let log_height = ui.available_height().max(120.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(log_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
                         if self.log_show_launch {
                             if self.launch_log.is_empty() {
                                 ui.label(egui::RichText::new(i18n::t("还没有启动记录")).weak());
@@ -4399,6 +4408,8 @@ impl eframe::App for App {
                         // 「加载中」，端口上要是恰好有别人的 ComfyUI 还会被认成已启动
                         self.launching.remove(&tkey);
                         script::clear_port_override(&tkey);
+                        // 4 秒连点保护也一起撤掉：失败后主人想立刻重试，不能被自己挡
+                        script::clear_launch_mark(&tkey);
                     } else {
                         self.launching.insert(tkey);
                     }
@@ -4418,6 +4429,7 @@ impl eframe::App for App {
                 let key = k.to_string_lossy().to_string();
                 self.launching.remove(&key);
                 script::clear_port_override(&key);
+                script::clear_launch_mark(&key);
             }
             if let Some((msg, failed)) = start_msg {
                 self.launch_log.push(msg.clone());
