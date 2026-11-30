@@ -2985,7 +2985,7 @@ pub fn strata_api_key(s: &ModelScript) -> Option<String> {
 /// 拉一次 strata 服务快照（`strata monitor --once --json`）。
 pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
     let cmd = strata_cmd_from_env()?;
-    let preset = strata_preset_from_script(s)?;
+    let _preset = strata_preset_from_script(s)?;
     let key = strata_api_key(s)?;
     let out = crate::proc::hidden("cmd")
         .args(["/c"])
@@ -3263,6 +3263,65 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         out = re.replace_all(&out, "").to_string();
     }
 
+    out
+}
+
+/// Strata 引擎启动前可改的参数（对齐 `strata launch` 的 --context/--parallel/--kv/--drafting）。
+#[derive(Clone, Default)]
+pub struct StrataTuneParams {
+    pub context: String,  // --context 8k..512k
+    pub parallel: String, // --parallel 1..16（空=引擎按显卡决定）
+    pub kv: String,       // --kv int8/q4_0/k8v4/fp16
+    pub drafting: String, // --drafting auto/mtp/dflash2/off
+}
+
+impl StrataTuneParams {
+    pub fn from_content(content: &str) -> Self {
+        let get = |flag: &str| -> String {
+            for line in content.lines() {
+                let l = line.trim();
+                if let Some(idx) = l.find(&format!("{} ", flag)) {
+                    let rest = &l[idx + flag.len()..];
+                    let v = rest.trim_start().split_whitespace().next().unwrap_or("");
+                    let v = v.trim_matches('"').trim_matches('\'');
+                    if !v.is_empty() && !v.starts_with('%') && !v.starts_with('^') {
+                        return v.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+        StrataTuneParams {
+            context: get("--context"),
+            parallel: get("--parallel"),
+            kv: get("--kv"),
+            drafting: get("--drafting"),
+        }
+    }
+}
+
+/// 把 Strata 调参写回脚本：已有参数就替换值，没有就插在 `launch` 后面。
+pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
+    use regex::Regex;
+    let mut out = content.to_string();
+    for (flag, val) in [
+        ("--context", &p.context),
+        ("--parallel", &p.parallel),
+        ("--kv", &p.kv),
+        ("--drafting", &p.drafting),
+    ] {
+        let v = val.trim();
+        if v.is_empty() {
+            continue;
+        }
+        let re = Regex::new(&format!(r"{}\s+\S+", regex::escape(flag))).unwrap();
+        if re.is_match(&out) {
+            out = re.replace(&out, format!("{} {}", flag, v)).to_string();
+        } else if let Some(pos) = out.find(" launch ") {
+            let ins = format!(" launch {} {}", flag, v);
+            out.replace_range(pos..pos + " launch".len(), &ins);
+        }
+    }
     out
 }
 

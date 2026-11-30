@@ -147,6 +147,9 @@ struct App {
     strata_tune_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Strata 调参页：结束标记（Some(成功与否/耗时)）
     strata_tune_done: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Strata 启动参数：当前脚本的编辑状态与对应编号
+    strata_params: Option<script::StrataTuneParams>,
+    strata_params_num: Option<String>,
     /// Strata 调参页：模式 quick / thorough
     strata_mode: String,
     /// Strata 调参页：目标 speed / room / room:2048
@@ -317,6 +320,8 @@ impl App {
             strata_tune_out: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
             strata_tune_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_tune_done: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        strata_params: None,
+        strata_params_num: None,
             strata_mode: "quick".to_string(),
             strata_goal: "speed".to_string(),
             strata_use: "chat".to_string(),
@@ -1130,6 +1135,115 @@ impl App {
             ui.label(egui::RichText::new(crate::tf!("（引擎：{}）", if bin.is_empty() { i18n::t("未检测到") } else { bin.as_str() })).weak());
         });
         ui.add_space(4.0);
+
+        // 启动参数：直接写回脚本，下次启动生效（自动调参之外的手动控制）
+        if self.strata_params_num.as_deref() != Some(s.num.as_str()) {
+            self.strata_params_num = Some(s.num.clone());
+            self.strata_params = Some(script::StrataTuneParams::from_content(&content));
+        }
+        let p = self.strata_params.get_or_insert_with(Default::default);
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(i18n::t("启动参数（保存后写回脚本，下次启动生效）")).strong());
+        ui.add_space(4.0);
+        let ctx_label = if p.context.is_empty() {
+            i18n::t("引擎默认").to_string()
+        } else {
+            p.context.clone()
+        };
+        let par_label = if p.parallel.is_empty() {
+            i18n::t("自动（引擎决定）").to_string()
+        } else {
+            p.parallel.clone()
+        };
+        let kv_label = if p.kv.is_empty() {
+            i18n::t("引擎默认").to_string()
+        } else {
+            p.kv.clone()
+        };
+        let draft_label = match p.drafting.as_str() {
+            "auto" => i18n::t("自动（MTP/DFlash2）"),
+            "dflash2" => i18n::t("DFlash2"),
+            "mtp" => i18n::t("MTP"),
+            "off" => i18n::t("关闭"),
+            _ => i18n::t("引擎默认"),
+        }
+        .to_string();
+        egui::Grid::new("strata_launch_params")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(i18n::t("上下文"));
+                egui::ComboBox::from_id_salt("st_ctx")
+                    .selected_text(ctx_label)
+                    .show_ui(ui, |ui| {
+                        for v in ["8k", "16k", "32k", "64k", "128k", "256k", "512k"] {
+                            ui.selectable_value(&mut p.context, v.to_string(), v);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("并行槽"));
+                egui::ComboBox::from_id_salt("st_parallel")
+                    .selected_text(par_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut p.parallel, String::new(), i18n::t("自动（引擎决定）"));
+                        for n in 1..=16u32 {
+                            let v = n.to_string();
+                            ui.selectable_value(&mut p.parallel, v.clone(), v);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("KV 缓存"));
+                egui::ComboBox::from_id_salt("st_kv")
+                    .selected_text(kv_label)
+                    .show_ui(ui, |ui| {
+                        for v in ["int8", "q4_0", "k8v4", "fp16"] {
+                            ui.selectable_value(&mut p.kv, v.to_string(), v);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("预测草稿"));
+                egui::ComboBox::from_id_salt("st_draft")
+                    .selected_text(draft_label)
+                    .show_ui(ui, |ui| {
+                        for (v, l) in [
+                            ("auto", i18n::t("自动（MTP/DFlash2）")),
+                            ("dflash2", i18n::t("DFlash2")),
+                            ("mtp", i18n::t("MTP")),
+                            ("off", i18n::t("关闭")),
+                        ] {
+                            ui.selectable_value(&mut p.drafting, v.to_string(), l);
+                        }
+                    });
+                ui.end_row();
+            });
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("保存启动参数")).clicked() {
+                let fresh = script::apply_strata_tune(&s.read_content(), p);
+                match s.write_content(&fresh) {
+                    Ok(_) => {
+                        self.message = crate::tf!("已保存 {} 号启动参数，下次启动生效", s.num);
+                        self.strata_params_num = None;
+                    }
+                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
+                }
+            }
+            if ui.button(i18n::t("还原")).clicked() {
+                self.strata_params_num = None;
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("上下文 8K→512K；20G 卡 64K 上下文建议并行 2"))
+                    .weak()
+                    .size(12.0),
+            );
+        });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
 
         egui::Grid::new("strata_tune_grid")
             .num_columns(2)
