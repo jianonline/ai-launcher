@@ -950,15 +950,16 @@ fn pid_alive(pid: u32) -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        let out = crate::proc::hidden("tasklist")
-            .args(["/FI", &format!("PID eq {}", pid), "/NH", "/FO", "CSV"])
-            .output();
-        match out {
-            Ok(o) => {
-                let t = String::from_utf8_lossy(&o.stdout);
-                !t.is_empty() && t.contains(&pid.to_string())
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // 直接内核查询，不再 spawn tasklist（每次 30–100ms，主线程刷新时同样会卡）。
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
             }
-            Err(_) => false,
+            CloseHandle(h);
+            true
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -1771,27 +1772,36 @@ pub fn log_tail_reason(s: &ModelScript) -> Option<String> {
 /// 不能用 TcpStream::connect 探测：本机对未监听端口是丢包而不是 RST，
 /// 一次 `connect_timeout` 就要等满超时（实测 200ms），界面每帧查几个端口就卡死。
 fn listening_ports() -> std::collections::HashSet<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     static CACHE: OnceLock<Mutex<(Instant, std::collections::HashSet<String>)>> = OnceLock::new();
+    /// 后台采集进行中，防止多个线程同时 spawn netstat。
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
     let cell = CACHE.get_or_init(|| {
         Mutex::new((
             Instant::now() - Duration::from_secs(60),
             std::collections::HashSet::new(),
         ))
     });
-    if let Ok(g) = cell.lock() {
-        if g.0.elapsed() < Duration::from_millis(1200) {
-            return g.1.clone();
-        }
+    // 只读缓存快照，绝不在这里 spawn 子进程：调用方是刷新主线程，
+    // 一次 netstat 就要 150–500ms，拖动窗口时每 3 秒卡一下就是这么来的。
+    let (stale, snapshot) = match cell.lock() {
+        Ok(g) => (g.0.elapsed() >= Duration::from_millis(1200), g.1.clone()),
+        Err(_) => (true, std::collections::HashSet::new()),
+    };
+    if stale && !REFRESHING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(move || {
+            let fresh = collect_listening_ports();
+            if let Ok(mut g) = cell.lock() {
+                // 采集失败（偶尔被安全软件拦）时保留上一次的结果，避免状态全灭
+                let keep = if fresh.is_empty() { g.1.clone() } else { fresh.clone() };
+                *g = (Instant::now(), keep);
+            }
+            REFRESHING.store(false, Ordering::SeqCst);
+        });
     }
-    let fresh = collect_listening_ports();
-    if let Ok(mut g) = cell.lock() {
-        // 采集失败（偶尔被安全软件拦）时保留上一次的结果，避免状态全灭
-        let keep = if fresh.is_empty() { g.1.clone() } else { fresh.clone() };
-        *g = (Instant::now(), keep);
-    }
-    fresh
+    snapshot
 }
 
 fn collect_listening_ports() -> std::collections::HashSet<String> {

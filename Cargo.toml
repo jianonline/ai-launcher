@@ -1,6 +1,6 @@
 [package]
 name = "ai-launcher"
-version = "1.0.58"
+version = "1.0.66"
 edition = "2021"
 description = "Local model launcher (Rust edition)"
 
@@ -21,6 +21,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_Storage_FileSystem",
 ] }
 
