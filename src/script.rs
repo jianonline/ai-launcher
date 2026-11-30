@@ -3846,9 +3846,31 @@ pub fn write_path_env_files(paths: &LaunchPaths) -> std::io::Result<()> {
 
     // Strata 特殊：路径是「安装根目录」，脚本要用 STRATA_ROOT + STRATA 两个变量；
     // 设置页选过目录就自动重写，没选（空）则保留主人手写的那份，不覆盖。
+    //
+    // 注意：设置页的文件夹选择器很容易选到 `<Strata>\control`（bin 就在它下面），
+    // 以前直接把它当根写进 STRATA_ROOT，脚本展开成
+    // `<Strata>\control\control\bin\strata.cmd`，cmd 找不到文件、退出码 0，
+    // 界面上就表现为「启动后立刻退出（退出码 0）」。这里两种层级都认。
     if !paths.strata.trim().is_empty() {
-        let root = paths.strata.trim();
-        let cmd = std::path::Path::new(root)
+        let raw = paths.strata.trim();
+        let direct = std::path::Path::new(raw)
+            .join("control")
+            .join("bin")
+            .join("strata.cmd");
+        let as_control = std::path::Path::new(raw).join("bin").join("strata.cmd");
+        // 不像安装根、也不像 control 目录（路径敲错/还没装）时不覆盖，免得越写越坏
+        if !direct.is_file() && !as_control.is_file() {
+            return Ok(());
+        }
+        let root = if !direct.is_file() && as_control.is_file() {
+            std::path::Path::new(raw)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| raw.to_string())
+        } else {
+            raw.to_string()
+        };
+        let cmd = std::path::Path::new(&root)
             .join("control")
             .join("bin")
             .join("strata.cmd");
