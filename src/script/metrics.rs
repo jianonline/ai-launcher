@@ -187,12 +187,13 @@ pub fn fetch_usage(port: &str) -> Option<TokenUsage> {
         }
         let mut it = line.split_whitespace();
         let Some(name) = it.next() else { continue };
+        let metric = name.split('{').next().unwrap_or(name);
         // 没有值（例如 chunked 的分块长度行）直接跳过
         let Some(raw) = it.next() else { continue };
         // 值可能带小数点（0、123.0），一律 f64 解析后取整；解析不了说明不是指标行
         let Ok(v) = raw.parse::<f64>() else { continue };
         let v = v as u64;
-        match name {
+        match metric {
             "llamacpp:prompt_tokens_total" => u.prompt = v,
             "llamacpp:prompt_tokens_cached_total" => u.cached = v,
             "llamacpp:tokens_predicted_total" => u.output = v,
@@ -207,6 +208,189 @@ pub fn fetch_usage(port: &str) -> Option<TokenUsage> {
         Some(u)
     } else {
         None
+    }
+}
+
+/// 从 /metrics 原始文本解析出的 llama-server 浮点计数与速率。
+#[derive(Clone, Default, Debug)]
+pub(super) struct LlamaMetricsRaw {
+    pub prompt_tokens: f64,
+    pub prompt_seconds: f64,
+    pub prompt_tps: f64,
+    pub predicted_tokens: f64,
+    pub predicted_seconds: f64,
+    pub predicted_tps: f64,
+    pub draft_tokens: f64,
+    pub accepted_tokens: f64,
+}
+
+/// 解析 llama-server `/metrics` 的 Prometheus 文本（纯函数，便于单测）。
+pub(super) fn parse_llama_metrics_text(body: &str) -> Option<LlamaMetricsRaw> {
+    let mut r = LlamaMetricsRaw::default();
+    let mut hit = false;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let Some(name) = it.next() else { continue };
+        let metric = name.split('{').next().unwrap_or(name);
+        let Some(raw) = it.next() else { continue };
+        let Ok(v) = raw.parse::<f64>() else { continue };
+        if !v.is_finite() {
+            continue;
+        }
+        match metric {
+            "llamacpp:prompt_tokens_total" => r.prompt_tokens = v,
+            "llamacpp:prompt_seconds_total" => r.prompt_seconds = v,
+            "llamacpp:prompt_tokens_seconds" => r.prompt_tps = v,
+            "llamacpp:tokens_predicted_total" => r.predicted_tokens = v,
+            "llamacpp:tokens_predicted_seconds_total" => r.predicted_seconds = v,
+            "llamacpp:predicted_tokens_seconds" => r.predicted_tps = v,
+            "llamacpp:spec_decode_num_draft_tokens_total" => r.draft_tokens = v,
+            "llamacpp:spec_decode_num_accepted_tokens_total" => r.accepted_tokens = v,
+            _ => continue,
+        }
+        hit = true;
+    }
+    if hit {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Default)]
+struct LlamaSpeedPrev {
+    prompt_tokens: f64,
+    prompt_seconds: f64,
+    predicted_tokens: f64,
+    predicted_seconds: f64,
+    last_prompt_tps: f64,
+    last_eval_tps: f64,
+}
+
+static LLAMA_SPEED_PREV: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, LlamaSpeedPrev>>,
+> = std::sync::OnceLock::new();
+
+fn llama_speed_prev() -> &'static std::sync::Mutex<std::collections::HashMap<String, LlamaSpeedPrev>> {
+    LLAMA_SPEED_PREV.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 将原始 `/metrics` 数据结合上一轮计数差值转为 `RuntimeStats`。
+/// 优先取最近一次请求的增量速度，其次退回进程累计平均速度（`tokens_total / seconds_total`），
+/// 最后再退回 `*_tokens_seconds`（规避部分 llama.cpp 版本空闲时该 gauge 归零的问题）。
+pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> RuntimeStats {
+    let (mut p_tps, mut e_tps) = (0.0_f64, 0.0_f64);
+
+    if let Ok(mut map) = llama_speed_prev().lock() {
+        let entry = map.entry(port.to_string()).or_default();
+        // 计数回落说明模型重启了，清掉旧缓存
+        if raw.prompt_tokens < entry.prompt_tokens || raw.predicted_tokens < entry.predicted_tokens {
+            *entry = LlamaSpeedPrev::default();
+        }
+        let dp = raw.prompt_tokens - entry.prompt_tokens;
+        let dps = raw.prompt_seconds - entry.prompt_seconds;
+        if dp > 0.0 && dps > 0.0 {
+            entry.last_prompt_tps = dp / dps;
+        }
+        let de = raw.predicted_tokens - entry.predicted_tokens;
+        let des = raw.predicted_seconds - entry.predicted_seconds;
+        if de > 0.0 && des > 0.0 {
+            entry.last_eval_tps = de / des;
+        }
+        entry.prompt_tokens = raw.prompt_tokens;
+        entry.prompt_seconds = raw.prompt_seconds;
+        entry.predicted_tokens = raw.predicted_tokens;
+        entry.predicted_seconds = raw.predicted_seconds;
+        p_tps = entry.last_prompt_tps;
+        e_tps = entry.last_eval_tps;
+    }
+
+    if p_tps <= 0.0 {
+        if raw.prompt_tokens > 0.0 && raw.prompt_seconds > 0.0 {
+            p_tps = raw.prompt_tokens / raw.prompt_seconds;
+        } else if raw.prompt_tps > 0.0 {
+            p_tps = raw.prompt_tps;
+        }
+    }
+    if e_tps <= 0.0 {
+        if raw.predicted_tokens > 0.0 && raw.predicted_seconds > 0.0 {
+            e_tps = raw.predicted_tokens / raw.predicted_seconds;
+        } else if raw.predicted_tps > 0.0 {
+            e_tps = raw.predicted_tps;
+        }
+    }
+
+    let prompt_speed = if p_tps > 0.0 {
+        format!("{:.1} t/s", p_tps)
+    } else {
+        String::new()
+    };
+    let eval_speed = if e_tps > 0.0 {
+        format!("{:.1} t/s", e_tps)
+    } else {
+        String::new()
+    };
+    let draft_accept = if raw.draft_tokens > 0.0 {
+        format!("{:.1}%", raw.accepted_tokens / raw.draft_tokens * 100.0)
+    } else {
+        String::new()
+    };
+
+    RuntimeStats {
+        prompt_speed,
+        eval_speed,
+        draft_accept,
+        kv_ctx: String::new(),
+    }
+}
+
+/// 从 llama-server 的 `/props` 读取 `default_generation_settings.n_ctx`（日志滚出尾部时兜底显示 KV 缓存）。
+fn fetch_llama_kv_ctx(port: &str) -> String {
+    let Some(body) = http_get(port, "/props") else {
+        return String::new();
+    };
+    // 兼容 chunked 传输：截取最外层 JSON 对象
+    let slice = match (body.find('{'), body.rfind('}')) {
+        (Some(a), Some(b)) if a < b => &body[a..=b],
+        _ => body.as_str(),
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(slice) else {
+        return String::new();
+    };
+    let n_ctx = v
+        .get("default_generation_settings")
+        .and_then(|g| g.get("n_ctx"))
+        .and_then(|x| x.as_u64())
+        .or_else(|| v.get("n_ctx").and_then(|x| x.as_u64()));
+    match n_ctx {
+        Some(n) if n > 0 => format_ctx_tokens(n),
+        _ => String::new(),
+    }
+}
+
+/// 通过 HTTP `/metrics`（以及 `/props`）实时抓取运行中 llama-server 的速度/草稿接受率/KV 上下文。
+/// 应在后台线程调用，不要在 UI 主线程同步调用。
+pub fn fetch_llama_runtime_stats(port: &str) -> Option<RuntimeStats> {
+    let mut stats = http_get(port, "/metrics")
+        .and_then(|body| parse_llama_metrics_text(&body))
+        .map(|raw| runtime_stats_from_metrics(port, &raw))
+        .unwrap_or_default();
+    let kv = fetch_llama_kv_ctx(port);
+    if !kv.is_empty() {
+        stats.kv_ctx = kv;
+    }
+    if stats.prompt_speed.is_empty()
+        && stats.eval_speed.is_empty()
+        && stats.draft_accept.is_empty()
+        && stats.kv_ctx.is_empty()
+    {
+        None
+    } else {
+        Some(stats)
     }
 }
 
@@ -588,72 +772,76 @@ pub fn clear_log(s: &ModelScript) -> bool {
     std::fs::File::create(s.log_path()).is_ok()
 }
 
-/// 从日志里提取速度信息（预填/解码速度，llama.cpp 的 print_timing 行）。
+/// 从一段文本里找速度单位（`tokens per second` / `tok/s` / `t/s`）前的数字，返回 `"NNN t/s"`。
+fn extract_speed_num(text: &str) -> Option<String> {
+    for unit in ["tokens per second", "tok/s", "t/s"] {
+        if let Some(idx) = text.find(unit) {
+            let prefix = &text[..idx];
+            let mut num = String::new();
+            for ch in prefix.chars().rev() {
+                if ch.is_ascii_digit() || ch == '.' {
+                    num.push(ch);
+                } else if !num.is_empty() {
+                    break;
+                }
+            }
+            let num: String = num.chars().rev().collect();
+            if !num.is_empty() && num.parse::<f64>().is_ok() {
+                return Some(format!("{} t/s", num));
+            }
+        }
+    }
+    None
+}
+
+/// 把上下文 token 数格式化为易读字符串（整千字节显示如 `256K`）。
+fn format_ctx_tokens(v: u64) -> String {
+    if v % 1024 == 0 {
+        format!("{}K", v / 1024)
+    } else {
+        format!("{}", v)
+    }
+}
+
+/// 从日志里提取速度信息（预填/解码速度），取日志中**最新**的一次推理结果。
+/// 兼容原始 llama.cpp 日志（`prompt eval time ... tokens per second` / `eval time ...` / `tg = ... t/s`）
+/// 以及 `--wrap` 中文日志（`预填速度 ... tok/s` / `输出完成 ... 速度 ... tok/s` / `已生成 ... 速度 ... tok/s`）。
 /// 返回 (预填速度, 解码速度)，未推理过则为空字符串。
-/// llama.cpp 格式：`prompt eval time = ... (170.69 tokens per second)` / `eval time = ... (56.25 tokens per second)`。
 pub fn extract_speed(log: &str) -> (String, String) {
     let mut prompt = String::new(); // 预填速度
     let mut eval = String::new();   // 解码速度
 
     for line in log.lines() {
-        // 匹配 "tokens per second" 或 "t/s"
-        let is_prompt = line.contains("prompt eval");
-        let is_eval = line.contains("eval time") && !line.contains("prompt eval");
+        // 先判类别：原始 llama.cpp + `--wrap` 中文格式
+        let is_prompt = line.contains("prompt eval")
+            || line.contains("预填速度")
+            || (line.contains("预填") && (line.contains("tok/s") || line.contains("t/s")));
+        let is_eval = (line.contains("eval time") && !line.contains("prompt eval"))
+            || line.contains("tg =")
+            || line.contains("tg=")
+            || line.contains("输出完成")
+            || line.contains("已生成")
+            || (line.contains("解码") && (line.contains("tok/s") || line.contains("t/s")));
 
-        let speed = if line.contains("tokens per second") {
-            // 找 "NNN.NN tokens per second"，提取 NNN.NN
-            if let Some(idx) = line.find("tokens per second") {
-                let prefix = &line[..idx];
-                let mut num = String::new();
-                for ch in prefix.chars().rev() {
-                    if ch.is_ascii_digit() || ch == '.' {
-                        num.push(ch);
-                    } else if !num.is_empty() {
-                        break;
-                    }
-                }
-                let num: String = num.chars().rev().collect();
-                if num.is_empty() {
-                    None
-                } else {
-                    Some(format!("{} t/s", num))
-                }
-            } else {
-                None
-            }
-        } else if line.contains("t/s") {
-            // 兜底：兼容 "t/s" 格式
-            if let Some(idx) = line.find("t/s") {
-                let prefix = &line[..idx];
-                let mut num = String::new();
-                for ch in prefix.chars().rev() {
-                    if ch.is_ascii_digit() || ch == '.' {
-                        num.push(ch);
-                    } else if !num.is_empty() {
-                        break;
-                    }
-                }
-                let num: String = num.chars().rev().collect();
-                if num.is_empty() {
-                    None
-                } else {
-                    Some(format!("{} t/s", num))
-                }
-            } else {
-                None
-            }
+        // 若一行里同时含前缀数字（如 token 数）和速度，尽量从关键字后切分再提取
+        let slice = if let Some(i) = line.find("预填速度") {
+            &line[i..]
+        } else if let Some(i) = line.find("预填") {
+            &line[i..]
+        } else if let Some(i) = line.find("解码") {
+            &line[i..]
         } else {
-            None
+            line
         };
 
-        if let Some(sp) = speed {
-            if is_prompt && prompt.is_empty() {
+        if let Some(sp) = extract_speed_num(slice) {
+            if is_prompt {
                 prompt = sp;
-            } else if is_eval && eval.is_empty() {
+            } else if is_eval {
                 eval = sp;
             } else if prompt.is_empty() {
                 prompt = sp;
-            } else if eval.is_empty() {
+            } else {
                 eval = sp;
             }
         }
@@ -663,7 +851,7 @@ pub fn extract_speed(log: &str) -> (String, String) {
 }
 
 /// 运行时统计（预填/解码速度、草稿接受率、KV 上下文）。
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct RuntimeStats {
     pub prompt_speed: String,
     pub eval_speed: String,
@@ -671,49 +859,119 @@ pub struct RuntimeStats {
     pub kv_ctx: String,
 }
 
-/// 从日志提取运行时统计。各项无数据则为空字符串。
+impl RuntimeStats {
+    /// 用备用来源（如 `/metrics` 与 `/props`）补齐当前为空的字段。
+    pub fn merge_fallback(&mut self, other: &RuntimeStats) {
+        if self.prompt_speed.is_empty() && !other.prompt_speed.is_empty() {
+            self.prompt_speed = other.prompt_speed.clone();
+        }
+        if self.eval_speed.is_empty() && !other.eval_speed.is_empty() {
+            self.eval_speed = other.eval_speed.clone();
+        }
+        if self.draft_accept.is_empty() && !other.draft_accept.is_empty() {
+            self.draft_accept = other.draft_accept.clone();
+        }
+        if self.kv_ctx.is_empty() && !other.kv_ctx.is_empty() {
+            self.kv_ctx = other.kv_ctx.clone();
+        }
+    }
+}
+
+/// 从 `--wrap` 的中文行里解析草稿接受率，如 `🎲 MTP 草稿接受率 76%（41/54）`。
+fn extract_wrap_draft_accept(line: &str) -> Option<String> {
+    let idx = line.find("草稿接受率")?;
+    let rest = &line[idx + "草稿接受率".len()..];
+    // 优先用括号内的精确分子/分母（例如 `（41/54）` 或 `(41/54)`）保留一位小数
+    let inner = rest
+        .split_once('（')
+        .and_then(|(_, r)| r.split_once('）').map(|(a, _)| a))
+        .or_else(|| {
+            rest.split_once('(')
+                .and_then(|(_, r)| r.split_once(')').map(|(a, _)| a))
+        });
+    if let Some(frac) = inner {
+        if let Some((a, b)) = frac.split_once('/') {
+            if let (Ok(acc), Ok(gen)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+                if gen > 0.0 {
+                    return Some(format!("{:.1}%", acc / gen * 100.0));
+                }
+            }
+        }
+    }
+    // 退而求其次：直接取 `%` 前的数字
+    if let Some(pct) = rest.find('%') {
+        let mut num = String::new();
+        for ch in rest[..pct].chars().rev() {
+            if ch.is_ascii_digit() || ch == '.' {
+                num.push(ch);
+            } else if !num.is_empty() {
+                break;
+            }
+        }
+        let num: String = num.chars().rev().collect();
+        if let Ok(v) = num.parse::<f64>() {
+            return Some(format!("{:.1}%", v));
+        }
+    }
+    None
+}
+
+/// 从日志提取运行时统计（取日志中**最新**一条匹配）。各项无数据则为空字符串。
 pub fn extract_stats(log: &str) -> RuntimeStats {
     let (prompt_speed, eval_speed) = extract_speed(log);
 
-    // 草稿接受率：draft acceptance = 0.75926 ( 41 accepted / 54 generated)
+    // 草稿接受率：
+    // 1. 原始 llama.cpp：`draft acceptance = 0.75926 ( 41 accepted / 54 generated)`
+    // 2. `--wrap` 中文：`🎲 MTP 草稿接受率 76%（41/54）`
     let mut draft_accept = String::new();
     for line in log.lines() {
-        if line.contains("draft acceptance") {
-            if let Some(idx) = line.find("draft acceptance") {
-                let rest = &line[idx + "draft acceptance".len()..];
-                // 找 = 后面的数字
-                if let Some(eq) = rest.find('=') {
-                    let num = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
-                    if let Ok(v) = num.parse::<f64>() {
-                        draft_accept = format!("{:.1}%", v * 100.0);
-                    }
+        if let Some(idx) = line.find("draft acceptance") {
+            let rest = &line[idx + "draft acceptance".len()..];
+            if let Some(eq) = rest.find('=') {
+                let num = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
+                if let Ok(v) = num.parse::<f64>() {
+                    draft_accept = format!("{:.1}%", v * 100.0);
                 }
             }
-            break;
+        } else if let Some(da) = extract_wrap_draft_accept(line) {
+            draft_accept = da;
         }
     }
 
-    // KV 上下文：n_ctx_slot = 262144
+    // KV 上下文：
+    // 1. 原始 llama.cpp：`n_ctx_slot = 262144` 或 `n_ctx = 262144`
+    // 2. `--wrap` 中文：`上下文 262144 tokens`
     let mut kv_ctx = String::new();
     for line in log.lines() {
-        if line.contains("n_ctx_slot") {
-            if let Some(idx) = line.find("n_ctx_slot") {
-                let rest = &line[idx + "n_ctx_slot".len()..];
-                if let Some(eq) = rest.find('=') {
-                    // 提取数字（去掉逗号等）
-                    let raw = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
-                    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-                    if let Ok(v) = digits.parse::<u64>() {
-                        // 转成 K 显示
-                        if v % 1024 == 0 {
-                            kv_ctx = format!("{}K", v / 1024);
-                        } else {
-                            kv_ctx = format!("{}", v);
-                        }
+        if let Some(idx) = line.find("n_ctx_slot") {
+            let rest = &line[idx + "n_ctx_slot".len()..];
+            if let Some(eq) = rest.find('=') {
+                let raw = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
+                let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(v) = digits.parse::<u64>() {
+                    if v > 0 {
+                        kv_ctx = format_ctx_tokens(v);
                     }
                 }
             }
-            break;
+        } else if let Some(idx) = line.find("n_ctx =") {
+            let rest = &line[idx + "n_ctx =".len()..];
+            let raw = rest.trim().split_whitespace().next().unwrap_or("");
+            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                if v > 0 {
+                    kv_ctx = format_ctx_tokens(v);
+                }
+            }
+        } else if let Some(idx) = line.find("上下文 ") {
+            let rest = &line[idx + "上下文 ".len()..];
+            let raw = rest.trim().split_whitespace().next().unwrap_or("");
+            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                if v >= 512 {
+                    kv_ctx = format_ctx_tokens(v);
+                }
+            }
         }
     }
 

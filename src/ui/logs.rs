@@ -39,8 +39,13 @@ impl App {
                     }
                 });
         } else if s.running || s.loading {
-            // 从日志提取速度
-            let (prompt, eval) = script::extract_speed(&self.log_cache);
+            // 从日志 + 运行中 /metrics 提取速度
+            let (prompt, eval) = if s.kind == ScriptKind::Llama {
+                let st = self.llama_runtime_stats(ui.ctx(), &s.port, s.running);
+                (st.prompt_speed, st.eval_speed)
+            } else {
+                script::extract_speed(&self.log_cache)
+            };
             if !prompt.is_empty() || !eval.is_empty() {
                 let pv = if prompt.is_empty() { "--".to_string() } else { prompt.clone() };
                 let ev = if eval.is_empty() { "--".to_string() } else { eval.clone() };

@@ -426,7 +426,11 @@ impl eframe::App for App {
                     }
 
                     if let Some(n) = to_select {
+                        let changed = self.selected.as_ref() != Some(&n);
                         self.selected = Some(n);
+                        if changed {
+                            self.refresh_selected_log();
+                        }
                     }
                     if let Some(item) = commit_edit {
                         let new = self.editing_buf.trim().to_string();
@@ -648,7 +652,7 @@ impl eframe::App for App {
                         }
                     }
                 } else if s.kind == ScriptKind::Llama {
-                    let stats = script::extract_stats(&self.log_cache);
+                    let stats = self.llama_runtime_stats(ui.ctx(), &s.port, s.running);
                     let dash = "-/-".to_string();
                     let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };
                     let ev = if stats.eval_speed.is_empty() { &dash } else { &stats.eval_speed };
@@ -971,7 +975,7 @@ impl eframe::App for App {
 
                 // 运行时指标（预填 / 解码 / 草稿接受率 / KV）
                 {
-                    let stats = script::extract_stats(&self.log_cache);
+                    let stats = self.llama_runtime_stats(ui.ctx(), &mport, mrunning);
                     let dash = "-/-".to_string();
                     let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };
                     let ev = if stats.eval_speed.is_empty() { &dash } else { &stats.eval_speed };

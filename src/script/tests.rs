@@ -322,6 +322,66 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_stats_wrap_chinese_and_latest() {
+        let log = r#"12:00:01    📊 本次输入 128 token，预填速度 180.5 tok/s
+12:00:03    📤 已生成 32 token，速度 45.2 tok/s
+12:00:05    📤 输出完成：64 token，速度 48.9 tok/s
+12:00:05    🎲 MTP 草稿接受率 60%（30/50）
+12:01:10    📊 本次输入 256 token，预填速度 312.4 tok/s
+12:01:14    📤 输出完成：120 token，速度 61.7 tok/s
+12:01:14    🎲 MTP 草稿接受率 76%（41/54）
+"#;
+        let stats = extract_stats(log);
+        assert_eq!(stats.prompt_speed, "312.4 t/s");
+        assert_eq!(stats.eval_speed, "61.7 t/s");
+        assert_eq!(stats.draft_accept, "75.9%");
+    }
+
+    #[test]
+    fn test_parse_llama_metrics_and_runtime_stats() {
+        let body = r#"# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total{model="qwen"} 1000
+llamacpp:prompt_seconds_total{model="qwen"} 2.5
+llamacpp:prompt_tokens_seconds 0
+llamacpp:tokens_predicted_total 300
+llamacpp:tokens_predicted_seconds_total 5.0
+llamacpp:predicted_tokens_seconds 0
+llamacpp:spec_decode_num_draft_tokens_total 80
+llamacpp:spec_decode_num_accepted_tokens_total 62
+"#;
+        let raw = super::parse_llama_metrics_text(body).expect("应解析出 metrics");
+        let st1 = super::runtime_stats_from_metrics("test-port-1", &raw);
+        assert_eq!(st1.prompt_speed, "400.0 t/s");
+        assert_eq!(st1.eval_speed, "60.0 t/s");
+        assert_eq!(st1.draft_accept, "77.5%");
+
+        // 第二次请求到来：增量计算应反映新请求速度而非旧均值
+        let body2 = r#"llamacpp:prompt_tokens_total 1500
+llamacpp:prompt_seconds_total 3.5
+llamacpp:tokens_predicted_total 500
+llamacpp:tokens_predicted_seconds_total 7.5
+llamacpp:spec_decode_num_draft_tokens_total 100
+llamacpp:spec_decode_num_accepted_tokens_total 80
+"#;
+        let raw2 = super::parse_llama_metrics_text(body2).expect("应解析出 metrics");
+        let st2 = super::runtime_stats_from_metrics("test-port-1", &raw2);
+        assert_eq!(st2.prompt_speed, "500.0 t/s");
+        assert_eq!(st2.eval_speed, "80.0 t/s");
+        assert_eq!(st2.draft_accept, "80.0%");
+
+        // 日志缺失字段由 /metrics 补齐，日志已有字段保留不覆盖
+        let mut combined = RuntimeStats {
+            prompt_speed: "222.2 t/s".to_string(),
+            ..Default::default()
+        };
+        combined.merge_fallback(&st2);
+        assert_eq!(combined.prompt_speed, "222.2 t/s");
+        assert_eq!(combined.eval_speed, "80.0 t/s");
+        assert_eq!(combined.draft_accept, "80.0%");
+    }
+
+    #[test]
     fn test_parse_bench_tg() {
         let md = r#"| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |
 | ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |

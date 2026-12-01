@@ -403,6 +403,7 @@ pub fn start_script(
         let mut cmd = crate::proc::hidden("setsid");
         cmd.arg("bash")
             .env("LAN_HOST", lan_host())
+            .env("LLAMA_ARG_ENDPOINT_METRICS", "1")
             .env(
                 "AI_OPEN_BROWSER",
                 if paths.open_browser { "1" } else { "0" },

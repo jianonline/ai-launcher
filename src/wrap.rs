@@ -497,7 +497,7 @@ fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: 
         }
 
         if let Some(c) = r.prompt_ok.captures(line) {
-            let n: f64 = c[1].parse().unwrap_or(0.0);
+            let n: f64 = c[2].parse().unwrap_or(0.0);
             let speed = tps(&c[4]);
             say(&format!(
                 "📊 本次输入 {} token，预填速度 {}",
@@ -509,7 +509,7 @@ fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: 
         // prompt eval 那行已经被上面吃掉，能走到这里的才是输出阶段
         if !line.contains("prompt eval time") {
             if let Some(c) = r.eval_ok.captures(line) {
-                let n: f64 = c[1].parse().unwrap_or(0.0);
+                let n: f64 = c[2].parse().unwrap_or(0.0);
                 let speed = tps(&c[4]);
                 say(&format!("📤 输出完成：{} token，速度 {}", n as i64, speed));
                 continue;

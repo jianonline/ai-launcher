@@ -175,6 +175,10 @@ struct App {
     /// 当前选中 strata 脚本的监控快照（后台线程拉取，避免 `strata monitor` 卡界面）
     strata_cache: std::sync::Arc<std::sync::Mutex<Option<script::StrataSnapshot>>>,
     strata_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 当前运行中 llama 实例的 /metrics + /props 运行时统计缓存（后台线程拉取，不阻塞 UI）
+    llama_stats_cache: std::sync::Arc<std::sync::Mutex<Option<(String, script::RuntimeStats)>>>,
+    llama_stats_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    llama_stats_at: Option<(String, std::time::Instant)>,
     /// 已经下发给窗口的置顶状态（只在变化时发 ViewportCommand）
     applied_top: bool,
     /// 一键优化：bench 结果
@@ -350,6 +354,9 @@ impl App {
             log_cache: String::new(),
             strata_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            llama_stats_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            llama_stats_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            llama_stats_at: None,
             applied_top: false,
             bench_results: None,
             bench_running: false,
@@ -432,6 +439,70 @@ impl App {
             busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();
         });
+    }
+
+    /// 后台线程抓取运行中 llama-server 的 `/metrics` 与 `/props`（2 秒节流，绝不阻塞 UI）。
+    fn spawn_llama_stats_probe(&mut self, ctx: &egui::Context, port: &str) {
+        use std::sync::atomic::Ordering;
+        let port = port.trim();
+        if port.is_empty() {
+            return;
+        }
+        let fresh = self.llama_stats_at.as_ref().is_some_and(|(p, t)| {
+            p == port && t.elapsed() < std::time::Duration::from_secs(2)
+        });
+        if fresh {
+            return;
+        }
+        if self.llama_stats_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.llama_stats_at = Some((port.to_string(), std::time::Instant::now()));
+        let cell = self.llama_stats_cache.clone();
+        let busy = self.llama_stats_busy.clone();
+        let ctx = ctx.clone();
+        let port_owned = port.to_string();
+        std::thread::spawn(move || {
+            let live = script::fetch_llama_runtime_stats(&port_owned);
+            if let Ok(mut g) = cell.lock() {
+                *g = live.map(|st| (port_owned, st));
+            }
+            busy.store(false, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+    }
+
+    /// 获取当前 llama 条目的运行时指标（预填速度 / 解码速度 / 草稿接受率 / KV 缓存）。
+    /// 先解析日志（支持原始 llama.cpp 与 `--wrap` 中文格式），运行中再用 `/metrics` + `/props` 补齐缺失项。
+    pub(crate) fn llama_runtime_stats(
+        &mut self,
+        ctx: &egui::Context,
+        port: &str,
+        running: bool,
+    ) -> script::RuntimeStats {
+        let mut stats = script::extract_stats(&self.log_cache);
+        if running && !port.trim().is_empty() {
+            self.spawn_llama_stats_probe(ctx, port);
+            if let Ok(g) = self.llama_stats_cache.lock() {
+                if let Some((cached_port, live)) = g.as_ref() {
+                    if cached_port == port.trim() {
+                        stats.merge_fallback(live);
+                    }
+                }
+            }
+        }
+        stats
+    }
+
+    /// 立即刷新当前选中条目的日志尾部缓存（切换条目或定时刷新共用）。
+    pub(crate) fn refresh_selected_log(&mut self) {
+        if let Some(s) = self.selected_script() {
+            self.log_cache = script::read_log_tail(&s, 200);
+        } else if let Some(m) = self.selected_model() {
+            self.log_cache = script::read_model_log_tail(&m, 200);
+        } else {
+            self.log_cache.clear();
+        }
     }
 
     /// 局域网共享时该互斥组用的端口（对话 8090 / 绘图 8091），没开共享返回 None。
@@ -584,11 +655,7 @@ impl App {
             self.status = g.clone();
         }
         // 更新日志缓存
-        if let Some(s) = self.selected_script() {
-            self.log_cache = script::read_log_tail(&s, 80);
-        } else if let Some(m) = self.selected_model() {
-            self.log_cache = script::read_model_log_tail(&m, 80);
-        }
+        self.refresh_selected_log();
     }
 
     /// 在后台线程刷新进程列表。
