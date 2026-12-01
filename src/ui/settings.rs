@@ -1,0 +1,1282 @@
+//! 设置页：基本、引擎管理、网络、关于。
+
+use crate::*;
+
+impl App {
+    pub(crate) fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("← 返回")).clicked() {
+                self.tab = Tab::Detail;
+            }
+            ui.label(egui::RichText::new(i18n::t("设置")).size(15.0).strong());
+        });
+        ui.add_space(8.0);
+
+        // 左侧竖排导航 + 右侧内容区。分区只做视觉分组，设置项和以前完全一样，
+        // 想找哪一项按「基本 / 引擎 / 网络 / 关于」四个语义块走就行。
+        let sections: [(usize, &str); 4] = [
+            (0, i18n::t("基本")),
+            (1, i18n::t("引擎")),
+            (2, i18n::t("网络")),
+            (3, i18n::t("关于")),
+        ];
+        let mut picked: Option<usize> = None;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(126.0);
+                ui.add_space(2.0);
+                for (idx, label) in sections.iter() {
+                    if theme::pill(ui, label, self.settings_section == *idx).clicked() {
+                        picked = Some(*idx);
+                    }
+                    ui.add_space(3.0);
+                }
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(2.0);
+                        match self.settings_section {
+                            0 => self.settings_basic(ui),
+                            1 => self.settings_engines(ui),
+                            2 => self.settings_network(ui),
+                            _ => self.settings_about(ui),
+                        }
+                    });
+            });
+        });
+        if let Some(v) = picked {
+            self.settings_section = v;
+        }
+    }
+
+    /// 设置 · 基本：语言、主题、窗口置顶、字号。
+    fn settings_basic(&mut self, ui: &mut egui::Ui) {
+        // ---- 界面：语言 / 主题 ----
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("界面")).strong());
+        ui.add_space(4.0);
+        let mut lang_change: Option<i18n::Lang> = None;
+        let mut theme_change: Option<String> = None;
+        let cur_lang = match i18n::Lang::from_code(&self.config.lang) {
+            Some(l) => l,
+            None => i18n::lang(),
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("{}：", i18n::t("语言")));
+            for (l, label) in [(i18n::Lang::Zh, "中文"), (i18n::Lang::En, "English")] {
+                if theme::pill(ui, label, cur_lang == l).clicked() {
+                    lang_change = Some(l);
+                }
+            }
+        });
+        let cur_theme = if self.config.theme.is_empty() {
+            i18n::t("跟随系统")
+        } else if self.config.theme == "light" {
+            i18n::t("浅色")
+        } else {
+            i18n::t("深色")
+        };
+        ui.horizontal(|ui| {
+            ui.label(format!("{}：", i18n::t("主题")));
+            for key in ["", "light", "dark"] {
+                let label = match key {
+                    "" => i18n::t("跟随系统"),
+                    "light" => i18n::t("浅色"),
+                    _ => i18n::t("深色"),
+                };
+                if theme::pill(ui, label, self.config.theme == key).clicked() {
+                    theme_change = Some(key.to_string());
+                }
+            }
+            ui.label(egui::RichText::new(format!("（{}）", cur_theme)).weak().size(11.0));
+        });
+        if let Some(l) = lang_change {
+            self.config.lang = l.code().to_string();
+            i18n::set(l);
+            let _ = self.config.save();
+            self.message = match l {
+                i18n::Lang::Zh => "已切换到中文".to_string(),
+                i18n::Lang::En => "Switched to English".to_string(),
+            };
+        }
+        if let Some(key) = theme_change {
+            self.config.theme = key.clone();
+            match key.as_str() {
+                "light" => ui.ctx().set_theme(egui::ThemePreference::Light),
+                "dark" => ui.ctx().set_theme(egui::ThemePreference::Dark),
+                _ => {
+                    if system::system_dark() {
+                        ui.ctx().set_theme(egui::ThemePreference::Dark);
+                    } else {
+                        ui.ctx().set_theme(egui::ThemePreference::Light);
+                    }
+                }
+            }
+            theme::apply(ui.ctx());
+            let _ = self.config.save();
+        }
+        ui.horizontal(|ui| {
+            let mut top = self.config.always_on_top;
+            if ui.checkbox(&mut top, i18n::t("窗口置顶")).changed() {
+                self.config.always_on_top = top;
+                let _ = self.config.save();
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("保持窗口一直在最前面"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            let mut ob = self.config.open_browser;
+            if ui
+                .checkbox(&mut ob, i18n::t("启动后自动打开浏览器"))
+                .changed()
+            {
+                self.config.open_browser = ob;
+                let _ = self.config.save();
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("默认关；开着时模型起来后会自己开一次网页"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
+        // ---- 日志保留 ----
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("日志保留（天）"));
+            let mut days = self.config.log_retention_days.to_string();
+            let resp = ui.add(egui::TextEdit::singleline(&mut days).desired_width(60.0));
+            if resp.lost_focus() || resp.changed() {
+                if let Ok(v) = days.trim().parse::<u32>() {
+                    self.config.log_retention_days = v;
+                    let _ = self.config.save();
+                }
+            }
+            if ui.button(i18n::t("清空日志")).clicked() {
+                let n = script::clear_logs();
+                self.message = crate::tf!("已清空 {} 个日志文件", n);
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("启动时自动清理超过该天数的日志；0 表示不清理"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(i18n::t("脚本引用")).strong());
+        let mut do_check = false;
+        let mut do_fix = false;
+        ui.horizontal(|ui| {
+            if ui.small_button(i18n::t("检查脚本引用")).clicked() {
+                do_check = true;
+            }
+            if !self.path_issues.is_empty() && ui.small_button(i18n::t("全部修正")).clicked() {
+                do_fix = true;
+            }
+        });
+        if do_check {
+            let (lp, sp, cp, tp) = (
+                script::llama_dir_resolved(&self.config.llama_path),
+                self.config.sd_path.clone(),
+                self.config.comfy_path.clone(),
+                self.config.strata_path.clone(),
+            );
+            self.path_issues = script::check_script_paths(&self.scripts, &lp, &sp, &cp, &tp);
+            self.message = if self.path_issues.is_empty() {
+                i18n::t("脚本里没有失效的引擎路径").to_string()
+            } else {
+                crate::tf!("发现 {} 处失效引用", self.path_issues.len())
+            };
+        }
+        if do_fix {
+            let issues = self.path_issues.clone();
+            let mut ok = 0usize;
+            let mut bad: Vec<String> = Vec::new();
+            for sc in self.scripts.clone() {
+                match script::fix_script_paths(&sc, &issues) {
+                    Ok(n) => ok += n,
+                    Err(e) => bad.push(format!("{}: {}", sc.name, e)),
+                }
+            }
+            self.path_issues.clear();
+            self.refresh();
+            self.message = if bad.is_empty() {
+                crate::tf!("已修正 {} 处引用（原文件已备份为 .bak）", ok)
+            } else {
+                crate::tf!("修正 {} 处，失败：{}", ok, bad.join("; "))
+            };
+        }
+        if self.path_issues.is_empty() {
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "引擎搬家后，脚本里写死的旧路径会在这里列出来，可以一键改成设置里的新路径",
+                ))
+                .weak()
+                .size(11.0),
+            );
+        } else {
+            for it in self.path_issues.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(it.file.clone()).size(12.0));
+                    ui.label(egui::RichText::new(it.engine.clone()).weak().size(11.0));
+                    ui.label(
+                        egui::RichText::new(format!("{} → {}", it.path, it.fix_to))
+                            .size(11.0)
+                            .color(crate::theme::WARN),
+                    );
+                });
+            }
+        }
+        ui.add_space(10.0);
+
+    }
+
+    /// 设置 · 引擎：数据目录、ComfyUI 界面、程序路径、出图目录、Strata、一键更新。
+    fn settings_engines(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new(i18n::t("数据目录")).strong());
+        let data_dir = script::scripts_dir();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(data_dir.display().to_string()).weak().size(12.0));
+            if ui.small_button(i18n::t("打开")).clicked() {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = crate::proc::hidden("explorer").arg(&data_dir).spawn();
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = crate::proc::hidden("xdg-open").arg(&data_dir).spawn();
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new(i18n::t("绿色软件：脚本、models.json、config.json 都放在 exe 旁边，整个文件夹拷走即可搬家"))
+                .weak()
+                .size(11.0),
+        );
+        ui.add_space(10.0);
+        // —— ComfyUI 界面 ——
+        ui.label(egui::RichText::new(i18n::t("ComfyUI 界面")).strong());
+        let mut pure = self.config.comfy_pure;
+        if ui
+            .checkbox(&mut pure, i18n::t("纯净模式：不加载会接管整个网页界面的插件"))
+            .changed()
+        {
+            self.config.comfy_pure = pure;
+            let _ = self.config.save();
+            self.message = if pure {
+                "已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）".to_string()
+            } else {
+                "已关闭纯净模式：ComfyUI 会加载全部插件，装过网页接管类插件的话首页会被它接管"
+                    .to_string()
+            };
+        }
+        ui.label(
+            egui::RichText::new(i18n::t("用第三方启动器打开时不受这里影响，仍走它自己的界面"))
+                .weak()
+                .size(11.0),
+        );
+        ui.add_space(10.0);
+
+        ui.label(egui::RichText::new(i18n::t("程序路径")).strong());
+        ui.label(
+            egui::RichText::new(i18n::t("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；llama.cpp 留空则跟随 D:\\\\llama\\\\current.txt 里的版本")).weak(),
+        );
+        ui.add_space(8.0);
+
+        // llama.cpp 版本：只在路径变化后跑一次 `llama-server --version`，
+        // 原来每帧都跑一次子进程，设置页会一直卡。
+        let llama_dir_now = script::llama_dir_resolved(&self.config.llama_path);
+        if !llama_dir_now.is_empty() {
+            let hit = matches!(&self.llama_ver, Some((p, _)) if p == &llama_dir_now);
+            if !hit {
+                let v = script::llama_version(&llama_dir_now);
+                self.llama_ver = Some((llama_dir_now.clone(), v));
+            }
+        }
+        let llama_ver = match &self.llama_ver {
+            Some((p, v)) if p == &llama_dir_now => v.clone(),
+            _ => String::new(),
+        };
+        // sd.cpp / ComfyUI 版本同理：只在路径变化时算一次
+        if !self.config.sd_path.is_empty() {
+            let hit = matches!(&self.sd_ver, Some((p, _)) if p == &self.config.sd_path);
+            if !hit {
+                let v = system::sd_version(&self.config.sd_path);
+                self.sd_ver = Some((self.config.sd_path.clone(), v));
+            }
+        }
+        let sd_ver = match &self.sd_ver {
+            Some((p, v)) if p == &self.config.sd_path => v.clone(),
+            _ => String::new(),
+        };
+        if !self.config.comfy_path.is_empty() {
+            let hit = matches!(&self.comfy_ver, Some((p, _)) if p == &self.config.comfy_path);
+            if !hit {
+                let v = system::comfyui_version(&self.config.comfy_path);
+                self.comfy_ver = Some((self.config.comfy_path.clone(), v));
+            }
+        }
+        let comfy_ver = match &self.comfy_ver {
+            Some((p, v)) if p == &self.config.comfy_path => v.clone(),
+            _ => String::new(),
+        };
+
+        // 三个路径选择行（llama / sd / comfy）
+        let mut actions: Vec<(usize, bool, bool)> = Vec::new(); // (索引, 选择, 清除)
+        // 0=llama, 1=sd, 2=comfy
+        let mut path_rows: Vec<(String, String, &mut String)> = vec![
+            ("llama.cpp".to_string(), "含 llama-server 的目录".to_string(), &mut self.config.llama_path),
+            ("sd.cpp".to_string(), "含 sd-server 的目录".to_string(), &mut self.config.sd_path),
+            ("ComfyUI".to_string(), "ComfyUI 工作目录".to_string(), &mut self.config.comfy_path),
+        ];
+
+        let mut out_open = false;
+        for (i, (_label, _hint, path)) in path_rows.iter_mut().enumerate() {
+            ui.separator();
+            let name = match i {
+                0 => "llama.cpp",
+                1 => "sd.cpp",
+                _ => "ComfyUI",
+            };
+            let hint = match i {
+                0 => "含 llama-server 的目录",
+                1 => "含 sd-server 的目录",
+                _ => "ComfyUI 工作目录",
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(name).strong());
+                ui.label(egui::RichText::new(hint).weak());
+            });
+
+            let cur = if path.is_empty() {
+                "（未指定，用默认值）".to_string()
+            } else {
+                path.clone()
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("  路径：")).weak());
+                ui.monospace(&cur);
+            });
+
+            // 三个程序都显示版本号
+            let cur_ver = match i {
+                0 => llama_ver.clone(),
+                1 => sd_ver.clone(),
+                _ => comfy_ver.clone(),
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("  版本：")).weak());
+                if !cur_ver.is_empty() {
+                    ui.label(egui::RichText::new(&cur_ver).color(egui::Color32::from_rgb(80, 200, 120)));
+                } else if path.is_empty() {
+                    ui.label(egui::RichText::new(i18n::t("选择文件夹后自动检测")).weak());
+                } else {
+                    let hint = match i {
+                        0 => "⚠ 该目录下没找到 llama-server.exe（会向下找两层）",
+                        1 => "⚠ 该目录下没找到 sd-server / sd",
+                        _ => "⚠ 该目录下没找到 comfyui_version.py",
+                    };
+                    ui.label(egui::RichText::new(hint).color(egui::Color32::from_rgb(220, 160, 60)));
+                }
+            });
+
+            let mut pick = false;
+            let mut clear = false;
+            ui.horizontal(|ui| {
+                if ui.add_sized([140.0, 30.0], egui::Button::new(i18n::t("选择文件夹"))).clicked() {
+                    pick = true;
+                }
+                if !path.is_empty() && ui.button(i18n::t("清除")).clicked() {
+                    clear = true;
+                }
+            });
+            actions.push((i, pick, clear));
+        }
+
+
+        // ---- 出图目录（可自定义；留空就用 ComfyUI 自己的 output）----
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("出图目录")).strong());
+            ui.label(
+                egui::RichText::new(i18n::t("ComfyUI 生成的图片放这里；留空 = 用 ComfyUI 自带的 output"))
+                    .weak(),
+            );
+        });
+        let resolved_out = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("  当前：")).weak());
+            if resolved_out.is_empty() {
+                ui.label(egui::RichText::new(i18n::t("（先设置 ComfyUI 目录）")).weak());
+            } else {
+                ui.monospace(&resolved_out);
+            }
+            if !resolved_out.is_empty() && ui.button(i18n::t("打开")).clicked() {
+                out_open = true;
+            }
+        });
+        {
+            let mut out_buf = self.config.output_path.clone();
+            let mut do_save = false;
+            let mut do_pick = false;
+            let mut do_clear = false;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("  自定义：")).weak());
+                ui.add_sized([520.0, 24.0], egui::TextEdit::singleline(&mut out_buf));
+                if ui.button(i18n::t("保存")).clicked() {
+                    do_save = true;
+                }
+                if ui.button(i18n::t("选择")).clicked() {
+                    do_pick = true;
+                }
+                if !out_buf.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                    do_clear = true;
+                }
+            });
+            if do_pick {
+                if let Some(d) = pick_directory() {
+                    out_buf = d.display().to_string();
+                    do_save = true;
+                }
+            }
+            if do_clear {
+                out_buf.clear();
+                do_save = true;
+            }
+            if do_save {
+                self.config.output_path = out_buf.trim().to_string();
+                match self.config.save() {
+                    Ok(_) => {
+                        let now = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
+                        self.message = crate::tf!("出图目录已保存：{}", now);
+                    }
+                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
+                }
+            }
+        }
+        if out_open {
+            let d = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
+            self.message = script::open_folder(&d);
+        }
+
+        // 处理动作（在借用结束后）
+        for (i, pick, clear) in actions {
+            if clear {
+                match i {
+                    0 => self.config.llama_path.clear(),
+                    1 => self.config.sd_path.clear(),
+                    _ => self.config.comfy_path.clear(),
+                }
+                let _ = self.config.save();
+                self.message = "已清除，恢复默认值".to_string();
+            } else if pick {
+                if let Some(dir) = pick_directory() {
+                    let resolved = match i {
+                        0 => script::resolve_llama_dir(&dir.display().to_string()),
+                        1 => script::resolve_sd_dir(&dir.display().to_string()),
+                        _ => dir.display().to_string(), // ComfyUI 不识别，直接用所选目录
+                    };
+                    match i {
+                        0 => self.config.llama_path = resolved,
+                        1 => self.config.sd_path = resolved,
+                        _ => self.config.comfy_path = resolved,
+                    }
+                    if let Err(e) = self.config.save() {
+                        self.message = crate::tf!("保存配置失败：{}", e);
+                    } else {
+                        self.message = "路径已保存".to_string();
+                        // ComfyUI 目录一指定，顺手把启动脚本生成好，不用手动导入
+                        if i == 2 {
+                            match script::ensure_comfy_script(&self.config.comfy_path, &self.scripts) {
+                                Ok(Some(p)) => {
+                                    let name = p
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    self.message = crate::tf!("路径已保存，并自动生成启动项：{}", name);
+                                    self.refresh();
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    self.message = crate::tf!("自动生成 ComfyUI 启动项失败：{}", e)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+
+        // ---- Strata 引擎：按引擎分开列出 ----
+        // Strata 按模型架构分引擎：Qwen 及其他模型一套，inkling2 另一套，
+        // 版本号各自独立（本机 0.1.70 vs 0.1.71），只报一个会让人以为另一个丢了。
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("Strata 引擎")).strong());
+        ui.label(
+            egui::RichText::new(i18n::t("Strata 按模型架构分引擎，版本号各自独立，这里分开列出"))
+                .weak(),
+        );
+        ui.add_space(4.0);
+
+        self.ensure_strata_probe(ui.ctx());
+        let strata_info = self
+            .strata_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+        let probing = self.strata_busy.load(std::sync::atomic::Ordering::SeqCst);
+
+        // 首次进来：后台扫一遍引擎目录
+        if self
+            .strata_engines
+            .lock()
+            .map(|g| g.is_none())
+            .unwrap_or(false)
+        {
+            let slot = self.strata_engines.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let list = system::list_strata_engines();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(list);
+                }
+                ctx.request_repaint();
+            });
+        }
+        let engines = self
+            .strata_engines
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+
+        // 引擎列表头：刷新按钮（下载了新引擎后不用重启就能识别）
+        let mut rescan = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(i18n::t("已安装引擎"))
+                    .strong()
+                    .size(FONT_TITLE_S),
+            );
+            if ui
+                .small_button("↻")
+                .on_hover_text(i18n::t("重新扫描引擎目录"))
+                .clicked()
+            {
+                rescan = true;
+            }
+            ui.label(
+                egui::RichText::new(crate::tf!("{} 个", engines.len()))
+                    .weak()
+                    .size(FONT_HINT),
+            );
+        });
+        if rescan {
+            let slot = self.strata_engines.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let list = system::list_strata_engines();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(list);
+                }
+                ctx.request_repaint();
+            });
+        }
+
+        if engines.is_empty() {
+            let (text, color) = if probing {
+                (i18n::t("检测中…").to_string(), egui::Color32::from_rgb(150, 150, 150))
+            } else {
+                (
+                    i18n::t("未检测到 Strata 引擎").to_string(),
+                    egui::Color32::from_rgb(200, 160, 80),
+                )
+            };
+            ui.label(egui::RichText::new(text).color(color).size(FONT_BODY));
+        } else {
+            for e in engines.iter() {
+                // 架构名统一同色同字号，主/次引擎只靠「默认引擎」徽标区分
+                let fam_color = egui::Color32::from_rgb(139, 157, 255);
+                // 第一行：架构名独占一行。中文与数字拆到不同行，避免同字号下
+                // 中文 fallback 字形比拉丁数字显得更大的视觉错位。
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new(&e.family)
+                            .color(fam_color)
+                            .strong()
+                            .size(FONT_TITLE_S),
+                    );
+                });
+                // 第二行：版本 + 变体目录名，同一行同一字号（都是拉丁字符）
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.label(
+                        egui::RichText::new(&e.version)
+                            .color(egui::Color32::from_rgb(80, 200, 120))
+                            .size(FONT_BODY),
+                    );
+                    ui.label(egui::RichText::new(&e.variant).weak().size(FONT_BODY));
+                    if e.is_primary() {
+                        ui.label(
+                            egui::RichText::new(i18n::t("默认引擎"))
+                                .weak()
+                                .size(FONT_HINT),
+                        );
+                    }
+                });
+                // 第三行：路径
+                ui.horizontal(|ui| {
+                    ui.add_space(22.0);
+                    ui.monospace(
+                        egui::RichText::new(&e.path)
+                            .size(FONT_PATH)
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                });
+                ui.add_space(5.0);
+            }
+            // 给后续下载的引擎留位置：说明目录规则
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(i18n::t(
+                        "新引擎装进 components/engine 或 components/shapes/<架构>/engine 后，点 ↻ 即可识别",
+                    ))
+                    .weak()
+                    .size(FONT_HINT),
+                );
+            });
+        }
+
+        ui.add_space(6.0);
+        let mut do_check_latest = false;
+        let checking = self
+            .strata_busy
+            .load(std::sync::atomic::Ordering::SeqCst);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!checking, egui::Button::new(i18n::t("检测最新版")))
+                .clicked()
+            {
+                do_check_latest = true;
+            }
+            if checking {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new(i18n::t("查询 Strata 官方 feed…"))
+                        .weak()
+                        .size(11.5),
+                );
+            }
+            if let Some(info) = self.strata_latest.lock().ok().and_then(|g| g.clone()) {
+                ui.label(
+                    egui::RichText::new(crate::tf!("经由 {}", info.via))
+                        .weak()
+                        .size(11.0),
+                );
+            }
+        });
+
+        if do_check_latest {
+            // 走 stratum 自己的签名 feed 要起子进程，同样丢后台
+            let slot = self.strata_slot.clone();
+            let latest_slot = self.strata_latest.clone();
+            let busy = self.strata_busy.clone();
+            let hint = if self.config.strata_path.is_empty() {
+                None
+            } else {
+                Some(self.config.strata_path.clone())
+            };
+            let token = if self.config.github_token.trim().is_empty() {
+                None
+            } else {
+                Some(self.config.github_token.clone())
+            };
+            let ctx = ui.ctx().clone();
+            busy.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let info = system::StrataInfo::probe_with_hint(hint.as_deref());
+                let latest = system::check_strata_latest(token.as_deref(), hint.as_deref());
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(info);
+                }
+                if let Ok(mut g) = latest_slot.lock() {
+                    *g = latest;
+                }
+                busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                ctx.request_repaint();
+            });
+        }
+
+        if let Some(latest) = self.strata_latest.lock().ok().and_then(|g| g.clone()) {
+            ui.add_space(2.0);
+            let blue = egui::Color32::from_rgb(120, 170, 255);
+            let amber = egui::Color32::from_rgb(230, 180, 60);
+            let green = egui::Color32::from_rgb(80, 200, 120);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [86.0, 18.0],
+                    egui::Label::new(egui::RichText::new(i18n::t("引擎")).weak().size(12.0)),
+                );
+                ui.label(
+                    egui::RichText::new(&latest.engine_installed)
+                        .strong()
+                        .size(FONT_BODY),
+                );
+                ui.label(egui::RichText::new("→").weak().size(FONT_BODY));
+                if latest.engine_outdated() {
+                    ui.label(
+                        egui::RichText::new(&latest.engine_offered)
+                            .color(amber)
+                            .strong()
+                            .size(FONT_BODY),
+                    );
+                    ui.label(
+                        egui::RichText::new(i18n::t("（有更新）"))
+                            .color(amber)
+                            .size(FONT_HINT),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(&latest.engine_offered)
+                            .color(green)
+                            .strong()
+                            .size(FONT_BODY),
+                    );
+                    ui.label(
+                        egui::RichText::new(i18n::t("（已是最新）"))
+                            .color(green)
+                            .size(FONT_HINT),
+                    );
+                }
+            });
+            if !latest.control_installed.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [86.0, 18.0],
+                        egui::Label::new(egui::RichText::new("Control").weak().size(12.0)),
+                    );
+                    ui.label(
+                        egui::RichText::new(&latest.control_installed)
+                            .strong()
+                            .size(FONT_BODY),
+                    );
+                    ui.label(egui::RichText::new("→").weak().size(FONT_BODY));
+                    if latest.control_outdated() {
+                        ui.label(
+                            egui::RichText::new(&latest.control_offered)
+                                .color(amber)
+                                .strong()
+                                .size(FONT_BODY),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(&latest.control_offered)
+                                .color(green)
+                                .strong()
+                                .size(FONT_BODY),
+                        );
+                    }
+                });
+            }
+            if !latest.app_offered.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [86.0, 18.0],
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t("桌面 App")).weak().size(12.0),
+                        ),
+                    );
+                    ui.label(egui::RichText::new(&latest.app_offered).color(blue).strong());
+                    if ui
+                        .selectable_label(
+                            false,
+                            egui::RichText::new(i18n::t("前往下载页面"))
+                                .color(blue)
+                                .size(11.5),
+                        )
+                        .clicked()
+                    {
+                        open_in_browser("https://github.com/Niko1221/Strata/releases/latest");
+                    }
+                });
+            }
+            if latest.feed_sequence > 0 {
+                ui.label(
+                    egui::RichText::new(crate::tf!("签名 feed 序号 {}", latest.feed_sequence))
+                        .weak()
+                        .size(11.0),
+                );
+            }
+        }
+
+        // 路径显示（用户指定的优先，否则显示探测到的）
+        let strata_cur = if !self.config.strata_path.is_empty() {
+            self.config.strata_path.clone()
+        } else if !strata_info.root.is_empty() {
+            crate::tf!("{}（自动识别）", strata_info.root)
+        } else {
+            "（未指定，也未检测到）".to_string()
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("  路径：")).weak());
+            ui.monospace(&strata_cur);
+        });
+
+        let mut strata_pick = false;
+        let mut strata_clear = false;
+        ui.horizontal(|ui| {
+            if ui.add_sized([140.0, 30.0], egui::Button::new(i18n::t("选择文件夹"))).clicked() {
+                strata_pick = true;
+            }
+            if !self.config.strata_path.is_empty() && ui.button(i18n::t("清除")).clicked() {
+                strata_clear = true;
+            }
+        });
+
+
+        if strata_clear {
+            self.config.strata_path.clear();
+            let _ = self.config.save();
+            self.message = "已清除 Strata 路径，恢复自动识别".to_string();
+        } else if strata_pick {
+            if let Some(dir) = pick_directory() {
+                self.config.strata_path = dir.display().to_string();
+                if let Err(e) = self.config.save() {
+                    self.message = crate::tf!("保存配置失败：{}", e);
+                } else {
+                    self.message = "Strata 路径已保存".to_string();
+                }
+            }
+        }
+
+        ui.add_space(10.0);
+        // ---- 引擎：检查更新 / 下载安装到程序目录 ----
+        let th = theme::Theme::from_ctx(ui.ctx());
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("引擎")).strong());
+        ui.label(
+            egui::RichText::new(i18n::t(
+                "本机没有、或想升级时，直接下到程序目录的 llamacpp\\ / strata\\，装完自动改指向。",
+            ))
+            .weak()
+            .size(11.5),
+        );
+        ui.add_space(6.0);
+
+        let job = self.engine_job.clone();
+        let busy = job.running;
+        let mut act_llama = false;
+        let mut act_strata = false;
+        let mut pick_llama = false;
+        let mut pick_strata = false;
+        let mut open_dir: Option<std::path::PathBuf> = None;
+
+        let cur_llama = script::llama_dir_resolved(&self.config.llama_path);
+        let cur_tag = engine::llama_tag_of(&cur_llama);
+        let card_fill = if th.dark {
+            egui::Color32::from_rgb(36, 39, 47)
+        } else {
+            egui::Color32::from_rgb(247, 248, 251)
+        };
+        let warn = egui::Color32::from_rgb(230, 180, 60);
+
+        egui::Frame::none()
+            .fill(card_fill)
+            .stroke(egui::Stroke::new(1.0_f32, th.border))
+            .rounding(10.0)
+            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("llama.cpp").size(13.5).strong());
+                    if cur_tag.is_empty() {
+                        ui.colored_label(warn, i18n::t("未找到"));
+                    } else {
+                        ui.label(egui::RichText::new(format!("v{}", cur_tag)).size(12.5));
+                        ui.label(egui::RichText::new(&cur_llama).weak().size(11.0));
+                    }
+                });
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(i18n::t("检查并更新")))
+                        .on_hover_text(i18n::t("拉取最新带 Windows CUDA 二进制的 pre-release，下到 llamacpp\\"))
+                        .clicked()
+                    {
+                        act_llama = true;
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(i18n::t("指定目录"))).clicked() {
+                        pick_llama = true;
+                    }
+                    if ui.button(i18n::t("打开目录")).clicked() {
+                        open_dir = Some(engine::llama_root());
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+
+        let cur_strata = self.config.strata_path.clone();
+        // 两套检测要对齐：「已安装引擎」扫的是 components/engine/*/strata.exe，
+        // Strata 卡片以前只认 <strata_path>/control/bin/strata.cmd，于是出现
+        // 「上面能显示 0.1.70，下面却写未找到」。这里两种都认。
+        let strata_ok = engine::has_strata_cmd(&cur_strata)
+            || crate::system::strata_engine_exe().is_some();
+        egui::Frame::none()
+            .fill(card_fill)
+            .stroke(egui::Stroke::new(1.0_f32, th.border))
+            .rounding(10.0)
+            .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Strata").size(13.5).strong());
+                    if strata_ok {
+                        // 没手动指定路径时，显示实际找到的引擎本体，别显示空串
+                        let shown = if cur_strata.trim().is_empty() {
+                            crate::system::strata_engine_exe()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        } else {
+                            cur_strata.clone()
+                        };
+                        ui.label(egui::RichText::new(&shown).weak().size(11.0));
+                    } else {
+                        ui.colored_label(warn, i18n::t("未找到"));
+                    }
+                });
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(i18n::t("下载并装到程序目录")))
+                        .on_hover_text(i18n::t("下官方 setup.exe 并静默安装到 strata\\，校验 sha256"))
+                        .clicked()
+                    {
+                        act_strata = true;
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new(i18n::t("指定目录"))).clicked() {
+                        pick_strata = true;
+                    }
+                    if ui.button(i18n::t("打开目录")).clicked() {
+                        open_dir = Some(engine::strata_root());
+                    }
+                });
+            });
+
+        if !job.phase.is_empty() {
+            ui.add_space(8.0);
+            let text = if job.running {
+                format!("{}  {:.0}%", job.phase, job.pct)
+            } else {
+                job.phase.clone()
+            };
+            ui.add(
+                egui::ProgressBar::new((job.pct / 100.0).clamp(0.0, 1.0))
+                    .text(text)
+                    .desired_width(380.0),
+            );
+            if !job.detail.is_empty() {
+                ui.label(egui::RichText::new(&job.detail).weak().size(11.0));
+            }
+            if job.done {
+                ui.horizontal(|ui| {
+                    if job.ok {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(90, 190, 120),
+                            crate::tf!("完成：{}", job.version),
+                        );
+                    } else {
+                        ui.colored_label(egui::Color32::from_rgb(230, 110, 110), i18n::t("失败"));
+                    }
+                    if ui.small_button(i18n::t("清除")).clicked() {
+                        engine::clear_job();
+                        self.engine_job = engine::Job::default();
+                    }
+                });
+            }
+        }
+
+        if act_llama {
+            match engine::spawn_llama_update() {
+                Ok(_) => {
+                    self.engine_applied = false;
+                    self.message = "已开始下载 llama.cpp，进度见下方".to_string();
+                }
+                Err(e) => self.message = crate::tf!("启动失败：{}", e),
+            }
+        }
+        if act_strata {
+            match engine::spawn_strata_install() {
+                Ok(_) => {
+                    self.engine_applied = false;
+                    self.message = "已开始下载 Strata 安装包，进度见下方".to_string();
+                }
+                Err(e) => self.message = crate::tf!("启动失败：{}", e),
+            }
+        }
+        if pick_llama {
+            if let Some(dir) = pick_directory() {
+                self.config.llama_path = dir.display().to_string();
+                let _ = self.config.save();
+                self.message = "llama.cpp 路径已保存".to_string();
+            }
+        }
+        if pick_strata {
+            if let Some(dir) = pick_directory() {
+                self.config.strata_path = dir.display().to_string();
+                let _ = self.config.save();
+                self.message = "Strata 路径已保存".to_string();
+            }
+        }
+        if let Some(p) = open_dir {
+            let _ = std::fs::create_dir_all(&p);
+            let _ = std::process::Command::new("explorer").arg(&p).spawn();
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("说明")).weak());
+        ui.label(i18n::t("· 选根目录时，llama.cpp 和 sd.cpp 会自动识别含可执行文件的子目录"));
+        ui.label(i18n::t("· ComfyUI 直接使用所选目录（不自动识别）"));
+        ui.label(i18n::t("· Strata 自动探测安装目录和版本号，也可手动指定"));
+        ui.label(i18n::t("· 留空则用脚本里写死的默认版本"));
+        ui.label(i18n::t("· 配置保存在项目根目录 config.json"));
+    }
+
+    /// 设置 · 网络：局域网共享、GitHub token、下载代理。
+    fn settings_network(&mut self, ui: &mut egui::Ui) {
+        // —— 局域网共享 ——
+        ui.label(egui::RichText::new(i18n::t("局域网共享")).strong());
+        let mut lan = self.config.lan_share;
+        if ui
+            .checkbox(&mut lan, i18n::t("允许局域网内其他设备访问（服务监听 0.0.0.0）"))
+            .changed()
+        {
+            self.config.lan_share = lan;
+            script::set_lan_share(lan);
+            let _ = self.config.save();
+            self.message = if lan {
+                "已开启局域网共享：启动后局域网设备可用下面的地址访问".to_string()
+            } else {
+                "已关闭局域网共享：服务只监听 127.0.0.1".to_string()
+            };
+        }
+        ui.label(
+            egui::RichText::new(i18n::t("共享时服务跑在独立端口上（不和本机默认端口抢），本机仍走原端口"))
+                .weak()
+                .size(11.0),
+        );
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("对话端口")).weak());
+            let mut c = self.config.lan_port_chat.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut c).desired_width(64.0))
+                .changed()
+            {
+                self.config.lan_port_chat = c;
+                let _ = self.config.save();
+            }
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new(i18n::t("绘图端口")).weak());
+            let mut d = self.config.lan_port_draw.clone();
+            if ui
+                .add(egui::TextEdit::singleline(&mut d).desired_width(64.0))
+                .changed()
+            {
+                self.config.lan_port_draw = d;
+                let _ = self.config.save();
+            }
+            ui.add_space(14.0);
+            if ui.small_button(i18n::t("放行防火墙")).clicked() {
+                let r = system::open_firewall("8090-8299");
+                self.message = r;
+            }
+            if ui.small_button(i18n::t("刷新 IP")).clicked() {
+                self.lan_ips = system::lan_ips();
+            }
+        });
+        if self.config.lan_share {
+            if self.lan_ips.is_empty() {
+                ui.label(
+                    egui::RichText::new(i18n::t("没检测到局域网 IP（网线/无线没连？）"))
+                        .color(egui::Color32::from_rgb(210, 150, 70))
+                        .size(12.0),
+                );
+            } else {
+                for ip in self.lan_ips.iter().take(3) {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "对话 http://{}:{}   绘图 http://{}:{}",
+                            ip, self.config.lan_port_chat, ip, self.config.lan_port_draw
+                        ))
+                        .color(egui::Color32::from_rgb(120, 170, 255))
+                        .size(12.0),
+                    );
+                }
+            }
+        }
+
+        ui.add_space(10.0);
+
+        // GitHub token：只在自带 feed 不可用、退回 GitHub API 时才用得上
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("GitHub token：")).weak());
+            ui.add_sized(
+                [300.0, 22.0],
+                egui::TextEdit::singleline(&mut self.config.github_token)
+                    .hint_text(i18n::t("可选，留空则只用 Strata 自带 feed")),
+            );
+            if ui.button(i18n::t("保存")).clicked() {
+                match self.config.save() {
+                    Ok(_) => self.message = "GitHub token 已保存".to_string(),
+                    Err(e) => self.message = crate::tf!("保存配置失败：{}", e),
+                }
+            }
+            if ui
+                .selectable_label(
+                    false,
+                    egui::RichText::new(i18n::t("怎么获取"))
+                        .color(egui::Color32::from_rgb(120, 170, 255))
+                        .size(11.5),
+                )
+                .on_hover_text(i18n::t(
+                    "GitHub → Settings → Developer settings → Personal access tokens → Generate new token，只需 public_repo 即可",
+                ))
+                .clicked()
+            {
+                open_in_browser("https://github.com/settings/tokens");
+            }
+        });
+        // ---- 下载代理：引擎更新走 PowerShell 下载，给它一个代理出口 ----
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(i18n::t("下载代理")).strong());
+        ui.label(
+            egui::RichText::new(i18n::t("留空 = 直连；填 http://127.0.0.1:7890 这类地址，llama.cpp / Strata 的下载会走它"))
+                .weak()
+                .size(11.0),
+        );
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("  代理：")).weak());
+            let mut p = self.config.proxy.clone();
+            if ui
+                .add_sized(
+                    [320.0, 22.0],
+                    egui::TextEdit::singleline(&mut p).hint_text("http://127.0.0.1:7890"),
+                )
+                .changed()
+            {
+                self.config.proxy = p.clone();
+                engine::set_proxy(&p);
+                let _ = self.config.save();
+            }
+            if ui.button(i18n::t("测试")).clicked() {
+                let msg = system::test_proxy(&self.config.proxy);
+                self.message = msg;
+            }
+        });
+    }
+
+    /// 设置 · 关于：环境检测、界面诊断、版本与致谢。
+    fn settings_about(&mut self, ui: &mut egui::Ui) {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("检测本机环境")
+                        .on_hover_text(i18n::t("系统 / CPU / 内存 / 显卡 / 磁盘 / 各引擎 / 端口 / 局域网"))
+                        .clicked()
+                        && !self.env_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.env_busy.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let slot = self.env_items.clone();
+                        let busy = self.env_busy.clone();
+                        let cfg = self.config.clone();
+                        let ctx2 = ui.ctx().clone();
+                        std::thread::spawn(move || {
+                            let items = system::env_report(&cfg);
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(items);
+                            }
+                            busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                            ctx2.request_repaint();
+                        });
+                    }
+                    if self.env_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                        ui.spinner();
+                        ui.label(egui::RichText::new(i18n::t("检测中…")).weak());
+                    }
+                    let snapshot = self
+                        .env_items
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().cloned());
+                    if let Some(items) = &snapshot {
+                        if ui.button(i18n::t("复制报告")).clicked() {
+                            let mut txt = String::from("ai-launcher 环境检测\n");
+                            for it in items {
+                                txt.push_str(&format!("{}：{}\n", it.label, it.value));
+                            }
+                            ui.ctx().copy_text(txt);
+                            self.message = "环境报告已复制到剪贴板".to_string();
+                        }
+                    }
+                });
+
+                if let Some(items) = self.env_items.lock().ok().and_then(|g| g.as_ref().cloned()) {
+                    ui.add_space(4.0);
+                    egui::Grid::new("env_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 4.0])
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for it in &items {
+                                let (icon, color) = match it.ok {
+                                    Some(true) => ("✅", egui::Color32::from_rgb(70, 170, 90)),
+                                    Some(false) => ("⚠", egui::Color32::from_rgb(210, 140, 50)),
+                                    None => ("·", ui.visuals().weak_text_color()),
+                                };
+                                ui.label(egui::RichText::new(format!("{} {}", icon, it.label)));
+                                ui.label(egui::RichText::new(&it.value).color(color));
+                                ui.end_row();
+                            }
+                        });
+                }
+
+        // ---- 界面诊断 ----
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("界面")).strong());
+            ui.label(
+                egui::RichText::new(i18n::t("渲染耗时；正常 <20ms，超过 50ms 拖动就会发顿")).weak(),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("  上一帧：")).weak());
+            let ms = self.frame_ms;
+            let color = if ms > 50.0 {
+                egui::Color32::from_rgb(220, 90, 90)
+            } else if ms > 20.0 {
+                theme::WARN
+            } else {
+                theme::OK
+            };
+            ui.label(egui::RichText::new(format!("{:.1} ms", ms)).color(color).strong());
+            ui.label(
+                egui::RichText::new(i18n::t("（静止时 2 秒才绘一帧，数值会到 1000 上下，正常）")).weak(),
+            );
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        self.about_body(ui);
+    }
+
+}

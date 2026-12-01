@@ -1,0 +1,1121 @@
+//! 模型脚本扫描、解析与启停。
+
+use std::path::{Path, PathBuf};
+
+mod comfy;
+mod launch;
+mod metrics;
+mod process;
+mod tune;
+#[cfg(test)]
+mod tests;
+
+pub use comfy::*;
+pub use launch::*;
+pub use metrics::*;
+pub use process::*;
+pub use tune::*;
+
+// 供兄弟子模块（及测试）共享的内部辅助函数
+use comfy::inject_extra_args;
+use metrics::read_tail_lines;
+#[cfg(not(target_os = "windows"))]
+use process::port_pid;
+#[cfg(test)]
+use process::listening_ports;
+#[cfg(test)]
+use tune::{estimate_ctx, parse_bench_tg, vram_mb};
+
+/// 脚本目录（相对可执行文件所在目录）
+pub const SCRIPTS_DIR: &str = "scripts";
+
+/// 当前平台优先的脚本扩展名（日志文件名等只要单值的场景用）。
+pub fn script_ext() -> &'static str {
+    script_exts()[0]
+}
+
+/// 当前平台可识别的脚本扩展名，按优先级排列。
+/// Windows 只认 .bat：从 Linux 侧带过来的 .sh 已弃用，模型改用「模型库」直接管理。
+pub fn script_exts() -> &'static [&'static str] {
+    if cfg!(target_os = "windows") {
+        &["bat"]
+    } else {
+        &["sh"]
+    }
+}
+
+/// 是否为 Windows。
+pub fn is_windows() -> bool {
+    cfg!(target_os = "windows")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScriptKind {
+    Llama,
+    Strata,
+    Sd,
+    Diffusers,
+}
+
+impl ScriptKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ScriptKind::Llama => "llama",
+            ScriptKind::Strata => "strata",
+            ScriptKind::Sd => "ComfyUI",
+            ScriptKind::Diffusers => "SD",
+        }
+    }
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "strata" => ScriptKind::Strata,
+            "sd" | "saya" | "comfyui" => ScriptKind::Sd,
+            "diffusers" => ScriptKind::Diffusers,
+            _ => ScriptKind::Llama,
+        }
+    }
+}
+
+/// 各组默认端口：llama 8092，strata 8192，出图类（ComfyUI / SD）8292。
+/// 脚本里没写 @port 时用它兜底，用户仍可在详情页改。
+pub fn default_port(kind: ScriptKind) -> &'static str {
+    match kind {
+        ScriptKind::Llama => "8092",
+        ScriptKind::Strata => "8192",
+        ScriptKind::Sd | ScriptKind::Diffusers => "8292",
+    }
+}
+
+/// 互斥分组：0 = 对话类（llama / strata 只能同时开一个），
+/// 1 = 出图类（ComfyUI / SD 只能同时开一个）。
+/// 两组之间互不影响——可以各跑一个。
+/// 编号前缀：分类目录各自从 01 起编号，扁平列表里会重号，
+/// 给非 llama 分类加一个字母前缀，左侧一眼能分清归属。
+pub fn no_prefix(kind: ScriptKind) -> &'static str {
+    match kind {
+        ScriptKind::Llama => "",
+        ScriptKind::Strata => "S",
+        ScriptKind::Sd => "D",
+        ScriptKind::Diffusers => "X",
+    }
+}
+
+pub fn kind_group(kind: ScriptKind) -> u8 {
+    match kind {
+        ScriptKind::Llama | ScriptKind::Strata => 0,
+        ScriptKind::Sd | ScriptKind::Diffusers => 1,
+    }
+}
+
+#[derive(Clone)]
+pub struct ModelScript {
+    pub num: String,
+    pub name: String,
+    pub kind: ScriptKind,
+    pub port: String,
+    pub path: PathBuf,
+    pub running: bool,
+    pub loading: bool,
+    pub model_files: Vec<String>,
+}
+
+impl ModelScript {
+    pub fn details(&self) -> Vec<(String, String)> {
+        let mut v = Vec::new();
+        v.push(("脚本".to_string(), self.path.display().to_string()));
+        v.push(("编号".to_string(), self.num.clone()));
+        v
+    }
+    /// 读取脚本全文（供调参页展示/编辑）。
+    pub fn read_content(&self) -> String {
+        std::fs::read_to_string(&self.path).unwrap_or_default()
+    }
+    /// 写入脚本内容。
+    pub fn write_content(&self, content: &str) -> std::io::Result<()> {
+        std::fs::write(&self.path, content)
+    }
+    /// 日志文件路径（llama/sd 组写入 ~/.cache/ai-launcher/，saya 组在 saya-launcher）。
+    pub fn log_path(&self) -> PathBuf {
+        #[cfg(target_os = "windows")]
+        let home = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        #[cfg(not(target_os = "windows"))]
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+
+        let sep = std::path::MAIN_SEPARATOR;
+        let dir = if self.kind == ScriptKind::Sd && self.name.contains("Saya") {
+            format!("{}{}ai-launcher{}saya-launcher", home, sep, sep)
+        } else {
+            format!("{}{}ai-launcher", home, sep)
+        };
+        let fname = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
+        let ext = format!(".{}", script_ext());
+        PathBuf::from(dir).join(format!("{}.log", fname.trim_end_matches(&ext)))
+    }
+
+    /// 读日志时该看的那个文件：主日志，或主日志被旧实例占着时写出的备用日志
+    /// （`<stem>.<pid>.log`），取修改时间最新的那份。
+    ///
+    /// 为什么需要它：ComfyUI/llama 冷启动要几十秒，这期间端口还没 listen、
+    /// 旧实例却已经独占着主日志，用户再点一次启动就会拿到 os error 5（拒绝访问）。
+    /// 这时我们改写到备用名，但如果日志页还咬住主日志，用户看到的就是上一次的旧输出，
+    /// 看起来像「新实例没打日志 / 起来又停了」。
+    pub fn log_actual_path(&self) -> PathBuf {
+        let main = self.log_path();
+        let Some(parent) = main.parent() else {
+            return main;
+        };
+        let Some(stem) = main.file_stem().and_then(|n| n.to_str()) else {
+            return main;
+        };
+        let mut best = main.clone();
+        let mut best_time = std::fs::metadata(&main).and_then(|m| m.modified()).ok();
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with(stem) || !name.ends_with(".log") {
+                    continue;
+                }
+                // 只认 `<stem>.<数字>.log`，别把别的脚本的日志认进来
+                let mid = &name[stem.len()..name.len() - 4];
+                if !(mid.len() > 1
+                    && mid.starts_with('.')
+                    && mid[1..].chars().all(|c| c.is_ascii_digit()))
+                {
+                    continue;
+                }
+                let t = e.metadata().and_then(|m| m.modified()).ok();
+                if t.gt(&best_time) {
+                    best_time = t;
+                    best = p;
+                }
+            }
+        }
+        best
+    }
+}
+
+/// 扫描 scripts 目录，解析所有模型脚本。
+/// 脚本按引擎分类存放的子目录名。
+pub fn kind_dir(kind: ScriptKind) -> &'static str {
+    match kind {
+        ScriptKind::Llama => "llama",
+        ScriptKind::Strata => "strata",
+        ScriptKind::Sd => "comfyui",
+        ScriptKind::Diffusers => "sd",
+    }
+}
+
+/// 全部脚本子目录（顺序固定，扫描和迁移都用它）。
+pub fn kind_dirs() -> [&'static str; 4] {
+    ["llama", "strata", "comfyui", "sd"]
+}
+
+/// 把 scripts/ 根目录下平铺的脚本，按 @kind 挪进对应子目录。
+///
+/// 幂等：根目录没有脚本就什么都不做。返回挪动的个数。
+/// 只在启动时调一次——之后新导入的脚本直接落到子目录，不会再堆在根上。
+pub fn migrate_flat_scripts() -> usize {
+    let dir = scripts_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let mut moved = 0;
+    for e in entries.filter_map(|x| x.ok()) {
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        // 两个平台的扩展名都认：Windows 上也要把遗留的 .sh 一起归位，
+        // 否则 scripts/ 根目录永远躺着几十个用不上的文件
+        let is_script = path
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| ["bat", "sh"].iter().any(|s| s.eq_ignore_ascii_case(x)))
+            .unwrap_or(false);
+        if !is_script {
+            continue;
+        }
+        // 文件名不以两位数字开头的（README 之类）不动
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        let num: String = name.chars().take(2).collect();
+        if num.len() != 2 || !num.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let kind = parse_meta(&content, "@kind")
+            .as_deref()
+            .map(ScriptKind::from_str)
+            .unwrap_or(ScriptKind::Llama);
+        let sub = dir.join(kind_dir(kind));
+        if std::fs::create_dir_all(&sub).is_err() {
+            continue;
+        }
+        let dest = sub.join(&name);
+        if dest.exists() {
+            continue; // 目标已有同名文件，不动手，免得覆盖用户的东西
+        }
+        if std::fs::rename(&path, &dest).is_ok() {
+            moved += 1;
+        }
+    }
+    moved
+}
+
+pub fn scan_scripts() -> Vec<ModelScript> {
+    let dir = scripts_dir();
+    let mut out = Vec::new();
+    // 根目录 + 四个分类子目录。只扫一层，不动 .lan 这类隐藏目录。
+    let mut scan_dirs: Vec<PathBuf> = vec![dir.clone()];
+    for k in kind_dirs() {
+        scan_dirs.push(dir.join(k));
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for d in &scan_dirs {
+        let Ok(entries) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for e in entries.filter_map(|x| x.ok()) {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ok = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| script_exts().iter().any(|s| s.eq_ignore_ascii_case(x)))
+                .unwrap_or(false);
+            if ok {
+                paths.push(p);
+            }
+        }
+    }
+    paths.sort();
+    // 去重按「相对 scripts/ 的路径（去掉扩展名）」：
+    // 同一目录下的 .bat/.sh 只留排序在前的（.bat 先），但不同子目录里各自的 01 号可以并存。
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    paths.retain(|p| {
+        let rel = p.strip_prefix(&dir).unwrap_or(p);
+        let key = rel
+            .with_extension("")
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        seen.insert(key)
+    });
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // 只处理 NN-xxx.sh / NN-xxx.bat 格式（两位数字开头）
+        let num: String = name.chars().take(2).collect();
+        if num.len() != 2 || !num.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        // 解析元数据
+        let kind = parse_meta(&content, "@kind")
+            .as_deref()
+            .map(ScriptKind::from_str)
+            .unwrap_or(ScriptKind::Llama);
+        let label = parse_meta(&content, "@name").unwrap_or_else(|| {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+            stem.get(3..).unwrap_or(stem).trim().to_string()
+        });
+        let port = parse_port(&content).unwrap_or_else(|| default_port(kind).to_string());
+        let model_files = extract_model_files(&content);
+        out.push(ModelScript {
+            num,
+            name: label,
+            kind,
+            port,
+            path,
+            running: false,
+            loading: false,
+            model_files,
+        });
+    }
+    out
+}
+
+
+static SCRIPTS_DIR_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 缓存版：设置页每帧都要显示数据目录，原实现每次调用都要做一串
+/// `is_dir()` 探测甚至 `create_dir_all()`，白白吃系统调用。
+pub fn scripts_dir() -> PathBuf {
+    SCRIPTS_DIR_CACHE.get_or_init(compute_scripts_dir).clone()
+}
+
+fn compute_scripts_dir() -> PathBuf {
+    // 1. 环境变量优先（可手动指定）
+    if let Ok(dir) = std::env::var("AI_SCRIPTS_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    let exe_dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // 2. 绿色软件：exe 同级的 scripts/ 就是数据目录，整个文件夹拷走即可搬家
+    let portable = exe_dir.join(SCRIPTS_DIR);
+    if portable.is_dir() {
+        return portable;
+    }
+    // 3. 开发布局：从 exe 上一级开始向上找含 scripts/ 的目录
+    //    （cargo 的 target/release 往上会回到仓库根）
+    let mut cur = exe_dir.parent().map(|p| p.to_path_buf());
+    while let Some(dir) = cur {
+        let cand = dir.join(SCRIPTS_DIR);
+        if cand.is_dir() {
+            return cand;
+        }
+        cur = dir.parent().map(|p| p.to_path_buf());
+    }
+    // 4. 绿色软件（首次）：exe 旁边当场建一个，数据跟着程序走。
+    //    旧版本把数据放在 %LOCALAPPDATA%\ai-launcher，这里顺手抄一份过来。
+    if std::fs::create_dir_all(&portable).is_ok() {
+        migrate_legacy_data(&portable);
+        return portable;
+    }
+    // 5. 兜底：exe 所在目录不可写（比如装在 Program Files）才退到 appdata
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["LOCALAPPDATA", "APPDATA"] {
+            if let Ok(base) = std::env::var(var) {
+                let p = PathBuf::from(base).join("ai-launcher").join(SCRIPTS_DIR);
+                if p.is_dir() || std::fs::create_dir_all(&p).is_ok() {
+                    return p;
+                }
+            }
+        }
+    }
+    // 6. 兜底：当前工作目录 + 常见项目根
+    for base in [".", "/mnt/raid0/AI", "../..", "../../.."] {
+        let p = PathBuf::from(base).join(SCRIPTS_DIR);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    // 7. 最后：exe 旁边（绝对路径，保证 copy 一定能落地）
+    let p = exe_dir.join(SCRIPTS_DIR);
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
+/// 老版本的数据目录是 `%LOCALAPPDATA%\ai-launcher`；切成绿色模式后首次在
+/// exe 旁边新建 scripts/ 时，把旧数据复制一份过来（只复制不删，带标记文件防重复）。
+#[cfg(target_os = "windows")]
+fn migrate_legacy_data(portable: &std::path::Path) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return;
+    };
+    let legacy = base.join("ai-launcher");
+    if !legacy.is_dir() {
+        return;
+    }
+    let marker = portable.join(".migrated-from-appdata");
+    if marker.exists() {
+        return;
+    }
+    let root = portable.parent().unwrap_or(portable);
+    for name in ["models.json", "config.json"] {
+        let src = legacy.join(name);
+        let dst = root.join(name);
+        if src.is_file() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(legacy.join(SCRIPTS_DIR)) {
+        for e in rd.flatten() {
+            let src = e.path();
+            if !src.is_file() {
+                continue;
+            }
+            let dst = portable.join(e.file_name());
+            if !dst.exists() {
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
+    let _ = std::fs::write(&marker, "migrated from %LOCALAPPDATA%\\ai-launcher\n");
+}
+
+#[cfg(not(target_os = "windows"))]
+fn migrate_legacy_data(_portable: &std::path::Path) {}
+
+fn parse_meta(content: &str, key: &str) -> Option<String> {
+    for line in content.lines() {
+        let mut line = line.trim();
+        // .bat 注释前缀：rem / REM / ::，语义等同 .sh 的 #
+        if let Some(rest) = line
+            .strip_prefix("rem ")
+            .or_else(|| line.strip_prefix("REM "))
+            .or_else(|| line.strip_prefix("Rem "))
+        {
+            line = rest.trim();
+        } else if let Some(rest) = line.strip_prefix("::") {
+            line = rest.trim();
+        }
+        let line = line.trim_start_matches('#').trim();
+        if let Some(rest) = line.strip_prefix(key) {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+fn parse_port(content: &str) -> Option<String> {
+    // 优先读 @port 元数据
+    if let Some(p) = parse_meta(content, "@port") {
+        if p.chars().all(|c| c.is_ascii_digit()) {
+            return Some(p);
+        }
+    }
+    // 找 PORT=xxx（兼容 .sh 的 PORT=8092 和 .bat 的 set "PORT=8292"）
+    if let Some(v) = extract_var(content, "PORT") {
+        // 处理 ${SAYA_PORT:-8081} 这种
+        if v.contains(":-") {
+            if let Some(start) = v.rfind(":-") {
+                let num = v[start + 2..].trim_matches('}');
+                if num.chars().all(|c| c.is_ascii_digit()) {
+                    return Some(num.to_string());
+                }
+            }
+        } else if v.chars().all(|c| c.is_ascii_digit()) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// 提取变量值，兼容两种格式：
+///   .sh:  `VAR=value` 或 `VAR="value"`
+///   .bat: `set "VAR=value"` 或 `set VAR=value`
+fn extract_var(content: &str, var: &str) -> Option<String> {
+    for line in content.lines() {
+        let line = line.trim();
+        // .bat: set "VAR=value" / set VAR=value
+        if line.starts_with("set ") || line.starts_with("SET ") {
+            let rest = line[4..].trim();
+            let rest = rest.trim_start_matches('"');
+            if let Some(stripped) = rest.strip_prefix(var) {
+                let after = stripped.trim_start();
+                if after.starts_with('=') {
+                    let v = after[1..].trim();
+                    let v = v.trim_matches('"').trim_matches('\'');
+                    return Some(v.to_string());
+                }
+            }
+        }
+        // .sh: VAR=value
+        if line.starts_with(var) {
+            let rest = &line[var.len()..];
+            if rest.starts_with('=') {
+                let v = rest[1..].trim().trim_matches('"').trim_matches('\'');
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_model_files(content: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for key in ["MODEL", "MMPROJ", "MTP", "DIFFUSION", "LLM", "VAE", "LORA_FILE"] {
+        if let Some(v) = extract_var(content, key) {
+            if let Some(name) = Path::new(&v).file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".gguf") || name.ends_with(".safetensors") || name.ends_with(".bin") {
+                    files.push(name.to_string());
+                }
+            }
+        }
+    }
+    files
+}
+
+/// 脚本里引用了已经不存在的引擎路径（把 llama.cpp / ComfyUI / strata 搬了家之后最常见）。
+#[derive(Clone, Debug)]
+pub struct PathIssue {
+    /// 脚本文件名
+    pub file: String,
+    /// 脚本里写的、现在已经不存在的路径
+    pub path: String,
+    /// 归到哪个引擎：llama / sd / comfy / strata
+    pub engine: String,
+    /// 设置页里那个引擎的当前路径
+    pub fix_to: String,
+}
+
+/// 从文本里抠出形如 `X:\...` 的绝对路径（Windows 盘符路径）。
+fn abs_paths(text: &str) -> Vec<String> {
+    let cs: Vec<char> = text.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < cs.len() {
+        let c = cs[i];
+        let is_drive = (c.is_ascii_alphabetic() || c.is_ascii_digit())
+            && cs[i + 1] == ':'
+            && (cs[i + 2] == '\\' || cs[i + 2] == '/');
+        // 排除 `http://` 之类：前一个字符不能是字母（否则是协议名的一部分）
+        let prev_ok = i == 0 || !cs[i - 1].is_alphanumeric();
+        if is_drive && prev_ok {
+            let mut j = i;
+            while j < cs.len() {
+                let d = cs[j];
+                if matches!(
+                    d,
+                    '"' | '<' | '>' | '|' | '*' | '?' | '\n' | '\r' | '%' | ')' | '(' | ';' | ' '
+                ) {
+                    break;
+                }
+                j += 1;
+            }
+            let p: String = cs[i..j].iter().collect();
+            let p = p.trim_end_matches(['\\', '/']).to_string();
+            if p.len() > 3 {
+                out.push(p);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 扫所有脚本，找出引用了「不存在的引擎路径」的地方。
+pub fn check_script_paths(
+    scripts: &[ModelScript],
+    llama: &str,
+    sd: &str,
+    comfy: &str,
+    strata: &str,
+) -> Vec<PathIssue> {
+    let rules: [(&str, &str, &[&str]); 4] = [
+        ("llama", llama.trim(), &["llama-server", "llama.cpp", "\\llama\\", "/llama/"]),
+        ("sd", sd.trim(), &["sd-server", "stable-diffusion"]),
+        ("comfy", comfy.trim(), &["comfyui"]),
+        ("strata", strata.trim(), &["strata"]),
+    ];
+    let mut out: Vec<PathIssue> = Vec::new();
+    for s in scripts {
+        let content = match std::fs::read_to_string(&s.path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        for path in abs_paths(&content) {
+            if std::path::Path::new(&path).exists() {
+                continue;
+            }
+            let low = path.to_ascii_lowercase();
+            for (engine, target, keys) in rules {
+                if target.is_empty() {
+                    continue;
+                }
+                if !keys.iter().any(|k| low.contains(k)) {
+                    continue;
+                }
+                if low.contains(&target.to_ascii_lowercase()) {
+                    continue; // 已经是新路径了，只是里面的文件缺失，不归这里管
+                }
+                out.push(PathIssue {
+                    file: s.name.clone(),
+                    path: path.clone(),
+                    engine: engine.to_string(),
+                    fix_to: target.to_string(),
+                });
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 按 check_script_paths 的结果改脚本：把失效路径换成设置里的新路径。
+/// 保留原来的换行风格（.bat 必须 CRLF），并先写一份 .bak。
+pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Result<usize> {
+    let content = std::fs::read_to_string(&s.path)?;
+    let mut fixed = content.clone();
+    let mut n = 0usize;
+    for it in issues {
+        if it.file != s.name {
+            continue;
+        }
+        let to = if it.path.contains('/') {
+            it.fix_to.replace('\\', "/")
+        } else {
+            it.fix_to.clone()
+        };
+        if fixed.contains(&it.path) {
+            fixed = fixed.replace(&it.path, &to);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return Ok(0);
+    }
+    let bak = s.path.with_extension("bak");
+    let _ = std::fs::copy(&s.path, &bak);
+    let crlf = content.contains("\r\n");
+    let mut out = String::new();
+    for line in fixed.replace("\r\n", "\n").lines() {
+        out.push_str(line);
+        out.push_str(if crlf { "\r\n" } else { "\n" });
+    }
+    std::fs::write(&s.path, out)?;
+    Ok(n)
+}
+
+/// Windows 上找一个可用的 bash.exe（Git for Windows / MSYS2）。
+#[cfg(target_os = "windows")]
+pub fn find_bash() -> Option<String> {
+    for cand in [
+        "C:\\Program Files\\Git\\bin\\bash.exe",
+        "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+        "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+    ] {
+        if std::path::Path::new(cand).exists() {
+            return Some(cand.to_string());
+        }
+    }
+    // PATH 里的 bash.exe
+    if let Ok(out) = crate::proc::hidden("where").arg("bash.exe").output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = s.lines().map(|l| l.trim()).find(|l| !l.is_empty()) {
+            return Some(line.to_string());
+        }
+    }
+    None
+}
+
+/// 非 Windows 平台没有 bash 探测需求（脚本本身就是 .sh，直接 setsid 起）。
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
+pub fn find_bash() -> Option<String> {
+    None
+}
+
+/// 读取脚本的元数据注释行值（`@name` / `@note` 等）。
+pub fn read_meta(path: &std::path::Path, key: &str) -> Option<String> {
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let mut rest = line.trim();
+        for pre in ["#", "rem ", "REM ", "Rem ", "::"] {
+            if let Some(r) = rest.strip_prefix(pre) {
+                rest = r.trim_start();
+            }
+        }
+        if let Some(v) = rest.strip_prefix(key) {
+            if v.is_empty() || v.starts_with(char::is_whitespace) || v.starts_with(':') {
+                let v = v.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 写入或替换脚本的元数据注释行（`@name` / `@note` 等）。
+/// .bat 用 `rem @key value` 前缀，其他用 `# @key value`；没有该行时插在文件开头（跳过 shebang / @echo off）。
+pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Result<()> {
+    let content = std::fs::read_to_string(path)?;
+    let is_bat = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("bat"))
+        .unwrap_or(false);
+    let prefix = if is_bat { "rem" } else { "#" };
+    let clean: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    let new_line = format!("{} {} {}", prefix, key, clean.trim());
+
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let mut replaced = false;
+    for line in lines.iter_mut() {
+        let mut rest = line.trim();
+        for pre in ["#", "rem ", "REM ", "Rem ", "::"] {
+            if let Some(r) = rest.strip_prefix(pre) {
+                rest = r.trim_start();
+            }
+        }
+        if rest.starts_with(key) {
+            *line = new_line.clone();
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        let mut at = 0usize;
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            if t.starts_with("#!") || t.eq_ignore_ascii_case("@echo off") {
+                at = i + 1;
+            } else if t.is_empty() {
+                continue;
+            } else {
+                break;
+            }
+        }
+        lines.insert(at, new_line);
+    }
+    // 保持原文件的换行风格：Windows 的 .bat 写成纯 LF 会被 cmd 按块撕行
+    let sep = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    std::fs::write(path, lines.join(sep) + sep)
+}
+
+/// 修改脚本端口：改写 PORT= 变量和 @port 元数据。
+pub fn update_port(content: &str, new_port: &str) -> String {
+    use regex::Regex;
+    let mut out = content.to_string();
+
+    // 1. 改 @port 元数据
+    let meta = Regex::new(r"(?m)^# @port \d+\s*$").unwrap();
+    if meta.is_match(&out) {
+        out = meta.replace(&out, format!("# @port {}", new_port)).to_string();
+    } else {
+        // 没有 @port 元数据就在文件开头加（简单起见跳过，靠 PORT= 变量）
+    }
+
+    // 2. 改 PORT= 变量（.sh: PORT=8092 / .bat: set "PORT=8292"）
+    let sh = Regex::new(r"(?m)^PORT=\d+\s*$").unwrap();
+    if sh.is_match(&out) {
+        out = sh.replace(&out, format!("PORT={}", new_port)).to_string();
+    }
+    let bat = Regex::new(r#"(?m)^(set\s+")?PORT=\d+(")?\s*$"#).unwrap();
+    if bat.is_match(&out) {
+        out = bat.replace(&out, format!("PORT={}", new_port)).to_string();
+    }
+
+    out
+}
+
+/// 从脚本内容提取模型文件的完整路径（展开 $HOME）。
+pub fn extract_model_path(content: &str) -> Option<String> {
+    let v = extract_var(content, "MODEL")?;
+    // 展开 $HOME / %USERPROFILE%
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let v = v.replace("$HOME", &home).replace("${HOME}", &home);
+    if !v.is_empty() {
+        return Some(v);
+    }
+    None
+}
+
+/// 自动识别根目录：从给定根目录找含目标可执行文件的目录。
+/// 规则：先看根目录本身，再看 bin/ 子目录，再递归查找（最多 2 层）。
+/// 返回找到的目录（含可执行文件），找不到返回原根目录。
+pub fn find_exec_dir(root: &str, exe: &str) -> String {
+    use std::path::Path;
+    let root_path = Path::new(root);
+    if !root_path.is_dir() {
+        return root.to_string();
+    }
+
+    // 1. 根目录本身
+    if root_path.join(exe).exists() {
+        return root.to_string();
+    }
+
+    // 2. 递归查找（最多 2 层深），优先 bin/ 目录
+    let mut found_bin: Option<std::path::PathBuf> = None;
+    let mut found_other: Option<std::path::PathBuf> = None;
+    let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root_path.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 2 {
+            continue;
+        }
+        let ok = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in ok.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if p.join(exe).exists() {
+                let is_bin = p.file_name().map(|n| n == "bin").unwrap_or(false);
+                if is_bin && found_bin.is_none() {
+                    found_bin = Some(p.clone());
+                } else if found_other.is_none() {
+                    found_other = Some(p.clone());
+                }
+            }
+            stack.push((p, depth + 1));
+        }
+    }
+
+    if let Some(p) = found_bin {
+        return p.display().to_string();
+    }
+    if let Some(p) = found_other {
+        return p.display().to_string();
+    }
+
+    // 找不到就返回原根目录（用户自己判断）
+    root.to_string()
+}
+
+/// 平台当前的可执行文件后缀。
+fn exe_suffix() -> &'static str {
+    if is_windows() {
+        ".exe"
+    } else {
+        ""
+    }
+}
+
+/// 找 llama.cpp 目录（自动识别 bin，含 llama-server）。
+pub fn resolve_llama_dir(root: &str) -> String {
+    find_exec_dir(root, &format!("llama-server{}", exe_suffix()))
+}
+
+/// 找 sd.cpp 目录（含 sd-server）。
+pub fn resolve_sd_dir(root: &str) -> String {
+    find_exec_dir(root, &format!("sd-server{}", exe_suffix()))
+}
+
+/// 获取 llama.cpp 版本号：运行 llama-server --version 并解析。
+/// 返回版本字符串（如 "1.0.0-dev (build 1, commit b1b770d)"），找不到返回空。
+/// llama.cpp 的「当前版本」指针：`current.txt` 里写构建目录名（如 llama-b12833-windows-cuda135-x64）。
+/// 升级 llama.cpp 只需改这一个文件，启动器不用重新配置。
+pub fn llama_current_pointer() -> Option<String> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            roots.push(d.to_path_buf());
+        }
+    }
+    roots.push(std::path::PathBuf::from(r"D:\llama"));
+    roots.push(std::path::PathBuf::from(r"C:\llama"));
+    for root in roots {
+        let ptr = root.join("current.txt");
+        let Ok(text) = std::fs::read_to_string(&ptr) else {
+            continue;
+        };
+        let name = text.trim().trim_matches('"');
+        if name.is_empty() {
+            continue;
+        }
+        let dir = root.join(name);
+        if dir.exists() {
+            return Some(dir.display().to_string());
+        }
+    }
+    None
+}
+
+/// 实际使用的 llama.cpp 目录：配置里填了就用手填的，留空则跟随 `current.txt`。
+pub fn llama_dir_resolved(configured: &str) -> String {
+    let c = configured.trim();
+    if !c.is_empty() {
+        return c.to_string();
+    }
+    llama_current_pointer().unwrap_or_default()
+}
+
+/// 把「版本路径」写成脚本可以 `call` 的单一来源文件。
+///
+/// 动机：llama.cpp 每升级一次，几十个脚本里写死的 `set "LLAMA_DIR=D:\llama\llama-bxxxxx-..."`
+/// 就全部过期，挨个改不现实。改成脚本统一 `call "%~dp0..\llama-path.bat"` 之后，
+/// 升级只要改 scripts\llama-path.bat 里那一行。
+///
+/// strata-path.bat **不在这里生成**：strata 的安装位置由主人自己维护，程序不覆盖它。
+pub fn write_path_env_files(paths: &LaunchPaths) -> std::io::Result<()> {
+    let dir = scripts_dir();
+    std::fs::create_dir_all(&dir)?;
+    let llama = llama_dir_resolved(&paths.llama);
+    let items = [
+        ("llama-path.bat", "LLAMA_DIR", llama),
+        ("comfy-path.bat", "WORK_DIR", paths.comfy.clone()),
+        ("sd-path.bat", "SD_DIR", paths.sd.clone()),
+    ];
+    for (name, var, val) in items {
+        let mut body = String::with_capacity(200);
+        body.push_str("@echo off\r\n");
+        body.push_str(&format!(
+            "rem 全启动器 {var} 的唯一来源：升级／搬家只改这一行，所有脚本自动跟随\r\n"
+        ));
+        body.push_str(&format!("set \"{var}={val}\"\r\n"));
+        std::fs::write(dir.join(name), body)?;
+    }
+
+    // Strata 特殊：路径是「安装根目录」，脚本要用 STRATA_ROOT + STRATA 两个变量；
+    // 设置页选过目录就自动重写，没选（空）则保留主人手写的那份，不覆盖。
+    //
+    // 注意：设置页的文件夹选择器很容易选到 `<Strata>\control`（bin 就在它下面），
+    // 以前直接把它当根写进 STRATA_ROOT，脚本展开成
+    // `<Strata>\control\control\bin\strata.cmd`，cmd 找不到文件、退出码 0，
+    // 界面上就表现为「启动后立刻退出（退出码 0）」。这里两种层级都认。
+    if !paths.strata.trim().is_empty() {
+        let raw = paths.strata.trim();
+        let direct = std::path::Path::new(raw)
+            .join("control")
+            .join("bin")
+            .join("strata.cmd");
+        let as_control = std::path::Path::new(raw).join("bin").join("strata.cmd");
+        // 不像安装根、也不像 control 目录（路径敲错/还没装）时不覆盖，免得越写越坏
+        if !direct.is_file() && !as_control.is_file() {
+            return Ok(());
+        }
+        let root = if !direct.is_file() && as_control.is_file() {
+            std::path::Path::new(raw)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| raw.to_string())
+        } else {
+            raw.to_string()
+        };
+        let cmd = std::path::Path::new(&root)
+            .join("control")
+            .join("bin")
+            .join("strata.cmd");
+        let mut body = String::with_capacity(320);
+        body.push_str("@echo off\r\n");
+        body.push_str("rem 全启动器 STRATA_ROOT / STRATA 的唯一来源：设置页选 Strata 目录后自动重写\r\n");
+        body.push_str(&format!("set \"STRATA_ROOT={root}\"\r\n"));
+        body.push_str(&format!("set \"STRATA={}\"\r\n", cmd.display()));
+        std::fs::write(dir.join("strata-path.bat"), body)?;
+    }
+    Ok(())
+}
+
+pub fn llama_version(llama_dir: &str) -> String {
+    let server = std::path::Path::new(llama_dir).join(format!("llama-server{}", exe_suffix()));
+    if !server.exists() {
+        return String::new();
+    }
+    let out = crate::proc::hidden(&server).arg("--version").output();
+    match out {
+        Ok(o) => {
+            // llama-server 把 --version 打到 stderr（stdout 是空的），两边都要读
+            let mut text = String::from_utf8_lossy(&o.stdout).to_string();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            parse_llama_version(&text)
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// 从 llama-server --version 输出解析版本号。
+/// 格式：`version: 1.0.0-dev (build 1, commit b1b770d)`
+fn parse_llama_version(out: &str) -> String {
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("version:") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                return v.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 检测模型是否支持视觉：检查同目录是否有 mmproj 文件。
+/// 返回找到的 mmproj 路径（None = 不支持视觉）。
+pub fn find_mmproj(model_path: &str) -> Option<String> {
+    let model = std::path::Path::new(model_path);
+    let dir = model.parent()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for e in entries.flatten() {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
+        if name.ends_with(".gguf") && name.contains("mmproj") {
+            return Some(p.display().to_string());
+        }
+    }
+    None
+}
+
+/// 从 strata 脚本内容里解析 `--model XXX`（`strata tune auto` 的 target）。
+///
+/// 只认命令意义上的行（跳过 `rem` / `#` / `::` 注释），支持 `--model x` 与
+/// `--model=x` 两种写法；取不到返回空串，调用方据此禁用调参按钮。
+pub fn strata_model_of(content: &str) -> String {
+    for raw in content.lines() {
+        let t = raw.trim();
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with("::")
+            || t.to_lowercase().starts_with("rem ")
+            || t == "rem"
+        {
+            continue;
+        }
+        if let Some(pos) = t.find("--model") {
+            let mut rest = &t[pos + "--model".len()..];
+            rest = rest.trim_start();
+            if let Some(r) = rest.strip_prefix('=') {
+                rest = r.trim_start();
+            }
+            let v: String = rest
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                .collect();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    String::new()
+}
+
+/// 同步跑一次 strata CLI，返回 stdout+stderr 合并文本。
+///
+/// 只用于 `--plan` / `presets list` 这类几秒钟就返回的命令；真正跑调参用
+/// 后台线程（它会跑二十分钟）。
+pub fn run_strata_cli(bin: &str, args: &[&str]) -> String {
+    let bin = bin.trim();
+    if bin.is_empty() {
+        return String::new();
+    }
+    let mut cmd = if bin.ends_with(".cmd") || bin.ends_with(".bat") {
+        let mut c = crate::proc::hidden("cmd");
+        c.arg("/c").arg(bin);
+        c
+    } else {
+        crate::proc::hidden(bin)
+    };
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    match cmd.output() {
+        Ok(o) => {
+            let mut t = String::from_utf8_lossy(&o.stdout).to_string();
+            let e = String::from_utf8_lossy(&o.stderr);
+            if !e.trim().is_empty() {
+                if !t.trim().is_empty() {
+                    t.push('\n');
+                }
+                t.push_str(&e);
+            }
+            t
+        }
+        Err(e) => format!("执行失败：{}", e),
+    }
+}
+

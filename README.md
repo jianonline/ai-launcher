@@ -42,9 +42,12 @@ ai-launcher/
 ├── models.json            ← model library (generated at runtime, not committed)
 ├── config.json            ← llama / sd / ComfyUI / Strata paths (runtime, not committed)
 ├── src/
-│   ├── main.rs            UI
-│   ├── script.rs          script scanning / parsing / start-stop (platform aware)
+│   ├── main.rs            entry point, App state, and background probes
+│   ├── ui/                UI submodules (panels / tune / logs / settings / library / helpers)
+│   ├── script/            script & engine logic (mod / launch / process / metrics / comfy / tune / tests)
 │   ├── model_store.rs     model library
+│   ├── engine.rs          engine update and installer
+│   ├── wrap.rs            built-in --wrap log speed wrapper
 │   ├── system.rs          system status and version probing (nvidia-smi / sysfs / COM)
 │   ├── config.rs          engine path config
 │   ├── i18n.rs            zh/en strings and locale detection

@@ -1,0 +1,973 @@
+//! 调参标签页：ComfyUI / 模型库 / Strata / llama.cpp。
+
+use crate::*;
+
+impl App {
+    /// 调参页：win11 式表单（开关 + 输入框），默认加载脚本原值，改动标黄。
+    /// 返回 Some(脚本) 表示用户点了「一键优化」。
+
+    /// ComfyUI / SD 的调参页。这些参数由脚本启动时追加到 main.py 启动行，
+    /// 原脚本不动（生成 scripts/.lan 下的副本），所以随时能改回来。
+    pub(crate) fn comfy_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<String> {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.comfy_tab_inner(ui, s))
+            .inner
+    }
+
+    fn comfy_tab_inner(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<String> {
+        if self.comfy_num.as_deref() != Some(s.num.as_str()) {
+            self.comfy_num = Some(s.num.clone());
+            let cur = script::read_meta(&s.path, "@comfy_args").unwrap_or_default();
+            self.comfy_edit = script::ComfyParams::from_args(&cur);
+        }
+        let p = self.comfy_edit.clone();
+
+        ui.label(
+            egui::RichText::new(
+                "ComfyUI 自己的启动优化参数（切到 --help 里实际存在的那些）。\
+                 留「默认」= 不加参数；保存后下次启动生效，原脚本不会被改动。",
+            )
+            .weak(),
+        );
+        ui.add_space(6.0);
+
+        egui::Grid::new("comfy_grid")
+            .num_columns(2)
+            .spacing([12.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(i18n::t("显存模式"));
+                egui::ComboBox::from_id_salt("cvram")
+                    .selected_text(if p.vram.is_empty() { "默认（自动）" } else { p.vram.as_str() })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.vram, String::new(), "默认（自动）");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "highvram".into(), "--highvram 全进显存");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "lowvram".into(), "--lowvram 省显存");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "novram".into(), "--novram 几乎全放内存");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "gpu-only".into(), "--gpu-only 只留 GPU");
+                        ui.selectable_value(&mut self.comfy_edit.vram, "cpu".into(), "--cpu 纯 CPU");
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("预留显存(G)"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.comfy_edit.reserve)
+                        .hint_text("空=默认，例如 1.5")
+                        .desired_width(120.0),
+                );
+                ui.end_row();
+
+                ui.label("Attention");
+                egui::ComboBox::from_id_salt("cattn")
+                    .selected_text(if p.attention.is_empty() { "默认" } else { p.attention.as_str() })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.attention, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "pytorch".into(), "--use-pytorch-cross-attention");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "sage".into(), "--use-sage-attention（快）");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "flash".into(), "--use-flash-attention");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "split".into(), "--use-split-cross-attention");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "quad".into(), "--use-quad-cross-attention");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "ck".into(), "--use-ck-attention");
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("内存缓存"));
+                egui::ComboBox::from_id_salt("ccache")
+                    .selected_text(match p.cache.as_str() {
+                        "ram" => "--cache-ram",
+                        "none" => "--cache-none",
+                        "high" => "--high-ram",
+                        "classic" => "--cache-classic",
+                        _ => "默认",
+                    })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.cache, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.cache, "ram".into(), "--cache-ram");
+                        ui.selectable_value(&mut self.comfy_edit.cache, "high".into(), "--high-ram");
+                        ui.selectable_value(&mut self.comfy_edit.cache, "none".into(), "--cache-none（最省内存）");
+                        ui.selectable_value(&mut self.comfy_edit.cache, "classic".into(), "--cache-classic");
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("VAE 精度"));
+                egui::ComboBox::from_id_salt("cvae")
+                    .selected_text(if p.vae.is_empty() { "默认" } else { p.vae.as_str() })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.vae, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.vae, "fp16".into(), "--fp16-vae（省显存）");
+                        ui.selectable_value(&mut self.comfy_edit.vae, "bf16".into(), "--bf16-vae");
+                        ui.selectable_value(&mut self.comfy_edit.vae, "fp32".into(), "--fp32-vae（质量优先）");
+                        ui.selectable_value(&mut self.comfy_edit.vae, "cpu".into(), "--cpu-vae");
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("采样预览"));
+                egui::ComboBox::from_id_salt("cprev")
+                    .selected_text(if p.preview.is_empty() { "默认" } else { p.preview.as_str() })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.preview, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.preview, "none".into(), "--preview-method none");
+                        ui.selectable_value(&mut self.comfy_edit.preview, "auto".into(), "--preview-method auto");
+                        ui.selectable_value(&mut self.comfy_edit.preview, "latent2rgb".into(), "--preview-method latent2rgb");
+                        ui.selectable_value(&mut self.comfy_edit.preview, "taesd".into(), "--preview-method taesd");
+                    });
+                ui.end_row();
+
+                ui.label("CUDA malloc");
+                egui::ComboBox::from_id_salt("cmalloc")
+                    .selected_text(match p.cuda_malloc.as_str() {
+                        "on" => "--cuda-malloc",
+                        "off" => "--disable-cuda-malloc",
+                        _ => "默认",
+                    })
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.comfy_edit.cuda_malloc, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.cuda_malloc, "on".into(), "--cuda-malloc");
+                        ui.selectable_value(&mut self.comfy_edit.cuda_malloc, "off".into(), "--disable-cuda-malloc");
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("其他开关"));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.comfy_edit.fast, "--fast");
+                    ui.checkbox(&mut self.comfy_edit.no_smart_memory, "--disable-smart-memory");
+                    ui.checkbox(&mut self.comfy_edit.async_offload, "--async-offload");
+                    ui.checkbox(&mut self.comfy_edit.no_auto_launch, "--disable-auto-launch");
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("额外参数"));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.comfy_edit.extra)
+                        .hint_text("原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend")
+                        .desired_width(430.0),
+                );
+                ui.end_row();
+            });
+
+        let args = self.comfy_edit.to_args();
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(i18n::t("将要追加到启动行：")).weak());
+        ui.label(
+            egui::RichText::new(if args.is_empty() { "（无参数，按原脚本启动）".to_string() } else { args.clone() })
+                .monospace()
+                .color(egui::Color32::from_rgb(80, 160, 220)),
+        );
+        ui.add_space(8.0);
+        let mut out: Option<String> = None;
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("保存参数")).clicked() {
+                out = Some(args.clone());
+            }
+            if ui.button(i18n::t("清空")).clicked() {
+                self.comfy_edit = script::ComfyParams::default();
+                out = Some(String::new());
+            }
+            ui.label(egui::RichText::new(i18n::t("保存后需要重新启动该脚本才生效")).weak());
+        });
+
+        // ---- 工作流：选中一个就生成独立启动项 ----
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("工作流")).strong());
+        ui.label(
+            egui::RichText::new(
+                "选一个工作流生成独立条目：启动它就是启动 ComfyUI，并在浏览器里直接打开这个工作流。",
+            )
+            .weak()
+            .size(11.0),
+        );
+        let root = self.config.comfy_path.clone();
+        if self.comfy_wf_root != root {
+            self.comfy_wf_root = root.clone();
+            self.comfy_wf = script::list_comfy_workflows(&root);
+            self.comfy_wf_sel = 0;
+        }
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("扫描工作流")).clicked() {
+                self.comfy_wf = script::list_comfy_workflows(&self.config.comfy_path);
+                self.comfy_wf_sel = 0;
+            }
+            let cur = self
+                .comfy_wf
+                .get(self.comfy_wf_sel)
+                .map(|w| w.name.clone())
+                .unwrap_or_else(|| {
+                    if self.config.comfy_path.trim().is_empty() {
+                        "（先在设置里填 ComfyUI 目录）".to_string()
+                    } else {
+                        "（没扫到工作流）".to_string()
+                    }
+                });
+            egui::ComboBox::from_id_salt("comfy_wf_sel")
+                .selected_text(cur)
+                .width(380.0)
+                .show_ui(ui, |ui| {
+                    let n = self.comfy_wf.len();
+                    for i in 0..n {
+                        let name = self.comfy_wf[i].name.clone();
+                        ui.selectable_value(&mut self.comfy_wf_sel, i, name);
+                    }
+                });
+            let picked = self.comfy_wf.get(self.comfy_wf_sel).cloned();
+            let can = picked.is_some();
+            if ui
+                .add_enabled(can, egui::Button::new(i18n::t("生成为启动项")))
+                .clicked()
+            {
+                if let Some(w) = picked {
+                    match script::make_workflow_script(s, &w.file, &w.name, &self.scripts) {
+                        Ok(path) => {
+                            let fname = path
+                                .file_name()
+                                .and_then(|x| x.to_str())
+                                .unwrap_or("")
+                                .to_string();
+                            self.message = crate::tf!("已生成启动项：{}（启动后自动打开该工作流）", fname);
+                            self.refresh();
+                        }
+                        Err(e) => self.message = crate::tf!("生成失败：{}", e),
+                    }
+                }
+            }
+        });
+        if !self.comfy_wf.is_empty() {
+            ui.label(
+                egui::RichText::new(crate::tf!("共扫到 {} 个工作流", self.comfy_wf.len()))
+                    .weak()
+                    .size(11.0),
+            );
+        }
+        out
+    }
+
+    /// Strata 调参页。
+    ///
+    /// 包的是 strata 自带的 `strata tune auto <模型>`：它自己测量本机、
+    /// 逐轮试单参数改动、只保留超过噪声的收益，最后存成 preset，之后每次
+    /// 启动自动应用。quick 约 20 分钟，thorough 最多 2 小时。
+    /// 模型库条目的调参页：按引擎切换可用参数。
+    ///
+    /// llama.cpp 那边参数多（ctx/ngl/fa/threads/batch/parallel + 额外参数），还有自动调优；
+    /// Strata 那边这几项它自己都不管，只认 context / kv / parallel，调参也只能靠启动时附带。
+    pub(crate) fn model_tune_tab(&mut self, ui: &mut egui::Ui, m: &model_store::LlamaModel) {
+        let eng = script::resolve_engine(m);
+        ui.label(
+            egui::RichText::new(crate::tf!("{} · 调参", m.name))
+                .size(17.0)
+                .strong(),
+        );
+        let eng_label = if eng == "strata" { "Strata" } else { "llama.cpp" };
+        ui.label(
+            egui::RichText::new(crate::tf!("当前引擎：{}", eng_label))
+                .weak()
+                .size(12.0),
+        );
+        ui.add_space(10.0);
+
+        if eng == "strata" {
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "Strata 自己分配显存、自己量化 KV，所以没有 ngl / fa / 批大小这些可调项。",
+                ))
+                .weak()
+                .size(12.0),
+            );
+            ui.add_space(8.0);
+
+            let mut ctx = m.params.ctx.clone();
+            let mut kv = m.params.kv.clone();
+            let mut parallel = m.params.parallel.clone();
+            let mut tune = m.params.tune.clone();
+            let mut dirty = false;
+
+            // 上下文
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("上下文")).weak());
+                for v in ["32k", "64k", "128k", "256k"] {
+                    let sel = ctx.trim().eq_ignore_ascii_case(v);
+                    if theme::pill(ui, v, sel).clicked() {
+                        ctx = v.to_string();
+                        dirty = true;
+                    }
+                }
+                ui.add(egui::TextEdit::singleline(&mut ctx).desired_width(90.0).hint_text("262144"));
+                ui.label(egui::RichText::new(i18n::t("可填 128k 或数字")).weak().size(11.0));
+            });
+
+            // KV 类型
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("KV 类型")).weak());
+                let cur = if kv.trim().is_empty() { "int8".to_string() } else { kv.clone() };
+                for v in ["int8", "q4_0", "k8v4", "fp16"] {
+                    if theme::pill(ui, v, cur.eq_ignore_ascii_case(v)).clicked() {
+                        kv = v.to_string();
+                        dirty = true;
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new(i18n::t("int8 最省显存（默认）；fp16 精度最高但 KV 占一倍"))
+                    .weak()
+                    .size(11.0),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("并行")).weak());
+                ui.add(egui::TextEdit::singleline(&mut parallel).desired_width(70.0).hint_text("4"));
+                ui.label(egui::RichText::new(i18n::t("同时服务的请求数")).weak().size(11.0));
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(i18n::t("启动时调参")).weak());
+            ui.horizontal(|ui| {
+                let cur = if tune.trim().is_empty() { "skip".to_string() } else { tune.clone() };
+                for (v, label) in [
+                    ("skip", i18n::t("不调参（最快启动）")),
+                    ("quick", i18n::t("quick（首次启动约 20 分钟）")),
+                ] {
+                    if theme::pill(ui, label, cur == v).clicked() {
+                        tune = v.to_string();
+                        dirty = true;
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "Strata 没有独立调参命令，它是启动时顺手测的：选 quick 后第一次启动会测一轮并存成 preset，之后启动直接套用。",
+                ))
+                .weak()
+                .size(11.0),
+            );
+
+            ui.add_space(12.0);
+            if ui.button(i18n::t("保存参数")).clicked() || dirty {
+                if let Some(entry) =
+                    self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                {
+                    entry.params.ctx = ctx.clone();
+                    entry.params.kv = kv.clone();
+                    entry.params.parallel = parallel.clone();
+                    entry.params.tune = tune.clone();
+                }
+                let _ = self.model_store.save();
+                if !dirty {
+                    self.message = crate::tf!("已保存 {} 的 Strata 参数", m.name);
+                }
+            }
+        } else {
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "llama.cpp 的参数在「详情」页的启动参数里逐项改；这里可以重跑一遍自动调优。",
+                ))
+                .weak()
+                .size(12.0),
+            );
+            ui.add_space(8.0);
+            egui::Grid::new("model_tune_view")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    let p = &m.params;
+                    let rows = [
+                        (i18n::t("上下文 ctx"), p.ctx.clone()),
+                        ("ngl", p.ngl.clone()),
+                        ("fa", p.fa.clone()),
+                        (i18n::t("线程数"), p.threads.clone()),
+                        (i18n::t("批大小"), p.batch.clone()),
+                        (i18n::t("并行"), p.parallel.clone()),
+                    ];
+                    for (k, v) in rows {
+                        ui.label(egui::RichText::new(k).weak().size(12.0));
+                        ui.label(
+                            egui::RichText::new(if v.trim().is_empty() {
+                                i18n::t("（默认）").to_string()
+                            } else {
+                                v
+                            })
+                            .size(13.0)
+                            .strong(),
+                        );
+                        ui.end_row();
+                    }
+                });
+
+            ui.add_space(12.0);
+            let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+            if ui.button(i18n::t("重新自动调优")).clicked() {
+                if llama_dir.is_empty() {
+                    self.message = i18n::t("请先在设置里指定 llama.cpp 目录").to_string();
+                } else {
+                    self.message = crate::tf!("正在重新调优 {}（约 1~3 分钟）…", m.name);
+                    let llama = llama_dir.clone();
+                    let path = m.path.clone();
+                    let name = m.name.clone();
+                    let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
+                    let h2 = handle.clone();
+                    std::thread::spawn(move || {
+                        let res = script::auto_tune_model(&llama, &path);
+                        let mut g = h2.lock().unwrap();
+                        *g = res.map(|p| (name.clone(), p));
+                    });
+                    self.tune_result_handle = Some(handle);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn strata_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+        self.ensure_strata_probe(ui.ctx());
+        let content = s.read_content();
+        let model = script::strata_model_of(&content);
+        let bin = self
+            .strata_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+            .unwrap_or_default();
+        let busy = self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+
+        ui.label(
+            egui::RichText::new(i18n::t("Strata 自带调参：测量本机、逐轮试单参数、只保留超过噪声的收益，最后存成 preset，以后每次启动自动应用"))
+                .weak(),
+        );
+        ui.add_space(6.0);
+
+        if model.is_empty() {
+            ui.colored_label(
+                egui::Color32::from_rgb(210, 140, 50),
+                i18n::t("这个脚本里没找到 --model 参数，无法确定要调哪个模型"),
+            );
+            return;
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("调参对象："));
+            ui.label(egui::RichText::new(&model).strong());
+            ui.label(egui::RichText::new(crate::tf!("（引擎：{}）", if bin.is_empty() { i18n::t("未检测到") } else { bin.as_str() })).weak());
+        });
+        ui.add_space(4.0);
+
+        // 启动参数：直接写回脚本，下次启动生效（自动调参之外的手动控制）
+        if self.strata_params_num.as_deref() != Some(s.num.as_str()) {
+            self.strata_params_num = Some(s.num.clone());
+            self.strata_params = Some(script::StrataTuneParams::from_content(&content));
+        }
+        let p = self.strata_params.get_or_insert_with(Default::default);
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(i18n::t("启动参数（保存后写回脚本，下次启动生效）")).strong());
+        ui.add_space(4.0);
+        let ctx_label = if p.context.is_empty() {
+            i18n::t("引擎默认").to_string()
+        } else {
+            p.context.clone()
+        };
+        let par_label = if p.parallel.is_empty() {
+            i18n::t("自动（引擎决定）").to_string()
+        } else {
+            p.parallel.clone()
+        };
+        let kv_label = if p.kv.is_empty() {
+            i18n::t("引擎默认").to_string()
+        } else {
+            p.kv.clone()
+        };
+        let draft_label = match p.drafting.as_str() {
+            "auto" => i18n::t("自动（MTP/DFlash2）"),
+            "dflash2" => i18n::t("DFlash2"),
+            "mtp" => i18n::t("MTP"),
+            "off" => i18n::t("关闭"),
+            _ => i18n::t("引擎默认"),
+        }
+        .to_string();
+        egui::Grid::new("strata_launch_params")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(i18n::t("上下文"));
+                egui::ComboBox::from_id_salt("st_ctx")
+                    .selected_text(ctx_label)
+                    .show_ui(ui, |ui| {
+                        for v in ["8k", "16k", "32k", "64k", "128k", "256k", "512k"] {
+                            ui.selectable_value(&mut p.context, v.to_string(), v);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("并行槽"));
+                egui::ComboBox::from_id_salt("st_parallel")
+                    .selected_text(par_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut p.parallel, String::new(), i18n::t("自动（引擎决定）"));
+                        for n in 1..=16u32 {
+                            let v = n.to_string();
+                            ui.selectable_value(&mut p.parallel, v.clone(), v);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("KV 缓存"));
+                egui::ComboBox::from_id_salt("st_kv")
+                    .selected_text(kv_label)
+                    .show_ui(ui, |ui| {
+                        for v in ["int8", "q4_0", "k8v4", "fp16"] {
+                            ui.selectable_value(&mut p.kv, v.to_string(), v);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("预测草稿"));
+                egui::ComboBox::from_id_salt("st_draft")
+                    .selected_text(draft_label)
+                    .show_ui(ui, |ui| {
+                        for (v, l) in [
+                            ("auto", i18n::t("自动（MTP/DFlash2）")),
+                            ("dflash2", i18n::t("DFlash2")),
+                            ("mtp", i18n::t("MTP")),
+                            ("off", i18n::t("关闭")),
+                        ] {
+                            ui.selectable_value(&mut p.drafting, v.to_string(), l);
+                        }
+                    });
+                ui.end_row();
+            });
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("保存启动参数")).clicked() {
+                let fresh = script::apply_strata_tune(&s.read_content(), p);
+                match s.write_content(&fresh) {
+                    Ok(_) => {
+                        self.message = crate::tf!("已保存 {} 号启动参数，下次启动生效", s.num);
+                        self.strata_params_num = None;
+                    }
+                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
+                }
+            }
+            if ui.button(i18n::t("还原")).clicked() {
+                self.strata_params_num = None;
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("上下文 8K→512K；20G 卡 64K 上下文建议并行 2"))
+                    .weak()
+                    .size(12.0),
+            );
+        });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        egui::Grid::new("strata_tune_grid")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(i18n::t("模式"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("quick", i18n::t("quick（约 20 分钟）")),
+                        ("thorough", i18n::t("thorough（最多 2 小时，更准）")),
+                    ] {
+                        if theme::pill(ui, l, self.strata_mode == v).clicked() {
+                            self.strata_mode = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("目标"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("speed", i18n::t("最快")),
+                        ("room", i18n::t("多留显存")),
+                        ("room:2048", i18n::t("留 2G 显存")),
+                    ] {
+                        if theme::pill(ui, l, self.strata_goal == v).clicked() {
+                            self.strata_goal = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("用途"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("chat", i18n::t("聊天")),
+                        ("coding", i18n::t("写代码（也算长提示词速度）")),
+                    ] {
+                        if theme::pill(ui, l, self.strata_use == v).clicked() {
+                            self.strata_use = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("视觉"));
+                ui.horizontal(|ui| {
+                    let cur = script::read_meta(&s.path, "@vision").unwrap_or_default();
+                    for (v, l) in [
+                        ("auto", i18n::t("自动（推荐）")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭")),
+                    ] {
+                        let selected = if v == "auto" {
+                            cur.trim().is_empty() || cur.trim() == "auto"
+                        } else {
+                            cur.trim() == v
+                        };
+                        if theme::pill(ui, l, selected).clicked() {
+                            let _ = script::set_meta(
+                                &s.path,
+                                "@vision",
+                                if v == "auto" { "" } else { v },
+                            );
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("API Key"));
+                ui.horizontal(|ui| {
+                    let mut k = script::read_meta(&s.path, "@api_key").unwrap_or_default();
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut k)
+                            .desired_width(280.0)
+                            .hint_text(i18n::t("留空 = strata 自动生成")),
+                    );
+                    if r.lost_focus() || r.changed() {
+                        let _ = script::set_meta(&s.path, "@api_key", k.trim());
+                    }
+                    ui.label(
+                        egui::RichText::new(i18n::t("固定 key：填了就用它启动，留空则随机"))
+                            .weak()
+                            .size(11.0),
+                    );
+                });
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy && !bin.is_empty(), egui::Button::new(i18n::t("查看调参计划")))
+                .clicked()
+            {
+                let out = script::run_strata_cli(
+                    &bin,
+                    &["tune", "auto", &model, "--plan"],
+                );
+                self.strata_plan = Some(if out.trim().is_empty() {
+                    i18n::t("没有输出（引擎可能不支持调参）").to_string()
+                } else {
+                    out
+                });
+                self.message = i18n::t("已生成调参计划").to_string();
+            }
+            if ui
+                .add_enabled(
+                    !busy && !bin.is_empty(),
+                    egui::Button::new(i18n::t("开始自动调参")),
+                )
+                .clicked()
+            {
+                if script::port_listening(&s.port) {
+                    self.message = crate::tf!(
+                        "端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉",
+                        s.port
+                    );
+                } else if self.strata_tune_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.message = i18n::t("已有调参任务在跑").to_string();
+                } else {
+                    if let Ok(mut g) = self.strata_tune_out.lock() {
+                        g.clear();
+                    }
+                    if let Ok(mut g) = self.strata_tune_done.lock() {
+                        *g = None;
+                    }
+                    let args: Vec<String> = vec![
+                        "tune".into(),
+                        "auto".into(),
+                        model.clone(),
+                        "--mode".into(),
+                        self.strata_mode.clone(),
+                        "--goal".into(),
+                        self.strata_goal.clone(),
+                        "--use".into(),
+                        self.strata_use.clone(),
+                        "--output".into(),
+                        "human".into(),
+                    ];
+                    let out = self.strata_tune_out.clone();
+                    let done = self.strata_tune_done.clone();
+                    let busy_flag = self.strata_tune_busy.clone();
+                    let ctx = ui.ctx().clone();
+                    let bin2 = bin.clone();
+                    std::thread::spawn(move || {
+                        let started = std::time::Instant::now();
+                        let mut cmd = if bin2.ends_with(".cmd") || bin2.ends_with(".bat") {
+                            let mut c = crate::proc::hidden("cmd");
+                            c.arg("/c").arg(&bin2);
+                            c
+                        } else {
+                            crate::proc::hidden(&bin2)
+                        };
+                        cmd.args(&args)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped());
+                        let summary;
+                        match cmd.spawn() {
+                            Ok(mut child) => {
+                                if let Some(err) = child.stderr.take() {
+                                    let out2 = out.clone();
+                                    std::thread::spawn(move || Self::pump_output(err, out2));
+                                }
+                                if let Some(stdout) = child.stdout.take() {
+                                    Self::pump_output(stdout, out.clone());
+                                }
+                                let code = child.wait().map(|st| st.code().unwrap_or(-1)).unwrap_or(-1);
+                                summary = if code == 0 {
+                                    crate::tf!("调参完成，已保存 preset（用时 {} 分）", started.elapsed().as_secs() / 60)
+                                } else {
+                                    crate::tf!("调参失败（退出码 {}），看下面的输出", code)
+                                };
+                            }
+                            Err(e) => summary = crate::tf!("启动失败：{}", e),
+                        }
+                        if let Ok(mut g) = done.lock() {
+                            *g = Some(summary);
+                        }
+                        busy_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+                        ctx.request_repaint();
+                    });
+                    self.message = crate::tf!("已开始调参（{}），会跑一段时间", self.strata_mode.clone());
+                }
+            }
+            if busy {
+                ui.spinner();
+                ui.label(egui::RichText::new(i18n::t("调参中…")).weak());
+            }
+        });
+
+        if let Some(plan) = &self.strata_plan {
+            ui.add_space(8.0);
+            theme::section(ui, i18n::t("计划"));
+            egui::ScrollArea::vertical()
+                .id_salt("strata_plan")
+                .max_height(200.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(plan).monospace().size(12.0));
+                });
+        }
+
+        let out_text = self
+            .strata_tune_out
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let done = self
+            .strata_tune_done
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if !out_text.trim().is_empty() || done.is_some() {
+            ui.add_space(8.0);
+            theme::section(ui, i18n::t("调参输出"));
+            if let Some(d) = done {
+                let ok = !d.contains("失败");
+                ui.colored_label(
+                    if ok { egui::Color32::from_rgb(70, 200, 120) } else { egui::Color32::from_rgb(210, 140, 50) },
+                    d,
+                );
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("strata_out")
+                .max_height(220.0)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(&out_text).monospace().size(11.0));
+                });
+        }
+
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(i18n::t("调参期间会独占显卡并反复起停引擎，别同时开别的模型；结果存成 preset 后，下次启动会自动带上"))
+                .weak()
+                .size(11.0),
+        );
+    }
+
+    pub(crate) fn tune_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<ModelScript> {
+        // 切换脚本时重新加载该脚本的当前参数
+        if self.tune_num.as_deref() != Some(s.num.as_str()) {
+            self.tune_num = Some(s.num.clone());
+            let content = s.read_content();
+            self.tune_params = Some(TuneParams::from_content(&content));
+        }
+        let params = self.tune_params.as_mut().unwrap();
+
+        ui.label(egui::RichText::new(i18n::t("只填想改的项，留空 = 用脚本原值；改动会标黄")).weak());
+        ui.add_space(6.0);
+
+        // 当前脚本原值（用于对比标黄）
+        let origin = TuneParams::from_content(&s.read_content());
+
+        // 布局：每行 [标签 | 输入框 | 原值提示]
+        egui::Grid::new("tune_grid")
+            .num_columns(3)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                let mut fields: Vec<(&str, &mut String, &str, bool)> = Vec::new();
+                fields.push(("上下文 ctx", &mut params.ctx, &origin.ctx, true));
+                fields.push(("KV 缓存 kv", &mut params.kv, &origin.kv, false));
+                fields.push(("GPU 层数 ngl", &mut params.ngl, &origin.ngl, false));
+                fields.push(("线程 threads", &mut params.threads, &origin.threads, false));
+                fields.push(("批大小 batch", &mut params.batch, &origin.batch, false));
+                fields.push(("并行槽 parallel", &mut params.parallel, &origin.parallel, false));
+
+                for (label, val, origin_val, _is_num) in fields {
+                    ui.label(label);
+                    // 判断是否改动（标黄）
+                    let changed = !val.is_empty() && val != origin_val;
+                    let text_color = if changed {
+                        egui::Color32::from_rgb(230, 180, 60)
+                    } else {
+                        egui::Color32::WHITE
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(val)
+                            .hint_text("留空=原值")
+                            .text_color(text_color)
+                            .desired_width(120.0),
+                    );
+                    ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin_val.is_empty() { "无" } else { origin_val })).weak());
+                    ui.end_row();
+                }
+
+                // FA 开关
+                ui.label("FlashAttn fa");
+                let mut fa_on = params.fa == "on" || params.fa == "1";
+                let fa_changed = !params.fa.is_empty() && params.fa != origin.fa;
+                let resp = ui.checkbox(&mut fa_on, if fa_changed { "开（已改）" } else { "开" });
+                if resp.changed() {
+                    params.fa = if fa_on { "on".to_string() } else { "off".to_string() };
+                }
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.fa.is_empty() { "无" } else { &origin.fa })).weak());
+                ui.end_row();
+
+                // think 开关
+                ui.label(i18n::t("思考 think"));
+                let mut think_on = params.think == "on" || params.think == "1";
+                let think_changed = !params.think.is_empty() && params.think != origin.think;
+                let resp = ui.checkbox(&mut think_on, if think_changed { "开（已改）" } else { "开" });
+                if resp.changed() {
+                    params.think = if think_on { "on".to_string() } else { "off".to_string() };
+                }
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.think.is_empty() { "无" } else { &origin.think })).weak());
+                ui.end_row();
+
+                // vision 开关
+                ui.label(i18n::t("视觉 vision"));
+                let mut vision_on = params.vision == "on";
+                let vision_changed = !params.vision.is_empty() && params.vision != origin.vision;
+                let resp = ui.checkbox(&mut vision_on, if vision_changed { "开（已改）" } else { "开" });
+                if resp.changed() {
+                    params.vision = if vision_on { "on".to_string() } else { "off".to_string() };
+                }
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.vision.is_empty() { "无" } else { &origin.vision })).weak());
+                ui.end_row();
+            });
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("保存并应用")).clicked() {
+                let content = s.read_content();
+                let new_content = script::apply_tune(&content, params);
+                match s.write_content(&new_content) {
+                    Ok(_) => {
+                        self.message = crate::tf!("已保存 {} 号参数，下次启动生效", s.num);
+                        // 重置调参缓存
+                        self.tune_num = None;
+                    }
+                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
+                }
+            }
+            if ui.button(i18n::t("还原")).clicked() {
+                self.tune_num = None; // 触发重新加载原值
+            }
+        });
+        ui.label(egui::RichText::new(i18n::t("注意：vision/fa 等开关改动后，需重启模型才生效")).weak());
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("一键优化（实测基准）")).strong());
+        ui.label(egui::RichText::new(i18n::t("跑 llama-bench 对比 GPU/CPU、FlashAttn 开关的实测速度，选最优")).weak());
+        ui.add_space(4.0);
+
+        let mut do_bench = false;
+        // 一键优化按钮
+        if self.bench_running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(&self.bench_msg);
+            });
+        } else {
+            if ui.add_sized([160.0, 36.0], egui::Button::new(i18n::t("一键优化"))).clicked() {
+                do_bench = true;
+            }
+        }
+
+        // 结果展示
+        if let Some(results) = &self.bench_results {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(i18n::t("实测结果（按生成速度降序）")).weak());
+            let mut apply_best: Option<(i32, String)> = None;
+            for (i, r) in results.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let mark = if i == 0 { "🏆" } else { "  " };
+                    let color = if i == 0 {
+                        egui::Color32::from_rgb(80, 200, 120)
+                    } else {
+                        egui::Color32::WHITE
+                    };
+                    ui.label(egui::RichText::new(format!(
+                        "{} {} : {:.1} t/s", mark, r.label, r.tps
+                    )).color(color));
+                });
+            }
+            if !results.is_empty() {
+                let best = &results[0];
+                ui.horizontal(|ui| {
+                    if ui.button(crate::tf!("应用最优（{}）", best.label)).clicked() {
+                        apply_best = Some((best.ngl, best.fa.clone()));
+                    }
+                });
+            }
+            if let Some((ngl, fa)) = apply_best {
+                // 把最优 ngl/fa 写入调参表单，用户再点保存，或直接写脚本
+                params.ngl = ngl.to_string();
+                params.fa = fa.clone();
+                self.message = crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa);
+                self.bench_results = None;
+            }
+        }
+
+        if do_bench {
+            Some(s.clone())
+        } else {
+            None
+        }
+    }
+
+}

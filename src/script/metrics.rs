@@ -1,0 +1,727 @@
+//! 日志管理、用量统计（/metrics）与运行速度/Strata 状态采集。
+
+use super::*;
+
+/// 日志目录（脚本日志默认落在这里）。
+pub fn log_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    PathBuf::from(format!("{}{}ai-launcher", home, std::path::MAIN_SEPARATOR))
+}
+
+/// 清理 log_dir 下修改时间早于 days 天的 .log，返回删除个数。days=0 不清理。
+pub fn prune_logs(days: u32) -> usize {
+    if days == 0 {
+        return 0;
+    }
+    let dir = log_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(days as u64 * 86400))
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    let mut n = 0usize;
+    for en in entries.flatten() {
+        let p = en.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        if let Ok(md) = en.metadata() {
+            if md.is_file()
+                && md.modified().map(|m| m < cutoff).unwrap_or(false)
+                && std::fs::remove_file(&p).is_ok()
+            {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// 手动清空：删掉 log_dir 下全部 .log，返回删除个数。
+pub fn clear_logs() -> usize {
+    let dir = log_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for en in entries.flatten() {
+        let p = en.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        if en.metadata().map(|m| m.is_file()).unwrap_or(false) && std::fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 用量累计的落盘文件：`<日志目录>/usage.json`。
+/// 启动器重启后接着累计，只有手动「清空用量」才归零。
+fn usage_store_path() -> PathBuf {
+    log_dir().join("usage.json")
+}
+
+struct UsageState {
+    /// 每个端口上一次读到的原始 /metrics 值（用于算增量；模型重启时值会回落）
+    last: std::collections::HashMap<String, TokenUsage>,
+    /// 累计总量（持久化）
+    totals: TokenUsage,
+}
+
+static USAGE_STATE: std::sync::OnceLock<std::sync::Mutex<UsageState>> = std::sync::OnceLock::new();
+
+fn usage_state() -> &'static std::sync::Mutex<UsageState> {
+    USAGE_STATE.get_or_init(|| {
+        std::sync::Mutex::new(UsageState {
+            last: std::collections::HashMap::new(),
+            totals: load_usage_totals(),
+        })
+    })
+}
+
+fn load_usage_totals() -> TokenUsage {
+    let Ok(text) = std::fs::read_to_string(usage_store_path()) else {
+        return TokenUsage::default();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return TokenUsage::default();
+    };
+    let get = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    TokenUsage {
+        prompt: get("prompt"),
+        cached: get("cached"),
+        output: get("output"),
+        draft: get("draft"),
+        accepted: get("accepted"),
+    }
+}
+
+fn save_usage_totals(t: &TokenUsage) {
+    let path = usage_store_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let json = serde_json::json!({
+        "prompt": t.prompt,
+        "cached": t.cached,
+        "output": t.output,
+        "draft": t.draft,
+        "accepted": t.accepted,
+    });
+    if let Ok(s) = serde_json::to_string_pretty(&json) {
+        let _ = std::fs::write(&path, s);
+    }
+}
+
+/// 读某端口的 /metrics，把「相对上次的增量」累加进持久总量，返回累计总量。
+/// 端口没开返回 None（不做任何累加）。调用方应按秒级节流，不要每帧无节制调用。
+pub fn usage_tick(port: &str) -> Option<TokenUsage> {
+    let u = fetch_usage(port)?;
+    let mut st = usage_state().lock().ok()?;
+    let (dp, dc, dout, dd, da) = match st.last.get(port) {
+        // 模型进程重启：指标回落，这一段整个算新增
+        Some(p) if u.prompt < p.prompt || u.output < p.output => {
+            (u.prompt, u.cached, u.output, u.draft, u.accepted)
+        }
+        Some(p) => (
+            u.prompt.saturating_sub(p.prompt),
+            u.cached.saturating_sub(p.cached),
+            u.output.saturating_sub(p.output),
+            u.draft.saturating_sub(p.draft),
+            u.accepted.saturating_sub(p.accepted),
+        ),
+        // 第一次看到这个端口：从 0 开始记，这段也全算
+        None => (u.prompt, u.cached, u.output, u.draft, u.accepted),
+    };
+    st.totals.prompt = st.totals.prompt.saturating_add(dp);
+    st.totals.cached = st.totals.cached.saturating_add(dc);
+    st.totals.output = st.totals.output.saturating_add(dout);
+    st.totals.draft = st.totals.draft.saturating_add(dd);
+    st.totals.accepted = st.totals.accepted.saturating_add(da);
+    st.last.insert(port.to_string(), u);
+    Some(st.totals.clone())
+}
+
+/// 把内存里的累计用量写盘（停止模型 / 退出启动器时调用）。
+pub fn flush_usage() {
+    if let Ok(st) = usage_state().lock() {
+        save_usage_totals(&st.totals);
+    }
+}
+
+/// 清空累计用量（保留每端口基线，之后只累加新增部分）。
+pub fn clear_usage() {
+    if let Ok(mut st) = usage_state().lock() {
+        st.totals = TokenUsage::default();
+        save_usage_totals(&st.totals);
+    }
+}
+
+/// 从 llama-server 的 /metrics 读到的一次用量快照（该进程本次启动以来的累计）。
+#[derive(Clone, Default)]
+pub struct TokenUsage {
+    pub prompt: u64,
+    pub cached: u64,
+    pub output: u64,
+    pub draft: u64,
+    pub accepted: u64,
+}
+
+/// 读一个端口的 /metrics（Prometheus 文本），解析累计 token。
+/// 端口没开 / 未实现 metrics（HTTP 501）/ 解析失败时返回 None。
+pub fn fetch_usage(port: &str) -> Option<TokenUsage> {
+    let body = http_get(port, "/metrics")?;
+    let mut u = TokenUsage::default();
+    // 至少认出一条指标才算解析成功：空响应/HTML 错误页之类一律当失败
+    let mut hit = false;
+    for line in body.lines() {
+        let line = line.trim();
+        // 注释行（# HELP / # TYPE）和空行跳过
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let Some(name) = it.next() else { continue };
+        // 没有值（例如 chunked 的分块长度行）直接跳过
+        let Some(raw) = it.next() else { continue };
+        // 值可能带小数点（0、123.0），一律 f64 解析后取整；解析不了说明不是指标行
+        let Ok(v) = raw.parse::<f64>() else { continue };
+        let v = v as u64;
+        match name {
+            "llamacpp:prompt_tokens_total" => u.prompt = v,
+            "llamacpp:prompt_tokens_cached_total" => u.cached = v,
+            "llamacpp:tokens_predicted_total" => u.output = v,
+            "llamacpp:spec_decode_num_draft_tokens_total" => u.draft = v,
+            "llamacpp:spec_decode_num_accepted_tokens_total" => u.accepted = v,
+            // 其它指标（以及 chunked 编码残留的半截行）一律忽略
+            _ => continue,
+        }
+        hit = true;
+    }
+    if hit {
+        Some(u)
+    } else {
+        None
+    }
+}
+
+/// 对本机端口发一个极简 HTTP GET，只返回 200 响应体；连不上/非 200 一律 None。
+fn http_get(port: &str, path: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr = format!("127.0.0.1:{}", port);
+    let sock: SocketAddr = addr.parse().ok()?;
+    // 端口没开时本机可能丢包而不是回 RST，所以必须带超时，不能裸 connect
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_millis(500)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(800)))
+        .ok()?;
+    // 写也设个上限，避免对端不读时卡住调用线程
+    stream
+        .set_write_timeout(Some(Duration::from_millis(800)))
+        .ok()?;
+
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        path, port
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+
+    // 对端不一定按 Connection: close 收尾，读超时后 read_to_end 会返回 Err，
+    // 但已经读到的字节仍留在 buf 里，所以这里忽略错误、只看 buf。
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+
+    // 只认 200：501（未实现 metrics）等一律判失败
+    if !(text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")) {
+        return None;
+    }
+    // 头体分隔固定是 CRLFCRLF，取体；可能带 chunked 编码，交给上层按行过滤
+    let (_, body) = text.split_once("\r\n\r\n")?;
+    Some(body.to_string())
+}
+
+/// 操作记录文件（启动/停止/失败等消息的落盘版，按保留天数管理）。
+pub fn ops_log_path() -> PathBuf {
+    log_dir().join("ops.log")
+}
+
+/// 本地「YYYY-MM-DD HH:MM:SS」时间戳。
+pub fn now_stamp() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { GetLocalTime(&mut st) };
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::new()
+    }
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// days 天前的本地日期（YYYY-MM-DD），用于按行过滤旧操作记录。
+fn cutoff_day(days: u32) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe { GetLocalTime(&mut st) };
+        let (mut y, mut m, mut d) = (st.wYear as i64, st.wMonth as u32, st.wDay as u32);
+        for _ in 0..days {
+            if d > 1 {
+                d -= 1;
+            } else if m > 1 {
+                m -= 1;
+                d = days_in_month(y, m);
+            } else {
+                y -= 1;
+                m = 12;
+                d = 31;
+            }
+        }
+        format!("{:04}-{:02}-{:02}", y, m, d)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::new()
+    }
+}
+
+/// 追加一条操作记录（单行，带时间戳）。
+pub fn append_ops_log(msg: &str) {
+    let line = format!(
+        "{} | {}\n",
+        now_stamp(),
+        msg.replace('\r', " ").replace('\n', " ")
+    );
+    let _ = std::fs::create_dir_all(log_dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(ops_log_path())
+    {
+        use std::io::Write;
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 读取操作记录，剔除早于 days 天的行（days=0 不剔除）并回写文件。
+pub fn load_ops_log(days: u32) -> Vec<String> {
+    let path = ops_log_path();
+    let Ok(s) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let cutoff = if days == 0 { String::new() } else { cutoff_day(days) };
+    let mut out = Vec::new();
+    let mut dropped = false;
+    for line in s.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !cutoff.is_empty() && line.len() >= 10 && &line[..10] < cutoff.as_str() {
+            dropped = true;
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if dropped {
+        let content: String = out.iter().map(|l| format!("{}\n", l)).collect();
+        let _ = std::fs::write(&path, content);
+    }
+    out
+}
+
+/// 读日志尾部，挑一行能解释「为什么退出了」的证据。
+///
+/// ComfyUI 启动失败（端口被占、缺节点、显存不够）往往要几十秒后才退出，
+/// 350ms 的早退检查抓不到；等状态从「运行中」掉回「已停止」时用它把原因带出来。
+pub fn log_tail_reason(s: &ModelScript) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = s.log_actual_path();
+    let mut f = std::fs::File::open(&path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(8 * 1024);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    let raw = String::from_utf8_lossy(&bytes);
+    // 去掉 ANSI 颜色码，否则返回的字符串在界面里是一堆 [32m
+    let mut clean = String::with_capacity(raw.len());
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for ch in it.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            clean.push(c);
+        }
+    }
+    // 只看「最后一个非空行」：正常退出时那里是 To see the GUI…，
+    // 崩溃时才是 OSError/ImportError/Traceback 这类行。比在末尾几行里
+    // 找关键词更准——ComfyUI 日志里常有被忽略的旧 ImportError，不能拿来定罪。
+    let last = clean.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let hit = [
+        "already in use",
+        "Traceback",
+        "Exception",
+        "Error",
+        "error",
+        "Failed",
+        "failed",
+        "失败",
+    ]
+    .iter()
+    .any(|k| last.contains(k));
+    if !hit {
+        return None;
+    }
+    Some(last.chars().take(160).collect())
+}
+
+/// 调试追踪：启动流程的每个决策点落到 %TEMP%\ai-launcher-launch.log，
+/// 用来回答「点了启动、提示已启动、一会儿又变已停止」到底死在哪一步。
+pub fn trace(msg: &str) {
+    // 默认不落盘：设 AI_LAUNCHER_TRACE=1 才写，排查「点了没起」时临时打开。
+    if std::env::var_os("AI_LAUNCHER_TRACE").is_none() {
+        return;
+    }
+    let path = std::env::temp_dir().join("ai-launcher-launch.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{}] {}", ts, msg);
+    }
+}
+
+/// 启动时日志降级的提示（主日志打不开 → 写了备用名），由 start_script 设置、
+/// 调用方取走拼进成功消息。放在库里是因为 start_script 里那块 Windows 分支是
+/// 独立作用域，局部变量带不出来。
+fn log_note_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub fn script_log_note(msg: String) {
+    if let Ok(mut g) = log_note_slot().lock() {
+        *g = Some(msg);
+    }
+}
+
+pub fn take_script_log_note() -> Option<String> {
+    log_note_slot().lock().ok().and_then(|mut g| g.take())
+}
+
+/// 读取日志尾部（供右下角速度/日志显示）。
+/// 只读文件尾部（最多 64 KiB）再取最后 N 行。
+/// 原来 `read_to_string` 把整个日志读进内存：llama-server 跑久了日志能到
+/// 几十上百 MB，而 refresh 每 3 秒在主线程调一次，界面就会一顿一顿的。
+pub(super) fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return String::new(),
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let cap = 64 * 1024u64;
+    let start = len.saturating_sub(cap);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let all: Vec<&str> = text.lines().collect();
+    // 从中间截断时第一行可能是半行，丢掉
+    let skip = if start > 0 && all.len() > 1 { 1 } else { 0 };
+    let tail = &all[skip..];
+    let from = tail.len().saturating_sub(lines);
+    tail[from..].join("\n")
+}
+
+#[derive(Clone, Default)]
+pub struct StrataSnapshot {
+    pub prefill_tok_s: Option<f64>,
+    pub answer_tok_s: Option<f64>,
+    pub context: Option<u64>,
+    pub held_tokens: Option<u64>,
+    pub active: Option<u64>,
+    pub slots: Option<u64>,
+}
+
+/// 从 scripts/strata-path.bat 里取 strata.cmd 的真实路径（设置页可能填的是
+/// `<Strata 目录>/control`，`write_path_env_files` 已把它写对）。
+fn strata_cmd_from_env() -> Option<std::path::PathBuf> {
+    let bat = scripts_dir().join("strata-path.bat");
+    let text = std::fs::read_to_string(bat).ok()?;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("set \"STRATA=") {
+            let p = v.trim_end_matches('"').trim();
+            if !p.is_empty() {
+                return Some(std::path::PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+fn strata_preset_from_script(s: &ModelScript) -> Option<String> {
+    let text = std::fs::read_to_string(&s.path).ok()?;
+    let re = regex::Regex::new("--save-preset\\s+\\\"?([A-Za-z0-9_.-]+)").ok()?;
+    re.captures(&text)?.get(1).map(|m| m.as_str().to_string())
+}
+
+/// 取 strata 真实 API key（日志里是星号，用 `strata launch --show-key` 拿）。
+pub fn strata_api_key(s: &ModelScript) -> Option<String> {
+    let cmd = strata_cmd_from_env()?;
+    let preset = strata_preset_from_script(s)?;
+    // 注意：不能把整条命令拼成一个带引号的字符串塞进 cmd /c——Windows 会对
+    // 含引号的参数做 MSVCRT 转义（\"），而 cmd 不认反斜杠转义，会把 \" 当命令名。
+    // 分开传参，让 Rust 只给真正含空格的 strata.cmd 路径加引号。
+    let key_out = crate::proc::hidden("cmd")
+        .args(["/c"])
+        .arg(&cmd)
+        .args(["launch", "--show-key", "--preset"])
+        .arg(&preset)
+        .output()
+        .ok()?;
+    let key = String::from_utf8_lossy(&key_out.stdout).trim().to_string();
+    if key.is_empty() {
+        None
+    } else {
+        Some(key)
+    }
+}
+
+/// 拉一次 strata 服务快照（`strata monitor --once --json`）。
+pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
+    let cmd = strata_cmd_from_env()?;
+    let _preset = strata_preset_from_script(s)?;
+    let key = strata_api_key(s)?;
+    let out = crate::proc::hidden("cmd")
+        .args(["/c"])
+        .arg(&cmd)
+        .args([
+            "monitor",
+            "--once",
+            "--output",
+            "json",
+            "--url",
+            &format!("http://127.0.0.1:{}", s.port),
+            "--credential-env",
+            "STRATA_API_KEY",
+            "--timeout",
+            "4",
+        ])
+        .env("STRATA_API_KEY", &key)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let start = text.find('{')?;
+    let v: serde_json::Value = serde_json::from_str(&text[start..]).ok()?;
+    let snap = &v["snapshot"];
+    let mut s = StrataSnapshot::default();
+    s.prefill_tok_s = snap["rates"]["prefill_tok_s"].as_f64();
+    s.answer_tok_s = snap["rates"]["answer_tok_s"].as_f64();
+    s.context = snap["model"]["context"].as_u64();
+    s.active = snap["work"]["active"].as_u64();
+    s.slots = snap["work"]["slots_effective"].as_u64();
+    s.held_tokens = snap["work"]["slots"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|x| x["held_tokens"].as_u64()).sum());
+    Some(s)
+}
+
+pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
+    read_tail_lines(&s.log_actual_path(), lines)
+}
+
+/// 清空某个脚本的日志文件（详情页「清空日志」按钮）。
+/// 文件被运行中的进程占着时返回 false，界面提示一下即可。
+pub fn clear_log(s: &ModelScript) -> bool {
+    std::fs::File::create(s.log_path()).is_ok()
+}
+
+/// 从日志里提取速度信息（预填/解码速度，llama.cpp 的 print_timing 行）。
+/// 返回 (预填速度, 解码速度)，未推理过则为空字符串。
+/// llama.cpp 格式：`prompt eval time = ... (170.69 tokens per second)` / `eval time = ... (56.25 tokens per second)`。
+pub fn extract_speed(log: &str) -> (String, String) {
+    let mut prompt = String::new(); // 预填速度
+    let mut eval = String::new();   // 解码速度
+
+    for line in log.lines() {
+        // 匹配 "tokens per second" 或 "t/s"
+        let is_prompt = line.contains("prompt eval");
+        let is_eval = line.contains("eval time") && !line.contains("prompt eval");
+
+        let speed = if line.contains("tokens per second") {
+            // 找 "NNN.NN tokens per second"，提取 NNN.NN
+            if let Some(idx) = line.find("tokens per second") {
+                let prefix = &line[..idx];
+                let mut num = String::new();
+                for ch in prefix.chars().rev() {
+                    if ch.is_ascii_digit() || ch == '.' {
+                        num.push(ch);
+                    } else if !num.is_empty() {
+                        break;
+                    }
+                }
+                let num: String = num.chars().rev().collect();
+                if num.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} t/s", num))
+                }
+            } else {
+                None
+            }
+        } else if line.contains("t/s") {
+            // 兜底：兼容 "t/s" 格式
+            if let Some(idx) = line.find("t/s") {
+                let prefix = &line[..idx];
+                let mut num = String::new();
+                for ch in prefix.chars().rev() {
+                    if ch.is_ascii_digit() || ch == '.' {
+                        num.push(ch);
+                    } else if !num.is_empty() {
+                        break;
+                    }
+                }
+                let num: String = num.chars().rev().collect();
+                if num.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} t/s", num))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(sp) = speed {
+            if is_prompt && prompt.is_empty() {
+                prompt = sp;
+            } else if is_eval && eval.is_empty() {
+                eval = sp;
+            } else if prompt.is_empty() {
+                prompt = sp;
+            } else if eval.is_empty() {
+                eval = sp;
+            }
+        }
+    }
+
+    (prompt, eval)
+}
+
+/// 运行时统计（预填/解码速度、草稿接受率、KV 上下文）。
+#[derive(Clone, Default)]
+pub struct RuntimeStats {
+    pub prompt_speed: String,
+    pub eval_speed: String,
+    pub draft_accept: String,
+    pub kv_ctx: String,
+}
+
+/// 从日志提取运行时统计。各项无数据则为空字符串。
+pub fn extract_stats(log: &str) -> RuntimeStats {
+    let (prompt_speed, eval_speed) = extract_speed(log);
+
+    // 草稿接受率：draft acceptance = 0.75926 ( 41 accepted / 54 generated)
+    let mut draft_accept = String::new();
+    for line in log.lines() {
+        if line.contains("draft acceptance") {
+            if let Some(idx) = line.find("draft acceptance") {
+                let rest = &line[idx + "draft acceptance".len()..];
+                // 找 = 后面的数字
+                if let Some(eq) = rest.find('=') {
+                    let num = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
+                    if let Ok(v) = num.parse::<f64>() {
+                        draft_accept = format!("{:.1}%", v * 100.0);
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    // KV 上下文：n_ctx_slot = 262144
+    let mut kv_ctx = String::new();
+    for line in log.lines() {
+        if line.contains("n_ctx_slot") {
+            if let Some(idx) = line.find("n_ctx_slot") {
+                let rest = &line[idx + "n_ctx_slot".len()..];
+                if let Some(eq) = rest.find('=') {
+                    // 提取数字（去掉逗号等）
+                    let raw = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
+                    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if let Ok(v) = digits.parse::<u64>() {
+                        // 转成 K 显示
+                        if v % 1024 == 0 {
+                            kv_ctx = format!("{}K", v / 1024);
+                        } else {
+                            kv_ctx = format!("{}", v);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    RuntimeStats {
+        prompt_speed,
+        eval_speed,
+        draft_accept,
+        kv_ctx,
+    }
+}
+

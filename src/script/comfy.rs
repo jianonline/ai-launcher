@@ -1,0 +1,508 @@
+//! ComfyUI / SD 参数解析、纯净模式与工作流启动项管理。
+
+use super::*;
+
+/// ComfyUI 的启动入口：返回 (python 可执行文件, main.py 完整路径)
+///
+/// 便携版是 `<root>\python_embeded\python.exe` + `<root>\ComfyUI\main.py`；
+/// 也有人直接选 ComfyUI 本体目录，那时 main.py 就在 root 下。
+pub fn comfy_entry(root: &str) -> (String, String) {
+    let r = root.trim().trim_end_matches(|c| c == '/' || c == '\\').to_string();
+    let sep = std::path::MAIN_SEPARATOR;
+    let main_in_sub = format!("{}{}ComfyUI{}main.py", r, sep, sep);
+    let main_in_root = format!("{}{}main.py", r, sep);
+    let main = if std::path::Path::new(&main_in_sub).is_file() {
+        main_in_sub
+    } else if std::path::Path::new(&main_in_root).is_file() {
+        main_in_root
+    } else {
+        main_in_sub
+    };
+    let py_embedded = format!("{}{}python_embeded{}python.exe", r, sep, sep);
+    let py = if std::path::Path::new(&py_embedded).is_file() {
+        py_embedded
+    } else if cfg!(windows) {
+        "python".to_string()
+    } else {
+        "python3".to_string()
+    };
+    (py, main)
+}
+
+/// 生成 ComfyUI 启动脚本正文（纯函数，方便单测）
+pub fn render_comfy_script(root: &str, num: &str) -> String {
+    let (py, main) = comfy_entry(root);
+    let name = "出图-ComfyUI";
+    if cfg!(windows) {
+        format!(
+"@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind comfyui\r\nrem @port 8292\r\nrem @note 由「设置 - ComfyUI 路径」自动生成，端口和参数在详情页改\r\n\r\nset \"WORK_DIR={root}\"\r\nset \"PORT=8292\"\r\ncd /d \"%WORK_DIR%\"\r\n\"{py}\" -s \"{main}\" --port %PORT%\r\n"
+        )
+    } else {
+        format!(
+"#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind comfyui\n# @port 8292\n# @note 由「设置 - ComfyUI 路径」自动生成\n\nWORK_DIR=\"{root}\"\nPORT=8292\ncd \"$WORK_DIR\" || exit 1\n\"{py}\" -s \"{main}\" --port \"$PORT\"\n"
+        )
+    }
+}
+
+/// 指定了 ComfyUI 目录后，如果列表里还没有出图类脚本，就自动生成一个
+///
+/// 已经有 `kind == Sd` 的条目就不动（避免重复生成，也避免覆盖用户改过的端口）。
+pub fn ensure_comfy_script(
+    root: &str,
+    all: &[ModelScript],
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    if root.trim().is_empty() {
+        return Ok(None);
+    }
+    if all.iter().any(|s| s.kind == ScriptKind::Sd) {
+        return Ok(None);
+    }
+    let dir = scripts_dir().join(kind_dir(ScriptKind::Sd));
+    std::fs::create_dir_all(&dir)?;
+    // 编号优先用 20（出图类惯例），被占就往后找
+    let used: Vec<String> = all.iter().map(|s| s.num.clone()).collect();
+    let mut num = String::from("99");
+    for n in 20..=99 {
+        let c = format!("{:02}", n);
+        if !used.iter().any(|u| u == &c) {
+            num = c;
+            break;
+        }
+    }
+    let file = if cfg!(windows) {
+        format!("{}-出图-ComfyUI.bat", num)
+    } else {
+        format!("{}-出图-ComfyUI.sh", num)
+    };
+    let path = dir.join(file);
+    std::fs::write(&path, render_comfy_script(root, &num))?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(Some(path))
+}
+
+/// ComfyUI 的启动优化参数。这些是 main.py 自己的参数（--help 实测于 0.45.2），
+/// 和 llama-server 那套完全无关，所以单独一套结构、单独一页 UI。
+#[derive(Clone, Default)]
+pub struct ComfyParams {
+    /// "" | highvram | lowvram | novram | gpu-only | cpu
+    pub vram: String,
+    /// 预留显存（GB），空 = 默认
+    pub reserve: String,
+    /// "" | split | quad | pytorch | sage | flash | ck
+    pub attention: String,
+    /// "" | ram | none | high | classic
+    pub cache: String,
+    /// "" | fp16 | fp32 | bf16 | cpu
+    pub vae: String,
+    /// "" | none | auto | latent2rgb | taesd
+    pub preview: String,
+    /// "" | on | off
+    pub cuda_malloc: String,
+    pub fast: bool,
+    pub no_smart_memory: bool,
+    pub no_auto_launch: bool,
+    pub async_offload: bool,
+    /// 原样追加的其他参数
+    pub extra: String,
+}
+
+impl ComfyParams {
+    pub fn to_args(&self) -> String {
+        let mut v: Vec<String> = Vec::new();
+        match self.vram.as_str() {
+            "highvram" => v.push("--highvram".into()),
+            "lowvram" => v.push("--lowvram".into()),
+            "novram" => v.push("--novram".into()),
+            "gpu-only" => v.push("--gpu-only".into()),
+            "cpu" => v.push("--cpu".into()),
+            _ => {}
+        }
+        if !self.reserve.trim().is_empty() {
+            v.push(format!("--reserve-vram {}", self.reserve.trim()));
+        }
+        if !self.attention.is_empty() {
+            v.push(format!("--use-{}-attention", self.attention));
+        }
+        match self.cache.as_str() {
+            "ram" => v.push("--cache-ram".into()),
+            "none" => v.push("--cache-none".into()),
+            "high" => v.push("--high-ram".into()),
+            "classic" => v.push("--cache-classic".into()),
+            _ => {}
+        }
+        match self.vae.as_str() {
+            "fp16" => v.push("--fp16-vae".into()),
+            "fp32" => v.push("--fp32-vae".into()),
+            "bf16" => v.push("--bf16-vae".into()),
+            "cpu" => v.push("--cpu-vae".into()),
+            _ => {}
+        }
+        if !self.preview.is_empty() {
+            v.push(format!("--preview-method {}", self.preview));
+        }
+        match self.cuda_malloc.as_str() {
+            "on" => v.push("--cuda-malloc".into()),
+            "off" => v.push("--disable-cuda-malloc".into()),
+            _ => {}
+        }
+        if self.fast {
+            v.push("--fast".into());
+        }
+        if self.no_smart_memory {
+            v.push("--disable-smart-memory".into());
+        }
+        if self.no_auto_launch {
+            v.push("--disable-auto-launch".into());
+        }
+        if self.async_offload {
+            v.push("--async-offload".into());
+        }
+        let extra = self.extra.trim();
+        if !extra.is_empty() {
+            v.push(extra.to_string());
+        }
+        v.join(" ")
+    }
+
+    /// 从已有参数串反推（打开调参页时用）。
+    pub fn from_args(args: &str) -> Self {
+        let mut p = ComfyParams::default();
+        let toks: Vec<&str> = args.split_whitespace().collect();
+        let mut i = 0;
+        while i < toks.len() {
+            let t = toks[i];
+            match t {
+                "--highvram" => p.vram = "highvram".into(),
+                "--lowvram" => p.vram = "lowvram".into(),
+                "--novram" => p.vram = "novram".into(),
+                "--gpu-only" => p.vram = "gpu-only".into(),
+                "--cpu" => p.vram = "cpu".into(),
+                "--reserve-vram" => {
+                    if let Some(v) = toks.get(i + 1) {
+                        p.reserve = v.to_string();
+                        i += 1;
+                    }
+                }
+                "--cache-ram" => p.cache = "ram".into(),
+                "--cache-none" => p.cache = "none".into(),
+                "--high-ram" => p.cache = "high".into(),
+                "--cache-classic" => p.cache = "classic".into(),
+                "--fp16-vae" => p.vae = "fp16".into(),
+                "--fp32-vae" => p.vae = "fp32".into(),
+                "--bf16-vae" => p.vae = "bf16".into(),
+                "--cpu-vae" => p.vae = "cpu".into(),
+                "--preview-method" => {
+                    if let Some(v) = toks.get(i + 1) {
+                        p.preview = v.to_string();
+                        i += 1;
+                    }
+                }
+                "--cuda-malloc" => p.cuda_malloc = "on".into(),
+                "--disable-cuda-malloc" => p.cuda_malloc = "off".into(),
+                "--fast" => p.fast = true,
+                "--disable-smart-memory" => p.no_smart_memory = true,
+                "--disable-auto-launch" => p.no_auto_launch = true,
+                "--async-offload" => p.async_offload = true,
+                other => {
+                    if let Some(rest) = other.strip_prefix("--use-") {
+                        if let Some(a) = rest.strip_suffix("-attention") {
+                            p.attention = a.to_string();
+                        }
+                    } else if other.starts_with("--")
+                        && other != "--port"
+                        && other != "--listen"
+                    {
+                        p.extra.push_str(other);
+                        p.extra.push(' ');
+                    }
+                }
+            }
+            i += 1;
+        }
+        p.extra = p.extra.trim().to_string();
+        p
+    }
+}
+
+/// 把额外参数塞进启动行（含 main.py 的那一行），其余行不动。
+pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
+    let extra = extra.trim();
+    if extra.is_empty() {
+        return content.to_string();
+    }
+    let mut out = String::with_capacity(content.len() + extra.len() + 2);
+    for (i, line) in content.lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let t = line.trim_start();
+        let is_call = !t.starts_with("rem")
+            && !t.starts_with("::")
+            && (line.contains("main.py")
+                || (line.contains("%STRATA%") && line.contains("launch")));
+        if is_call {
+            out.push_str(line.trim_end());
+            out.push(' ');
+            out.push_str(extra);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// 生成「纯净 ComfyUI」的启动参数：只禁 FreeVideo，其他自定义节点照常加载。
+///
+/// FreeVideo 不是节点问题，是它往 `/` 塞了 middleware + 前端扩展，一加载就把首页换成聊天窗口，
+/// 纯 ComfyUI 启动也跟着变。ComfyUI 的 `--disable-all-custom-nodes` 会把节点全砍掉，
+/// 所以配 `--whitelist-custom-nodes` 把除 FreeVideo 以外的目录列进去。
+pub fn comfy_pure_args(root: &str) -> String {
+    let root = root.trim();
+    if root.is_empty() {
+        return String::new();
+    }
+    let base = PathBuf::from(root);
+    let dir = if base.join("custom_nodes").is_dir() {
+        base.join("custom_nodes")
+    } else if base.join("ComfyUI").join("custom_nodes").is_dir() {
+        base.join("ComfyUI").join("custom_nodes")
+    } else {
+        return String::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return String::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let n = e.file_name().to_string_lossy().to_string();
+        if n.starts_with('.') || n == "__pycache__" {
+            continue;
+        }
+        if n.to_ascii_lowercase().contains("freevideo") {
+            continue;
+        }
+        names.push(n);
+    }
+    if names.is_empty() {
+        return "--disable-all-custom-nodes".to_string();
+    }
+    names.sort();
+    // 命令行有长度上限，节点特别多时宁可不启用纯净模式也不要拼出跑不起来的命令
+    if names.iter().map(|n| n.len() + 1).sum::<usize>() > 6000 {
+        return String::new();
+    }
+    format!(
+        "--disable-all-custom-nodes --whitelist-custom-nodes {}",
+        names.join(" ")
+    )
+}
+
+/// ComfyUI 的一个工作流（user/default/workflows 下的 .json）。
+#[derive(Clone, Debug)]
+pub struct ComfyWorkflow {
+    pub file: String,
+    pub name: String,
+}
+
+/// 列出 ComfyUI 的工作流。root 可以是便携版根目录，也可以是 ComfyUI/ 本身。
+pub fn list_comfy_workflows(root: &str) -> Vec<ComfyWorkflow> {
+    let root = root.trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return Vec::new();
+    }
+    let mut dirs = vec![
+        std::path::PathBuf::from(format!("{}/user/default/workflows", root)),
+        std::path::PathBuf::from(format!("{}/ComfyUI/user/default/workflows", root)),
+    ];
+    dirs.dedup();
+    let mut out: Vec<ComfyWorkflow> = Vec::new();
+    for d in dirs {
+        let rd = match std::fs::read_dir(&d) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for e in rd.flatten() {
+            let path = e.path();
+            let is_json = path
+                .extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("json"))
+                .unwrap_or(false);
+            if !is_json || !path.is_file() {
+                continue;
+            }
+            let file = match path.file_name().and_then(|x| x.to_str()) {
+                Some(f) => f.to_string(),
+                None => continue,
+            };
+            if out.iter().any(|w| w.file == file) {
+                continue;
+            }
+            let name = path
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .unwrap_or(&file)
+                .to_string();
+            out.push(ComfyWorkflow { file, name });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// 以某个 ComfyUI 启动脚本为模板，生成「启动后直接进入这个工作流」的独立条目。
+/// 内容原样复制（端口、--listen、纯正模式都继承），只改元数据头部；.bat 保持 CRLF。
+/// 工作流显示名：去掉开头的编号（"01_文生图…" → "文生图…"），避免生成出 "01-01_…"
+pub fn wf_display_name(display: &str) -> String {
+    let disp = display.trim();
+    let lead: usize = disp.chars().take_while(|c| c.is_ascii_digit()).count();
+    if lead > 0 && lead < disp.len() {
+        let rest = &disp[lead..];
+        if let Some(first) = rest.chars().next() {
+            if first == '_' || first == '-' || first == '.' || first == ' ' {
+                let t = rest[first.len_utf8()..].trim_start();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    disp.to_string()
+}
+
+/// 百分号编码（工作流名里有中文）
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// ComfyUI 的访问地址：指定了工作流就带 ?workflow= 参数，让前端直接打开它
+pub fn comfy_url_with_workflow_at(port: &str, workflow: Option<&str>) -> String {
+    match workflow.map(|w| w.trim()).filter(|w| !w.is_empty()) {
+        Some(w) => format!("http://127.0.0.1:{}/?workflow={}", port, url_encode(w)),
+        None => format!("http://127.0.0.1:{}/", port),
+    }
+}
+
+/// 出图目录：用户没指定就用 ComfyUI 自带的 output 文件夹（两种常见布局都试）
+pub fn resolve_output_dir(comfy_path: &str, configured: &str) -> String {
+    let cfg = configured.trim();
+    if !cfg.is_empty() {
+        return cfg.to_string();
+    }
+    let root = comfy_path.trim().trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return String::new();
+    }
+    let direct = format!("{}\\output", root);
+    if std::path::Path::new(&direct).is_dir() {
+        return direct;
+    }
+    let nested = format!("{}\\ComfyUI\\output", root);
+    if std::path::Path::new(&nested).is_dir() {
+        return nested;
+    }
+    direct
+}
+
+/// 在文件管理器里打开一个目录（拿不到就退回打开它的父目录）
+pub fn open_folder(path: &str) -> String {
+    let p = path.trim();
+    if p.is_empty() {
+        return "还没设置出图目录".to_string();
+    }
+    let path_obj = std::path::Path::new(p);
+    let target = if path_obj.is_dir() {
+        path_obj.to_path_buf()
+    } else if let Some(parent) = path_obj.parent() {
+        if parent.is_dir() {
+            parent.to_path_buf()
+        } else {
+            return crate::tf!("目录不存在：{}", p);
+        }
+    } else {
+        return crate::tf!("目录不存在：{}", p);
+    };
+    let t = target.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::proc::hidden("explorer").arg(&t).spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = crate::proc::hidden("xdg-open").arg(&t).spawn();
+    }
+    crate::tf!("已打开 {}", t)
+}
+
+pub fn make_workflow_script(
+    base: &ModelScript,
+    file: &str,
+    display: &str,
+    all: &[ModelScript],
+) -> std::io::Result<std::path::PathBuf> {
+    // ComfyUI 工作流脚本统一落在 scripts/comfyui/ 下
+    let dir = scripts_dir().join(kind_dir(ScriptKind::Sd));
+    let _ = std::fs::create_dir_all(&dir);
+    // 找一个还没被占用的两位数编号（只看 comfyui/SD 组：不同引擎的编号空间是独立的）
+    let used: std::collections::HashSet<String> = all
+        .iter()
+        .filter(|s| s.kind == ScriptKind::Sd)
+        .map(|s| s.num.clone())
+        .collect();
+    let mut num = String::new();
+    for n in 1..=99 {
+        let cand = format!("{:02}", n);
+        if !used.contains(&cand) {
+            num = cand;
+            break;
+        }
+    }
+    if num.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "编号 01-99 都占满了",
+        ));
+    }
+    let disp = wf_display_name(display);
+    let safe: String = disp
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let safe = safe.trim().to_string();
+    let ext = base
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bat");
+    let path = dir.join(format!("{}-{}.{}", num, safe, ext));
+
+    let content = std::fs::read_to_string(&base.path)?;
+    let mut out = String::new();
+    for line in content.lines() {
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    std::fs::write(&path, out)?;
+    set_meta(&path, "@num", &num)?;
+    set_meta(&path, "@name", &safe)?;
+    set_meta(&path, "@workflow", file)?;
+    Ok(path)
+}
+

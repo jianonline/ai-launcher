@@ -42,9 +42,12 @@ ai-launcher/
 ├── models.json            ← 模型库（运行时生成，不入库）
 ├── config.json            ← llama / sd / ComfyUI / Strata 路径（运行时生成，不入库）
 ├── src/
-│   ├── main.rs            界面
-│   ├── script.rs          脚本扫描 / 解析 / 启停（平台感知）
+│   ├── main.rs            入口、App 状态与后台探活
+│   ├── ui/                界面子模块（panels / tune / logs / settings / library / helpers）
+│   ├── script/            脚本与引擎业务（mod / launch / process / metrics / comfy / tune / tests）
 │   ├── model_store.rs     模型库
+│   ├── engine.rs          引擎在线更新与安装
+│   ├── wrap.rs            内置 --wrap 日志速度包装器
 │   ├── system.rs          系统状态与版本探测（nvidia-smi / sysfs / COM）
 │   ├── config.rs          程序路径配置
 │   ├── i18n.rs            中英文案与语言探测

@@ -1,0 +1,480 @@
+//! 通用 UI 控件、文件选择对话框、字体初始化与帧耗时调试工具。
+
+use crate::*;
+
+/// 一行「标签 + 输入框」，用在模型参数表里。
+pub(crate) fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, tuned: &str) {
+    let t = tuned.trim();
+    // 和调优值不一致 = 自己改过 → 整行变黄（标签 / 输入框文字 / 右侧原值）
+    let changed = !t.is_empty() && value.trim() != t;
+    let warn = ui.visuals().warn_fg_color;
+    let weak = ui.visuals().weak_text_color();
+
+    ui.label(egui::RichText::new(label).color(if changed { warn } else { weak }));
+
+    let mut te = egui::TextEdit::singleline(value).hint_text(hint);
+    if changed {
+        te = te.text_color(warn);
+    }
+    // 在 Grid 里 desired_width 会被可用宽度压回去，用 add_sized 才能真的撑开
+    ui.add_sized([260.0, 22.0], te);
+
+    // 调优后的数值直接显示出来，方便对照
+    if t.is_empty() {
+        ui.label("");
+    } else if changed {
+        ui.label(egui::RichText::new(t).color(warn).size(12.0));
+    } else {
+        ui.label(egui::RichText::new(t).weak().size(12.0));
+    }
+    ui.end_row();
+}
+
+pub(crate) fn filter_button(ui: &mut egui::Ui, label: &str, filter: Filter, current: &mut Filter) {
+    let active = *current == filter;
+    if theme::pill(ui, label, active).clicked() {
+        *current = filter;
+    }
+}
+
+/// 整数千分位：12345 → "12,345"，小于 1000 原样输出。
+pub(crate) fn fmt_num(n: u64) -> String {
+    let s = n.to_string();
+    if n < 1000 {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let len = s.len();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
+    let t = theme::Theme::from_ctx(ui.ctx());
+    let (fill, stroke, label_color) = if t.dark {
+        (
+            egui::Color32::from_rgb(36, 39, 47),
+            egui::Color32::from_rgb(58, 63, 75),
+            t.text_weak,
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(247, 248, 251),
+            egui::Color32::from_rgb(231, 235, 242),
+            t.text_weak,
+        )
+    };
+    // 调用方常传 WHITE，浅色主题下会白字白底看不见，这里统一换成高对比文字色
+    let value_color = if color == egui::Color32::WHITE {
+        ui.visuals().strong_text_color()
+    } else {
+        color
+    };
+    egui::Frame::none()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, stroke))
+        .rounding(egui::Rounding::same(10.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_min_width(84.0);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(label).size(11.0).color(label_color));
+                ui.add_space(1.0);
+                ui.label(
+                    egui::RichText::new(value)
+                        .size(15.0)
+                        .color(value_color)
+                        .strong(),
+                );
+            });
+        });
+}
+
+/// 用系统文件选择器选脚本文件（Linux: kdialog/zenity，Windows: PowerShell）。
+/// 走一个临时文件把 PowerShell 的结果取回来。
+///
+/// 之前直接把路径打在 stdout 上：GUI 进程没有控制台，PowerShell 会按系统 ANSI
+/// 代码页（中文机器是 GBK）输出，Rust 这边按 UTF-8 解码就成了乱码，
+/// 于是 `Path::exists()` 恒为 false —— 表现就是「选了文件但没导入」。
+/// 现在让 PowerShell 自己用 UTF-8 写文件，Rust 读文件，中文路径不会再坏。
+#[cfg(target_os = "windows")]
+fn ps_pick(ps_body: &str) -> Option<String> {
+    let out_file = std::env::temp_dir().join(format!("ai-launcher-pick-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&out_file);
+    // PowerShell 单引号字符串是字面量：只需把单引号翻倍
+    let lit = out_file.to_string_lossy().replace('\'', "''");
+    let ps = ps_body.replace("@@OUT@@", &lit);
+    let _ = crate::proc::hidden("powershell")
+        .args(["-NoProfile", "-STA", "-Command", &ps])
+        .output();
+    let text = std::fs::read_to_string(&out_file).ok();
+    let _ = std::fs::remove_file(&out_file);
+    let s = text?.trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+pub(crate) fn pick_sh_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Filter = "批处理 (*.bat)|*.bat|所有文件|*.*"
+if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }
+"#;
+        let path = ps_pick(ps)?;
+        let p = std::path::PathBuf::from(path);
+        return if p.is_file() { Some(p) } else { None };
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (prog, args): (&str, &[&str]) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
+            ("kdialog", &["--getopenfilename", ".", "*.sh *.bash"])
+        } else {
+            ("zenity", &["--file-selection", "--file-filter=Shell 脚本 | *.sh"])
+        };
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn pick_directory() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        // 用 IFileOpenDialog + FOS_PICKFOLDERS 拉出 Vista 之后的「选择文件夹」对话框：
+        // 带地址栏和底部「文件夹:」输入框，可以直接 Ctrl+V 粘贴路径。
+        // FolderBrowserDialog 是旧式树状框，没有地址栏，没法粘贴。
+        let ps = r#"
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class FolderPicker {
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileDialog {
+        [PreserveSig] int Show(IntPtr parent);
+        void SetFileTypes(uint c, IntPtr p);
+        void SetFileTypeIndex(uint i);
+        void GetFileTypeIndex(out uint i);
+        void Advise(IntPtr p, out uint c);
+        void Unadvise(uint c);
+        void SetOptions(uint fos);
+        void GetOptions(out uint fos);
+        void SetDefaultFolder(IntPtr psi);
+        void SetFolder(IntPtr psi);
+        void GetFolder(out IntPtr ppsi);
+        void GetCurrentSelection(out IntPtr ppsi);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string n);
+        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string n);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string t);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string t);
+        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string l);
+        void GetResult(out IntPtr ppsi);
+    }
+
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    private class FileOpenDialog { }
+
+    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+        void GetParent(out IntPtr ppsi);
+        void GetDisplayName(uint sigdn, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+    }
+
+    public static string Pick(string title) {
+        var dlg = (IFileDialog)new FileOpenDialog();
+        uint opts;
+        dlg.GetOptions(out opts);
+        dlg.SetOptions(opts | 0x20u | 0x40u | 0x800u);
+        dlg.SetTitle(title);
+        dlg.SetOkButtonLabel("选择此文件夹");
+        if (dlg.Show(IntPtr.Zero) != 0) return null;
+        IntPtr item;
+        dlg.GetResult(out item);
+        var shell = (IShellItem)Marshal.GetObjectForIUnknown(item);
+        string path;
+        shell.GetDisplayName(0x80058000u, out path);
+        Marshal.Release(item);
+        return path;
+    }
+}
+"@
+$p = [FolderPicker]::Pick("选择目录（可直接在地址栏或「文件夹」框粘贴路径）")
+if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Encoding($false))) }
+"#;
+        let path = ps_pick(ps)?;
+        let p = std::path::PathBuf::from(path);
+        return if p.is_dir() { Some(p) } else { None };
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (prog, args): (&str, &[&str]) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
+            ("kdialog", &["--getexistingdirectory", "."])
+        } else {
+            ("zenity", &["--file-selection", "--directory"])
+        };
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.is_dir() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn pick_gguf_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Filter = "GGUF 模型 (*.gguf)|*.gguf|所有文件|*.*"
+if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }
+"#;
+        let path = ps_pick(ps)?;
+        let p = std::path::PathBuf::from(path);
+        return if p.is_file() { Some(p) } else { None };
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (prog, args): (&str, &[&str]) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
+            ("kdialog", &["--getopenfilename", ".", "*.gguf"])
+        } else {
+            ("zenity", &["--file-selection", "--file-filter=GGUF 模型 | *.gguf"])
+        };
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
+/// 用系统默认浏览器打开 URL。
+/// 百分号编码（工作流名字里常有中文）
+/// ComfyUI 详情页的「打开网页」：脚本带了 @workflow 就直接进那个工作流
+pub(crate) fn comfy_url_with_workflow(s: &ModelScript) -> String {
+    let wf = if s.kind == script::ScriptKind::Sd {
+        script::read_meta(&s.path, "@workflow")
+    } else {
+        None
+    };
+    script::comfy_url_with_workflow_at(&s.port, wf.as_deref())
+}
+
+pub fn open_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::proc::hidden("cmd")
+            .args(["/c", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = crate::proc::hidden("xdg-open").arg(url).spawn();
+    }
+}
+
+/// egui 的字体图集是「用到才光栅化」的：界面上第一次出现某个字时，那一帧要重新生成
+/// 字体纹理并上传，表现为「切几次标签页就卡一下」。启动时把界面里会出现的字先排一遍版，
+/// 之后就不会再有这种一次性卡顿。
+pub(crate) fn warm_up_fonts(ctx: &egui::Context, extra: &[String]) {
+    let mut sample = String::from(
+        "详情调参日志速度模型库设置全部脚本删除选中导入脚本启动停止切换到此出图文件夹打开网页\
+自动优改名保存修改参数清空检测本机环境数据目录绿色软件压缩包纯净模式不加会接管整个网页界面的\
+插件第三方启动器时不受这里影响仍走自己局域网共享允许内其他设备访问服务监听对话绘图口放行防火\
+墙刷新程序路径可指定各推理序的录根识别子包含留空则用默认值版本未选定后说明配置保存在项目文\
+件号已停止运行中加载中显存温度端口状态调优额外上下文线程批并接受率草稿缓存预填解码速度\
+共扫到个工作流生成为启动项扫描正在读取失败成功请先设置磁盘显存占用被进程需要重启才能生效",
+    );
+    for e in extra {
+        sample.push_str(e);
+    }
+    let ids = [
+        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(12.0),
+        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(15.0),
+        egui::FontId::proportional(17.0),
+        egui::FontId::proportional(20.0),
+        egui::FontId::monospace(11.0),
+    ];
+    ctx.fonts(|f| {
+        for id in &ids {
+            let _ = f.layout_no_wrap(sample.clone(), id.clone(), egui::Color32::WHITE);
+        }
+    });
+}
+
+/// 慢帧日志开关：设了环境变量 AI_LAUNCHER_DEBUG=1 才记录（平时零开销）。
+pub(crate) fn dbg_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("AI_LAUNCHER_DEBUG")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+/// 某段代码超过 8ms 就记一行到数据目录的 slow.log，用来定位「切一次卡一下」到底是哪一段。
+/// 整帧耗时探针：作用域结束时交给 `dbg_slow`。
+/// 只在 `AI_LAUNCHER_DEBUG=1` 时才会真正写日志（`dbg_slow` 第一行就返回），平时只是一次 `Instant::now()`。
+pub(crate) struct FrameProbe(pub(crate) std::time::Instant, pub(crate) &'static str);
+impl Drop for FrameProbe {
+    fn drop(&mut self) {
+        dbg_slow(self.1, self.0);
+    }
+}
+
+pub(crate) fn dbg_slow(label: &str, t0: std::time::Instant) {
+    if !dbg_on() {
+        return;
+    }
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    if ms < 8.0 {
+        return;
+    }
+    let dir = script::scripts_dir();
+    let path = dir
+        .parent()
+        .map(|p| p.join("slow.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("slow.log"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = std::io::Write::write_all(
+            &mut f,
+            format!("{} {:<16} {:>7.1} ms\n", secs, label, ms).as_bytes(),
+        );
+    }
+}
+
+pub(crate) fn setup_fonts(ctx: &egui::Context) {
+    use egui::{FontDefinitions, FontFamily};
+    let mut fonts = FontDefinitions::default();
+    // 尝试加载系统 CJK 字体
+    let candidates = cjk_font_candidates();
+    for path in &candidates {
+        if std::path::Path::new(path.as_str()).exists() {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts.font_data.insert(
+                    "cjk".to_owned(),
+                    egui::FontData::from_owned(bytes),
+                );
+                for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                    fonts.families.entry(family).or_default().push("cjk".to_owned());
+                }
+                break;
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// 各平台常见的中文字体路径（按优先级排列）。
+fn cjk_font_candidates() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        [
+            "msyh.ttc",   // 微软雅黑
+            "msyhbd.ttc", // 微软雅黑 Bold
+            "simhei.ttf", // 黑体
+            "Deng.ttf",   // 等线
+            "simsun.ttc", // 宋体
+            "NotoSansCJKsc-Regular.otf",
+        ]
+        .iter()
+        .map(|f| format!("{}\\Fonts\\{}", windir, f))
+        .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        [
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Light.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+            "/usr/share/fonts/sarasa-gothic/Sarasa-Regular.ttc",
+            "/usr/share/fonts/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod ps_tests {
+    use super::ps_pick;
+
+    /// 不弹窗，直接让 PowerShell 按 @@OUT@@ 约定写一个中文路径，验证读回来不坏。
+    #[test]
+    fn test_ps_pick_chinese_path() {
+        let ps = r#"
+[IO.File]::WriteAllText('@@OUT@@', 'C:\Users\Test\传输\测试 01.bat', (New-Object System.Text.UTF8Encoding($false)))
+"#;
+        let got = ps_pick(ps);
+        assert_eq!(got.as_deref(), Some(r"C:\Users\Test\传输\测试 01.bat"));
+    }
+}

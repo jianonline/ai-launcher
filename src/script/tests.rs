@@ -1,0 +1,534 @@
+//! script 模块单元测试。
+
+use super::*;
+
+    #[test]
+    fn test_render_comfy_script() {
+        let body = render_comfy_script("D:\\ComfyUI_windows_portable", "20");
+        assert!(body.contains("@num 20"), "缺少编号头");
+        assert!(body.contains("@kind comfyui"), "缺少 kind 头");
+        assert!(body.contains("--port"), "缺少端口参数");
+        assert!(body.contains("ComfyUI"), "缺少 main.py 路径");
+        if cfg!(windows) {
+            assert!(body.contains("\r\n"), "bat 必须 CRLF");
+            assert!(!body.replace("\r\n", "").contains('\n'), "不能混入裸 LF");
+        }
+    }
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_for_arch() {
+        // Strata 引擎实现过的三类
+        assert_eq!(engine_for_arch("qwen4exp"), "strata");
+        assert_eq!(engine_for_arch("inkling2"), "strata");
+        assert_eq!(engine_for_arch("qwen35moe"), "strata");
+        assert_eq!(engine_for_arch("Qwen35MoE"), "strata", "大小写不敏感");
+        // 只有 llama.cpp 认识的
+        assert_eq!(engine_for_arch("qwen35"), "llama");
+        assert_eq!(engine_for_arch("qwen2"), "llama");
+        assert_eq!(engine_for_arch("gemma4"), "llama");
+        assert_eq!(engine_for_arch("hy_v3"), "llama");
+        assert_eq!(engine_for_arch("hunyuan-dense"), "llama");
+        assert_eq!(engine_for_arch(""), "llama", "架构读不到要保守退回 llama.cpp");
+    }
+
+    #[test]
+    fn test_resolve_engine() {
+        let mk = |engine: &str, arch: &str| crate::model_store::LlamaModel {
+            engine: engine.to_string(),
+            arch: arch.to_string(),
+            ..Default::default()
+        };
+        // auto：按架构
+        assert_eq!(resolve_engine(&mk("", "qwen4exp")), "strata");
+        assert_eq!(resolve_engine(&mk("", "qwen2")), "llama");
+        assert_eq!(resolve_engine(&mk("", "")), "llama");
+        // 手选优先，架构再支持也听人的
+        assert_eq!(resolve_engine(&mk("llama", "qwen4exp")), "llama");
+        // 手选 strata 就算架构不支持也照办（用户知道自己在干嘛）
+        assert_eq!(resolve_engine(&mk("strata", "qwen2")), "strata");
+        // 认不出的值当自动
+        assert_eq!(resolve_engine(&mk("whatever", "qwen35moe")), "strata");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_read_gguf_meta_real() {
+        // 本机有模型文件时才跑（CI / 别的机器上跳过）
+        let candidates = [
+            r"E:\Moden\models\qwen35-9b-defiant-fable\Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-Q4_K_M.gguf",
+            r"E:\Moden\models\index-mt9b\Index-Translate-9B-Q4_K_M.gguf",
+        ];
+        let Some(path) = candidates.iter().find(|p| std::path::Path::new(p).exists()) else {
+            eprintln!("skip: 本机没有测试用的 gguf");
+            return;
+        };
+        let meta = super::read_gguf_meta(path).expect("应该能读出 gguf 头");
+        eprintln!(
+            "blocks={} heads={} heads_kv={} embd={} k={} v={} moe_interval={} n_ctx_train={} kv_per_token={}B",
+            meta.block_count,
+            meta.head_count,
+            meta.head_count_kv,
+            meta.embedding_length,
+            meta.key_length,
+            meta.value_length,
+            meta.full_attention_interval,
+            meta.context_length,
+            meta.kv_bytes_per_token()
+        );
+        assert!(meta.block_count > 0);
+        assert!(meta.head_count > 0);
+        assert!(meta.head_count_kv > 0 && meta.head_count_kv <= meta.head_count);
+        assert!(meta.embedding_length > 0);
+        assert!(meta.kv_bytes_per_token() > 0);
+        eprintln!("估算 ctx = {}", super::estimate_ctx(path, &meta));
+    }
+
+    #[test]
+    fn test_comfy_pure_args() {
+        let base = std::env::temp_dir().join("ai_launcher_pure_test");
+        let nodes = base.join("custom_nodes");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(nodes.join("FreeVideo")).unwrap();
+        std::fs::create_dir_all(nodes.join("comfyui-kjnodes")).unwrap();
+        std::fs::create_dir_all(nodes.join("ComfyUI-Manager")).unwrap();
+        std::fs::create_dir_all(nodes.join("__pycache__")).unwrap();
+
+        let args = super::comfy_pure_args(&base.to_string_lossy());
+        assert!(args.contains("--disable-all-custom-nodes"), "{}", args);
+        assert!(args.contains("--whitelist-custom-nodes"), "{}", args);
+        assert!(args.contains("comfyui-kjnodes"), "{}", args);
+        assert!(args.contains("ComfyUI-Manager"), "{}", args);
+        // FreeVideo 必须被排除在外，__pycache__ 也不该进白名单
+        assert!(!args.contains("FreeVideo"), "{}", args);
+        assert!(!args.contains("__pycache__"), "{}", args);
+
+        // 目录不存在时安静返回空串，不能 panic
+        assert_eq!(super::comfy_pure_args("C:/__no_such_dir__"), "");
+        assert_eq!(super::comfy_pure_args(""), "");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    use super::*;
+
+    #[test]
+    fn test_find_exec_dir() {
+        // 用临时目录模拟：root/build-v100/bin/llama-server
+        let tmp = std::env::temp_dir().join("ai-launcher-test-find");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("build-v100/bin")).unwrap();
+        std::fs::create_dir_all(tmp.join("build/bin")).unwrap();
+        std::fs::write(tmp.join("build-v100/bin/llama-server"), "x").unwrap();
+        std::fs::write(tmp.join("build/bin/llama-server"), "x").unwrap();
+
+        let root = tmp.display().to_string();
+        let found = find_exec_dir(&root, "llama-server");
+        // 应找到某个 bin 目录（含 llama-server）
+        assert!(found.contains("bin"), "应找到 bin 子目录，实际: {}", found);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_find_mmproj() {
+        let tmp = std::env::temp_dir().join("ai-launcher-test-mmproj");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("model.gguf"), "x").unwrap();
+        std::fs::write(tmp.join("model.mmproj-Q8_0.gguf"), "x").unwrap();
+
+        let found = find_mmproj(&tmp.join("model.gguf").display().to_string());
+        assert!(found.is_some(), "应找到 mmproj 文件");
+        assert!(found.unwrap().contains("mmproj"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_scripts_dir_is_usable() {
+        // 目录必须存在且可写：否则导入脚本时 std::fs::copy 会报 os error 3
+        let d = scripts_dir();
+        assert!(d.is_dir(), "scripts_dir 不存在: {}", d.display());
+        let probe = d.join(".write_probe");
+        std::fs::write(&probe, b"x").expect("scripts_dir 不可写");
+        let _ = std::fs::remove_file(&probe);
+    }
+
+    #[test]
+    fn test_check_and_fix_script_paths() {
+        let dir = std::env::temp_dir().join("ail_path_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let fp = dir.join("98-test.bat");
+        std::fs::write(
+            &fp,
+            "@echo off\r\nset \"LLAMA=D:\\llama\\llama-OLD-1\"\r\n\"%LLAMA%\\llama-server.exe\"\r\n",
+        )
+        .unwrap();
+        let s = ModelScript {
+            num: "98".into(),
+            name: "98-test".into(),
+            kind: ScriptKind::Llama,
+            port: "8099".into(),
+            path: fp.clone(),
+            running: false,
+            loading: false,
+            model_files: Vec::new(),
+        };
+        let issues = check_script_paths(&[s.clone()], "D:\\llama\\llama-NEW-2", "", "", "");
+        assert_eq!(issues.len(), 1, "{:?}", issues);
+        assert!(issues[0].path.contains("llama-OLD-1"), "{:?}", issues[0]);
+        let n = fix_script_paths(&s, &issues).unwrap();
+        assert_eq!(n, 1);
+        let after = std::fs::read_to_string(&fp).unwrap();
+        assert!(after.contains("llama-NEW-2"), "{}", after);
+        assert!(after.contains("\r\n"), "必须保留 CRLF");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_debug_listening_ports() {
+        let set = listening_ports();
+        let mut v: Vec<&String> = set.iter().collect();
+        v.sort();
+        println!("COUNT={} PORTS={:?}", set.len(), v);
+    }
+
+    #[test]
+    fn test_meta_roundtrip() {
+        let tmp = std::env::temp_dir().join("ai-launcher-test-meta");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // .bat：已有 @name 行，改值后读回
+        let bat = tmp.join("30-x.bat");
+        std::fs::write(&bat, "@echo off\r\nrem @name 旧名字\r\nrem @port 8080\r\n").unwrap();
+        set_meta(&bat, "@name", "新名字").unwrap();
+        assert_eq!(read_meta(&bat, "@name").as_deref(), Some("新名字"));
+        let txt = std::fs::read_to_string(&bat).unwrap();
+        assert!(txt.contains("rem @name 新名字"));
+        assert!(!txt.contains("旧名字"));
+
+        // .sh：没有该行时插在 shebang 之后
+        let sh = tmp.join("31-y.sh");
+        std::fs::write(&sh, "#!/bin/bash\nPORT=8080\n").unwrap();
+        set_meta(&sh, "@note", "备注内容").unwrap();
+        assert_eq!(read_meta(&sh, "@note").as_deref(), Some("备注内容"));
+        let txt2 = std::fs::read_to_string(&sh).unwrap();
+        assert!(txt2.contains("# @note 备注内容"));
+        assert_eq!(txt2.lines().next(), Some("#!/bin/bash"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_resolve_output_dir() {
+        // 用户指定了就原样用（前后空白会被去掉）
+        assert_eq!(resolve_output_dir("C:\\X", "  D:\\pics  "), "D:\\pics");
+        // 没指定 + 目录不存在：仍然给出 <root>\output 这个约定路径
+        let auto = resolve_output_dir("C:\\definitely-not-here-9x8", "");
+        assert!(auto.ends_with("output"), "got {auto}");
+        // 连 ComfyUI 目录都没设 → 空
+        assert_eq!(resolve_output_dir("", ""), "");
+    }
+
+    #[test]
+    fn test_workflow_name_strip() {
+        // 工作流文件名带编号时，生成的条目名不该重复编号
+        assert_eq!(wf_display_name("01_文生图_Z-Image-Turbo-INT8"), "文生图_Z-Image-Turbo-INT8");
+        assert_eq!(wf_display_name("10-只做立绘_狐耳少女生图"), "只做立绘_狐耳少女生图");
+        assert_eq!(wf_display_name("无编号工作流"), "无编号工作流");
+        assert_eq!(wf_display_name("01"), "01");
+    }
+
+    #[test]
+    fn test_comfy_url_with_workflow_encodes() {
+        let u = comfy_url_with_workflow_at("8081", Some("02_文生图_Qwen-Image-2.1-无审查.json"));
+        assert!(u.starts_with("http://127.0.0.1:8081/?workflow="), "{}", u);
+        assert!(u.contains("%E6%96%87"), "中文应被百分号编码: {}", u);
+        assert!(!u.contains(' '), "不该有裸空格: {}", u);
+        let plain = comfy_url_with_workflow_at("8090", None);
+        assert_eq!(plain, "http://127.0.0.1:8090/");
+    }
+
+    #[test]
+    fn test_model_rename() {
+        let mut store = crate::model_store::ModelStore::default();
+        for name in ["a", "b"] {
+            store.models.push(crate::model_store::LlamaModel {
+                name: name.to_string(),
+                ..Default::default()
+            });
+        }
+        assert!(store.rename("a", "c"));
+        assert!(store.models.iter().any(|x| x.name == "c"));
+        assert!(!store.rename("c", "b"), "重名应失败");
+        assert!(!store.rename("nope", "z"), "不存在的名字应失败");
+    }
+
+    #[test]
+    fn test_update_port() {
+        let content = "# @num 01\n# @port 8080\n\n#!/bin/bash\nPORT=8080\n";
+        let updated = update_port(content, "8088");
+        assert!(updated.contains("# @port 8088"), "元数据 @port 应改为 8088");
+        assert!(updated.contains("PORT=8088"), "PORT 变量应改为 8088");
+        assert!(!updated.contains("8080"), "不应残留 8080");
+    }
+
+    #[test]
+    fn test_parse_llama_version() {
+        let out = "version: 1.0.0-dev (build 1, commit b1b770d)\nbuilt with Clang 22.0.0 for Linux x86_64\n";
+        assert_eq!(parse_llama_version(out), "1.0.0-dev (build 1, commit b1b770d)");
+    }
+
+    #[test]
+    fn test_scan() {
+        let scripts = scan_scripts();
+        println!("扫描到 {} 个脚本", scripts.len());
+        for s in &scripts {
+            println!("  {} [{}] :{}  {}", s.num, s.kind.label(), s.port, s.name);
+            assert_eq!(s.num.len(), 2, "编号应为两位数字");
+            assert!(!s.name.is_empty(), "名字不应为空");
+        }
+    }
+
+
+    #[test]
+    fn test_extract_speed() {
+        let log = r#"0.06.528.701 I slot print_timing: id 0 | task 0 | prompt eval time = 82.02 ms / 14 tokens ( 5.86 ms per token, 170.69 tokens per second)
+0.06.528.705 I slot print_timing: id 0 | task 0 | eval time = 515.51 ms / 30 tokens ( 17.78 ms per token, 56.25 tokens per second)
+"#;
+        let (prompt, eval) = extract_speed(log);
+        assert_eq!(prompt, "170.69 t/s", "预填速度应为 170.69 t/s，实际: {}", prompt);
+        assert_eq!(eval, "56.25 t/s", "解码速度应为 56.25 t/s，实际: {}", eval);
+    }
+
+    #[test]
+    fn test_extract_stats() {
+        let log = r#"0.02.816.647 I srv load_model: initializing, n_slots = 1, n_ctx_slot = 262144, kv_unified = 'false'
+0.07.404.431 I slot print_timing: prompt eval time = 77.88 ms / 18 tokens ( 231.14 tokens per second)
+0.07.404.435 I slot print_timing: eval time = 1397.93 ms / 80 tokens ( 56.51 tokens per second)
+0.12.660.130 I slot print_timing: draft acceptance = 0.75926 ( 41 accepted / 54 generated), mean len = 3.28
+"#;
+        let stats = extract_stats(log);
+        assert_eq!(stats.prompt_speed, "231.14 t/s");
+        assert_eq!(stats.eval_speed, "56.51 t/s");
+        assert_eq!(stats.draft_accept, "75.9%");
+        assert_eq!(stats.kv_ctx, "256K");
+    }
+
+    #[test]
+    fn test_parse_bench_tg() {
+        let md = r#"| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |
+| qwen35 9B Q6_K                 |   7.03 GiB |     9.20 B | ROCm       |  99 |   1 |           pp256 |        893.16 ± 0.00 |
+| qwen35 9B Q6_K                 |   7.03 GiB |     9.20 B | ROCm       |  99 |   1 |           tg128 |         57.85 ± 0.00 |
+"#;
+        let tps = parse_bench_tg(md);
+        assert_eq!(tps, 57.85, "应解析出 tg128 的 57.85，实际: {}", tps);
+    }
+
+    #[test]
+    fn test_tune_parse_and_apply() {
+        let content = r#"ARGS=(
+  --ctx-size 8192
+  -ngl 99
+  -fa on
+  -t 6
+)
+"#;
+        let p = TuneParams::from_content(content);
+        assert_eq!(p.ctx, "8192");
+        assert_eq!(p.ngl, "99");
+        assert_eq!(p.fa, "on");
+        assert_eq!(p.threads, "6");
+
+        // 修改 ctx 和 threads
+        let mut p2 = p.clone();
+        p2.ctx = "16384".to_string();
+        p2.threads = "8".to_string();
+        let out = apply_tune(content, &p2);
+        assert!(out.contains("--ctx-size 16384"), "ctx 应替换为 16384，实际: {}", out);
+        assert!(out.contains("-t 8"), "threads 应替换为 8，实际: {}", out);
+        assert!(out.contains("-ngl 99"), "未改的 ngl 应保留");
+    }
+    /// 真实起停测试：只在 Linux 上手动跑（会真的拉起 llama-server 读 7GB 模型）。
+    /// 用法：AI_LAUNCHER_LIVE_TEST=1 cargo test --release --target-dir ... test_live_start_stop -- --ignored --nocapture
+    #[test]
+    #[ignore = "会真的启动引擎，需要 AI_LAUNCHER_LIVE_TEST=1"]
+    #[cfg(not(target_os = "windows"))]
+    fn test_live_start_stop_linux() {
+        if std::env::var("AI_LAUNCHER_LIVE_TEST").is_err() {
+            println!("未设置 AI_LAUNCHER_LIVE_TEST=1，跳过");
+            return;
+        }
+        let all = super::scan_scripts();
+        let s = match all.iter().find(|x| x.num == "01") {
+            Some(v) => v.clone(),
+            None => {
+                println!("没有 01 号脚本，跳过");
+                return;
+            }
+        };
+        println!("[目标] {} {} :{}", s.num, s.name, s.port);
+        let paths = super::LaunchPaths {
+            llama: String::new(),
+            sd: String::new(),
+            comfy: String::new(),
+            strata: String::new(),
+            comfy_pure: true,
+            open_browser: false,
+        };
+        let msg = super::start_script(&s, &all, &paths, None).unwrap_or_else(|e| e);
+        println!("[start] {}", msg);
+
+        let mut up = false;
+        for i in 1..=40 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let procs = crate::system::all_processes();
+            let (running, loading) = super::run_state(&s, &procs, &std::collections::HashSet::new());
+            let listening = super::port_listening(&s.port);
+            println!("[{:2}s] running={} loading={} listening={}", i, running, loading, listening);
+            if running {
+                up = true;
+                break;
+            }
+        }
+        let log = s.log_path();
+        let tail = super::read_tail_lines(&log, 5);
+        if !tail.trim().is_empty() {
+            println!("[日志尾部]\n{}", tail);
+        }
+        assert!(up, "40 秒内没有起来");
+
+        let msg2 = super::stop_script(&s);
+        println!("[stop] {}", msg2);
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        assert!(!super::port_listening(&s.port), "停止后端口仍被占用");
+        println!("[OK] 起停闭环通过");
+    }
+    /// 真实端口冲突测试：占住 8080 后启动应被拒绝。
+    #[test]
+    #[ignore = "需要 AI_LAUNCHER_LIVE_TEST=1"]
+    #[cfg(not(target_os = "windows"))]
+    fn test_live_port_conflict_linux() {
+        if std::env::var("AI_LAUNCHER_LIVE_TEST").is_err() {
+            println!("未设置 AI_LAUNCHER_LIVE_TEST=1，跳过");
+            return;
+        }
+        let mut hog = match std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import socket,time;s=socket.socket();s.bind(('0.0.0.0',8080));s.listen(1);time.sleep(120)",
+            ])
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                println!("python3 起不来，跳过: {}", e);
+                return;
+            }
+        };
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        // 端口缓存 TTL 1200ms，等它过期再看
+        std::thread::sleep(std::time::Duration::from_millis(1400));
+        println!("[占用检查] 8080 listening = {}", super::port_listening("8080"));
+        let all = super::scan_scripts();
+        let s = all.iter().find(|x| x.num == "01").unwrap().clone();
+        let paths = super::LaunchPaths {
+            llama: String::new(),
+            sd: String::new(),
+            comfy: String::new(),
+            strata: String::new(),
+            comfy_pure: true,
+            open_browser: false,
+        };
+        let msg = super::start_script(&s, &all, &paths, None).unwrap_or_else(|e| e);
+        println!("[冲突提示] {}", msg);
+        let _ = hog.kill();
+        let _ = hog.wait();
+        assert!(msg.contains("已被占用"), "应提示端口冲突，实际: {}", msg);
+    }
+
+    /// 调优相关探测：物理核心、显存、GGUF 头。
+    #[test]
+    #[ignore = "需要 AI_LAUNCHER_LIVE_TEST=1"]
+    #[cfg(not(target_os = "windows"))]
+    fn test_live_tune_probe_linux() {
+        if std::env::var("AI_LAUNCHER_LIVE_TEST").is_err() {
+            println!("未设置 AI_LAUNCHER_LIVE_TEST=1，跳过");
+            return;
+        }
+        let cores = super::physical_cores();
+        let vram = super::vram_mb();
+        println!("[核心] {}", cores);
+        println!("[显存] {:?}", vram);
+        assert!(cores > 0, "物理核心数应大于 0");
+
+        let model = "/home/hermit/Documents/Strata/Models/index-mt9b/Index-Translate-9B.Q6_K.gguf";
+        if !std::path::Path::new(model).exists() {
+            println!("[gguf] {} 不存在，跳过", model);
+            return;
+        }
+        let meta = super::read_gguf_meta(model).expect("应能读出 gguf 头");
+        println!(
+            "[gguf] blocks={} heads={} heads_kv={} k={} v={} interval={} n_ctx_train={}",
+            meta.block_count,
+            meta.head_count,
+            meta.head_count_kv,
+            meta.key_length,
+            meta.value_length,
+            meta.full_attention_interval,
+            meta.context_length
+        );
+        println!("[kv] 每 token {} 字节", meta.kv_bytes_per_token());
+        assert!(meta.block_count > 0 && meta.context_length > 0);
+        let ctx = super::estimate_ctx(model, &meta);
+        println!("[估算 ctx] {:?}", ctx);
+    }
+
+    /// 局域网共享时走独立端口：应真的监听到 8090 而不是脚本里的 8080。
+    #[test]
+    #[ignore = "需要 AI_LAUNCHER_LIVE_TEST=1，会真的启动引擎"]
+    #[cfg(not(target_os = "windows"))]
+    fn test_live_lan_override_linux() {
+        if std::env::var("AI_LAUNCHER_LIVE_TEST").is_err() {
+            println!("未设置 AI_LAUNCHER_LIVE_TEST=1，跳过");
+            return;
+        }
+        let all = super::scan_scripts();
+        let s = all.iter().find(|x| x.num == "01").unwrap().clone();
+        let paths = super::LaunchPaths {
+            llama: String::new(),
+            sd: String::new(),
+            comfy: String::new(),
+            strata: String::new(),
+            comfy_pure: true,
+            open_browser: false,
+        };
+        super::set_lan_share(true);
+        let msg = super::start_script(&s, &all, &paths, Some("8090")).unwrap_or_else(|e| e);
+        println!("[start] {}", msg);
+        let mut ok = false;
+        for i in 1..=40 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let listening = super::port_listening("8090");
+            println!("[{:2}s] 8090 listening={}", i, listening);
+            if listening {
+                ok = true;
+                break;
+            }
+        }
+        let stop_msg = super::stop_script(&s);
+        println!("[stop] {}", stop_msg);
+        super::set_lan_share(false);
+        assert!(ok, "局域网端口 8090 没监听");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(!super::port_listening("8090"), "停止后 8090 仍占用");
+    }
+
+}

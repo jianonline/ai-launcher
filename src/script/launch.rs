@@ -1,0 +1,925 @@
+//! 脚本启停、模型库直启（llama.cpp / Strata）与组合启动。
+
+use super::*;
+
+/// 启动时用到的可覆盖路径（来自设置页配置）。
+#[derive(Clone, Default)]
+pub struct LaunchPaths {
+    pub llama: String,  // llama.cpp bin 目录
+    pub sd: String,     // sd.cpp 目录
+    pub comfy: String,  // ComfyUI 工作目录
+    pub strata: String, // Strata 安装目录（含 control\bin）
+    /// ComfyUI 纯净模式：用白名单把 FreeVideo 这类接管网页的插件排除在外
+    pub comfy_pure: bool,
+    /// 启动后自动打开浏览器（默认关，开关在设置页）
+    pub open_browser: bool,
+}
+
+/// 把脚本里的端口写法替换成新端口。
+/// 脚本自己 `set "PORT=8080"` 是硬编码的，环境变量盖不住，只能改文本。
+fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
+    if old.trim().is_empty() || old == new {
+        return content.to_string();
+    }
+    let mut out = content.to_string();
+    for pat in [
+        format!("PORT=\"{}\"", old),
+        format!("PORT={}", old),
+        format!("--port {}", old),
+        format!("--port={}", old),
+        format!("-p {}", old),
+        format!("@port {}", old),
+    ] {
+        if pat.contains(old) {
+            out = out.replace(&pat, &pat.replace(old, new));
+        }
+    }
+    out
+}
+
+/// 局域网共享时用独立端口：复制一份脚本、把端口改掉，再启动这一份。
+/// 直接改原脚本会污染用户的文件，所以放 scripts/.lan/ 下。
+fn make_port_override_script(
+    s: &ModelScript,
+    new_port: &str,
+    extra_args: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let content = std::fs::read_to_string(&s.path)?;
+    let rewritten = rewrite_port_text(&content, &s.port, new_port);
+    let rewritten = inject_extra_args(&rewritten, extra_args);
+    let dir = scripts_dir().join(".lan");
+    std::fs::create_dir_all(&dir)?;
+    let name = s
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("lan-{}.bat", s.num));
+    let work = dir.join(&name);
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 的 cmd 对纯 LF 换行的 .bat 会按块乱读（set "PORT=..." 被拆成碎片），
+        // 一律转成 CRLF 再写。
+        let mut crlf = String::with_capacity(rewritten.len() + rewritten.len() / 8);
+        for line in rewritten.lines() {
+            crlf.push_str(line);
+            crlf.push_str("\r\n");
+        }
+        std::fs::write(&work, crlf)?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 反过来：Linux 的 bash 见到 CRLF 会报 bad interpreter，必须原样（LF）写。
+        std::fs::write(&work, &rewritten)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    // 不再套 _run 包装器：启动器自己把 cmd 的 stdout/stderr 指向日志文件，
+    // 包装器里再 >> 一次会开两个句柄写同一个文件，内容会交错。
+    Ok(work)
+}
+
+/// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
+/// 通过环境变量覆盖脚本默认路径（llama/sd/comfy）。
+pub fn start_script(
+    s: &ModelScript,
+    all: &[ModelScript],
+    paths: &LaunchPaths,
+    port_override: Option<&str>,
+) -> Result<String, String> {
+    // 只在同一互斥组内清场：llama/strata 一组、ComfyUI/SD 一组，两组可各跑一个
+    let _ = take_script_log_note();
+    let group = kind_group(s.kind);
+    let mut stopped = Vec::new();
+    for other in all {
+        if other.num != s.num && other.running && kind_group(other.kind) == group {
+            stop_script(other);
+            stopped.push(other.num.clone());
+        }
+    }
+    // 对话类还要清掉「模型库直接启动」的 llama-server 与残留 strata，否则端口会撞
+    #[cfg(target_os = "windows")]
+    if group == 0 {
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/IM", "llama-server.exe"])
+            .output();
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/IM", "strata.exe"])
+            .output();
+    }
+
+    // 同一脚本还在「启动中/运行中」就别再起第二份：ComfyUI 冷启动要 20~30 秒，
+    // 用户等不及再点一次会拉起第二个 python，它和第一个抢 ComfyUI 自己的
+    // user/comfyui.log，两秒后报「启动后立刻退出（退出码 1）」，界面反而变回「已停止」。
+    let skey = script_key(s);
+    if launch_pid_alive(&skey) {
+        return Ok(crate::tf!(
+            "{} 号已经在启动或运行中，要重来请先点「停止」",
+            s.num
+        ));
+    }
+
+    // 端口冲突提醒：同组已经停了，端口还占着就是别的程序在用。
+    // 注意要检查「实际要启动的端口」——局域网共享时是共享端口，不是脚本里的原端口。
+    let want_port = port_override
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(s.port.as_str());
+    trace(&format!(
+        "[enter] num={} want_port={} override={:?}",
+        s.num,
+        want_port,
+        port_override
+    ));
+    if port_listening(want_port) {
+        trace(&format!("[exit] 端口 {} 已被占用 -> Err", want_port));
+        return Err(format!(
+            "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情页换个端口",
+            want_port,
+            port_owner(want_port)
+        ));
+    }
+
+    // 连点保护：从 cmd 拉起到 python 监听有 1~3 秒（ComfyUI 冷启动更久），
+    // 这期间端口还没 listen、进程指纹也对不上，界面会显示成未启动；
+    // 用户再点一次就会起第二个实例抢同一个端口，第二个必崩 → 「提示已启动却没起来」。
+    let skey = script_key(s);
+    if launch_in_flight(&skey) {
+        trace("[exit] in_flight -> Ok(正在启动中)");
+        return Ok(crate::tf!("{} 号正在启动中，请稍候…", s.num));
+    }
+    mark_launch(&skey);
+    trace("[pass] 端口空闲、非连点");
+
+    // 脚本里不再写死 llama.cpp 版本，统一 call scripts\llama-path.bat —— 每次启动刷新一次，
+    // 保证设置里改了路径之后，所有脚本立刻跟着走。
+    let _ = write_path_env_files(paths);
+
+    // 每次启动从空日志开始：先截断上一次的追加内容，日志页就只会显示这一次。
+    // 截断失败（文件还被旧进程占着之类）不拦启动，继续追加即可。
+    {
+        let logf = s.log_path();
+        if let Some(d) = logf.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::File::create(&logf);
+    }
+
+    // 局域网共享 / ComfyUI 调参都是「不碰原脚本，生成一份副本再跑」：
+    // 共享时改端口，调参时把 @comfy_args 追加到启动行。
+    let mut extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
+    // Strata 的视觉开关：@vision 非空且不是 auto 时追加 --vision <值>（off/on/gpu/cpu）。
+    // 默认（不配置）交给 strata 自己判断：模型能读图、引擎有 picture reader 就自动开。
+    if s.kind == ScriptKind::Strata {
+        if let Some(v) = read_meta(&s.path, "@vision") {
+            let v = v.trim().to_string();
+            if !v.is_empty() && v != "auto" {
+                if !extra_args.trim().is_empty() {
+                    extra_args.push(' ');
+                }
+                extra_args.push_str("--vision ");
+                extra_args.push_str(&v);
+            }
+        }
+        // 固定 API Key：@api_key 非空时追加 --api-key <值>，否则让 strata 随机生成。
+        if let Some(k) = read_meta(&s.path, "@api_key") {
+            let k = k.trim().to_string();
+            if !k.is_empty() {
+                if !extra_args.trim().is_empty() {
+                    extra_args.push(' ');
+                }
+                extra_args.push_str("--api-key ");
+                extra_args.push_str(&k);
+            }
+        }
+    }
+    // 纯净 ComfyUI：把 FreeVideo 这类接管网页的插件排除掉（用户在 @comfy_args 里
+    // 自己写了 --disable-all-custom-nodes 就尊重他的选择，不重复追加）
+    if s.kind == ScriptKind::Sd
+        && paths.comfy_pure
+        && !extra_args.contains("--disable-all-custom-nodes")
+    {
+        let pure = comfy_pure_args(&paths.comfy);
+        if !pure.is_empty() {
+            if !extra_args.trim().is_empty() {
+                extra_args.push(' ');
+            }
+            extra_args.push_str(&pure);
+        }
+    }
+    let override_port = port_override
+        .map(|np| np.trim().to_string())
+        .filter(|np| !np.is_empty() && np != &s.port);
+    let launch_path = if override_port.is_some() || !extra_args.trim().is_empty() {
+        let np = override_port.unwrap_or_else(|| s.port.clone());
+        match make_port_override_script(s, &np, &extra_args) {
+            Ok(p) => p,
+            Err(e) => return Err(crate::tf!("生成启动副本失败：{}", e)),
+        }
+    } else {
+        s.path.clone()
+    };
+
+    #[allow(unused_variables)]
+    #[cfg(target_os = "windows")]
+    let out = {
+        // Windows: .bat 用 cmd start 直接跑；.sh 需要 bash（Git Bash / MSYS2）
+        let is_sh = s
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("sh"))
+            .unwrap_or(false);
+        let bash = if is_sh { find_bash() } else { None };
+        if is_sh && bash.is_none() {
+            return Err(format!(
+                "{} 是 .sh 脚本，需要 bash 才能启动：请安装 Git for Windows，或改用同编号的 .bat",
+                launch_path.display()
+            ));
+        }
+        let mut cmd = crate::proc::hidden("cmd");
+        // 显式给 cmd 定工作目录：脚本里那句 cd /d "%WORK_DIR%" 靠不住——
+        // 工作流自动生成的副本、路径带空格、行尾标点吃掉 CR 都会让它失效，
+        // 一旦失效 python.exe 就会去 D:\codex\ai-launcher\ComfyUI\main.py 找文件。
+        // 启动器自己把 cwd 定对，脚本里 cd 成不成功都不影响。
+        let want_cwd = if s.kind == ScriptKind::Sd {
+            if paths.comfy.is_empty() { None } else { Some(paths.comfy.clone()) }
+        } else if paths.llama.is_empty() {
+            None
+        } else {
+            Some(paths.llama.clone())
+        };
+        if let Some(d) = want_cwd {
+            let p = std::path::PathBuf::from(&d);
+            if p.is_dir() {
+                cmd.current_dir(p);
+            }
+        }
+        // 脚本里可以用 %LAN_HOST% 决定监听地址（局域网共享开关）
+        cmd.env("LAN_HOST", lan_host());
+        // 让 llama-server 默认暴露 Prometheus /metrics（--metrics 的环境变量形式），
+        // 用量统计 tab 靠它读 token 累计；不支持 metrics 的引擎会忽略这个变量。
+        cmd.env("LLAMA_ARG_ENDPOINT_METRICS", "1");
+        // 脚本里的 start "" "http://..." 只在 AI_OPEN_BROWSER=1 时才执行
+        cmd.env(
+            "AI_OPEN_BROWSER",
+            if paths.open_browser { "1" } else { "0" },
+        );
+        if let Some(bash) = bash {
+            cmd.args(["/c"]).arg(&bash).arg(&launch_path);
+            // .sh 脚本认 LLAMA / SD / WORK
+            if !paths.llama.is_empty() {
+                cmd.env("LLAMA", &paths.llama);
+            }
+            if !paths.sd.is_empty() {
+                cmd.env("SD", &paths.sd);
+            }
+            if !paths.comfy.is_empty() {
+                cmd.env("WORK", &paths.comfy);
+            }
+        } else {
+            // 别给 cmd 传带引号的复合命令串：Rust 会把内层引号转义成 \"，cmd 不认。
+            // 中文乱码的真正原因是 bat 行尾全角标点（UTF-8 尾字节撞 GBK 前导字节吞 CR），
+            // 已在 scripts/llama/*.bat 里把 echo 行尾统一成半角。
+            cmd.args(["/c"]).arg(&launch_path);
+            if !paths.llama.is_empty() {
+                cmd.env("LLAMA_DIR", &paths.llama);
+            }
+            if !paths.sd.is_empty() {
+                cmd.env("SD_DIR", &paths.sd);
+            }
+            if !paths.comfy.is_empty() {
+                cmd.env("WORK_DIR", &paths.comfy);
+            }
+        }
+        // 不再 `start /min` 弹黑框：cmd 在自己的隐藏窗口里跑，输出直接进日志文件，
+        // 日志页就能看到原先黑框里的全部内容。stdin 给 null 是为了脚本末尾的 pause
+        // 立刻收到 EOF 退出，不会挂在后台。
+        cmd.stdin(std::process::Stdio::null());
+        let logf = s.log_path();
+        if let Some(dir) = logf.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let log_file: Option<std::fs::File> = match std::fs::File::create(&logf) {
+            Ok(f) => Some(f),
+            Err(first) => {
+                // 打不开的常见原因：旧实例独占着它、文件带了只读属性、安全软件短暂锁住，
+                // 或者 %LOCALAPPDATA% 目录被清理过。先删掉重建，再不行换备用文件名——
+                // 日志只是诊断手段，不该因为它把模型挡在门外。
+                let _ = std::fs::remove_file(&logf);
+                match std::fs::File::create(&logf) {
+                    Ok(f) => Some(f),
+                    Err(second) => {
+                        let alt = logf.with_file_name(format!(
+                            "{}.{}.log",
+                            logf.file_stem()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("launcher"),
+                            std::process::id()
+                        ));
+                        match std::fs::File::create(&alt) {
+                            Ok(f) => {
+                                crate::script::script_log_note(format!(
+                                    "提示：主日志被旧实例占用，本次日志写在 {}",
+                                    alt.display()
+                                ));
+                                trace(&format!("[log] fallback -> {}", alt.display()));
+                                Some(f)
+                            }
+                            Err(third) => {
+                                // 最后兜底：连日志目录整个都不可写（组策略/权限/目录被锁），
+                                // 退到临时目录。日志只是诊断手段，不该把模型挡在门外。
+                                let tmp_dir = std::env::temp_dir().join("ai-launcher");
+                                let _ = std::fs::create_dir_all(&tmp_dir);
+                                let tmp = tmp_dir.join(format!(
+                                    "{}.{}.log",
+                                    logf
+                                        .file_stem()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("launcher"),
+                                    std::process::id()
+                                ));
+                                match std::fs::File::create(&tmp) {
+                                    Ok(f) => {
+                                        crate::script::script_log_note(format!(
+                                            "提示：日志目录不可写，本次日志写在 {}",
+                                            tmp.display()
+                                        ));
+                                        trace(&format!("[log] fallback temp -> {}", tmp.display()));
+                                        Some(f)
+                                    }
+                                    Err(fourth) => {
+                                        // 四级全失败也不该挡住模型：日志只是诊断手段。
+                                        // 真遇到「刚开机就 AccessDenied」这种怪事，宁可少一份
+                                        // 日志，也不能让用户点半天起不来。
+                                        trace(&format!(
+                                            "[log] create FAIL: {} / {} / {} / {} (path {})",
+                                            first,
+                                            second,
+                                            third,
+                                            fourth,
+                                            logf.display()
+                                        ));
+                                        crate::script::script_log_note(format!(
+                                            "提示：日志文件打不开（{}），本次启动不写日志",
+                                            first
+                                        ));
+                                        None
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        match log_file {
+            Some(f) => {
+                trace("[log] create+truncate ok");
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(std::process::Stdio::from(f2));
+                }
+                cmd.stderr(std::process::Stdio::from(f));
+            }
+            None => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+            }
+        }
+        let sp = cmd.spawn();
+        match &sp {
+            Ok(c) => trace(&format!("[spawn] ok pid={:?}", c.id())),
+            Err(e) => trace(&format!("[spawn] FAIL: {}", e)),
+        }
+        sp
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let out = {
+        // Linux: setsid bash 脱离进程组，stdin 重定向 null
+        let mut cmd = crate::proc::hidden("setsid");
+        cmd.arg("bash")
+            .env("LAN_HOST", lan_host())
+            .env(
+                "AI_OPEN_BROWSER",
+                if paths.open_browser { "1" } else { "0" },
+            )
+            .arg(&launch_path)
+            .env("AI_IN_TERMINAL", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if !paths.llama.is_empty() {
+            cmd.env("LLAMA", &paths.llama);
+        }
+        if !paths.sd.is_empty() {
+            cmd.env("SD", &paths.sd);
+        }
+        if !paths.comfy.is_empty() {
+            cmd.env("WORK", &paths.comfy);
+        }
+        cmd.spawn()
+    };
+
+    match out {
+        Ok(mut child) => {
+            // 起完等一小会儿：脚本里 cd / %WRAP% 失败会在毫秒级退出。
+            // 这时若照报「已启动」就是在骗人，把退出码直接说出来。
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            let early = child.try_wait();
+            if let Ok(Some(st)) = early {
+                trace(&format!("[exit] 350ms 内已退出 code={:?}", st.code()));
+                return Err(crate::tf!(
+                    "启动后立刻退出（退出码 {}），脚本没跑起来",
+                    st.code().unwrap_or(-1),
+                ));
+            }
+            trace("[pass] 350ms 后仍存活");
+            let want = port_override
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .unwrap_or(s.port.as_str());
+            set_port_override(&script_key(s), want);
+            // 记下这个脚本自己起的 cmd pid：以后靠它认领端口，而不是靠端口覆盖记录。
+            record_launch_pid(&script_key(s), child.id());
+            let lan_note = if launch_path != s.path {
+                crate::tf!("，局域网端口 {}", port_override.unwrap_or("").trim())
+            } else {
+                String::new()
+            };
+            let note = take_script_log_note()
+                .map(|n| format!("；{}", n))
+                .unwrap_or_default();
+            if stopped.is_empty() {
+                Ok(crate::tf!("已发出启动 {} 号{}（加载中，起来后列表会变绿）{}", s.num, lan_note, note))
+            } else {
+                Ok(crate::tf!("已发出启动 {} 号（停掉 {}，加载中）{}", s.num, stopped.join(","), note))
+            }
+        }
+        Err(e) => Err(crate::tf!("启动失败：{}", e)),
+    }
+}
+
+/// 直接启动 llama 模型（不依赖脚本）：用 llama.cpp 路径 + 模型参数拼命令。
+/// `llama_bin_dir` 为含 llama-server 的目录，`model` 为模型库条目。
+/// 把「额外参数」这一串拆成 argv：支持用双引号包住带空格的值，
+/// 例如 `--chat-template "chatml" --temp 0.7`。引号本身不进结果。
+pub fn parse_extra_args(extra: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut has = false;
+    for ch in extra.chars() {
+        match ch {
+            '"' => {
+                in_quote = !in_quote;
+                has = true;
+            }
+            c if c.is_whitespace() && !in_quote => {
+                if has || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+pub fn start_llama_direct(
+    llama_bin_dir: &str,
+    model: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> String {
+    let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
+    let server = std::path::Path::new(llama_bin_dir).join(exe);
+
+    if !server.exists() {
+        return crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display());
+    }
+    if !std::path::Path::new(&model.path).exists() {
+        return crate::tf!("模型文件不存在：{}", model.path);
+    }
+
+    // 拼参数
+    let mut args: Vec<String> = Vec::new();
+    args.push("-m".into());
+    args.push(model.path.clone());
+    if !model.mmproj.is_empty() {
+        args.push("--mmproj".into());
+        args.push(model.mmproj.clone());
+    }
+    // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
+    let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None if model.port.is_empty() => model_default_port(model).to_string(),
+        None => model.port.clone(),
+    };
+    args.push("--port".into());
+    args.push(port.to_string());
+    args.push("--host".into());
+    args.push(lan_host().to_string());
+    args.push("--metrics".into());
+
+    let p = &model.params;
+    if !p.ctx.is_empty() {
+        args.push("--ctx-size".into());
+        args.push(p.ctx.clone());
+    }
+    if !p.ngl.is_empty() {
+        args.push("-ngl".into());
+        args.push(p.ngl.clone());
+    }
+    if !p.fa.is_empty() {
+        args.push("-fa".into());
+        args.push(p.fa.clone());
+    }
+    if !p.threads.is_empty() {
+        args.push("-t".into());
+        args.push(p.threads.clone());
+    }
+    if !p.batch.is_empty() {
+        args.push("-b".into());
+        args.push(p.batch.clone());
+    }
+    if !p.parallel.is_empty() {
+        args.push("-np".into());
+        args.push(p.parallel.clone());
+    }
+    // 用户自己加的额外参数，放最后（后面的覆盖前面的，方便临时改行为）
+    args.extend(parse_extra_args(&p.extra));
+
+    // 日志：写文件，UI 的「日志/速度」和运行指标（预填/解码）都靠它
+    let log = model_log_path(model);
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    let out = {
+        // 对话类同时只能有一个引擎：先清场
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/IM", "llama-server.exe"])
+            .output();
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/IM", "strata.exe"])
+            .output();
+        let want_port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None if model.port.is_empty() => model_default_port(model).to_string(),
+        None => model.port.clone(),
+    };
+    if port_listening(&want_port) {
+        return format!(
+            "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
+            want_port,
+            port_owner(&want_port)
+        );
+    }
+
+    let mut cmd = crate::proc::hidden(&server);
+        cmd.args(&args);
+        match std::fs::File::create(&log) {
+            Ok(f) => {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(std::process::Stdio::from(f2));
+                }
+                cmd.stderr(std::process::Stdio::from(f));
+            }
+            Err(_) => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+            }
+        }
+        cmd.spawn()
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let out = {
+        let mut cmd = crate::proc::hidden("setsid");
+        cmd.arg(&server).args(&args).stdin(std::process::Stdio::null());
+        match std::fs::File::create(&log) {
+            Ok(f) => {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(std::process::Stdio::from(f2));
+                }
+                cmd.stderr(std::process::Stdio::from(f));
+            }
+            Err(_) => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+            }
+        }
+        cmd.spawn()
+    };
+    match out {
+        Ok(mut child) => {
+            // 参数写错（比如填了这版不认识的 flag）时 llama-server 会立刻退出，
+            // 这里等一下看它是不是还活着，别让界面傻乎乎显示「加载中」
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if let Ok(Some(st)) = child.try_wait() {
+                let tail = read_tail_lines(&log, 3);
+                let last = tail
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("没有任何输出")
+                    .trim()
+                    .to_string();
+                let code = match st.code() {
+                    Some(c) => crate::tf!("退出码 {}", c),
+                    None => "被中断".to_string(),
+                };
+                return crate::tf!("启动失败（{}）：{}", code, last);
+            }
+            set_port_override(&format!("m:{}", model.name), &port);
+            crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port)
+        }
+        Err(e) => crate::tf!("启动失败：{}", e),
+    }
+}
+
+/// 用 Strata 引擎直启模型库里的模型。
+///
+/// 和 llama.cpp 那套参数完全不同：Strata 自己管 KV 量化、显存、并行，
+/// 只认 `--context / --kv / --parallel / --access`。
+pub fn start_strata_direct(
+    strata_bin: &str,
+    m: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> String {
+    if strata_bin.trim().is_empty() {
+        return "Strata 引擎路径未知，请到设置页点「检测最新版」".to_string();
+    }
+    if !std::path::Path::new(strata_bin).exists() {
+        return format!("找不到 Strata 可执行文件：{}", strata_bin);
+    }
+    if !std::path::Path::new(&m.path).exists() {
+        return format!("模型文件不存在：{}", m.path);
+    }
+
+    let port = port_override
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| model_default_port(m).to_string());
+    if port_listening(&port) {
+        return format!("端口 {} 已被占用{}", port, port_owner(&port));
+    }
+
+    // 同组互斥：llama.cpp 和 Strata 都算「对话」，同时只能有一个
+    let _ = crate::proc::hidden("taskkill").args(["-F", "-IM", "llama-server.exe"]).output();
+    let _ = crate::proc::hidden("taskkill").args(["-F", "-IM", "strata.exe"]).output();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let ctx = {
+        let v = m.params.ctx.trim();
+        if v.is_empty() { "128k".to_string() } else { v.to_string() }
+    };
+    let parallel = {
+        let v = m.params.parallel.trim();
+        if v.is_empty() { "4".to_string() } else { v.to_string() }
+    };
+    let kv = {
+        let v = m.params.kv.trim();
+        if v.is_empty() { "int8".to_string() } else { v.to_string() }
+    };
+    let tune = {
+        let v = m.params.tune.trim();
+        if v.is_empty() { "skip".to_string() } else { v.to_string() }
+    };
+    let access = if lan_share() { "lan" } else { "local" };
+    let preset = format!("{}-{}", m.name.replace(' ', "-"), ctx);
+
+    let log = model_log_path(m);
+    if let Some(parent) = std::path::Path::new(&log).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let out = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
+
+    let args: Vec<String> = vec![
+        "/c".into(),
+        strata_bin.to_string(),
+        "launch".into(),
+        "--model-path".into(),
+        m.path.clone(),
+        "--context".into(),
+        ctx.clone(),
+        "--kv".into(),
+        kv,
+        "--access".into(),
+        access.into(),
+        "--port".into(),
+        port.clone(),
+        "--parallel".into(),
+        parallel,
+        "--tune".into(),
+        tune,
+        "--save-preset".into(),
+        preset,
+        "--no-tui".into(),
+        "--yes".into(),
+    ];
+
+    let mut cmd = crate::proc::hidden("cmd");
+    cmd.args(&args);
+    if let Some(f) = out {
+        if let Ok(f2) = f.try_clone() {
+            cmd.stdout(f2);
+            cmd.stderr(f);
+        }
+    }
+
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            drop(child);
+            set_port_override(&format!("m:{}", m.name), &port);
+            let url = format!("http://127.0.0.1:{}/v1", port);
+            let lan_note = if lan_share() { "，局域网可访问" } else { "" };
+            format!(
+                "已用 Strata 启动 {}（端口 {}{}，PID {}），接口 {}；Strata 加载要两三分钟",
+                m.name, port, lan_note, pid, url
+            )
+        }
+        Err(e) => format!("启动失败：{}", e),
+    }
+}
+
+/// 停止直接启动的 llama 模型（按端口 pkill / taskkill）。
+pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
+    flush_usage();
+    clear_port_override(&format!("m:{}", model.name));
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::proc::hidden("taskkill").args(["/F", "/IM", "llama-server.exe"]).output();
+        crate::tf!("已停止 {}", model.name)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let port = if model.port.is_empty() {
+            model_default_port(model)
+        } else {
+            model.port.as_str()
+        };
+        let _ = crate::proc::hidden("pkill")
+            .args(["-f", &format!("llama-server .*--port {}", port)])
+            .output();
+        crate::tf!("已停止 {}", model.name)
+    }
+}
+
+/// 直接启动模型的日志路径。
+fn model_log_path(model: &crate::model_store::LlamaModel) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+
+    let safe_name = model.name.replace(['/', '\\', ' '], "_");
+    PathBuf::from(format!("{}/ai-launcher", home)).join(format!("{}.log", safe_name))
+}
+
+/// 模型日志文件路径（给 UI 显示用）。
+pub fn model_log_path_display(model: &crate::model_store::LlamaModel) -> String {
+    model_log_path(model).display().to_string()
+}
+
+/// 读取模型库模型的日志尾部。
+pub fn read_model_log_tail(model: &crate::model_store::LlamaModel, lines: usize) -> String {
+    read_tail_lines(&model_log_path(model), lines)
+}
+
+/// 清空模型库模型的日志文件（模型页「清空日志」按钮）。
+pub fn clear_model_log(model: &crate::model_store::LlamaModel) -> bool {
+    std::fs::File::create(model_log_path(model)).is_ok()
+}
+
+/// 停止脚本（按平台）。
+pub fn stop_script(s: &ModelScript) -> String {
+    flush_usage();
+    clear_launch_mark(&script_key(s));
+    #[cfg(target_os = "windows")]
+    {
+        // 1. 按端口找进程、再按脚本名收掉 cmd 窗口。
+        //    ComfyUI 这种跑在 python.exe 上的引擎，光按进程名杀是杀不掉的。
+        //    端口必须用「实际监听的那个」：局域网共享时脚本跑在 8091，而脚本里
+        //    写的是 8081，只看 s.port 会漏掉真正占着端口的 python——它一残留，
+        //    下次启动就会撞端口、还攥着日志句柄，于是「点启动 → 日志打不开」。
+        let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
+        let script_name = s
+            .path
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .replace('\'', "''");
+        if !script_name.is_empty() {
+            let ps = format!(
+                "$ids=@(); if ('{p}' -ne '') {{ $ids += (Get-NetTCPConnection -LocalPort {p} -State Listen -ErrorAction SilentlyContinue).OwningProcess }}; \
+                 $ids += (Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{sn}*' }}).ProcessId; \
+                 $ids += (Get-CimInstance Win32_Process | Where-Object {{ $_.Name -like 'python*' -and $_.CommandLine -like '*ComfyUI\\main.py*' -and $_.CommandLine -like '*--port {p}*' }}).ProcessId; \
+                 $ids | Where-Object {{ $_ }} | Select-Object -Unique | ForEach-Object {{ Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}",
+                p = port,
+                sn = script_name
+            );
+            let _ = crate::proc::hidden("powershell")
+                .args(["-NoProfile", "-Command", &ps])
+                .output();
+        }
+        // 2. 按引擎名兜底
+        let exe = match s.kind {
+            ScriptKind::Strata => "strata",
+            ScriptKind::Sd | ScriptKind::Diffusers => "sd-server",
+            ScriptKind::Llama => "llama-server",
+        };
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/IM", &format!("{}.exe", exe)])
+            .output();
+        // 停止成功后清掉「上次跑在哪个端口」和「pid 记录」：留着它们，下次启动前
+        // 若端口被别的东西占着，会误判成「我们起的」，状态又变成假的运行中。
+        clear_port_override(&script_key(s));
+        clear_launch_pid(&script_key(s));
+        crate::tf!("已停止 {} 号", s.num)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
+        // 所以先按「实际监听的端口」把进程收掉。
+        let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
+        let mut killed = false;
+        if let Some(pid) = port_pid(&port) {
+            let _ = crate::proc::hidden("kill").args(["-TERM", &pid]).output();
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            let _ = crate::proc::hidden("kill").args(["-KILL", &pid]).output();
+            killed = true;
+        }
+        // 顺手跑脚本自己的 --stop，清掉它维护的附带状态
+        let _ = crate::proc::hidden("bash").arg(&s.path).arg("--stop").output();
+        if !killed {
+            match s.kind {
+                ScriptKind::Strata => {
+                    let _ = crate::proc::hidden("pkill").args(["-f", "strata-host"]).output();
+                }
+                ScriptKind::Sd | ScriptKind::Diffusers => {
+                    let _ = crate::proc::hidden("pkill").args(["-f", "sd-server"]).output();
+                    let _ = crate::proc::hidden("pkill").args(["-f", "_saya-proxy.py"]).output();
+                    let _ = crate::proc::hidden("pkill").args(["-f", "serve_saya.py"]).output();
+                }
+                ScriptKind::Llama => {
+                    let _ = crate::proc::hidden("pkill")
+                        .args(["-f", &format!("llama-server .*--port {}", port)])
+                        .output();
+                }
+            }
+        }
+        clear_port_override(&script_key(s));
+        crate::tf!("已停止 {} 号", s.num)
+    }
+}
+
+/// 一键组合：调用 50-一键脚本。
+#[allow(dead_code)] // 一键组合按钮已从界面移除，函数留着备用
+pub fn combo(mode: &str) -> String {
+    let arg = match mode {
+        "all" => "",
+        "chat" => "--chat-only",
+        "draw" => "--draw-only",
+        "stop" => "--stop",
+        "status" => "--status",
+        _ => "",
+    };
+    let script = scripts_dir().parent().map(|p| p.join("50-一键-聊天加自拍.sh"));
+    let script = match script {
+        Some(p) if p.exists() => p,
+        _ => {
+            // 兜底：从旧目录找
+            let old = std::path::PathBuf::from("/home/hermit/Desktop/AI/50-一键-聊天加自拍.sh");
+            if old.exists() {
+                old
+            } else {
+                return "找不到 50-一键脚本".to_string();
+            }
+        }
+    };
+    let mut cmd = crate::proc::hidden("bash");
+    cmd.arg(&script).env("AI_IN_TERMINAL", "1");
+    if !arg.is_empty() {
+        cmd.arg(arg);
+    }
+    match cmd.output() {
+        Ok(_o) => crate::tf!("一键组合 {} 完成", mode),
+        Err(e) => crate::tf!("失败：{}", e),
+    }
+}
+

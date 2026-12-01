@@ -1,0 +1,666 @@
+//! llama.cpp / Strata 调参、基准测试与 GGUF 头解析自动调优。
+
+use super::*;
+
+/// 调参参数（对齐 win11 版）。只针对 llama.cpp 组。
+#[derive(Clone, Default)]
+pub struct TuneParams {
+    pub ctx: String,        // -c / --ctx-size
+    pub kv: String,         // -ctk/-ctv
+    pub fa: String,         // -fa on/off
+    pub ngl: String,        // -ngl
+    pub threads: String,    // -t
+    pub batch: String,      // -b
+    pub parallel: String,   // -np
+    pub think: String,      // --reasoning on/off 或 -rea
+    pub vision: String,     // --mmproj 有无
+}
+
+impl TuneParams {
+    /// 从脚本内容解析当前参数值（未设置则空字符串）。
+    pub fn from_content(content: &str) -> Self {
+        let get_flag = |flags: &[&str]| -> String {
+            // 返回标志后面的值，或 "on"（开关型）
+            for line in content.lines() {
+                let line = line.trim();
+                for f in flags {
+                    if line.starts_with(f) {
+                        let rest = line.trim_start_matches(f).trim();
+                        // 取第一个 token
+                        let val = rest.split_whitespace().next().unwrap_or("").trim_matches('"').trim_matches('\'');
+                        if val.is_empty() {
+                            return "on".to_string();
+                        }
+                        return val.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+        let get_num = |flags: &[&str]| -> String {
+            get_flag(flags).trim_matches(|c: char| !c.is_ascii_digit()).to_string()
+        };
+
+        // ctx
+        let ctx = get_num(&["--ctx-size", "-c "]);
+        // kv: 从 -ctk/-ctv 取值（两者通常一致）
+        let kv = get_flag(&["-ctk ", "-ctv ", "--cache-type-k "]);
+        // fa
+        let fa = get_flag(&["-fa ", "--flash-attn "]);
+        // ngl
+        let ngl = get_num(&["-ngl ", "--gpu-layers "]);
+        // threads
+        let threads = get_num(&["-t ", "--threads "]);
+        // batch
+        let batch = get_num(&["-b ", "--batch-size "]);
+        // parallel
+        let parallel = get_num(&["-np ", "--parallel "]);
+        // think: --reasoning 或 -rea
+        let think = get_flag(&["--reasoning ", "-rea "]);
+        // vision: 是否有 --mmproj
+        let vision = if content.contains("--mmproj") { "on".to_string() } else { "off".to_string() };
+
+        TuneParams { ctx, kv, fa, ngl, threads, batch, parallel, think, vision }
+    }
+}
+
+/// 把调参结果写回脚本（只改 llama.cpp 组，用正则替换 ARGS 里的参数值）。
+/// 返回新的脚本内容。
+pub fn apply_tune(content: &str, p: &TuneParams) -> String {
+    use regex::Regex;
+    let mut out = content.to_string();
+
+    // (参数名, 新值)；新值非空才替换
+    let flag_value: Vec<(&str, &str)> = vec![
+        ("--ctx-size", &p.ctx),
+        ("-ctk", &p.kv),
+        ("-ctv", &p.kv),
+        ("-fa", &p.fa),
+        ("-ngl", &p.ngl),
+        ("-t", &p.threads),
+        ("-b", &p.batch),
+        ("-np", &p.parallel),
+        ("--reasoning", &p.think),
+    ];
+
+    for (flag, val) in flag_value {
+        if val.trim().is_empty() {
+            continue;
+        }
+        let re = Regex::new(&format!(r"{}\s+\S+", regex::escape(flag))).unwrap();
+        out = re.replace(&out, format!("{} {}", flag, val.trim())).to_string();
+    }
+
+    // vision 开关：off 时摘掉 --mmproj 行
+    if p.vision == "off" {
+        let re = Regex::new(r#"(?m)^\s*--mmproj\s+\S+.*\n"#).unwrap();
+        out = re.replace_all(&out, "").to_string();
+    }
+
+    out
+}
+
+/// Strata 引擎启动前可改的参数（对齐 `strata launch` 的 --context/--parallel/--kv/--drafting）。
+#[derive(Clone, Default)]
+pub struct StrataTuneParams {
+    pub context: String,  // --context 8k..512k
+    pub parallel: String, // --parallel 1..16（空=引擎按显卡决定）
+    pub kv: String,       // --kv int8/q4_0/k8v4/fp16
+    pub drafting: String, // --drafting auto/mtp/dflash2/off
+}
+
+impl StrataTuneParams {
+    pub fn from_content(content: &str) -> Self {
+        let get = |flag: &str| -> String {
+            for line in content.lines() {
+                let l = line.trim();
+                if let Some(idx) = l.find(&format!("{} ", flag)) {
+                    let rest = &l[idx + flag.len()..];
+                    let v = rest.trim_start().split_whitespace().next().unwrap_or("");
+                    let v = v.trim_matches('"').trim_matches('\'');
+                    if !v.is_empty() && !v.starts_with('%') && !v.starts_with('^') {
+                        return v.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+        StrataTuneParams {
+            context: get("--context"),
+            parallel: get("--parallel"),
+            kv: get("--kv"),
+            drafting: get("--drafting"),
+        }
+    }
+}
+
+/// 把 Strata 调参写回脚本：已有参数就替换值，没有就插在 `launch` 后面。
+pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
+    use regex::Regex;
+    let mut out = content.to_string();
+    for (flag, val) in [
+        ("--context", &p.context),
+        ("--parallel", &p.parallel),
+        ("--kv", &p.kv),
+        ("--drafting", &p.drafting),
+    ] {
+        let v = val.trim();
+        if v.is_empty() {
+            continue;
+        }
+        let re = Regex::new(&format!(r"{}\s+\S+", regex::escape(flag))).unwrap();
+        if re.is_match(&out) {
+            out = re.replace(&out, format!("{} {}", flag, v)).to_string();
+        } else if let Some(pos) = out.find(" launch ") {
+            let ins = format!(" launch {} {}", flag, v);
+            out.replace_range(pos..pos + " launch".len(), &ins);
+        }
+    }
+    out
+}
+
+/// 基准测试单组结果。
+#[derive(Clone, Debug)]
+pub struct BenchPoint {
+    pub label: String,
+    pub ngl: i32,
+    pub fa: String,
+    pub tps: f64, // tokens per second（tg 生成速度）
+}
+
+/// 实测基准优化：跑 llama-bench 测多组参数，返回结果列表（按 tps 降序）。
+/// 返回 None 表示无法获取模型路径。
+pub fn bench_optimize(s: &ModelScript) -> Option<Vec<BenchPoint>> {
+    let content = s.read_content();
+    let model = extract_model_path(&content)?;
+
+    // llama-bench 路径：优先从脚本的 LLAMA_DIR 提取，否则用默认路径
+    let llama_bin = {
+        if let Some(dir) = extract_var(&content, "LLAMA_DIR") {
+            let exe = if is_windows() { "llama-bench.exe" } else { "llama-bench" };
+            format!("{}/{}", dir.trim_end_matches(['/', '\\']), exe)
+        } else {
+            #[cfg(target_os = "windows")]
+            { "llama-bench.exe".to_string() }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+                format!("{}/llama.cpp/build-v100/bin/llama-bench", home)
+            }
+        }
+    };
+
+    // 测试矩阵：ngl 99（全 GPU）配 fa on/off，ngl 0（纯 CPU）对照
+    let combos: Vec<(i32, &str)> = vec![
+        (99, "on"),
+        (99, "off"),
+        (0, "on"),
+    ];
+
+    let mut results = Vec::new();
+    for (ngl, fa) in combos {
+        let label = if ngl == 99 {
+            format!("GPU(ngl99) fa={}", fa)
+        } else {
+            format!("CPU(ngl0) fa={}", fa)
+        };
+        let mut cmd = crate::proc::hidden(&llama_bin);
+        cmd.arg("-m").arg(&model)
+            .arg("-ngl").arg(ngl.to_string())
+            .arg("-fa").arg(fa)
+            .arg("-n").arg("128")
+            .arg("-p").arg("256")
+            .arg("-r").arg("1")
+            .arg("--no-warmup");
+        // AMD ROCm 需要指定 GFX 版本（仅 Linux AMD）
+        #[cfg(not(target_os = "windows"))]
+        cmd.env("HSA_OVERRIDE_GFX_VERSION", "10.3.0");
+        let out = cmd.output().ok()?;
+
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let tps = parse_bench_tg(&stdout);
+        results.push(BenchPoint {
+            label,
+            ngl,
+            fa: fa.to_string(),
+            tps,
+        });
+    }
+
+    // 按 tps 降序
+    results.sort_by(|a, b| b.tps.partial_cmp(&a.tps).unwrap_or(std::cmp::Ordering::Equal));
+    Some(results)
+}
+
+/// 对任意 .gguf 模型自动调优：跑 llama-bench 测 ngl/fa 组合，返回最优参数集。
+/// `llama_bin_dir` 为含 llama-bench 的目录，`model_path` 为 .gguf 路径。
+/// 返回 None 表示 bench 失败（如找不到 llama-bench）。
+// ============ GGUF 头解析：算 KV cache 好定 ctx ============
+
+/// GGUF 头里挑出来的、算 KV cache 用得上的几个数。
+#[derive(Clone, Default)]
+pub struct GgufMeta {
+    /// general.architecture，比如 qwen4exp / qwen35 / qwen35moe / gemma4 / hy_v3
+    pub arch: String,
+    pub block_count: u64,
+    pub head_count: u64,
+    pub head_count_kv: u64,
+    pub embedding_length: u64,
+    pub context_length: u64,
+    /// 显式给的 key/value 维度（Qwen 这类会给，比 embedding/heads 更准）
+    pub key_length: u64,
+    pub value_length: u64,
+    /// 混合注意力模型（Qwen3.5 这类）：每隔 N 层才有一层全注意力，只有这些层占 KV
+    pub full_attention_interval: u64,
+}
+
+impl GgufMeta {
+    /// 每 token 的 KV cache 字节数（f16 存 K 和 V，各一份）。
+    pub fn kv_bytes_per_token(&self) -> u64 {
+        if self.head_count_kv == 0 || self.head_count == 0 || self.embedding_length == 0 {
+            return 0;
+        }
+        let head_dim = self.embedding_length / self.head_count;
+        let k = if self.key_length > 0 { self.key_length } else { head_dim };
+        let v = if self.value_length > 0 { self.value_length } else { head_dim };
+        // 混合注意力：只有 1/full_attention_interval 的层真正存 KV（SSM 层没有）
+        let layers = if self.full_attention_interval > 0 {
+            self.block_count / self.full_attention_interval
+        } else {
+            self.block_count
+        };
+        if layers == 0 {
+            return 0;
+        }
+        // k + v 两份，每份 f16 两个字节
+        layers * self.head_count_kv * (k + v) * 2
+    }
+}
+
+struct GgufCursor<'a> {
+    d: &'a [u8],
+    p: usize,
+}
+
+impl<'a> GgufCursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.p;
+        let e = s.checked_add(n)?;
+        if e > self.d.len() {
+            return None;
+        }
+        self.p = e;
+        Some(&self.d[s..e])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let b = self.take(8)?;
+        Some(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn string(&mut self) -> Option<String> {
+        let n = self.u64()? as usize;
+        let b = self.take(n)?;
+        Some(String::from_utf8_lossy(b).to_string())
+    }
+    /// 按 GGUF 的类型编号跳过一段值。
+    fn skip(&mut self, ty: u32) -> Option<()> {
+        match ty {
+            0 | 1 | 7 => {
+                self.take(1)?;
+            }
+            2 | 3 => {
+                self.take(2)?;
+            }
+            4 | 5 | 6 => {
+                self.take(4)?;
+            }
+            10 | 11 | 12 => {
+                self.take(8)?;
+            }
+            8 => {
+                self.string()?;
+            }
+            9 => {
+                let et = self.u32()?;
+                let n = self.u64()?;
+                for _ in 0..n {
+                    self.skip(et)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+/// 只读 gguf 头部的 metadata（不加载权重）。失败返回 None，调用方当「不知道」处理。
+///
+/// 注意 key 的前缀跟着 `general.architecture` 走：llama 模型是 `llama.block_count`，
+/// Qwen3.5 是 `qwen35.block_count`，所以必须先读出架构名再按 `<arch>.<字段>` 取值。
+pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 64 * 1024 * 1024];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
+        }
+    }
+    buf.truncate(filled);
+    let mut c = GgufCursor { d: &buf, p: 0 };
+    if c.take(4)? != b"GGUF" {
+        return None;
+    }
+    let _version = c.u32()?;
+    let _tensor_count = c.u64()?;
+    let kv_count = c.u64()?;
+
+    let mut meta = GgufMeta::default();
+    let mut arch = String::new();
+    for _ in 0..kv_count {
+        let key = c.string()?;
+        let ty = c.u32()?;
+        let mut num: Option<u64> = None;
+        let mut text: Option<String> = None;
+        let mut arr_max: Option<u64> = None;
+        match ty {
+            4 => num = c.u32().map(|v| v as u64),
+            10 => num = c.u64(),
+            8 => text = c.string(),
+            9 => {
+                // head_count_kv / full_attention_interval 这类有时是每层一个值的数组，取最大值
+                let et = c.u32()?;
+                let n = c.u64()?;
+                if et == 4 {
+                    for _ in 0..n {
+                        let v = c.u32()? as u64;
+                        arr_max = Some(arr_max.map_or(v, |m: u64| m.max(v)));
+                    }
+                } else {
+                    for _ in 0..n {
+                        c.skip(et)?;
+                    }
+                }
+            }
+            _ => {
+                c.skip(ty)?;
+            }
+        }
+        if key == "general.architecture" {
+            arch = text.unwrap_or_default();
+            continue;
+        }
+        let n = num.or(arr_max).unwrap_or(0);
+        let suffix = if arch.is_empty() {
+            key.as_str()
+        } else if let Some(rest) = key.strip_prefix(&format!("{}.", arch)) {
+            rest
+        } else {
+            continue; // tokenizer./general.* 之类的其他命名空间
+        };
+        match suffix {
+            "block_count" => meta.block_count = n,
+            "attention.head_count" => meta.head_count = n,
+            "attention.head_count_kv" => meta.head_count_kv = n,
+            "embedding_length" => meta.embedding_length = n,
+            "context_length" => meta.context_length = n,
+            "attention.key_length" => meta.key_length = n,
+            "attention.value_length" => meta.value_length = n,
+            "full_attention_interval" => meta.full_attention_interval = n,
+            _ => {}
+        }
+    }
+    meta.arch = arch;
+    if meta.block_count == 0 || meta.head_count == 0 {
+        return None;
+    }
+    // 老模型可能缺 head_count_kv，退化成 MHA
+    if meta.head_count_kv == 0 {
+        meta.head_count_kv = meta.head_count;
+    }
+    Some(meta)
+}
+
+/// gguf 架构 → 该用哪个引擎跑。
+///
+/// Strata 只认它自己实现过的模型类，支持的架构名由
+/// `system::strata_supported_archs()` 在运行时探测（分架构引擎目录 + 主引擎内置），
+/// 其它架构（qwen35 / qwen2 / gemma4 / hy_v3 / hunyuan-dense …）扔给 Strata 会直接报
+/// 「this model type is not supported by the Strata engine」，所以这些只能走 llama.cpp。
+pub fn engine_for_arch(arch: &str) -> &'static str {
+    let a = arch.trim().to_ascii_lowercase();
+    if a.is_empty() {
+        return "llama";
+    }
+    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let supported = CACHE.get_or_init(crate::system::strata_supported_archs);
+    if supported.iter().any(|s| s == &a) {
+        "strata"
+    } else {
+        "llama"
+    }
+}
+
+/// 这个模型最终该用哪个引擎：用户手选优先，否则按缓存的 arch 判断（读不到就 llama.cpp，
+/// llama.cpp 覆盖面更广，失败率更低）。
+pub fn resolve_engine(m: &crate::model_store::LlamaModel) -> &'static str {
+    match m.engine.trim().to_ascii_lowercase().as_str() {
+        "llama" => "llama",
+        "strata" => "strata",
+        _ => {
+            if m.arch.is_empty() {
+                "llama"
+            } else {
+                engine_for_arch(&m.arch)
+            }
+        }
+    }
+}
+
+/// 模型库条目没写端口时的默认值：按解析出的引擎给（llama 8092 / strata 8192）。
+pub fn model_default_port(m: &crate::model_store::LlamaModel) -> &'static str {
+    if resolve_engine(m) == "strata" {
+        "8192"
+    } else {
+        "8092"
+    }
+}
+
+/// 显存（MB）：返回 (已用, 总共)。
+pub(super) fn vram_mb() -> Option<(u64, u64)> {
+    #[cfg(target_os = "windows")]
+    {
+        let out = crate::proc::hidden("nvidia-smi")
+            .args([
+                "--query-gpu=memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().next()?;
+        let mut it = line.split(',');
+        let used = it.next()?.trim().parse::<u64>().ok()?;
+        let total = it.next()?.trim().parse::<u64>().ok()?;
+        return Some((used, total));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for card in 0..8 {
+            let u = format!("/sys/class/drm/card{}/device/mem_info_vram_used", card);
+            let t = format!("/sys/class/drm/card{}/device/mem_info_vram_total", card);
+            if let (Ok(u), Ok(t)) = (std::fs::read_to_string(&u), std::fs::read_to_string(&t)) {
+                if let (Ok(u), Ok(t)) = (u.trim().parse::<u64>(), t.trim().parse::<u64>()) {
+                    return Some((u / 1048576, t / 1048576));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// CPU 物理核数（不是超线程数，llama.cpp 用物理核最快）。
+pub fn physical_cores() -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        let out = crate::proc::hidden("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum",
+            ])
+            .output();
+        if let Ok(o) = out {
+            if let Ok(n) = String::from_utf8_lossy(&o.stdout).trim().parse::<usize>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(t) = std::fs::read_to_string("/proc/cpuinfo") {
+            let n = t
+                .lines()
+                .filter(|l| l.starts_with("cpu cores"))
+                .filter_map(|l| l.split(':').nth(1))
+                .filter_map(|v| v.trim().parse::<usize>().ok())
+                .max()
+                .unwrap_or(0);
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).max(1))
+        .unwrap_or(4)
+}
+
+/// 按显存余量估一个能塞下的 ctx（取 2 的幂，且不超过模型训练长度）。
+pub(super) fn estimate_ctx(model_path: &str, meta: &GgufMeta) -> String {
+    let kv = meta.kv_bytes_per_token();
+    let file_size = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    let Some((used, total)) = vram_mb() else {
+        return String::new();
+    };
+    if kv == 0 {
+        return String::new();
+    }
+    // 当前占用里含桌面/浏览器，按调优时的实测占用留出来
+    let free = total.saturating_sub(used) as u64 * 1024 * 1024;
+    // 权重按 1.1 倍（激活/量化开销）；再留 3GB 给 CUDA context / compute buffer
+    // （实测 9B Q4 + 262144 ctx 会把 20GB 卡吃到 19.5GB，必须留足余量）
+    let usable = free
+        .saturating_sub(file_size + file_size / 10)
+        .saturating_sub(3 * 1024 * 1024 * 1024);
+    // 再打 85 折，避免刚好卡在边界上导致启动即 OOM
+    let usable = usable * 85 / 100;
+    let mut ctx = (usable / kv) as u64;
+    if meta.context_length > 0 {
+        ctx = ctx.min(meta.context_length);
+    }
+    // 取不超过它的最大 2 的幂，夹在 2048..262144
+    let mut pow = 2048u64;
+    while pow * 2 <= ctx && pow * 2 <= 262144 {
+        pow *= 2;
+    }
+    ctx = pow.max(2048).min(262144);
+    ctx.to_string()
+}
+
+pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::model_store::ModelParams> {
+    let exe = if is_windows() { "llama-bench.exe" } else { "llama-bench" };
+    let bench = std::path::Path::new(llama_bin_dir).join(exe);
+    if !bench.exists() {
+        return None;
+    }
+
+    // 测试矩阵
+    let combos: Vec<(i32, &str)> = vec![
+        (99, "on"),
+        (99, "off"),
+        (0, "on"),
+    ];
+
+    let mut best_ngl = 99;
+    let mut best_fa = "on".to_string();
+    let mut best_tps = 0.0;
+
+    for (ngl, fa) in combos {
+        let mut cmd = crate::proc::hidden(&bench);
+        cmd.arg("-m").arg(model_path)
+            .arg("-ngl").arg(ngl.to_string())
+            .arg("-fa").arg(fa)
+            .arg("-n").arg("128")
+            .arg("-p").arg("256")
+            .arg("-r").arg("1")
+            .arg("--no-warmup");
+        #[cfg(not(target_os = "windows"))]
+        cmd.env("HSA_OVERRIDE_GFX_VERSION", "10.3.0");
+        let out = cmd.output().ok()?;
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let tps = parse_bench_tg(&stdout);
+        if tps > best_tps {
+            best_tps = tps;
+            best_ngl = ngl;
+            best_fa = fa.to_string();
+        }
+    }
+
+    // ctx 按 gguf 头 + 当前显存余量估；读不出头就留空（= 用 llama.cpp 默认）
+    let ctx = match read_gguf_meta(model_path) {
+        Some(meta) => estimate_ctx(model_path, &meta),
+        None => String::new(),
+    };
+    Some(crate::model_store::ModelParams {
+        ctx,
+        ngl: best_ngl.to_string(),
+        fa: best_fa,
+        // 物理核数：超线程对 llama.cpp 反而慢
+        threads: physical_cores().to_string(),
+        // 显存宽松给 2048，紧就退到 512
+        batch: "2048".to_string(),
+        parallel: "1".to_string(),
+        extra: String::new(),
+        // llama.cpp 的自动调优不碰 Strata 专用项，留空即用默认（int8 / skip）
+        kv: String::new(),
+        tune: String::new(),
+    })
+}
+
+/// 从 llama-bench 的 md 输出解析生成速度（tg 行的 t/s）。
+pub(super) fn parse_bench_tg(md: &str) -> f64 {
+    for line in md.lines() {
+        if !line.contains("tg") {
+            continue;
+        }
+        // 排除表头行（含 "test" 或 "t/s"）
+        if line.contains("test") || line.contains("t/s") {
+            continue;
+        }
+        // 取最后一个 |...| 单元格的数值
+        let cells: Vec<&str> = line.split('|').collect();
+        if let Some(last) = cells.iter().rev().find(|c| !c.trim().is_empty()) {
+            let last = last.trim();
+            // 提取数字（可能带 ± 误差，取第一个数字）
+            let num: String = last.chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(v) = num.parse::<f64>() {
+                return v;
+            }
+        }
+    }
+    0.0
+}
+

@@ -1,0 +1,347 @@
+//! 日志与速度页、用量统计页、关于页。
+
+use crate::*;
+
+impl App {
+    /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
+    pub(crate) fn log_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+        // 顶部固定一行：运行日志 / 启动记录 切换 + 清空按钮 + 日志文件位置
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.log_show_launch, false, i18n::t("运行日志"));
+            ui.selectable_value(&mut self.log_show_launch, true, i18n::t("操作记录"));
+            ui.separator();
+            if ui.button(i18n::t("清空日志")).clicked() {
+                if script::clear_log(s) {
+                    self.log_cache.clear();
+                    self.message = i18n::t("日志已清空").to_string();
+                } else {
+                    self.message = i18n::t("日志被占用，等模型停稳再清").to_string();
+                }
+            }
+            ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
+            ui.monospace(
+                egui::RichText::new(s.log_actual_path().display().to_string()).size(10.0),
+            );
+        });
+        ui.separator();
+        if self.log_show_launch {
+            egui::ScrollArea::vertical()
+                .max_height(ui.available_height().max(120.0))
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if self.launch_log.is_empty() {
+                        ui.label(egui::RichText::new(i18n::t("还没有启动记录")).weak());
+                    } else {
+                        for line in &self.launch_log {
+                            ui.monospace(egui::RichText::new(line).size(11.0));
+                        }
+                    }
+                });
+        } else if s.running || s.loading {
+            // 从日志提取速度
+            let (prompt, eval) = script::extract_speed(&self.log_cache);
+            if !prompt.is_empty() || !eval.is_empty() {
+                let pv = if prompt.is_empty() { "--".to_string() } else { prompt.clone() };
+                let ev = if eval.is_empty() { "--".to_string() } else { eval.clone() };
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("预填")).weak());
+                    ui.label(egui::RichText::new(pv).color(egui::Color32::from_rgb(80, 200, 120)).strong());
+                    ui.label(egui::RichText::new(i18n::t("· 解码")).weak());
+                    ui.label(egui::RichText::new(ev).color(egui::Color32::from_rgb(80, 200, 120)).strong());
+                });
+                ui.separator();
+            }
+            let log = if self.log_cache.is_empty() {
+                "（日志为空，模型可能还在初始化）".to_string()
+            } else {
+                self.log_cache.clone()
+            };
+            egui::ScrollArea::vertical()
+                .max_height(ui.available_height().max(120.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.monospace(log);
+                });
+        } else {
+            // 未运行：把磁盘上保留期内的历史日志读出来显示，不再只显示一句话
+            let hist = std::fs::read_to_string(s.log_actual_path()).unwrap_or_default();
+            if hist.trim().is_empty() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("模型未运行，没有日志")).weak());
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new(i18n::t("历史日志（模型未运行）"))
+                        .weak()
+                        .size(11.0),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(ui.available_height().max(120.0))
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.monospace(egui::RichText::new(hist).size(11.0));
+                    });
+            }
+        }
+    }
+
+    /// 用量页：读 llama-server 的 /metrics，把 token 累计按卡片铺开。
+    /// 数据层由 script::usage_tick 提供（累计持久化，这里只负责展示）。
+    pub(crate) fn usage_tab(&mut self, ui: &mut egui::Ui, port: &str) {
+        // 1 秒节流：每帧都同步读 /metrics 会把界面拖卡
+        let fresh = self.usage_cache.as_ref().is_some_and(|(p, t, _)| {
+            p == port && t.elapsed() < std::time::Duration::from_secs(1)
+        });
+        let u = if fresh {
+            self.usage_cache.as_ref().and_then(|(_, _, u)| u.clone())
+        } else {
+            let u = script::usage_tick(port);
+            self.usage_cache = Some((port.to_string(), std::time::Instant::now(), u.clone()));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(1000));
+            u
+        };
+
+        ui.add_space(8.0);
+        // 顶部：手动清空 + 语义说明
+        ui.horizontal(|ui| {
+            if ui.small_button(i18n::t("清空用量")).clicked() {
+                script::clear_usage();
+                self.usage_cache = None;
+                self.message = i18n::t("已清空用量统计").to_string();
+                self.message_err = false;
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("累计保存，重启启动器不丢；模型重启只累加新增部分"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
+        ui.separator();
+
+        let Some(u) = u else {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "读不到 /metrics：这个模型可能没开启 metrics 采集（用启动器启动的模型会自动开启）",
+                ))
+                .color(egui::Color32::from_rgb(220, 90, 90))
+                .size(12.0),
+            );
+            return;
+        };
+
+        ui.add_space(4.0);
+        // 第一行：输入 / 输出 / 缓存命中
+        ui.horizontal(|ui| {
+            status_card(
+                ui,
+                i18n::t("输入 Token"),
+                &fmt_num(u.prompt),
+                egui::Color32::from_rgb(80, 200, 120),
+            );
+            status_card(
+                ui,
+                i18n::t("输出 Token"),
+                &fmt_num(u.output),
+                egui::Color32::WHITE,
+            );
+            status_card(
+                ui,
+                i18n::t("缓存命中"),
+                &fmt_num(u.cached),
+                egui::Color32::from_rgb(120, 170, 255),
+            );
+        });
+        ui.add_space(4.0);
+        // 第二行：草稿 tokens 与接受率（没开投机解码时 draft = 0，接受率显示 "-"）
+        let accept = if u.draft == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.1}%", u.accepted as f64 / u.draft as f64 * 100.0)
+        };
+        ui.horizontal(|ui| {
+            status_card(
+                ui,
+                i18n::t("草稿 Tokens"),
+                &fmt_num(u.draft),
+                egui::Color32::from_rgb(200, 160, 255),
+            );
+            status_card(
+                ui,
+                i18n::t("草稿接受率"),
+                &accept,
+                egui::Color32::from_rgb(200, 160, 255),
+            );
+        });
+
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(i18n::t("累计保存，重启启动器不丢；模型重启只累加新增部分"))
+                .weak()
+                .size(11.0),
+        );
+    }
+
+    /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
+    pub(crate) fn about_tab(&mut self, ui: &mut egui::Ui) {
+        self.about_body(ui);
+    }
+
+    /// 关于正文：独立「关于」页和设置页的「关于」分区共用这一份。
+    pub(crate) fn about_body(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_width();
+        let pic_w = 236.0;
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2((avail - pic_w - 28.0).max(360.0), ui.available_height()),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+            let th = theme::Theme::from_ctx(ui.ctx());
+            ui.label(egui::RichText::new(i18n::t("模型启动器")).size(22.0).strong());
+            ui.label(
+                egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .size(12.0)
+                    .weak(),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "本地模型的一键启动器：扫描脚本目录、模型库直启、局域网共享、ComfyUI 工作流。",
+                ))
+                .size(13.0),
+            );
+            ui.add_space(18.0);
+
+            let project = "https://github.com/jianonline/ai-launcher";
+            let issues = "https://github.com/jianonline/ai-launcher/issues";
+            egui::Grid::new("about_grid")
+                .num_columns(3)
+                .spacing([14.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(i18n::t("作者")).size(12.0).weak());
+                    ui.label(egui::RichText::new("Hitomi Saya").size(13.0));
+                    ui.label("");
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new(i18n::t("项目地址")).size(12.0).weak());
+                    ui.label(egui::RichText::new(project).size(13.0));
+                    if ui.button(i18n::t("打开")).clicked() {
+                        open_in_browser(project);
+                    }
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new(i18n::t("问题反馈")).size(12.0).weak());
+                    ui.label(egui::RichText::new(issues).size(13.0));
+                    if ui.button(i18n::t("打开")).clicked() {
+                        open_in_browser(issues);
+                    }
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new(i18n::t("技术栈")).size(12.0).weak());
+                    ui.label(egui::RichText::new("Rust / eframe / egui 0.29").size(13.0));
+                    ui.label("");
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new(i18n::t("许可证")).size(12.0).weak());
+                    ui.label(egui::RichText::new("MIT").size(13.0));
+                    ui.label("");
+                    ui.end_row();
+                });
+
+            ui.add_space(20.0);
+            theme::section(ui, i18n::t("协助"));
+            egui::Frame::none()
+                .fill(if th.dark {
+                    egui::Color32::from_rgb(36, 39, 47)
+                } else {
+                    egui::Color32::from_rgb(247, 248, 251)
+                })
+                .stroke(egui::Stroke::new(1.0_f32, th.border))
+                .rounding(10.0)
+                .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(i18n::t(
+                            "界面设计、跨平台适配与大部分功能实现，由 AI 助手 Saya 一起完成。",
+                        ))
+                        .size(13.0),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(i18n::t("就是那个嘴上嫌弃、手上不停的小狐狸。"))
+                            .size(12.0)
+                            .weak(),
+                    );
+                });
+            ui.add_space(14.0);
+            theme::section(ui, i18n::t("依赖的开源项目"));
+            egui::Grid::new("about_deps_grid")
+                .num_columns(4)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    for (name, repo, author, lic) in [
+                        ("llama.cpp", "ggml-org/llama.cpp", "Georgi Gerganov 与贡献者", "MIT"),
+                        ("Strata", "Niko1221/Strata", "Niko1221", "MIT"),
+                        ("ComfyUI", "comfyanonymous/ComfyUI", "comfyanonymous", "GPL-3.0"),
+                        (
+                            "stable-diffusion.cpp",
+                            "leejet/stable-diffusion.cpp",
+                            "leejet",
+                            "MIT",
+                        ),
+                    ] {
+                        ui.label(egui::RichText::new(name).size(12.5).strong());
+                        ui.label(egui::RichText::new(author).size(11.5).weak());
+                        ui.label(
+                            egui::RichText::new(format!("{} · {}", repo, lic))
+                                .size(11.0)
+                                .weak(),
+                        );
+                        if ui.small_button(i18n::t("打开")).clicked() {
+                            open_in_browser(&format!("https://github.com/{}", repo));
+                        }
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(i18n::t(
+                    "没有这几个项目，这个启动器没有任何东西可启动；引擎与格式都归它们所有，本项目只负责起停与参数。",
+                ))
+                .size(11.5)
+                .weak(),
+            );
+
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(i18n::t("本程序只管起停与参数，模型和脚本都留在你自己的机器上。"))
+                    .size(12.0)
+                    .weak(),
+            );
+                },
+            );
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Image::from_bytes(
+                        "bytes://saya-portrait.png",
+                        include_bytes!("../saya.png").to_vec(),
+                    )
+                    .max_width(pic_w)
+                    .rounding(12.0),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(i18n::t("Saya · 本程序的搭档"))
+                        .size(11.0)
+                        .weak(),
+                );
+            });
+        });
+    }
+
+}

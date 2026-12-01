@@ -1,0 +1,676 @@
+//! 进程探活、端口监听、局域网共享与端口覆盖状态管理。
+
+use super::*;
+
+/// 局域网共享开关：开启时服务监听 0.0.0.0（局域网可连），关闭时只听 127.0.0.1。
+/// 用全局量而不是往每个函数签名里加参数——启动路径太多，容易漏一处。
+static LAN_SHARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_lan_share(on: bool) {
+    LAN_SHARE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn lan_share() -> bool {
+    LAN_SHARE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 传给脚本/引擎的监听地址。
+/// 每个条目这次实际用的端口（局域网共享时是 8090/8091）。
+/// 只记录真正启动过的，避免把同组其他条目也当成"运行中"。
+static PORT_OVERRIDES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+/// 覆盖记录落盘：应用重启后靠它恢复「某个条目其实跑在共享端口上」的事实，
+/// 这样就不必在 refresh 里按共享端口盲猜（盲猜会把同组没启动的条目也点亮）。
+fn overrides_file() -> std::path::PathBuf {
+    scripts_dir()
+        .parent()
+        .map(|p| p.join("port_overrides.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("port_overrides.json"))
+}
+
+fn load_overrides() -> std::collections::HashMap<String, String> {
+    std::fs::read_to_string(overrides_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_overrides(g: &std::collections::HashMap<String, String>) {
+    let p = overrides_file();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(t) = serde_json::to_string_pretty(g) {
+        let _ = std::fs::write(&p, t);
+    }
+}
+
+fn overrides() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    PORT_OVERRIDES.get_or_init(|| std::sync::Mutex::new(load_overrides()))
+}
+
+/// 端口覆盖记录的 key：用脚本的完整路径而不是编号。
+/// 不同来源的脚本可能都叫 01，用编号做 key 会互相串（实测：01 文生图 认领 8091 后，
+/// 01 翻译 也显示成 8091）。
+/// 最近一次「点了启动」的时刻。
+///
+/// 补上「cmd 已拉起、python 还没出现」的那 1~3 秒空窗：这期间端口没监听、
+/// 进程指纹也对不上，界面会显示成未启动，用户一看没反应就再点一次，于是两个
+/// 实例抢同一个端口，第二个必然崩——表现出来就是「提示已启动，实际没起来」。
+fn launch_marks(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static M: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn mark_launch(key: &str) {
+    if let Ok(mut g) = launch_marks().lock() {
+        g.insert(key.to_string(), std::time::Instant::now());
+    }
+}
+
+pub fn clear_launch_mark(key: &str) {
+    if let Ok(mut g) = launch_marks().lock() {
+        g.remove(key);
+    }
+}
+
+/// 4 秒内点过启动 → 认为还在起，直接挡掉重复启动。
+pub fn launch_in_flight(key: &str) -> bool {
+    launch_marks()
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.get(key)
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(4))
+        })
+        .unwrap_or(false)
+}
+
+/// 启动记录：脚本 key → 启动它的 cmd 进程 pid。
+///
+/// 「端口在监听」不等于「这个条目在跑」：8091 上只有一个 ComfyUI，但 D01/D02
+/// 都记着 8091 的端口覆盖。光凭覆盖记录去认领，会变成「点 D02、结果 D01 变绿」。
+/// 只有真正点过启动、并且那个 cmd 进程还活着，才算这个脚本认领了这个端口。
+static LAUNCH_PIDS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u32>>,
+> = std::sync::OnceLock::new();
+
+fn launch_pids_file() -> std::path::PathBuf {
+    scripts_dir()
+        .parent()
+        .map(|p| p.join("launch_pids.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("launch_pids.json"))
+}
+
+fn load_launch_pids() -> std::collections::HashMap<String, u32> {
+    std::fs::read_to_string(launch_pids_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_launch_pids(g: &std::collections::HashMap<String, u32>) {
+    if let Ok(t) = serde_json::to_string_pretty(g) {
+        let _ = std::fs::write(launch_pids_file(), t);
+    }
+}
+
+fn launch_pids() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    LAUNCH_PIDS.get_or_init(|| std::sync::Mutex::new(load_launch_pids()))
+}
+
+pub fn record_launch_pid(key: &str, pid: u32) {
+    if let Ok(mut g) = launch_pids().lock() {
+        g.insert(key.to_string(), pid);
+        save_launch_pids(&g);
+    }
+}
+
+pub fn clear_launch_pid(key: &str) {
+    if let Ok(mut g) = launch_pids().lock() {
+        if g.remove(key).is_some() {
+            save_launch_pids(&g);
+        }
+    }
+}
+
+/// 这个脚本当初起的 cmd 还活着吗？活着才认领它占着的端口。
+pub fn launch_pid_alive(key: &str) -> bool {
+    let pid = match launch_pids().lock() {
+        Ok(g) => match g.get(key) {
+            Some(p) => *p,
+            None => return false,
+        },
+        Err(_) => return false,
+    };
+    pid_alive_cached(pid)
+}
+
+fn pid_alive_cached(pid: u32) -> bool {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<(std::time::Instant, std::collections::HashMap<u32, bool>)>,
+    > = std::sync::OnceLock::new();
+    let now = std::time::Instant::now();
+    let c = CACHE.get_or_init(|| std::sync::Mutex::new((now, Default::default())));
+    if let Ok(g) = c.lock() {
+        // 2 秒内同一个 pid 只查一次：refresh 每帧都会问，但 tasklist 不能每帧 spawn。
+        if now.duration_since(g.0) < std::time::Duration::from_millis(2000) {
+            if let Some(v) = g.1.get(&pid) {
+                return *v;
+            }
+        }
+    }
+    let alive = pid_alive(pid);
+    if let Ok(mut g) = c.lock() {
+        g.0 = now;
+        g.1.insert(pid, alive);
+    }
+    alive
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // 直接内核查询，不再 spawn tasklist（每次 30–100ms，主线程刷新时同样会卡）。
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            CloseHandle(h);
+            true
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::path::Path::new(&format!("/proc/{}", pid)).exists()
+    }
+}
+
+/// 90 秒内点过启动：cmd /c 会一直等到 python 退出，这段等待期该显示「加载中」。
+pub fn launch_recent(key: &str) -> bool {
+    launch_marks()
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.get(key)
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(90))
+        })
+        .unwrap_or(false)
+}
+
+pub fn script_key(s: &ModelScript) -> String {
+    s.path.to_string_lossy().to_string()
+}
+
+pub fn set_port_override(key: &str, port: &str) {
+    if let Ok(mut g) = overrides().lock() {
+        g.insert(key.to_string(), port.to_string());
+        save_overrides(&g);
+    }
+}
+
+pub fn clear_port_override(key: &str) {
+    if let Ok(mut g) = overrides().lock() {
+        g.remove(key);
+        save_overrides(&g);
+    }
+}
+
+pub fn port_override_for(key: &str) -> Option<String> {
+    overrides().lock().ok().and_then(|g| g.get(key).cloned())
+}
+
+pub fn lan_host() -> &'static str {
+    if lan_share() {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    }
+}
+
+/// 判断脚本运行状态：返回 (running, loading)。
+/// running = 端口已监听且模型指纹命中；loading = 进程在跑但端口还没就绪。
+/// 进程快照里是否有某个可执行文件在跑（比较 "名字|命令行" 的名字段）。
+/// 进程行统一格式：Windows/Linux 都是 "PID|Name|CommandLine"；
+/// 个别兜底路径（tasklist CSV）没有 PID，退化成 "Name|CommandLine"。
+/// Windows 上把裸命令名换成 System32 下的绝对路径。
+/// GUI 进程（尤其从资源管理器/其他启动器拉起时）的 PATH 未必含 System32，
+/// 裸名找不到会让端口检测静默失败——表现就是明明在跑却显示「已停止」。
+fn sys_tool(name: &str) -> String {
+    if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        format!("{}\\System32\\{}.exe", root, name)
+    } else {
+        name.to_string()
+    }
+}
+
+fn split_proc_line(l: &str) -> (&str, &str) {
+    let parts: Vec<&str> = l.splitn(3, '|').collect();
+    match parts.len() {
+        3 => (parts[1], parts[2]),
+        2 => (parts[0], parts[1]),
+        _ => ("", l),
+    }
+}
+
+fn has_proc(procs: &str, names: &[&str]) -> bool {
+    procs.lines().any(|l| {
+        let (n, _) = split_proc_line(l);
+        names.iter().any(|want| n.eq_ignore_ascii_case(want))
+    })
+}
+
+/// 端口上的 LISTENING 进程：(PID, 进程名)。
+pub fn port_proc(port: &str) -> Option<(u32, String)> {
+    let needle = format!(":{}", port);
+    if cfg!(windows) {
+        let out = crate::proc::hidden("netstat").args(["-ano"]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pid = text
+            .lines()
+            .find(|l| l.contains(&needle) && l.contains("LISTENING"))
+            .and_then(|l| l.split_whitespace().last())
+            .and_then(|p| p.parse::<u32>().ok())?;
+        let tl = crate::proc::hidden("tasklist")
+            .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
+            .output()
+            .ok()?;
+        let t = String::from_utf8_lossy(&tl.stdout);
+        let name = t
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        Some((pid, name))
+    } else {
+        let out = crate::proc::hidden("ss").args(["-ltnp"]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().find(|l| l.contains(&format!("{} ", needle)))?;
+        let pid = line
+            .split("pid=")
+            .nth(1)
+            .and_then(|r| r.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok());
+        let name = line
+            .split("users:")
+            .nth(1)
+            .and_then(|r| r.split('"').nth(1))
+            .unwrap_or("")
+            .to_string();
+        pid.map(|p| (p, name))
+    }
+}
+
+/// 端口上的进程是不是本类引擎。被别人占用时返回 false —— 这样状态不会假装
+/// 「运行中」，启动时的端口冲突提醒也才有机会触发。
+/// 从命令行里抠出 `--port N` / `--port=N` / `-p N`。ComfyUI 这类脚本
+/// 可能同时起好几个实例（本机就有 8081 和 8188 两个），只按进程名判
+/// 会把「别人起的那个」算成自己的，于是别的脚本条目一律显示「加载中」。
+fn cmd_port(cmd: &str) -> Option<String> {
+    let t: Vec<&str> = cmd.split_whitespace().collect();
+    for (i, w) in t.iter().enumerate() {
+        if *w == "--port" || *w == "-p" {
+            return t.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        }
+        if let Some(rest) = w.strip_prefix("--port=") {
+            return Some(rest.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+pub fn port_owned_by_kind(port: &str, kind: ScriptKind, procs: &str) -> bool {
+    let Some((pid, name)) = port_proc(port) else {
+        return true;
+    };
+    let cmd = procs
+        .lines()
+        .find(|l| {
+            l.split('|')
+                .next()
+                .and_then(|p| p.trim().parse::<u32>().ok())
+                == Some(pid)
+        })
+        .map(|l| l.splitn(3, '|').nth(2).unwrap_or(""))
+        .unwrap_or("");
+    let low = name.to_lowercase();
+    match kind {
+        ScriptKind::Llama => low.starts_with("llama-server"),
+        // strata 的 HTTP 服务实际由它自带的 python 起（cmdline 形如
+        // `python.exe -m serve.server --engine strata --port 8080`），
+        // engine 本体 strata.exe 只是算力进程，光看名字会判成「不是我们的」。
+        ScriptKind::Strata => {
+            let is_py = low.starts_with("python") || low.starts_with("pythonw");
+            let c = cmd.to_lowercase();
+            low.starts_with("strata") || (is_py && (c.contains("strata") || c.contains("serve.server")))
+        }
+        ScriptKind::Diffusers => low.starts_with("sd-server") || low == "sd.exe" || low == "sd",
+        ScriptKind::Sd => {
+            let is_py = low.starts_with("python") || low.starts_with("pythonw");
+            let c = cmd.to_lowercase();
+            is_py && (c.contains("comfyui") || c.contains("main.py"))
+        }
+    }
+}
+
+pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::HashSet<String>) -> (bool, bool) {
+    // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
+    // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
+    // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
+    //
+    // 「现在真在监听的端口」不一定等于脚本里写的端口：启动时会把脚本临时改到
+    // 局域网共享端口（如脚本 @port 8292、实际跑 8091），覆盖记录才是事实。
+    // 只看 s.port 会把正在跑的判成「已停止」，进而误报、还会让下次启动去截断
+    // 那个端口上旧进程正占着的日志。
+    let key = script_key(s);
+    let override_port = port_override_for(&key);
+    let actual = override_port.clone().unwrap_or_else(|| s.port.clone());
+    if port_listening(&actual) {
+        // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
+        // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
+        // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
+        //
+        // 不再额外要求「本条目的 cmd 还活着」：strata 的 launch 是「发命令→cmd 退出、
+        // python 服务继续跑」，只看 cmd 会把它永远判成已停止。同端口多脚本的歧义
+        // 由 refresh 的「同端口只留一个运行中」兜底。
+        return (port_owned_by_kind(&actual, s.kind, procs), false);
+    }
+    // 端口还没监听：再看引擎进程在不在，在就是加载中。
+    // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
+    // 恰好提到 llama-server / sd-server 的 shell、编辑器等无关进程。
+    let engine_alive = if !s.model_files.is_empty() {
+        // 命令行里带着本脚本的全部模型文件才算「自己的」进程。
+        // 但同一个 gguf 常被几个脚本共用（测试/对话各一条），子串判定会让
+        // 它们一起变「加载中」——所以命令行里能解析出端口时，必须等于本脚本端口。
+        procs.lines().any(|l| {
+            let (_, cmd) = split_proc_line(l);
+            s.model_files.iter().all(|f| cmd.contains(f.as_str()))
+                && cmd_port(cmd).map_or(true, |p| p == actual.as_str())
+        })
+    } else {
+        match s.kind {
+            ScriptKind::Strata => {
+                has_proc(procs, &["strata.exe", "strata"])
+                    || procs.lines().any(|l| {
+                        let (n, cmd) = split_proc_line(l);
+                        let nl = n.to_ascii_lowercase();
+                        (nl.starts_with("python") || nl.starts_with("pythonw"))
+                            && (cmd.contains("strata") || cmd.contains("serve.server"))
+                    })
+            }
+            ScriptKind::Sd => {
+                has_proc(procs, &["sd-server.exe", "sd-server", "_saya-proxy"])
+                    || procs.lines().any(|l| {
+                        let (n, cmd) = split_proc_line(l);
+                        n.to_ascii_lowercase().starts_with("python")
+                            && cmd.contains("ComfyUI")
+                            && cmd.contains("main.py")
+                            // 端口对得上才算：本机可能同时有 8081 和 8188 两个 ComfyUI
+                            && cmd_port(cmd).map_or(true, |p| p == actual.as_str())
+                    })
+            }
+            ScriptKind::Diffusers => procs.lines().any(|l| {
+                let (n, cmd) = split_proc_line(l);
+                n.to_ascii_lowercase().starts_with("python") && cmd.contains("serve_saya.py")
+            }),
+            ScriptKind::Llama => has_proc(procs, &["llama-server.exe", "llama-server"]),
+        }
+    };
+    // 「加载中」还要认启动者：同端口/同 gguf 的两个脚本共用一个进程时，
+    // 光看进程活着会让没点的那个也变黄。只有本程序点过启动的条目才认领。
+    //
+    // 再补上「刚点完、python 还没出现」的空窗：这段时间 engine_alive 为假，
+    // 但用户眼里已经点过启动了，显示成未启动就会诱使他再点一次。
+    let recent = launch_recent(&script_key(s));
+    let mine = launching.contains(&script_key(s));
+    // strata 的引擎是单实例：别的 Strata 条目在跑时它也会被算成 engine_alive。
+    // 所以「加载中」必须再要求「本条目点过启动」——S40 不该因为 S65 在跑就变黄。
+    let loading = (engine_alive || recent) && mine;
+    (false, loading)
+}
+
+/// 本机正在监听的端口集合（缓存 1.2 秒）。
+///
+/// 不能用 TcpStream::connect 探测：本机对未监听端口是丢包而不是 RST，
+/// 一次 `connect_timeout` 就要等满超时（实测 200ms），界面每帧查几个端口就卡死。
+pub(super) fn listening_ports() -> std::collections::HashSet<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<(Instant, std::collections::HashSet<String>)>> = OnceLock::new();
+    /// 后台采集进行中，防止多个线程同时 spawn netstat。
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+    let cell = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(60),
+            std::collections::HashSet::new(),
+        ))
+    });
+    // 只读缓存快照，绝不在这里 spawn 子进程：调用方是刷新主线程，
+    // 一次 netstat 就要 150–500ms，拖动窗口时每 3 秒卡一下就是这么来的。
+    let (stale, snapshot) = match cell.lock() {
+        Ok(g) => (g.0.elapsed() >= Duration::from_millis(1200), g.1.clone()),
+        Err(_) => (true, std::collections::HashSet::new()),
+    };
+    if stale && !REFRESHING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(move || {
+            let fresh = collect_listening_ports();
+            if let Ok(mut g) = cell.lock() {
+                // 采集失败（偶尔被安全软件拦）时保留上一次的结果，避免状态全灭
+                let keep = if fresh.is_empty() { g.1.clone() } else { fresh.clone() };
+                *g = (Instant::now(), keep);
+            }
+            REFRESHING.store(false, Ordering::SeqCst);
+        });
+    }
+    snapshot
+}
+
+fn collect_listening_ports() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(o) = crate::proc::hidden(sys_tool("netstat"))
+            .args(["-ano"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&o.stdout);
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                if it.next() != Some("TCP") {
+                    continue;
+                }
+                let local = match it.next() {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if it.next().is_none() {
+                    continue;
+                }
+                if it.next() != Some("LISTENING") {
+                    continue;
+                }
+                if let Some(p) = local.rsplit(':').next() {
+                    set.insert(p.to_string());
+                }
+            }
+        }
+        // netstat 不可用时的兜底：PowerShell 直接列监听端口
+        if set.is_empty() {
+            if let Ok(o) = crate::proc::hidden(sys_tool("powershell"))
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Get-NetTCPConnection -State Listen | ForEach-Object { $_.LocalPort }",
+                ])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&o.stdout);
+                for line in text.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+                        set.insert(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(o) = crate::proc::hidden("ss").args(["-ltn"]).output() {
+            let text = String::from_utf8_lossy(&o.stdout);
+            for line in text.lines().skip(1) {
+                let mut it = line.split_whitespace();
+                if it.next() != Some("LISTEN") {
+                    continue;
+                }
+                it.next();
+                it.next();
+                if let Some(local) = it.next() {
+                    if let Some(p) = local.rsplit(':').next() {
+                        set.insert(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    set
+}
+
+/// 端口是否在监听。走 1.2 秒缓存的监听端口集合，微秒级。
+pub fn port_listening(port: &str) -> bool {
+    let p = port.trim();
+    if p.is_empty() {
+        return false;
+    }
+    listening_ports().contains(p)
+}
+/// 查明是谁占着端口，给「端口已占用」的提示补一句人话。
+pub fn port_owner(port: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let out = crate::proc::hidden("netstat")
+            .args(["-ano"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let pid = out.lines().find_map(|l| {
+            let cols: Vec<&str> = l.split_whitespace().collect();
+            if cols.len() >= 5
+                && cols[0].eq_ignore_ascii_case("TCP")
+                && cols[1].ends_with(&format!(":{}", port))
+                && cols[3].eq_ignore_ascii_case("LISTENING")
+            {
+                Some(cols[4].to_string())
+            } else {
+                None
+            }
+        });
+        if let Some(pid) = pid {
+            let tl = crate::proc::hidden("tasklist")
+                .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            let name = tl
+                .lines()
+                .next()
+                .and_then(|l| l.trim().trim_matches('"').split("\",\"").next())
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() {
+                return crate::tf!("（被 {} PID {} 占用）", name, pid);
+            }
+            return crate::tf!("（被 PID {} 占用）", pid);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let out = crate::proc::hidden("ss")
+            .args(["-ltnp"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        if let Some(line) = out.lines().find(|l| l.contains(&format!(":{} ", port))) {
+            if let Some(i) = line.find("users:((") {
+                let tail = &line[i + 8..];
+                if let Some(end) = tail.find(')') {
+                    let inner = tail[..end].replace('"', "");
+                    // ss 的格式是 users:(("python3",pid=14577,fd=3))
+                    let mut name = String::new();
+                    let mut pid = String::new();
+                    for part in inner.split(',') {
+                        if let Some(v) = part.strip_prefix("pid=") {
+                            pid = v.to_string();
+                        } else if !part.starts_with("fd=") && name.is_empty() {
+                            name = part.to_string();
+                        }
+                    }
+                    if !name.is_empty() && !pid.is_empty() {
+                        return crate::tf!("（被 {} PID {} 占用）", name, pid);
+                    }
+                    return crate::tf!("（被 {} 占用）", inner);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// 查出监听某个端口的进程 PID（Linux：ss -ltnp）。
+#[cfg(not(target_os = "windows"))]
+pub(super) fn port_pid(port: &str) -> Option<String> {
+    let out = crate::proc::hidden("ss")
+        .args(["-ltnp"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    for line in out.lines() {
+        if !line.contains(&format!(":{} ", port)) {
+            continue;
+        }
+        if let Some(i) = line.find("pid=") {
+            let pid: String = line[i + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !pid.is_empty() {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+/// 模型库里直接启动的模型是否在跑（按端口判断）。
+pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> bool {
+    let key = format!("m:{}", model.name);
+    let port = match port_override_for(&key) {
+        Some(p) => p,
+        None if model.port.is_empty() => model_default_port(model).to_string(),
+        None => model.port.clone(),
+    };
+    if !port_listening(&port) {
+        return false;
+    }
+    // 端口在监听也可能是别的程序占着（比如 ComfyUI 也占 8081），再看模型文件名确认一下
+    let name = std::path::Path::new(&model.path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if name.is_empty() || procs.is_empty() {
+        return true;
+    }
+    procs.contains(name)
+}
+
