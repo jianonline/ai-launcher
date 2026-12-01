@@ -22,7 +22,7 @@ use metrics::read_tail_lines;
 #[cfg(not(target_os = "windows"))]
 use process::port_pid;
 #[cfg(test)]
-use metrics::{parse_llama_metrics_text, runtime_stats_from_metrics};
+use metrics::{parse_llama_metrics_text, parse_usage_prometheus, runtime_stats_from_metrics};
 #[cfg(test)]
 use process::listening_ports;
 #[cfg(test)]

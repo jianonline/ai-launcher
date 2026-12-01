@@ -117,6 +117,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_parse_strata_usage_prometheus() {
+        let sample = "\
+# HELP llamacpp:prompt_tokens_total Prompt tokens read
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total 1200
+llamacpp:prompt_tokens_cached_total 350
+llamacpp:tokens_predicted_total 480
+strata:requests_total 5
+strata:drafts_offered_total 200
+strata:drafts_accepted_total 150
+";
+        let u = super::parse_usage_prometheus(sample).expect("应能解析 Strata /metrics/prometheus");
+        assert_eq!(u.prompt, 1200);
+        assert_eq!(u.cached, 350);
+        assert_eq!(u.output, 480);
+        assert_eq!(u.draft, 200);
+        assert_eq!(u.accepted, 150);
+    }
+
+    #[test]
     fn test_find_exec_dir() {
         // 用临时目录模拟：root/build-v100/bin/llama-server
         let tmp = std::env::temp_dir().join("ai-launcher-test-find");

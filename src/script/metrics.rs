@@ -118,10 +118,8 @@ fn save_usage_totals(t: &TokenUsage) {
     }
 }
 
-/// 读某端口的 /metrics，把「相对上次的增量」累加进持久总量，返回累计总量。
-/// 端口没开返回 None（不做任何累加）。调用方应按秒级节流，不要每帧无节制调用。
-pub fn usage_tick(port: &str) -> Option<TokenUsage> {
-    let u = fetch_usage(port)?;
+/// 把某端口本次读到的用量快照相对上次的增量累加进持久总量，返回累计总量。
+fn accumulate_usage(port: &str, u: TokenUsage) -> Option<TokenUsage> {
     let mut st = usage_state().lock().ok()?;
     let (dp, dc, dout, dd, da) = match st.last.get(port) {
         // 模型进程重启：指标回落，这一段整个算新增
@@ -145,6 +143,20 @@ pub fn usage_tick(port: &str) -> Option<TokenUsage> {
     st.totals.accepted = st.totals.accepted.saturating_add(da);
     st.last.insert(port.to_string(), u);
     Some(st.totals.clone())
+}
+
+/// 读某端口的 /metrics，把「相对上次的增量」累加进持久总量，返回累计总量。
+/// 端口没开返回 None（不做任何累加）。调用方应按秒级节流，不要每帧无节制调用。
+pub fn usage_tick(port: &str) -> Option<TokenUsage> {
+    let u = fetch_usage(port)?;
+    accumulate_usage(port, u)
+}
+
+/// 读 Strata 服务端口的 `/metrics/prometheus`（自动携带 Bearer API Key）并累加进持久总量。
+/// Strata 的 `/metrics` 默认返回 JSON 且需要鉴权，`/metrics/prometheus` 暴露与 llama.cpp 同名的 Prometheus 指标及 `strata:drafts_*`。
+pub fn usage_tick_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
+    let u = fetch_usage_strata(port, s)?;
+    accumulate_usage(port, u)
 }
 
 /// 把内存里的累计用量写盘（停止模型 / 退出启动器时调用）。
@@ -172,10 +184,8 @@ pub struct TokenUsage {
     pub accepted: u64,
 }
 
-/// 读一个端口的 /metrics（Prometheus 文本），解析累计 token。
-/// 端口没开 / 未实现 metrics（HTTP 501）/ 解析失败时返回 None。
-pub fn fetch_usage(port: &str) -> Option<TokenUsage> {
-    let body = http_get(port, "/metrics")?;
+/// 解析 Prometheus 文本里的累计 token 用量（兼容 llama.cpp 与 Strata `/metrics/prometheus`）。
+pub(super) fn parse_usage_prometheus(body: &str) -> Option<TokenUsage> {
     let mut u = TokenUsage::default();
     // 至少认出一条指标才算解析成功：空响应/HTML 错误页之类一律当失败
     let mut hit = false;
@@ -192,13 +202,20 @@ pub fn fetch_usage(port: &str) -> Option<TokenUsage> {
         let Some(raw) = it.next() else { continue };
         // 值可能带小数点（0、123.0），一律 f64 解析后取整；解析不了说明不是指标行
         let Ok(v) = raw.parse::<f64>() else { continue };
+        if !v.is_finite() || v < 0.0 {
+            continue;
+        }
         let v = v as u64;
         match metric {
             "llamacpp:prompt_tokens_total" => u.prompt = v,
             "llamacpp:prompt_tokens_cached_total" => u.cached = v,
             "llamacpp:tokens_predicted_total" => u.output = v,
-            "llamacpp:spec_decode_num_draft_tokens_total" => u.draft = v,
-            "llamacpp:spec_decode_num_accepted_tokens_total" => u.accepted = v,
+            "llamacpp:spec_decode_num_draft_tokens_total" | "strata:drafts_offered_total" => {
+                u.draft = v
+            }
+            "llamacpp:spec_decode_num_accepted_tokens_total" | "strata:drafts_accepted_total" => {
+                u.accepted = v
+            }
             // 其它指标（以及 chunked 编码残留的半截行）一律忽略
             _ => continue,
         }
@@ -209,6 +226,68 @@ pub fn fetch_usage(port: &str) -> Option<TokenUsage> {
     } else {
         None
     }
+}
+
+/// 读一个端口的 /metrics（Prometheus 文本），解析累计 token。
+/// 端口没开 / 未实现 metrics（HTTP 501）/ 解析失败时返回 None。
+pub fn fetch_usage(port: &str) -> Option<TokenUsage> {
+    if let Some(body) = http_get(port, "/metrics") {
+        if let Some(u) = parse_usage_prometheus(&body) {
+            return Some(u);
+        }
+    }
+    // 兜底：无鉴权 Strata（如模型库直启）暴露在 /metrics/prometheus
+    let body = http_get(port, "/metrics/prometheus")?;
+    parse_usage_prometheus(&body)
+}
+
+/// 缓存每个 Strata 脚本对应的 API Key，避免每秒拉用量时反复 spawn `strata.cmd`。
+fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String> {
+    // 优先用脚本头里手写的固定 @api_key（读文件微秒级）
+    if let Some(fixed) = super::read_meta(&s.path, "@api_key") {
+        let t = fixed.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+    > = std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key_id = super::script_key(s);
+    if !force_refresh {
+        if let Ok(g) = map.lock() {
+            if let Some(k) = g.get(&key_id) {
+                return Some(k.clone());
+            }
+        }
+    }
+    let fresh = strata_api_key(s)?;
+    if let Ok(mut g) = map.lock() {
+        g.insert(key_id, fresh.clone());
+    }
+    Some(fresh)
+}
+
+/// 读 Strata 服务的 `/metrics/prometheus`（带 Bearer API Key）。
+/// 缓存的 key 失效（如模型重启换了新随机 key 返回 401）时自动刷新一次 key 再重试。
+pub fn fetch_usage_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
+    let key = strata_api_key_cached(s, false);
+    if let Some(body) = http_get_auth(port, "/metrics/prometheus", key.as_deref()) {
+        if let Some(u) = parse_usage_prometheus(&body) {
+            return Some(u);
+        }
+    }
+    // 可能模型重启换了随机 key，刷新一次 key 再试
+    let fresh = strata_api_key_cached(s, true);
+    if fresh != key {
+        if let Some(body) = http_get_auth(port, "/metrics/prometheus", fresh.as_deref()) {
+            if let Some(u) = parse_usage_prometheus(&body) {
+                return Some(u);
+            }
+        }
+    }
+    None
 }
 
 /// 从 /metrics 原始文本解析出的 llama-server 浮点计数与速率。
@@ -396,6 +475,11 @@ pub fn fetch_llama_runtime_stats(port: &str) -> Option<RuntimeStats> {
 
 /// 对本机端口发一个极简 HTTP GET，只返回 200 响应体；连不上/非 200 一律 None。
 fn http_get(port: &str, path: &str) -> Option<String> {
+    http_get_auth(port, path, None)
+}
+
+/// 带可选 `Authorization: Bearer <token>` 头的极简 HTTP GET。
+fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String> {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
@@ -412,16 +496,50 @@ fn http_get(port: &str, path: &str) -> Option<String> {
         .set_write_timeout(Some(Duration::from_millis(800)))
         .ok()?;
 
+    let auth_hdr = match bearer.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => format!("Authorization: Bearer {}\r\n", k),
+        None => String::new(),
+    };
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-        path, port
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Connection: close\r\n\r\n",
+        path, port, auth_hdr
     );
     stream.write_all(req.as_bytes()).ok()?;
 
-    // 对端不一定按 Connection: close 收尾，读超时后 read_to_end 会返回 Err，
-    // 但已经读到的字节仍留在 buf 里，所以这里忽略错误、只看 buf。
+    // 对端不一定按 Connection: close 收尾，读超时后 read_to_end 会返回 Err；
+    // 如果响应头带 Content-Length，读满后立刻返回，避免每次都傻等 800ms 读超时。
     let mut buf = Vec::new();
-    let _ = stream.read_to_end(&mut buf);
+    let mut tmp = [0u8; 4096];
+    let mut expected_total: Option<usize> = None;
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&buf[..pos]);
+                        for line in header.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    if let Ok(len) = v.trim().parse::<usize>() {
+                                        expected_total = Some(pos + 4 + len);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(total) = expected_total {
+                    if buf.len() >= total {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
     let text = String::from_utf8_lossy(&buf);
 
     // 只认 200：501（未实现 metrics）等一律判失败

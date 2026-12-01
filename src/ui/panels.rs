@@ -74,7 +74,7 @@ impl eframe::App for App {
         if self.engine_poll_at.elapsed().as_millis() >= 500 {
             self.engine_poll_at = std::time::Instant::now();
             let job = engine::read_job();
-            if job.running || job.done {
+            if job.running {
                 ctx.request_repaint_after(std::time::Duration::from_millis(400));
             }
             if job.done && job.ok && !self.engine_applied && !job.new_path.is_empty() {
@@ -941,7 +941,12 @@ impl eframe::App for App {
                         self.log_tab(ui, &s);
                     }
                     Tab::Usage => {
-                        self.usage_tab(ui, &s.port);
+                        let strata_opt = if s.kind == ScriptKind::Strata {
+                            Some(&s)
+                        } else {
+                            None
+                        };
+                        self.usage_tab(ui, &s.port, strata_opt);
                     }
                     Tab::Settings => {
                         self.settings_tab(ui);
@@ -1087,7 +1092,7 @@ impl eframe::App for App {
                         }
                     });
                 } else if self.tab == Tab::Usage {
-                    self.usage_tab(ui, &mport);
+                    self.usage_tab(ui, &mport, None);
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         // key 里带上生效参数：调优/保存后 params 变了就重新预填，

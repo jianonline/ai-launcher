@@ -136,8 +136,10 @@ struct App {
     launch_log: Vec<String>,
     /// 日志页是否切到「启动记录」（false = 运行日志）
     log_show_launch: bool,
-    /// 用量页：1 秒级缓存（端口 → (上次读取时间, 累计值)），避免每帧同步读 /metrics
-    usage_cache: Option<(String, std::time::Instant, Option<script::TokenUsage>)>,
+    /// 用量页：后台线程拉取 /metrics 的缓存（端口 → 结果），绝不在 UI 线程同步阻塞
+    usage_cache: std::sync::Arc<std::sync::Mutex<Option<(String, Option<script::TokenUsage>)>>>,
+    usage_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    usage_at: Option<(String, std::time::Instant)>,
     /// 右侧当前 tab
     tab: Tab,
     /// 调参页：当前脚本的调参状态（None 表示未加载）
@@ -331,7 +333,9 @@ impl App {
             was_running: std::collections::HashSet::new(),
             launch_log: script::load_ops_log(cfg0.log_retention_days),
             log_show_launch: false,
-            usage_cache: None,
+            usage_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            usage_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            usage_at: None,
             tab: Tab::Detail,
             strata_plan: None,
             strata_tune_out: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
@@ -435,6 +439,51 @@ impl App {
             let snap = script::strata_snapshot(&s);
             if let Ok(mut g) = cell.lock() {
                 *g = snap;
+            }
+            busy.store(false, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+    }
+
+    /// 后台线程抓取用量页 `/metrics`（1 秒节流，绝不阻塞 UI 主线程）。
+    /// Strata 脚本会自动携带 API Key 请求 `/metrics/prometheus`。
+    pub(crate) fn spawn_usage_probe(
+        &mut self,
+        ctx: &egui::Context,
+        port: &str,
+        strata_script: Option<&script::ModelScript>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let port = port.trim();
+        if port.is_empty() {
+            return;
+        }
+        let cache_key = match strata_script {
+            Some(s) => format!("strata:{}:{}", port, script::script_key(s)),
+            None => port.to_string(),
+        };
+        let fresh = self.usage_at.as_ref().is_some_and(|(k, t)| {
+            k == &cache_key && t.elapsed() < std::time::Duration::from_secs(1)
+        });
+        if fresh {
+            return;
+        }
+        if self.usage_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.usage_at = Some((cache_key.clone(), std::time::Instant::now()));
+        let cell = self.usage_cache.clone();
+        let busy = self.usage_busy.clone();
+        let ctx = ctx.clone();
+        let port_owned = port.to_string();
+        let strata_owned = strata_script.cloned();
+        std::thread::spawn(move || {
+            let u = match strata_owned {
+                Some(ref s) => script::usage_tick_strata(&port_owned, s),
+                None => script::usage_tick(&port_owned),
+            };
+            if let Ok(mut g) = cell.lock() {
+                *g = Some((cache_key, u));
             }
             busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();

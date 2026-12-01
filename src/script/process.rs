@@ -272,6 +272,7 @@ fn has_proc(procs: &str, names: &[&str]) -> bool {
 }
 
 /// 端口上的 LISTENING 进程：(PID, 进程名)。
+#[allow(dead_code)]
 pub fn port_proc(port: &str) -> Option<(u32, String)> {
     let needle = format!(":{}", port);
     if cfg!(windows) {
@@ -332,19 +333,23 @@ fn cmd_port(cmd: &str) -> Option<String> {
 }
 
 pub fn port_owned_by_kind(port: &str, kind: ScriptKind, procs: &str) -> bool {
-    let Some((pid, name)) = port_proc(port) else {
+    // 直接查后台缓存的端口→PID 映射与进程快照，绝不在 UI 主线程同步 spawn netstat/tasklist。
+    let Some(pid) = listening_port_pids().get(port.trim()).copied() else {
         return true;
     };
-    let cmd = procs
-        .lines()
-        .find(|l| {
-            l.split('|')
-                .next()
-                .and_then(|p| p.trim().parse::<u32>().ok())
-                == Some(pid)
-        })
-        .map(|l| l.splitn(3, '|').nth(2).unwrap_or(""))
-        .unwrap_or("");
+    if pid == 0 {
+        return true;
+    }
+    let Some(line) = procs.lines().find(|l| {
+        l.split('|')
+            .next()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            == Some(pid)
+    }) else {
+        // 进程快照还没刷到这个新 PID 时先保守放行，等下一轮后台刷新核对
+        return true;
+    };
+    let (name, cmd) = split_proc_line(line);
     let low = name.to_lowercase();
     match kind {
         ScriptKind::Llama => low.starts_with("llama-server"),
@@ -441,28 +446,28 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     (false, loading)
 }
 
-/// 本机正在监听的端口集合（缓存 1.2 秒）。
+/// 本机正在监听的端口 → PID 映射（缓存 1.2 秒，后台线程采集）。
 ///
 /// 不能用 TcpStream::connect 探测：本机对未监听端口是丢包而不是 RST，
 /// 一次 `connect_timeout` 就要等满超时（实测 200ms），界面每帧查几个端口就卡死。
-pub(super) fn listening_ports() -> std::collections::HashSet<String> {
+fn listening_port_pids() -> std::collections::HashMap<String, u32> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<(Instant, std::collections::HashSet<String>)>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<(Instant, std::collections::HashMap<String, u32>)>> = OnceLock::new();
     /// 后台采集进行中，防止多个线程同时 spawn netstat。
     static REFRESHING: AtomicBool = AtomicBool::new(false);
     let cell = CACHE.get_or_init(|| {
         Mutex::new((
             Instant::now() - Duration::from_secs(60),
-            std::collections::HashSet::new(),
+            std::collections::HashMap::new(),
         ))
     });
     // 只读缓存快照，绝不在这里 spawn 子进程：调用方是刷新主线程，
     // 一次 netstat 就要 150–500ms，拖动窗口时每 3 秒卡一下就是这么来的。
     let (stale, snapshot) = match cell.lock() {
         Ok(g) => (g.0.elapsed() >= Duration::from_millis(1200), g.1.clone()),
-        Err(_) => (true, std::collections::HashSet::new()),
+        Err(_) => (true, std::collections::HashMap::new()),
     };
     if stale && !REFRESHING.swap(true, Ordering::SeqCst) {
         std::thread::spawn(move || {
@@ -478,8 +483,13 @@ pub(super) fn listening_ports() -> std::collections::HashSet<String> {
     snapshot
 }
 
-fn collect_listening_ports() -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
+/// 本机正在监听的端口集合（走后台 1.2 秒缓存）。
+pub(super) fn listening_ports() -> std::collections::HashSet<String> {
+    listening_port_pids().into_keys().collect()
+}
+
+fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
+    let mut map = std::collections::HashMap::new();
     #[cfg(target_os = "windows")]
     {
         if let Ok(o) = crate::proc::hidden(sys_tool("netstat"))
@@ -502,27 +512,40 @@ fn collect_listening_ports() -> std::collections::HashSet<String> {
                 if it.next() != Some("LISTENING") {
                     continue;
                 }
+                let pid = it
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
                 if let Some(p) = local.rsplit(':').next() {
-                    set.insert(p.to_string());
+                    // 同端口可能同时有 IPv4/IPv6 监听行，优先保留非 0 PID
+                    map.entry(p.to_string())
+                        .and_modify(|v| {
+                            if *v == 0 && pid != 0 {
+                                *v = pid;
+                            }
+                        })
+                        .or_insert(pid);
                 }
             }
         }
-        // netstat 不可用时的兜底：PowerShell 直接列监听端口
-        if set.is_empty() {
+        // netstat 不可用时的兜底：PowerShell 直接列监听端口与 OwningProcess
+        if map.is_empty() {
             if let Ok(o) = crate::proc::hidden(sys_tool("powershell"))
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "Get-NetTCPConnection -State Listen | ForEach-Object { $_.LocalPort }",
+                    "Get-NetTCPConnection -State Listen | ForEach-Object { \"$($_.LocalPort) $($_.OwningProcess)\" }",
                 ])
                 .output()
             {
                 let text = String::from_utf8_lossy(&o.stdout);
                 for line in text.lines() {
-                    let t = line.trim();
-                    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
-                        set.insert(t.to_string());
+                    let mut it = line.split_whitespace();
+                    let Some(p) = it.next() else { continue };
+                    if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                        let pid = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                        map.entry(p.to_string()).or_insert(pid);
                     }
                 }
             }
@@ -530,7 +553,7 @@ fn collect_listening_ports() -> std::collections::HashSet<String> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(o) = crate::proc::hidden("ss").args(["-ltn"]).output() {
+        if let Ok(o) = crate::proc::hidden("ss").args(["-ltnp"]).output() {
             let text = String::from_utf8_lossy(&o.stdout);
             for line in text.lines().skip(1) {
                 let mut it = line.split_whitespace();
@@ -540,23 +563,34 @@ fn collect_listening_ports() -> std::collections::HashSet<String> {
                 it.next();
                 it.next();
                 if let Some(local) = it.next() {
+                    let pid = line
+                        .split("pid=")
+                        .nth(1)
+                        .and_then(|r| {
+                            r.chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect::<String>()
+                                .parse::<u32>()
+                                .ok()
+                        })
+                        .unwrap_or(0);
                     if let Some(p) = local.rsplit(':').next() {
-                        set.insert(p.to_string());
+                        map.entry(p.to_string()).or_insert(pid);
                     }
                 }
             }
         }
     }
-    set
+    map
 }
 
-/// 端口是否在监听。走 1.2 秒缓存的监听端口集合，微秒级。
+/// 端口是否在监听。走 1.2 秒缓存的监听端口映射，微秒级。
 pub fn port_listening(port: &str) -> bool {
     let p = port.trim();
     if p.is_empty() {
         return false;
     }
-    listening_ports().contains(p)
+    listening_port_pids().contains_key(p)
 }
 /// 查明是谁占着端口，给「端口已占用」的提示补一句人话。
 pub fn port_owner(port: &str) -> String {

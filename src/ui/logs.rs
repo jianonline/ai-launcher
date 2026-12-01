@@ -69,9 +69,8 @@ impl App {
                     ui.monospace(log);
                 });
         } else {
-            // 未运行：把磁盘上保留期内的历史日志读出来显示，不再只显示一句话
-            let hist = std::fs::read_to_string(s.log_actual_path()).unwrap_or_default();
-            if hist.trim().is_empty() {
+            // 未运行：直接展示已缓存的日志尾部（切换条目与定时刷新时更新，避免每帧全量读盘）
+            if self.log_cache.trim().is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label(egui::RichText::new(i18n::t("模型未运行，没有日志")).weak());
                 });
@@ -87,35 +86,47 @@ impl App {
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        ui.monospace(egui::RichText::new(hist).size(11.0));
+                        ui.monospace(egui::RichText::new(&self.log_cache).size(11.0));
                     });
             }
         }
     }
 
-    /// 用量页：读 llama-server 的 /metrics，把 token 累计按卡片铺开。
-    /// 数据层由 script::usage_tick 提供（累计持久化，这里只负责展示）。
-    pub(crate) fn usage_tab(&mut self, ui: &mut egui::Ui, port: &str) {
-        // 1 秒节流：每帧都同步读 /metrics 会把界面拖卡
-        let fresh = self.usage_cache.as_ref().is_some_and(|(p, t, _)| {
-            p == port && t.elapsed() < std::time::Duration::from_secs(1)
-        });
-        let u = if fresh {
-            self.usage_cache.as_ref().and_then(|(_, _, u)| u.clone())
-        } else {
-            let u = script::usage_tick(port);
-            self.usage_cache = Some((port.to_string(), std::time::Instant::now(), u.clone()));
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(1000));
-            u
+    /// 用量页：读 llama-server 或 Strata 的 metrics，把 token 累计按卡片铺开。
+    /// 数据层由后台线程拉取，UI 线程只读缓存，绝不阻塞拖动/渲染。
+    pub(crate) fn usage_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        port: &str,
+        strata_script: Option<&ModelScript>,
+    ) {
+        let port = port.trim();
+        let cache_key = match strata_script {
+            Some(s) => format!("strata:{}:{}", port, script::script_key(s)),
+            None => port.to_string(),
         };
+        self.spawn_usage_probe(ui.ctx(), port, strata_script);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(1000));
+        let (loaded, u) = self
+            .usage_cache
+            .lock()
+            .ok()
+            .map(|g| match g.as_ref() {
+                Some((k, val)) if k == &cache_key => (true, val.clone()),
+                _ => (false, None),
+            })
+            .unwrap_or((false, None));
 
         ui.add_space(8.0);
         // 顶部：手动清空 + 语义说明
         ui.horizontal(|ui| {
             if ui.small_button(i18n::t("清空用量")).clicked() {
                 script::clear_usage();
-                self.usage_cache = None;
+                if let Ok(mut g) = self.usage_cache.lock() {
+                    *g = None;
+                }
+                self.usage_at = None;
                 self.message = i18n::t("已清空用量统计").to_string();
                 self.message_err = false;
             }
@@ -129,13 +140,21 @@ impl App {
 
         let Some(u) = u else {
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(i18n::t(
-                    "读不到 /metrics：这个模型可能没开启 metrics 采集（用启动器启动的模型会自动开启）",
-                ))
-                .color(egui::Color32::from_rgb(220, 90, 90))
-                .size(12.0),
-            );
+            if !loaded && !port.is_empty() {
+                ui.label(
+                    egui::RichText::new("正在读取 /metrics…")
+                        .weak()
+                        .size(12.0),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(i18n::t(
+                        "读不到 /metrics：这个模型可能没开启 metrics 采集（用启动器启动的模型会自动开启）",
+                    ))
+                    .color(egui::Color32::from_rgb(220, 90, 90))
+                    .size(12.0),
+                );
+            }
             return;
         };
 
