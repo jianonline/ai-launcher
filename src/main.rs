@@ -111,6 +111,13 @@ const FONT_HINT: f32 = 11.0;
 const FONT_PATH: f32 = 10.5;
 const FONT_TITLE_S: f32 = 13.0;
 
+/// 后台切换模型完成后回传给 UI 的结果。
+pub(crate) struct SwitchResult {
+    pub(crate) tkey: String,
+    pub(crate) msg: String,
+    pub(crate) failed: bool,
+}
+
 struct App {
     /// 顶部条 logo（Saya 头像，64x64 RGBA 内嵌，零依赖）
     saya_logo: egui::TextureHandle,
@@ -142,12 +149,21 @@ struct App {
     usage_at: Option<(String, std::time::Instant)>,
     /// 右侧当前 tab
     tab: Tab,
-    /// 调参页：当前脚本的调参状态（None 表示未加载）
+    /// 调参页：当前脚本的调参状态与缓存的原值（避免每帧读盘）
     tune_params: Option<TuneParams>,
-    /// 调参页：调参状态对应的脚本编号
+    tune_origin: Option<TuneParams>,
+    /// 调参页：调参状态对应的脚本路径
     tune_num: Option<String>,
-    /// Strata 调参页：上一次「查看计划」的输出
+    /// Strata 调参页：上一次「查看计划」的输出 + 后台拉取状态
     strata_plan: Option<String>,
+    strata_plan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    strata_plan_slot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Strata 调参页：缓存当前脚本的 model / @vision / @api_key（避免每帧读盘与逐字写盘）
+    strata_meta_path: Option<std::path::PathBuf>,
+    strata_model_cache: String,
+    strata_vision_cache: String,
+    strata_api_key_buf: String,
+    strata_api_key_saved: String,
     /// Strata 调参页：后台调参任务的输出（实时追加）
     strata_tune_out: std::sync::Arc<std::sync::Mutex<String>>,
     /// Strata 调参页：是否有调参任务在跑
@@ -169,6 +185,11 @@ struct App {
     comfy_wf: Vec<script::ComfyWorkflow>,
     comfy_wf_root: String,
     comfy_wf_sel: usize,
+    /// 后台切换模型任务（避免 UI 线程同步 sleep 900ms 冻结窗口）
+    switch_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    switch_result: std::sync::Arc<std::sync::Mutex<Option<SwitchResult>>>,
+    /// 设置页「日志保留天数」输入缓冲（失焦或回车才解析并保存，避免每敲一字写盘）
+    log_days_buf: String,
     /// 环境检测结果 / 后台任务标志
     env_items: std::sync::Arc<std::sync::Mutex<Option<Vec<system::EnvItem>>>>,
     env_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -338,21 +359,32 @@ impl App {
             usage_at: None,
             tab: Tab::Detail,
             strata_plan: None,
+            strata_plan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            strata_plan_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            strata_meta_path: None,
+            strata_model_cache: String::new(),
+            strata_vision_cache: String::new(),
+            strata_api_key_buf: String::new(),
+            strata_api_key_saved: String::new(),
             strata_tune_out: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
             strata_tune_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_tune_done: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        strata_params: None,
-        strata_params_num: None,
+            strata_params: None,
+            strata_params_num: None,
             strata_mode: "quick".to_string(),
             strata_goal: "speed".to_string(),
             strata_use: "chat".to_string(),
             tune_params: None,
+            tune_origin: None,
             tune_num: None,
             comfy_edit: script::ComfyParams::default(),
             comfy_num: None,
             comfy_wf: Vec::new(),
             comfy_wf_root: String::new(),
             comfy_wf_sel: 0,
+            switch_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            switch_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            log_days_buf: cfg0.log_retention_days.to_string(),
             env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
@@ -415,11 +447,11 @@ impl App {
         let busy = self.status_busy.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
             let s = SystemStatus::probe();
             if let Ok(mut g) = cell.lock() {
                 *g = s;
             }
-            busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
@@ -436,11 +468,11 @@ impl App {
         let ctx = ctx.clone();
         let s = s.clone();
         std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
             let snap = script::strata_snapshot(&s);
             if let Ok(mut g) = cell.lock() {
                 *g = snap;
             }
-            busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
@@ -478,6 +510,7 @@ impl App {
         let port_owned = port.to_string();
         let strata_owned = strata_script.cloned();
         std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
             let u = match strata_owned {
                 Some(ref s) => script::usage_tick_strata(&port_owned, s),
                 None => script::usage_tick(&port_owned),
@@ -485,7 +518,6 @@ impl App {
             if let Ok(mut g) = cell.lock() {
                 *g = Some((cache_key, u));
             }
-            busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
@@ -512,11 +544,11 @@ impl App {
         let ctx = ctx.clone();
         let port_owned = port.to_string();
         std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
             let live = script::fetch_llama_runtime_stats(&port_owned);
             if let Ok(mut g) = cell.lock() {
                 *g = live.map(|st| (port_owned, st));
             }
-            busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
@@ -719,11 +751,11 @@ impl App {
         let busy = self.procs_busy.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
             let procs = system::all_processes();
             if let Ok(mut g) = cell.lock() {
                 *g = procs;
             }
-            busy.store(false, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
@@ -782,9 +814,15 @@ impl App {
                 g.push('\n');
             }
             if g.len() > 60_000 {
-                let cut = g.len() - 40_000;
+                let mut cut = g.len() - 40_000;
+                // 必须对齐 UTF-8 字符边界，否则含中文日志切片会直接 panic
+                while cut < g.len() && !g.is_char_boundary(cut) {
+                    cut += 1;
+                }
                 if let Some(pos) = g[cut..].find('\n') {
                     *g = g[cut + pos + 1..].to_string();
+                } else {
+                    *g = g[cut..].to_string();
                 }
             }
         }
@@ -809,11 +847,11 @@ impl App {
         };
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
             let info = system::StrataInfo::probe_with_hint(hint.as_deref());
             if let Ok(mut g) = slot.lock() {
                 *g = Some(info);
             }
-            busy.store(false, std::sync::atomic::Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
@@ -839,8 +877,9 @@ impl App {
             // 等显存释放
             std::thread::sleep(std::time::Duration::from_secs(3));
             let res = script::bench_optimize(&s);
-            let mut guard = h2.lock().unwrap();
-            *guard = res;
+            if let Ok(mut guard) = h2.lock() {
+                *guard = res;
+            }
         });
         self.bench_handle = Some(handle);
     }
@@ -848,18 +887,21 @@ impl App {
     /// 轮询 bench 结果（在 update 里调用）。
     fn poll_bench(&mut self) {
         if let Some(handle) = self.bench_handle.take() {
-            let done = {
-                let guard = handle.lock().unwrap();
-                guard.is_some()
-            };
-            if done {
-                let res = handle.lock().unwrap().take();
-                self.bench_results = res;
-                self.bench_running = false;
-                self.bench_msg = "基准测试完成".to_string();
-            } else {
-                // 还没完成，放回继续轮询
-                self.bench_handle = Some(handle);
+            let polled = handle.lock().map(|mut guard| guard.take()).map_err(|_| ());
+            match polled {
+                Ok(Some(res)) => {
+                    self.bench_results = Some(res);
+                    self.bench_running = false;
+                    self.bench_msg = "基准测试完成".to_string();
+                }
+                Ok(None) => {
+                    // 还没完成，放回继续轮询
+                    self.bench_handle = Some(handle);
+                }
+                Err(()) => {
+                    self.bench_running = false;
+                    self.bench_msg = "基准测试异常中断".to_string();
+                }
             }
         }
     }
@@ -867,13 +909,9 @@ impl App {
     /// 轮询模型库调优结果。
     fn poll_tune_result(&mut self) {
         if let Some(handle) = self.tune_result_handle.take() {
-            let done = {
-                let guard = handle.lock().unwrap();
-                guard.is_some()
-            };
-            if done {
-                let res = handle.lock().unwrap().take();
-                if let Some((name, params)) = res {
+            let polled = handle.lock().map(|mut guard| guard.take()).map_err(|_| ());
+            match polled {
+                Ok(Some((name, params))) => {
                     // 把调优参数写回模型库
                     if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
                         // 调优值另存一份：之后你自己改参数时，界面要能标出「和调优值不一样」
@@ -885,11 +923,13 @@ impl App {
                         let _ = self.model_store.save();
                         self.message = crate::tf!("{} 调优完成，参数已保存", name);
                     }
-                } else {
-                    self.message = "调优失败（可能找不到 llama-bench 或模型加载出错）".to_string();
                 }
-            } else {
-                self.tune_result_handle = Some(handle);
+                Ok(None) => {
+                    self.tune_result_handle = Some(handle);
+                }
+                Err(_) => {
+                    self.message = "调优线程异常中断".to_string();
+                }
             }
         }
     }
@@ -898,23 +938,32 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // 关窗口时把还在跑的脚本/模型一起收掉。否则 cmd 黑框和 llama-server
-        // 会留在后台：占着日志文件（清空按钮一直失败）、占着端口，下次启动还要手动清。
+        // 关窗口时只收掉由本启动器拉起的脚本与模型进程树，绝不按镜像名全局 taskkill 误杀外部进程。
         for s in &self.scripts {
-            if s.running {
+            if s.running || s.loading {
                 let _ = script::stop_script(s);
             }
         }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = crate::proc::hidden("taskkill")
-                .args(["/F", "/IM", "llama-server.exe"])
-                .output();
-            let _ = crate::proc::hidden("taskkill")
-                .args(["/F", "/IM", "strata.exe"])
-                .output();
-        }
+        script::kill_all_owned_pids();
         script::flush_usage();
+    }
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::App;
+
+    #[test]
+    fn test_commit_line_utf8_truncation_no_panic() {
+        let out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        // 连续写入超过 60KB 的中文日志，触发截断逻辑，验证不会因字节边界 panic
+        for i in 0..1600 {
+            let mut line = format!("第 {:04} 轮调参：正在测量显存带宽与解码速度，参数测试中……", i);
+            App::commit_line(&out, &mut line);
+        }
+        let text = out.lock().unwrap();
+        assert!(text.len() <= 60_000, "截断后长度应不超过 60KB，实际 {}", text.len());
+        assert!(text.contains("第 1599 轮调参"), "应保留最新输出");
     }
 }
 

@@ -207,17 +207,31 @@ impl ComfyParams {
                 "--disable-smart-memory" => p.no_smart_memory = true,
                 "--disable-auto-launch" => p.no_auto_launch = true,
                 "--async-offload" => p.async_offload = true,
+                "--port" | "--listen" => {
+                    // 端口和监听地址由启动器单独管理，连同其取值 token 一并跳过
+                    if let Some(next) = toks.get(i + 1) {
+                        if !next.starts_with('-') {
+                            i += 1;
+                        }
+                    }
+                }
                 other => {
                     if let Some(rest) = other.strip_prefix("--use-") {
                         if let Some(a) = rest.strip_suffix("-attention") {
                             p.attention = a.to_string();
                         }
-                    } else if other.starts_with("--")
-                        && other != "--port"
-                        && other != "--listen"
-                    {
+                    } else if other.starts_with('-') {
                         p.extra.push_str(other);
                         p.extra.push(' ');
+                        // 未知 flag 紧跟的非 `-` 取值 token（如 `--custom foo`）一并保留
+                        while let Some(next) = toks.get(i + 1) {
+                            if next.starts_with('-') {
+                                break;
+                            }
+                            p.extra.push_str(next);
+                            p.extra.push(' ');
+                            i += 1;
+                        }
                     }
                 }
             }

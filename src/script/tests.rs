@@ -297,6 +297,72 @@ strata:drafts_accepted_total 150
         assert!(updated.contains("# @port 8088"), "元数据 @port 应改为 8088");
         assert!(updated.contains("PORT=8088"), "PORT 变量应改为 8088");
         assert!(!updated.contains("8080"), "不应残留 8080");
+
+        let bat = "rem @port 8292\r\nset \"PORT=8292\"\r\nset PORT=8292\r\n:: @port 8292\r\necho %PORT%\r\n";
+        let got_bat = update_port(bat, "8399");
+        assert_eq!(
+            got_bat,
+            "rem @port 8399\r\nset \"PORT=8399\"\r\nset PORT=8399\r\n:: @port 8399\r\necho %PORT%\r\n"
+        );
+    }
+
+    #[test]
+    fn test_comfy_from_args_preserves_unknown_values() {
+        let p = ComfyParams::from_args(
+            "--lowvram --port 8292 --listen 0.0.0.0 --custom foo --bar baz qux --fp8_e4m3fn-unet",
+        );
+        assert_eq!(p.vram, "lowvram");
+        assert_eq!(p.extra, "--custom foo --bar baz qux --fp8_e4m3fn-unet");
+        let args = p.to_args();
+        assert!(args.contains("--lowvram"));
+        assert!(args.contains("--custom foo"));
+        assert!(args.contains("--bar baz qux"));
+        assert!(!args.contains("8292"));
+        assert!(!args.contains("0.0.0.0"));
+    }
+
+    #[test]
+    fn test_usage_state_persists_last_baseline() {
+        let mut st = super::parse_usage_state_json("{}");
+        let first = TokenUsage {
+            prompt: 1000,
+            cached: 200,
+            output: 300,
+            draft: 50,
+            accepted: 40,
+        };
+        assert!(super::apply_usage_sample(&mut st, "8092", first.clone()));
+        assert_eq!(st.totals.prompt, 1000);
+        assert_eq!(st.totals.output, 300);
+
+        // 模拟重启启动器：序列化再反序列化，外部模型仍在跑且计数没变 -> 不得重复累加
+        let saved = super::serialize_usage_state(&st);
+        let mut reloaded = super::parse_usage_state_json(&saved);
+        assert!(!super::apply_usage_sample(&mut reloaded, "8092", first));
+        assert_eq!(reloaded.totals.prompt, 1000);
+        assert_eq!(reloaded.totals.output, 300);
+
+        // 新增 100 prompt / 50 output -> 只加增量
+        let second = TokenUsage {
+            prompt: 1100,
+            cached: 250,
+            output: 350,
+            draft: 60,
+            accepted: 48,
+        };
+        assert!(super::apply_usage_sample(&mut reloaded, "8092", second));
+        assert_eq!(reloaded.totals.prompt, 1100);
+        assert_eq!(reloaded.totals.output, 350);
+    }
+
+    #[test]
+    fn test_atomic_write_overwrites_safely() {
+        let p = std::env::temp_dir().join(format!("ai_launcher_atomic_{}.json", std::process::id()));
+        crate::config::atomic_write(&p, b"{\"v\":1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"v\":1}");
+        crate::config::atomic_write(&p, b"{\"v\":2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"v\":2}");
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

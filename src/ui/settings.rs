@@ -148,12 +148,18 @@ impl App {
         // ---- 日志保留 ----
         ui.horizontal(|ui| {
             ui.label(i18n::t("日志保留（天）"));
-            let mut days = self.config.log_retention_days.to_string();
-            let resp = ui.add(egui::TextEdit::singleline(&mut days).desired_width(60.0));
-            if resp.lost_focus() || resp.changed() {
-                if let Ok(v) = days.trim().parse::<u32>() {
-                    self.config.log_retention_days = v;
-                    let _ = self.config.save();
+            let resp = ui.add(egui::TextEdit::singleline(&mut self.log_days_buf).desired_width(60.0));
+            let commit = resp.lost_focus()
+                || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if commit {
+                if let Ok(v) = self.log_days_buf.trim().parse::<u32>() {
+                    if v != self.config.log_retention_days {
+                        self.config.log_retention_days = v;
+                        let _ = self.config.save();
+                    }
+                    self.log_days_buf = v.to_string();
+                } else {
+                    self.log_days_buf = self.config.log_retention_days.to_string();
                 }
             }
             if ui.button(i18n::t("清空日志")).clicked() {
@@ -705,6 +711,7 @@ impl App {
             let ctx = ui.ctx().clone();
             busy.store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::spawn(move || {
+                let _guard = proc::BusyGuard::new(busy);
                 let info = system::StrataInfo::probe_with_hint(hint.as_deref());
                 let latest = system::check_strata_latest(token.as_deref(), hint.as_deref());
                 if let Ok(mut g) = slot.lock() {
@@ -713,7 +720,6 @@ impl App {
                 if let Ok(mut g) = latest_slot.lock() {
                     *g = latest;
                 }
-                busy.store(false, std::sync::atomic::Ordering::SeqCst);
                 ctx.request_repaint();
             });
         }
@@ -1193,19 +1199,18 @@ impl App {
                         .button("检测本机环境")
                         .on_hover_text(i18n::t("系统 / CPU / 内存 / 显卡 / 磁盘 / 各引擎 / 端口 / 局域网"))
                         .clicked()
-                        && !self.env_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        && !self.env_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
                     {
-                        self.env_busy.store(true, std::sync::atomic::Ordering::SeqCst);
                         let slot = self.env_items.clone();
                         let busy = self.env_busy.clone();
                         let cfg = self.config.clone();
                         let ctx2 = ui.ctx().clone();
                         std::thread::spawn(move || {
+                            let _guard = proc::BusyGuard::new(busy);
                             let items = system::env_report(&cfg);
                             if let Ok(mut g) = slot.lock() {
                                 *g = Some(items);
                             }
-                            busy.store(false, std::sync::atomic::Ordering::SeqCst);
                             ctx2.request_repaint();
                         });
                     }

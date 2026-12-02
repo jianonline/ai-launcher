@@ -78,8 +78,9 @@ impl App {
         let h2 = handle.clone();
         std::thread::spawn(move || {
             let res = script::auto_tune_model(&llama, &path_str);
-            let mut g = h2.lock().unwrap();
-            *g = res.map(|p| (name.clone(), p));
+            if let Ok(mut g) = h2.lock() {
+                *g = res.map(|p| (name.clone(), p));
+            }
         });
         self.tune_result_handle = Some(handle);
     }
@@ -261,8 +262,9 @@ impl App {
                     let h2 = handle.clone();
                     std::thread::spawn(move || {
                         let res = script::auto_tune_model(&llama, &model_path);
-                        let mut guard = h2.lock().unwrap();
-                        *guard = res.map(|p| (name.clone(), p));
+                        if let Ok(mut guard) = h2.lock() {
+                            *guard = res.map(|p| (name.clone(), p));
+                        }
                     });
                     self.tune_result_handle = Some(handle);
                 }

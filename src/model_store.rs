@@ -154,13 +154,15 @@ impl ModelStore {
                         "batch": m.tuned.batch,
                         "parallel": m.tuned.parallel,
                         "extra": m.tuned.extra,
+                        "kv": m.tuned.kv,
+                        "tune": m.tuned.tune,
                     },
                     "note": m.note,
                 })
             })
             .collect();
         let json = serde_json::json!({ "models": models });
-        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
+        crate::config::atomic_write(&path, serde_json::to_string_pretty(&json).unwrap().as_bytes())
     }
 
     /// 添加或更新一个模型（按 name 去重）。

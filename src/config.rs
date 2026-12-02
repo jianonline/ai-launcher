@@ -120,6 +120,53 @@ impl Config {
             "open_browser": self.open_browser,
             "log_retention_days": self.log_retention_days,
         });
-        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap())
+        atomic_write(&path, serde_json::to_string_pretty(&json).unwrap().as_bytes())
+    }
+}
+
+/// 原子写文件：先写同目录临时文件再替换目标文件，防止写入中途崩溃把配置/模型库截断成空文件。
+pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), seq));
+
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        let _ = f.sync_all();
+    }
+
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Windows 上目标已存在时 rename 会失败：先备份旧文件再替换，失败时回滚
+            if path.exists() {
+                let bak = path.with_file_name(format!(".{}.{}.{}.bak", name, std::process::id(), seq));
+                let _ = std::fs::remove_file(&bak);
+                if std::fs::rename(path, &bak).is_ok() {
+                    match std::fs::rename(&tmp, path) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&bak);
+                            return Ok(());
+                        }
+                        Err(e2) => {
+                            let _ = std::fs::rename(&bak, path);
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(e2);
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
     }
 }

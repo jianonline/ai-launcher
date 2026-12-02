@@ -22,7 +22,10 @@ use metrics::read_tail_lines;
 #[cfg(not(target_os = "windows"))]
 use process::port_pid;
 #[cfg(test)]
-use metrics::{parse_llama_metrics_text, parse_usage_prometheus, runtime_stats_from_metrics};
+use metrics::{
+    apply_usage_sample, parse_llama_metrics_text, parse_usage_prometheus, parse_usage_state_json,
+    runtime_stats_from_metrics, serialize_usage_state,
+};
 #[cfg(test)]
 use process::listening_ports;
 #[cfg(test)]
@@ -786,29 +789,38 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
     std::fs::write(path, lines.join(sep) + sep)
 }
 
-/// 修改脚本端口：改写 PORT= 变量和 @port 元数据。
+/// 修改脚本端口：改写 PORT= 变量和 @port 元数据（同时兼容 .sh 与 .bat，保留原引号与换行风格）。
 pub fn update_port(content: &str, new_port: &str) -> String {
     use regex::Regex;
-    let mut out = content.to_string();
+    let sep = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
 
-    // 1. 改 @port 元数据
-    let meta = Regex::new(r"(?m)^# @port \d+\s*$").unwrap();
-    if meta.is_match(&out) {
-        out = meta.replace(&out, format!("# @port {}", new_port)).to_string();
-    } else {
-        // 没有 @port 元数据就在文件开头加（简单起见跳过，靠 PORT= 变量）
+    // @port 元数据：支持 `# @port 8092` / `rem @port 8292` / `REM @port 8292` / `:: @port 8292`
+    let re_meta = Regex::new(r"^(?P<pfx>\s*(?:#|(?i:rem)\s+|::)\s*@port\s+)\d+(?P<sfx>\s*)$").unwrap();
+    // .bat: `set "PORT=8292"` / `set PORT=8292`
+    let re_bat = Regex::new(r#"^(?P<pfx>\s*(?i:set)\s+"?PORT=)\d+(?P<sfx>"?\s*)$"#).unwrap();
+    // .sh: `PORT=8092` / `export PORT=8092` / `PORT="8092"`
+    let re_sh = Regex::new(r#"^(?P<pfx>\s*(?:export\s+)?PORT="?'?)\d+(?P<sfx>"?'?\s*)$"#).unwrap();
+
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        let replaced = if let Some(caps) = re_meta.captures(line) {
+            format!("{}{}{}", &caps["pfx"], new_port, &caps["sfx"])
+        } else if let Some(caps) = re_bat.captures(line) {
+            format!("{}{}{}", &caps["pfx"], new_port, &caps["sfx"])
+        } else if let Some(caps) = re_sh.captures(line) {
+            format!("{}{}{}", &caps["pfx"], new_port, &caps["sfx"])
+        } else {
+            line.to_string()
+        };
+        lines.push(replaced);
     }
 
-    // 2. 改 PORT= 变量（.sh: PORT=8092 / .bat: set "PORT=8292"）
-    let sh = Regex::new(r"(?m)^PORT=\d+\s*$").unwrap();
-    if sh.is_match(&out) {
-        out = sh.replace(&out, format!("PORT={}", new_port)).to_string();
+    let mut out = lines.join(sep);
+    if trailing_nl {
+        out.push_str(sep);
     }
-    let bat = Regex::new(r#"(?m)^(set\s+")?PORT=\d+(")?\s*$"#).unwrap();
-    if bat.is_match(&out) {
-        out = bat.replace(&out, format!("PORT={}", new_port)).to_string();
-    }
-
     out
 }
 

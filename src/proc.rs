@@ -22,3 +22,34 @@ pub fn hidden<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     }
     cmd
 }
+
+/// RAII 守卫：后台线程退出或发生 panic 时自动把 `Arc<AtomicBool>` 复位为 `false`，
+/// 避免异常中断后 UI 按钮或后台探活被永久锁死。
+pub struct BusyGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl BusyGuard {
+    pub fn new(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self(flag)
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 针对全局静态 `AtomicBool` 的 RAII 守卫。
+pub struct StaticBusyGuard(&'static std::sync::atomic::AtomicBool);
+
+impl StaticBusyGuard {
+    pub fn new(flag: &'static std::sync::atomic::AtomicBool) -> Self {
+        Self(flag)
+    }
+}
+
+impl Drop for StaticBusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}

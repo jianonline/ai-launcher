@@ -38,11 +38,8 @@ fn load_overrides() -> std::collections::HashMap<String, String> {
 
 fn save_overrides(g: &std::collections::HashMap<String, String>) {
     let p = overrides_file();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Ok(t) = serde_json::to_string_pretty(g) {
-        let _ = std::fs::write(&p, t);
+        let _ = crate::config::atomic_write(&p, t.as_bytes());
     }
 }
 
@@ -115,7 +112,7 @@ fn load_launch_pids() -> std::collections::HashMap<String, u32> {
 
 fn save_launch_pids(g: &std::collections::HashMap<String, u32>) {
     if let Ok(t) = serde_json::to_string_pretty(g) {
-        let _ = std::fs::write(launch_pids_file(), t);
+        let _ = crate::config::atomic_write(&launch_pids_file(), t.as_bytes());
     }
 }
 
@@ -135,6 +132,91 @@ pub fn clear_launch_pid(key: &str) {
         if g.remove(key).is_some() {
             save_launch_pids(&g);
         }
+    }
+}
+
+/// 按 PID 精准结束进程（及其子进程树），避免按镜像名 `taskkill /IM` 误杀外部同名进程。
+pub fn kill_pid_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let s = pid.to_string();
+        let _ = crate::proc::hidden("kill").args(["-TERM", &s]).output();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = crate::proc::hidden("kill").args(["-KILL", &s]).output();
+    }
+}
+
+/// 停止由本启动器记录的某个条目（脚本或模型库直启）对应的进程树，并清理其 PID 记录。
+pub fn kill_launch_pid(key: &str) -> bool {
+    let pid = launch_pids().lock().ok().and_then(|mut g| {
+        let p = g.remove(key);
+        if p.is_some() {
+            save_launch_pids(&g);
+        }
+        p
+    });
+    if let Some(p) = pid {
+        kill_pid_tree(p);
+        true
+    } else {
+        false
+    }
+}
+
+/// 仅停止本启动器「模型库直启」拉起的进程（key 以 `m:` 开头），不碰任何外部进程。
+pub fn kill_owned_model_pids() {
+    let pids: Vec<(String, u32)> = launch_pids()
+        .lock()
+        .ok()
+        .map(|mut g| {
+            let keys: Vec<String> = g
+                .keys()
+                .filter(|k| k.starts_with("m:"))
+                .cloned()
+                .collect();
+            let mut out = Vec::new();
+            for k in keys {
+                if let Some(p) = g.remove(&k) {
+                    out.push((k, p));
+                }
+            }
+            if !out.is_empty() {
+                save_launch_pids(&g);
+            }
+            out
+        })
+        .unwrap_or_default();
+    for (k, p) in pids {
+        kill_pid_tree(p);
+        clear_port_override(&k);
+    }
+}
+
+/// 退出程序时收尾：只杀由本启动器记录拉起的全部进程树，绝不误杀外部同名进程。
+pub fn kill_all_owned_pids() {
+    let pids: Vec<(String, u32)> = launch_pids()
+        .lock()
+        .ok()
+        .map(|mut g| {
+            let out: Vec<(String, u32)> = g.drain().collect();
+            if !out.is_empty() {
+                save_launch_pids(&g);
+            }
+            out
+        })
+        .unwrap_or_default();
+    for (k, p) in pids {
+        kill_pid_tree(p);
+        clear_port_override(&k);
     }
 }
 
@@ -471,13 +553,13 @@ fn listening_port_pids() -> std::collections::HashMap<String, u32> {
     };
     if stale && !REFRESHING.swap(true, Ordering::SeqCst) {
         std::thread::spawn(move || {
+            let _guard = crate::proc::StaticBusyGuard::new(&REFRESHING);
             let fresh = collect_listening_ports();
             if let Ok(mut g) = cell.lock() {
                 // 采集失败（偶尔被安全软件拦）时保留上一次的结果，避免状态全灭
                 let keep = if fresh.is_empty() { g.1.clone() } else { fresh.clone() };
                 *g = (Instant::now(), keep);
             }
-            REFRESHING.store(false, Ordering::SeqCst);
         });
     }
     snapshot

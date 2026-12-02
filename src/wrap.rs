@@ -293,7 +293,7 @@ fn run_wrapped(cmd: &[String]) -> i32 {
             break;
         }
         let maybe_hint = {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             let idle = s.last_line.elapsed().as_secs();
             if s.ready && idle >= 15 {
                 let hit = if poly {
@@ -348,7 +348,7 @@ fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: 
         if line.is_empty() {
             continue;
         }
-        state.lock().unwrap().last_line = Instant::now();
+        state.lock().unwrap_or_else(|e| e.into_inner()).last_line = Instant::now();
 
         if poly {
             if r.st_start.is_match(line) {
@@ -404,14 +404,14 @@ fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: 
                 continue;
             }
             if let Some(c) = r.st_ready.captures(line) {
-                state.lock().unwrap().ready = true;
+                state.lock().unwrap_or_else(|e| e.into_inner()).ready = true;
                 say(&format!("✅ 服务就绪：{}", &c[1]));
                 say("   （首次提问要预填，会慢一些；之后有缓存会快很多）");
                 continue;
             }
             if let Some(c) = r.st_req.captures(line) {
                 let n = {
-                    let mut s = state.lock().unwrap();
+                    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                     s.req_n += 1;
                     s.req_n
                 };
@@ -477,7 +477,7 @@ fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: 
             continue;
         }
         if r.listen.is_match(line) {
-            state.lock().unwrap().ready = true;
+            state.lock().unwrap_or_else(|e| e.into_inner()).ready = true;
             say("✅ 服务就绪，可以开始提问了");
             say("   （首次提问还要预填上下文，会比后面几次慢）");
             continue;
@@ -486,7 +486,7 @@ fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: 
         if let Some(c) = r.task_new.captures(line) {
             let task: u32 = c[2].parse().unwrap_or(0);
             {
-                let mut s = state.lock().unwrap();
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 s.task = Some(task);
                 s.first_token_seen = false;
                 s.last_progress = Instant::now();
@@ -520,7 +520,7 @@ fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: 
             let n_gen: i64 = c[3].parse().unwrap_or(0);
             let tg: f64 = c[4].parse().unwrap_or(0.0);
             let first = {
-                let mut s = state.lock().unwrap();
+                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                 if s.last_progress.elapsed() >= Duration::from_millis(1000) {
                     s.last_progress = Instant::now();
                     if s.first_token_seen {
@@ -535,7 +535,7 @@ fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: 
             };
             match first {
                 Some(true) => {
-                    let waited = state.lock().unwrap().t0.elapsed().as_secs_f64();
+                    let waited = state.lock().unwrap_or_else(|e| e.into_inner()).t0.elapsed().as_secs_f64();
                     say(&format!(
                         "✅ 首个 token 出来了（等了 {:.1} 秒，模型没死）",
                         waited
@@ -556,7 +556,7 @@ fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: 
                 "✅ 请求 #{} 结束，本次共处理 {} token",
                 &c[2], n
             ));
-            state.lock().unwrap().task = None;
+            state.lock().unwrap_or_else(|e| e.into_inner()).task = None;
             continue;
         }
 

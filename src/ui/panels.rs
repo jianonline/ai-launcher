@@ -70,6 +70,30 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
+        // 轮询后台模型切换结果（不阻塞 UI 线程）
+        if let Some(res) = self.switch_result.lock().ok().and_then(|mut g| g.take()) {
+            if res.failed {
+                self.launching.remove(&res.tkey);
+                if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &res.tkey) {
+                    self.last_launch = None;
+                }
+                script::clear_port_override(&res.tkey);
+                script::clear_launch_mark(&res.tkey);
+            } else {
+                self.launching.insert(res.tkey.clone());
+                self.last_launch = Some((res.tkey, std::time::Instant::now()));
+            }
+            script::append_ops_log(&res.msg);
+            self.launch_log.push(res.msg.clone());
+            if self.launch_log.len() > 200 {
+                self.launch_log.drain(..50);
+            }
+            self.message = res.msg;
+            self.message_err = res.failed;
+            self.spawn_proc_probe(ctx);
+            self.refresh();
+        }
+
         // 轮询引擎下载进度：后台 PowerShell 写 engine-job.json，这里 0.5 秒读一次
         if self.engine_poll_at.elapsed().as_millis() >= 500 {
             self.engine_poll_at = std::time::Instant::now();
@@ -1037,8 +1061,9 @@ impl eframe::App for App {
                         let h2 = handle.clone();
                         std::thread::spawn(move || {
                             let res = script::auto_tune_model(&llama, &model_path);
-                            let mut g = h2.lock().unwrap();
-                            *g = res.map(|p| (name.clone(), p));
+                            if let Ok(mut g) = h2.lock() {
+                                *g = res.map(|p| (name.clone(), p));
+                            }
                         });
                         self.tune_result_handle = Some(handle);
                     }
@@ -1284,47 +1309,49 @@ impl eframe::App for App {
 
             if let Some(nm) = switch_to {
                 if let Some(idx) = self.scripts.iter().position(|x| x.name == nm) {
-                    let target = self.scripts[idx].clone();
-                    let tpath = target.path.clone();
-                    // 先把其它正在跑的引擎收掉（这才会真正释放显存/端口）
-                    let mut killed: Vec<String> = Vec::new();
-                    for o in self.scripts.iter().filter(|x| x.running && x.path != tpath) {
-                        let m = script::stop_script(o);
-                        killed.push(format!("{}: {}", o.name, m));
-                    }
-                    if !killed.is_empty() {
-                        std::thread::sleep(std::time::Duration::from_millis(900));
-                    }
-                    let res = script::start_script(
-                        &target,
-                        &self.scripts,
-                        &switch_paths.clone().unwrap_or_default(),
-                        self.lan_port_for(target.kind).as_deref(),
-                    );
-                    let failed = res.is_err();
-                    let msg = res.unwrap_or_else(|e| e);
-                    let tkey = tpath.to_string_lossy().to_string();
-                    if failed {
-                        // 没起来就不要留在 launching 里：否则 run_state 会把这条当成
-                        // 「加载中」，端口上要是恰好有别人的 ComfyUI 还会被认成已启动
-                        self.launching.remove(&tkey);
-                        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &tkey) {
-                            self.last_launch = None;
-                        }
-                        script::clear_port_override(&tkey);
-                        // 4 秒连点保护也一起撤掉：失败后主人想立刻重试，不能被自己挡
-                        script::clear_launch_mark(&tkey);
+                    if self
+                        .switch_busy
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.message = i18n::t("正在切换模型，请稍候…").to_string();
+                        self.message_err = false;
                     } else {
-                        self.launching.insert(tkey.clone());
-                        self.last_launch = Some((tkey, std::time::Instant::now()));
+                        let target = self.scripts[idx].clone();
+                        let tpath = target.path.clone();
+                        let tkey = tpath.to_string_lossy().to_string();
+                        let all_scripts = self.scripts.clone();
+                        let paths = switch_paths.clone().unwrap_or_default();
+                        let lan_port = self.lan_port_for(target.kind);
+                        let busy = self.switch_busy.clone();
+                        let slot = self.switch_result.clone();
+                        let ctx2 = ctx.clone();
+                        self.message = crate::tf!("正在切换到 {}…", target.name);
+                        self.message_err = false;
+                        std::thread::spawn(move || {
+                            let _guard = proc::BusyGuard::new(busy);
+                            // 先把其它正在跑的引擎收掉（这才会真正释放显存/端口）
+                            let mut killed = false;
+                            for o in all_scripts.iter().filter(|x| x.running && x.path != tpath) {
+                                let _ = script::stop_script(o);
+                                killed = true;
+                            }
+                            if killed {
+                                std::thread::sleep(std::time::Duration::from_millis(900));
+                            }
+                            let res = script::start_script(
+                                &target,
+                                &all_scripts,
+                                &paths,
+                                lan_port.as_deref(),
+                            );
+                            let failed = res.is_err();
+                            let msg = res.unwrap_or_else(|e| e);
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(SwitchResult { tkey, msg, failed });
+                            }
+                            ctx2.request_repaint();
+                        });
                     }
-                    script::append_ops_log(&msg);
-                    self.launch_log.push(msg.clone());
-                    if self.launch_log.len() > 200 {
-                        self.launch_log.drain(..50);
-                    }
-                    self.message = msg;
-                    self.message_err = failed;
                 }
             }
             if let Some(k) = start_key {

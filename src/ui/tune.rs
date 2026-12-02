@@ -415,8 +415,9 @@ impl App {
                     let h2 = handle.clone();
                     std::thread::spawn(move || {
                         let res = script::auto_tune_model(&llama, &path);
-                        let mut g = h2.lock().unwrap();
-                        *g = res.map(|p| (name.clone(), p));
+                        if let Ok(mut g) = h2.lock() {
+                            *g = res.map(|p| (name.clone(), p));
+                        }
                     });
                     self.tune_result_handle = Some(handle);
                 }
@@ -426,8 +427,22 @@ impl App {
 
     pub(crate) fn strata_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
         self.ensure_strata_probe(ui.ctx());
-        let content = s.read_content();
-        let model = script::strata_model_of(&content);
+        // 切换脚本时再读盘一次并缓存，避免每帧重复 read_content / read_meta
+        if self.strata_meta_path.as_ref() != Some(&s.path) {
+            self.strata_meta_path = Some(s.path.clone());
+            let content = s.read_content();
+            self.strata_model_cache = script::strata_model_of(&content);
+            self.strata_vision_cache = script::read_meta(&s.path, "@vision").unwrap_or_default();
+            let key = script::read_meta(&s.path, "@api_key").unwrap_or_default();
+            self.strata_api_key_buf = key.clone();
+            self.strata_api_key_saved = key;
+        }
+        // 轮询后台「查看调参计划」输出
+        if let Some(plan_out) = self.strata_plan_slot.lock().ok().and_then(|mut g| g.take()) {
+            self.strata_plan = Some(plan_out);
+            self.message = i18n::t("已生成调参计划").to_string();
+        }
+        let model = self.strata_model_cache.clone();
         let bin = self
             .strata_slot
             .lock()
@@ -435,6 +450,7 @@ impl App {
             .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
             .unwrap_or_default();
         let busy = self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let plan_busy = self.strata_plan_busy.load(std::sync::atomic::Ordering::SeqCst);
 
         ui.label(
             egui::RichText::new(i18n::t("Strata 自带调参：测量本机、逐轮试单参数、只保留超过噪声的收益，最后存成 preset，以后每次启动自动应用"))
@@ -460,7 +476,7 @@ impl App {
         // 启动参数：直接写回脚本，下次启动生效（自动调参之外的手动控制）
         if self.strata_params_num.as_deref() != Some(s.num.as_str()) {
             self.strata_params_num = Some(s.num.clone());
-            self.strata_params = Some(script::StrataTuneParams::from_content(&content));
+            self.strata_params = Some(script::StrataTuneParams::from_content(&s.read_content()));
         }
         let p = self.strata_params.get_or_insert_with(Default::default);
         ui.add_space(4.0);
@@ -612,7 +628,7 @@ impl App {
 
                 ui.label(i18n::t("视觉"));
                 ui.horizontal(|ui| {
-                    let cur = script::read_meta(&s.path, "@vision").unwrap_or_default();
+                    let cur = self.strata_vision_cache.clone();
                     for (v, l) in [
                         ("auto", i18n::t("自动（推荐）")),
                         ("on", i18n::t("开启")),
@@ -624,11 +640,10 @@ impl App {
                             cur.trim() == v
                         };
                         if theme::pill(ui, l, selected).clicked() {
-                            let _ = script::set_meta(
-                                &s.path,
-                                "@vision",
-                                if v == "auto" { "" } else { v },
-                            );
+                            let val = if v == "auto" { "" } else { v };
+                            if script::set_meta(&s.path, "@vision", val).is_ok() {
+                                self.strata_vision_cache = val.to_string();
+                            }
                         }
                     }
                 });
@@ -636,14 +651,21 @@ impl App {
 
                 ui.label(i18n::t("API Key"));
                 ui.horizontal(|ui| {
-                    let mut k = script::read_meta(&s.path, "@api_key").unwrap_or_default();
                     let r = ui.add(
-                        egui::TextEdit::singleline(&mut k)
+                        egui::TextEdit::singleline(&mut self.strata_api_key_buf)
                             .desired_width(280.0)
                             .hint_text(i18n::t("留空 = strata 自动生成")),
                     );
-                    if r.lost_focus() || r.changed() {
-                        let _ = script::set_meta(&s.path, "@api_key", k.trim());
+                    let commit = r.lost_focus()
+                        || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if commit {
+                        let trimmed = self.strata_api_key_buf.trim().to_string();
+                        if trimmed != self.strata_api_key_saved {
+                            if script::set_meta(&s.path, "@api_key", &trimmed).is_ok() {
+                                self.strata_api_key_saved = trimmed.clone();
+                                self.strata_api_key_buf = trimmed;
+                            }
+                        }
                     }
                     ui.label(
                         egui::RichText::new(i18n::t("固定 key：填了就用它启动，留空则随机"))
@@ -657,19 +679,39 @@ impl App {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!busy && !bin.is_empty(), egui::Button::new(i18n::t("查看调参计划")))
+                .add_enabled(
+                    !busy && !plan_busy && !bin.is_empty(),
+                    egui::Button::new(i18n::t("查看调参计划")),
+                )
                 .clicked()
             {
-                let out = script::run_strata_cli(
-                    &bin,
-                    &["tune", "auto", &model, "--plan"],
-                );
-                self.strata_plan = Some(if out.trim().is_empty() {
-                    i18n::t("没有输出（引擎可能不支持调参）").to_string()
-                } else {
-                    out
-                });
-                self.message = i18n::t("已生成调参计划").to_string();
+                if !self
+                    .strata_plan_busy
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let slot = self.strata_plan_slot.clone();
+                    let pbusy = self.strata_plan_busy.clone();
+                    let bin2 = bin.clone();
+                    let model2 = model.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let _guard = proc::BusyGuard::new(pbusy);
+                        let out = script::run_strata_cli(
+                            &bin2,
+                            &["tune", "auto", &model2, "--plan"],
+                        );
+                        let text = if out.trim().is_empty() {
+                            i18n::t("没有输出（引擎可能不支持调参）").to_string()
+                        } else {
+                            out
+                        };
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(text);
+                        }
+                        ctx.request_repaint();
+                    });
+                    self.message = i18n::t("正在生成调参计划…").to_string();
+                }
             }
             if ui
                 .add_enabled(
@@ -711,6 +753,7 @@ impl App {
                     let ctx = ui.ctx().clone();
                     let bin2 = bin.clone();
                     std::thread::spawn(move || {
+                        let _guard = proc::BusyGuard::new(busy_flag);
                         let started = std::time::Instant::now();
                         let mut cmd = if bin2.ends_with(".cmd") || bin2.ends_with(".bat") {
                             let mut c = crate::proc::hidden("cmd");
@@ -745,15 +788,14 @@ impl App {
                         if let Ok(mut g) = done.lock() {
                             *g = Some(summary);
                         }
-                        busy_flag.store(false, std::sync::atomic::Ordering::SeqCst);
                         ctx.request_repaint();
                     });
                     self.message = crate::tf!("已开始调参（{}），会跑一段时间", self.strata_mode.clone());
                 }
             }
-            if busy {
+            if busy || plan_busy {
                 ui.spinner();
-                ui.label(egui::RichText::new(i18n::t("调参中…")).weak());
+                ui.label(egui::RichText::new(if busy { i18n::t("调参中…") } else { i18n::t("生成计划中…") }).weak());
             }
         });
 
@@ -809,19 +851,20 @@ impl App {
     }
 
     pub(crate) fn tune_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<ModelScript> {
-        // 切换脚本时重新加载该脚本的当前参数
-        if self.tune_num.as_deref() != Some(s.num.as_str()) {
-            self.tune_num = Some(s.num.clone());
+        // 切换脚本时重新加载该脚本的当前参数与原值快照（避免每帧读盘）
+        let key = s.path.to_string_lossy().to_string();
+        if self.tune_num.as_deref() != Some(key.as_str()) {
+            self.tune_num = Some(key);
             let content = s.read_content();
-            self.tune_params = Some(TuneParams::from_content(&content));
+            let parsed = TuneParams::from_content(&content);
+            self.tune_origin = Some(parsed.clone());
+            self.tune_params = Some(parsed);
         }
         let params = self.tune_params.as_mut().unwrap();
+        let origin = self.tune_origin.clone().unwrap_or_default();
 
         ui.label(egui::RichText::new(i18n::t("只填想改的项，留空 = 用脚本原值；改动会标黄")).weak());
         ui.add_space(6.0);
-
-        // 当前脚本原值（用于对比标黄）
-        let origin = TuneParams::from_content(&s.read_content());
 
         // 布局：每行 [标签 | 输入框 | 原值提示]
         egui::Grid::new("tune_grid")

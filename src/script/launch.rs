@@ -100,15 +100,9 @@ pub fn start_script(
             stopped.push(other.num.clone());
         }
     }
-    // 对话类还要清掉「模型库直接启动」的 llama-server 与残留 strata，否则端口会撞
-    #[cfg(target_os = "windows")]
+    // 对话类只清掉本启动器「模型库直启」拉起的进程，不按镜像名误杀外部同名进程
     if group == 0 {
-        let _ = crate::proc::hidden("taskkill")
-            .args(["/F", "/IM", "llama-server.exe"])
-            .output();
-        let _ = crate::proc::hidden("taskkill")
-            .args(["/F", "/IM", "strata.exe"])
-            .output();
+        kill_owned_model_pids();
     }
 
     // 同一脚本还在「启动中/运行中」就别再起第二份：ComfyUI 冷启动要 20~30 秒，
@@ -152,6 +146,17 @@ pub fn start_script(
         return Ok(crate::tf!("{} 号正在启动中，请稍候…", s.num));
     }
     mark_launch(&skey);
+    // 任意早退/失败分支（含 350ms 早退、生成副本失败、spawn 失败）离开时自动清掉 mark，
+    // 避免失败后 4 秒挡重试、90 秒假「加载中」。
+    struct LaunchMarkGuard<'a>(&'a str, bool);
+    impl Drop for LaunchMarkGuard<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                clear_launch_mark(self.0);
+            }
+        }
+    }
+    let mut mark_guard = LaunchMarkGuard(&skey, true);
     trace("[pass] 端口空闲、非连点");
 
     // 脚本里不再写死 llama.cpp 版本，统一 call scripts\llama-path.bat —— 每次启动刷新一次，
@@ -446,6 +451,7 @@ pub fn start_script(
             set_port_override(&script_key(s), want);
             // 记下这个脚本自己起的 cmd pid：以后靠它认领端口，而不是靠端口覆盖记录。
             record_launch_pid(&script_key(s), child.id());
+            mark_guard.1 = false;
             let lan_note = if launch_path != s.path {
                 crate::tf!("，局域网端口 {}", port_override.unwrap_or("").trim())
             } else {
@@ -568,27 +574,22 @@ pub fn start_llama_direct(
 
     #[cfg(target_os = "windows")]
     let out = {
-        // 对话类同时只能有一个引擎：先清场
-        let _ = crate::proc::hidden("taskkill")
-            .args(["/F", "/IM", "llama-server.exe"])
-            .output();
-        let _ = crate::proc::hidden("taskkill")
-            .args(["/F", "/IM", "strata.exe"])
-            .output();
+        // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程
+        kill_owned_model_pids();
         let want_port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
-        Some(p) => p.to_string(),
-        None if model.port.is_empty() => model_default_port(model).to_string(),
-        None => model.port.clone(),
-    };
-    if port_listening(&want_port) {
-        return format!(
-            "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
-            want_port,
-            port_owner(&want_port)
-        );
-    }
+            Some(p) => p.to_string(),
+            None if model.port.is_empty() => model_default_port(model).to_string(),
+            None => model.port.clone(),
+        };
+        if port_listening(&want_port) {
+            return format!(
+                "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
+                want_port,
+                port_owner(&want_port)
+            );
+        }
 
-    let mut cmd = crate::proc::hidden(&server);
+        let mut cmd = crate::proc::hidden(&server);
         cmd.args(&args);
         match std::fs::File::create(&log) {
             Ok(f) => {
@@ -607,6 +608,7 @@ pub fn start_llama_direct(
 
     #[cfg(not(target_os = "windows"))]
     let out = {
+        kill_owned_model_pids();
         let mut cmd = crate::proc::hidden("setsid");
         cmd.arg(&server).args(&args).stdin(std::process::Stdio::null());
         match std::fs::File::create(&log) {
@@ -643,7 +645,9 @@ pub fn start_llama_direct(
                 };
                 return crate::tf!("启动失败（{}）：{}", code, last);
             }
-            set_port_override(&format!("m:{}", model.name), &port);
+            let mkey = format!("m:{}", model.name);
+            record_launch_pid(&mkey, child.id());
+            set_port_override(&mkey, &port);
             crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port)
         }
         Err(e) => crate::tf!("启动失败：{}", e),
@@ -678,9 +682,8 @@ pub fn start_strata_direct(
         return format!("端口 {} 已被占用{}", port, port_owner(&port));
     }
 
-    // 同组互斥：llama.cpp 和 Strata 都算「对话」，同时只能有一个
-    let _ = crate::proc::hidden("taskkill").args(["-F", "-IM", "llama-server.exe"]).output();
-    let _ = crate::proc::hidden("taskkill").args(["-F", "-IM", "strata.exe"]).output();
+    // 同组互斥：只清理本启动器拉起的模型库进程，不按镜像名误杀外部同名进程
+    kill_owned_model_pids();
     std::thread::sleep(std::time::Duration::from_millis(300));
 
     let ctx = {
@@ -745,7 +748,9 @@ pub fn start_strata_direct(
         Ok(child) => {
             let pid = child.id();
             drop(child);
-            set_port_override(&format!("m:{}", m.name), &port);
+            let mkey = format!("m:{}", m.name);
+            record_launch_pid(&mkey, pid);
+            set_port_override(&mkey, &port);
             let url = format!("http://127.0.0.1:{}/v1", port);
             let lan_note = if lan_share() { "，局域网可访问" } else { "" };
             format!(
@@ -757,25 +762,35 @@ pub fn start_strata_direct(
     }
 }
 
-/// 停止直接启动的 llama 模型（按端口 pkill / taskkill）。
+/// 停止直接启动的模型（优先按记录 PID 杀进程树，再按其实际监听端口精准结束，绝不按镜像名全局强杀）。
 pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     flush_usage();
-    clear_port_override(&format!("m:{}", model.name));
+    let mkey = format!("m:{}", model.name);
+    let port = port_override_for(&mkey).unwrap_or_else(|| {
+        if model.port.is_empty() {
+            model_default_port(model).to_string()
+        } else {
+            model.port.clone()
+        }
+    });
+    let killed = kill_launch_pid(&mkey);
+    clear_port_override(&mkey);
     #[cfg(target_os = "windows")]
     {
-        let _ = crate::proc::hidden("taskkill").args(["/F", "/IM", "llama-server.exe"]).output();
+        if !killed {
+            if let Some((pid, _)) = port_proc(&port) {
+                kill_pid_tree(pid);
+            }
+        }
         crate::tf!("已停止 {}", model.name)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let port = if model.port.is_empty() {
-            model_default_port(model)
-        } else {
-            model.port.as_str()
-        };
-        let _ = crate::proc::hidden("pkill")
-            .args(["-f", &format!("llama-server .*--port {}", port)])
-            .output();
+        if !killed {
+            let _ = crate::proc::hidden("pkill")
+                .args(["-f", &format!("llama-server .*--port {}", port)])
+                .output();
+        }
         crate::tf!("已停止 {}", model.name)
     }
 }
@@ -809,15 +824,18 @@ pub fn clear_model_log(model: &crate::model_store::LlamaModel) -> bool {
 /// 停止脚本（按平台）。
 pub fn stop_script(s: &ModelScript) -> String {
     flush_usage();
-    clear_launch_mark(&script_key(s));
+    let skey = script_key(s);
+    clear_launch_mark(&skey);
     #[cfg(target_os = "windows")]
     {
-        // 1. 按端口找进程、再按脚本名收掉 cmd 窗口。
-        //    ComfyUI 这种跑在 python.exe 上的引擎，光按进程名杀是杀不掉的。
+        // 1. 先按本启动器记录的 cmd PID 整棵进程树精准收掉（taskkill /F /T /PID），
+        //    不会误伤外部同名 llama-server.exe / strata.exe。
+        let _ = kill_launch_pid(&skey);
+        // 2. 再按实际监听端口和脚本名兜底清理残留子进程（如脱离进程树的 ComfyUI python）。
         //    端口必须用「实际监听的那个」：局域网共享时脚本跑在 8091，而脚本里
         //    写的是 8081，只看 s.port 会漏掉真正占着端口的 python——它一残留，
         //    下次启动就会撞端口、还攥着日志句柄，于是「点启动 → 日志打不开」。
-        let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
+        let port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
         let script_name = s
             .path
             .file_name()
@@ -837,27 +855,19 @@ pub fn stop_script(s: &ModelScript) -> String {
                 .args(["-NoProfile", "-Command", &ps])
                 .output();
         }
-        // 2. 按引擎名兜底
-        let exe = match s.kind {
-            ScriptKind::Strata => "strata",
-            ScriptKind::Sd | ScriptKind::Diffusers => "sd-server",
-            ScriptKind::Llama => "llama-server",
-        };
-        let _ = crate::proc::hidden("taskkill")
-            .args(["/F", "/IM", &format!("{}.exe", exe)])
-            .output();
         // 停止成功后清掉「上次跑在哪个端口」和「pid 记录」：留着它们，下次启动前
         // 若端口被别的东西占着，会误判成「我们起的」，状态又变成假的运行中。
-        clear_port_override(&script_key(s));
-        clear_launch_pid(&script_key(s));
+        clear_port_override(&skey);
+        clear_launch_pid(&skey);
         crate::tf!("已停止 {} 号", s.num)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = kill_launch_pid(&skey);
         // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
         // 所以先按「实际监听的端口」把进程收掉。
-        let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
+        let port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
         let mut killed = false;
         if let Some(pid) = port_pid(&port) {
             let _ = crate::proc::hidden("kill").args(["-TERM", &pid]).output();

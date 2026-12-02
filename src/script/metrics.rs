@@ -66,31 +66,21 @@ fn usage_store_path() -> PathBuf {
     log_dir().join("usage.json")
 }
 
-struct UsageState {
-    /// 每个端口上一次读到的原始 /metrics 值（用于算增量；模型重启时值会回落）
-    last: std::collections::HashMap<String, TokenUsage>,
+#[derive(Clone, Default)]
+pub(super) struct UsageState {
+    /// 每个端口上一次读到的原始 /metrics 值（持久化，防外部模型常驻时重启启动器重复累计）
+    pub(super) last: std::collections::HashMap<String, TokenUsage>,
     /// 累计总量（持久化）
-    totals: TokenUsage,
+    pub(super) totals: TokenUsage,
 }
 
 static USAGE_STATE: std::sync::OnceLock<std::sync::Mutex<UsageState>> = std::sync::OnceLock::new();
 
 fn usage_state() -> &'static std::sync::Mutex<UsageState> {
-    USAGE_STATE.get_or_init(|| {
-        std::sync::Mutex::new(UsageState {
-            last: std::collections::HashMap::new(),
-            totals: load_usage_totals(),
-        })
-    })
+    USAGE_STATE.get_or_init(|| std::sync::Mutex::new(load_usage_state()))
 }
 
-fn load_usage_totals() -> TokenUsage {
-    let Ok(text) = std::fs::read_to_string(usage_store_path()) else {
-        return TokenUsage::default();
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return TokenUsage::default();
-    };
+fn parse_token_usage(v: &serde_json::Value) -> TokenUsage {
     let get = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
     TokenUsage {
         prompt: get("prompt"),
@@ -101,26 +91,62 @@ fn load_usage_totals() -> TokenUsage {
     }
 }
 
-fn save_usage_totals(t: &TokenUsage) {
-    let path = usage_store_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let json = serde_json::json!({
+fn token_usage_json(t: &TokenUsage) -> serde_json::Value {
+    serde_json::json!({
         "prompt": t.prompt,
         "cached": t.cached,
         "output": t.output,
         "draft": t.draft,
         "accepted": t.accepted,
+    })
+}
+
+pub(super) fn parse_usage_state_json(text: &str) -> UsageState {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return UsageState::default();
+    };
+    let totals = parse_token_usage(&v);
+    let mut last = std::collections::HashMap::new();
+    if let Some(obj) = v.get("last").and_then(|x| x.as_object()) {
+        for (port, item) in obj {
+            last.insert(port.clone(), parse_token_usage(item));
+        }
+    }
+    UsageState { last, totals }
+}
+
+pub(super) fn serialize_usage_state(st: &UsageState) -> String {
+    let mut last_map = serde_json::Map::new();
+    for (port, u) in &st.last {
+        last_map.insert(port.clone(), token_usage_json(u));
+    }
+    let json = serde_json::json!({
+        "prompt": st.totals.prompt,
+        "cached": st.totals.cached,
+        "output": st.totals.output,
+        "draft": st.totals.draft,
+        "accepted": st.totals.accepted,
+        "last": last_map,
     });
-    if let Ok(s) = serde_json::to_string_pretty(&json) {
-        let _ = std::fs::write(&path, s);
+    serde_json::to_string_pretty(&json).unwrap_or_default()
+}
+
+fn load_usage_state() -> UsageState {
+    let Ok(text) = std::fs::read_to_string(usage_store_path()) else {
+        return UsageState::default();
+    };
+    parse_usage_state_json(&text)
+}
+
+fn save_usage_state(st: &UsageState) {
+    let path = usage_store_path();
+    let s = serialize_usage_state(st);
+    if !s.is_empty() {
+        let _ = crate::config::atomic_write(&path, s.as_bytes());
     }
 }
 
-/// 把某端口本次读到的用量快照相对上次的增量累加进持久总量，返回累计总量。
-fn accumulate_usage(port: &str, u: TokenUsage) -> Option<TokenUsage> {
-    let mut st = usage_state().lock().ok()?;
+pub(super) fn apply_usage_sample(st: &mut UsageState, port: &str, u: TokenUsage) -> bool {
     let (dp, dc, dout, dd, da) = match st.last.get(port) {
         // 模型进程重启：指标回落，这一段整个算新增
         Some(p) if u.prompt < p.prompt || u.output < p.output => {
@@ -136,12 +162,22 @@ fn accumulate_usage(port: &str, u: TokenUsage) -> Option<TokenUsage> {
         // 第一次看到这个端口：从 0 开始记，这段也全算
         None => (u.prompt, u.cached, u.output, u.draft, u.accepted),
     };
+    let changed = dp > 0 || dc > 0 || dout > 0 || dd > 0 || da > 0 || !st.last.contains_key(port);
     st.totals.prompt = st.totals.prompt.saturating_add(dp);
     st.totals.cached = st.totals.cached.saturating_add(dc);
     st.totals.output = st.totals.output.saturating_add(dout);
     st.totals.draft = st.totals.draft.saturating_add(dd);
     st.totals.accepted = st.totals.accepted.saturating_add(da);
     st.last.insert(port.to_string(), u);
+    changed
+}
+
+/// 把某端口本次读到的用量快照相对上次的增量累加进持久总量，返回累计总量。
+fn accumulate_usage(port: &str, u: TokenUsage) -> Option<TokenUsage> {
+    let mut st = usage_state().lock().ok()?;
+    if apply_usage_sample(&mut st, port, u) {
+        save_usage_state(&st);
+    }
     Some(st.totals.clone())
 }
 
@@ -159,10 +195,10 @@ pub fn usage_tick_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
     accumulate_usage(port, u)
 }
 
-/// 把内存里的累计用量写盘（停止模型 / 退出启动器时调用）。
+/// 把内存里的累计用量与各端口基线写盘（停止模型 / 退出启动器时调用）。
 pub fn flush_usage() {
     if let Ok(st) = usage_state().lock() {
-        save_usage_totals(&st.totals);
+        save_usage_state(&st);
     }
 }
 
@@ -170,7 +206,7 @@ pub fn flush_usage() {
 pub fn clear_usage() {
     if let Ok(mut st) = usage_state().lock() {
         st.totals = TokenUsage::default();
-        save_usage_totals(&st.totals);
+        save_usage_state(&st);
     }
 }
 
