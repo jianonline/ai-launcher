@@ -171,10 +171,49 @@ impl ComfyParams {
     /// 从已有参数串反推（打开调参页时用）。
     pub fn from_args(args: &str) -> Self {
         let mut p = ComfyParams::default();
-        let toks: Vec<&str> = args.split_whitespace().collect();
+        // 按空白拆分但保留双引号/单引号包裹的值（如 `--opt "a b"`）
+        let mut toks: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        for ch in args.chars() {
+            match quote {
+                Some(q) => {
+                    cur.push(ch);
+                    if ch == q {
+                        quote = None;
+                    }
+                }
+                None if ch == '"' || ch == '\'' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                None if ch.is_whitespace() => {
+                    if !cur.is_empty() {
+                        toks.push(std::mem::take(&mut cur));
+                    }
+                }
+                None => cur.push(ch),
+            }
+        }
+        if !cur.is_empty() {
+            toks.push(cur);
+        }
+
+        // 判断 token 是否是新 flag（`-0.5` / `-1` 这类负数数值不算新 flag）
+        let is_flag = |s: &str| -> bool {
+            if !s.starts_with('-') || s == "-" {
+                return false;
+            }
+            if s.starts_with("--") {
+                return true;
+            }
+            let rest = &s[1..];
+            !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        };
+
         let mut i = 0;
         while i < toks.len() {
-            let t = toks[i];
+            let t = toks[i].as_str();
             match t {
                 "--highvram" => p.vram = "highvram".into(),
                 "--lowvram" => p.vram = "lowvram".into(),
@@ -183,7 +222,7 @@ impl ComfyParams {
                 "--cpu" => p.vram = "cpu".into(),
                 "--reserve-vram" => {
                     if let Some(v) = toks.get(i + 1) {
-                        p.reserve = v.to_string();
+                        p.reserve = v.clone();
                         i += 1;
                     }
                 }
@@ -197,7 +236,7 @@ impl ComfyParams {
                 "--cpu-vae" => p.vae = "cpu".into(),
                 "--preview-method" => {
                     if let Some(v) = toks.get(i + 1) {
-                        p.preview = v.to_string();
+                        p.preview = v.clone();
                         i += 1;
                     }
                 }
@@ -210,7 +249,7 @@ impl ComfyParams {
                 "--port" | "--listen" => {
                     // 端口和监听地址由启动器单独管理，连同其取值 token 一并跳过
                     if let Some(next) = toks.get(i + 1) {
-                        if !next.starts_with('-') {
+                        if !is_flag(next) {
                             i += 1;
                         }
                     }
@@ -220,12 +259,12 @@ impl ComfyParams {
                         if let Some(a) = rest.strip_suffix("-attention") {
                             p.attention = a.to_string();
                         }
-                    } else if other.starts_with('-') {
+                    } else if is_flag(other) {
                         p.extra.push_str(other);
                         p.extra.push(' ');
-                        // 未知 flag 紧跟的非 `-` 取值 token（如 `--custom foo`）一并保留
+                        // 未知 flag 紧跟的取值 token（含负数如 `--temp -0.5` 与引号值）一并保留
                         while let Some(next) = toks.get(i + 1) {
-                            if next.starts_with('-') {
+                            if is_flag(next) {
                                 break;
                             }
                             p.extra.push_str(next);

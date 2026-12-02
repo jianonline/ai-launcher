@@ -274,9 +274,9 @@ impl App {
             self.config.comfy_pure = pure;
             let _ = self.config.save();
             self.message = if pure {
-                "已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）".to_string()
+                i18n::t("已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）").to_string()
             } else {
-                "已关闭纯净模式：ComfyUI 会加载全部插件，装过网页接管类插件的话首页会被它接管"
+                i18n::t("已关闭纯净模式：ComfyUI 会加载全部插件，装过网页接管类插件的话首页会被它接管")
                     .to_string()
             };
         }
@@ -335,9 +335,9 @@ impl App {
         let mut actions: Vec<(usize, bool, bool)> = Vec::new(); // (索引, 选择, 清除)
         // 0=llama, 1=sd, 2=comfy
         let mut path_rows: Vec<(String, String, &mut String)> = vec![
-            ("llama.cpp".to_string(), "含 llama-server 的目录".to_string(), &mut self.config.llama_path),
-            ("sd.cpp".to_string(), "含 sd-server 的目录".to_string(), &mut self.config.sd_path),
-            ("ComfyUI".to_string(), "ComfyUI 工作目录".to_string(), &mut self.config.comfy_path),
+            ("llama.cpp".to_string(), i18n::t("含 llama-server 的目录").to_string(), &mut self.config.llama_path),
+            ("sd.cpp".to_string(), i18n::t("含 sd-server 的目录").to_string(), &mut self.config.sd_path),
+            ("ComfyUI".to_string(), i18n::t("ComfyUI 工作目录").to_string(), &mut self.config.comfy_path),
         ];
 
         let mut out_open = false;
@@ -349,9 +349,9 @@ impl App {
                 _ => "ComfyUI",
             };
             let hint = match i {
-                0 => "含 llama-server 的目录",
-                1 => "含 sd-server 的目录",
-                _ => "ComfyUI 工作目录",
+                0 => i18n::t("含 llama-server 的目录"),
+                1 => i18n::t("含 sd-server 的目录"),
+                _ => i18n::t("ComfyUI 工作目录"),
             };
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(name).strong());
@@ -359,7 +359,7 @@ impl App {
             });
 
             let cur = if path.is_empty() {
-                "（未指定，用默认值）".to_string()
+                i18n::t("（未指定，用默认值）").to_string()
             } else {
                 path.clone()
             };
@@ -382,9 +382,9 @@ impl App {
                     ui.label(egui::RichText::new(i18n::t("选择文件夹后自动检测")).weak());
                 } else {
                     let hint = match i {
-                        0 => "⚠ 该目录下没找到 llama-server.exe（会向下找两层）",
-                        1 => "⚠ 该目录下没找到 sd-server / sd",
-                        _ => "⚠ 该目录下没找到 comfyui_version.py",
+                        0 => i18n::t("⚠ 该目录下没找到 llama-server.exe（会向下找两层）"),
+                        1 => i18n::t("⚠ 该目录下没找到 sd-server / sd"),
+                        _ => i18n::t("⚠ 该目录下没找到 comfyui_version.py"),
                     };
                     ui.label(egui::RichText::new(hint).color(egui::Color32::from_rgb(220, 160, 60)));
                 }
@@ -478,7 +478,7 @@ impl App {
                     _ => self.config.comfy_path.clear(),
                 }
                 let _ = self.config.save();
-                self.message = "已清除，恢复默认值".to_string();
+                self.message = i18n::t("已清除，恢复默认值").to_string();
             } else if pick {
                 if let Some(dir) = pick_directory() {
                     let resolved = match i {
@@ -494,7 +494,7 @@ impl App {
                     if let Err(e) = self.config.save() {
                         self.message = crate::tf!("保存配置失败：{}", e);
                     } else {
-                        self.message = "路径已保存".to_string();
+                        self.message = i18n::t("路径已保存").to_string();
                         // ComfyUI 目录一指定，顺手把启动脚本生成好，不用手动导入
                         if i == 2 {
                             match script::ensure_comfy_script(&self.config.comfy_path, &self.scripts) {
@@ -832,7 +832,7 @@ impl App {
         } else if !strata_info.root.is_empty() {
             crate::tf!("{}（自动识别）", strata_info.root)
         } else {
-            "（未指定，也未检测到）".to_string()
+            i18n::t("（未指定，也未检测到）").to_string()
         };
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(i18n::t("  路径：")).weak());
@@ -854,14 +854,14 @@ impl App {
         if strata_clear {
             self.config.strata_path.clear();
             let _ = self.config.save();
-            self.message = "已清除 Strata 路径，恢复自动识别".to_string();
+            self.message = i18n::t("已清除 Strata 路径，恢复自动识别").to_string();
         } else if strata_pick {
             if let Some(dir) = pick_directory() {
                 self.config.strata_path = dir.display().to_string();
                 if let Err(e) = self.config.save() {
                     self.message = crate::tf!("保存配置失败：{}", e);
                 } else {
-                    self.message = "Strata 路径已保存".to_string();
+                    self.message = i18n::t("Strata 路径已保存").to_string();
                 }
             }
         }
@@ -1016,7 +1016,7 @@ impl App {
             match engine::spawn_llama_update() {
                 Ok(_) => {
                     self.engine_applied = false;
-                    self.message = "已开始下载 llama.cpp，进度见下方".to_string();
+                    self.message = i18n::t("已开始下载 llama.cpp，进度见下方").to_string();
                 }
                 Err(e) => self.message = crate::tf!("启动失败：{}", e),
             }
@@ -1025,7 +1025,7 @@ impl App {
             match engine::spawn_strata_install() {
                 Ok(_) => {
                     self.engine_applied = false;
-                    self.message = "已开始下载 Strata 安装包，进度见下方".to_string();
+                    self.message = i18n::t("已开始下载 Strata 安装包，进度见下方").to_string();
                 }
                 Err(e) => self.message = crate::tf!("启动失败：{}", e),
             }
@@ -1034,14 +1034,14 @@ impl App {
             if let Some(dir) = pick_directory() {
                 self.config.llama_path = dir.display().to_string();
                 let _ = self.config.save();
-                self.message = "llama.cpp 路径已保存".to_string();
+                self.message = i18n::t("llama.cpp 路径已保存").to_string();
             }
         }
         if pick_strata {
             if let Some(dir) = pick_directory() {
                 self.config.strata_path = dir.display().to_string();
                 let _ = self.config.save();
-                self.message = "Strata 路径已保存".to_string();
+                self.message = i18n::t("Strata 路径已保存").to_string();
             }
         }
         if let Some(p) = open_dir {
@@ -1072,9 +1072,9 @@ impl App {
             script::set_lan_share(lan);
             let _ = self.config.save();
             self.message = if lan {
-                "已开启局域网共享：启动后局域网设备可用下面的地址访问".to_string()
+                i18n::t("已开启局域网共享：启动后局域网设备可用下面的地址访问").to_string()
             } else {
-                "已关闭局域网共享：服务只监听 127.0.0.1".to_string()
+                i18n::t("已关闭局域网共享：服务只监听 127.0.0.1").to_string()
             };
         }
         ui.label(
@@ -1121,7 +1121,7 @@ impl App {
             } else {
                 for ip in self.lan_ips.iter().take(3) {
                     ui.label(
-                        egui::RichText::new(format!(
+                        egui::RichText::new(crate::tf!(
                             "对话 http://{}:{}   绘图 http://{}:{}",
                             ip, self.config.lan_port_chat, ip, self.config.lan_port_draw
                         ))
@@ -1144,7 +1144,7 @@ impl App {
             );
             if ui.button(i18n::t("保存")).clicked() {
                 match self.config.save() {
-                    Ok(_) => self.message = "GitHub token 已保存".to_string(),
+                    Ok(_) => self.message = i18n::t("GitHub token 已保存").to_string(),
                     Err(e) => self.message = crate::tf!("保存配置失败：{}", e),
                 }
             }
@@ -1196,7 +1196,7 @@ impl App {
     fn settings_about(&mut self, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     if ui
-                        .button("检测本机环境")
+                        .button(i18n::t("检测本机环境"))
                         .on_hover_text(i18n::t("系统 / CPU / 内存 / 显卡 / 磁盘 / 各引擎 / 端口 / 局域网"))
                         .clicked()
                         && !self.env_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -1230,7 +1230,7 @@ impl App {
                                 txt.push_str(&format!("{}：{}\n", it.label, it.value));
                             }
                             ui.ctx().copy_text(txt);
-                            self.message = "环境报告已复制到剪贴板".to_string();
+                            self.message = i18n::t("环境报告已复制到剪贴板").to_string();
                         }
                     }
                 });

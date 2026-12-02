@@ -34,62 +34,122 @@ fn run_strata_cmd(bin: &str, args: &[&str]) -> String {
     run_stdout(bin, args)
 }
 
+/// 执行外部命令并在超时（默认 15 秒）后强制终止，防止子进程挂死导致后台探活线程永久卡住。
 fn run_stdout(cmd: &str, args: &[&str]) -> String {
-    crate::proc::hidden(cmd)
+    run_stdout_timeout(cmd, args, std::time::Duration::from_secs(15))
+}
+
+fn run_stdout_timeout(cmd: &str, args: &[&str], timeout: std::time::Duration) -> String {
+    use std::io::Read;
+    use std::process::Stdio;
+    let Ok(mut child) = crate::proc::hidden(cmd)
         .args(args)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return String::new();
+    };
+    let reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+    reader
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).to_string())
         .unwrap_or_default()
 }
 
 // ============ Linux：AMD ROCm sysfs ============
 #[cfg(not(target_os = "windows"))]
 fn read_vram() -> String {
+    let mut sum_used = 0.0_f64;
+    let mut sum_total = 0.0_f64;
+    let mut cards = 0usize;
+    let mut has_total = false;
     for card in 0..8 {
         let used_path = format!("/sys/class/drm/card{}/device/mem_info_vram_used", card);
         let total_path = format!("/sys/class/drm/card{}/device/mem_info_vram_total", card);
         if let Ok(used) = std::fs::read_to_string(&used_path) {
             if let Ok(used) = used.trim().parse::<f64>() {
-                let used_gb = used / 1073741824.0;
+                cards += 1;
+                sum_used += used / 1073741824.0;
                 if let Ok(total) = std::fs::read_to_string(&total_path) {
                     if let Ok(total) = total.trim().parse::<f64>() {
-                        let total_gb = total / 1073741824.0;
-                        return format!("{:.1} / {:.1} GB", used_gb, total_gb);
+                        sum_total += total / 1073741824.0;
+                        has_total = true;
                     }
                 }
-                return format!("{:.1} GB", used_gb);
             }
         }
     }
-    "?".to_string()
+    if cards == 0 {
+        return "?".to_string();
+    }
+    if has_total {
+        if cards > 1 {
+            format!("{:.1} / {:.1} GB ({}x)", sum_used, sum_total, cards)
+        } else {
+            format!("{:.1} / {:.1} GB", sum_used, sum_total)
+        }
+    } else {
+        format!("{:.1} GB", sum_used)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 fn read_temp() -> String {
+    let mut max_t: Option<f64> = None;
     for card in 0..8 {
         for hwmon in 0..8 {
             let p = format!("/sys/class/drm/card{}/device/hwmon/hwmon{}/temp1_input", card, hwmon);
             if let Ok(v) = std::fs::read_to_string(&p) {
                 if let Ok(t) = v.trim().parse::<f64>() {
-                    return format!("{:.0}°C", t / 1000.0);
+                    let c = t / 1000.0;
+                    max_t = Some(max_t.map_or(c, |prev| prev.max(c)));
+                    break;
                 }
             }
         }
     }
-    "-".to_string()
+    max_t
+        .map(|t| format!("{:.0}°C", t))
+        .unwrap_or_else(|| "-".to_string())
 }
 
 #[cfg(not(target_os = "windows"))]
 fn read_gpu_util() -> String {
+    let mut max_u: Option<i64> = None;
     for card in 0..8 {
         let p = format!("/sys/class/drm/card{}/device/gpu_busy_percent", card);
         if let Ok(v) = std::fs::read_to_string(&p) {
             if let Ok(u) = v.trim().parse::<i64>() {
-                return format!("{}%", u);
+                max_u = Some(max_u.map_or(u, |prev| prev.max(u)));
             }
         }
     }
-    "-".to_string()
+    max_u
+        .map(|u| format!("{}%", u))
+        .unwrap_or_else(|| "-".to_string())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -138,16 +198,27 @@ fn read_vram() -> String {
         "nvidia-smi",
         &["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
     );
-    if let Some(line) = out.lines().next() {
+    let mut sum_used = 0.0_f64;
+    let mut sum_total = 0.0_f64;
+    let mut cards = 0usize;
+    for line in out.lines() {
         let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
         if parts.len() >= 2 {
             if let (Ok(used), Ok(total)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
                 // nvidia-smi 单位是 MiB
-                return format!("{:.1} / {:.1} GB", used / 1024.0, total / 1024.0);
+                sum_used += used / 1024.0;
+                sum_total += total / 1024.0;
+                cards += 1;
             }
         }
     }
-    "?".to_string()
+    if cards == 0 {
+        "?".to_string()
+    } else if cards > 1 {
+        format!("{:.1} / {:.1} GB ({}x)", sum_used, sum_total, cards)
+    } else {
+        format!("{:.1} / {:.1} GB", sum_used, sum_total)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -156,10 +227,11 @@ fn read_temp() -> String {
         "nvidia-smi",
         &["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
     );
-    if let Some(t) = out.lines().next().and_then(|l| l.trim().parse::<f64>().ok()) {
-        return format!("{:.0}°C", t);
-    }
-    "-".to_string()
+    out.lines()
+        .filter_map(|l| l.trim().parse::<f64>().ok())
+        .reduce(f64::max)
+        .map(|t| format!("{:.0}°C", t))
+        .unwrap_or_else(|| "-".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -168,10 +240,11 @@ fn read_gpu_util() -> String {
         "nvidia-smi",
         &["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
     );
-    if let Some(u) = out.lines().next().and_then(|l| l.trim().parse::<f64>().ok()) {
-        return format!("{:.0}%", u);
-    }
-    "-".to_string()
+    out.lines()
+        .filter_map(|l| l.trim().parse::<f64>().ok())
+        .reduce(f64::max)
+        .map(|u| format!("{:.0}%", u))
+        .unwrap_or_else(|| "-".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -878,60 +951,67 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
     })
 }
 
-/// 按 anchors 顺序（每个都带引号）在 JSON 里逐层定位，取最后一层 key 后面的字符串值。
-fn json_path_str(json: &str, anchors: &[&str]) -> Option<String> {
-    let mut from = 0usize;
-    let mut pos;
-    for (i, needle) in anchors.iter().enumerate() {
-        let rel = json[from..].find(needle)?;
-        pos = from + rel;
-        from = pos + needle.len();
-        if i + 1 == anchors.len() {
-            return str_field_at(json, pos);
+/// 从可能带杂项前后缀的文本中解析 JSON 对象（优先整段解析，失败时截取最外层 `{...}`）。
+fn parse_json_value(json: &str) -> Option<serde_json::Value> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+        return Some(v);
+    }
+    let a = json.find('{')?;
+    let b = json.rfind('}')?;
+    if a < b {
+        serde_json::from_str::<serde_json::Value>(&json[a..=b]).ok()
+    } else {
+        None
+    }
+}
+
+fn find_json_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(hit) = map.get(key) {
+                return Some(hit);
+            }
+            for child in map.values() {
+                if let Some(hit) = find_json_key(child, key) {
+                    return Some(hit);
+                }
+            }
+            None
         }
+        serde_json::Value::Array(arr) => {
+            for child in arr {
+                if let Some(hit) = find_json_key(child, key) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        _ => None,
     }
-    None
 }
 
-/// `pos` 指向 `"key"` 的位置，返回后面 `:` 之后的第一个字符串值。
-fn str_field_at(json: &str, pos: usize) -> Option<String> {
-    let after = &json[pos..];
-    let colon = after.find(':')?;
-    let rest = after[colon + 1..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
+/// 按 anchors 路径在 JSON 中逐层取值（兼容带引号的旧调用形式，如 `"\"engine\""`），返回字符串值。
+fn json_path_str(json: &str, anchors: &[&str]) -> Option<String> {
+    let root = parse_json_value(json)?;
+    let mut cur = &root;
+    for needle in anchors {
+        let key = needle.trim().trim_matches('"');
+        cur = cur.get(key)?;
     }
-    let body = &rest[1..];
-    let end = body.find('"')?;
-    Some(body[..end].to_string())
+    cur.as_str().map(str::to_string)
 }
 
-/// 取某个 key 后面的第一个整数（feed 序号用）。
+/// 在 JSON 中递归查找指定 key（兼容带引号形式）并返回 u64（feed 序号用）。
 fn json_path_num(json: &str, needle: &str) -> Option<u64> {
-    let pos = json.find(needle)?;
-    let after = &json[pos..];
-    let colon = after.find(':')?;
-    let rest = after[colon + 1..].trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
+    let root = parse_json_value(json)?;
+    let key = needle.trim().trim_matches('"');
+    find_json_key(&root, key)?.as_u64()
 }
 
-/// 从 JSON 文本里提取某个字符串字段的值（极简解析，够用即可）。
+/// 从 JSON 文本里提取某个字符串字段的值（使用 serde_json，正确处理转义引号等字符）。
 fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let val_start = &rest[colon + 1..];
-    let val_start = val_start.trim_start();
-    if !val_start.starts_with('"') {
-        return None;
-    }
-    let after_quote = &val_start[1..];
-    let end = after_quote.find('"')?;
-    Some(after_quote[..end].to_string())
+    let root = parse_json_value(json)?;
+    find_json_key(&root, key)?.as_str().map(str::to_string)
 }
 
 #[cfg(test)]
@@ -1328,5 +1408,36 @@ mod strata_probe_tests {
     fn test_probe_strata() {
         let info = super::StrataInfo::probe_with_hint(None);
         println!("ROOT=[{}] VER=[{}] BIN=[{}]", info.root, info.version, info.bin);
+    }
+
+    #[test]
+    fn test_json_escaped_quotes_and_noise() {
+        let noisy = r#"prefix log line
+{"tag_name": "v1.2.3-\"rc1\"", "nested": {"msg": "hello \"world\""}}"#;
+        assert_eq!(
+            super::extract_json_string(noisy, "tag_name").as_deref(),
+            Some(r#"v1.2.3-"rc1""#)
+        );
+        assert_eq!(
+            super::json_path_str(noisy, &["nested", "msg"]).as_deref(),
+            Some(r#"hello "world""#)
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_run_stdout_timeout_kills_hung_command() {
+        let t0 = std::time::Instant::now();
+        let out = super::run_stdout_timeout(
+            "sleep",
+            &["5"],
+            std::time::Duration::from_millis(120),
+        );
+        assert!(out.is_empty(), "超时命令应返回空字符串");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "应在超时后快速返回，实际 {:?}",
+            t0.elapsed()
+        );
     }
 }

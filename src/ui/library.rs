@@ -6,7 +6,12 @@ impl App {
     /// 模型库：直接添加/调优/启动本地模型（llama.cpp / Strata 自动分流，不依赖脚本）。
     /// 把一个或多个 .gguf 加进模型库（「添加模型」按钮和拖拽共用）。
     /// 多个一起拖时只入库、不自动调优——调优一次要 1~3 分钟，串着跑界面会像卡死。
-    pub(crate) fn add_models_from_paths(&mut self, paths: Vec<std::path::PathBuf>, llama_dir: &str) {
+    pub(crate) fn add_models_from_paths(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<std::path::PathBuf>,
+        llama_dir: &str,
+    ) {
         let mut added: Vec<(String, String, String)> = Vec::new(); // (name, path, port)
         for model_path in paths {
             let name = model_path
@@ -68,21 +73,13 @@ impl App {
 
         // 单个且配置好了 llama.cpp：保持「添加即自动调优」
         let (name, path_str, port) = added.into_iter().next().unwrap();
-        self.message = crate::tf!(
-            "已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…",
-            name,
-            port
-        );
-        let llama = llama_dir.to_string();
-        let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let h2 = handle.clone();
-        std::thread::spawn(move || {
-            let res = script::auto_tune_model(&llama, &path_str);
-            if let Ok(mut g) = h2.lock() {
-                *g = res.map(|p| (name.clone(), p));
-            }
-        });
-        self.tune_result_handle = Some(handle);
+        if self.spawn_auto_tune(ctx, llama_dir.to_string(), path_str, name.clone()) {
+            self.message = crate::tf!(
+                "已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…",
+                name,
+                port
+            );
+        }
     }
 
     pub(crate) fn library_tab(&mut self, ui: &mut egui::Ui) {
@@ -132,7 +129,7 @@ impl App {
 
         if do_add {
             if let Some(model_path) = pick_gguf_file() {
-                self.add_models_from_paths(vec![model_path], &llama_dir);
+                self.add_models_from_paths(ui.ctx(), vec![model_path], &llama_dir);
             }
         }
 
@@ -151,7 +148,7 @@ impl App {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.add_models_from_paths(dropped, &llama_dir);
+            self.add_models_from_paths(ui.ctx(), dropped, &llama_dir);
         }
         ui.add_space(8.0);
         ui.separator();
@@ -162,15 +159,25 @@ impl App {
             return;
         }
 
+        let procs_now = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
+
         // 逐个展示模型
         let mut action_idx: Option<(usize, &'static str)> = None; // (索引, "start"/"stop"/"tune"/"delete")
         let mut idx = 0;
         while idx < self.model_store.models.len() {
             let m = &self.model_store.models[idx];
+            let mrunning = script::model_running(m, &procs_now);
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(&m.name).strong());
                     ui.label(egui::RichText::new(format!(":{}", m.port)).weak());
+                    if mrunning {
+                        ui.label(
+                            egui::RichText::new(i18n::t("运行中"))
+                                .color(egui::Color32::from_rgb(70, 200, 120))
+                                .size(11.0),
+                        );
+                    }
                 });
                 ui.label(egui::RichText::new(&m.path).weak().size(11.0));
 
@@ -199,14 +206,26 @@ impl App {
                 );
                 ui.label(egui::RichText::new(summary).weak().size(11.0));
 
+                let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
                 ui.horizontal(|ui| {
-                    if !llama_dir.is_empty() && ui.button(i18n::t("▶ 启动")).clicked() {
+                    if !llama_dir.is_empty()
+                        && ui
+                            .add_enabled(!mrunning && !action_busy, egui::Button::new(i18n::t("▶ 启动")))
+                            .clicked()
+                    {
                         action_idx = Some((idx, "start"));
                     }
-                    if ui.button(i18n::t("停止")).clicked() {
+                    if ui
+                        .add_enabled(mrunning && !action_busy, egui::Button::new(i18n::t("停止")))
+                        .clicked()
+                    {
                         action_idx = Some((idx, "stop"));
                     }
-                    if !llama_dir.is_empty() && ui.button(i18n::t("自动调优")).clicked() {
+                    if !llama_dir.is_empty()
+                        && ui
+                            .add_enabled(!mrunning, egui::Button::new(i18n::t("自动调优")))
+                            .clicked()
+                    {
                         action_idx = Some((idx, "tune"));
                     }
                     // 视觉按钮：支持→可点，不支持→灰色禁用
@@ -218,7 +237,10 @@ impl App {
                         ui.add_enabled(false, egui::Button::new(i18n::t("添加视觉")))
                             .on_hover_text(i18n::t("此模型不支持视觉（无 mmproj 文件）"));
                     }
-                    if ui.button(i18n::t("删除")).clicked() {
+                    if ui
+                        .add_enabled(!mrunning, egui::Button::new(i18n::t("删除")))
+                        .clicked()
+                    {
                         action_idx = Some((idx, "delete"));
                     }
                 });
@@ -232,41 +254,20 @@ impl App {
             let m = self.model_store.models[i].clone();
             match act {
                 "start" => {
-                    let eng = script::resolve_engine(&m);
-                    if eng == "strata" {
-                        let sb = self
-                            .strata_slot
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().map(|s| s.bin.clone()))
-                            .unwrap_or_default();
-                        self.message = script::start_strata_direct(
-                            &sb,
-                            &m,
-                            self.lan_port_for(script::ScriptKind::Llama).as_deref(),
-                        );
-                    } else {
-                        self.message = script::start_llama_direct(&llama_dir, &m, self.lan_port_for(script::ScriptKind::Llama).as_deref());
-                    }
+                    self.spawn_model_start(ui.ctx(), llama_dir.clone(), m);
                 }
                 "stop" => {
-                    self.message = script::stop_llama_direct(&m);
+                    self.spawn_model_stop(ui.ctx(), m);
                 }
                 "tune" => {
-                    use std::sync::{Arc, Mutex};
-                    self.message = crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name);
-                    let llama = llama_dir.clone();
-                    let model_path = m.path.clone();
-                    let name = m.name.clone();
-                    let handle = Arc::new(Mutex::new(None));
-                    let h2 = handle.clone();
-                    std::thread::spawn(move || {
-                        let res = script::auto_tune_model(&llama, &model_path);
-                        if let Ok(mut guard) = h2.lock() {
-                            *guard = res.map(|p| (name.clone(), p));
-                        }
-                    });
-                    self.tune_result_handle = Some(handle);
+                    if self.spawn_auto_tune(
+                        ui.ctx(),
+                        llama_dir.clone(),
+                        m.path.clone(),
+                        m.name.clone(),
+                    ) {
+                        self.message = crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name);
+                    }
                 }
                 "delete" => {
                     self.model_store.remove(&m.name);
@@ -282,7 +283,7 @@ impl App {
                             self.message = crate::tf!("已为 {} 添加视觉：{}", m.name, mmproj);
                         }
                     } else {
-                        self.message = "未找到 mmproj 文件".to_string();
+                        self.message = i18n::t("未找到 mmproj 文件").to_string();
                     }
                 }
                 _ => {}

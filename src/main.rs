@@ -111,11 +111,22 @@ const FONT_HINT: f32 = 11.0;
 const FONT_PATH: f32 = 10.5;
 const FONT_TITLE_S: f32 = 13.0;
 
-/// 后台切换模型完成后回传给 UI 的结果。
-pub(crate) struct SwitchResult {
-    pub(crate) tkey: String,
-    pub(crate) msg: String,
-    pub(crate) failed: bool,
+/// 后台启停/切换/一键停止操作完成后回传给 UI 的结果。
+pub(crate) enum BgActionResult {
+    StartScript {
+        tkey: String,
+        msg: String,
+        failed: bool,
+    },
+    Stop {
+        keys: Vec<String>,
+        msg: String,
+        reset_tab: bool,
+    },
+    Message {
+        msg: String,
+        failed: bool,
+    },
 }
 
 struct App {
@@ -185,9 +196,9 @@ struct App {
     comfy_wf: Vec<script::ComfyWorkflow>,
     comfy_wf_root: String,
     comfy_wf_sel: usize,
-    /// 后台切换模型任务（避免 UI 线程同步 sleep 900ms 冻结窗口）
+    /// 后台启停/切换/一键停止任务（避免 UI 线程同步 sleep 冻结窗口）
     switch_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    switch_result: std::sync::Arc<std::sync::Mutex<Option<SwitchResult>>>,
+    switch_result: std::sync::Arc<std::sync::Mutex<Option<BgActionResult>>>,
     /// 设置页「日志保留天数」输入缓冲（失焦或回车才解析并保存，避免每敲一字写盘）
     log_days_buf: String,
     /// 环境检测结果 / 后台任务标志
@@ -210,16 +221,20 @@ struct App {
     bench_running: bool,
     /// 一键优化：进度消息
     bench_msg: String,
-    /// 一键优化：后台任务结果句柄（Arc<Mutex<Option<结果>>>）
-    bench_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<BenchPoint>>>>>,
+    /// 一键优化：后台任务忙碌标志（配合 BusyGuard 防异常后卡死）
+    bench_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 一键优化：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）
+    bench_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Option<Vec<BenchPoint>>>>>>,
     /// 应用配置（llama.cpp 路径等）
     config: Config,
     /// 本机局域网 IP 缓存（进设置页时不用每次跑 PowerShell）
     lan_ips: Vec<String>,
     /// 模型库（直接管理的本地模型：llama.cpp / Strata 都可）
     model_store: ModelStore,
-    /// 模型库调优结果回传（Arc<Mutex<Option<(模型名, ModelParams)>>>）
-    tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<(String, model_store::ModelParams)>>>>,
+    /// 模型库调优忙碌标志（配合 BusyGuard 防重复触发或异常后永久空转）
+    tune_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 模型库调优结果回传（外层 Option=是否完成，内层 Option=是否成功）
+    tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, model_store::ModelParams)>>>>>,
     /// Strata 最新版本查询结果（None=未查询，Some=已查询）
     strata_latest: std::sync::Arc<std::sync::Mutex<Option<system::StrataLatest>>>,
     /// 已安装的 Strata 引擎清单（主引擎 + 各架构专用引擎），后台算一次
@@ -397,6 +412,7 @@ impl App {
             bench_results: None,
             bench_running: false,
             bench_msg: String::new(),
+            bench_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bench_handle: None,
             config: {
                 let c = Config::load();
@@ -405,6 +421,7 @@ impl App {
             },
             lan_ips: system::lan_ips(),
             model_store: ModelStore::load(),
+            tune_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tune_result_handle: None,
             strata_latest: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_engines: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -856,62 +873,110 @@ impl App {
         });
     }
 
-    /// 启动一键优化（后台线程跑 bench）。
-    fn start_bench(&mut self, s: ModelScript) {
+    /// 启动一键优化（后台线程先停模型再跑 bench，用 BusyGuard + Option<Option<...>> 防失败/panic 卡死）。
+    fn start_bench(&mut self, ctx: &egui::Context, s: ModelScript) {
+        use std::sync::atomic::Ordering;
         use std::sync::{Arc, Mutex};
+        if self.bench_busy.swap(true, Ordering::SeqCst) {
+            self.bench_msg = i18n::t("基准测试已在运行中").to_string();
+            return;
+        }
         self.bench_running = true;
-        self.bench_msg = "正在跑基准测试（先停模型释放显存，约需 1~3 分钟）…".to_string();
+        self.bench_msg = i18n::t("正在跑基准测试（先停模型释放显存，约需 1~3 分钟）…").to_string();
         self.bench_results = None;
 
-        // 先停掉当前运行的模型（释放显存，避免 bench OOM）
         let all = self.scripts.clone();
-        for other in &all {
-            if other.running || other.loading {
-                script::stop_script(other);
-            }
-        }
-
         let handle = Arc::new(Mutex::new(None));
         let h2 = handle.clone();
+        let busy = self.bench_busy.clone();
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
-            // 等显存释放
+            let _guard = proc::BusyGuard::new(busy);
+            // 在后台线程停掉当前运行的模型（释放显存，避免 bench OOM 且不卡 UI）
+            for other in &all {
+                if other.running || other.loading {
+                    let _ = script::stop_script(other);
+                }
+            }
             std::thread::sleep(std::time::Duration::from_secs(3));
             let res = script::bench_optimize(&s);
             if let Ok(mut guard) = h2.lock() {
-                *guard = res;
+                *guard = Some(res);
             }
+            ctx.request_repaint();
         });
         self.bench_handle = Some(handle);
     }
 
     /// 轮询 bench 结果（在 update 里调用）。
     fn poll_bench(&mut self) {
+        use std::sync::atomic::Ordering;
         if let Some(handle) = self.bench_handle.take() {
             let polled = handle.lock().map(|mut guard| guard.take()).map_err(|_| ());
             match polled {
-                Ok(Some(res)) => {
+                Ok(Some(Some(res))) => {
                     self.bench_results = Some(res);
                     self.bench_running = false;
-                    self.bench_msg = "基准测试完成".to_string();
+                    self.bench_msg = i18n::t("基准测试完成").to_string();
+                }
+                Ok(Some(None)) => {
+                    self.bench_running = false;
+                    self.bench_msg = i18n::t("基准测试失败（未测出有效结果）").to_string();
                 }
                 Ok(None) => {
-                    // 还没完成，放回继续轮询
-                    self.bench_handle = Some(handle);
+                    if self.bench_busy.load(Ordering::SeqCst) {
+                        self.bench_handle = Some(handle);
+                    } else {
+                        self.bench_running = false;
+                        self.bench_msg = i18n::t("基准测试异常中断").to_string();
+                    }
                 }
                 Err(()) => {
                     self.bench_running = false;
-                    self.bench_msg = "基准测试异常中断".to_string();
+                    self.bench_msg = i18n::t("基准测试异常中断").to_string();
                 }
             }
         }
     }
 
+    /// 统一启动模型库后台自动调优（防重复触发，带 BusyGuard 与失败回传）。
+    pub(crate) fn spawn_auto_tune(
+        &mut self,
+        ctx: &egui::Context,
+        llama_dir: String,
+        model_path: String,
+        name: String,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+        use std::sync::{Arc, Mutex};
+        if self.tune_busy.swap(true, Ordering::SeqCst) {
+            self.message = i18n::t("已有调优任务在运行，请稍候").to_string();
+            self.message_err = false;
+            return false;
+        }
+        let handle = Arc::new(Mutex::new(None));
+        let h2 = handle.clone();
+        let busy = self.tune_busy.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let res = script::auto_tune_model(&llama_dir, &model_path);
+            if let Ok(mut guard) = h2.lock() {
+                *guard = Some(res.map(|p| (name, p)));
+            }
+            ctx.request_repaint();
+        });
+        self.tune_result_handle = Some(handle);
+        true
+    }
+
     /// 轮询模型库调优结果。
     fn poll_tune_result(&mut self) {
+        use std::sync::atomic::Ordering;
         if let Some(handle) = self.tune_result_handle.take() {
             let polled = handle.lock().map(|mut guard| guard.take()).map_err(|_| ());
             match polled {
-                Ok(Some((name, params))) => {
+                Ok(Some(Some((name, params)))) => {
                     // 把调优参数写回模型库
                     if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
                         // 调优值另存一份：之后你自己改参数时，界面要能标出「和调优值不一样」
@@ -922,18 +987,98 @@ impl App {
                         m.params.extra = keep_extra;
                         let _ = self.model_store.save();
                         self.message = crate::tf!("{} 调优完成，参数已保存", name);
+                        self.message_err = false;
                     }
                 }
-                Ok(None) => {
-                    self.tune_result_handle = Some(handle);
+                Ok(Some(None)) => {
+                    self.message = i18n::t("调优失败（可能找不到 llama-bench 或模型加载出错）").to_string();
+                    self.message_err = true;
                 }
-                Err(_) => {
-                    self.message = "调优线程异常中断".to_string();
+                Ok(None) => {
+                    if self.tune_busy.load(Ordering::SeqCst) {
+                        self.tune_result_handle = Some(handle);
+                    } else {
+                        self.message = i18n::t("调优线程异常中断").to_string();
+                        self.message_err = true;
+                    }
+                }
+                Err(()) => {
+                    self.message = i18n::t("调优线程异常中断").to_string();
+                    self.message_err = true;
                 }
             }
         }
     }
 
+    /// 后台启动模型库模型（llama.cpp / Strata 直启，不阻塞 UI 线程）。
+    pub(crate) fn spawn_model_start(
+        &mut self,
+        ctx: &egui::Context,
+        llama_dir: String,
+        m: model_store::LlamaModel,
+    ) {
+        use std::sync::atomic::Ordering;
+        if self.switch_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let eng = script::resolve_engine(&m);
+        let sb = if eng == "strata" {
+            self.strata_slot
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.bin.clone()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let lan_port = self.lan_port_for(script::ScriptKind::Llama);
+        let busy = self.switch_busy.clone();
+        let slot = self.switch_result.clone();
+        let ctx2 = ctx.clone();
+        self.message = crate::tf!("正在启动模型 {}…", m.name);
+        self.message_err = false;
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let msg = if eng == "strata" {
+                script::start_strata_direct(&sb, &m, lan_port.as_deref())
+            } else {
+                script::start_llama_direct(&llama_dir, &m, lan_port.as_deref())
+            };
+            let failed = msg.contains("失败")
+                || msg.contains("不存在")
+                || msg.contains("已被占用")
+                || msg.contains("找不到")
+                || msg.contains("未安装")
+                || msg.contains("Failed")
+                || msg.contains("not found")
+                || msg.contains("in use");
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(BgActionResult::Message { msg, failed });
+            }
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 后台停止模型库模型（不阻塞 UI 线程）。
+    pub(crate) fn spawn_model_stop(&mut self, ctx: &egui::Context, m: model_store::LlamaModel) {
+        use std::sync::atomic::Ordering;
+        if self.switch_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let busy = self.switch_busy.clone();
+        let slot = self.switch_result.clone();
+        let ctx2 = ctx.clone();
+        self.message = crate::tf!("正在停止模型 {}…", m.name);
+        self.message_err = false;
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let msg = script::stop_llama_direct(&m);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(BgActionResult::Message { msg, failed: false });
+            }
+            ctx2.request_repaint();
+        });
+    }
 }
 
 impl Drop for App {

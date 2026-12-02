@@ -572,23 +572,19 @@ pub fn start_llama_direct(
         let _ = std::fs::create_dir_all(dir);
     }
 
+    // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程
+    kill_owned_model_pids();
+    // 跨平台统一检查端口冲突（此前仅 Windows 分支检查，Linux 会静默撞端口）
+    if port_listening(&port) {
+        return crate::tf!(
+            "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
+            port,
+            port_owner(&port)
+        );
+    }
+
     #[cfg(target_os = "windows")]
     let out = {
-        // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程
-        kill_owned_model_pids();
-        let want_port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
-            Some(p) => p.to_string(),
-            None if model.port.is_empty() => model_default_port(model).to_string(),
-            None => model.port.clone(),
-        };
-        if port_listening(&want_port) {
-            return format!(
-                "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
-                want_port,
-                port_owner(&want_port)
-            );
-        }
-
         let mut cmd = crate::proc::hidden(&server);
         cmd.args(&args);
         match std::fs::File::create(&log) {
@@ -608,7 +604,6 @@ pub fn start_llama_direct(
 
     #[cfg(not(target_os = "windows"))]
     let out = {
-        kill_owned_model_pids();
         let mut cmd = crate::proc::hidden("setsid");
         cmd.arg(&server).args(&args).stdin(std::process::Stdio::null());
         match std::fs::File::create(&log) {
@@ -762,7 +757,8 @@ pub fn start_strata_direct(
     }
 }
 
-/// 停止直接启动的模型（优先按记录 PID 杀进程树，再按其实际监听端口精准结束，绝不按镜像名全局强杀）。
+/// 停止直接启动的模型（先按记录 PID 杀进程树，再按该模型实际监听端口精准兜底——
+/// 特别是 Strata 直启记录的是 cmd.exe PID，cmd 退出后子服务仍监听端口，必须按端口再清一次）。
 pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     flush_usage();
     let mkey = format!("m:{}", model.name);
@@ -773,20 +769,24 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
             model.port.clone()
         }
     });
-    let killed = kill_launch_pid(&mkey);
+    let _ = kill_launch_pid(&mkey);
     clear_port_override(&mkey);
     #[cfg(target_os = "windows")]
     {
-        if !killed {
-            if let Some((pid, _)) = port_proc(&port) {
-                kill_pid_tree(pid);
-            }
+        // 不管 kill_launch_pid 是否命中记录，只要该端口上还有监听进程（例如 Strata cmd 退出后残留的子服务），
+        // 都按端口精确杀掉其进程树，绝不按镜像名全局强杀外部进程。
+        if let Some((pid, _)) = port_proc(&port) {
+            kill_pid_tree(pid);
         }
         crate::tf!("已停止 {}", model.name)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if !killed {
+        if let Some(pid_str) = port_pid(&port) {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                kill_pid_tree(pid);
+            }
+        } else {
             let _ = crate::proc::hidden("pkill")
                 .args(["-f", &format!("llama-server .*--port {}", port)])
                 .output();

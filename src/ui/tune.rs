@@ -406,20 +406,13 @@ impl App {
             if ui.button(i18n::t("重新自动调优")).clicked() {
                 if llama_dir.is_empty() {
                     self.message = i18n::t("请先在设置里指定 llama.cpp 目录").to_string();
-                } else {
+                } else if self.spawn_auto_tune(
+                    ui.ctx(),
+                    llama_dir.clone(),
+                    m.path.clone(),
+                    m.name.clone(),
+                ) {
                     self.message = crate::tf!("正在重新调优 {}（约 1~3 分钟）…", m.name);
-                    let llama = llama_dir.clone();
-                    let path = m.path.clone();
-                    let name = m.name.clone();
-                    let handle = std::sync::Arc::new(std::sync::Mutex::new(None));
-                    let h2 = handle.clone();
-                    std::thread::spawn(move || {
-                        let res = script::auto_tune_model(&llama, &path);
-                        if let Ok(mut g) = h2.lock() {
-                            *g = res.map(|p| (name.clone(), p));
-                        }
-                    });
-                    self.tune_result_handle = Some(handle);
                 }
             }
         }
@@ -872,13 +865,14 @@ impl App {
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
                 let mut fields: Vec<(&str, &mut String, &str, bool)> = Vec::new();
-                fields.push(("上下文 ctx", &mut params.ctx, &origin.ctx, true));
-                fields.push(("KV 缓存 kv", &mut params.kv, &origin.kv, false));
-                fields.push(("GPU 层数 ngl", &mut params.ngl, &origin.ngl, false));
-                fields.push(("线程 threads", &mut params.threads, &origin.threads, false));
-                fields.push(("批大小 batch", &mut params.batch, &origin.batch, false));
-                fields.push(("并行槽 parallel", &mut params.parallel, &origin.parallel, false));
+                fields.push((i18n::t("上下文 ctx"), &mut params.ctx, &origin.ctx, true));
+                fields.push((i18n::t("KV 缓存 kv"), &mut params.kv, &origin.kv, false));
+                fields.push((i18n::t("GPU 层数 ngl"), &mut params.ngl, &origin.ngl, false));
+                fields.push((i18n::t("线程 threads"), &mut params.threads, &origin.threads, false));
+                fields.push((i18n::t("批大小 batch"), &mut params.batch, &origin.batch, false));
+                fields.push((i18n::t("并行槽 parallel"), &mut params.parallel, &origin.parallel, false));
 
+                let none_lbl = i18n::t("无");
                 for (label, val, origin_val, _is_num) in fields {
                     ui.label(label);
                     // 判断是否改动（标黄）
@@ -890,11 +884,11 @@ impl App {
                     };
                     ui.add(
                         egui::TextEdit::singleline(val)
-                            .hint_text("留空=原值")
+                            .hint_text(i18n::t("留空=原值"))
                             .text_color(text_color)
                             .desired_width(120.0),
                     );
-                    ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin_val.is_empty() { "无" } else { origin_val })).weak());
+                    ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin_val.is_empty() { none_lbl } else { origin_val })).weak());
                     ui.end_row();
                 }
 
@@ -902,33 +896,33 @@ impl App {
                 ui.label("FlashAttn fa");
                 let mut fa_on = params.fa == "on" || params.fa == "1";
                 let fa_changed = !params.fa.is_empty() && params.fa != origin.fa;
-                let resp = ui.checkbox(&mut fa_on, if fa_changed { "开（已改）" } else { "开" });
+                let resp = ui.checkbox(&mut fa_on, if fa_changed { i18n::t("开（已改）") } else { i18n::t("开") });
                 if resp.changed() {
                     params.fa = if fa_on { "on".to_string() } else { "off".to_string() };
                 }
-                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.fa.is_empty() { "无" } else { &origin.fa })).weak());
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.fa.is_empty() { none_lbl } else { &origin.fa })).weak());
                 ui.end_row();
 
                 // think 开关
                 ui.label(i18n::t("思考 think"));
                 let mut think_on = params.think == "on" || params.think == "1";
                 let think_changed = !params.think.is_empty() && params.think != origin.think;
-                let resp = ui.checkbox(&mut think_on, if think_changed { "开（已改）" } else { "开" });
+                let resp = ui.checkbox(&mut think_on, if think_changed { i18n::t("开（已改）") } else { i18n::t("开") });
                 if resp.changed() {
                     params.think = if think_on { "on".to_string() } else { "off".to_string() };
                 }
-                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.think.is_empty() { "无" } else { &origin.think })).weak());
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.think.is_empty() { none_lbl } else { &origin.think })).weak());
                 ui.end_row();
 
                 // vision 开关
                 ui.label(i18n::t("视觉 vision"));
                 let mut vision_on = params.vision == "on";
                 let vision_changed = !params.vision.is_empty() && params.vision != origin.vision;
-                let resp = ui.checkbox(&mut vision_on, if vision_changed { "开（已改）" } else { "开" });
+                let resp = ui.checkbox(&mut vision_on, if vision_changed { i18n::t("开（已改）") } else { i18n::t("开") });
                 if resp.changed() {
                     params.vision = if vision_on { "on".to_string() } else { "off".to_string() };
                 }
-                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.vision.is_empty() { "无" } else { &origin.vision })).weak());
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.vision.is_empty() { none_lbl } else { &origin.vision })).weak());
                 ui.end_row();
             });
 

@@ -172,6 +172,22 @@ pub fn kill_launch_pid(key: &str) -> bool {
     }
 }
 
+/// 若该条目记录了监听端口，顺带收掉仍占着该端口的子服务进程（解决 Strata cmd 退出后子服务残留）。
+fn kill_recorded_port_owner(key: &str) {
+    if let Some(port) = port_override_for(key) {
+        #[cfg(target_os = "windows")]
+        if let Some((pid, _)) = port_proc(&port) {
+            kill_pid_tree(pid);
+        }
+        #[cfg(not(target_os = "windows"))]
+        if let Some(pid_str) = port_pid(&port) {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                kill_pid_tree(pid);
+            }
+        }
+    }
+}
+
 /// 仅停止本启动器「模型库直启」拉起的进程（key 以 `m:` 开头），不碰任何外部进程。
 pub fn kill_owned_model_pids() {
     let pids: Vec<(String, u32)> = launch_pids()
@@ -197,6 +213,7 @@ pub fn kill_owned_model_pids() {
         .unwrap_or_default();
     for (k, p) in pids {
         kill_pid_tree(p);
+        kill_recorded_port_owner(&k);
         clear_port_override(&k);
     }
 }
@@ -216,6 +233,9 @@ pub fn kill_all_owned_pids() {
         .unwrap_or_default();
     for (k, p) in pids {
         kill_pid_tree(p);
+        if k.starts_with("m:") {
+            kill_recorded_port_owner(&k);
+        }
         clear_port_override(&k);
     }
 }

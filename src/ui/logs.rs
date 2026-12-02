@@ -58,7 +58,7 @@ impl App {
                 ui.separator();
             }
             let log = if self.log_cache.is_empty() {
-                "（日志为空，模型可能还在初始化）".to_string()
+                i18n::t("（日志为空，模型可能还在初始化）").to_string()
             } else {
                 self.log_cache.clone()
             };
@@ -142,7 +142,7 @@ impl App {
             ui.add_space(4.0);
             if !loaded && !port.is_empty() {
                 ui.label(
-                    egui::RichText::new("正在读取 /metrics…")
+                    egui::RichText::new(i18n::t("正在读取 /metrics…"))
                         .weak()
                         .size(12.0),
                 );

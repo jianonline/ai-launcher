@@ -677,4 +677,25 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         assert!(!super::port_listening("8090"), "停止后 8090 仍占用");
     }
 
+    #[test]
+    fn test_comfy_from_args_quotes_and_negative_values() {
+        let p = ComfyParams::from_args(
+            r#"--lowvram --temp -0.5 --bias -1 --title "hello world" --single 'foo bar' --flag"#,
+        );
+        assert_eq!(p.vram, "lowvram");
+        assert!(p.extra.contains("--temp -0.5"), "负数参数不应被截断: {}", p.extra);
+        assert!(p.extra.contains("--bias -1"), "负整数参数不应被截断: {}", p.extra);
+        assert!(
+            p.extra.contains(r#"--title "hello world""#),
+            "双引号参数应完整保留: {}",
+            p.extra
+        );
+        assert!(
+            p.extra.contains("--single 'foo bar'"),
+            "单引号参数应完整保留: {}",
+            p.extra
+        );
+        assert!(p.extra.contains("--flag"), "布尔 flag 应保留: {}", p.extra);
+    }
+
 }
