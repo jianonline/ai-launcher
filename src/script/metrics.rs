@@ -687,7 +687,14 @@ pub fn load_ops_log(days: u32) -> Vec<String> {
         if line.is_empty() {
             continue;
         }
-        if !cutoff.is_empty() && line.len() >= 10 && &line[..10] < cutoff.as_str() {
+        let has_date_prefix = line.as_bytes().get(..10).is_some_and(|b| {
+            b[4] == b'-'
+                && b[7] == b'-'
+                && b[..4].iter().all(u8::is_ascii_digit)
+                && b[5..7].iter().all(u8::is_ascii_digit)
+                && b[8..10].iter().all(u8::is_ascii_digit)
+        });
+        if !cutoff.is_empty() && has_date_prefix && &line[..10] < cutoff.as_str() {
             dropped = true;
             continue;
         }

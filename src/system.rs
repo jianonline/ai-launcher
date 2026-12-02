@@ -40,43 +40,113 @@ fn run_stdout(cmd: &str, args: &[&str]) -> String {
 }
 
 fn run_stdout_timeout(cmd: &str, args: &[&str], timeout: std::time::Duration) -> String {
+    let mut c = crate::proc::hidden(cmd);
+    c.args(args);
+    run_cmd_timeout(c, timeout, false).1
+}
+
+/// 终止超时子进程及其子进程树（防止 `cmd /c` 或壳进程派生孙进程继续占用管道）。
+fn kill_timed_out_child(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::proc::hidden("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = crate::proc::hidden("pkill")
+            .args(["-KILL", "-P", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 执行自定义 `Command` 并施加超时与 16 MiB 输出上限；返回 `(退出码为 0, 输出文本)`。
+/// 超时时终止进程树并**不再 `join` 读线程**，避免存活孙进程继承管道句柄导致调用线程永久卡死。
+fn run_cmd_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    capture_stderr: bool,
+) -> (bool, String) {
     use std::io::Read;
     use std::process::Stdio;
-    let Ok(mut child) = crate::proc::hidden(cmd)
-        .args(args)
-        .stdin(Stdio::null())
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return String::new();
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let Ok(mut child) = cmd.spawn() else {
+        return (false, String::new());
     };
-    let reader = child.stdout.take().map(|mut out| {
+    let out_reader = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
+            let _ = out.take(MAX_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_reader = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(MAX_BYTES).read_to_end(&mut buf);
             buf
         })
     });
     let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut ok = false;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => {
+                ok = status.success();
+                break;
+            }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    timed_out = true;
+                    kill_timed_out_child(&mut child);
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(_) => break,
+            Err(_) => {
+                timed_out = true;
+                kill_timed_out_child(&mut child);
+                break;
+            }
         }
     }
-    reader
+    if timed_out {
+        return (false, String::new());
+    }
+    let mut text = out_reader
         .and_then(|h| h.join().ok())
         .map(|b| String::from_utf8_lossy(&b).to_string())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(err_txt) = err_reader
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+    {
+        if !err_txt.is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&err_txt);
+        }
+    }
+    (ok, text)
 }
 
 // ============ Linux：AMD ROCm sysfs ============
@@ -251,15 +321,14 @@ fn read_gpu_util() -> String {
 pub fn all_processes() -> String {
     // 必须拿到完整命令行：run_state 用 model_files 里的模型路径做指纹匹配，
     // 而 tasklist 只有进程名，model_files 非空时永远匹配不上 → 状态永远「未运行」。
-    // wmic 在 Win11 24H2 起已移除，改用 Get-CimInstance。
+    // wmic 在 Win11 24H2 起已移除，改用 Get-CimInstance，并强制 UTF-8 输出避免中文路径变乱码。
     let ps = run_stdout(
         "powershell",
         &[
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            // 同样带上进程名："<Name>|<CommandLine>"
-            "Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.CommandLine }",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.CommandLine }",
         ],
     );
     if !ps.trim().is_empty() {
@@ -318,6 +387,7 @@ impl StrataInfo {
 }
 
 /// 从 `reg query` 的一行里抠值：`    InstallLocation    REG_SZ    "C:\xxx"`
+#[allow(dead_code)]
 fn reg_value_line(line: &str, name: &str) -> Option<String> {
     let t = line.trim();
     let rest = t.strip_prefix(name)?;
@@ -334,28 +404,28 @@ fn reg_value_line(line: &str, name: &str) -> Option<String> {
 }
 
 /// 从注册表的卸载信息里读 strata 的安装目录。
-/// `HKCU\...\Uninstall\Strata` 里 InstallLocation 就是真身（实测
-/// `"C:\Users\you\AppData\Local\Programs\Strata"`），这比猜目录名靠谱得多。
+/// 通过 UTF-8 PowerShell 读取，避免中文用户名在 `reg.exe` OEM/GBK 编码下变乱码。
 #[cfg(target_os = "windows")]
 fn strata_install_from_registry() -> Option<String> {
-    const KEY: &str =
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Strata";
-    let direct = run_stdout("reg", &["query", KEY, "/v", "InstallLocation"]);
-    for line in direct.lines() {
-        if let Some(v) = reg_value_line(line, "InstallLocation") {
-            return Some(v);
-        }
-    }
-    // 键名不一定是 Strata，退一步扫整个 Uninstall 树里所有提到 strata 的项
-    for hive in [
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall",
-    ] {
-        let out = run_stdout("reg", &["query", hive, "/s", "/f", "Strata"]);
-        for line in out.lines() {
-            if let Some(v) = reg_value_line(line, "InstallLocation") {
-                return Some(v);
-            }
+    let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+$roots=@('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall'); \
+foreach($r in $roots){ \
+  $direct = Join-Path $r 'Strata'; \
+  if(Test-Path $direct){ $v=(Get-ItemProperty $direct -ErrorAction SilentlyContinue).InstallLocation; if($v){ Write-Output $v; exit 0 } } \
+}; \
+foreach($r in $roots){ \
+  if(Test-Path $r){ \
+    foreach($k in (Get-ChildItem $r -ErrorAction SilentlyContinue)){ \
+      $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue; \
+      if(($k.PSChildName -like '*Strata*' -or $p.DisplayName -like '*Strata*') -and $p.InstallLocation){ Write-Output $p.InstallLocation; exit 0 } \
+    } \
+  } \
+}";
+    let out = run_stdout("powershell", &["-NoProfile", "-NonInteractive", "-Command", ps]);
+    for line in out.lines() {
+        let v = line.trim().trim_matches('"').trim();
+        if !v.is_empty() {
+            return Some(v.to_string());
         }
     }
     None
@@ -750,34 +820,108 @@ fn strata_components_dir() -> Option<std::path::PathBuf> {
 /// - **不可用**：`strata.exe --help` 只打印 `generate` 子命令的参数，不列模型架构；
 ///   `engine-component.json` 里的 `archs` 是 GPU 的 `sm_XX`，不是模型架构。
 /// 测一下下载代理通不通：走代理（或直连）HEAD 一下 GitHub API。
-/// 同步阻塞，最长 10 秒，只该在点「测试」按钮时调用。
-pub fn test_proxy(proxy: &str) -> String {
+/// 应在后台线程调用；返回 `(是否成功, 展示文案)`。
+pub fn test_proxy(proxy: &str) -> (bool, String) {
     let p = proxy.trim();
-    let ps = if p.is_empty() {
-        "$ErrorActionPreference='Stop'\ntry {\n  $r = Invoke-WebRequest -Uri 'https://api.github.com' -Method Head -TimeoutSec 8 -UseBasicParsing\n  '直连可用（HTTP ' + [int]$r.StatusCode + '）'\n} catch { '直连失败：' + $_.Exception.Message }".to_string()
-    } else {
-        format!(
-            "$ErrorActionPreference='Stop'\ntry {{\n  $r = Invoke-WebRequest -Uri 'https://api.github.com' -Method Head -TimeoutSec 8 -UseBasicParsing -Proxy '{}'\n  '代理可用（HTTP ' + [int]$r.StatusCode + '）'\n}} catch {{ '代理失败：' + $_.Exception.Message }}",
-            p.replace('\'', "''")
-        )
-    };
-    let out = crate::proc::hidden("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-        .output();
-    match out {
-        Ok(o) => {
-            let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if !t.is_empty() {
-                return t;
-            }
-            let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            if e.is_empty() {
-                "代理测试没有输出".to_string()
+    if !p.is_empty() {
+        let valid_scheme = p.starts_with("http://")
+            || p.starts_with("https://")
+            || p.starts_with("socks5://")
+            || p.starts_with("socks5h://");
+        if !valid_scheme || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return (
+                false,
+                crate::i18n::t("代理地址格式无效（示例：http://127.0.0.1:7890）").to_string(),
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // 通过环境变量传递代理地址，彻底消除引号/Unicode 弯引号注入；强制 UTF-8 输出避免中文乱码
+        let ps = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+try { \
+  $ht = @{ Uri='https://api.github.com'; Method='Head'; TimeoutSec=8; UseBasicParsing=$true }; \
+  if ($env:AI_LAUNCHER_TEST_PROXY) { $ht['Proxy'] = $env:AI_LAUNCHER_TEST_PROXY }; \
+  $r = Invoke-WebRequest @ht; \
+  Write-Output ('OK:' + [int]$r.StatusCode) \
+} catch { Write-Output ('ERR:' + $_.Exception.Message) }";
+        let mut cmd = crate::proc::hidden("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            ps,
+        ]);
+        if p.is_empty() {
+            cmd.env_remove("AI_LAUNCHER_TEST_PROXY");
+        } else {
+            cmd.env("AI_LAUNCHER_TEST_PROXY", p);
+        }
+        let (_, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(12), true);
+        let t = out.trim();
+        if let Some(code) = t.strip_prefix("OK:") {
+            let msg = if p.is_empty() {
+                crate::tf!("直连可用（HTTP {}）", code.trim())
             } else {
-                format!("代理测试失败：{}", e)
+                crate::tf!("代理可用（HTTP {}）", code.trim())
+            };
+            return (true, msg);
+        }
+        let err = t.strip_prefix("ERR:").unwrap_or(t).trim();
+        let msg = if err.is_empty() {
+            crate::i18n::t("代理测试超时或无输出").to_string()
+        } else if p.is_empty() {
+            crate::tf!("直连失败：{}", err)
+        } else {
+            crate::tf!("代理失败：{}", err)
+        };
+        (false, msg)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = crate::proc::hidden("curl");
+        cmd.args([
+            "-sS",
+            "-I",
+            "-o",
+            "/dev/null",
+            "-w",
+            "OK:%{http_code}",
+            "--max-time",
+            "8",
+        ]);
+        if !p.is_empty() {
+            cmd.args(["-x", p]);
+        }
+        cmd.arg("https://api.github.com");
+        let (ok, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(12), true);
+        let t = out.trim();
+        if ok {
+            if let Some(code) = t.strip_prefix("OK:") {
+                let c = code.trim();
+                if !c.is_empty() && c != "000" {
+                    let msg = if p.is_empty() {
+                        crate::tf!("直连可用（HTTP {}）", c)
+                    } else {
+                        crate::tf!("代理可用（HTTP {}）", c)
+                    };
+                    return (true, msg);
+                }
             }
         }
-        Err(e) => format!("代理测试启动失败：{}", e),
+        let err = t.strip_prefix("OK:000").unwrap_or(t).trim();
+        let msg = if err.is_empty() {
+            crate::i18n::t("代理测试超时或无输出").to_string()
+        } else if p.is_empty() {
+            crate::tf!("直连失败：{}", err)
+        } else {
+            crate::tf!("代理失败：{}", err)
+        };
+        (false, msg)
     }
 }
 
@@ -904,42 +1048,60 @@ fn check_strata_latest_feed(hint: Option<&str>) -> Option<StrataLatest> {
 /// 撞上了就什么都拿不到——这正是之前「检测最新版一直没动静」的原因。
 fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
     let url = "https://api.github.com/repos/Niko1221/Strata/releases/latest";
+    let tok = token
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .collect::<String>();
 
     #[cfg(target_os = "windows")]
     let body = {
-        let tok = token.unwrap_or("").trim();
-        let ps = if tok.is_empty() {
-            format!(
-                "try {{ (Invoke-RestMethod -Uri '{}' -Headers @{{'User-Agent'='ai-launcher'}} -TimeoutSec 12) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
-                url
-            )
+        let ps = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $h = @{{'User-Agent'='ai-launcher'}}; \
+             if ($env:AI_LAUNCHER_GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:AI_LAUNCHER_GH_TOKEN }}; \
+             try {{ (Invoke-RestMethod -Uri '{}' -Headers $h -TimeoutSec 12) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
+            url
+        );
+        let mut cmd = crate::proc::hidden("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
+        if tok.is_empty() {
+            cmd.env_remove("AI_LAUNCHER_GH_TOKEN");
         } else {
-            format!(
-                "try {{ (Invoke-RestMethod -Uri '{}' -Headers @{{'User-Agent'='ai-launcher';'Authorization'='Bearer {}'}} -TimeoutSec 12) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
-                url, tok
-            )
-        };
-        let out = crate::proc::hidden("powershell")
-            .args(["-NoProfile", "-Command", &ps])
-            .output()
-            .ok()?;
-        if !out.status.success() {
+            cmd.env("AI_LAUNCHER_GH_TOKEN", &tok);
+        }
+        let (ok, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(15), false);
+        if !ok {
             return None;
         }
-        String::from_utf8_lossy(&out.stdout).to_string()
+        out
     };
 
     #[cfg(not(target_os = "windows"))]
     let body = {
+        use std::io::Write;
+        use std::process::Stdio;
         let mut c = crate::proc::hidden("curl");
         c.args(["-sL", "--max-time", "12", "-H", "User-Agent: ai-launcher"]);
-        if let Some(t) = token {
-            if !t.trim().is_empty() {
-                c.args(["-H", &format!("Authorization: Bearer {}", t.trim())]);
+        if !tok.is_empty() {
+            // 经 stdin (--config -) 传递 Authorization，避免 token 暴露在 /proc/<pid>/cmdline
+            c.args(["--config", "-"]);
+            c.arg(url)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut child = c.spawn().ok()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = writeln!(stdin, "header = \"Authorization: Bearer {}\"", tok);
             }
+            let out = child.wait_with_output().ok()?;
+            String::from_utf8_lossy(&out.stdout).to_string()
+        } else {
+            c.arg(url);
+            let (_, out) = run_cmd_timeout(c, std::time::Duration::from_secs(15), false);
+            out
         }
-        let out = c.arg(url).output().ok()?;
-        String::from_utf8_lossy(&out.stdout).to_string()
     };
 
     let tag = extract_json_string(&body, "tag_name")?;
@@ -1157,15 +1319,11 @@ pub fn sd_version(root: &str) -> String {
             if !exe.is_file() {
                 continue;
             }
-            if let Ok(o) = crate::proc::hidden(&exe).arg("--version").output() {
-                let txt = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                if let Some(v) = pick_version_line(&txt) {
-                    return v;
-                }
+            let mut cmd = crate::proc::hidden(&exe);
+            cmd.arg("--version");
+            let (_, txt) = run_cmd_timeout(cmd, std::time::Duration::from_secs(8), true);
+            if let Some(v) = pick_version_line(&txt) {
+                return v;
             }
         }
     }
@@ -1217,16 +1375,15 @@ pub fn open_firewall(port_range: &str) -> String {
     #[cfg(target_os = "windows")]
     {
         let port = format!("localport={}", port_range);
-        let out = run_stdout(
-            "netsh",
-            &[
-                "advfirewall", "firewall", "add", "rule",
-                "name=ai-launcher-lan", "dir=in", "action=allow",
-                "protocol=TCP", &port, "profile=private,domain",
-            ],
-        );
-        let low = out.to_lowercase();
-        if low.contains("确定") || low.contains("ok") || low.contains("okay") || low.contains("done") {
+        let mut cmd = crate::proc::hidden("netsh");
+        cmd.args([
+            "advfirewall", "firewall", "add", "rule",
+            "name=ai-launcher-lan", "dir=in", "action=allow",
+            "protocol=TCP", &port, "profile=private,domain",
+        ]);
+        // 直接以退出码判定成败，避免中文 Windows GBK 编码「确定」按 UTF-8 解码成乱码导致恒报失败
+        let (ok, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(15), true);
+        if ok {
             crate::tf!("已放行 TCP {}（规则名 ai-launcher-lan）", port_range)
         } else {
             crate::tf!("放行防火墙失败（可能需要在管理员权限下运行）：{}", out.trim())
@@ -1235,8 +1392,13 @@ pub fn open_firewall(port_range: &str) -> String {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = port_range;
-        "非 Windows 平台无需此操作，请自行检查 ufw/firewalld 规则".to_string()
+        i18n_non_win_fw()
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn i18n_non_win_fw() -> String {
+    crate::i18n::t("非 Windows 平台无需此操作，请自行检查 ufw/firewalld 规则").to_string()
 }
 
 /// 一条环境检测结果：标签 / 值 / 是否正常（None = 纯信息，不判好坏）。
@@ -1280,7 +1442,8 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
         let parts: Vec<&str> = first.split(',').map(|x| x.trim()).collect();
         if parts.len() >= 3 {
             let mb: f64 = parts[1].parse().unwrap_or(0.0);
-            let mut v = crate::tf!("{} / {:.1} GB 显存 / 驱动 {}", parts[0], mb / 1024.0, parts[2]);
+            let vram_gb = format!("{:.1}", mb / 1024.0);
+            let mut v = crate::tf!("{} / {} GB 显存 / 驱动 {}", parts[0], vram_gb, parts[2]);
             if count > 1 {
                 v.push_str(&crate::tf!("（共 {} 张）", count));
             }
@@ -1439,5 +1602,47 @@ mod strata_probe_tests {
             "应在超时后快速返回，实际 {:?}",
             t0.elapsed()
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_run_stdout_timeout_does_not_hang_on_grandchild() {
+        let t0 = std::time::Instant::now();
+        let out = super::run_stdout_timeout(
+            "sh",
+            &["-c", "sleep 5 & sleep 5"],
+            std::time::Duration::from_millis(120),
+        );
+        assert!(out.is_empty(), "孙进程继承 stdout 时超时后也应立即返回空串");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "孙进程超时不应阻塞 reader.join()，实际 {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_proxy_rejects_injection_and_unicode_quotes() {
+        let (ok1, _) = super::test_proxy("http://127.0.0.1:7890'; calc.exe");
+        assert!(!ok1, "含空格和分号的恶意代理字符串必须被拒绝");
+        let (ok2, _) = super::test_proxy("http://127.0.0.1:7890\u{2019}\nwhoami");
+        assert!(!ok2, "含 Unicode 弯引号与换行的代理字符串必须被拒绝");
+        let (ok3, _) = super::test_proxy("ftp://127.0.0.1:7890");
+        assert!(!ok3, "非 http/https/socks5 协议必须被拒绝");
+    }
+
+    #[test]
+    fn test_config_default_and_gpu_tf_format() {
+        let cfg = crate::config::Config::default();
+        assert!(cfg.comfy_pure);
+        assert_eq!(cfg.lan_port_chat, "8090");
+        assert_eq!(cfg.lan_port_draw, "8091");
+        assert_eq!(cfg.log_retention_days, 3);
+
+        let v = crate::tf!("{} / {} GB 显存 / 驱动 {}", "RTX 4090", "24.0", "560.94");
+        assert!(v.contains("RTX 4090"));
+        assert!(v.contains("24.0 GB"));
+        assert!(v.contains("560.94"));
+        assert!(!v.contains("{:.1}"));
     }
 }

@@ -293,39 +293,54 @@ impl App {
         );
         ui.add_space(8.0);
 
-        // llama.cpp 版本：只在路径变化后跑一次 `llama-server --version`，
-        // 原来每帧都跑一次子进程，设置页会一直卡。
+        // llama.cpp / sd.cpp / ComfyUI 版本：路径变化时在后台线程探测，绝不阻塞 UI 主线程。
         let llama_dir_now = script::llama_dir_resolved(&self.config.llama_path);
-        if !llama_dir_now.is_empty() {
-            let hit = matches!(&self.llama_ver, Some((p, _)) if p == &llama_dir_now);
-            if !hit {
-                let v = script::llama_version(&llama_dir_now);
-                self.llama_ver = Some((llama_dir_now.clone(), v));
-            }
+        let need_llama = !llama_dir_now.is_empty()
+            && !matches!(&self.llama_ver, Some((p, _)) if p == &llama_dir_now);
+        let need_sd = !self.config.sd_path.is_empty()
+            && !matches!(&self.sd_ver, Some((p, _)) if p == &self.config.sd_path);
+        let need_comfy = !self.config.comfy_path.is_empty()
+            && !matches!(&self.comfy_ver, Some((p, _)) if p == &self.config.comfy_path);
+        if (need_llama || need_sd || need_comfy)
+            && !self
+                .ver_probe_busy
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let llama_p = if need_llama { Some(llama_dir_now.clone()) } else { None };
+            let sd_p = if need_sd { Some(self.config.sd_path.clone()) } else { None };
+            let comfy_p = if need_comfy { Some(self.config.comfy_path.clone()) } else { None };
+            let busy = self.ver_probe_busy.clone();
+            let results = self.bg_ui_results.clone();
+            let ctx2 = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _guard = proc::BusyGuard::new(busy);
+                let mut batch = Vec::new();
+                if let Some(p) = llama_p {
+                    let v = script::llama_version(&p);
+                    batch.push(BgUiResult::EngineVer { kind: 0, path: p, ver: v });
+                }
+                if let Some(p) = sd_p {
+                    let v = system::sd_version(&p);
+                    batch.push(BgUiResult::EngineVer { kind: 1, path: p, ver: v });
+                }
+                if let Some(p) = comfy_p {
+                    let v = system::comfyui_version(&p);
+                    batch.push(BgUiResult::EngineVer { kind: 2, path: p, ver: v });
+                }
+                if let Ok(mut g) = results.lock() {
+                    g.extend(batch);
+                }
+                ctx2.request_repaint();
+            });
         }
         let llama_ver = match &self.llama_ver {
             Some((p, v)) if p == &llama_dir_now => v.clone(),
             _ => String::new(),
         };
-        // sd.cpp / ComfyUI 版本同理：只在路径变化时算一次
-        if !self.config.sd_path.is_empty() {
-            let hit = matches!(&self.sd_ver, Some((p, _)) if p == &self.config.sd_path);
-            if !hit {
-                let v = system::sd_version(&self.config.sd_path);
-                self.sd_ver = Some((self.config.sd_path.clone(), v));
-            }
-        }
         let sd_ver = match &self.sd_ver {
             Some((p, v)) if p == &self.config.sd_path => v.clone(),
             _ => String::new(),
         };
-        if !self.config.comfy_path.is_empty() {
-            let hit = matches!(&self.comfy_ver, Some((p, _)) if p == &self.config.comfy_path);
-            if !hit {
-                let v = system::comfyui_version(&self.config.comfy_path);
-                self.comfy_ver = Some((self.config.comfy_path.clone(), v));
-            }
-        }
         let comfy_ver = match &self.comfy_ver {
             Some((p, v)) if p == &self.config.comfy_path => v.clone(),
             _ => String::new(),
@@ -341,6 +356,7 @@ impl App {
         ];
 
         let mut out_open = false;
+        let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
         for (i, (_label, _hint, path)) in path_rows.iter_mut().enumerate() {
             ui.separator();
             let name = match i {
@@ -374,12 +390,19 @@ impl App {
                 1 => sd_ver.clone(),
                 _ => comfy_ver.clone(),
             };
+            let probed = match i {
+                0 => !need_llama,
+                1 => !need_sd,
+                _ => !need_comfy,
+            };
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("  版本：")).weak());
                 if !cur_ver.is_empty() {
                     ui.label(egui::RichText::new(&cur_ver).color(egui::Color32::from_rgb(80, 200, 120)));
                 } else if path.is_empty() {
                     ui.label(egui::RichText::new(i18n::t("选择文件夹后自动检测")).weak());
+                } else if !probed {
+                    ui.label(egui::RichText::new(i18n::t("检测中…")).weak());
                 } else {
                     let hint = match i {
                         0 => i18n::t("⚠ 该目录下没找到 llama-server.exe（会向下找两层）"),
@@ -393,7 +416,10 @@ impl App {
             let mut pick = false;
             let mut clear = false;
             ui.horizontal(|ui| {
-                if ui.add_sized([140.0, 30.0], egui::Button::new(i18n::t("选择文件夹"))).clicked() {
+                if ui
+                    .add_enabled(!picking, egui::Button::new(i18n::t("选择文件夹")).min_size(egui::vec2(140.0, 30.0)))
+                    .clicked()
+                {
                     pick = true;
                 }
                 if !path.is_empty() && ui.button(i18n::t("清除")).clicked() {
@@ -425,36 +451,45 @@ impl App {
                 out_open = true;
             }
         });
+        if self.config.output_path != self.output_path_synced {
+            self.output_path_buf = self.config.output_path.clone();
+            self.output_path_synced = self.config.output_path.clone();
+        }
         {
-            let mut out_buf = self.config.output_path.clone();
             let mut do_save = false;
             let mut do_pick = false;
             let mut do_clear = false;
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("  自定义：")).weak());
-                ui.add_sized([520.0, 24.0], egui::TextEdit::singleline(&mut out_buf));
+                let resp = ui.add_sized([520.0, 24.0], egui::TextEdit::singleline(&mut self.output_path_buf));
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    do_save = true;
+                }
                 if ui.button(i18n::t("保存")).clicked() {
                     do_save = true;
                 }
-                if ui.button(i18n::t("选择")).clicked() {
+                if ui.add_enabled(!picking, egui::Button::new(i18n::t("选择"))).clicked() {
                     do_pick = true;
                 }
-                if !out_buf.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                if !self.output_path_buf.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
                     do_clear = true;
                 }
             });
             if do_pick {
-                if let Some(d) = pick_directory() {
-                    out_buf = d.display().to_string();
-                    do_save = true;
-                }
+                self.spawn_picker(ui.ctx(), || BgUiResult::PickedDir {
+                    slot: 3,
+                    dir: pick_directory(),
+                });
             }
             if do_clear {
-                out_buf.clear();
+                self.output_path_buf.clear();
                 do_save = true;
             }
             if do_save {
-                self.config.output_path = out_buf.trim().to_string();
+                let v = self.output_path_buf.trim().to_string();
+                self.config.output_path = v.clone();
+                self.output_path_buf = v.clone();
+                self.output_path_synced = v;
                 match self.config.save() {
                     Ok(_) => {
                         let now = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
@@ -473,48 +508,27 @@ impl App {
         for (i, pick, clear) in actions {
             if clear {
                 match i {
-                    0 => self.config.llama_path.clear(),
-                    1 => self.config.sd_path.clear(),
-                    _ => self.config.comfy_path.clear(),
+                    0 => {
+                        self.config.llama_path.clear();
+                        self.llama_ver = None;
+                    }
+                    1 => {
+                        self.config.sd_path.clear();
+                        self.sd_ver = None;
+                    }
+                    _ => {
+                        self.config.comfy_path.clear();
+                        self.comfy_ver = None;
+                    }
                 }
                 let _ = self.config.save();
                 self.message = i18n::t("已清除，恢复默认值").to_string();
             } else if pick {
-                if let Some(dir) = pick_directory() {
-                    let resolved = match i {
-                        0 => script::resolve_llama_dir(&dir.display().to_string()),
-                        1 => script::resolve_sd_dir(&dir.display().to_string()),
-                        _ => dir.display().to_string(), // ComfyUI 不识别，直接用所选目录
-                    };
-                    match i {
-                        0 => self.config.llama_path = resolved,
-                        1 => self.config.sd_path = resolved,
-                        _ => self.config.comfy_path = resolved,
-                    }
-                    if let Err(e) = self.config.save() {
-                        self.message = crate::tf!("保存配置失败：{}", e);
-                    } else {
-                        self.message = i18n::t("路径已保存").to_string();
-                        // ComfyUI 目录一指定，顺手把启动脚本生成好，不用手动导入
-                        if i == 2 {
-                            match script::ensure_comfy_script(&self.config.comfy_path, &self.scripts) {
-                                Ok(Some(p)) => {
-                                    let name = p
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    self.message = crate::tf!("路径已保存，并自动生成启动项：{}", name);
-                                    self.refresh();
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    self.message = crate::tf!("自动生成 ComfyUI 启动项失败：{}", e)
-                                }
-                            }
-                        }
-                    }
-                }
+                let slot = i as u8;
+                self.spawn_picker(ui.ctx(), move || BgUiResult::PickedDir {
+                    slot,
+                    dir: pick_directory(),
+                });
             }
         }
 
@@ -541,16 +555,21 @@ impl App {
             .unwrap_or_default();
         let probing = self.strata_busy.load(std::sync::atomic::Ordering::SeqCst);
 
-        // 首次进来：后台扫一遍引擎目录
+        // 首次进来：后台扫一遍引擎目录（加并发守卫，避免扫描完成前每帧狂起线程）
         if self
             .strata_engines
             .lock()
             .map(|g| g.is_none())
             .unwrap_or(false)
+            && !self
+                .strata_engines_busy
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             let slot = self.strata_engines.clone();
+            let busy = self.strata_engines_busy.clone();
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
+                let _guard = proc::BusyGuard::new(busy);
                 let list = system::list_strata_engines();
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(list);
@@ -567,6 +586,9 @@ impl App {
 
         // 引擎列表头：刷新按钮（下载了新引擎后不用重启就能识别）
         let mut rescan = false;
+        let scanning_engines = self
+            .strata_engines_busy
+            .load(std::sync::atomic::Ordering::SeqCst);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(i18n::t("已安装引擎"))
@@ -574,7 +596,7 @@ impl App {
                     .size(FONT_TITLE_S),
             );
             if ui
-                .small_button("↻")
+                .add_enabled(!scanning_engines, egui::Button::new("↻").small())
                 .on_hover_text(i18n::t("重新扫描引擎目录"))
                 .clicked()
             {
@@ -586,10 +608,16 @@ impl App {
                     .size(FONT_HINT),
             );
         });
-        if rescan {
+        if rescan
+            && !self
+                .strata_engines_busy
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             let slot = self.strata_engines.clone();
+            let busy = self.strata_engines_busy.clone();
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
+                let _guard = proc::BusyGuard::new(busy);
                 let list = system::list_strata_engines();
                 if let Ok(mut g) = slot.lock() {
                     *g = Some(list);
@@ -856,14 +884,10 @@ impl App {
             let _ = self.config.save();
             self.message = i18n::t("已清除 Strata 路径，恢复自动识别").to_string();
         } else if strata_pick {
-            if let Some(dir) = pick_directory() {
-                self.config.strata_path = dir.display().to_string();
-                if let Err(e) = self.config.save() {
-                    self.message = crate::tf!("保存配置失败：{}", e);
-                } else {
-                    self.message = i18n::t("Strata 路径已保存").to_string();
-                }
-            }
+            self.spawn_picker(ui.ctx(), || BgUiResult::PickedDir {
+                slot: 4,
+                dir: pick_directory(),
+            });
         }
 
         ui.add_space(10.0);
@@ -1031,22 +1055,20 @@ impl App {
             }
         }
         if pick_llama {
-            if let Some(dir) = pick_directory() {
-                self.config.llama_path = dir.display().to_string();
-                let _ = self.config.save();
-                self.message = i18n::t("llama.cpp 路径已保存").to_string();
-            }
+            self.spawn_picker(ui.ctx(), || BgUiResult::PickedDir {
+                slot: 5,
+                dir: pick_directory(),
+            });
         }
         if pick_strata {
-            if let Some(dir) = pick_directory() {
-                self.config.strata_path = dir.display().to_string();
-                let _ = self.config.save();
-                self.message = i18n::t("Strata 路径已保存").to_string();
-            }
+            self.spawn_picker(ui.ctx(), || BgUiResult::PickedDir {
+                slot: 6,
+                dir: pick_directory(),
+            });
         }
         if let Some(p) = open_dir {
             let _ = std::fs::create_dir_all(&p);
-            let _ = std::process::Command::new("explorer").arg(&p).spawn();
+            self.message = script::open_folder(&p.display().to_string());
         }
 
         ui.add_space(12.0);
@@ -1103,12 +1125,19 @@ impl App {
                 let _ = self.config.save();
             }
             ui.add_space(14.0);
-            if ui.small_button(i18n::t("放行防火墙")).clicked() {
-                let r = system::open_firewall("8090-8299");
-                self.message = r;
+            let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+            if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("放行防火墙")).small()).clicked() {
+                if self.spawn_bg_ui(ui.ctx(), || {
+                    let msg = system::open_firewall("8090-8299");
+                    let err = msg.contains("失败") || msg.contains("failed");
+                    BgUiResult::Toast { msg, err }
+                }) {
+                    self.message = i18n::t("正在放行防火墙…").to_string();
+                    self.message_err = false;
+                }
             }
-            if ui.small_button(i18n::t("刷新 IP")).clicked() {
-                self.lan_ips = system::lan_ips();
+            if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("刷新 IP")).small()).clicked() {
+                self.spawn_bg_ui(ui.ctx(), || BgUiResult::LanIps(system::lan_ips()));
             }
         });
         if self.config.lan_share {
@@ -1171,25 +1200,53 @@ impl App {
                 .weak()
                 .size(11.0),
         );
+        if self.config.proxy != self.proxy_synced {
+            self.proxy_buf = self.config.proxy.clone();
+            self.proxy_synced = self.config.proxy.clone();
+        }
+        let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let mut commit_proxy = false;
+        let mut run_proxy_test = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(i18n::t("  代理：")).weak());
-            let mut p = self.config.proxy.clone();
-            if ui
-                .add_sized(
-                    [320.0, 22.0],
-                    egui::TextEdit::singleline(&mut p).hint_text("http://127.0.0.1:7890"),
-                )
-                .changed()
-            {
-                self.config.proxy = p.clone();
-                engine::set_proxy(&p);
-                let _ = self.config.save();
+            let resp = ui.add_sized(
+                [320.0, 22.0],
+                egui::TextEdit::singleline(&mut self.proxy_buf).hint_text("http://127.0.0.1:7890"),
+            );
+            if resp.lost_focus() {
+                commit_proxy = true;
             }
-            if ui.button(i18n::t("测试")).clicked() {
-                let msg = system::test_proxy(&self.config.proxy);
-                self.message = msg;
+            if ui.button(i18n::t("保存")).clicked() {
+                commit_proxy = true;
+            }
+            if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("测试"))).clicked() {
+                commit_proxy = true;
+                run_proxy_test = true;
+            }
+            if bg_busy {
+                ui.spinner();
             }
         });
+        if commit_proxy {
+            let v = self.proxy_buf.trim().to_string();
+            if v != self.config.proxy {
+                self.config.proxy = v.clone();
+                self.proxy_buf = v.clone();
+                self.proxy_synced = v.clone();
+                engine::set_proxy(&v);
+                let _ = self.config.save();
+            }
+        }
+        if run_proxy_test {
+            let p = self.config.proxy.clone();
+            if self.spawn_bg_ui(ui.ctx(), move || {
+                let (ok, msg) = system::test_proxy(&p);
+                BgUiResult::Toast { msg, err: !ok }
+            }) {
+                self.message = i18n::t("正在测试代理连接…").to_string();
+                self.message_err = false;
+            }
+        }
     }
 
     /// 设置 · 关于：环境检测、界面诊断、版本与致谢。

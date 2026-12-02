@@ -58,16 +58,236 @@ impl eframe::App for App {
             self.last_refresh = std::time::Instant::now();
         }
 
-        // 轮询 bench 结果
+        // 轮询 bench 结果（后台完成时会主动 request_repaint，这里仅 250ms 兜底防空转抢 GPU）
         if self.bench_running {
             self.poll_bench();
-            ctx.request_repaint(); // bench 期间持续刷新
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
         // 轮询模型库调优结果
         if self.tune_result_handle.is_some() {
             self.poll_tune_result();
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+
+        // 消费后台 UI 辅助任务结果（文件选择器 / 代理测试 / 防火墙 / IP / 版本探测 / 复制 Token）
+        let ui_results: Vec<BgUiResult> = self
+            .bg_ui_results
+            .lock()
+            .ok()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        for res in ui_results {
+            match res {
+                BgUiResult::Toast { msg, err } => {
+                    self.message = msg;
+                    self.message_err = err;
+                }
+                BgUiResult::CopyText { text, msg } => {
+                    ctx.copy_text(text);
+                    self.message = msg;
+                    self.message_err = false;
+                }
+                BgUiResult::LanIps(ips) => {
+                    self.lan_ips = ips;
+                }
+                BgUiResult::EngineVer { kind, path, ver } => match kind {
+                    0 => self.llama_ver = Some((path, ver)),
+                    1 => self.sd_ver = Some((path, ver)),
+                    _ => self.comfy_ver = Some((path, ver)),
+                },
+                BgUiResult::PickedScript(None) => {
+                    self.message = i18n::t("没有选择文件（或读取到的路径无效）").to_string();
+                    self.message_err = false;
+                }
+                BgUiResult::PickedScript(Some(src)) => {
+                    if let Some(orig_name) = src.file_name().and_then(|n| n.to_str()) {
+                        let kind = script::read_meta(&src, "@kind")
+                            .as_deref()
+                            .map(script::ScriptKind::from_str)
+                            .unwrap_or(script::ScriptKind::Llama);
+                        let root = script::scripts_dir();
+                        let dir = root.join(script::kind_dir(kind));
+                        // 确保文件名带 NN- 前缀，否则 scan_scripts 不会识别
+                        let has_num_prefix = orig_name.len() >= 3
+                            && orig_name.as_bytes()[0].is_ascii_digit()
+                            && orig_name.as_bytes()[1].is_ascii_digit()
+                            && orig_name.as_bytes()[2] == b'-';
+                        let mut target_name = if has_num_prefix {
+                            orig_name.to_string()
+                        } else {
+                            let used: std::collections::HashSet<u32> = self
+                                .scripts
+                                .iter()
+                                .filter(|s| s.kind == kind)
+                                .filter_map(|s| s.num.parse::<u32>().ok())
+                                .collect();
+                            let next = (1u32..=99).find(|n| !used.contains(n)).unwrap_or(99);
+                            format!("{:02}-{}", next, orig_name)
+                        };
+                        let mut dst = dir.join(&target_name);
+                        // 防止自拷贝（Linux 下 fs::copy(p, p) 会 O_TRUNC 清空成 0 字节）
+                        let same_file = match (std::fs::canonicalize(&src), std::fs::canonicalize(&dst)) {
+                            (Ok(a), Ok(b)) => a == b,
+                            _ => src == dst,
+                        };
+                        if same_file {
+                            self.message = i18n::t("该脚本已在脚本目录中，无需重复导入").to_string();
+                            self.message_err = false;
+                            self.refresh();
+                        } else {
+                            // 若目标目录已有同名脚本，自动追加序号避免静默覆盖
+                            if dst.exists() {
+                                let stem = std::path::Path::new(&target_name)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("script");
+                                let ext = std::path::Path::new(&target_name)
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("");
+                                for n in 2usize..=999 {
+                                    let cand = if ext.is_empty() {
+                                        format!("{}-{}", stem, n)
+                                    } else {
+                                        format!("{}-{}.{}", stem, n, ext)
+                                    };
+                                    let p = dir.join(&cand);
+                                    if !p.exists() {
+                                        target_name = cand;
+                                        dst = p;
+                                        break;
+                                    }
+                                }
+                            }
+                            let copied = std::fs::create_dir_all(&dir)
+                                .and_then(|_| std::fs::copy(&src, &dst));
+                            if let Err(e) = copied {
+                                self.message = crate::tf!("导入失败（目标目录 {}）：{}", dir.display(), e);
+                                self.message_err = true;
+                            } else {
+                                #[cfg(not(target_os = "windows"))]
+                                let _ = std::fs::set_permissions(
+                                    &dst,
+                                    std::os::unix::fs::PermissionsExt::from_mode(0o755),
+                                );
+                                self.message = crate::tf!("已导入 {}（{}）", target_name, dir.display());
+                                self.message_err = false;
+                                self.refresh();
+                            }
+                        }
+                    }
+                }
+                BgUiResult::PickedGgufForAdd(Some(model_path)) => {
+                    let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                    self.add_models_from_paths(ctx, vec![model_path], &llama_dir);
+                }
+                BgUiResult::PickedGgufForAdd(None) => {}
+                BgUiResult::PickedGgufForEdit(Some(p)) => {
+                    self.edit_path = p.display().to_string();
+                }
+                BgUiResult::PickedGgufForEdit(None) => {}
+                BgUiResult::PickedDir { slot, dir: Some(dir) } => {
+                    let raw = dir.display().to_string();
+                    match slot {
+                        0 | 5 => {
+                            self.config.llama_path = script::resolve_llama_dir(&raw);
+                            self.llama_ver = None;
+                            match self.config.save() {
+                                Ok(_) => {
+                                    self.message = if slot == 5 {
+                                        i18n::t("llama.cpp 路径已保存").to_string()
+                                    } else {
+                                        i18n::t("路径已保存").to_string()
+                                    };
+                                    self.message_err = false;
+                                }
+                                Err(e) => {
+                                    self.message = crate::tf!("保存配置失败：{}", e);
+                                    self.message_err = true;
+                                }
+                            }
+                        }
+                        1 => {
+                            self.config.sd_path = script::resolve_sd_dir(&raw);
+                            self.sd_ver = None;
+                            match self.config.save() {
+                                Ok(_) => {
+                                    self.message = i18n::t("路径已保存").to_string();
+                                    self.message_err = false;
+                                }
+                                Err(e) => {
+                                    self.message = crate::tf!("保存配置失败：{}", e);
+                                    self.message_err = true;
+                                }
+                            }
+                        }
+                        2 => {
+                            self.config.comfy_path = raw;
+                            self.comfy_ver = None;
+                            if let Err(e) = self.config.save() {
+                                self.message = crate::tf!("保存配置失败：{}", e);
+                                self.message_err = true;
+                            } else {
+                                self.message = i18n::t("路径已保存").to_string();
+                                self.message_err = false;
+                                match script::ensure_comfy_script(&self.config.comfy_path, &self.scripts) {
+                                    Ok(Some(p)) => {
+                                        let name = p
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        self.message = crate::tf!("路径已保存，并自动生成启动项：{}", name);
+                                        self.refresh();
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        self.message = crate::tf!("自动生成 ComfyUI 启动项失败：{}", e);
+                                        self.message_err = true;
+                                    }
+                                }
+                            }
+                        }
+                        3 => {
+                            self.config.output_path = raw.clone();
+                            self.output_path_buf = raw.clone();
+                            self.output_path_synced = raw;
+                            match self.config.save() {
+                                Ok(_) => {
+                                    let now = script::resolve_output_dir(
+                                        &self.config.comfy_path,
+                                        &self.config.output_path,
+                                    );
+                                    self.message = crate::tf!("出图目录已保存：{}", now);
+                                    self.message_err = false;
+                                }
+                                Err(e) => {
+                                    self.message = crate::tf!("保存失败：{}", e);
+                                    self.message_err = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.config.strata_path = raw;
+                            if let Ok(mut g) = self.strata_slot.lock() {
+                                *g = None;
+                            }
+                            match self.config.save() {
+                                Ok(_) => {
+                                    self.message = i18n::t("Strata 路径已保存").to_string();
+                                    self.message_err = false;
+                                }
+                                Err(e) => {
+                                    self.message = crate::tf!("保存配置失败：{}", e);
+                                    self.message_err = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                BgUiResult::PickedDir { dir: None, .. } => {}
+            }
         }
 
         // 轮询后台启停/切换/一键停止结果（不阻塞 UI 线程）
@@ -270,44 +490,33 @@ impl eframe::App for App {
                                 }
                             }
                             SelectedItem::Model(name) => {
-                                self.model_store.remove(&name);
-                                let _ = self.model_store.save();
-                                self.message = crate::tf!("已删除模型 {}", name);
-                                self.selected = None;
+                                let is_running = self
+                                    .model_store
+                                    .models
+                                    .iter()
+                                    .find(|x| x.name == name)
+                                    .is_some_and(|m| script::model_running(m, &procs_now));
+                                let is_tuning = self
+                                    .tune_busy
+                                    .load(std::sync::atomic::Ordering::SeqCst);
+                                if is_running || is_tuning {
+                                    self.message = i18n::t("模型在运行，先停止再删除").to_string();
+                                    self.message_err = true;
+                                } else {
+                                    self.model_store.remove(&name);
+                                    let _ = self.model_store.save();
+                                    self.message = crate::tf!("已删除模型 {}", name);
+                                    self.message_err = false;
+                                    self.selected = None;
+                                }
                             }
                         }
                     }
                 }
 
                 if do_import {
-                    // 选脚本文件（Windows 是 .bat，Linux 是 .sh）
-                    let picked = pick_sh_file();
-                    if picked.is_none() {
-                        self.message = i18n::t("没有选择文件（或读取到的路径无效）").to_string();
-                    }
-                    if let Some(src) = picked {
-                        if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
-                            // 按 @kind 归到 llama / strata / comfyui / sd 子目录
-                            let kind = script::read_meta(&src, "@kind")
-                                .as_deref()
-                                .map(script::ScriptKind::from_str)
-                                .unwrap_or(script::ScriptKind::Llama);
-                            let root = script::scripts_dir();
-                            let dir = root.join(script::kind_dir(kind));
-                            let dst = dir.join(name);
-                            let copied = std::fs::create_dir_all(&dir)
-                                .and_then(|_| std::fs::copy(&src, &dst));
-                            if let Err(e) = copied {
-                                self.message = crate::tf!("导入失败（目标目录 {}）：{}", dir.display(), e);
-                            } else {
-                                // Linux 设可执行权限，Windows 无需
-                                #[cfg(not(target_os = "windows"))]
-                                let _ = std::fs::set_permissions(&dst, std::os::unix::fs::PermissionsExt::from_mode(0o755));
-                                self.message = crate::tf!("已导入 {}（{}）", name, dir.display());
-                                self.refresh();
-                            }
-                        }
-                    }
+                    // 选脚本文件放后台线程（Windows 是 .bat，Linux 是 .sh），弹窗期间窗口保持响应
+                    self.spawn_picker(ctx, || BgUiResult::PickedScript(pick_sh_file()));
                 }
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -488,15 +697,29 @@ impl eframe::App for App {
                         self.editing = None;
                         match &item {
                             SelectedItem::Model(old) => {
-                                if self.model_store.rename(old, &new) {
+                                let is_running = self
+                                    .model_store
+                                    .models
+                                    .iter()
+                                    .find(|x| &x.name == old)
+                                    .is_some_and(|m| script::model_running(m, &procs_now));
+                                let is_tuning = self
+                                    .tune_busy
+                                    .load(std::sync::atomic::Ordering::SeqCst);
+                                if is_running || is_tuning {
+                                    self.message = i18n::t("模型正在运行或调优，请先停止再改名").to_string();
+                                    self.message_err = true;
+                                } else if self.model_store.rename(old, &new) {
                                     let _ = self.model_store.save();
                                     if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == old) {
                                         self.selected = Some(SelectedItem::Model(new.clone()));
                                     }
                                     self.edit_key = None;
                                     self.message = crate::tf!("已改名为 {}", new);
+                                    self.message_err = false;
                                 } else {
                                     self.message = i18n::t("改名失败：名字为空或重名").to_string();
+                                    self.message_err = true;
                                 }
                             }
                             SelectedItem::Script(path) => {
@@ -646,11 +869,15 @@ impl eframe::App for App {
                 // llama 从日志字段解析；strata 走 `strata monitor --once --json`。
                 if s.kind == ScriptKind::Strata && (s.running || s.loading) {
                     self.spawn_strata_probe(ui.ctx(), &s);
+                    let cur_skey = script::script_key(&s);
                     let snap = self
                         .strata_cache
                         .lock()
                         .ok()
-                        .and_then(|g| (*g).clone())
+                        .and_then(|g| match g.as_ref() {
+                            Some((k, v)) if k == &cur_skey => Some(v.clone()),
+                            _ => None,
+                        })
                         .unwrap_or_default();
                     let dash = "-/-".to_string();
                     let pv = snap
@@ -679,20 +906,28 @@ impl eframe::App for App {
                         status_card(ui, i18n::t("上下文"), &ctx_s, egui::Color32::from_rgb(200, 160, 255));
                     });
                     ui.add_space(6.0);
-                    if ui.button(i18n::t("复制 API Token")).clicked() {
+                    let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("复制 API Token"))).clicked() {
                         let fixed = script::read_meta(&s.path, "@api_key").unwrap_or_default();
-                        let got = if !fixed.trim().is_empty() {
-                            Some(fixed.trim().to_string())
+                        if !fixed.trim().is_empty() {
+                            let k = fixed.trim().to_string();
+                            ui.ctx().copy_text(k.clone());
+                            self.message = crate::tf!("已复制 API Token：{}", k);
+                            self.message_err = false;
                         } else {
-                            script::strata_api_key(&s)
-                        };
-                        match got {
-                            Some(k) => {
-                                ui.ctx().copy_text(k.clone());
-                                self.message = crate::tf!("已复制 API Token：{}", k);
-                            }
-                            None => {
-                                self.message = i18n::t("取不到 API Token：该模型还没启动过（或脚本里没有 --save-preset），先启动模型再复制").to_string()
+                            let s_clone = s.clone();
+                            if self.spawn_bg_ui(ui.ctx(), move || match script::strata_api_key(&s_clone) {
+                                Some(k) => BgUiResult::CopyText {
+                                    msg: crate::tf!("已复制 API Token：{}", k),
+                                    text: k,
+                                },
+                                None => BgUiResult::Toast {
+                                    msg: i18n::t("取不到 API Token：该模型还没启动过（或脚本里没有 --save-preset），先启动模型再复制").to_string(),
+                                    err: true,
+                                },
+                            }) {
+                                self.message = i18n::t("正在读取 API Token…").to_string();
+                                self.message_err = false;
                             }
                         }
                     }
@@ -962,12 +1197,16 @@ impl eframe::App for App {
                                 self.filter = Filter::All;
                             }
 
-                            // 端口修改
-                            let mut new_port = s.port.clone();
+                            // 端口修改（跨帧持久缓冲，避免每帧 clone 覆盖用户输入）
+                            let pkey = format!("{}|{}", script::script_key(&s), s.port);
+                            if self.edit_script_port_key.as_deref() != Some(pkey.as_str()) {
+                                self.edit_script_port_key = Some(pkey);
+                                self.edit_script_port = s.port.clone();
+                            }
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(i18n::t("端口")).weak());
                                 let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut new_port)
+                                    egui::TextEdit::singleline(&mut self.edit_script_port)
                                         .desired_width(80.0),
                                 );
                                 let mut do_save_port = false;
@@ -979,14 +1218,27 @@ impl eframe::App for App {
                                     do_save_port = true;
                                 }
                                 if do_save_port {
-                                    let content = s.read_content();
-                                    let new_content = script::update_port(&content, new_port.trim());
-                                    match s.write_content(&new_content) {
-                                        Ok(_) => {
-                                            self.message = crate::tf!("端口已改为 {}，下次启动生效", new_port.trim());
-                                            self.refresh();
+                                    let p = self.edit_script_port.trim().to_string();
+                                    if !p.parse::<u16>().is_ok_and(|n| n > 0) {
+                                        self.message = i18n::t("端口号必须是 1~65535 的整数").to_string();
+                                        self.message_err = true;
+                                    } else {
+                                        let content = s.read_content();
+                                        let new_content = script::update_port(&content, &p);
+                                        match s.write_content(&new_content) {
+                                            Ok(_) => {
+                                                self.edit_script_port = p.clone();
+                                                self.edit_script_port_key =
+                                                    Some(format!("{}|{}", script::script_key(&s), p));
+                                                self.message = crate::tf!("端口已改为 {}，下次启动生效", p);
+                                                self.message_err = false;
+                                                self.refresh();
+                                            }
+                                            Err(e) => {
+                                                self.message = crate::tf!("保存失败：{}", e);
+                                                self.message_err = true;
+                                            }
                                         }
-                                        Err(e) => self.message = crate::tf!("保存失败：{}", e),
                                     }
                                 }
                             });
@@ -1294,10 +1546,9 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(i18n::t("模型路径")).weak());
                             ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(520.0));
-                            if ui.button(i18n::t("浏览…")).clicked() {
-                                if let Some(p) = pick_gguf_file() {
-                                    self.edit_path = p.display().to_string();
-                                }
+                            let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                            if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                self.spawn_picker(ui.ctx(), || BgUiResult::PickedGgufForEdit(pick_gguf_file()));
                             }
                         });
                         ui.horizontal(|ui| {

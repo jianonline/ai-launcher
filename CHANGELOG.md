@@ -5,6 +5,42 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.70] - 2026-12-02
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复三处输入框无法编辑**：脚本详情页「端口」、设置页「自定义出图目录」、模型库 Strata 调参页「上下文 / 并行」改用跨帧持久编辑缓冲并补充端口 `1~65535` 校验，不再每帧重置覆盖用户输入。
+- **修复 Windows `stop_script` PowerShell 自杀漏杀与注入风险**：参数改走环境变量传入、校验纯数字端口、过滤 `$_.ProcessId -ne $PID` 并用 `.IndexOf()` 替代通配符 `-like`，防止强杀自身导致 ComfyUI 等后续进程漏杀。
+- **修复切模型误报端口占用**：新增同步实时端口探测 `port_listening_fresh` 与 `invalidate_port_cache`，停机/清场后立即失效旧缓存，启动前做实时冲突检测。
+- **消除 Strata 探活与扫描线程/重绘风暴**：`spawn_strata_probe` 加入 2.5 秒冷却并按脚本 key 隔离缓存；`strata_engines` 扫描与刷新接入 `BusyGuard` 防并发起线程；基准/调优轮询改为 250ms 节流重绘。
+- **消除 PowerShell 参数注入与多线程 `set_var` UB**：`engine::set_proxy` 改为进程内互斥锁 + 子进程 `.env()` 传入；GitHub Token 与代理测试统一通过环境变量 / `curl --config -` stdin 传递，新增 URL 白名单校验与 Linux `curl` 支持。
+- **修复 Windows GBK 编码误判与乱码**：`open_firewall` 改按 `ExitStatus` 判成败（解决中文 Windows 恒报失败）；Windows `all_processes` 与注册表探测强制 UTF-8 输出，修复中文模型路径与中文用户名乱码。
+- **修复环境检测 GPU 信息显示错乱**：预格式化显存小数位并修正 `tf!` 占位符，恢复显存与驱动版本号正常显示。
+- **修复 `Config::default()` 零值错误**：首次启动无 `config.json` 时正确使用默认配置（`comfy_pure=true`、`lan_port_chat="8090"`、`lan_port_draw="8091"`、`log_retention_days=3`）。
+- **修复三处 Panic 与管道断流隐患**：`load_ops_log` 校验 ASCII 日期前缀再切片；`log_actual_path` 改用 `strip_prefix`/`strip_suffix`；`--wrap` 日志读取改用 `read_until(b'\n')` + `from_utf8_lossy` 容忍 GBK 等非 UTF-8 字节。
+- **修复 `start_strata_direct`、Linux 进程树与 `sys_tool("powershell")`**：`start_strata_direct` 支持 Linux `setsid`、尊重自定义 `m.port`、先清场再实时检端口；新增子进程后台回收防止 Linux 僵尸进程锁死重启；`pid_alive` 排除 Linux 僵尸与 Windows 已退出进程、`pid_alive_cached` 按 PID 独立过期、`kill_pid_tree` 按进程组杀树；修正 `sys_tool("powershell")` 路径。
+- **修复模型误删改与导入覆盖风险**：侧边栏删/改模型前拦截运行态与调优态；脚本导入防自拷贝 0 字节截断、自动补 `NN-` 前缀与重名去重；模型库导入忽略 `.gguf` 大小写并重名自动加序号后缀。
+- **消除 UI 线程阻塞与超时孙进程挂死**：`run_cmd_timeout` 超时杀进程树且不再 `join` 读线程（16 MiB 上限）；`read_gguf_meta` 改为流式 `BufReader` 避免每文件预读 64MB；文件/目录选择器、引擎版本探测、代理测试、防火墙、IP 刷新、Strata API Token 读取与架构探测全部后台化。
+
+### English
+
+#### Fixed
+- **Fixed 3 non-editable `TextEdit` fields**: Persisted input buffers across frames for Script Port (with `1..=65535` validation), Custom Output Directory, and Strata Model Context/Parallel inputs.
+- **Fixed Windows `stop_script` PowerShell self-termination & injection**: Passed port/script name via environment variables, validated numeric ports, excluded `$_.ProcessId -ne $PID`, and switched from wildcard `-like` to `.IndexOf()`.
+- **Fixed false port-conflict errors when switching models**: Added synchronous `port_listening_fresh` and `invalidate_port_cache`, invalidating stale 1.2s cache on stop and checking ports live before launch.
+- **Eliminated Strata probe/scan thread & repaint storms**: Added 2.5s cooldown and script-keyed cache to `spawn_strata_probe`, guarded `strata_engines` scan/rescan with `BusyGuard`, and throttled benchmark/tune polling repaints to 250ms.
+- **Eliminated PowerShell injection & multi-threaded `std::env::set_var` UB**: Replaced global `set_var` in `engine::set_proxy` with a mutex + child `.env()`; passed GitHub tokens and proxy URLs via env vars / `curl --config -` stdin with strict URL validation and Linux `curl` support.
+- **Fixed Windows GBK/CP936 output decoding**: `open_firewall` now checks `ExitStatus::success()`; forced UTF-8 output in Windows `all_processes` and Uninstall registry lookup so Chinese model paths and usernames work reliably.
+- **Fixed broken GPU VRAM/driver formatting in environment check**: Pre-formatted VRAM to 1 decimal place and fixed the `tf!` placeholder in `src/i18n.rs`.
+- **Fixed zeroed `Config::default()` values**: Implemented explicit `Default` matching documented defaults (`comfy_pure=true`, `lan_port_chat="8090"`, `lan_port_draw="8091"`, `log_retention_days=3`).
+- **Fixed 3 panic / broken-pipe bugs**: Safe ASCII date prefix check in `load_ops_log`, `strip_prefix`/`strip_suffix` in `log_actual_path`, and lossy `read_until(b'\n')` in `--wrap` so non-UTF-8/GBK output never breaks the pipe.
+- **Fixed `start_strata_direct`, Linux process lifecycle & `sys_tool("powershell")`**: Added Linux `setsid` support, respected `m.port`, ordered cleanup before live port checks, reaped child processes in background to prevent Linux zombies, checked process exit/zombie state in `pid_alive`, made `pid_alive_cached` expire per-PID, killed Linux process groups in `kill_pid_tree`, and fixed the Windows PowerShell path in `sys_tool`.
+- **Protected running models & prevented import data loss**: Blocked deleting/renaming running or tuning models from the sidebar; prevented 0-byte self-copy truncation, silent overwrites, and missing `NN-` prefixes on script import; handled case-insensitive `.gguf` and duplicate model names safely.
+- **Removed UI-thread blocking & grandchild timeout hangs**: Hardened `run_cmd_timeout` to kill process trees and detach readers on timeout (16 MiB cap); rewrote `read_gguf_meta` to stream headers via `BufReader` instead of reading 64 MB upfront; moved file/directory pickers, engine version probes, proxy test, firewall, LAN IP refresh, Strata API token lookup, and arch probing to background threads.
+
+---
+
 ## [v1.0.69] - 2026-12-02
 
 ### 简体中文

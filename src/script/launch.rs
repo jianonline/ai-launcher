@@ -128,7 +128,7 @@ pub fn start_script(
         want_port,
         port_override
     ));
-    if port_listening(want_port) {
+    if port_listening_fresh(want_port) {
         trace(&format!("[exit] 端口 {} 已被占用 -> Err", want_port));
         return Err(format!(
             "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情页换个端口",
@@ -449,8 +449,10 @@ pub fn start_script(
                 .filter(|p| !p.is_empty())
                 .unwrap_or(s.port.as_str());
             set_port_override(&script_key(s), want);
-            // 记下这个脚本自己起的 cmd pid：以后靠它认领端口，而不是靠端口覆盖记录。
-            record_launch_pid(&script_key(s), child.id());
+            // 记下这个脚本自己起的 cmd/setsid pid：以后靠它认领端口，并在 Linux 后台回收防止僵尸进程。
+            let pid = child.id();
+            reap_in_background(child);
+            record_launch_pid(&script_key(s), pid);
             mark_guard.1 = false;
             let lan_note = if launch_path != s.path {
                 crate::tf!("，局域网端口 {}", port_override.unwrap_or("").trim())
@@ -574,8 +576,8 @@ pub fn start_llama_direct(
 
     // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程
     kill_owned_model_pids();
-    // 跨平台统一检查端口冲突（此前仅 Windows 分支检查，Linux 会静默撞端口）
-    if port_listening(&port) {
+    // 跨平台统一实时检查端口冲突（不走 1.2s 异步缓存，避免切模型误报占用）
+    if port_listening_fresh(&port) {
         return crate::tf!(
             "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
             port,
@@ -640,12 +642,28 @@ pub fn start_llama_direct(
                 };
                 return crate::tf!("启动失败（{}）：{}", code, last);
             }
+            let pid = child.id();
+            reap_in_background(child);
             let mkey = format!("m:{}", model.name);
-            record_launch_pid(&mkey, child.id());
+            record_launch_pid(&mkey, pid);
             set_port_override(&mkey, &port);
             crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port)
         }
         Err(e) => crate::tf!("启动失败：{}", e),
+    }
+}
+
+/// 后台回收长期运行子进程的退出状态，防止 Linux 下直接 `drop(child)` 产生僵尸进程。
+fn reap_in_background(#[allow(unused_mut)] mut child: std::process::Child) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        drop(child);
     }
 }
 
@@ -672,14 +690,24 @@ pub fn start_strata_direct(
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
         .map(|p| p.to_string())
-        .unwrap_or_else(|| model_default_port(m).to_string());
-    if port_listening(&port) {
-        return format!("端口 {} 已被占用{}", port, port_owner(&port));
-    }
+        .unwrap_or_else(|| {
+            if m.port.trim().is_empty() {
+                model_default_port(m).to_string()
+            } else {
+                m.port.trim().to_string()
+            }
+        });
 
-    // 同组互斥：只清理本启动器拉起的模型库进程，不按镜像名误杀外部同名进程
+    // 同组互斥：先清理本启动器拉起的模型库进程，再做实时端口冲突检查
     kill_owned_model_pids();
     std::thread::sleep(std::time::Duration::from_millis(300));
+    if port_listening_fresh(&port) {
+        return crate::tf!(
+            "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
+            port,
+            port_owner(&port)
+        );
+    }
 
     let ctx = {
         let v = m.params.ctx.trim();
@@ -706,9 +734,7 @@ pub fn start_strata_direct(
     }
     let out = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
 
-    let args: Vec<String> = vec![
-        "/c".into(),
-        strata_bin.to_string(),
+    let launch_args: Vec<String> = vec![
         "launch".into(),
         "--model-path".into(),
         m.path.clone(),
@@ -730,8 +756,28 @@ pub fn start_strata_direct(
         "--yes".into(),
     ];
 
-    let mut cmd = crate::proc::hidden("cmd");
-    cmd.args(&args);
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let low = strata_bin.to_ascii_lowercase();
+        if low.ends_with(".cmd") || low.ends_with(".bat") {
+            let mut c = crate::proc::hidden("cmd");
+            c.arg("/c").arg(strata_bin).args(&launch_args);
+            c
+        } else {
+            let mut c = crate::proc::hidden(strata_bin);
+            c.args(&launch_args);
+            c
+        }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = crate::proc::hidden("setsid");
+        c.arg(strata_bin)
+            .args(&launch_args)
+            .stdin(std::process::Stdio::null());
+        c
+    };
+
     if let Some(f) = out {
         if let Ok(f2) = f.try_clone() {
             cmd.stdout(f2);
@@ -742,7 +788,7 @@ pub fn start_strata_direct(
     match cmd.spawn() {
         Ok(child) => {
             let pid = child.id();
-            drop(child);
+            reap_in_background(child);
             let mkey = format!("m:{}", m.name);
             record_launch_pid(&mkey, pid);
             set_port_override(&mkey, &port);
@@ -778,6 +824,7 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
         if let Some((pid, _)) = port_proc(&port) {
             kill_pid_tree(pid);
         }
+        invalidate_port_cache();
         crate::tf!("已停止 {}", model.name)
     }
     #[cfg(not(target_os = "windows"))]
@@ -791,6 +838,7 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
                 .args(["-f", &format!("llama-server .*--port {}", port)])
                 .output();
         }
+        invalidate_port_cache();
         crate::tf!("已停止 {}", model.name)
     }
 }
@@ -833,32 +881,48 @@ pub fn stop_script(s: &ModelScript) -> String {
         let _ = kill_launch_pid(&skey);
         // 2. 再按实际监听端口和脚本名兜底清理残留子进程（如脱离进程树的 ComfyUI python）。
         //    端口必须用「实际监听的那个」：局域网共享时脚本跑在 8091，而脚本里
-        //    写的是 8081，只看 s.port 会漏掉真正占着端口的 python——它一残留，
-        //    下次启动就会撞端口、还攥着日志句柄，于是「点启动 → 日志打不开」。
-        let port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
+        //    写的是 8081，只看 s.port 会漏掉真正占着端口的 python。
+        //    关键：所有参数经环境变量传入，且明确排除 `$_.ProcessId -ne $PID`，
+        //    防止 PowerShell 自身命令行命中脚本名而在循环中途自杀导致后续进程漏杀。
+        let raw_port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
+        let port = if raw_port.trim().parse::<u16>().is_ok_and(|n| n > 0) {
+            raw_port.trim().to_string()
+        } else {
+            String::new()
+        };
         let script_name = s
             .path
             .file_name()
             .and_then(|x| x.to_str())
             .unwrap_or("")
-            .replace('\'', "''");
-        if !script_name.is_empty() {
-            let ps = format!(
-                "$ids=@(); if ('{p}' -ne '') {{ $ids += (Get-NetTCPConnection -LocalPort {p} -State Listen -ErrorAction SilentlyContinue).OwningProcess }}; \
-                 $ids += (Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -like '*{sn}*' }}).ProcessId; \
-                 $ids += (Get-CimInstance Win32_Process | Where-Object {{ $_.Name -like 'python*' -and $_.CommandLine -like '*ComfyUI\\main.py*' -and $_.CommandLine -like '*--port {p}*' }}).ProcessId; \
-                 $ids | Where-Object {{ $_ }} | Select-Object -Unique | ForEach-Object {{ Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}",
-                p = port,
-                sn = script_name
-            );
-            let _ = crate::proc::hidden("powershell")
-                .args(["-NoProfile", "-Command", &ps])
-                .output();
+            .to_string();
+        if !script_name.is_empty() || !port.is_empty() {
+            let ps = "$ids=@(); \
+$p=$env:AI_STOP_PORT; $sn=$env:AI_STOP_SN; \
+if ($p) { $ids += (Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue).OwningProcess }; \
+$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; \
+if ($sn) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf($sn, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).ProcessId }; \
+if ($p) { $pf = '--port ' + $p; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine.IndexOf('ComfyUI\\main.py', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine.IndexOf($pf, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).ProcessId }; \
+$ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }";
+            let mut cmd = crate::proc::hidden("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
+            if port.is_empty() {
+                cmd.env_remove("AI_STOP_PORT");
+            } else {
+                cmd.env("AI_STOP_PORT", &port);
+            }
+            if script_name.is_empty() {
+                cmd.env_remove("AI_STOP_SN");
+            } else {
+                cmd.env("AI_STOP_SN", &script_name);
+            }
+            let _ = cmd.output();
         }
         // 停止成功后清掉「上次跑在哪个端口」和「pid 记录」：留着它们，下次启动前
         // 若端口被别的东西占着，会误判成「我们起的」，状态又变成假的运行中。
         clear_port_override(&skey);
         clear_launch_pid(&skey);
+        invalidate_port_cache();
         crate::tf!("已停止 {} 号", s.num)
     }
 
@@ -870,10 +934,10 @@ pub fn stop_script(s: &ModelScript) -> String {
         let port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
         let mut killed = false;
         if let Some(pid) = port_pid(&port) {
-            let _ = crate::proc::hidden("kill").args(["-TERM", &pid]).output();
-            std::thread::sleep(std::time::Duration::from_millis(900));
-            let _ = crate::proc::hidden("kill").args(["-KILL", &pid]).output();
-            killed = true;
+            if let Ok(p) = pid.trim().parse::<u32>() {
+                kill_pid_tree(p);
+                killed = true;
+            }
         }
         // 顺手跑脚本自己的 --stop，清掉它维护的附带状态
         let _ = crate::proc::hidden("bash").arg(&s.path).arg("--stop").output();
@@ -894,7 +958,9 @@ pub fn stop_script(s: &ModelScript) -> String {
                 }
             }
         }
-        clear_port_override(&script_key(s));
+        clear_port_override(&skey);
+        clear_launch_pid(&skey);
+        invalidate_port_cache();
         crate::tf!("已停止 {} 号", s.num)
     }
 }

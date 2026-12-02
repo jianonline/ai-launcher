@@ -180,11 +180,13 @@ impl ModelScript {
                 let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if !name.starts_with(stem) || !name.ends_with(".log") {
-                    continue;
-                }
                 // 只认 `<stem>.<数字>.log`，别把别的脚本的日志认进来
-                let mid = &name[stem.len()..name.len() - 4];
+                let Some(mid) = name
+                    .strip_prefix(stem)
+                    .and_then(|rest| rest.strip_suffix(".log"))
+                else {
+                    continue;
+                };
                 if !(mid.len() > 1
                     && mid.starts_with('.')
                     && mid[1..].chars().all(|c| c.is_ascii_digit()))

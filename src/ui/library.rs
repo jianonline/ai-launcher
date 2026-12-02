@@ -14,16 +14,34 @@ impl App {
     ) {
         let mut added: Vec<(String, String, String)> = Vec::new(); // (name, path, port)
         for model_path in paths {
-            let name = model_path
+            let raw_name = model_path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("model")
-                .trim_end_matches(".gguf")
-                .to_string();
+                .unwrap_or("model");
+            let base_name = if raw_name.len() > 5
+                && raw_name[raw_name.len() - 5..].eq_ignore_ascii_case(".gguf")
+            {
+                &raw_name[..raw_name.len() - 5]
+            } else {
+                raw_name
+            };
             let path_str = model_path.display().to_string();
             // 同一个文件拖两次不要变成两条
             if self.model_store.models.iter().any(|m| m.path == path_str) {
                 continue;
+            }
+            // 不同路径但重名的 .gguf 自动加序号后缀，避免 upsert 静默覆盖已调优模型
+            let mut name = base_name.to_string();
+            if self.model_store.models.iter().any(|m| m.name == name) {
+                let mut n = 2usize;
+                loop {
+                    let cand = format!("{} ({})", base_name, n);
+                    if !self.model_store.models.iter().any(|m| m.name == cand) {
+                        name = cand;
+                        break;
+                    }
+                    n += 1;
+                }
             }
             // 自动检测同目录的 mmproj（视觉）文件
             let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
@@ -37,7 +55,7 @@ impl App {
             {
                 port += 1;
             }
-            // 读 gguf 头的架构，用来判断该用哪个引擎（读不到就留空，走 llama.cpp）
+            // 流式读 gguf 头的架构，用来判断该用哪个引擎（读不到就留空，走 llama.cpp）
             let arch = script::read_gguf_meta(&path_str)
                 .map(|g| g.arch)
                 .unwrap_or_default();
@@ -87,14 +105,15 @@ impl App {
         ui.label(
             egui::RichText::new(i18n::t("选 .gguf 文件 → 自动判断引擎 → 调优参数 → 一键启动，无需脚本")).weak(),
         );
-        // 当前这台机器上 Strata 能接管哪些架构（每次启动探测一次，引擎更新后重启生效）
-        let strata_archs = crate::system::strata_supported_archs();
-        if !strata_archs.is_empty() {
-            ui.label(
-                egui::RichText::new(crate::tf!("Strata 可接管：{}", strata_archs.join(" / ")))
-                    .weak()
-                    .size(11.0),
-            );
+        // 当前这台机器上 Strata 能接管哪些架构（后台线程探测一次，不阻塞 UI）
+        if let Some(strata_archs) = self.strata_archs_cached(ui.ctx()) {
+            if !strata_archs.is_empty() {
+                ui.label(
+                    egui::RichText::new(crate::tf!("Strata 可接管：{}", strata_archs.join(" / ")))
+                        .weak()
+                        .size(11.0),
+                );
+            }
         }
         ui.add_space(8.0);
 
@@ -113,10 +132,14 @@ impl App {
             }
         };
 
-        // 添加模型按钮
+        // 添加模型按钮（文件对话框放后台线程，弹窗期间窗口保持响应）
+        let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
         let mut do_add = false;
         ui.horizontal(|ui| {
-            if ui.add_sized([160.0, 32.0], egui::Button::new(i18n::t("添加模型"))).clicked() {
+            if ui
+                .add_enabled(!picking, egui::Button::new(i18n::t("添加模型")).min_size(egui::vec2(160.0, 32.0)))
+                .clicked()
+            {
                 do_add = true;
             }
             ui.label(egui::RichText::new(i18n::t("（选 .gguf 文件）")).weak());
@@ -128,9 +151,7 @@ impl App {
         );
 
         if do_add {
-            if let Some(model_path) = pick_gguf_file() {
-                self.add_models_from_paths(ui.ctx(), vec![model_path], &llama_dir);
-            }
+            self.spawn_picker(ui.ctx(), || BgUiResult::PickedGgufForAdd(pick_gguf_file()));
         }
 
         // 把 .gguf 文件拖进窗口就直接收下（只有停在「模型库」页时生效）

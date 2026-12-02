@@ -281,9 +281,13 @@ impl App {
             );
             ui.add_space(8.0);
 
-            let mut ctx = m.params.ctx.clone();
+            let edit_key = format!("{}|{}|{}", m.name, m.params.ctx, m.params.parallel);
+            if self.strata_model_edit_key.as_deref() != Some(edit_key.as_str()) {
+                self.strata_model_edit_key = Some(edit_key);
+                self.strata_model_ctx = m.params.ctx.clone();
+                self.strata_model_parallel = m.params.parallel.clone();
+            }
             let mut kv = m.params.kv.clone();
-            let mut parallel = m.params.parallel.clone();
             let mut tune = m.params.tune.clone();
             let mut dirty = false;
 
@@ -291,13 +295,20 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("上下文")).weak());
                 for v in ["32k", "64k", "128k", "256k"] {
-                    let sel = ctx.trim().eq_ignore_ascii_case(v);
+                    let sel = self.strata_model_ctx.trim().eq_ignore_ascii_case(v);
                     if theme::pill(ui, v, sel).clicked() {
-                        ctx = v.to_string();
+                        self.strata_model_ctx = v.to_string();
                         dirty = true;
                     }
                 }
-                ui.add(egui::TextEdit::singleline(&mut ctx).desired_width(90.0).hint_text("262144"));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.strata_model_ctx)
+                        .desired_width(90.0)
+                        .hint_text("262144"),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    dirty = true;
+                }
                 ui.label(egui::RichText::new(i18n::t("可填 128k 或数字")).weak().size(11.0));
             });
 
@@ -321,7 +332,14 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("并行")).weak());
-                ui.add(egui::TextEdit::singleline(&mut parallel).desired_width(70.0).hint_text("4"));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.strata_model_parallel)
+                        .desired_width(70.0)
+                        .hint_text("4"),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    dirty = true;
+                }
                 ui.label(egui::RichText::new(i18n::t("同时服务的请求数")).weak().size(11.0));
             });
 
@@ -350,17 +368,21 @@ impl App {
             );
 
             ui.add_space(12.0);
-            if ui.button(i18n::t("保存参数")).clicked() || dirty {
+            let save_clicked = ui.button(i18n::t("保存参数")).clicked();
+            if save_clicked || dirty {
+                let new_ctx = self.strata_model_ctx.trim().to_string();
+                let new_par = self.strata_model_parallel.trim().to_string();
                 if let Some(entry) =
                     self.model_store.models.iter_mut().find(|x| x.name == m.name)
                 {
-                    entry.params.ctx = ctx.clone();
+                    entry.params.ctx = new_ctx.clone();
                     entry.params.kv = kv.clone();
-                    entry.params.parallel = parallel.clone();
+                    entry.params.parallel = new_par.clone();
                     entry.params.tune = tune.clone();
                 }
                 let _ = self.model_store.save();
-                if !dirty {
+                self.strata_model_edit_key = Some(format!("{}|{}|{}", m.name, new_ctx, new_par));
+                if save_clicked {
                     self.message = crate::tf!("已保存 {} 的 Strata 参数", m.name);
                 }
             }

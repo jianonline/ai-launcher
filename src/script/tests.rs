@@ -698,4 +698,34 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         assert!(p.extra.contains("--flag"), "布尔 flag 应保留: {}", p.extra);
     }
 
+    #[test]
+    fn test_log_actual_path_no_panic_on_dot_log_stem() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai-launcher-log-stem-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        // 构造 stem = "01-qwen.l" 与日志目录中同前缀短文件名 "01-qwen.log"，此前 &name[9..7] 会 panic
+        let s = ModelScript {
+            num: "01".to_string(),
+            name: "qwen".to_string(),
+            kind: ScriptKind::Llama,
+            port: "8092".to_string(),
+            path: tmp.join("01-qwen.l.sh"),
+            running: false,
+            loading: false,
+            model_files: Vec::new(),
+        };
+        let main_log = s.log_path();
+        if let Some(parent) = main_log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let trap = parent.join("01-qwen.log");
+            let _ = std::fs::write(&trap, "trap");
+            let _ = s.log_actual_path();
+            let _ = std::fs::remove_file(&trap);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
 }

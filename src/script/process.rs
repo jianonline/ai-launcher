@@ -142,17 +142,24 @@ pub fn kill_pid_tree(pid: u32) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = crate::proc::hidden("taskkill")
+        let _ = crate::proc::hidden(sys_tool("taskkill"))
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .output();
     }
     #[cfg(not(target_os = "windows"))]
     {
         let s = pid.to_string();
+        let pg = format!("-{}", pid);
+        // 引擎用 setsid 启动时 pid 即进程组长：先向进程组和直接子进程发 SIGTERM，再兜底 SIGKILL
+        let _ = crate::proc::hidden("kill").args(["-TERM", "--", &pg]).output();
+        let _ = crate::proc::hidden("pkill").args(["-TERM", "-P", &s]).output();
         let _ = crate::proc::hidden("kill").args(["-TERM", &s]).output();
         std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = crate::proc::hidden("kill").args(["-KILL", "--", &pg]).output();
+        let _ = crate::proc::hidden("pkill").args(["-KILL", "-P", &s]).output();
         let _ = crate::proc::hidden("kill").args(["-KILL", &s]).output();
     }
+    invalidate_port_cache();
 }
 
 /// 停止由本启动器记录的某个条目（脚本或模型库直启）对应的进程树，并清理其 PID 记录。
@@ -216,6 +223,7 @@ pub fn kill_owned_model_pids() {
         kill_recorded_port_owner(&k);
         clear_port_override(&k);
     }
+    invalidate_port_cache();
 }
 
 /// 退出程序时收尾：只杀由本启动器记录拉起的全部进程树，绝不误杀外部同名进程。
@@ -238,6 +246,7 @@ pub fn kill_all_owned_pids() {
         }
         clear_port_override(&k);
     }
+    invalidate_port_cache();
 }
 
 /// 这个脚本当初起的 cmd 还活着吗？活着才认领它占着的端口。
@@ -254,22 +263,24 @@ pub fn launch_pid_alive(key: &str) -> bool {
 
 fn pid_alive_cached(pid: u32) -> bool {
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<(std::time::Instant, std::collections::HashMap<u32, bool>)>,
+        std::sync::Mutex<std::collections::HashMap<u32, (std::time::Instant, bool)>>,
     > = std::sync::OnceLock::new();
     let now = std::time::Instant::now();
-    let c = CACHE.get_or_init(|| std::sync::Mutex::new((now, Default::default())));
+    let c = CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
     if let Ok(g) = c.lock() {
-        // 2 秒内同一个 pid 只查一次：refresh 每帧都会问，但 tasklist 不能每帧 spawn。
-        if now.duration_since(g.0) < std::time::Duration::from_millis(2000) {
-            if let Some(v) = g.1.get(&pid) {
+        // 2 秒内同一个 pid 只查一次（按 PID 独立计时，避免第 1 个刷新后其余 PID 永不过期）
+        if let Some((t, v)) = g.get(&pid) {
+            if now.duration_since(*t) < std::time::Duration::from_millis(2000) {
                 return *v;
             }
         }
     }
     let alive = pid_alive(pid);
     if let Ok(mut g) = c.lock() {
-        g.0 = now;
-        g.1.insert(pid, alive);
+        if g.len() > 128 {
+            g.retain(|_, (t, _)| now.duration_since(*t) < std::time::Duration::from_secs(30));
+        }
+        g.insert(pid, (now, alive));
     }
     alive
 }
@@ -281,20 +292,34 @@ fn pid_alive(pid: u32) -> bool {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-        // 直接内核查询，不再 spawn tasklist（每次 30–100ms，主线程刷新时同样会卡）。
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        // 直接内核查询，并用 GetExitCodeProcess 排除已退出但句柄未释的残留对象
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
                 return false;
             }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
             CloseHandle(h);
-            true
+            ok != 0 && code == STILL_ACTIVE
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        std::path::Path::new(&format!("/proc/{}", pid)).exists()
+        let stat = match std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        // /proc/<pid>/stat 格式：`pid (comm) state ...`，从最后一个 ')' 后取状态字符，排除僵尸 Z / 已死 X
+        let Some(rp) = stat.rfind(')') else {
+            return false;
+        };
+        let state = stat[rp + 1..].trim_start().chars().next();
+        !matches!(state, Some('Z') | Some('X') | Some('x') | None)
     }
 }
 
@@ -351,7 +376,11 @@ pub fn lan_host() -> &'static str {
 fn sys_tool(name: &str) -> String {
     if cfg!(windows) {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        format!("{}\\System32\\{}.exe", root, name)
+        if name.eq_ignore_ascii_case("powershell") {
+            format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", root)
+        } else {
+            format!("{}\\System32\\{}.exe", root, name)
+        }
     } else {
         name.to_string()
     }
@@ -552,19 +581,32 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
 ///
 /// 不能用 TcpStream::connect 探测：本机对未监听端口是丢包而不是 RST，
 /// 一次 `connect_timeout` 就要等满超时（实测 200ms），界面每帧查几个端口就卡死。
-fn listening_port_pids() -> std::collections::HashMap<String, u32> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn port_cache() -> &'static std::sync::Mutex<(std::time::Instant, std::collections::HashMap<String, u32>)> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     static CACHE: OnceLock<Mutex<(Instant, std::collections::HashMap<String, u32>)>> = OnceLock::new();
-    /// 后台采集进行中，防止多个线程同时 spawn netstat。
-    static REFRESHING: AtomicBool = AtomicBool::new(false);
-    let cell = CACHE.get_or_init(|| {
+    CACHE.get_or_init(|| {
         Mutex::new((
             Instant::now() - Duration::from_secs(60),
             std::collections::HashMap::new(),
         ))
-    });
+    })
+}
+
+/// 立即使端口缓存失效（停机/清场后调用，避免紧接着的启动检查命中 1.2s 旧快照误报端口冲突）。
+pub fn invalidate_port_cache() {
+    use std::time::{Duration, Instant};
+    if let Ok(mut g) = port_cache().lock() {
+        g.0 = Instant::now() - Duration::from_secs(60);
+    }
+}
+
+fn listening_port_pids() -> std::collections::HashMap<String, u32> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    /// 后台采集进行中，防止多个线程同时 spawn netstat。
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+    let cell = port_cache();
     // 只读缓存快照，绝不在这里 spawn 子进程：调用方是刷新主线程，
     // 一次 netstat 就要 150–500ms，拖动窗口时每 3 秒卡一下就是这么来的。
     let (stale, snapshot) = match cell.lock() {
@@ -686,13 +728,26 @@ fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
     map
 }
 
-/// 端口是否在监听。走 1.2 秒缓存的监听端口映射，微秒级。
+/// 端口是否在监听。走 1.2 秒缓存的监听端口映射，微秒级（仅用于 UI 展示）。
 pub fn port_listening(port: &str) -> bool {
     let p = port.trim();
     if p.is_empty() {
         return false;
     }
     listening_port_pids().contains_key(p)
+}
+
+/// 同步实时检查端口是否正在监听，并顺带刷新缓存（供后台启停路径做准确冲突检测）。
+pub fn port_listening_fresh(port: &str) -> bool {
+    let p = port.trim();
+    if p.is_empty() {
+        return false;
+    }
+    let fresh = collect_listening_ports();
+    if let Ok(mut g) = port_cache().lock() {
+        *g = (std::time::Instant::now(), fresh.clone());
+    }
+    fresh.contains_key(p)
 }
 /// 查明是谁占着端口，给「端口已占用」的提示补一句人话。
 pub fn port_owner(port: &str) -> String {

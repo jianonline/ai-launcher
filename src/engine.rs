@@ -113,6 +113,19 @@ fn write_script(name: &str, body: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+fn proxy_store() -> &'static std::sync::Mutex<String> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
+
+fn current_proxy() -> String {
+    proxy_store()
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
     let mut cmd = Command::new("powershell");
     cmd.arg("-NoProfile")
@@ -121,6 +134,12 @@ fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
         .arg("Bypass")
         .arg("-File")
         .arg(script);
+    let proxy = current_proxy();
+    if proxy.is_empty() {
+        cmd.env_remove("AI_LAUNCHER_PROXY");
+    } else {
+        cmd.env("AI_LAUNCHER_PROXY", proxy);
+    }
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -145,14 +164,13 @@ function SetProg([string]$phase, [double]$pct, [string]$detail, [bool]$done, [bo
     )
 }
 
-/// 设置下载代理：写进本进程环境变量，下载脚本读 `$env:AI_LAUNCHER_PROXY`。
-/// 留空则清掉（直连）。
+/// 设置下载代理：保存在进程内互斥锁中，启动下载子进程时经 `.env("AI_LAUNCHER_PROXY", ...)` 传入，
+/// 避免多线程运行期调用 `std::env::set_var` 触发数据竞争。留空则直连。
 pub fn set_proxy(p: &str) {
     let v = p.trim();
-    if v.is_empty() {
-        std::env::remove_var("AI_LAUNCHER_PROXY");
-    } else {
-        std::env::set_var("AI_LAUNCHER_PROXY", v);
+    if let Ok(mut g) = proxy_store().lock() {
+        g.clear();
+        g.push_str(v);
     }
 }
 

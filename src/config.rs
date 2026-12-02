@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Config {
     /// 用户指定的 llama.cpp bin 目录（空 = 用脚本默认值）
     pub llama_path: String,
@@ -38,6 +38,29 @@ pub struct Config {
     pub open_browser: bool,
     /// 日志保留天数：启动时清理比这更旧的 .log（默认 3；0 = 不清理）
     pub log_retention_days: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            llama_path: String::new(),
+            sd_path: String::new(),
+            comfy_path: String::new(),
+            strata_path: String::new(),
+            lan_share: false,
+            lan_port_chat: "8090".to_string(),
+            lan_port_draw: "8091".to_string(),
+            comfy_pure: true,
+            output_path: String::new(),
+            lang: String::new(),
+            theme: String::new(),
+            always_on_top: false,
+            github_token: String::new(),
+            proxy: String::new(),
+            open_browser: false,
+            log_retention_days: 3,
+        }
+    }
 }
 
 impl Config {

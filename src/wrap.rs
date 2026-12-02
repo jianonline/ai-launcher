@@ -336,15 +336,20 @@ fn run_wrapped(cmd: &[String]) -> i32 {
     code
 }
 
-fn pump<R: std::io::Read>(reader: BufReader<R>, state: Arc<Mutex<State>>, poly: bool) {
+fn pump<R: std::io::Read>(mut reader: BufReader<R>, state: Arc<Mutex<State>>, poly: bool) {
     let r = rules();
+    let mut raw = Vec::with_capacity(512);
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {}
             Err(_) => break,
-        };
-        let line = line.trim_end_matches(['\r', '\n']);
+        }
+        // 使用 from_utf8_lossy 防止 Windows GBK 报错或任意非法字节触发 InvalidData 提前断开管道
+        let line_cow = String::from_utf8_lossy(&raw);
+        let line = line_cow.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             continue;
         }

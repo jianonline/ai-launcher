@@ -277,59 +277,76 @@ impl GgufMeta {
     }
 }
 
-struct GgufCursor<'a> {
-    d: &'a [u8],
-    p: usize,
+struct GgufReader<R: std::io::Read + std::io::Seek> {
+    r: R,
 }
 
-impl<'a> GgufCursor<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let s = self.p;
-        let e = s.checked_add(n)?;
-        if e > self.d.len() {
-            return None;
-        }
-        self.p = e;
-        Some(&self.d[s..e])
+impl<R: std::io::Read + std::io::Seek> GgufReader<R> {
+    fn take_exact(&mut self, buf: &mut [u8]) -> Option<()> {
+        self.r.read_exact(buf).ok()
+    }
+    fn skip_bytes(&mut self, n: u64) -> Option<()> {
+        let off = i64::try_from(n).ok()?;
+        self.r.seek_relative(off).ok()
     }
     fn u32(&mut self) -> Option<u32> {
-        let b = self.take(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let mut b = [0u8; 4];
+        self.take_exact(&mut b)?;
+        Some(u32::from_le_bytes(b))
     }
     fn u64(&mut self) -> Option<u64> {
-        let b = self.take(8)?;
-        Some(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        let mut b = [0u8; 8];
+        self.take_exact(&mut b)?;
+        Some(u64::from_le_bytes(b))
     }
     fn string(&mut self) -> Option<String> {
-        let n = self.u64()? as usize;
-        let b = self.take(n)?;
-        Some(String::from_utf8_lossy(b).to_string())
+        let n = self.u64()?;
+        // 单个字符串上限 16 MiB，避免损坏文件触发巨额分配
+        if n > 16 * 1024 * 1024 {
+            return None;
+        }
+        let mut b = vec![0u8; n as usize];
+        self.take_exact(&mut b)?;
+        Some(String::from_utf8_lossy(&b).to_string())
     }
-    /// 按 GGUF 的类型编号跳过一段值。
-    fn skip(&mut self, ty: u32) -> Option<()> {
+    fn scalar_size(ty: u32) -> Option<u64> {
         match ty {
-            0 | 1 | 7 => {
-                self.take(1)?;
-            }
-            2 | 3 => {
-                self.take(2)?;
-            }
-            4 | 5 | 6 => {
-                self.take(4)?;
-            }
-            10 | 11 | 12 => {
-                self.take(8)?;
-            }
+            0 | 1 | 7 => Some(1),
+            2 | 3 => Some(2),
+            4 | 5 | 6 => Some(4),
+            10 | 11 | 12 => Some(8),
+            _ => None,
+        }
+    }
+    /// 按 GGUF 的类型编号跳过一段值（标量数组直接 O(1) seek，嵌套数组限制深度防栈溢出）。
+    fn skip(&mut self, ty: u32, depth: u8) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        if let Some(sz) = Self::scalar_size(ty) {
+            return self.skip_bytes(sz);
+        }
+        match ty {
             8 => {
-                self.string()?;
+                let n = self.u64()?;
+                if n > 64 * 1024 * 1024 {
+                    return None;
+                }
+                self.skip_bytes(n)?;
             }
             9 => {
                 let et = self.u32()?;
                 let n = self.u64()?;
-                for _ in 0..n {
-                    self.skip(et)?;
+                if let Some(sz) = Self::scalar_size(et) {
+                    let bytes = n.checked_mul(sz)?;
+                    self.skip_bytes(bytes)?;
+                } else {
+                    if n > 2_000_000 {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        self.skip(et, depth + 1)?;
+                    }
                 }
             }
             _ => return None,
@@ -338,33 +355,29 @@ impl<'a> GgufCursor<'a> {
     }
 }
 
-/// 只读 gguf 头部的 metadata（不加载权重）。失败返回 None，调用方当「不知道」处理。
+/// 只流式读取 gguf 头部的 metadata（不加载权重，也不再预分配 64MB 缓冲）。失败返回 None。
 ///
-/// 注意 key 的前缀跟着 `general.architecture` 走：llama 模型是 `llama.block_count`，
-/// Qwen3.5 是 `qwen35.block_count`，所以必须先读出架构名再按 `<arch>.<字段>` 取值。
+/// 注意 key 的前缀跟着 `general.architecture` 走：先收集数值 KV 再按 `<arch>.<字段>` 匹配，
+/// 即使 `general.architecture` 出现在后方也能正确读取。
 pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; 64 * 1024 * 1024];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match f.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(_) => break,
-        }
-    }
-    buf.truncate(filled);
-    let mut c = GgufCursor { d: &buf, p: 0 };
-    if c.take(4)? != b"GGUF" {
+    let f = std::fs::File::open(path).ok()?;
+    let mut c = GgufReader {
+        r: std::io::BufReader::with_capacity(64 * 1024, f),
+    };
+    let mut magic = [0u8; 4];
+    c.take_exact(&mut magic)?;
+    if &magic != b"GGUF" {
         return None;
     }
     let _version = c.u32()?;
     let _tensor_count = c.u64()?;
     let kv_count = c.u64()?;
+    if kv_count > 65_536 {
+        return None;
+    }
 
-    let mut meta = GgufMeta::default();
     let mut arch = String::new();
+    let mut nums: Vec<(String, u64)> = Vec::new();
     for _ in 0..kv_count {
         let key = c.string()?;
         let ty = c.u32()?;
@@ -374,37 +387,60 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
         match ty {
             4 => num = c.u32().map(|v| v as u64),
             10 => num = c.u64(),
-            8 => text = c.string(),
+            8 => {
+                if key == "general.architecture" {
+                    text = c.string();
+                } else {
+                    c.skip(8, 0)?;
+                }
+            }
             9 => {
                 // head_count_kv / full_attention_interval 这类有时是每层一个值的数组，取最大值
                 let et = c.u32()?;
                 let n = c.u64()?;
-                if et == 4 {
+                if et == 4 && n <= 4096 {
                     for _ in 0..n {
                         let v = c.u32()? as u64;
                         arr_max = Some(arr_max.map_or(v, |m: u64| m.max(v)));
                     }
+                } else if let Some(sz) = GgufReader::<std::io::BufReader<std::fs::File>>::scalar_size(et) {
+                    let bytes = n.checked_mul(sz)?;
+                    c.skip_bytes(bytes)?;
                 } else {
+                    if n > 2_000_000 {
+                        return None;
+                    }
                     for _ in 0..n {
-                        c.skip(et)?;
+                        c.skip(et, 1)?;
                     }
                 }
             }
             _ => {
-                c.skip(ty)?;
+                c.skip(ty, 0)?;
             }
         }
         if key == "general.architecture" {
             arch = text.unwrap_or_default();
             continue;
         }
-        let n = num.or(arr_max).unwrap_or(0);
-        let suffix = if arch.is_empty() {
+        if let Some(v) = num.or(arr_max) {
+            nums.push((key, v));
+        }
+    }
+
+    let mut meta = GgufMeta::default();
+    let prefix = if arch.is_empty() {
+        String::new()
+    } else {
+        format!("{}.", arch)
+    };
+    for (key, n) in nums {
+        let suffix = if prefix.is_empty() {
             key.as_str()
-        } else if let Some(rest) = key.strip_prefix(&format!("{}.", arch)) {
+        } else if let Some(rest) = key.strip_prefix(&prefix) {
             rest
         } else {
-            continue; // tokenizer./general.* 之类的其他命名空间
+            continue;
         };
         match suffix {
             "block_count" => meta.block_count = n,

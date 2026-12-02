@@ -129,6 +129,18 @@ pub(crate) enum BgActionResult {
     },
 }
 
+/// 后台 UI 辅助任务回传（文件选择器 / 代理测试 / 防火墙 / IP 刷新 / 版本探测 / 复制 Token）。
+pub(crate) enum BgUiResult {
+    Toast { msg: String, err: bool },
+    CopyText { text: String, msg: String },
+    LanIps(Vec<String>),
+    EngineVer { kind: u8, path: String, ver: String },
+    PickedScript(Option<std::path::PathBuf>),
+    PickedGgufForAdd(Option<std::path::PathBuf>),
+    PickedGgufForEdit(Option<std::path::PathBuf>),
+    PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
+}
+
 struct App {
     /// 顶部条 logo（Saya 头像，64x64 RGBA 内嵌，零依赖）
     saya_logo: egui::TextureHandle,
@@ -190,6 +202,10 @@ struct App {
     strata_goal: String,
     /// Strata 调参页：用途 chat / coding
     strata_use: String,
+    /// 模型库 Strata 调参页输入缓冲（跨帧持久，避免每帧 clone 覆盖用户输入）
+    strata_model_edit_key: Option<String>,
+    strata_model_ctx: String,
+    strata_model_parallel: String,
     /// ComfyUI 调参页状态
     comfy_edit: script::ComfyParams,
     comfy_num: Option<String>,
@@ -199,16 +215,26 @@ struct App {
     /// 后台启停/切换/一键停止任务（避免 UI 线程同步 sleep 冻结窗口）
     switch_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     switch_result: std::sync::Arc<std::sync::Mutex<Option<BgActionResult>>>,
-    /// 设置页「日志保留天数」输入缓冲（失焦或回车才解析并保存，避免每敲一字写盘）
+    /// 后台 UI 辅助任务（代理测试/防火墙/IP/复制 Token/文件选择器/版本探测）
+    bg_ui_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    picker_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ver_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    bg_ui_results: std::sync::Arc<std::sync::Mutex<Vec<BgUiResult>>>,
+    /// 设置页「日志保留天数 / 出图目录 / 代理」输入缓冲（跨帧持久、失焦/回车/按钮才落盘）
     log_days_buf: String,
+    output_path_buf: String,
+    output_path_synced: String,
+    proxy_buf: String,
+    proxy_synced: String,
     /// 环境检测结果 / 后台任务标志
     env_items: std::sync::Arc<std::sync::Mutex<Option<Vec<system::EnvItem>>>>,
     env_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 日志缓存
     log_cache: String,
-    /// 当前选中 strata 脚本的监控快照（后台线程拉取，避免 `strata monitor` 卡界面）
-    strata_cache: std::sync::Arc<std::sync::Mutex<Option<script::StrataSnapshot>>>,
+    /// 当前选中 strata 脚本的监控快照（带脚本 key 与 2 秒冷却，防零间隔线程/重绘风暴）
+    strata_cache: std::sync::Arc<std::sync::Mutex<Option<(String, script::StrataSnapshot)>>>,
     strata_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    strata_probe_at: Option<(String, std::time::Instant)>,
     /// 当前运行中 llama 实例的 /metrics + /props 运行时统计缓存（后台线程拉取，不阻塞 UI）
     llama_stats_cache: std::sync::Arc<std::sync::Mutex<Option<(String, script::RuntimeStats)>>>,
     llama_stats_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -237,8 +263,12 @@ struct App {
     tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, model_store::ModelParams)>>>>>,
     /// Strata 最新版本查询结果（None=未查询，Some=已查询）
     strata_latest: std::sync::Arc<std::sync::Mutex<Option<system::StrataLatest>>>,
-    /// 已安装的 Strata 引擎清单（主引擎 + 各架构专用引擎），后台算一次
+    /// 已安装的 Strata 引擎清单（主引擎 + 各架构专用引擎），后台算一次并带并发守卫
     strata_engines: std::sync::Arc<std::sync::Mutex<Option<Vec<system::StrataEngine>>>>,
+    strata_engines_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Strata 支持的模型架构清单（后台探测，避免首次打开模型库同步跑子进程卡 UI）
+    strata_archs_cache: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    strata_archs_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// GPU 状态也在后台线程探测：nvidia-smi 冷启动几十到几百毫秒，
     /// 每 3 秒在主线程跑一次会让界面周期性卡顿。
     status_cache: std::sync::Arc<std::sync::Mutex<SystemStatus>>,
@@ -259,11 +289,14 @@ struct App {
     message_seen: String,
     /// 设置页当前分区：0 基本 / 1 引擎 / 2 网络 / 3 关于
     settings_section: usize,
-    /// 详情页编辑缓冲：当前编辑对象 key（"m:名字" / "s:编号"）
+    /// 详情页编辑缓冲：当前编辑对象 key（"m:名字" / "s:路径"）
     edit_key: Option<String>,
     edit_port: String,
     edit_path: String,
     edit_note: String,
+    /// 脚本详情页「端口」独立输入缓冲（跨帧持久，解决每帧重置无法输入）
+    edit_script_port_key: Option<String>,
+    edit_script_port: String,
     /// 原地改名：正在编辑的条目（None = 没有在改名）
     editing: Option<SelectedItem>,
     /// 原地改名：输入缓冲
@@ -389,6 +422,9 @@ impl App {
             strata_mode: "quick".to_string(),
             strata_goal: "speed".to_string(),
             strata_use: "chat".to_string(),
+            strata_model_edit_key: None,
+            strata_model_ctx: String::new(),
+            strata_model_parallel: String::new(),
             tune_params: None,
             tune_origin: None,
             tune_num: None,
@@ -399,12 +435,21 @@ impl App {
             comfy_wf_sel: 0,
             switch_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             switch_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            bg_ui_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            picker_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ver_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bg_ui_results: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             log_days_buf: cfg0.log_retention_days.to_string(),
+            output_path_buf: cfg0.output_path.clone(),
+            output_path_synced: cfg0.output_path.clone(),
+            proxy_buf: cfg0.proxy.clone(),
+            proxy_synced: cfg0.proxy.clone(),
             env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
             strata_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            strata_probe_at: None,
             llama_stats_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llama_stats_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             llama_stats_at: None,
@@ -425,6 +470,9 @@ impl App {
             tune_result_handle: None,
             strata_latest: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_engines: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            strata_engines_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            strata_archs_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            strata_archs_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             status_cache: std::sync::Arc::new(std::sync::Mutex::new(status.clone())),
             status_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             // 首次同步探测一次，避免第一帧全部显示「未运行」
@@ -437,6 +485,8 @@ impl App {
             edit_port: String::new(),
             edit_path: String::new(),
             edit_note: String::new(),
+            edit_script_port_key: None,
+            edit_script_port: String::new(),
             editing: None,
             editing_buf: String::new(),
             edit_focus: false,
@@ -474,12 +524,20 @@ impl App {
     }
 
     /// strata 的指标（预填/解码/上下文/槽位）要从 `strata monitor --once --json` 拉，
-    /// 一次 1~3 秒，必须放后台，否则界面会卡。
-    fn spawn_strata_probe(&self, ctx: &egui::Context, s: &script::ModelScript) {
+    /// 一次 1~3 秒，必须放后台并带 2.5 秒冷却，避免失败秒退时触发无限线程与重绘风暴。
+    fn spawn_strata_probe(&mut self, ctx: &egui::Context, s: &script::ModelScript) {
         use std::sync::atomic::Ordering;
+        let skey = script::script_key(s);
+        let fresh = self.strata_probe_at.as_ref().is_some_and(|(k, t)| {
+            k == &skey && t.elapsed() < std::time::Duration::from_millis(2500)
+        });
+        if fresh {
+            return;
+        }
         if self.strata_probe_busy.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.strata_probe_at = Some((skey.clone(), std::time::Instant::now()));
         let cell = self.strata_cache.clone();
         let busy = self.strata_probe_busy.clone();
         let ctx = ctx.clone();
@@ -488,10 +546,85 @@ impl App {
             let _guard = proc::BusyGuard::new(busy);
             let snap = script::strata_snapshot(&s);
             if let Ok(mut g) = cell.lock() {
-                *g = snap;
+                *g = snap.map(|v| (skey, v));
             }
             ctx.request_repaint();
         });
+    }
+
+    /// 后台探测 Strata 支持的架构清单，避免首次进入模型库在 UI 线程同步起 `strata --families`。
+    pub(crate) fn strata_archs_cached(&self, ctx: &egui::Context) -> Option<Vec<String>> {
+        if let Ok(g) = self.strata_archs_cache.lock() {
+            if let Some(v) = g.as_ref() {
+                return Some(v.clone());
+            }
+        }
+        if !self
+            .strata_archs_busy
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let cell = self.strata_archs_cache.clone();
+            let busy = self.strata_archs_busy.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _guard = proc::BusyGuard::new(busy);
+                let archs = system::strata_supported_archs();
+                if let Ok(mut g) = cell.lock() {
+                    *g = Some(archs);
+                }
+                ctx.request_repaint();
+            });
+        }
+        None
+    }
+
+    /// 后台发起 OS 文件/目录选择器，弹窗期间不阻塞 UI 主线程。
+    pub(crate) fn spawn_picker<F>(&mut self, ctx: &egui::Context, f: F)
+    where
+        F: FnOnce() -> BgUiResult + Send + 'static,
+    {
+        if self
+            .picker_busy
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let busy = self.picker_busy.clone();
+        let results = self.bg_ui_results.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let res = f();
+            if let Ok(mut g) = results.lock() {
+                g.push(res);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// 后台发起短耗时 UI 操作（代理测试 / 防火墙 / IP 刷新 / Strata Token 读取）。
+    pub(crate) fn spawn_bg_ui<F>(&mut self, ctx: &egui::Context, f: F) -> bool
+    where
+        F: FnOnce() -> BgUiResult + Send + 'static,
+    {
+        if self
+            .bg_ui_busy
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        let busy = self.bg_ui_busy.clone();
+        let results = self.bg_ui_results.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let res = f();
+            if let Ok(mut g) = results.lock() {
+                g.push(res);
+            }
+            ctx.request_repaint();
+        });
+        true
     }
 
     /// 后台线程抓取用量页 `/metrics`（1 秒节流，绝不阻塞 UI 主线程）。
