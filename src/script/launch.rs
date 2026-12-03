@@ -267,7 +267,7 @@ pub fn start_script(
         let mut cmd = if let Some(ref bash_exe) = bash {
             crate::proc::hidden(bash_exe)
         } else {
-            crate::proc::hidden("cmd")
+            crate::proc::hidden(crate::proc::sys_tool("cmd"))
         };
         // 显式给 cmd 定工作目录：按引擎类型匹配各自目录，避免 Strata/SD 误用 llama.cpp 目录。
         let want_cwd = match s.kind {
@@ -914,7 +914,7 @@ pub fn start_strata_direct(
     let mut cmd = {
         let low = strata_bin.to_ascii_lowercase();
         if low.ends_with(".cmd") || low.ends_with(".bat") {
-            let mut c = crate::proc::hidden("cmd");
+            let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
             c.arg("/c").arg(strata_bin).args(&launch_args);
             c
         } else {

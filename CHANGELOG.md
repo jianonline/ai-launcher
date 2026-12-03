@@ -5,6 +5,36 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.89] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **消除点击 llama.cpp「检查并更新」时的 UI 主线程阻塞**：`engine::spawn_llama_update()` 提前拦截非 Windows 平台并立即写入初始运行态，将 `detect_llama_download_backend()` 显卡/驱动探测与安装脚本拉起全部移入后台线程，失败时通过进度文件回传错误。
+- **修复 Strata `↻` 刷新与路径变动缓存残留**：设置页点击 Strata「重新扫描引擎目录」`↻` 时同步失效 `strata_archs_cache`、`system::invalidate_strata_archs_cache()` 与 `strata_engine_exe_cached` 静态缓存；切换/清空 `strata_path` 及自动安装完成后同步失效可执行文件缓存，确保新装分架构引擎（如 `inkling2`）无需重启即可自动路由。
+- **完善自定义 `strata_path` 子目录回溯与监控回退**：`strata_components_dir_with_hint()` 支持从子目录（如 `control\bin`）向上回溯查找 `components`；`metrics::strata_cmd_from_env()` 在缺少 `scripts/strata-path.bat` 时回退读取进程内 `current_strata_hint()`。
+- **补齐剩余 Windows 系统命令绝对路径解析**：将 `src/script/launch.rs`、`src/script/metrics.rs` 中的 `cmd` 以及 `src/system.rs` 中的 `taskkill`、`tasklist`、`where` 统一改为 `crate::proc::sys_tool(...)`。
+- **修正「打开文件夹」失败与调参元信息写盘错误反馈**：`script::open_folder()` 改为返回 `Result<String, String>` 使失败提示按红色错误态展示；Strata 调参页 `@vision` / `@api_key` 写盘失败时弹出错误提示并回滚输入框。
+
+#### 改进 (Changed)
+- **模型库 `has_mmproj_cached()` 扫盘后台化**：改为后台线程异步刷新（5 秒 TTL + 按路径去重防并发），消除慢速磁盘下模型库页面周期性同步 `read_dir` 掉帧。
+- **补齐设置页「指定目录」按钮选择器门控**：llama.cpp 与 Strata 更新卡片的「指定目录」按钮补齐 `!picking` 检查，与同页「选择文件夹」保持一致。
+
+### English
+
+#### Fixed
+- **Eliminated UI-thread freeze on llama.cpp "Check & update"**: `engine::spawn_llama_update()` now fails fast on non-Windows, writes the initial running job immediately, and runs `detect_llama_download_backend()` and PowerShell launch on a background thread (reporting errors via `engine-job.json`).
+- **Fixed stale Strata caches on `↻` rescan and path updates**: Clicking `↻` ("Rescan engine directory") now invalidates `strata_archs_cache`, `system::invalidate_strata_archs_cache()`, and `strata_engine_exe_cached`, and path changes/clears/auto-installs also clear the cached executable path so newly installed shape engines (e.g. `inkling2`) route automatically without restarting.
+- **Improved custom `strata_path` ancestor lookup & metrics fallback**: `strata_components_dir_with_hint()` now walks parent directories to locate `components` when a subfolder such as `control\bin` is selected, and `strata_cmd_from_env()` falls back to `system::current_strata_hint()`.
+- **Unified remaining bare Windows system commands via `sys_tool`**: Replaced remaining bare `cmd`, `taskkill`, `tasklist`, and `where` calls in `launch.rs`, `metrics.rs`, and `system.rs` with `crate::proc::sys_tool(...)`.
+- **Fixed error feedback for `open_folder()` and Strata metadata writes**: Changed `script::open_folder()` to return `Result<String, String>` so missing-folder errors render in red, and surfaced `set_meta` write errors for `@vision` / `@api_key` in the Strata Tune tab.
+
+#### Changed
+- **Backgrounded `has_mmproj_cached()` scans in Model Library**: Moved 5s-TTL `find_mmproj()` scans to background threads with per-path in-flight deduplication to avoid periodic UI-thread `read_dir` stalls.
+- **Added `!picking` guard to Settings engine-card folder pickers**: Gated both llama.cpp and Strata "Choose folder" buttons in the update cards on `!busy && !picking`.
+
+---
+
 ## [v1.0.88] - 2026-12-03
 
 ### 简体中文

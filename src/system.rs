@@ -55,7 +55,7 @@ fn kill_timed_out_child(child: &mut std::process::Child) {
     let pid = child.id();
     #[cfg(target_os = "windows")]
     {
-        let _ = crate::proc::hidden("taskkill")
+        let _ = crate::proc::hidden(crate::proc::sys_tool("taskkill"))
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -389,7 +389,7 @@ pub fn all_processes() -> String {
         return ps;
     }
     // 兜底：PowerShell 不可用时用 tasklist CSV 转为统一的 `PID|Name|` 格式供 process.rs 解析
-    let csv = run_stdout("tasklist", &["/FO", "CSV", "/NH"]);
+    let csv = run_stdout(&crate::proc::sys_tool("tasklist"), &["/FO", "CSV", "/NH"]);
     let mut out = String::new();
     for line in csv.lines() {
         let mut cols = line.split("\",\"");
@@ -606,7 +606,7 @@ fn find_strata_bin(hint: Option<&str>) -> Option<String> {
     // 4. PATH
     for n in names {
         #[cfg(target_os = "windows")]
-        let out = run_stdout("where", &[n]);
+        let out = run_stdout(&crate::proc::sys_tool("where"), &[n]);
         #[cfg(not(target_os = "windows"))]
         let out = run_stdout("sh", &["-c", &format!("command -v {}", n)]);
         if let Some(p) = out.lines().next().map(|s| s.trim().to_string()) {
@@ -898,9 +898,14 @@ pub fn set_strata_hint(path: &str) {
     invalidate_strata_archs_cache();
 }
 
+/// 读取当前进程内 Strata 安装目录提示。
+pub fn current_strata_hint() -> Option<String> {
+    strata_hint_cell().read().ok().and_then(|g| g.clone())
+}
+
 /// Strata 组件目录：`hint/components` 或 `%LOCALAPPDATA%\Strata\components` / `~/.local/share/strata/components`。
 fn strata_components_dir() -> Option<std::path::PathBuf> {
-    let hint = strata_hint_cell().read().ok().and_then(|g| g.clone());
+    let hint = current_strata_hint();
     strata_components_dir_with_hint(hint.as_deref())
 }
 
@@ -909,12 +914,17 @@ pub(crate) fn strata_components_dir_with_hint(hint: Option<&str>) -> Option<std:
         let trimmed = h.trim();
         if !trimmed.is_empty() {
             let hp = std::path::PathBuf::from(trimmed);
-            let comp = hp.join("components");
-            if comp.is_dir() {
-                return Some(comp);
-            }
             if hp.file_name().and_then(|n| n.to_str()) == Some("components") && hp.is_dir() {
                 return Some(hp);
+            }
+            let mut cur: Option<&std::path::Path> = Some(hp.as_path());
+            for _ in 0..5 {
+                let Some(dir) = cur else { break };
+                let comp = dir.join("components");
+                if comp.is_dir() {
+                    return Some(comp);
+                }
+                cur = dir.parent();
             }
         }
     }

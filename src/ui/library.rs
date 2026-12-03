@@ -305,7 +305,7 @@ impl App {
                 let vision_supported = if is_strata {
                     false
                 } else {
-                    !m.mmproj.is_empty() || has_mmproj_cached(&m.path)
+                    !m.mmproj.is_empty() || has_mmproj_cached(ui.ctx(), &m.path)
                 };
                 if !is_strata {
                     let vision_text = if !m.mmproj.is_empty() {
@@ -457,27 +457,49 @@ impl App {
     }
 }
 
-/// 缓存同目录 mmproj 探测结果（5 秒 TTL），避免模型库页面每帧同步 read_dir。
-fn has_mmproj_cached(model_path: &str) -> bool {
-    use std::collections::HashMap;
+/// 缓存同目录 mmproj 探测结果（5 秒 TTL，后台异步刷新），避免模型库页面在 UI 线程同步 read_dir。
+fn has_mmproj_cached(ctx: &egui::Context, model_path: &str) -> bool {
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
+    let mut cached = false;
+    let mut stale = true;
     if let Ok(g) = cell.lock() {
         if let Some((t, v)) = g.get(model_path) {
+            cached = *v;
             if now.duration_since(*t) < Duration::from_secs(5) {
-                return *v;
+                stale = false;
             }
         }
     }
-    let found = script::find_mmproj(model_path).is_some();
-    if let Ok(mut g) = cell.lock() {
-        if g.len() > 256 {
-            g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(30));
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(model_path.to_string()))
+            .unwrap_or(false);
+        if start {
+            let path_owned = model_path.to_string();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let found = script::find_mmproj(&path_owned).is_some();
+                let ts = Instant::now();
+                if let Ok(mut g) = cell.lock() {
+                    if g.len() > 256 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(30));
+                    }
+                    g.insert(path_owned.clone(), (ts, found));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&path_owned);
+                }
+                ctx2.request_repaint();
+            });
         }
-        g.insert(model_path.to_string(), (now, found));
     }
-    found
+    cached
 }

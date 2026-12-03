@@ -271,13 +271,30 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
 }
 
 /// 启动 llama.cpp 更新（自动检测 NVIDIA CUDA / AMD HIP(ROCm) / Vulkan / CPU 并下载最新二进制包）。
+/// 显卡/驱动探测与脚本拉起在后台线程完成，不阻塞 UI 主线程。
 pub fn spawn_llama_update() -> std::io::Result<()> {
+    if !cfg!(target_os = "windows") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            crate::i18n::t("自动下载引擎目前仅支持 Windows，请手动指定目录"),
+        ));
+    }
     if read_job().running {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             crate::i18n::t("已有引擎下载或安装任务正在运行"),
         ));
     }
+    write_initial_job("llama");
+    std::thread::spawn(move || {
+        if let Err(e) = spawn_llama_update_worker() {
+            write_failed_job("llama", &e.to_string());
+        }
+    });
+    Ok(())
+}
+
+fn spawn_llama_update_worker() -> std::io::Result<()> {
     let backend = crate::system::detect_llama_download_backend();
     let (pats_ps, backend_desc) = match &backend {
         crate::system::LlamaDownloadBackend::NvidiaCuda13 => (
@@ -376,12 +393,27 @@ try {{
         download = download_fn()
     );
     let script = write_script("engine-llama.ps1", &body)?;
-    write_initial_job("llama");
-    if let Err(e) = run_hidden(&script) {
-        clear_job();
-        return Err(e);
-    }
+    run_hidden(&script)?;
     Ok(())
+}
+
+fn write_failed_job(kind: &str, detail: &str) {
+    let dir = appdata_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let failed = serde_json::json!({
+        "running": false,
+        "kind": kind,
+        "phase": "失败",
+        "pct": 0.0,
+        "detail": detail,
+        "done": true,
+        "ok": false,
+        "version": "",
+        "new_path": "",
+    });
+    if let Ok(text) = serde_json::to_string(&failed) {
+        let _ = crate::config::atomic_write(&job_file(), text.as_bytes());
+    }
 }
 
 /// 写一份初始运行态进度，防止 PowerShell 冷启动期间 UI 轮询读到空文件把按钮重新解锁。

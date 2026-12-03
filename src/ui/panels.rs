@@ -292,6 +292,7 @@ impl eframe::App for App {
                                 *g = None;
                             }
                             system::set_strata_hint(&self.config.strata_path);
+                            super::settings::invalidate_strata_engine_exe_cache();
                             match self.config.save() {
                                 Ok(_) => {
                                     self.sync_path_env_files();
@@ -399,6 +400,7 @@ impl eframe::App for App {
                         *g = None;
                     }
                     system::set_strata_hint(&self.config.strata_path);
+                    super::settings::invalidate_strata_engine_exe_cache();
                     self.set_msg(crate::tf!("Strata 已就绪：{}", job.version), false);
                 }
                 let _ = self.save_config();
@@ -849,7 +851,7 @@ impl eframe::App for App {
             .show(ctx, |ui| {
             // 闭包里构造的 LaunchPaths 要带出去给「先停后起」用
             let mut switch_paths: Option<script::LaunchPaths> = None;
-            let mut action: Option<String> = None;
+            let mut action: Option<(String, bool)> = None;
             // 这一帧点了「切换到此」的脚本路径：先停其它运行中的脚本与直启模型，再起它
             let mut switch_to: Option<std::path::PathBuf> = None;
 
@@ -1260,7 +1262,10 @@ impl eframe::App for App {
                             })
                             .clicked()
                         {
-                            action = Some(script::open_folder(&out_dir));
+                            action = Some(match script::open_folder(&out_dir) {
+                                Ok(m) => (m, false),
+                                Err(e) => (e, true),
+                            });
                         }
                     }
                 });
@@ -1972,12 +1977,12 @@ impl eframe::App for App {
                     }
                 }
             }
-            if let Some(msg) = action {
+            if let Some((msg, err)) = action {
                 self.launch_log.push(msg.clone());
                 if self.launch_log.len() > 200 {
                     self.launch_log.drain(..50);
                 }
-                self.set_msg(msg, false);
+                self.set_msg(msg, err);
             }
         });
 

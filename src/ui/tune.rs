@@ -1236,8 +1236,9 @@ impl App {
                         };
                         if theme::pill(ui, l, selected).clicked() {
                             let val = if v == "auto" { "" } else { v };
-                            if script::set_meta(&s.path, "@vision", val).is_ok() {
-                                self.strata_vision_cache = val.to_string();
+                            match script::set_meta(&s.path, "@vision", val) {
+                                Ok(_) => self.strata_vision_cache = val.to_string(),
+                                Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                             }
                         }
                     }
@@ -1266,9 +1267,15 @@ impl App {
                             self.strata_api_key_buf = self.strata_api_key_saved.clone();
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                         } else if trimmed != self.strata_api_key_saved {
-                            if script::set_meta(&s.path, "@api_key", &trimmed).is_ok() {
-                                self.strata_api_key_saved = trimmed.clone();
-                                self.strata_api_key_buf = trimmed;
+                            match script::set_meta(&s.path, "@api_key", &trimmed) {
+                                Ok(_) => {
+                                    self.strata_api_key_saved = trimmed.clone();
+                                    self.strata_api_key_buf = trimmed;
+                                }
+                                Err(e) => {
+                                    self.strata_api_key_buf = self.strata_api_key_saved.clone();
+                                    self.set_msg(crate::tf!("保存失败：{}", e), true);
+                                }
                             }
                         }
                     }

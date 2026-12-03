@@ -514,7 +514,10 @@ impl App {
         }
         if out_open {
             let d = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
-            self.set_msg(script::open_folder(&d), false);
+            match script::open_folder(&d) {
+                Ok(m) => self.set_msg(m, false),
+                Err(e) => self.set_msg(e, true),
+            }
         }
 
         // 处理动作（在借用结束后）
@@ -629,6 +632,11 @@ impl App {
                 .strata_engines_busy
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
+            if let Ok(mut g) = self.strata_archs_cache.lock() {
+                *g = None;
+            }
+            system::invalidate_strata_archs_cache();
+            invalidate_strata_engine_exe_cache();
             let slot = self.strata_engines.clone();
             let busy = self.strata_engines_busy.clone();
             let ctx = ui.ctx().clone();
@@ -912,6 +920,7 @@ impl App {
                 *g = None;
             }
             system::set_strata_hint("");
+            invalidate_strata_engine_exe_cache();
             let saved = self.save_config();
             self.sync_path_env_files();
             if saved {
@@ -980,7 +989,7 @@ impl App {
                     {
                         act_llama = true;
                     }
-                    if ui.add_enabled(!busy, egui::Button::new(i18n::t("指定目录"))).clicked() {
+                    if ui.add_enabled(!busy && !picking, egui::Button::new(i18n::t("指定目录"))).clicked() {
                         pick_llama = true;
                     }
                     if ui.button(i18n::t("打开目录")).clicked() {
@@ -1029,7 +1038,7 @@ impl App {
                     {
                         act_strata = true;
                     }
-                    if ui.add_enabled(!busy, egui::Button::new(i18n::t("指定目录"))).clicked() {
+                    if ui.add_enabled(!busy && !picking, egui::Button::new(i18n::t("指定目录"))).clicked() {
                         pick_strata = true;
                     }
                     if ui.button(i18n::t("打开目录")).clicked() {
@@ -1117,7 +1126,10 @@ impl App {
         }
         if let Some(p) = open_dir {
             let _ = std::fs::create_dir_all(&p);
-            self.set_msg(script::open_folder(&p.display().to_string()), false);
+            match script::open_folder(&p.display().to_string()) {
+                Ok(m) => self.set_msg(m, false),
+                Err(e) => self.set_msg(e, true),
+            }
         }
 
         ui.add_space(12.0);
@@ -1439,14 +1451,27 @@ impl App {
 
 }
 
+fn strata_engine_exe_cache(
+) -> &'static std::sync::Mutex<(Option<std::time::Instant>, Option<String>)> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<(Option<std::time::Instant>, Option<String>)>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new((None, None)))
+}
+
+/// 清空设置页 Strata 引擎路径缓存（在切换/清空路径、重扫目录或自动安装完成后调用）。
+pub(crate) fn invalidate_strata_engine_exe_cache() {
+    if let Ok(mut g) = strata_engine_exe_cache().lock() {
+        *g = (None, None);
+    }
+}
+
 /// 缓存 Strata 引擎可执行文件探测结果（5 秒 TTL，后台异步刷新），避免设置页 UI 线程同步 read_dir。
 fn strata_engine_exe_cached(ctx: &egui::Context) -> Option<String> {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<String>)>> = OnceLock::new();
     static PROBING: AtomicBool = AtomicBool::new(false);
-    let cell = CACHE.get_or_init(|| Mutex::new((None, None)));
+    let cell = strata_engine_exe_cache();
     let now = Instant::now();
     let mut cached: Option<String> = None;
     let mut stale = true;

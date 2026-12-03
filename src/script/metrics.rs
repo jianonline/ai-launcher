@@ -1021,7 +1021,8 @@ fn strata_cmd_from_env() -> Option<std::path::PathBuf> {
             }
         }
     }
-    let bin = crate::system::StrataInfo::probe_with_hint(None).bin;
+    let hint = crate::system::current_strata_hint();
+    let bin = crate::system::StrataInfo::probe_with_hint(hint.as_deref()).bin;
     if !bin.is_empty() {
         return Some(std::path::PathBuf::from(bin));
     }
@@ -1039,7 +1040,7 @@ fn strata_cli_command(cmd: &std::path::Path) -> std::process::Command {
         // 注意：不能把整条命令拼成一个带引号的字符串塞进 cmd /c——Windows 会对
         // 含引号的参数做 MSVCRT 转义（\"），而 cmd 不认反斜杠转义，会把 \" 当命令名。
         // 分开传参，让 Rust 只给真正含空格的 strata.cmd 路径加引号。
-        let mut c = crate::proc::hidden("cmd");
+        let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
         c.arg("/c").arg(cmd);
         c
     } else {

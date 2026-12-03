@@ -548,10 +548,10 @@ pub fn resolve_output_dir(comfy_path: &str, configured: &str) -> String {
 }
 
 /// 在文件管理器里打开一个目录（拿不到就退回打开它的父目录）
-pub fn open_folder(path: &str) -> String {
+pub fn open_folder(path: &str) -> Result<String, String> {
     let p = path.trim();
     if p.is_empty() {
-        return crate::i18n::t("还没设置出图目录").to_string();
+        return Err(crate::i18n::t("还没设置出图目录").to_string());
     }
     let path_obj = std::path::Path::new(p);
     let target = if path_obj.is_dir() {
@@ -560,10 +560,10 @@ pub fn open_folder(path: &str) -> String {
         if parent.is_dir() {
             parent.to_path_buf()
         } else {
-            return crate::tf!("目录不存在：{}", p);
+            return Err(crate::tf!("目录不存在：{}", p));
         }
     } else {
-        return crate::tf!("目录不存在：{}", p);
+        return Err(crate::tf!("目录不存在：{}", p));
     };
     let t = target.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
@@ -574,7 +574,7 @@ pub fn open_folder(path: &str) -> String {
     {
         let _ = crate::proc::hidden("xdg-open").arg(&t).spawn();
     }
-    crate::tf!("已打开 {}", t)
+    Ok(crate::tf!("已打开 {}", t))
 }
 
 pub fn make_workflow_script(
