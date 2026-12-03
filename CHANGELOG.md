@@ -5,6 +5,24 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.79] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复「重新自动调优」清空用户高级参数**：`poll_tune_result()` 仅回写自动调优实际测出的 6 项核心参数（`ctx` / `ngl` / `fa` / `threads` / `batch` / `parallel`），完整保留用户已配置的 KV 量化、MoE CPU 卸载、显存自适应、思考开关、API Key、布尔开关、额外参数及 Strata 选项。
+- **修复自动调优完成后详情/调参页未刷新缓存**：调优落盘后自动清空当前模型的 `edit_key` 与 `strata_model_edit_key`，防止旧输入缓冲在失焦或保存时反覆写刚测出的最优参数。
+- **修复模型库直启停掉同组脚本后可能残留「加载中…」**：`spawn_model_start()` 将后台停掉的对话类脚本 key 回传主线程移出 `self.launching`，保证侧边栏状态即时同步。
+
+### English
+
+#### Fixed
+- **Preserved advanced user parameters on re-auto-tune**: `poll_tune_result()` now updates only the 6 benchmarked fields (`ctx`, `ngl`, `fa`, `threads`, `batch`, `parallel`), keeping user-configured KV quantization, MoE offload, `--fit`, reasoning, API key, boolean toggles, extra args, and Strata settings intact.
+- **Refreshed Detail/Tune edit buffers after auto-tune**: Cleared `edit_key` and `strata_model_edit_key` when auto-tune completes so stale UI buffers cannot overwrite newly tuned values on blur or save.
+- **Cleared `self.launching` for scripts stopped by Model Library launch**: Propagated stopped group-0 script keys from `spawn_model_start()` back to the UI thread so stopped loading scripts never stay stuck as "Loading...".
+
+---
+
 ## [v1.0.78] - 2026-12-03
 
 ### 简体中文

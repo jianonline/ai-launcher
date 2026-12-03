@@ -125,6 +125,7 @@ pub(crate) enum BgActionResult {
         reset_tab: bool,
     },
     Message {
+        stopped: Vec<String>,
         msg: String,
         failed: bool,
     },
@@ -1144,15 +1145,22 @@ impl App {
             let polled = handle.lock().map(|mut guard| guard.take()).map_err(|_| ());
             match polled {
                 Ok(Some(Some((name, params)))) => {
-                    // 把调优参数写回模型库
+                    // 把调优参数写回模型库（只更新调优测出的 6 项，完整保留用户配好的 KV/MoE/fit/API Key/开关与额外参数）
                     if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
                         // 调优值另存一份：之后你自己改参数时，界面要能标出「和调优值不一样」
                         m.tuned = params.clone();
-                        // 额外参数是用户自己写的，调优不该把它清掉
-                        let keep_extra = m.params.extra.clone();
-                        m.params = params;
-                        m.params.extra = keep_extra;
+                        m.params.ctx = params.ctx;
+                        m.params.ngl = params.ngl;
+                        m.params.fa = params.fa;
+                        m.params.threads = params.threads;
+                        m.params.batch = params.batch;
+                        m.params.parallel = params.parallel;
                         let _ = self.model_store.save();
+                        // 清空详情/调参页编辑缓冲，防止停在当前页时旧值反覆写
+                        if self.edit_key.as_deref() == Some(format!("m:{}", name).as_str()) {
+                            self.edit_key = None;
+                        }
+                        self.strata_model_edit_key = None;
                         self.message = crate::tf!("{} 调优完成，参数已保存", name);
                         self.message_err = false;
                     }
@@ -1214,14 +1222,14 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             // 同组互斥：启动模型库模型前，先停掉正在运行或加载中的对话类脚本，避免双模型占显存 OOM
-            let mut stopped_any = false;
+            let mut stopped_keys: Vec<String> = Vec::new();
             for other in &all_scripts {
                 if (other.running || other.loading) && script::kind_group(other.kind) == 0 {
                     let _ = script::stop_script(other);
-                    stopped_any = true;
+                    stopped_keys.push(script::script_key(other));
                 }
             }
-            if stopped_any {
+            if !stopped_keys.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(600));
             }
             let msg = if eng == "strata" {
@@ -1248,7 +1256,11 @@ impl App {
                 || msg.contains("not found")
                 || msg.contains("in use");
             if let Ok(mut g) = slot.lock() {
-                *g = Some(BgActionResult::Message { msg, failed });
+                *g = Some(BgActionResult::Message {
+                    stopped: stopped_keys,
+                    msg,
+                    failed,
+                });
             }
             ctx2.request_repaint();
         });
@@ -1269,7 +1281,11 @@ impl App {
             let _guard = proc::BusyGuard::new(busy);
             let msg = script::stop_llama_direct(&m);
             if let Ok(mut g) = slot.lock() {
-                *g = Some(BgActionResult::Message { msg, failed: false });
+                *g = Some(BgActionResult::Message {
+                    stopped: Vec::new(),
+                    msg,
+                    failed: false,
+                });
             }
             ctx2.request_repaint();
         });

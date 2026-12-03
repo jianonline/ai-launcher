@@ -351,7 +351,15 @@ impl eframe::App for App {
                     }
                     (msg, false)
                 }
-                BgActionResult::Message { msg, failed } => (msg, failed),
+                BgActionResult::Message { stopped, msg, failed } => {
+                    for k in &stopped {
+                        self.launching.remove(k);
+                        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
+                            self.last_launch = None;
+                        }
+                    }
+                    (msg, failed)
+                }
             };
             script::append_ops_log(&msg);
             self.launch_log.push(msg.clone());
