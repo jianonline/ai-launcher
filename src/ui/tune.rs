@@ -1140,22 +1140,24 @@ impl App {
                 ));
         });
         ui.add_space(4.0);
+        let mut strata_pending_msg: Option<(String, bool)> = None;
+        let mut strata_reset = false;
         ui.horizontal(|ui| {
             if ui.button(i18n::t("保存启动参数")).clicked() {
                 let fresh = script::apply_strata_tune(&s.read_content(), p);
                 match s.write_content(&fresh) {
                     Ok(_) => {
-                        self.set_msg(
+                        strata_pending_msg = Some((
                             crate::tf!("已保存 {} 号启动参数，下次启动生效", s.num),
                             false,
-                        );
-                        self.strata_params_num = None;
+                        ));
+                        strata_reset = true;
                     }
-                    Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                    Err(e) => strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true)),
                 }
             }
             if ui.button(i18n::t("还原")).clicked() {
-                self.strata_params_num = None;
+                strata_reset = true;
             }
             ui.label(
                 egui::RichText::new(i18n::t("上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认"))
@@ -1163,6 +1165,12 @@ impl App {
                     .size(12.0),
             );
         });
+        if strata_reset {
+            self.strata_params_num = None;
+        }
+        if let Some((msg, err)) = strata_pending_msg {
+            self.set_msg(msg, err);
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
@@ -1630,29 +1638,36 @@ impl App {
         });
 
         ui.add_space(10.0);
+        let mut tune_pending_msg: Option<(String, bool)> = None;
+        let mut tune_reset = false;
         ui.horizontal(|ui| {
             if ui.button(i18n::t("保存并应用")).clicked() {
                 let trimmed_key = params.api_key.trim().to_string();
                 if !script::valid_api_key(&trimmed_key) {
-                    self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                    tune_pending_msg = Some((
+                        i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
+                        true,
+                    ));
                 } else {
                     params.api_key = trimmed_key;
                     let content = s.read_content();
                     let new_content = script::apply_tune(&content, params);
                     match s.write_content(&new_content) {
                         Ok(_) => {
-                            self.set_msg(crate::tf!("已保存 {} 号参数，下次启动生效", s.num), false);
-                            // 重置调参缓存
-                            self.tune_num = None;
+                            tune_pending_msg = Some((
+                                crate::tf!("已保存 {} 号参数，下次启动生效", s.num),
+                                false,
+                            ));
+                            tune_reset = true;
                         }
                         Err(e) => {
-                            self.set_msg(crate::tf!("保存失败：{}", e), true);
+                            tune_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
                         }
                     }
                 }
             }
             if ui.button(i18n::t("还原")).clicked() {
-                self.tune_num = None; // 触发重新加载原值
+                tune_reset = true;
             }
         });
         ui.label(egui::RichText::new(i18n::t("注意：vision/fa 等开关改动后，需重启模型才生效")).weak());
@@ -1677,11 +1692,11 @@ impl App {
         }
 
         // 结果展示（仅展示当前脚本的 bench 结果，防止切脚本后误应用到别的模型）
+        let mut apply_best: Option<(i32, String)> = None;
         if let Some((res_key, results)) = &self.bench_results {
             if res_key == &key {
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(i18n::t("实测结果（按生成速度降序）")).weak());
-                let mut apply_best: Option<(i32, String)> = None;
                 let normal_text = ui.visuals().text_color();
                 for (i, r) in results.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -1705,16 +1720,22 @@ impl App {
                         }
                     });
                 }
-                if let Some((ngl, fa)) = apply_best {
-                    // 把最优 ngl/fa 写入调参表单，保留对比表格供继续查看
-                    params.ngl = ngl.to_string();
-                    params.fa = fa.clone();
-                    self.set_msg(
-                        crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa),
-                        false,
-                    );
-                }
             }
+        }
+        if let Some((ngl, fa)) = apply_best {
+            // 把最优 ngl/fa 写入调参表单，保留对比表格供继续查看
+            params.ngl = ngl.to_string();
+            params.fa = fa.clone();
+            tune_pending_msg = Some((
+                crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa),
+                false,
+            ));
+        }
+        if tune_reset {
+            self.tune_num = None;
+        }
+        if let Some((msg, err)) = tune_pending_msg {
+            self.set_msg(msg, err);
         }
 
         if do_bench {

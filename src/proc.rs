@@ -27,9 +27,15 @@ pub fn hidden<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
 /// 避免 GUI 进程在精简 PATH（缺少 System32）环境下静默找不到 `powershell`/`netstat`/`netsh`/`reg`/`rundll32`。
 pub fn sys_tool(name: &str) -> String {
     if cfg!(windows) {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        if name.eq_ignore_ascii_case("powershell") {
+        let root = std::env::var("SystemRoot")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "C:\\Windows".to_string());
+        if name.eq_ignore_ascii_case("powershell") || name.eq_ignore_ascii_case("powershell.exe") {
             format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", root)
+        } else if name.to_ascii_lowercase().ends_with(".exe") {
+            format!("{}\\System32\\{}", root, name)
         } else {
             format!("{}\\System32\\{}.exe", root, name)
         }

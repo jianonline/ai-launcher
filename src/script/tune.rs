@@ -1197,19 +1197,22 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
 /// 从 llama-bench 的 md 输出解析生成速度（tg 行的 t/s）。
 pub(super) fn parse_bench_tg(md: &str) -> f64 {
     for line in md.lines() {
-        if !line.contains("tg") {
+        let cells: Vec<&str> = line
+            .split('|')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        let has_tg_cell = cells.iter().any(|c| {
+            c.strip_prefix("tg")
+                .is_some_and(|r| !r.is_empty() && r.chars().all(|ch| ch.is_ascii_digit()))
+        });
+        if !has_tg_cell {
             continue;
         }
-        // 排除表头行（含 "test" 或 "t/s"）
-        if line.contains("test") || line.contains("t/s") {
-            continue;
-        }
-        // 取最后一个 |...| 单元格的数值
-        let cells: Vec<&str> = line.split('|').collect();
-        if let Some(last) = cells.iter().rev().find(|c| !c.trim().is_empty()) {
-            let last = last.trim();
-            // 提取数字（可能带 ± 误差，取第一个数字）
-            let num: String = last.chars()
+        // 取最后一个非空单元格的数值（排除带 ± 的误差部分）
+        if let Some(last) = cells.last() {
+            let num: String = last
+                .chars()
                 .take_while(|c| c.is_ascii_digit() || *c == '.')
                 .collect();
             if let Ok(v) = num.parse::<f64>() {

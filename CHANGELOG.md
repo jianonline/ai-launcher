@@ -5,6 +5,46 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.86] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.0.85` GitHub Actions 编译报错 (`E0500`)**：在 `src/ui/tune.rs` 的 `strata_tab_inner` 与 `tune_tab_inner` 中将 `self.set_msg(...)` 延迟到 `self.strata_params` / `self.tune_params` 及 `&self.bench_results` 借用作用域结束之后再调用，彻底消除闭包可变借用冲突。
+- **统一状态提示与锁异常恢复**：将 `src/main.rs`、`src/ui/logs.rs` 与 `src/ui/panels.rs` 中残留的 `self.message = ...` 全部收敛至 `self.set_msg(...)`，并将 `main_tests` 锁读取改为 `unwrap_or_else(|e| e.into_inner())`。
+- **加固脚本启停并发与跨平台安全性 (`src/script/`)**：
+  - `launch.rs` 新增 `LAUNCH_SERIAL_LOCK` 串行锁消除启停 TOCTOU 竞态；校验 `@vision` 与 `@api_key` 参数合法性；Windows `.sh` 改为直接调用 `bash` 执行避免 `cmd /c` 引号截断；`start_strata_direct` 增加 350ms 早退日志检查；Linux `stop_script` 跳过注释行检查 `--stop`、校验端口范围并移除无端口约束的宽泛 `pkill -f` 兜底。
+  - `process.rs` 将 `save_launch_pids` / `save_overrides` 磁盘写入移出互斥锁；非 Windows `kill_pid_tree` 在 `SIGKILL` 前轮询等待退出，`pid_alive` 在无 `/proc` 平台（如 macOS）回退 `kill -0`；Windows `port_proc` 过滤 `tasklist` CSV 引号行。
+  - `metrics.rs` 过滤 `http_get_auth` Bearer 头中的 `\r`/`\n` 换行符，修复 `strata_snapshot_with_key` 的 JSON 尾边界切片；`tune.rs` 的 `parse_bench_tg` 改为按列精确匹配 `tg<数字>` 单元格；`mod.rs` 的 `ModelScript::log_path` 改用 `file_stem()` 剥离扩展名，且 `extract_var` 跳过注释行。
+- **修复引擎下载、系统探测与控制台包装器边界**：
+  - `src/proc.rs`：`sys_tool` 处理空 `SystemRoot` 并避免重复拼接 `.exe`。
+  - `src/engine.rs`：强制 `Tls12`、拦截 Windows `socks5://` 代理、使用 `.GetAwaiter().GetResult()` 暴露真实异常、支持未知 `Content-Length` 进度显示、优先匹配最新非草稿发行版内的可用后端包，并在解压失败后清理损坏压缩包与临时安装包。
+  - `src/system.rs`：`detect_llama_download_backend` 要求 `nvidia-smi` 退出码为 0 且成功解析 CUDA 版本后才判定 NVIDIA 后端；将 Windows `SystemStatus::probe()` 合并为单次 `nvidia-smi` 查询并统一 `sys_tool("powershell")` 路径。
+  - `src/wrap.rs`：首个 token 到达时立即输出耗时提示，不再受 1 秒节流延迟；`src/model_store.rs` 支持解析手写 JSON 中的数字字段。
+
+#### 改进 (Changed)
+- **增强 CI 编译与测试检查**：在 `.github/workflows/build.yml` 中为 Linux 构建增加 `cargo test --locked`，为 Windows 交叉编译增加 `cargo check --locked --target x86_64-pc-windows-gnu --tests`。
+
+### English
+
+#### Fixed
+- **Fixed `v1.0.85` GitHub Actions compile error (`E0500`)**: Deferred `self.set_msg(...)` calls in `strata_tab_inner` and `tune_tab_inner` (`src/ui/tune.rs`) until after mutable borrows of `self.strata_params` / `self.tune_params` and `&self.bench_results` end.
+- **Unified toast helpers & mutex poison recovery**: Migrated remaining raw `self.message = ...` assignments in `src/main.rs`, `src/ui/logs.rs`, and `src/ui/panels.rs` to `self.set_msg(...)`, and switched `main_tests` lock acquisition to `unwrap_or_else(|e| e.into_inner())`.
+- **Hardened script launch/stop concurrency & cross-platform safety (`src/script/`)**:
+  - `launch.rs`: Added `LAUNCH_SERIAL_LOCK` to prevent launch TOCTOU races; validated `@vision` and `@api_key`; spawned `bash` directly for `.sh` on Windows without `cmd /c` quote mangling; added 350ms early-exit log inspection in `start_strata_direct`; skipped comment lines on `--stop` checks, validated `u16` ports, and removed broad un-ported `pkill -f` fallbacks on Linux.
+  - `process.rs`: Moved `save_launch_pids` / `save_overrides` disk writes outside mutex locks; polled `pid_alive` before `SIGKILL` in `kill_pid_tree`; fell back to `kill -0` in `pid_alive` when `/proc` is absent (macOS); filtered CSV quoted lines in Windows `port_proc`.
+  - `metrics.rs`: Stripped `\r`/`\n` from `http_get_auth` Bearer headers and bounded `strata_snapshot_with_key` JSON slicing with `rfind('}')`; matched `tg<digits>` per column in `parse_bench_tg`; used `file_stem()` in `ModelScript::log_path` and skipped comment lines in `extract_var`.
+- **Fixed engine downloader, system probes & wrapper edge cases**:
+  - `src/proc.rs`: Handled empty `SystemRoot` and avoided double `.exe` in `sys_tool`.
+  - `src/engine.rs`: Enforced `Tls12`, rejected `socks5://` proxies on Windows, switched `.Result` to `.GetAwaiter().GetResult()`, reported chunked progress when `Content-Length` is unknown, prioritized the newest non-draft release before matching backend assets, and cleaned up corrupt zips and temporary installers.
+  - `src/system.rs`: Required exit 0 and parsed `CUDA Version:` in `detect_llama_download_backend`, merged Windows `SystemStatus::probe()` into a single `nvidia-smi` call, and routed remaining PowerShell calls through `sys_tool("powershell")`.
+  - `src/wrap.rs` & `src/model_store.rs`: Printed first-token timing immediately without waiting for the 1s throttle, and supported numeric JSON fields in `ModelStore::load`.
+
+#### Changed
+- **Added CI test checks**: Added `cargo test --locked` on Linux and `cargo check --locked --target x86_64-pc-windows-gnu --tests` on Windows in `.github/workflows/build.yml`.
+
+---
+
 ## [v1.0.85] - 2026-12-03
 
 ### 简体中文

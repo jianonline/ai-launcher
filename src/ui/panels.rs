@@ -113,8 +113,7 @@ impl eframe::App for App {
                     _ => self.comfy_ver = Some((path, ver)),
                 },
                 BgUiResult::PickedScript(None) => {
-                    self.message = i18n::t("没有选择文件（或读取到的路径无效）").to_string();
-                    self.message_err = false;
+                    self.set_msg(i18n::t("没有选择文件（或读取到的路径无效）"), false);
                 }
                 BgUiResult::PickedScript(Some(src)) => {
                     if let Some(orig_name) = src.file_name().and_then(|n| n.to_str()) {
@@ -148,8 +147,7 @@ impl eframe::App for App {
                             _ => src == dst,
                         };
                         if same_file {
-                            self.message = i18n::t("该脚本已在脚本目录中，无需重复导入").to_string();
-                            self.message_err = false;
+                            self.set_msg(i18n::t("该脚本已在脚本目录中，无需重复导入"), false);
                             self.refresh();
                         } else {
                             // 若目标目录已有同名脚本，自动追加序号避免静默覆盖
@@ -179,16 +177,14 @@ impl eframe::App for App {
                             let copied = std::fs::create_dir_all(&dir)
                                 .and_then(|_| std::fs::copy(&src, &dst));
                             if let Err(e) = copied {
-                                self.message = crate::tf!("导入失败（目标目录 {}）：{}", dir.display(), e);
-                                self.message_err = true;
+                                self.set_msg(crate::tf!("导入失败（目标目录 {}）：{}", dir.display(), e), true);
                             } else {
                                 #[cfg(not(target_os = "windows"))]
                                 let _ = std::fs::set_permissions(
                                     &dst,
                                     std::os::unix::fs::PermissionsExt::from_mode(0o755),
                                 );
-                                self.message = crate::tf!("已导入 {}（{}）", target_name, dir.display());
-                                self.message_err = false;
+                                self.set_msg(crate::tf!("已导入 {}（{}）", target_name, dir.display()), false);
                                 self.refresh();
                             }
                         }
@@ -946,8 +942,7 @@ impl eframe::App for App {
                                     .on_hover_text(i18n::t("点击复制模型名"));
                                 if resp.clicked() {
                                     ui.ctx().copy_text(s.name.clone());
-                                    self.message = i18n::t("已复制模型名").to_string();
-                                    self.message_err = false;
+                                    self.set_msg(i18n::t("已复制模型名"), false);
                                 }
                             } else if let Some(m) = running_models_now.first() {
                                 let eng = if script::resolve_engine(m) == "strata" {
@@ -963,8 +958,7 @@ impl eframe::App for App {
                                     .on_hover_text(i18n::t("点击复制模型名"));
                                 if resp.clicked() {
                                     ui.ctx().copy_text(m.name.clone());
-                                    self.message = i18n::t("已复制模型名").to_string();
-                                    self.message_err = false;
+                                    self.set_msg(i18n::t("已复制模型名"), false);
                                 }
                             }
                             ui.with_layout(
@@ -999,8 +993,7 @@ impl eframe::App for App {
                                             let busy = self.switch_busy.clone();
                                             let slot = self.switch_result.clone();
                                             let ctx2 = ctx.clone();
-                                            self.message = i18n::t("正在停止全部运行中的模型…").to_string();
-                                            self.message_err = false;
+                                            self.set_msg(i18n::t("正在停止全部运行中的模型…"), false);
                                             std::thread::spawn(move || {
                                                 let _guard = proc::BusyGuard::new(busy);
                                                 let mut n = 0usize;
@@ -1305,7 +1298,7 @@ impl eframe::App for App {
                                     .clicked()
                                 {
                                     ui.output_mut(|o| o.copied_text = api_url.clone());
-                                    self.message = crate::tf!("已复制 {}", api_url);
+                                    self.set_msg(crate::tf!("已复制 {}", api_url), false);
                                 }
                             });
                             if self.config.lan_share {
@@ -1326,7 +1319,7 @@ impl eframe::App for App {
                                             .clicked()
                                         {
                                             ui.output_mut(|o| o.copied_text = lan_url.clone());
-                                            self.message = crate::tf!("已复制 {}", lan_url);
+                                            self.set_msg(crate::tf!("已复制 {}", lan_url), false);
                                         }
                                     });
                                 }
@@ -1362,8 +1355,7 @@ impl eframe::App for App {
                                 if do_save_port {
                                     let p = self.edit_script_port.trim().to_string();
                                     if !p.parse::<u16>().is_ok_and(|n| n > 0) {
-                                        self.message = i18n::t("端口号必须是 1~65535 的整数").to_string();
-                                        self.message_err = true;
+                                        self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                                     } else {
                                         let content = s.read_content();
                                         let new_content = script::update_port(&content, &p);
@@ -1372,13 +1364,11 @@ impl eframe::App for App {
                                                 self.edit_script_port = p.clone();
                                                 self.edit_script_port_key =
                                                     Some(format!("{}|{}", script::script_key(&s), p));
-                                                self.message = crate::tf!("端口已改为 {}，下次启动生效", p);
-                                                self.message_err = false;
+                                                self.set_msg(crate::tf!("端口已改为 {}，下次启动生效", p), false);
                                                 self.refresh();
                                             }
                                             Err(e) => {
-                                                self.message = crate::tf!("保存失败：{}", e);
-                                                self.message_err = true;
+                                                self.set_msg(crate::tf!("保存失败：{}", e), true);
                                             }
                                         }
                                     }
@@ -1418,8 +1408,8 @@ impl eframe::App for App {
                             });
                             if ui.button(i18n::t("保存备注")).clicked() {
                                 match script::set_meta(&s.path, "@note", &self.edit_note) {
-                                    Ok(_) => self.message = i18n::t("备注已保存").to_string(),
-                                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
+                                    Ok(_) => self.set_msg(i18n::t("备注已保存"), false),
+                                    Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                                 }
                             }
                         });
@@ -1615,7 +1605,7 @@ impl eframe::App for App {
                             m.path.clone(),
                             m.name.clone(),
                         ) {
-                            self.message = crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name);
+                            self.set_msg(crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name), false);
                         }
                     }
                     if action_busy || tune_busy {
@@ -1639,9 +1629,9 @@ impl eframe::App for App {
                         if ui.button(i18n::t("清空日志")).clicked() {
                             if script::clear_model_log(&m) {
                                 self.log_cache.clear();
-                                self.message = i18n::t("日志已清空").to_string();
+                                self.set_msg(i18n::t("日志已清空"), false);
                             } else {
-                                self.message = i18n::t("日志被占用，等模型停稳再清").to_string();
+                                self.set_msg(i18n::t("日志被占用，等模型停稳再清"), true);
                             }
                         }
                         ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
@@ -1713,7 +1703,7 @@ impl eframe::App for App {
                                 .clicked()
                             {
                                 ui.output_mut(|o| o.copied_text = api_url.clone());
-                                self.message = crate::tf!("已复制 {}", api_url);
+                                self.set_msg(crate::tf!("已复制 {}", api_url), false);
                             }
                         });
                         if self.config.lan_share {
@@ -1734,7 +1724,7 @@ impl eframe::App for App {
                                         .clicked()
                                     {
                                         ui.output_mut(|o| o.copied_text = lan_url.clone());
-                                        self.message = crate::tf!("已复制 {}", lan_url);
+                                        self.set_msg(crate::tf!("已复制 {}", lan_url), false);
                                     }
                                 });
                             }
@@ -1872,8 +1862,7 @@ impl eframe::App for App {
                             let np = self.edit_port.trim().to_string();
                             let port_ok = np.is_empty() || np.parse::<u16>().is_ok_and(|n| n > 0);
                             if !port_ok {
-                                self.message = i18n::t("端口号必须是 1~65535 的整数").to_string();
-                                self.message_err = true;
+                                self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                             } else {
                                 let npath = self.edit_path.trim().to_string();
                                 let nnote = self.edit_note.clone();

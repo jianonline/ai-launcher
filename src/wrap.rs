@@ -651,7 +651,7 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
             let tg: f64 = c[4].parse().unwrap_or(0.0);
             let first = {
                 let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                if s.last_progress.elapsed() >= Duration::from_millis(1000) {
+                if !s.first_token_seen || s.last_progress.elapsed() >= Duration::from_millis(1000) {
                     s.last_progress = Instant::now();
                     if s.first_token_seen {
                         Some(false)

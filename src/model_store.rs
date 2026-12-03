@@ -93,10 +93,11 @@ pub struct ModelParams {
 impl ModelParams {
     fn from_json(obj: Option<&serde_json::Value>) -> Self {
         let s = |k: &str| -> String {
-            obj.and_then(|p| p.get(k))
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string()
+            match obj.and_then(|p| p.get(k)) {
+                Some(serde_json::Value::String(v)) => v.clone(),
+                Some(serde_json::Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            }
         };
         let b = |k: &str| -> bool {
             obj.and_then(|p| p.get(k))
@@ -203,7 +204,11 @@ impl ModelStore {
                         let mut store = ModelStore::default();
                         for item in arr {
                             let get = |k: &str| -> String {
-                                item.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+                                match item.get(k) {
+                                    Some(serde_json::Value::String(v)) => v.clone(),
+                                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                                    _ => String::new(),
+                                }
                             };
                             store.models.push(LlamaModel {
                                 name: get("name"),

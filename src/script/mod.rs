@@ -152,9 +152,8 @@ impl ModelScript {
         } else {
             format!("{}{}ai-launcher", home, sep)
         };
-        let fname = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("x");
-        let ext = format!(".{}", script_ext());
-        PathBuf::from(dir).join(format!("{}.log", fname.trim_end_matches(&ext)))
+        let stem = self.path.file_stem().and_then(|n| n.to_str()).unwrap_or("x");
+        PathBuf::from(dir).join(format!("{}.log", stem))
     }
 
     /// 读日志时该看的那个文件：主日志，或主日志被旧实例占着时写出的备用日志
@@ -563,6 +562,16 @@ fn parse_port(content: &str) -> Option<String> {
 fn extract_var(content: &str, var: &str) -> Option<String> {
     for line in content.lines() {
         let line = line.trim();
+        let low = line.to_ascii_lowercase();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("::")
+            || low == "rem"
+            || low.starts_with("rem ")
+            || low.starts_with("rem\t")
+        {
+            continue;
+        }
         // .bat: set "VAR=value" / set VAR=value
         if line.starts_with("set ") || line.starts_with("SET ") {
             let rest = line[4..].trim();

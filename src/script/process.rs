@@ -121,17 +121,21 @@ fn launch_pids() -> &'static std::sync::Mutex<std::collections::HashMap<String, 
 }
 
 pub fn record_launch_pid(key: &str, pid: u32) {
-    if let Ok(mut g) = launch_pids().lock() {
+    let snap = launch_pids().lock().ok().map(|mut g| {
         g.insert(key.to_string(), pid);
-        save_launch_pids(&g);
+        g.clone()
+    });
+    if let Some(s) = snap {
+        save_launch_pids(&s);
     }
 }
 
 pub fn clear_launch_pid(key: &str) {
-    if let Ok(mut g) = launch_pids().lock() {
-        if g.remove(key).is_some() {
-            save_launch_pids(&g);
-        }
+    let snap = launch_pids().lock().ok().and_then(|mut g| {
+        g.remove(key).map(|_| g.clone())
+    });
+    if let Some(s) = snap {
+        save_launch_pids(&s);
     }
 }
 
@@ -154,23 +158,34 @@ pub fn kill_pid_tree(pid: u32) {
         let _ = crate::proc::hidden("kill").args(["-TERM", "--", &pg]).output();
         let _ = crate::proc::hidden("pkill").args(["-TERM", "-P", &s]).output();
         let _ = crate::proc::hidden("kill").args(["-TERM", &s]).output();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let _ = crate::proc::hidden("kill").args(["-KILL", "--", &pg]).output();
-        let _ = crate::proc::hidden("pkill").args(["-KILL", "-P", &s]).output();
-        let _ = crate::proc::hidden("kill").args(["-KILL", &s]).output();
+        for _ in 0..5 {
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        if pid_alive(pid) {
+            let _ = crate::proc::hidden("kill").args(["-KILL", "--", &pg]).output();
+            let _ = crate::proc::hidden("pkill").args(["-KILL", "-P", &s]).output();
+            let _ = crate::proc::hidden("kill").args(["-KILL", &s]).output();
+        }
     }
     invalidate_port_cache();
 }
 
 /// 停止由本启动器记录的某个条目（脚本或模型库直启）对应的进程树，并清理其 PID 记录。
 pub fn kill_launch_pid(key: &str) -> bool {
-    let pid = launch_pids().lock().ok().and_then(|mut g| {
-        let p = g.remove(key);
-        if p.is_some() {
-            save_launch_pids(&g);
+    let (pid, snap) = match launch_pids().lock() {
+        Ok(mut g) => {
+            let p = g.remove(key);
+            let s = if p.is_some() { Some(g.clone()) } else { None };
+            (p, s)
         }
-        p
-    });
+        Err(_) => (None, None),
+    };
+    if let Some(s) = snap {
+        save_launch_pids(&s);
+    }
     if let Some(p) = pid {
         kill_pid_tree(p);
         true
@@ -312,16 +327,24 @@ fn pid_alive(pid: u32) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let stat = match std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        // /proc/<pid>/stat 格式：`pid (comm) state ...`，从最后一个 ')' 后取状态字符，排除僵尸 Z / 已死 X
-        let Some(rp) = stat.rfind(')') else {
-            return false;
-        };
-        let state = stat[rp + 1..].trim_start().chars().next();
-        !matches!(state, Some('Z') | Some('X') | Some('x') | None)
+        if std::path::Path::new("/proc").is_dir() {
+            let stat = match std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            // /proc/<pid>/stat 格式：`pid (comm) state ...`，从最后一个 ')' 后取状态字符，排除僵尸 Z / 已死 X
+            let Some(rp) = stat.rfind(')') else {
+                return false;
+            };
+            let state = stat[rp + 1..].trim_start().chars().next();
+            !matches!(state, Some('Z') | Some('X') | Some('x') | None)
+        } else {
+            // macOS 等无 /proc 平台回退：kill -0 检测存活
+            crate::proc::hidden("kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
     }
 }
 
@@ -342,16 +365,21 @@ pub fn script_key(s: &ModelScript) -> String {
 }
 
 pub fn set_port_override(key: &str, port: &str) {
-    if let Ok(mut g) = overrides().lock() {
+    let snap = overrides().lock().ok().map(|mut g| {
         g.insert(key.to_string(), port.to_string());
-        save_overrides(&g);
+        g.clone()
+    });
+    if let Some(s) = snap {
+        save_overrides(&s);
     }
 }
 
 pub fn clear_port_override(key: &str) {
-    if let Ok(mut g) = overrides().lock() {
-        g.remove(key);
-        save_overrides(&g);
+    let snap = overrides().lock().ok().and_then(|mut g| {
+        g.remove(key).map(|_| g.clone())
+    });
+    if let Some(s) = snap {
+        save_overrides(&s);
     }
 }
 
@@ -429,11 +457,11 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
             .ok()?;
         let t = String::from_utf8_lossy(&tl.stdout);
         let name = t
-            .split(',')
-            .next()
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with('"') && l.contains("",""))
+            .and_then(|l| l.trim_matches('"').split("","").next())
             .unwrap_or("")
-            .trim()
-            .trim_matches('"')
             .to_string();
         Some((pid, name))
     } else {

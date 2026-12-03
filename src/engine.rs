@@ -217,8 +217,12 @@ fn download_fn() -> &'static str {
     r#"
 function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [string]$ver) {
   Add-Type -AssemblyName System.Net.Http
+  [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
   $handler = New-Object System.Net.Http.HttpClientHandler
   if ($env:AI_LAUNCHER_PROXY) {
+    if ($env:AI_LAUNCHER_PROXY -match '^socks5h?://') {
+      throw 'Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://'
+    }
     $handler.Proxy = New-Object System.Net.WebProxy($env:AI_LAUNCHER_PROXY, $true)
     $handler.UseProxy = $true
   }
@@ -227,23 +231,29 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
   $fs = $null
   try {
     $client.Timeout = [TimeSpan]::FromHours(3)
-    $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+    $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
     $resp.EnsureSuccessStatusCode() | Out-Null
-    if ($size -le 0) { $size = [int64]$resp.Content.Headers.ContentLength }
-    $src = $resp.Content.ReadAsStreamAsync().Result
+    if ($size -le 0 -and $resp.Content.Headers.ContentLength) { $size = [int64]$resp.Content.Headers.ContentLength }
+    $src = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
     $fs = [IO.File]::Create($out)
     $buf = New-Object byte[] (1048576)
     $got = 0
     $last = -10.0
+    $lastBytes = -1048576
     while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
       $fs.Write($buf, 0, $n)
       $got += $n
-      $pct = 0.0
-      if ($size -gt 0) { $pct = [math]::Round($got * 100.0 / $size, 1) }
-      if (($pct - $last) -ge 1.0) {
-        $d = ('{0:N0} / {1:N0} MB' -f ($got / 1MB), ($size / 1MB))
-        SetProg $phase $pct $d $false $false $ver ''
-        $last = $pct
+      if ($size -gt 0) {
+        $pct = [math]::Round($got * 100.0 / $size, 1)
+        if (($pct - $last) -ge 1.0) {
+          $d = ('{0:N0} / {1:N0} MB' -f ($got / 1MB), ($size / 1MB))
+          SetProg $phase $pct $d $false $false $ver ''
+          $last = $pct
+        }
+      } elseif (($got - $lastBytes) -ge 1048576) {
+        $d = ('{0:N0} MB' -f ($got / 1MB))
+        SetProg $phase 0.0 $d $false $false $ver ''
+        $lastBytes = $got
       }
     }
     if ($size -gt 0 -and $got -ne $size) {
@@ -306,13 +316,17 @@ New-Item -ItemType Directory -Force -Path (Join-Path $root 'downloads') | Out-Nu
 $HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
 {progress}{download}
 try {{
+  [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+  if ($env:AI_LAUNCHER_PROXY -and ($env:AI_LAUNCHER_PROXY -match '^socks5h?://')) {{
+    throw 'Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://'
+  }}
   SetProg '检查更新' 0 {check_msg} $false $false '' ''
   $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20' -Headers @{{ 'User-Agent' = 'ai-launcher' }} -TimeoutSec 40 @HT
   $pats = {pats_ps}
   $pick = $null
-  foreach ($pat in $pats) {{
-    foreach ($r in $rels) {{
-      if ($r.draft) {{ continue }}
+  foreach ($r in $rels) {{
+    if ($r.draft) {{ continue }}
+    foreach ($pat in $pats) {{
       $a = $r.assets | Where-Object {{ $_.name -like $pat }} | Select-Object -First 1
       if ($a) {{ $pick = [ordered]@{{ tag = $r.tag_name; name = $a.name; url = $a.browser_download_url; size = [int64]$a.size }}; break }}
     }}
@@ -332,9 +346,17 @@ try {{
   SetProg '解压' 100 '正在展开压缩包' $false $false $pick.tag ''
   $tmp = Join-Path $root ('_tmp-' + $pick.tag)
   if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force }}
-  Expand-Archive -Path $zip -DestinationPath $tmp -Force
+  try {{
+    Expand-Archive -Path $zip -DestinationPath $tmp -Force
+  }} catch {{
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    throw
+  }}
   $exe = Get-ChildItem -Path $tmp -Recurse -Filter 'llama-server.exe' | Select-Object -First 1
-  if (-not $exe) {{ throw '压缩包里没有 llama-server.exe' }}
+  if (-not $exe) {{
+    Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    throw '压缩包里没有 llama-server.exe'
+  }}
   $srcDir = $exe.Directory.FullName
   $dst = Join-Path $root ('llama-' + $pick.tag)
   if (Test-Path $dst) {{ Remove-Item $dst -Recurse -Force }}
@@ -400,6 +422,10 @@ New-Item -ItemType Directory -Force -Path $root | Out-Null
 $HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
 {progress}{download}
 try {{
+  [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+  if ($env:AI_LAUNCHER_PROXY -and ($env:AI_LAUNCHER_PROXY -match '^socks5h?://')) {{
+    throw 'Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://'
+  }}
   SetProg '检查更新' 0 '正在读取 Strata 最新版本信息' $false $false '' ''
   $j = Invoke-RestMethod -Uri 'https://github.com/Niko1221/Strata/releases/latest/download/latest.json' -TimeoutSec 40 @HT
   $p = $j.platforms.'windows-x86_64'
@@ -428,6 +454,7 @@ try {{
   if ($proc.ExitCode -ne 0) {{ throw ('安装器返回 ' + $proc.ExitCode) }}
   $cmd = Join-Path $root 'control\bin\strata.cmd'
   if (-not (Test-Path $cmd)) {{ throw '安装完成但没找到 control\bin\strata.cmd' }}
+  Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
   SetProg '完成' 100 ('已安装 Strata ' + $ver) $true $true $ver $root
 }} catch {{
   SetProg '失败' 0 $_.Exception.Message $true $false '' ''

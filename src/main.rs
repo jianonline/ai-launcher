@@ -961,14 +961,8 @@ impl App {
                     .find(|s| script::script_key(s) == skey)
                     .and_then(script::log_tail_reason);
                 match reason {
-                    Some(r) => {
-                        self.message = crate::tf!("{} 号意外退出：{}", num, r);
-                        self.message_err = true;
-                    }
-                    None => {
-                        self.message = crate::tf!("{} 号已停止", num);
-                        self.message_err = false;
-                    }
+                    Some(r) => self.set_msg(crate::tf!("{} 号意外退出：{}", num, r), true),
+                    None => self.set_msg(crate::tf!("{} 号已停止", num), false),
                 }
             }
         }
@@ -1192,8 +1186,7 @@ impl App {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, Mutex};
         if self.tune_busy.swap(true, Ordering::SeqCst) {
-            self.message = i18n::t("已有调优任务在运行，请稍候").to_string();
-            self.message_err = false;
+            self.set_msg(i18n::t("已有调优任务在运行，请稍候"), false);
             return false;
         }
         let handle = Arc::new(Mutex::new(None));
@@ -1243,29 +1236,24 @@ impl App {
                         }
                         self.strata_model_edit_key = None;
                         if let Err(e) = save_res {
-                            self.message = crate::tf!("{} 调优完成，但保存失败：{}", name, e);
-                            self.message_err = true;
+                            self.set_msg(crate::tf!("{} 调优完成，但保存失败：{}", name, e), true);
                         } else {
-                            self.message = crate::tf!("{} 调优完成，参数已保存", name);
-                            self.message_err = false;
+                            self.set_msg(crate::tf!("{} 调优完成，参数已保存", name), false);
                         }
                     }
                 }
                 Ok(Some(None)) => {
-                    self.message = i18n::t("调优失败（可能找不到 llama-bench 或模型加载出错）").to_string();
-                    self.message_err = true;
+                    self.set_msg(i18n::t("调优失败（可能找不到 llama-bench 或模型加载出错）"), true);
                 }
                 Ok(None) => {
                     if self.tune_busy.load(Ordering::SeqCst) {
                         self.tune_result_handle = Some(handle);
                     } else {
-                        self.message = i18n::t("调优线程异常中断").to_string();
-                        self.message_err = true;
+                        self.set_msg(i18n::t("调优线程异常中断"), true);
                     }
                 }
                 Err(()) => {
-                    self.message = i18n::t("调优线程异常中断").to_string();
-                    self.message_err = true;
+                    self.set_msg(i18n::t("调优线程异常中断"), true);
                 }
             }
         }
@@ -1303,8 +1291,7 @@ impl App {
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
         let ctx2 = ctx.clone();
-        self.message = crate::tf!("正在启动模型 {}…", m.name);
-        self.message_err = false;
+        self.set_msg(crate::tf!("正在启动模型 {}…", m.name), false);
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             // 同组互斥：启动模型库模型前，先停掉正在运行或加载中的对话类脚本，避免双模型占显存 OOM
@@ -1361,8 +1348,7 @@ impl App {
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
         let ctx2 = ctx.clone();
-        self.message = crate::tf!("正在停止模型 {}…", m.name);
-        self.message_err = false;
+        self.set_msg(crate::tf!("正在停止模型 {}…", m.name), false);
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let msg = script::stop_llama_direct(&m);
@@ -1403,7 +1389,7 @@ mod main_tests {
             let mut line = format!("第 {:04} 轮调参：正在测量显存带宽与解码速度，参数测试中……", i);
             App::commit_line(&out, &mut line);
         }
-        let text = out.lock().unwrap();
+        let text = out.lock().unwrap_or_else(|e| e.into_inner());
         assert!(text.len() <= 60_000, "截断后长度应不超过 60KB，实际 {}", text.len());
         assert!(text.contains("第 1599 轮调参"), "应保留最新输出");
     }

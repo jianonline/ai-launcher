@@ -89,6 +89,12 @@ fn make_port_override_script(
     Ok(work)
 }
 
+static LAUNCH_SERIAL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn launch_serial_lock() -> &'static std::sync::Mutex<()> {
+    LAUNCH_SERIAL_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
 /// 启动脚本：先停掉其他正在运行的（互斥），然后后台启动。
 /// 通过环境变量覆盖脚本默认路径（llama/sd/comfy）。
 pub fn start_script(
@@ -97,6 +103,7 @@ pub fn start_script(
     paths: &LaunchPaths,
     port_override: Option<&str>,
 ) -> Result<String, String> {
+    let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     // 只在同一互斥组内清场：llama/strata 一组、ComfyUI/SD 一组，两组可各跑一个
     let _ = take_script_log_note();
     let group = kind_group(s.kind);
@@ -192,7 +199,7 @@ pub fn start_script(
     if s.kind == ScriptKind::Strata {
         if let Some(v) = read_meta(&s.path, "@vision") {
             let v = v.trim().to_string();
-            if !v.is_empty() && v != "auto" {
+            if matches!(v.as_str(), "on" | "off" | "gpu" | "cpu") {
                 if !extra_args.trim().is_empty() {
                     extra_args.push(' ');
                 }
@@ -200,10 +207,10 @@ pub fn start_script(
                 extra_args.push_str(&v);
             }
         }
-        // 固定 API Key：@api_key 非空时追加 --api-key <值>，否则让 strata 随机生成。
+        // 固定 API Key：@api_key 非空且合法时追加 --api-key <值>，否则让 strata 随机生成。
         if let Some(k) = read_meta(&s.path, "@api_key") {
             let k = k.trim().to_string();
-            if !k.is_empty() {
+            if !k.is_empty() && valid_api_key(&k) {
                 if !extra_args.trim().is_empty() {
                     extra_args.push(' ');
                 }
@@ -257,7 +264,11 @@ pub fn start_script(
                 launch_path.display()
             ));
         }
-        let mut cmd = crate::proc::hidden("cmd");
+        let mut cmd = if let Some(ref bash_exe) = bash {
+            crate::proc::hidden(bash_exe)
+        } else {
+            crate::proc::hidden("cmd")
+        };
         // 显式给 cmd 定工作目录：按引擎类型匹配各自目录，避免 Strata/SD 误用 llama.cpp 目录。
         let want_cwd = match s.kind {
             ScriptKind::Sd => if paths.comfy.is_empty() { None } else { Some(paths.comfy.clone()) },
@@ -281,8 +292,8 @@ pub fn start_script(
             "AI_OPEN_BROWSER",
             if paths.open_browser { "1" } else { "0" },
         );
-        if let Some(bash) = bash {
-            cmd.args(["/c"]).arg(&bash).arg(&launch_path);
+        if let Some(_bash) = bash {
+            cmd.arg(&launch_path);
             // .sh 脚本认 LLAMA / SD / WORK
             if !paths.llama.is_empty() {
                 cmd.env("LLAMA", &paths.llama);
@@ -536,6 +547,7 @@ pub fn start_llama_direct(
     model: &crate::model_store::LlamaModel,
     port_override: Option<&str>,
 ) -> String {
+    let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
     let server = std::path::Path::new(llama_bin_dir).join(exe);
 
@@ -853,6 +865,7 @@ pub fn start_strata_direct(
     m: &crate::model_store::LlamaModel,
     port_override: Option<&str>,
 ) -> String {
+    let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     if strata_bin.trim().is_empty() {
         return crate::i18n::t("Strata 引擎路径未知，请到设置页点「检测最新版」").to_string();
     }
@@ -927,7 +940,23 @@ pub fn start_strata_direct(
     }
 
     match cmd.spawn() {
-        Ok(child) => {
+        Ok(mut child) => {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            if let Ok(Some(st)) = child.try_wait() {
+                let tail = read_tail_lines(&log, 3);
+                let last = tail
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("没有任何输出")
+                    .trim()
+                    .to_string();
+                let code = match st.code() {
+                    Some(c) => crate::tf!("退出码 {}", c),
+                    None => "被中断".to_string(),
+                };
+                return crate::tf!("启动失败（{}）：{}", code, last);
+            }
             let pid = child.id();
             reap_in_background(child);
             let mkey = format!("m:{}", m.name);
@@ -1094,28 +1123,31 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
                 killed = true;
             }
         }
-        // 仅在脚本正文确实实现了 --stop 处理时才调用，避免把普通启动脚本（如自动生成的 ComfyUI .sh）重新拉起并阻塞
-        if s.read_content().contains("--stop") {
+        // 仅在脚本非注释正文确实实现了 --stop 处理时才调用，避免把普通启动脚本重新拉起并阻塞
+        let has_stop_handler = s.read_content().lines().any(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#') && t.contains("--stop")
+        });
+        if has_stop_handler {
             let _ = crate::proc::hidden("bash").arg(&s.path).arg("--stop").output();
         }
-        if !killed {
-            match s.kind {
-                ScriptKind::Strata => {
-                    let _ = crate::proc::hidden("pkill").args(["-f", "strata-host"]).output();
-                }
-                ScriptKind::Sd | ScriptKind::Diffusers => {
-                    let _ = crate::proc::hidden("pkill").args(["-f", "sd-server"]).output();
-                    let _ = crate::proc::hidden("pkill").args(["-f", "_saya-proxy.py"]).output();
-                    let _ = crate::proc::hidden("pkill").args(["-f", "serve_saya.py"]).output();
-                }
-                ScriptKind::Llama => {
-                    let _ = crate::proc::hidden("pkill")
-                        .args([
-                            "-f",
-                            &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", port),
-                        ])
-                        .output();
-                }
+        let port_ok = port.trim().parse::<u16>().is_ok_and(|n| n > 0);
+        if !killed && port_ok {
+            let p_str = port.trim();
+            if s.kind == ScriptKind::Llama {
+                let _ = crate::proc::hidden("pkill")
+                    .args([
+                        "-f",
+                        &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                    ])
+                    .output();
+            } else if matches!(s.kind, ScriptKind::Sd | ScriptKind::Diffusers) {
+                let _ = crate::proc::hidden("pkill")
+                    .args([
+                        "-f",
+                        &format!("main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                    ])
+                    .output();
             }
         }
         clear_port_override(&skey);

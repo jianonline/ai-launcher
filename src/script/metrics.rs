@@ -602,7 +602,10 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
         .set_write_timeout(Some(Duration::from_millis(800)))
         .ok()?;
 
-    let auth_hdr = match bearer.map(str::trim).filter(|k| !k.is_empty()) {
+    let auth_hdr = match bearer
+        .map(|k| k.trim().replace(['\r', '\n'], ""))
+        .filter(|k| !k.is_empty())
+    {
         Some(k) => format!("Authorization: Bearer {}\r\n", k),
         None => String::new(),
     };
@@ -1101,7 +1104,11 @@ fn strata_snapshot_with_key(cmd: &std::path::Path, port: &str, key: &str) -> Opt
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let start = text.find('{')?;
-    let v = serde_json::from_str::<serde_json::Value>(&text[start..]).ok()?;
+    let end = text.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let v = serde_json::from_str::<serde_json::Value>(&text[start..=end]).ok()?;
     let snap = &v["snapshot"];
     if snap.is_null() {
         return None;

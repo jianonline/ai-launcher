@@ -11,6 +11,11 @@ pub struct SystemStatus {
 
 impl SystemStatus {
     pub fn probe() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            return probe_windows_gpu();
+        }
+        #[cfg(not(target_os = "windows"))]
         Self {
             vram: read_vram(),
             temp: read_temp(),
@@ -323,59 +328,47 @@ pub fn all_processes() -> String {
 
 // ============ Windows：NVIDIA nvidia-smi ============
 #[cfg(target_os = "windows")]
-fn read_vram() -> String {
-    // nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits
+fn probe_windows_gpu() -> SystemStatus {
     let out = run_stdout(
         "nvidia-smi",
-        &["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+        &[
+            "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ],
     );
     let mut sum_used = 0.0_f64;
     let mut sum_total = 0.0_f64;
     let mut cards = 0usize;
+    let mut max_temp: Option<f64> = None;
+    let mut max_util: Option<f64> = None;
     for line in out.lines() {
         let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
         if parts.len() >= 2 {
             if let (Ok(used), Ok(total)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                // nvidia-smi 单位是 MiB
                 sum_used += used / 1024.0;
                 sum_total += total / 1024.0;
                 cards += 1;
             }
         }
+        if let Some(Ok(t)) = parts.get(2).map(|s| s.parse::<f64>()) {
+            max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
+        }
+        if let Some(Ok(u)) = parts.get(3).map(|s| s.parse::<f64>()) {
+            max_util = Some(max_util.map_or(u, |prev| prev.max(u)));
+        }
     }
-    if cards == 0 {
+    let vram = if cards == 0 {
         "?".to_string()
     } else if cards > 1 {
         format!("{:.1} / {:.1} GB ({}x)", sum_used, sum_total, cards)
     } else {
         format!("{:.1} / {:.1} GB", sum_used, sum_total)
+    };
+    SystemStatus {
+        vram,
+        temp: max_temp.map(|t| format!("{:.0}°C", t)).unwrap_or_else(|| "-".to_string()),
+        util: max_util.map(|u| format!("{:.0}%", u)).unwrap_or_else(|| "-".to_string()),
     }
-}
-
-#[cfg(target_os = "windows")]
-fn read_temp() -> String {
-    let out = run_stdout(
-        "nvidia-smi",
-        &["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"],
-    );
-    out.lines()
-        .filter_map(|l| l.trim().parse::<f64>().ok())
-        .reduce(f64::max)
-        .map(|t| format!("{:.0}°C", t))
-        .unwrap_or_else(|| "-".to_string())
-}
-
-#[cfg(target_os = "windows")]
-fn read_gpu_util() -> String {
-    let out = run_stdout(
-        "nvidia-smi",
-        &["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
-    );
-    out.lines()
-        .filter_map(|l| l.trim().parse::<f64>().ok())
-        .reduce(f64::max)
-        .map(|u| format!("{:.0}%", u))
-        .unwrap_or_else(|| "-".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -384,7 +377,7 @@ pub fn all_processes() -> String {
     // 而 tasklist 只有进程名，model_files 非空时永远匹配不上 → 状态永远「未运行」。
     // wmic 在 Win11 24H2 起已移除，改用 Get-CimInstance，并强制 UTF-8 输出避免中文路径变乱码。
     let ps = run_stdout(
-        "powershell",
+        &crate::proc::sys_tool("powershell"),
         &[
             "-NoProfile",
             "-NonInteractive",
@@ -489,7 +482,7 @@ foreach($r in $roots){ \
     } \
   } \
 }";
-    let out = run_stdout("powershell", &["-NoProfile", "-NonInteractive", "-Command", ps]);
+    let out = run_stdout(&crate::proc::sys_tool("powershell"), &["-NoProfile", "-NonInteractive", "-Command", ps]);
     for line in out.lines() {
         let v = line.trim().trim_matches('"').trim();
         if !v.is_empty() {
@@ -1593,7 +1586,7 @@ fn pick_version_line(text: &str) -> Option<String> {
 pub fn lan_ips() -> Vec<String> {
     #[cfg(target_os = "windows")]
     let raw = run_stdout(
-        "powershell",
+        &crate::proc::sys_tool("powershell"),
         &[
             "-NoProfile",
             "-Command",
@@ -1868,25 +1861,29 @@ pub fn detect_amd_hip_version() -> Option<String> {
 /// 根据本机显卡与驱动自动选择 llama.cpp 下载包后端：
 /// NVIDIA -> CUDA 13/12；AMD + HIP -> HIP(Radeon)；其他独显/A 卡无 HIP -> Vulkan；无独显 -> CPU。
 pub fn detect_llama_download_backend() -> LlamaDownloadBackend {
-    // 1. NVIDIA CUDA
-    let nv_head = run_stdout("nvidia-smi", &[]);
-    if !nv_head.trim().is_empty() {
-        let cuda = nv_head
+    // 1. NVIDIA CUDA（必须退出码为 0 且成功解析出 CUDA 版本行，防止错误信息误判为 CUDA 12）
+    let (nv_ok, nv_head) = {
+        let c = crate::proc::hidden("nvidia-smi");
+        run_cmd_timeout(c, std::time::Duration::from_secs(10), false)
+    };
+    if nv_ok {
+        if let Some(cuda_raw) = nv_head
             .split("CUDA UMD Version:")
             .nth(1)
             .or_else(|| nv_head.split("CUDA Version:").nth(1))
-            .map(|r| r.split('|').next().unwrap_or("").trim().to_string())
-            .unwrap_or_default();
-        let major = cuda
-            .split('.')
-            .next()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(12);
-        return if major >= 13 {
-            LlamaDownloadBackend::NvidiaCuda13
-        } else {
-            LlamaDownloadBackend::NvidiaCuda12
-        };
+        {
+            let cuda = cuda_raw.split('|').next().unwrap_or("").trim();
+            let major = cuda
+                .split('.')
+                .next()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(12);
+            return if major >= 13 {
+                LlamaDownloadBackend::NvidiaCuda13
+            } else {
+                LlamaDownloadBackend::NvidiaCuda12
+            };
+        }
     }
 
     // 2. AMD HIP / ROCm

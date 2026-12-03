@@ -154,8 +154,7 @@ impl App {
                 }
                 self.usage_view = None;
                 self.usage_at = None;
-                self.message = i18n::t("已清空用量统计").to_string();
-                self.message_err = false;
+                self.set_msg(i18n::t("已清空用量统计"), false);
             }
             ui.label(
                 egui::RichText::new(i18n::t("累计保存，重启启动器不丢；模型重启只累加新增部分"))
