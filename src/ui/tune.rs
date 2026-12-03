@@ -628,9 +628,11 @@ impl App {
                             entry.params = mp;
                         }
                         let _ = self.model_store.save();
+                        self.edit_key = None;
                         self.strata_model_edit_key = Some(format!("{}|{}|{}", m.name, new_ctx, new_par));
                         if save_clicked {
                             self.message = crate::tf!("已保存 {} 的 Strata 参数", m.name);
+                            self.message_err = false;
                         }
                     }
                 });
@@ -648,7 +650,19 @@ impl App {
                     );
                     ui.add_space(8.0);
 
-                    let mut mp = m.params.clone();
+                    // 复用 self.m_edit 作为跨帧缓冲：文本输入只在失焦/回车/点保存时落盘，并与「详情」页天然同步。
+                    let mkey = format!("m:{}", m.name);
+                    if self.edit_key.as_deref() != Some(mkey.as_str()) {
+                        self.edit_key = Some(mkey);
+                        self.edit_path = m.path.clone();
+                        self.edit_port = if m.port.is_empty() {
+                            script::model_default_port(m).to_string()
+                        } else {
+                            m.port.clone()
+                        };
+                        self.edit_note = m.note.clone();
+                        self.m_edit = m.params.clone();
+                    }
                     let mut dirty = false;
 
                     egui::Grid::new("llama_model_tune_grid")
@@ -663,8 +677,8 @@ impl App {
                                     ("on", i18n::t("开启")),
                                     ("off", i18n::t("关闭")),
                                 ] {
-                                    if theme::pill(ui, l, mp.fa.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        mp.fa = v.to_string();
+                                    if theme::pill(ui, l, self.m_edit.fa.trim().eq_ignore_ascii_case(v)).clicked() {
+                                        self.m_edit.fa = v.to_string();
                                         dirty = true;
                                     }
                                 }
@@ -679,8 +693,8 @@ impl App {
                                     ("q8_0", "q8_0"),
                                     ("q4_0", "q4_0"),
                                 ] {
-                                    if theme::pill(ui, l, mp.kv.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        mp.kv = v.to_string();
+                                    if theme::pill(ui, l, self.m_edit.kv.trim().eq_ignore_ascii_case(v)).clicked() {
+                                        self.m_edit.kv = v.to_string();
                                         dirty = true;
                                     }
                                 }
@@ -688,28 +702,24 @@ impl App {
                             ui.end_row();
 
                             ui.label(i18n::t("物理批大小 (-ub)"));
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut mp.ubatch)
-                                        .desired_width(110.0)
-                                        .hint_text(i18n::t("如 512 / 1024")),
-                                )
-                                .changed()
-                            {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.ubatch)
+                                    .desired_width(110.0)
+                                    .hint_text(i18n::t("如 512 / 1024")),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                 dirty = true;
                             }
                             ui.end_row();
 
                             ui.label(i18n::t("MoE CPU 卸载 (--n-cpu-moe)"));
                             ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut mp.n_cpu_moe)
-                                            .desired_width(90.0)
-                                            .hint_text(i18n::t("留空=不卸载")),
-                                    )
-                                    .changed()
-                                {
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.n_cpu_moe)
+                                        .desired_width(90.0)
+                                        .hint_text(i18n::t("留空=不卸载")),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
                                 }
                                 ui.label(egui::RichText::new(i18n::t("大 MoE 模型显存不足时填卸载层数")).weak().size(11.0));
@@ -723,8 +733,8 @@ impl App {
                                     ("on", i18n::t("开启")),
                                     ("off", i18n::t("关闭")),
                                 ] {
-                                    if theme::pill(ui, l, mp.fit.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        mp.fit = v.to_string();
+                                    if theme::pill(ui, l, self.m_edit.fit.trim().eq_ignore_ascii_case(v)).clicked() {
+                                        self.m_edit.fit = v.to_string();
                                         dirty = true;
                                     }
                                 }
@@ -738,8 +748,8 @@ impl App {
                                     ("on", i18n::t("开启")),
                                     ("off", i18n::t("关闭")),
                                 ] {
-                                    if theme::pill(ui, l, mp.reasoning.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        mp.reasoning = v.to_string();
+                                    if theme::pill(ui, l, self.m_edit.reasoning.trim().eq_ignore_ascii_case(v)).clicked() {
+                                        self.m_edit.reasoning = v.to_string();
                                         dirty = true;
                                     }
                                 }
@@ -748,14 +758,12 @@ impl App {
 
                             ui.label(i18n::t("Prompt 缓存 (--cache-ram)"));
                             ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut mp.cache_ram)
-                                            .desired_width(90.0)
-                                            .hint_text("8192"),
-                                    )
-                                    .changed()
-                                {
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.cache_ram)
+                                        .desired_width(90.0)
+                                        .hint_text("8192"),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
                                 }
                                 ui.label(egui::RichText::new(i18n::t("MiB；0=关闭，-1=不限")).weak().size(11.0));
@@ -771,8 +779,8 @@ impl App {
                                     ("row", "row"),
                                     ("tensor", "tensor"),
                                 ] {
-                                    if theme::pill(ui, l, mp.split_mode.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        mp.split_mode = v.to_string();
+                                    if theme::pill(ui, l, self.m_edit.split_mode.trim().eq_ignore_ascii_case(v)).clicked() {
+                                        self.m_edit.split_mode = v.to_string();
                                         dirty = true;
                                     }
                                 }
@@ -780,28 +788,24 @@ impl App {
                             ui.end_row();
 
                             ui.label(i18n::t("主卡 (--main-gpu)"));
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut mp.main_gpu)
-                                        .desired_width(90.0)
-                                        .hint_text("0"),
-                                )
-                                .changed()
-                            {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.main_gpu)
+                                    .desired_width(90.0)
+                                    .hint_text("0"),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                 dirty = true;
                             }
                             ui.end_row();
 
                             ui.label("API Key (--api-key)");
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut mp.api_key)
-                                        .password(true)
-                                        .desired_width(220.0)
-                                        .hint_text(i18n::t("留空=不鉴权")),
-                                )
-                                .changed()
-                            {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.api_key)
+                                    .password(true)
+                                    .desired_width(220.0)
+                                    .hint_text(i18n::t("留空=不鉴权")),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                 dirty = true;
                             }
                             ui.end_row();
@@ -809,16 +813,16 @@ impl App {
 
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.checkbox(&mut mp.jinja, "--jinja").changed() {
+                        if ui.checkbox(&mut self.m_edit.jinja, "--jinja").changed() {
                             dirty = true;
                         }
-                        if ui.checkbox(&mut mp.no_mmap, "--no-mmap").changed() {
+                        if ui.checkbox(&mut self.m_edit.no_mmap, "--no-mmap").changed() {
                             dirty = true;
                         }
-                        if ui.checkbox(&mut mp.mlock, "--mlock").changed() {
+                        if ui.checkbox(&mut self.m_edit.mlock, "--mlock").changed() {
                             dirty = true;
                         }
-                        if ui.checkbox(&mut mp.no_warmup, "--no-warmup").changed() {
+                        if ui.checkbox(&mut self.m_edit.no_warmup, "--no-warmup").changed() {
                             dirty = true;
                         }
                     });
@@ -856,13 +860,21 @@ impl App {
                     });
 
                     if save_clicked || dirty {
-                        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
-                            entry.params = mp;
-                        }
-                        let _ = self.model_store.save();
-                        if save_clicked {
-                            self.message = crate::tf!("已保存 {} 的 llama.cpp 参数", m.name);
-                            self.message_err = false;
+                        let trimmed_key = self.m_edit.api_key.trim().to_string();
+                        if !script::valid_api_key(&trimmed_key) {
+                            self.m_edit.api_key = m.params.api_key.clone();
+                            self.message = i18n::t("API Key 不能包含空格、引号或特殊符号").to_string();
+                            self.message_err = true;
+                        } else {
+                            self.m_edit.api_key = trimmed_key;
+                            if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                                entry.params = self.m_edit.clone();
+                            }
+                            let _ = self.model_store.save();
+                            if save_clicked {
+                                self.message = crate::tf!("已保存 {} 的 llama.cpp 参数", m.name);
+                                self.message_err = false;
+                            }
                         }
                     }
                 });
@@ -1620,18 +1632,25 @@ impl App {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui.button(i18n::t("保存并应用")).clicked() {
-                let content = s.read_content();
-                let new_content = script::apply_tune(&content, params);
-                match s.write_content(&new_content) {
-                    Ok(_) => {
-                        self.message = crate::tf!("已保存 {} 号参数，下次启动生效", s.num);
-                        self.message_err = false;
-                        // 重置调参缓存
-                        self.tune_num = None;
-                    }
-                    Err(e) => {
-                        self.message = crate::tf!("保存失败：{}", e);
-                        self.message_err = true;
+                let trimmed_key = params.api_key.trim().to_string();
+                if !script::valid_api_key(&trimmed_key) {
+                    self.message = i18n::t("API Key 不能包含空格、引号或特殊符号").to_string();
+                    self.message_err = true;
+                } else {
+                    params.api_key = trimmed_key;
+                    let content = s.read_content();
+                    let new_content = script::apply_tune(&content, params);
+                    match s.write_content(&new_content) {
+                        Ok(_) => {
+                            self.message = crate::tf!("已保存 {} 号参数，下次启动生效", s.num);
+                            self.message_err = false;
+                            // 重置调参缓存
+                            self.tune_num = None;
+                        }
+                        Err(e) => {
+                            self.message = crate::tf!("保存失败：{}", e);
+                            self.message_err = true;
+                        }
                     }
                 }
             }

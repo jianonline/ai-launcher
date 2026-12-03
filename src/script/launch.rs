@@ -471,6 +471,10 @@ pub fn start_script(
                 .filter(|p| !p.is_empty())
                 .unwrap_or(s.port.as_str());
             set_port_override(&script_key(s), want);
+            if s.kind == ScriptKind::Llama {
+                let key = TuneParams::from_content(&s.read_content()).api_key;
+                metrics::set_port_api_key(want, &key);
+            }
             // 记下这个脚本自己起的 cmd/setsid pid：以后靠它认领端口，并在 Linux 后台回收防止僵尸进程。
             let pid = child.id();
             reap_in_background(child);
@@ -625,6 +629,7 @@ pub fn start_llama_direct(
         args.push("--api-key".into());
         args.push(p.api_key.trim().to_string());
     }
+    metrics::set_port_api_key(&port, &p.api_key);
     if p.jinja {
         args.push("--jinja".into());
     }

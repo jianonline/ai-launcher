@@ -169,7 +169,35 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
     (out, replaced)
 }
 
-/// 把参数片段追加到第一个非注释 `llama-server` 命令行（保留行尾续行符 `^` / `\` 与输出重定向）。
+/// 校验 API Key 是否安全（禁止空格、引号与 shell 元字符，防止破坏脚本命令行）。
+pub fn valid_api_key(s: &str) -> bool {
+    !s.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '$' | '`' | '%'
+            )
+    })
+}
+
+/// 判断一行是否是批处理/Shell 的变量赋值行（如 `set "BIN=...llama-server.exe"` 或 `BIN=/.../llama-server`）。
+fn is_var_assign_line(line: &str) -> bool {
+    let t = line.trim_start();
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("set ") || low.starts_with("set\t") || low.starts_with("export ") || low.starts_with("export\t") {
+        return true;
+    }
+    if let Some(first_tok) = t.split_whitespace().next() {
+        if let Some((lhs, _)) = first_tok.split_once('=') {
+            if !lhs.is_empty() && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 把参数片段追加到第一个非注释、非变量赋值的 `llama-server` 命令行（保留行尾续行符 `^` / `\` 与输出重定向）。
 fn insert_llama_flag(content: &str, snippet: &str) -> String {
     let crlf = content.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
@@ -178,7 +206,11 @@ fn insert_llama_flag(content: &str, snippet: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
-        if !inserted && !is_script_comment(line) && line.to_ascii_lowercase().contains("llama-server") {
+        if !inserted
+            && !is_script_comment(line)
+            && !is_var_assign_line(line)
+            && line.to_ascii_lowercase().contains("llama-server")
+        {
             let trimmed = line.trim_end();
             let new_line = if let Some(body) = trimmed.strip_suffix('^') {
                 format!("{} {} ^", body.trim_end(), snippet)
@@ -207,28 +239,34 @@ fn insert_llama_flag(content: &str, snippet: &str) -> String {
 pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     let mut out = content.to_string();
 
-    let specs: &[(&[&str], &str)] = &[
-        (&["--ctx-size", "-c"], &p.ctx),
-        (&["-ctk", "--cache-type-k"], &p.kv),
-        (&["-ctv", "--cache-type-v"], &p.kv),
-        (&["-fa", "--flash-attn"], &p.fa),
-        (&["-ngl", "--gpu-layers"], &p.ngl),
-        (&["-t", "--threads"], &p.threads),
-        (&["-b", "--batch-size"], &p.batch),
-        (&["-ub", "--ubatch-size"], &p.ubatch),
-        (&["-np", "--parallel"], &p.parallel),
-        (&["--n-cpu-moe"], &p.n_cpu_moe),
-        (&["--fit", "-fit"], &p.fit),
-        (&["--cache-ram", "-cram"], &p.cache_ram),
-        (&["--split-mode", "-sm"], &p.split_mode),
-        (&["--main-gpu", "-mg"], &p.main_gpu),
-        (&["--api-key"], &p.api_key),
-        (&["--reasoning", "-rea"], &p.think),
+    // 带「引擎默认」选项的开关：留空时主动移除脚本里已有旧参数；文本框字段留空则保留脚本原值。
+    let specs: &[(&[&str], &str, bool)] = &[
+        (&["--ctx-size", "-c"], &p.ctx, false),
+        (&["-ctk", "--cache-type-k"], &p.kv, false),
+        (&["-ctv", "--cache-type-v"], &p.kv, false),
+        (&["-fa", "--flash-attn"], &p.fa, true),
+        (&["-ngl", "--gpu-layers"], &p.ngl, false),
+        (&["-t", "--threads"], &p.threads, false),
+        (&["-b", "--batch-size"], &p.batch, false),
+        (&["-ub", "--ubatch-size"], &p.ubatch, false),
+        (&["-np", "--parallel"], &p.parallel, false),
+        (&["--n-cpu-moe"], &p.n_cpu_moe, false),
+        (&["--fit", "-fit"], &p.fit, true),
+        (&["--cache-ram", "-cram"], &p.cache_ram, false),
+        (&["--split-mode", "-sm"], &p.split_mode, false),
+        (&["--main-gpu", "-mg"], &p.main_gpu, false),
+        (&["--api-key"], &p.api_key, false),
+        (&["--reasoning", "-rea"], &p.think, true),
     ];
 
-    for (aliases, val) in specs {
+    for (aliases, val, remove_when_empty) in specs {
         let v = val.trim();
         if v.is_empty() {
+            if *remove_when_empty {
+                for flag in *aliases {
+                    out = remove_kv_flag_non_comment(&out, flag);
+                }
+            }
             continue;
         }
         let (next, hit) = replace_flag_non_comment(&out, aliases, v);

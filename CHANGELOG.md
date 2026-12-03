@@ -5,6 +5,26 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.78] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 llama.cpp 脚本调参页切回「引擎默认」无法删除旧参数**：`apply_tune()` 对 `-fa`、`--fit`、`--reasoning` 三个药丸开关在置空时主动调用 `remove_kv_flag_non_comment()` 移除脚本中的旧参数，不再静默跳过。
+- **修复模型库「调参」页与「详情」页缓存互相覆盖**：模型库 llama.cpp 调参页改用 `self.m_edit` 跨帧缓冲（失焦/回车/点保存时落盘，消除逐字写盘），并与详情页天然同步；Strata 调参页保存后亦重置 `self.edit_key`，彻底杜绝切页保存时旧缓存回写。
+- **加固 `llama.cpp` `--api-key` 校验与监控鉴权**：新增 `valid_api_key()` 在模型库与脚本调参页统一拦截空格及 shell 元字符；启动 llama.cpp 时自动登记端口 API Key，`/metrics` 与 `/props` 探活自动携带 `Authorization: Bearer <key>` 请求头，启用鉴权后速度与用量统计正常工作。
+- **修复 `insert_llama_flag()` 误插到变量赋值行**：跳过 `set ...`、`export ...` 及 `VAR=...` 变量定义行，仅向实际执行 `llama-server` 的命令行追加新参数。
+
+### English
+
+#### Fixed
+- **Fixed llama.cpp script Tune "Engine default" not removing old flags**: `apply_tune()` now removes existing `-fa`, `--fit`, and `--reasoning` flags from the script when reset to empty instead of skipping them.
+- **Fixed Model Library Tune vs. Detail cache overwrites**: Shared `self.m_edit` as the cross-frame buffer in the llama.cpp Model Tune tab (persisting on blur/Enter/Save instead of every keystroke) and invalidated `self.edit_key` after Strata Tune saves so switching tabs never overwrites edits with stale values.
+- **Hardened `llama.cpp` `--api-key` validation & metrics auth**: Added `valid_api_key()` validation against whitespace/shell metacharacters in both Model Tune and Script Tune; registered port API keys on launch so `/metrics` and `/props` automatically send `Authorization: Bearer <key>` headers.
+- **Prevented `insert_llama_flag()` from appending to variable assignments**: Skipped `set ...`, `export ...`, and `VAR=...` lines so new flags are only appended to the actual `llama-server` invocation line.
+
+---
+
 ## [v1.0.77] - 2026-12-03
 
 ### 简体中文

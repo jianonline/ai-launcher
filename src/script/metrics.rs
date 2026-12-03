@@ -509,9 +509,41 @@ pub fn fetch_llama_runtime_stats(port: &str) -> Option<RuntimeStats> {
     }
 }
 
+/// 按端口登记 llama.cpp 的 Bearer API Key（启用 `--api-key` 时供 `/metrics` 与 `/props` 自动鉴权）。
+static PORT_API_KEYS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+pub(super) fn set_port_api_key(port: &str, key: &str) {
+    let p = port.trim();
+    if p.is_empty() {
+        return;
+    }
+    let map = PORT_API_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        let k = key.trim();
+        if k.is_empty() {
+            g.remove(p);
+        } else {
+            g.insert(p.to_string(), k.to_string());
+        }
+    }
+}
+
+fn port_api_key(port: &str) -> Option<String> {
+    PORT_API_KEYS
+        .get()?
+        .lock()
+        .ok()?
+        .get(port.trim())
+        .cloned()
+}
+
 /// 对本机端口发一个极简 HTTP GET，只返回 200 响应体；连不上/非 200 一律 None。
+/// 若该端口登记了 API Key，自动附带 `Authorization: Bearer <key>`。
 fn http_get(port: &str, path: &str) -> Option<String> {
-    http_get_auth(port, path, None)
+    let key = port_api_key(port);
+    http_get_auth(port, path, key.as_deref())
 }
 
 /// 带可选 `Authorization: Bearer <token>` 头的极简 HTTP GET。
