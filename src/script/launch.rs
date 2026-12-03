@@ -546,16 +546,16 @@ pub fn start_llama_direct(
     llama_bin_dir: &str,
     model: &crate::model_store::LlamaModel,
     port_override: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
     let server = std::path::Path::new(llama_bin_dir).join(exe);
 
     if !server.exists() {
-        return crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display());
+        return Err(crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display()));
     }
     if !std::path::Path::new(&model.path).exists() {
-        return crate::tf!("模型文件不存在：{}", model.path);
+        return Err(crate::tf!("模型文件不存在：{}", model.path));
     }
 
     // 拼参数
@@ -673,11 +673,11 @@ pub fn start_llama_direct(
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if port_listening_fresh(&port) {
-        return crate::tf!(
+        return Err(crate::tf!(
             "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
             port,
             port_owner(&port)
-        );
+        ));
     }
 
     #[cfg(target_os = "windows")]
@@ -735,7 +735,7 @@ pub fn start_llama_direct(
                     Some(c) => crate::tf!("退出码 {}", c),
                     None => "被中断".to_string(),
                 };
-                return crate::tf!("启动失败（{}）：{}", code, last);
+                return Err(crate::tf!("启动失败（{}）：{}", code, last));
             }
             let pid = child.id();
             reap_in_background(child);
@@ -743,9 +743,9 @@ pub fn start_llama_direct(
             record_launch_pid(&mkey, pid);
             mark_launch(&mkey);
             set_port_override(&mkey, &port);
-            crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port)
+            Ok(crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port))
         }
-        Err(e) => crate::tf!("启动失败：{}", e),
+        Err(e) => Err(crate::tf!("启动失败：{}", e)),
     }
 }
 
@@ -864,16 +864,16 @@ pub fn start_strata_direct(
     strata_bin: &str,
     m: &crate::model_store::LlamaModel,
     port_override: Option<&str>,
-) -> String {
+) -> Result<String, String> {
     let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     if strata_bin.trim().is_empty() {
-        return crate::i18n::t("Strata 引擎路径未知，请到设置页点「检测最新版」").to_string();
+        return Err(crate::i18n::t("Strata 引擎路径未知，请到设置页点「检测最新版」").to_string());
     }
     if !std::path::Path::new(strata_bin).exists() {
-        return crate::tf!("找不到 Strata 可执行文件：{}", strata_bin);
+        return Err(crate::tf!("找不到 Strata 可执行文件：{}", strata_bin));
     }
     if !std::path::Path::new(&m.path).exists() {
-        return crate::tf!("模型文件不存在：{}", m.path);
+        return Err(crate::tf!("模型文件不存在：{}", m.path));
     }
 
     let port = port_override
@@ -892,11 +892,11 @@ pub fn start_strata_direct(
     kill_owned_model_pids();
     std::thread::sleep(std::time::Duration::from_millis(300));
     if port_listening_fresh(&port) {
-        return crate::tf!(
+        return Err(crate::tf!(
             "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
             port,
             port_owner(&port)
-        );
+        ));
     }
 
     let log = model_log_path(m);
@@ -955,7 +955,7 @@ pub fn start_strata_direct(
                     Some(c) => crate::tf!("退出码 {}", c),
                     None => "被中断".to_string(),
                 };
-                return crate::tf!("启动失败（{}）：{}", code, last);
+                return Err(crate::tf!("启动失败（{}）：{}", code, last));
             }
             let pid = child.id();
             reap_in_background(child);
@@ -969,16 +969,16 @@ pub fn start_strata_direct(
             } else {
                 ""
             };
-            crate::tf!(
+            Ok(crate::tf!(
                 "已用 Strata 启动 {}（端口 {}{}，PID {}），接口 {}；Strata 加载要两三分钟",
                 m.name,
                 port,
                 lan_note,
                 pid,
                 url
-            )
+            ))
         }
-        Err(e) => crate::tf!("启动失败：{}", e),
+        Err(e) => Err(crate::tf!("启动失败：{}", e)),
     }
 }
 

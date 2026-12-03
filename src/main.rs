@@ -166,6 +166,8 @@ struct App {
     frame_ms: f32,
     /// 字体是否已预热（第一帧才做，App::new 时 egui 还没初始化字体系统）
     fonts_warmed: bool,
+    /// 启动首帧是否已派发后台进程/GPU/IP 探测（避免 App::new 同步跑 PowerShell 拖慢冷启动）
+    startup_probed: bool,
     /// 脚本里引用了不存在的引擎路径（引擎搬家后体检用）
     path_issues: Vec<script::PathIssue>,
     selected: Option<SelectedItem>,
@@ -409,7 +411,7 @@ impl App {
             }
         }
         script::set_lan_share(cfg0.lan_share);
-        let status = SystemStatus::probe();
+        let status = SystemStatus::default();
         // 如果上次退出前 engine-job.json 已经 done，启动时视为已处理，避免覆盖用户后来手动改过的路径
         let engine_job = engine::read_job();
         let engine_applied = engine_job.done;
@@ -426,6 +428,7 @@ impl App {
             saya_logo,
             frame_ms: 0.0,
             fonts_warmed: false,
+            startup_probed: false,
             path_issues: Vec::new(),
             selected: None,
             filter: Filter::All,
@@ -502,7 +505,7 @@ impl App {
             bench_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bench_handle: None,
             config: cfg0,
-            lan_ips: system::lan_ips(),
+            lan_ips: Vec::new(),
             model_store: ModelStore::load(),
             tune_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tune_result_handle: None,
@@ -513,8 +516,8 @@ impl App {
             strata_archs_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             status_cache: std::sync::Arc::new(std::sync::Mutex::new(status.clone())),
             status_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            // 首次同步探测一次，避免第一帧全部显示「未运行」
-            procs: std::sync::Arc::new(std::sync::Mutex::new(system::all_processes())),
+            // 启动首帧在后台异步探测，避免建窗前同步跑 PowerShell 拖慢冷启动
+            procs: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
             procs_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             probe_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             launching: std::collections::HashSet::new(),
@@ -1306,7 +1309,7 @@ impl App {
             if !stopped_keys.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(600));
             }
-            let msg = if eng == "strata" {
+            let res = if eng == "strata" {
                 // 首次直启 Strata 时可能还没打开过设置/调参页，后台按需探测一次并回填缓存
                 if sb.is_empty() {
                     let info = system::StrataInfo::probe_with_hint(strata_hint.as_deref());
@@ -1319,16 +1322,8 @@ impl App {
             } else {
                 script::start_llama_direct(&llama_dir, &m, lan_port.as_deref())
             };
-            let failed = msg.contains("失败")
-                || msg.contains("不存在")
-                || msg.contains("已被占用")
-                || msg.contains("找不到")
-                || msg.contains("未安装")
-                || msg.contains("未知")
-                || msg.contains("Failed")
-                || msg.contains("Unknown")
-                || msg.contains("not found")
-                || msg.contains("in use");
+            let failed = res.is_err();
+            let msg = res.unwrap_or_else(|e| e);
             if let Ok(mut g) = slot.lock() {
                 *g = Some(BgActionResult::Message {
                     stopped: stopped_keys,

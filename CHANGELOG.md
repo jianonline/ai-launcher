@@ -5,6 +5,26 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.90] - 2026-12-03
+
+### 简体中文
+
+#### 改进 (Changed)
+- **消除冷启动主线程同步子进程阻塞**：将 `App::new` 中的 `SystemStatus::probe()`、`system::lan_ips()` 与 `system::all_processes()` 移至首帧后台异步探测，Windows 下不再在建窗前串行等待多次 PowerShell 与 `nvidia-smi` 冷启动。
+- **消除「用量」页空闲探活与重绘空转**：`usage_tab()` 仅在目标端口实际处于监听状态时才触发后台 `/metrics` 探活与 1 秒定时重绘；模型未运行时直接静默显示「模型未运行，暂无实时用量」。
+- **模型库直启改为结构化 `Result` 判成败**：`start_llama_direct()` 与 `start_strata_direct()` 改为返回 `Result<String, String>`，`spawn_model_start()` 不再依赖脆弱的中英文错误子串匹配。
+- **统一设置页数据目录打开逻辑**：数据目录「打开」按钮改走 `script::open_folder()` 并统一展示成功/失败提示。
+
+### English
+
+#### Changed
+- **Eliminated cold-start UI-thread subprocess probes**: Deferred initial `SystemStatus::probe()`, `system::lan_ips()`, and `system::all_processes()` from `App::new` to first-frame background threads so the window opens immediately on Windows without waiting for PowerShell and `nvidia-smi`.
+- **Stopped idle polling & repaint loops in Usage tab**: `usage_tab()` now triggers background `/metrics` probes and 1s repaints only while the target port is actually listening; stopped models immediately display the idle notice with zero wasted probes.
+- **Switched Model Library direct launch to structured `Result`**: Updated `start_llama_direct()` and `start_strata_direct()` to return `Result<String, String>`, removing fragile localized substring error detection in `spawn_model_start()`.
+- **Unified Settings data-directory open button**: Routed the Settings data-directory "Open" button through `script::open_folder()` with consistent toast feedback.
+
+---
+
 ## [v1.0.89] - 2026-12-03
 
 ### 简体中文

@@ -126,9 +126,12 @@ impl App {
             Some(UsageStrata::ModelPreset { cache_id, .. }) => format!("strata:{}:{}", port, cache_id),
             None => port.to_string(),
         };
-        self.spawn_usage_probe(ui.ctx(), port, strata_target);
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(1000));
+        let listening = !port.is_empty() && script::port_listening(port);
+        if listening {
+            self.spawn_usage_probe(ui.ctx(), port, strata_target);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(1000));
+        }
         if self
             .usage_dirty
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -137,9 +140,13 @@ impl App {
                 self.usage_view = g.clone();
             }
         }
-        let (loaded, u) = match self.usage_view.as_ref() {
-            Some((k, val)) if k == &cache_key => (true, val.clone()),
-            _ => (false, None),
+        let (loaded, u) = if !listening {
+            (true, None)
+        } else {
+            match self.usage_view.as_ref() {
+                Some((k, val)) if k == &cache_key => (true, val.clone()),
+                _ => (false, None),
+            }
         };
 
         ui.add_space(8.0);

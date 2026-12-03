@@ -53,6 +53,20 @@ impl eframe::App for App {
             }
             warm_up_fonts(ctx, &names);
         }
+        if !self.startup_probed {
+            self.startup_probed = true;
+            self.spawn_proc_probe(ctx);
+            self.spawn_status_probe(ctx);
+            let results = self.bg_ui_results.clone();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let ips = system::lan_ips();
+                if let Ok(mut g) = results.lock() {
+                    g.push(BgUiResult::LanIps(ips));
+                }
+                ctx2.request_repaint();
+            });
+        }
         // egui 是按需重绘的：没有输入事件就不会调用 update 一次，
         // 按距离下次 3 秒刷新的剩余时间排期唤醒，避免空转重绘。
         ctx.request_repaint_after(

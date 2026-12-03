@@ -261,13 +261,9 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(data_dir.display().to_string()).weak().size(12.0));
             if ui.small_button(i18n::t("打开")).clicked() {
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = crate::proc::hidden("explorer").arg(&data_dir).spawn();
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let _ = crate::proc::hidden("xdg-open").arg(&data_dir).spawn();
+                match script::open_folder(&data_dir.display().to_string()) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
                 }
             }
         });
