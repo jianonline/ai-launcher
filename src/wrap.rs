@@ -483,11 +483,11 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
         if poly {
             if r.st_start.is_match(line) {
                 say("⏳ 正在启动 strata 引擎……");
-                continue;
+                return;
             }
             if r.st_weights.is_match(line) {
                 say("⏳ 正在读取模型权重……");
-                continue;
+                return;
             }
             if let Some(c) = r.st_tensors.captures(line) {
                 say(&format!(
@@ -495,49 +495,49 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                     &c[1],
                     &c[2]
                 ));
-                continue;
+                return;
             }
             if let Some(c) = r.st_experts.captures(line) {
                 let names = &c[1];
                 let shown: String = names.chars().take(110).collect();
                 say(&format!("✅ 专家已载入：{}", shown));
-                continue;
+                return;
             }
             if r.st_cachef.is_match(line) {
                 say("⏳ 正在填装显存里的专家缓存……");
-                continue;
+                return;
             }
             if r.st_almost.is_match(line) {
                 say("⏳ 快好了……");
-                continue;
+                return;
             }
             if let Some(c) = r.st_hybrid.captures(line) {
                 say(&format!(
                     "   显存里放着每层 {}/{} 个专家（{} GiB），其余在内存",
                     &c[1], &c[2], &c[3]
                 ));
-                continue;
+                return;
             }
             if let Some(c) = r.st_ctx.captures(line) {
                 say(&format!(
                     "   上下文 {} tokens，显存还空 {} GiB",
                     &c[1], &c[2]
                 ));
-                continue;
+                return;
             }
             if let Some(c) = r.st_warm.captures(line) {
                 say(&format!("✅ 热身完成（{} 秒）", &c[1]));
-                continue;
+                return;
             }
             if let Some(c) = r.st_model.captures(line) {
                 say(&format!("ℹ 已切换到模型 {}（上下文 {}）", &c[1], &c[2]));
-                continue;
+                return;
             }
             if let Some(c) = r.st_ready.captures(line) {
                 state.lock().unwrap_or_else(|e| e.into_inner()).ready = true;
                 say(&format!("✅ 服务就绪：{}", &c[1]));
                 say("   （首次提问要预填，会慢一些；之后有缓存会快很多）");
-                continue;
+                return;
             }
             if let Some(c) = r.st_req.captures(line) {
                 let n = {
@@ -575,14 +575,14 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                         ));
                     }
                 }
-                continue;
+                return;
             }
             if let Some(c) = r.st_idle.captures(line) {
                 say(&format!(
                     "⏳ 引擎还在算（已经 {} 秒没有新日志，不是死机）",
                     &c[1]
                 ));
-                continue;
+                return;
             }
             let lower = line.to_lowercase();
             if lower.contains("[strata]")
@@ -591,26 +591,26 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                     .any(|k| lower.contains(k))
             {
                 say(&format!("❌ {}", line.trim()));
-                continue;
+                return;
             }
             let _ = write_stdout_line(&format!("        {}", clip(line, 160)));
-            continue;
+            return;
         }
 
         // ===================== llama.cpp =====================
         if r.loading.is_match(line) {
             say("⏳ 正在加载模型……（几十秒，别急）");
-            continue;
+            return;
         }
         if r.loaded.is_match(line) {
             say("✅ 模型已加载进显存");
-            continue;
+            return;
         }
         if r.listen.is_match(line) {
             state.lock().unwrap_or_else(|e| e.into_inner()).ready = true;
             say("✅ 服务就绪，可以开始提问了");
             say("   （首次提问还要预填上下文，会比后面几次慢）");
-            continue;
+            return;
         }
 
         if let Some(c) = r.task_new.captures(line) {
@@ -623,7 +623,7 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                 s.t0 = Instant::now();
             }
             say(&format!("📥 收到请求 #{}，正在预填提示词……", task));
-            continue;
+            return;
         }
 
         if let Some(c) = r.prompt_ok.captures(line) {
@@ -633,7 +633,7 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                 "📊 本次输入 {} token，预填速度 {}",
                 n as i64, speed
             ));
-            continue;
+            return;
         }
 
         // prompt eval 那行已经被上面吃掉，能走到这里的才是输出阶段
@@ -642,7 +642,7 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                 let n: f64 = c[2].parse().unwrap_or(0.0);
                 let speed = tps(&c[4]);
                 say(&format!("📤 输出完成：{} token，速度 {}", n as i64, speed));
-                continue;
+                return;
             }
         }
 
@@ -677,7 +677,7 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                 }
                 None => {}
             }
-            continue;
+            return;
         }
 
         if let Some(c) = r.release.captures(line) {
@@ -687,13 +687,13 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                 &c[2], n
             ));
             state.lock().unwrap_or_else(|e| e.into_inner()).task = None;
-            continue;
+            return;
         }
 
         if let Some(c) = r.cancel.captures(line) {
             say(&format!("⚠ 请求 #{} 被中断（点了停止，或者超时）", &c[1]));
             state.lock().unwrap_or_else(|e| e.into_inner()).task = None;
-            continue;
+            return;
         }
 
         if let Some(c) = r.draft.captures(line) {
@@ -704,27 +704,26 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
                 &c[2],
                 &c[3]
             ));
-            continue;
+            return;
         }
 
         if r.err.is_match(line) {
             say(&format!("❌ {}", line.trim()));
-            continue;
+            return;
         }
         if r.ctxwarn.is_match(line) {
             let shown: String = line.trim().chars().take(120).collect();
             say(&format!("⚠ 上下文可能不够：{}", shown));
-            continue;
+            return;
         }
         if line.contains("print_timing")
             || line.starts_with("[spec]")
             || line.starts_with("slot print")
         {
-            continue;
+            return;
         }
 
         let _ = write_stdout_line(&format!("        {}", clip(line, 160)));
-    }
 }
 
 /// 按字符截断（不能按字节切，否则中文会切出半个字）。

@@ -653,7 +653,13 @@ pub fn start_llama_direct(
 
     // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程
     kill_owned_model_pids();
-    // 跨平台统一实时检查端口冲突（不走 1.2s 异步缓存，避免切模型误报占用）
+    // 跨平台统一实时检查端口冲突（杀掉旧进程后短暂等待端口释放，避免切换模型误报占用）
+    for _ in 0..5 {
+        if !port_listening_fresh(&port) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     if port_listening_fresh(&port) {
         return crate::tf!(
             "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",

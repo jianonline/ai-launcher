@@ -485,10 +485,10 @@ fn cmd_port(cmd: &str) -> Option<String> {
 pub fn port_owned_by_kind(port: &str, kind: ScriptKind, procs: &str) -> bool {
     // 直接查后台缓存的端口→PID 映射与进程快照，绝不在 UI 主线程同步 spawn netstat/tasklist。
     let Some(pid) = listening_port_pids().get(port.trim()).copied() else {
-        return true;
+        return false;
     };
     if pid == 0 {
-        return true;
+        return false;
     }
     let Some(line) = procs.lines().find(|l| {
         l.split('|')
@@ -892,13 +892,22 @@ pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> boo
     if !port_listening(&port) {
         return false;
     }
-    // 端口在监听也可能是别的程序占着（比如 ComfyUI 也占 8081），再看模型文件名确认一下
     let name = std::path::Path::new(&model.path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
     if name.is_empty() || procs.is_empty() {
         return true;
+    }
+    if let Some(pid) = listening_port_pids().get(port.trim()).copied().filter(|&p| p != 0) {
+        if let Some(line) = procs.lines().find(|l| {
+            l.split('|')
+                .next()
+                .and_then(|p| p.trim().parse::<u32>().ok())
+                == Some(pid)
+        }) {
+            return line.contains(name);
+        }
     }
     procs.contains(name)
 }

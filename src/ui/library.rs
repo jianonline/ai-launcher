@@ -140,13 +140,16 @@ impl App {
             };
             let is_strata = is_strata_ext
                 || (!arch.is_empty() && script::engine_for_arch(&arch) == "strata");
-            // 端口自动避开已占用的（Strata 从 8192 起，llama.cpp 从 8092 起）
+            // 端口自动避开已占用的（Strata 从 8192 起，llama.cpp 从 8092 起，同时避开脚本与局域网端口）
             let mut port = if is_strata { 8192u16 } else { 8092u16 };
             while self
                 .model_store
                 .models
                 .iter()
                 .any(|m| m.port == port.to_string())
+                || self.scripts.iter().any(|s| s.port == port.to_string())
+                || self.config.lan_port_chat.trim() == port.to_string()
+                || self.config.lan_port_draw.trim() == port.to_string()
             {
                 port += 1;
             }
@@ -362,9 +365,12 @@ impl App {
                     {
                         action_idx = Some((idx, "tune"));
                     }
-                    // 视觉按钮仅针对 llama.cpp（mmproj）
+                    // 视觉按钮仅针对 llama.cpp（mmproj），已关联视觉时禁用
                     if !is_strata {
-                        if vision_supported {
+                        if !m.mmproj.is_empty() {
+                            ui.add_enabled(false, egui::Button::new(i18n::t("添加视觉")))
+                                .on_hover_text(i18n::t("视觉 ✓"));
+                        } else if vision_supported {
                             if ui.button(i18n::t("添加视觉")).clicked() {
                                 action_idx = Some((idx, "add_vision"));
                             }

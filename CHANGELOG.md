@@ -5,6 +5,36 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.84] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.0.83` 编译报错**：修正 `src/wrap.rs` 中 `process_line()` 提取后的 `continue;` 与多余闭合大括号导致的语法错误。
+- **修复 AMD HIP DLL 版本提取与系统工具路径**：`detect_amd_hip_version()` 改用剥离 `amdhip64` 前缀并按数值元组排序（避免 `amdhip64_6.dll` 被误解析为 `HIP 64_6`），`detect_llama_download_backend()` 统一通过 `sys_tool("powershell")` 调用。
+- **修复 HTTP Chunked 解码与 Prometheus 标签空格解析**：`http_get_auth()` 完整解码 `Transfer-Encoding: chunked` 响应体，`parse_usage_prometheus()` 与 `parse_llama_metrics_text()` 跳过 `{...}` 标签内空格，避免指标数值错位。
+- **修复端口属主误判、切模型端口竞态与调参正则吞参数**：`port_owned_by_kind()` 对 `pid == 0` 或未知端口返回 `false`；`model_running()` 绑定端口 PID 核对模型名；`start_llama_direct()` 杀旧进程后短暂轮询等待端口释放；`replace_flag_non_comment()` 不再把紧邻的无值参数（如 `-fa -ngl 99`）误当键值吞掉。
+- **修复模型库端口冲突、Strata 日志速度与用量清空竞态**：模型库自动分配端口同时避开脚本与局域网端口，已关联视觉时禁用重复点击「添加视觉」；`log_tab` 为 Strata 脚本接入 `spawn_strata_probe` 实时速度并为三个 `ScrollArea` 增加独立 `id_salt`；`usage_tab` 引入代际号防止清空用量后被在途探测写回旧值，并移除重复提示。
+
+#### 改进 (Changed)
+- **降低空闲重绘与磁盘轮询开销**：`panels.rs` 按 Toast 剩余时间与 3 秒周期精准排期重绘，仅在 `engine_job.running` 时轮询 `engine-job.json`，并由后台探活的 `probe_dirty` 驱动 `refresh()`。
+- **优化查找与渲染性能**：`i18n::t` 英文查表改用 `OnceLock<HashMap>` O(1) 查找；`theme::pill` / `chip` 直接复用 `Galley` 避免重复排版；`about_body` 改用静态字节加载 `saya.png` 消除每帧 335 KB 堆拷贝；`Cargo.toml` 将 `winres` 移至 Windows 目标专属 `build-dependencies`。
+
+### English
+
+#### Fixed
+- **Fixed `v1.0.83` build error (`src/wrap.rs`)**: Replaced leftover `continue;` statements with `return;` and removed the stray closing brace in `process_line()`.
+- **Fixed AMD HIP DLL version parsing & PowerShell path**: Stripped the `amdhip64` prefix and sorted DLLs numerically in `detect_amd_hip_version()` (fixing `amdhip64_6.dll` -> `HIP 64_6`), and routed `detect_llama_download_backend()` through `sys_tool("powershell")`.
+- **Fixed HTTP chunked decoding & Prometheus label-space parsing**: Decoded `Transfer-Encoding: chunked` bodies in `http_get_auth()`, and skipped `{...}` label contents before parsing metric values.
+- **Hardened port ownership, model-switch race & tuning flag replacement**: Returned `false` in `port_owned_by_kind()` when `pid == 0` or unmapped, bound `model_running()` checks to the listening PID, polled briefly for port release in `start_llama_direct()`, and prevented `replace_flag_non_comment()` from swallowing adjacent bare flags.
+- **Fixed Model Library port collisions, Strata log speed & usage clear race**: Avoided script and LAN ports when auto-assigning Model Library ports, disabled redundant "Add vision" clicks, wired `spawn_strata_probe` into `log_tab` with distinct `ScrollArea` `id_salt`s, and added a generation counter to `usage_tab` clears.
+
+#### Changed
+- **Reduced idle repaints & disk polling**: Scheduled `panels.rs` repaints by remaining toast/refresh intervals, polled `engine-job.json` only while `engine_job.running`, and let `probe_dirty` drive `refresh()`.
+- **Performance & build cleanup**: Switched `i18n::t` English lookup to `OnceLock<HashMap>`, reused `Galley` in `theme::pill` / `chip`, used static `Bytes` for `saya.png` in `about_body`, and scoped `winres` under `[target.'cfg(windows)'.build-dependencies]`.
+
+---
+
 ## [v1.0.83] - 2026-12-03
 
 ### 简体中文

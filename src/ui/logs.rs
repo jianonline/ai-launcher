@@ -26,6 +26,7 @@ impl App {
         ui.separator();
         if self.log_show_launch {
             egui::ScrollArea::vertical()
+                .id_salt("log_launch")
                 .max_height(ui.available_height().max(120.0))
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
@@ -43,6 +44,22 @@ impl App {
             let (prompt, eval) = if s.kind == ScriptKind::Llama {
                 let st = self.llama_runtime_stats(ui.ctx(), &s.port, s.running);
                 (st.prompt_speed, st.eval_speed)
+            } else if s.kind == ScriptKind::Strata {
+                self.spawn_strata_probe(ui.ctx(), s);
+                let skey = script::script_key(s);
+                let snap = self
+                    .strata_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| match g.as_ref() {
+                        Some((k, v)) if k == &skey => Some(v.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                (
+                    snap.prefill_tok_s.map(|v| format!("{:.1} t/s", v)).unwrap_or_default(),
+                    snap.answer_tok_s.map(|v| format!("{:.1} t/s", v)).unwrap_or_default(),
+                )
             } else {
                 script::extract_speed(&self.log_cache)
             };
@@ -63,6 +80,7 @@ impl App {
                 self.log_cache.clone()
             };
             egui::ScrollArea::vertical()
+                .id_salt("log_live")
                 .max_height(ui.available_height().max(120.0))
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
@@ -83,6 +101,7 @@ impl App {
                 );
                 ui.separator();
                 egui::ScrollArea::vertical()
+                    .id_salt("log_hist")
                     .max_height(ui.available_height().max(120.0))
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
@@ -127,6 +146,8 @@ impl App {
         // 顶部：手动清空 + 语义说明
         ui.horizontal(|ui| {
             if ui.small_button(i18n::t("清空用量")).clicked() {
+                self.usage_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 script::clear_usage();
                 if let Ok(mut g) = self.usage_cache.lock() {
                     *g = None;
@@ -207,13 +228,6 @@ impl App {
                 egui::Color32::from_rgb(200, 160, 255),
             );
         });
-
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(i18n::t("累计保存，重启启动器不丢；模型重启只累加新增部分"))
-                .weak()
-                .size(11.0),
-        );
     }
 
     /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
@@ -357,10 +371,10 @@ impl App {
             ui.add_space(10.0);
             ui.vertical(|ui| {
                 ui.add(
-                    egui::Image::from_bytes(
-                        "bytes://saya-portrait.png",
-                        include_bytes!("../saya.png").to_vec(),
-                    )
+                    egui::Image::new(egui::ImageSource::Bytes {
+                        uri: "bytes://saya-portrait.png".into(),
+                        bytes: egui::load::Bytes::Static(include_bytes!("../saya.png")),
+                    })
                     .max_width(pic_w)
                     .rounding(12.0),
                 );

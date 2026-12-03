@@ -38,7 +38,7 @@ impl eframe::App for App {
                 self.message_err = false;
                 self.message_since = None;
             } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                ctx.request_repaint_after(window.saturating_sub(t.elapsed()));
             }
         }
         if !self.fonts_warmed {
@@ -54,8 +54,10 @@ impl eframe::App for App {
             warm_up_fonts(ctx, &names);
         }
         // egui 是按需重绘的：没有输入事件就不会调用 update 一次，
-        // 那样「每 3 秒刷新状态」的定时器永远不会到点。这里主动排一次重绘。
-        ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        // 按距离下次 3 秒刷新的剩余时间排期唤醒，避免空转重绘。
+        ctx.request_repaint_after(
+            std::time::Duration::from_secs(3).saturating_sub(self.last_refresh.elapsed()),
+        );
 
         // 后台进程/GPU 探测完成后立刻同步到界面，避免多等一个 3 秒周期
         if self
@@ -65,11 +67,10 @@ impl eframe::App for App {
             self.refresh();
         }
 
-        // 每 3 秒刷新一次状态（进程列表在后台线程探测，避免 PowerShell 冷启动卡 UI）
+        // 每 3 秒触发一次后台探测（由 probe_dirty 驱动 refresh，避免同步重刷）
         if self.last_refresh.elapsed().as_secs() >= 3 {
             self.spawn_proc_probe(ctx);
             self.spawn_status_probe(ctx);
-            self.refresh();
             self.last_refresh = std::time::Instant::now();
         }
 
@@ -388,8 +389,8 @@ impl eframe::App for App {
             self.refresh();
         }
 
-        // 轮询引擎下载进度：后台 PowerShell 写 engine-job.json，这里 0.5 秒读一次
-        if self.engine_poll_at.elapsed().as_millis() >= 500 {
+        // 轮询引擎下载进度：仅在后台下载任务运行时每 0.5 秒读一次 engine-job.json
+        if self.engine_job.running && self.engine_poll_at.elapsed().as_millis() >= 500 {
             self.engine_poll_at = std::time::Instant::now();
             let job = engine::read_job_checked(&self.engine_job);
             if job.running {

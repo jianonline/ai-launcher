@@ -188,6 +188,7 @@ struct App {
     usage_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     usage_view: Option<(String, Option<script::TokenUsage>)>,
     usage_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    usage_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     usage_at: Option<(String, std::time::Instant)>,
     /// 右侧当前 tab
     tab: Tab,
@@ -440,6 +441,7 @@ impl App {
             usage_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             usage_view: None,
             usage_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            usage_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             usage_at: None,
             tab: Tab::Detail,
             strata_plan: None,
@@ -730,6 +732,8 @@ impl App {
         let cell = self.usage_cache.clone();
         let dirty = self.usage_dirty.clone();
         let busy = self.usage_busy.clone();
+        let gen_now = self.usage_gen.load(Ordering::SeqCst);
+        let gen_ref = self.usage_gen.clone();
         let ctx = ctx.clone();
         let port_owned = port.to_string();
         std::thread::spawn(move || {
@@ -741,11 +745,13 @@ impl App {
                 }
                 None => script::usage_tick(&port_owned),
             };
-            if let Ok(mut g) = cell.lock() {
-                *g = Some((cache_key, u));
+            if gen_ref.load(Ordering::SeqCst) == gen_now {
+                if let Ok(mut g) = cell.lock() {
+                    *g = Some((cache_key, u));
+                }
+                dirty.store(true, Ordering::SeqCst);
+                ctx.request_repaint();
             }
-            dirty.store(true, Ordering::SeqCst);
-            ctx.request_repaint();
         });
     }
 

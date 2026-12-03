@@ -76,17 +76,15 @@ pub fn detect() -> Lang {
     }
 }
 
-/// 翻译一条静态文案。中文版原样返回，英文版查表，查不到回落中文。
+/// 翻译一条静态文案。中文版原样返回，英文版通过哈希表 O(1) 查找，查不到回落中文。
 pub fn t(zh: &'static str) -> &'static str {
     if lang() == Lang::Zh {
         return zh;
     }
-    for (k, v) in EN {
-        if *k == zh {
-            return v;
-        }
-    }
-    zh
+    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| EN.iter().copied().collect());
+    map.get(zh).copied().unwrap_or(zh)
 }
 
 /// 把模板里的 `{}` 按顺序替换成参数。

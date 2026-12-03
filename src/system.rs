@@ -1836,12 +1836,13 @@ pub fn detect_amd_hip_version() -> Option<String> {
                         low.starts_with("amdhip64") && low.ends_with(".dll")
                     })
                     .collect();
-                dlls.sort();
+                dlls.sort_by(|a, b| version_sort_key(a).cmp(&version_sort_key(b)));
                 if let Some(last) = dlls.pop() {
-                    let ver = last
-                        .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    let low = last.to_ascii_lowercase();
+                    let stem = low.strip_prefix("amdhip64").unwrap_or(&low);
+                    let ver = stem
                         .trim_end_matches(".dll")
-                        .trim_start_matches('_')
+                        .trim_matches(|c: char| c == '_' || c == '-' || c == '.')
                         .to_string();
                     return Some(if ver.is_empty() { last } else { format!("HIP {} ({})", ver, last) });
                 }
@@ -1897,7 +1898,7 @@ pub fn detect_llama_download_backend() -> LlamaDownloadBackend {
     #[cfg(target_os = "windows")]
     {
         let gpus = run_stdout(
-            "powershell",
+            &crate::proc::sys_tool("powershell"),
             &[
                 "-NoProfile",
                 "-NonInteractive",

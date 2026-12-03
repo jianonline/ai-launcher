@@ -177,9 +177,10 @@ pub fn apply(ctx: &egui::Context) {
 pub fn pill(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
     let font = egui::FontId::proportional(13.0);
+    let color = if selected { Color32::WHITE } else { t.text };
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), font.clone(), t.text);
+        .layout_no_wrap(text.to_string(), font, color);
     let size = Vec2::new(galley.size().x + 22.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if selected {
@@ -194,8 +195,11 @@ pub fn pill(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     if !selected {
         painter.rect_stroke(rect, Rounding::same(14.0), Stroke::new(1.0_f32, t.border));
     }
-    let color = if selected { Color32::WHITE } else { t.text };
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, font, color);
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(pos, galley, color);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -329,7 +333,7 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let font = egui::FontId::proportional(12.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_string(), font.clone(), color);
+        .layout_no_wrap(text.to_string(), font, color);
     let size = Vec2::new(galley.size().x + 18.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter();
@@ -339,7 +343,11 @@ pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
         Color32::from_rgb(243, 245, 249)
     };
     painter.rect_filled(rect, Rounding::same(12.0), bg);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, font, color);
+    let pos = egui::pos2(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(pos, galley, color);
     resp
 }
 

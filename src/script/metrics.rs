@@ -237,11 +237,7 @@ pub(super) fn parse_usage_prometheus(body: &str) -> Option<TokenUsage> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut it = line.split_whitespace();
-        let Some(name) = it.next() else { continue };
-        let metric = name.split('{').next().unwrap_or(name);
-        // 没有值（例如 chunked 的分块长度行）直接跳过
-        let Some(raw) = it.next() else { continue };
+        let Some((metric, raw)) = split_prometheus_metric_line(line) else { continue };
         // 值可能带小数点（0、123.0），一律 f64 解析后取整；解析不了说明不是指标行
         let Ok(v) = raw.parse::<f64>() else { continue };
         if !v.is_finite() || v < 0.0 {
@@ -393,10 +389,7 @@ pub(super) fn parse_llama_metrics_text(body: &str) -> Option<LlamaMetricsRaw> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut it = line.split_whitespace();
-        let Some(name) = it.next() else { continue };
-        let metric = name.split('{').next().unwrap_or(name);
-        let Some(raw) = it.next() else { continue };
+        let Some((metric, raw)) = split_prometheus_metric_line(line) else { continue };
         let Ok(v) = raw.parse::<f64>() else { continue };
         if !v.is_finite() {
             continue;
@@ -667,9 +660,63 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
     if !(text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")) {
         return None;
     }
-    // 头体分隔固定是 CRLFCRLF，取体；可能带 chunked 编码，交给上层按行过滤
-    let (_, body) = text.split_once("\r\n\r\n")?;
-    Some(body.to_string())
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let is_chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding") && l.to_ascii_lowercase().contains("chunked"));
+    if is_chunked {
+        Some(decode_chunked_body(body))
+    } else {
+        Some(body.to_string())
+    }
+}
+
+/// 解析一行 Prometheus 指标，支持 `{label="带空格"}` 标签。
+fn split_prometheus_metric_line(line: &str) -> Option<(&str, &str)> {
+    if let Some(brace) = line.find('{') {
+        let metric = line[..brace].trim();
+        let close = line[brace..].find('}')?;
+        let rest = line[brace + close + 1..].trim_start();
+        let val = rest.split_whitespace().next()?;
+        if metric.is_empty() {
+            None
+        } else {
+            Some((metric, val))
+        }
+    } else {
+        let mut it = line.split_whitespace();
+        let metric = it.next()?;
+        let val = it.next()?;
+        Some((metric, val))
+    }
+}
+
+/// 解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体。
+fn decode_chunked_body(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel_eol) = bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&bytes[pos..pos + rel_eol]).unwrap_or("").trim();
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            return raw.to_string();
+        };
+        pos += rel_eol + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = pos.saturating_add(chunk_len).min(bytes.len());
+        out.extend_from_slice(&bytes[pos..end]);
+        pos = end;
+        if bytes.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 操作记录文件（启动/停止/失败等消息的落盘版，按保留天数管理）。

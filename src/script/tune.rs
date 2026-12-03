@@ -131,7 +131,7 @@ fn is_script_comment(line: &str) -> bool {
 
 /// 在非注释行上替换指定参数及其取值（兼容别名、前导边界与 `$` 字面量 `NoExpand`）。
 fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (String, bool) {
-    use regex::{NoExpand, Regex};
+    use regex::Regex;
     let v = val.trim();
     if v.is_empty() {
         return (content.to_string(), false);
@@ -148,15 +148,27 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
         }
         let mut cur = line.to_string();
         for flag in aliases {
-            let pat = format!(r"(^|[\s(])({})(?:\s+|=)\S+", regex::escape(flag));
+            let pat = format!(r#"(^|[\s(])({})(\s+|=)("[^"]*"|'[^']*'|\S+)?"#, regex::escape(flag));
             if let Ok(re) = Regex::new(&pat) {
                 if let Some(m) = re.captures(&cur) {
-                    let lead = m.get(1).map(|x| x.as_str()).unwrap_or("");
-                    let matched_flag = m.get(2).map(|x| x.as_str()).unwrap_or(flag);
-                    let rep = format!("{}{} {}", lead, matched_flag, v);
-                    cur = re.replace(&cur, NoExpand(&rep)).to_string();
-                    replaced = true;
-                    break;
+                    if let (Some(full), Some(flag_m)) = (m.get(0), m.get(2)) {
+                        let lead = m.get(1).map(|x| x.as_str()).unwrap_or("");
+                        let matched_flag = flag_m.as_str();
+                        let sep = m.get(3).map(|x| x.as_str()).unwrap_or("");
+                        let next_val = m.get(4).map(|x| x.as_str()).unwrap_or("");
+                        let is_next_flag = !sep.contains('=')
+                            && next_val.starts_with('-')
+                            && !next_val
+                                .trim_start_matches('-')
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit());
+                        let end = if is_next_flag { flag_m.end() } else { full.end() };
+                        let rep = format!("{}{} {}", lead, matched_flag, v);
+                        cur.replace_range(full.start()..end, &rep);
+                        replaced = true;
+                        break;
+                    }
                 }
             }
         }
