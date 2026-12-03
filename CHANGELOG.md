@@ -5,6 +5,26 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.76] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **消除 UI 线程首次同步探测 Strata 架构**：`system::strata_supported_archs()` 改为首次在后台线程异步探测并回填缓存，移除 `engine_for_arch()` 的冗余 `OnceLock`，避免首帧渲染自动引擎模型时同步启动 `strata --families` 导致短暂卡顿。
+- **补齐 `%USERPROFILE%` 路径展开**：`extract_model_path()` 同步展开 Windows 批处理常用的 `%USERPROFILE%`（兼容大小写），修复含该变量的 `.bat` 脚本无法执行基准优化的问题。
+- **统一 Windows 系统工具绝对路径解析**：将 `sys_tool()` 提升至 `src/proc.rs` 供全局复用，`engine.rs`、`system.rs` 与 `ui/helpers.rs` 中全部 `powershell`、`netsh`、`reg`、`rundll32` 调用统一解析至 `System32` 绝对路径，避免精简 `PATH` 环境下静默失效。
+- **补齐 `update_port()` 硬编码 `--port` 改写**：当外部导入脚本未定义 `PORT=` 变量而是在命令行直接写死 `--port N` / `--port=N` 时，保存端口时自动兜底改写非注释行中的 `--port` 参数。
+
+### English
+
+#### Fixed
+- **Eliminated first-frame synchronous `strata --families` probe on UI thread**: Updated `system::strata_supported_archs()` to populate its cache asynchronously in a background thread and removed the redundant `OnceLock` in `engine_for_arch()`, preventing UI stalls when first rendering auto-engine models.
+- **Expanded `%USERPROFILE%` in `extract_model_path()`**: Added `%USERPROFILE%` expansion (case-insensitive) alongside `$HOME` / `${HOME}` so Windows `.bat` scripts referencing `%USERPROFILE%` work properly with `bench_optimize`.
+- **Unified Windows `System32` tool path resolution**: Promoted `sys_tool()` to `src/proc.rs` and updated all remaining bare `powershell`, `netsh`, `reg`, and `rundll32` calls across `engine.rs`, `system.rs`, and `ui/helpers.rs` so they never fail silently when `System32` is missing from `PATH`.
+- **Fallback `--port` rewrite in `update_port()`**: When an imported script hardcodes `--port N` / `--port=N` on the launch line without a `PORT=` variable, `update_port()` now rewrites that non-comment CLI flag directly.
+
+---
+
 ## [v1.0.75] - 2026-12-03
 
 ### 简体中文

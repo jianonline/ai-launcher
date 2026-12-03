@@ -877,19 +877,57 @@ pub fn update_port(content: &str, new_port: &str) -> String {
             .expect("valid sh port regex")
     });
 
+    static RE_CLI_PORT: OnceLock<Regex> = OnceLock::new();
+    let re_cli_port = RE_CLI_PORT.get_or_init(|| {
+        Regex::new(r#"(?i)(?P<lead>^|\s)(?P<flag>--port(?:\s+|=))(?P<q>"?)\d+(?P<q2>"?)(?P<tail>\s|$)"#)
+            .expect("valid cli port regex")
+    });
+
+    let mut updated_var = false;
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
         let replaced = if let Some(caps) = re_meta.captures(line) {
             format!("{}{}{}", &caps["pfx"], new_port, &caps["sfx"])
         } else if let Some(caps) = re_bat.captures(line) {
+            updated_var = true;
             format!("{}{}{}", &caps["pfx"], new_port, &caps["sfx"])
         } else if let Some(caps) = re_sh.captures(line) {
+            updated_var = true;
             format!("{}{}{}", &caps["pfx"], new_port, &caps["sfx"])
         } else {
             line.to_string()
         };
         lines.push(replaced);
+    }
+
+    // 未定义 PORT= 变量时，兜底改写非注释命令行里直接写死的 --port N / --port=N
+    if !updated_var {
+        for line in &mut lines {
+            let t = line.trim_start();
+            let low = t.to_ascii_lowercase();
+            let is_comment = t.starts_with('#')
+                || t.starts_with("::")
+                || low == "rem"
+                || low.starts_with("rem ")
+                || low.starts_with("rem\t");
+            if !is_comment && re_cli_port.is_match(line) {
+                *line = re_cli_port
+                    .replace(line.as_str(), |caps: &regex::Captures| {
+                        format!(
+                            "{}{}{}{}{}{}",
+                            &caps["lead"],
+                            &caps["flag"],
+                            &caps["q"],
+                            new_port,
+                            &caps["q2"],
+                            &caps["tail"]
+                        )
+                    })
+                    .into_owned();
+                break;
+            }
+        }
     }
 
     let mut out = lines.join(sep);
@@ -899,14 +937,17 @@ pub fn update_port(content: &str, new_port: &str) -> String {
     out
 }
 
-/// 从脚本内容提取模型文件的完整路径（展开 $HOME）。
+/// 从脚本内容提取模型文件的完整路径（展开 $HOME / ${HOME} / %USERPROFILE%）。
 pub fn extract_model_path(content: &str) -> Option<String> {
     let v = extract_var(content, "MODEL")?;
-    // 展开 $HOME / %USERPROFILE%
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
-    let v = v.replace("$HOME", &home).replace("${HOME}", &home);
+    let v = v
+        .replace("$HOME", &home)
+        .replace("${HOME}", &home)
+        .replace("%USERPROFILE%", &home)
+        .replace("%userprofile%", &home);
     if !v.is_empty() {
         return Some(v);
     }

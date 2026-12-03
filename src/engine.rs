@@ -149,7 +149,7 @@ fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = Command::new("powershell");
+        let mut cmd = Command::new(crate::proc::sys_tool("powershell"));
         cmd.arg("-NoProfile")
             .arg("-NonInteractive")
             .arg("-ExecutionPolicy")

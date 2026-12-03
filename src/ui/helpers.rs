@@ -115,7 +115,7 @@ fn ps_pick(ps_body: &str) -> Option<String> {
     // PowerShell 单引号字符串是字面量：只需把单引号翻倍
     let lit = out_file.to_string_lossy().replace('\'', "''");
     let ps = ps_body.replace("@@OUT@@", &lit);
-    let _ = crate::proc::hidden("powershell")
+    let _ = crate::proc::hidden(crate::proc::sys_tool("powershell"))
         .args(["-NoProfile", "-STA", "-Command", &ps])
         .output();
     let text = std::fs::read_to_string(&out_file).ok();
@@ -327,7 +327,7 @@ pub fn open_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
         // 避免 `cmd /c start` 把 URL 中的 `&` / `|` / `^` 当作命令分隔符截断
-        let _ = crate::proc::hidden("rundll32")
+        let _ = crate::proc::hidden(crate::proc::sys_tool("rundll32"))
             .args(["url.dll,FileProtocolHandler", url])
             .spawn();
     }

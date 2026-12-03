@@ -822,8 +822,7 @@ pub fn engine_for_arch(arch: &str) -> &'static str {
     if a.is_empty() {
         return "llama";
     }
-    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let supported = CACHE.get_or_init(crate::system::strata_supported_archs);
+    let supported = crate::system::strata_supported_archs();
     if supported.iter().any(|s| s == &a) {
         "strata"
     } else {

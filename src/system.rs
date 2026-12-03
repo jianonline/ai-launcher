@@ -860,7 +860,7 @@ try { \
   $r = Invoke-WebRequest @ht; \
   Write-Output ('OK:' + [int]$r.StatusCode) \
 } catch { Write-Output ('ERR:' + $_.Exception.Message) }";
-        let mut cmd = crate::proc::hidden("powershell");
+        let mut cmd = crate::proc::hidden(crate::proc::sys_tool("powershell"));
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
@@ -940,9 +940,26 @@ try { \
 }
 
 pub fn strata_supported_archs() -> Vec<String> {
-    // 结果进程内缓存：UI 每帧都会问一次，不能每帧去 spawn 引擎。
-    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(compute_strata_supported_archs).clone()
+    // 结果进程内缓存且首次探测放后台，避免 UI 主线程首帧同步 spawn `strata --families`。
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Vec<String>>>> =
+        std::sync::OnceLock::new();
+    static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let cell = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = cell.lock() {
+        if let Some(v) = g.as_ref() {
+            return v.clone();
+        }
+    }
+    if !PROBING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        std::thread::spawn(move || {
+            let _guard = crate::proc::StaticBusyGuard::new(&PROBING);
+            let v = compute_strata_supported_archs();
+            if let Ok(mut g) = cell.lock() {
+                *g = Some(v);
+            }
+        });
+    }
+    vec!["qwen4exp".to_string(), "qwen35moe".to_string()]
 }
 
 /// 把形如 `"0.1.100-windows-..."` 或 `"engine-0.1.70"` 的版本字符串拆成数值元组，避免 `"0.1.99" > "0.1.100"` 字典序错判。
@@ -1097,7 +1114,7 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
              try {{ (Invoke-RestMethod -Uri '{}' -Headers $h -TimeoutSec 12) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
             url
         );
-        let mut cmd = crate::proc::hidden("powershell");
+        let mut cmd = crate::proc::hidden(crate::proc::sys_tool("powershell"));
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
         if tok.is_empty() {
             cmd.env_remove("AI_LAUNCHER_GH_TOKEN");
@@ -1467,14 +1484,15 @@ pub fn open_firewall(port_range: &str) -> String {
     #[cfg(target_os = "windows")]
     {
         // 先删同名旧规则，避免反复点击堆积多条重复的 ai-launcher-lan 规则
-        let mut del = crate::proc::hidden("netsh");
+        let netsh = crate::proc::sys_tool("netsh");
+        let mut del = crate::proc::hidden(&netsh);
         del.args([
             "advfirewall", "firewall", "delete", "rule", "name=ai-launcher-lan",
         ]);
         let _ = run_cmd_timeout(del, std::time::Duration::from_secs(10), true);
 
         let port = format!("localport={}", port_range);
-        let mut cmd = crate::proc::hidden("netsh");
+        let mut cmd = crate::proc::hidden(&netsh);
         cmd.args([
             "advfirewall", "firewall", "add", "rule",
             "name=ai-launcher-lan", "dir=in", "action=allow",
@@ -1610,7 +1628,7 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
 pub fn system_dark() -> bool {
     #[cfg(target_os = "windows")]
     {
-        let out = crate::proc::hidden("reg")
+        let out = crate::proc::hidden(crate::proc::sys_tool("reg"))
             .args([
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",

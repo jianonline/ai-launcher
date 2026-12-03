@@ -374,16 +374,7 @@ pub fn lan_host() -> &'static str {
 /// GUI 进程（尤其从资源管理器/其他启动器拉起时）的 PATH 未必含 System32，
 /// 裸名找不到会让端口检测静默失败——表现就是明明在跑却显示「已停止」。
 pub(super) fn sys_tool(name: &str) -> String {
-    if cfg!(windows) {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        if name.eq_ignore_ascii_case("powershell") {
-            format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", root)
-        } else {
-            format!("{}\\System32\\{}.exe", root, name)
-        }
-    } else {
-        name.to_string()
-    }
+    crate::proc::sys_tool(name)
 }
 
 fn split_proc_line(l: &str) -> (&str, &str) {

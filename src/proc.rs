@@ -23,6 +23,21 @@ pub fn hidden<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     cmd
 }
 
+/// Windows 上把系统内置工具裸名解析为 `System32` 下的绝对路径，
+/// 避免 GUI 进程在精简 PATH（缺少 System32）环境下静默找不到 `powershell`/`netstat`/`netsh`/`reg`/`rundll32`。
+pub fn sys_tool(name: &str) -> String {
+    if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        if name.eq_ignore_ascii_case("powershell") {
+            format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", root)
+        } else {
+            format!("{}\\System32\\{}.exe", root, name)
+        }
+    } else {
+        name.to_string()
+    }
+}
+
 /// RAII 守卫：后台线程退出或发生 panic 时自动把 `Arc<AtomicBool>` 复位为 `false`，
 /// 避免异常中断后 UI 按钮或后台探活被永久锁死。
 pub struct BusyGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
