@@ -30,14 +30,38 @@ pub struct LlamaModel {
 pub struct ModelParams {
     pub ctx: String,      // --ctx-size / --context
     pub ngl: String,      // -ngl
-    pub fa: String,       // -fa on/off
+    pub fa: String,       // -fa auto/on/off
     pub threads: String,  // -t
     pub batch: String,    // -b
     pub parallel: String, // -np / --parallel (Strata 最高 64)
     /// 用户自己追加的其它引擎参数（原样拼到命令行最后）
     pub extra: String,
-    /// Strata 专用：KV 缓存类型 int8 / q4_0 / k8v4 / fp8 / k8v8 / fp16（空=引擎默认）
+    /// KV 缓存类型：llama.cpp (-ctk/-ctv: f16/q8_0/q4_0)；Strata (--kv: int8/q4_0/k8v4/fp8/k8v8/fp16)；空=引擎默认
     pub kv: String,
+    /// llama.cpp 专用：物理批大小 (-ub / --ubatch-size)
+    pub ubatch: String,
+    /// llama.cpp 专用：MoE 专家卸载到 CPU 的层数 (--n-cpu-moe)
+    pub n_cpu_moe: String,
+    /// llama.cpp 专用：显存自适应 ""(默认) / on / off (--fit)
+    pub fit: String,
+    /// llama.cpp 专用：思考开关 ""(默认) / on / off (--reasoning)
+    pub reasoning: String,
+    /// llama.cpp 专用：Prompt KV 内存缓存上限 MiB (--cache-ram)
+    pub cache_ram: String,
+    /// llama.cpp 专用：多卡切分模式 ""(默认) / none / layer / row / tensor (--split-mode)
+    pub split_mode: String,
+    /// llama.cpp 专用：主卡序号 (--main-gpu)
+    pub main_gpu: String,
+    /// llama.cpp 专用：服务访问 API Key (--api-key)
+    pub api_key: String,
+    /// llama.cpp 专用：启用 GGUF 内置 Jinja 聊天模板 (--jinja)
+    pub jinja: bool,
+    /// llama.cpp 专用：禁用 mmap 一次性读入内存 (--no-mmap)
+    pub no_mmap: bool,
+    /// llama.cpp 专用：锁定模型权重在物理内存防换出 (--mlock)
+    pub mlock: bool,
+    /// llama.cpp 专用：跳过启动预热加快冷启动 (--no-warmup)
+    pub no_warmup: bool,
     /// Strata 专用：启动时是否附带调参 skip / quick / thorough
     pub tune: String,
     /// Strata 专用：视觉模式 ""(默认) / on / gpu / cpu / off
@@ -88,6 +112,18 @@ impl ModelParams {
             parallel: s("parallel"),
             extra: s("extra"),
             kv: s("kv"),
+            ubatch: s("ubatch"),
+            n_cpu_moe: s("n_cpu_moe"),
+            fit: s("fit"),
+            reasoning: s("reasoning"),
+            cache_ram: s("cache_ram"),
+            split_mode: s("split_mode"),
+            main_gpu: s("main_gpu"),
+            api_key: s("api_key"),
+            jinja: b("jinja"),
+            no_mmap: b("no_mmap"),
+            mlock: b("mlock"),
+            no_warmup: b("no_warmup"),
             tune: s("tune"),
             vision: s("vision"),
             drafting: s("drafting"),
@@ -114,6 +150,18 @@ impl ModelParams {
             "parallel": self.parallel,
             "extra": self.extra,
             "kv": self.kv,
+            "ubatch": self.ubatch,
+            "n_cpu_moe": self.n_cpu_moe,
+            "fit": self.fit,
+            "reasoning": self.reasoning,
+            "cache_ram": self.cache_ram,
+            "split_mode": self.split_mode,
+            "main_gpu": self.main_gpu,
+            "api_key": self.api_key,
+            "jinja": self.jinja,
+            "no_mmap": self.no_mmap,
+            "mlock": self.mlock,
+            "no_warmup": self.no_warmup,
             "tune": self.tune,
             "vision": self.vision,
             "drafting": self.drafting,

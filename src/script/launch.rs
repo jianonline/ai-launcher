@@ -563,29 +563,79 @@ pub fn start_llama_direct(
     args.push("--metrics".into());
 
     let p = &model.params;
-    if !p.ctx.is_empty() {
+    if !p.ctx.trim().is_empty() {
         args.push("--ctx-size".into());
-        args.push(p.ctx.clone());
+        args.push(p.ctx.trim().to_string());
     }
-    if !p.ngl.is_empty() {
+    if !p.ngl.trim().is_empty() {
         args.push("-ngl".into());
-        args.push(p.ngl.clone());
+        args.push(p.ngl.trim().to_string());
     }
-    if !p.fa.is_empty() {
+    if !p.fa.trim().is_empty() {
         args.push("-fa".into());
-        args.push(p.fa.clone());
+        args.push(p.fa.trim().to_string());
     }
-    if !p.threads.is_empty() {
+    if !p.kv.trim().is_empty() {
+        args.push("-ctk".into());
+        args.push(p.kv.trim().to_string());
+        args.push("-ctv".into());
+        args.push(p.kv.trim().to_string());
+    }
+    if !p.threads.trim().is_empty() {
         args.push("-t".into());
-        args.push(p.threads.clone());
+        args.push(p.threads.trim().to_string());
     }
-    if !p.batch.is_empty() {
+    if !p.batch.trim().is_empty() {
         args.push("-b".into());
-        args.push(p.batch.clone());
+        args.push(p.batch.trim().to_string());
     }
-    if !p.parallel.is_empty() {
+    if !p.ubatch.trim().is_empty() {
+        args.push("-ub".into());
+        args.push(p.ubatch.trim().to_string());
+    }
+    if !p.parallel.trim().is_empty() {
         args.push("-np".into());
-        args.push(p.parallel.clone());
+        args.push(p.parallel.trim().to_string());
+    }
+    if !p.n_cpu_moe.trim().is_empty() {
+        args.push("--n-cpu-moe".into());
+        args.push(p.n_cpu_moe.trim().to_string());
+    }
+    if !p.fit.trim().is_empty() {
+        args.push("--fit".into());
+        args.push(p.fit.trim().to_string());
+    }
+    if !p.reasoning.trim().is_empty() {
+        args.push("--reasoning".into());
+        args.push(p.reasoning.trim().to_string());
+    }
+    if !p.cache_ram.trim().is_empty() {
+        args.push("--cache-ram".into());
+        args.push(p.cache_ram.trim().to_string());
+    }
+    if !p.split_mode.trim().is_empty() {
+        args.push("--split-mode".into());
+        args.push(p.split_mode.trim().to_string());
+    }
+    if !p.main_gpu.trim().is_empty() {
+        args.push("--main-gpu".into());
+        args.push(p.main_gpu.trim().to_string());
+    }
+    if !p.api_key.trim().is_empty() {
+        args.push("--api-key".into());
+        args.push(p.api_key.trim().to_string());
+    }
+    if p.jinja {
+        args.push("--jinja".into());
+    }
+    if p.no_mmap {
+        args.push("--no-mmap".into());
+    }
+    if p.mlock {
+        args.push("--mlock".into());
+    }
+    if p.no_warmup {
+        args.push("--no-warmup".into());
     }
     // 用户自己加的额外参数，放最后（后面的覆盖前面的，方便临时改行为）
     args.extend(parse_extra_args(&p.extra));

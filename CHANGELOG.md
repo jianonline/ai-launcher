@@ -5,6 +5,40 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.77] - 2026-12-03
+
+### 简体中文
+
+#### 新增 (Added)
+- **全面补齐最新版 `llama.cpp` (`llama-server`) 常用启动参数与开关**（同步支持模型库直启与 llama.cpp 脚本调参页，完全向后兼容旧 `models.json`）：
+  - **FlashAttn (`-fa`)**：支持 `auto` / `on` / `off` 与「引擎默认」切换。
+  - **KV 缓存量化 (`-ctk` / `-ctv`)**：模型库直启新增 `f16` / `q8_0` / `q4_0` 一键切换，长上下文显著节省显存。
+  - **性能与显存控制**：新增物理批大小 (`-ub` / `--ubatch-size`)、MoE 专家 CPU 卸载层数 (`--n-cpu-moe`)、显存自适应开关 (`--fit on/off`) 及 Prompt KV 内存缓存上限 (`--cache-ram`)。
+  - **推理、多卡与鉴权**：新增思考开关 (`--reasoning on/off`)、多卡切分 (`--split-mode none/layer/row/tensor`)、主卡序号 (`--main-gpu`) 与掩码输入的 `--api-key`。
+  - **常用布尔开关**：新增 `--jinja`、`--no-mmap`、`--mlock`、`--no-warmup` 独立复选框。
+- **统一模型库 `llama.cpp` 调参体验**：模型库「调参」页由只读预览升级为可滚动的完整交互编辑表单（与 Strata 调参页体验一致），并保留「重新自动调优」按钮。
+
+#### 修复 (Fixed)
+- **修复 llama.cpp 脚本调参页静默丢弃新增参数**：`apply_tune()` 在脚本中未找到已有参数时不再忽略，而是通过 `insert_llama_flag()` 自动追加到 `llama-server` 命令行（保留行尾续行符 `^`/`\` 与输出重定向）；布尔开关先清理旧项再按需写入。
+- **修正模型详情页中文标签**：将误标的「KV 类型 fa」修正为「FlashAttn fa」并更新提示为 `auto / on / off`；补齐全部 16 条新增中英双语翻译（551 条映射，0 重复、0 缺失）。
+
+### English
+
+#### Added
+- **Expanded modern `llama.cpp` (`llama-server`) launch parameter & toggle support** across both Model Library direct launch and llama.cpp script tuning (fully backwards-compatible with existing `models.json`):
+  - **FlashAttn (`-fa`)**: Supports `auto` / `on` / `off` plus "Engine default".
+  - **KV cache quantization (`-ctk` / `-ctv`)**: Added `f16` / `q8_0` / `q4_0` selector for Model Library direct launches.
+  - **Performance & VRAM tuning**: Added micro-batch size (`-ub` / `--ubatch-size`), MoE CPU offload layers (`--n-cpu-moe`), auto-fit VRAM toggle (`--fit on/off`), and Prompt KV RAM cache cap (`--cache-ram`).
+  - **Reasoning, multi-GPU & auth**: Added `--reasoning on/off`, `--split-mode` (`none`/`layer`/`row`/`tensor`), `--main-gpu`, and masked `--api-key` input.
+  - **Common boolean switches**: Added checkboxes for `--jinja`, `--no-mmap`, `--mlock`, and `--no-warmup`.
+- **Unified Model Library `llama.cpp` tuning tab**: Upgraded the Model Library llama.cpp Tune tab from read-only preview to a full scrollable interactive editor alongside "Re-run auto-tune".
+
+#### Fixed
+- **Fixed `apply_tune()` silently dropping newly added flags**: Missing flags are now appended cleanly to the `llama-server` command line via `insert_llama_flag()` (preserving trailing `^`/`\` continuations and redirections), and boolean toggles are deduplicated before writing.
+- **Fixed mislabeled Chinese `fa` field**: Renamed `"KV 类型 fa"` to `"FlashAttn fa"` with `auto / on / off` hint, and added all 16 new English translations (100% i18n coverage).
+
+---
+
 ## [v1.0.76] - 2026-12-03
 
 ### 简体中文

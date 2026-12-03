@@ -2,18 +2,29 @@
 
 use super::*;
 
-/// 调参参数（对齐 win11 版）。只针对 llama.cpp 组。
+/// 调参参数（对齐最新 llama-server 常用参数与加速开关）。只针对 llama.cpp 组。
 #[derive(Clone, Default)]
 pub struct TuneParams {
     pub ctx: String,        // -c / --ctx-size
     pub kv: String,         // -ctk/-ctv
-    pub fa: String,         // -fa on/off
+    pub fa: String,         // -fa auto/on/off
     pub ngl: String,        // -ngl
     pub threads: String,    // -t
     pub batch: String,      // -b
+    pub ubatch: String,     // -ub / --ubatch-size
     pub parallel: String,   // -np
+    pub n_cpu_moe: String,  // --n-cpu-moe
+    pub fit: String,        // -fit / --fit on/off
+    pub cache_ram: String,  // -cram / --cache-ram
+    pub split_mode: String, // -sm / --split-mode
+    pub main_gpu: String,   // -mg / --main-gpu
+    pub api_key: String,    // --api-key
     pub think: String,      // --reasoning on/off 或 -rea
     pub vision: String,     // --mmproj 有无
+    pub jinja: bool,        // --jinja
+    pub no_mmap: bool,      // --no-mmap
+    pub mlock: bool,        // --mlock
+    pub no_warmup: bool,    // --no-warmup
 }
 
 impl TuneParams {
@@ -51,7 +62,12 @@ impl TuneParams {
             String::new()
         };
         let get_num = |flags: &[&str]| -> String {
-            get_flag(flags).trim_matches(|c: char| !c.is_ascii_digit()).to_string()
+            get_flag(flags).trim_matches(|c: char| !c.is_ascii_digit() && c != '-').to_string()
+        };
+        let has_bool = |flags: &[&str]| -> bool {
+            non_comment_lines
+                .iter()
+                .any(|toks| toks.iter().any(|t| flags.iter().any(|f| t == f)))
         };
 
         let ctx = get_num(&["--ctx-size", "-c"]);
@@ -60,14 +76,46 @@ impl TuneParams {
         let ngl = get_num(&["-ngl", "--gpu-layers"]);
         let threads = get_num(&["-t", "--threads"]);
         let batch = get_num(&["-b", "--batch-size"]);
+        let ubatch = get_num(&["-ub", "--ubatch-size"]);
         let parallel = get_num(&["-np", "--parallel"]);
+        let n_cpu_moe = get_num(&["--n-cpu-moe"]);
+        let fit = get_flag(&["--fit", "-fit"]);
+        let cache_ram = get_num(&["--cache-ram", "-cram"]);
+        let split_mode = get_flag(&["--split-mode", "-sm"]);
+        let main_gpu = get_num(&["--main-gpu", "-mg"]);
+        let api_key = get_flag(&["--api-key"]);
         let think = get_flag(&["--reasoning", "-rea"]);
         let has_mmproj = non_comment_lines
             .iter()
             .any(|toks| toks.iter().any(|t| t == "--mmproj" || t.starts_with("--mmproj=")));
         let vision = if has_mmproj { "on".to_string() } else { "off".to_string() };
+        let jinja = has_bool(&["--jinja"]);
+        let no_mmap = has_bool(&["--no-mmap"]);
+        let mlock = has_bool(&["--mlock"]);
+        let no_warmup = has_bool(&["--no-warmup"]);
 
-        TuneParams { ctx, kv, fa, ngl, threads, batch, parallel, think, vision }
+        TuneParams {
+            ctx,
+            kv,
+            fa,
+            ngl,
+            threads,
+            batch,
+            ubatch,
+            parallel,
+            n_cpu_moe,
+            fit,
+            cache_ram,
+            split_mode,
+            main_gpu,
+            api_key,
+            think,
+            vision,
+            jinja,
+            no_mmap,
+            mlock,
+            no_warmup,
+        }
     }
 }
 
@@ -121,7 +169,40 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
     (out, replaced)
 }
 
-/// 把调参结果写回脚本（只改 llama.cpp 组，跳过注释行并支持短/长别名）。
+/// 把参数片段追加到第一个非注释 `llama-server` 命令行（保留行尾续行符 `^` / `\` 与输出重定向）。
+fn insert_llama_flag(content: &str, snippet: &str) -> String {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let mut inserted = false;
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if !inserted && !is_script_comment(line) && line.to_ascii_lowercase().contains("llama-server") {
+            let trimmed = line.trim_end();
+            let new_line = if let Some(body) = trimmed.strip_suffix('^') {
+                format!("{} {} ^", body.trim_end(), snippet)
+            } else if let Some(body) = trimmed.strip_suffix('\\') {
+                format!("{} {} \\", body.trim_end(), snippet)
+            } else if let Some(pos) = trimmed.find(" >").or_else(|| trimmed.find(" 1>")).or_else(|| trimmed.find(" 2>")) {
+                format!("{} {} {}", trimmed[..pos].trim_end(), snippet, trimmed[pos..].trim_start())
+            } else {
+                format!("{} {}", trimmed, snippet)
+            };
+            lines.push(new_line);
+            inserted = true;
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// 把调参结果写回脚本（只改 llama.cpp 组，跳过注释行、支持短/长别名，脚本里不存在的参数自动追加到 llama-server 行）。
 /// 返回新的脚本内容。
 pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     let mut out = content.to_string();
@@ -134,13 +215,41 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         (&["-ngl", "--gpu-layers"], &p.ngl),
         (&["-t", "--threads"], &p.threads),
         (&["-b", "--batch-size"], &p.batch),
+        (&["-ub", "--ubatch-size"], &p.ubatch),
         (&["-np", "--parallel"], &p.parallel),
+        (&["--n-cpu-moe"], &p.n_cpu_moe),
+        (&["--fit", "-fit"], &p.fit),
+        (&["--cache-ram", "-cram"], &p.cache_ram),
+        (&["--split-mode", "-sm"], &p.split_mode),
+        (&["--main-gpu", "-mg"], &p.main_gpu),
+        (&["--api-key"], &p.api_key),
         (&["--reasoning", "-rea"], &p.think),
     ];
 
     for (aliases, val) in specs {
-        let (next, _) = replace_flag_non_comment(&out, aliases, val);
-        out = next;
+        let v = val.trim();
+        if v.is_empty() {
+            continue;
+        }
+        let (next, hit) = replace_flag_non_comment(&out, aliases, v);
+        if hit {
+            out = next;
+        } else {
+            out = insert_llama_flag(&out, &format!("{} {}", aliases[0], v));
+        }
+    }
+
+    // 独立布尔开关：先清旧再按需追加，避免重复堆积
+    for (flag, enabled) in [
+        ("--jinja", p.jinja),
+        ("--no-mmap", p.no_mmap),
+        ("--mlock", p.mlock),
+        ("--no-warmup", p.no_warmup),
+    ] {
+        out = remove_bool_flag_non_comment(&out, flag);
+        if enabled {
+            out = insert_llama_flag(&out, flag);
+        }
     }
 
     // vision 开关：off 时注释掉 --mmproj 行，on 时取消注释，确保开关可逆
