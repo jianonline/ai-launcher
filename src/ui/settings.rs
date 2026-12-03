@@ -96,11 +96,15 @@ impl App {
         if let Some(l) = lang_change {
             self.config.lang = l.code().to_string();
             i18n::set(l);
-            let _ = self.config.save();
-            self.message = match l {
-                i18n::Lang::Zh => "已切换到中文".to_string(),
-                i18n::Lang::En => "Switched to English".to_string(),
-            };
+            if self.save_config() {
+                self.set_msg(
+                    match l {
+                        i18n::Lang::Zh => "已切换到中文",
+                        i18n::Lang::En => "Switched to English",
+                    },
+                    false,
+                );
+            }
         }
         if let Some(key) = theme_change {
             self.config.theme = key.clone();
@@ -116,13 +120,13 @@ impl App {
                 }
             }
             theme::apply(ui.ctx());
-            let _ = self.config.save();
+            let _ = self.save_config();
         }
         ui.horizontal(|ui| {
             let mut top = self.config.always_on_top;
             if ui.checkbox(&mut top, i18n::t("窗口置顶")).changed() {
                 self.config.always_on_top = top;
-                let _ = self.config.save();
+                let _ = self.save_config();
             }
             ui.label(
                 egui::RichText::new(i18n::t("保持窗口一直在最前面"))
@@ -137,7 +141,7 @@ impl App {
                 .changed()
             {
                 self.config.open_browser = ob;
-                let _ = self.config.save();
+                let _ = self.save_config();
             }
             ui.label(
                 egui::RichText::new(i18n::t("默认关；开着时模型起来后会自己开一次网页"))
@@ -155,7 +159,7 @@ impl App {
                 if let Ok(v) = self.log_days_buf.trim().parse::<u32>() {
                     if v != self.config.log_retention_days {
                         self.config.log_retention_days = v;
-                        let _ = self.config.save();
+                        let _ = self.save_config();
                     }
                     self.log_days_buf = v.to_string();
                 } else {
@@ -164,7 +168,7 @@ impl App {
             }
             if ui.button(i18n::t("清空日志")).clicked() {
                 let n = script::clear_logs();
-                self.message = crate::tf!("已清空 {} 个日志文件", n);
+                self.set_msg(crate::tf!("已清空 {} 个日志文件", n), false);
             }
             ui.label(
                 egui::RichText::new(i18n::t("启动时自动清理超过该天数的日志；0 表示不清理"))
@@ -192,11 +196,14 @@ impl App {
                 self.config.strata_path.clone(),
             );
             self.path_issues = script::check_script_paths(&self.scripts, &lp, &sp, &cp, &tp);
-            self.message = if self.path_issues.is_empty() {
-                i18n::t("脚本里没有失效的引擎路径").to_string()
-            } else {
-                crate::tf!("发现 {} 处失效引用", self.path_issues.len())
-            };
+            self.set_msg(
+                if self.path_issues.is_empty() {
+                    i18n::t("脚本里没有失效的引擎路径").to_string()
+                } else {
+                    crate::tf!("发现 {} 处失效引用", self.path_issues.len())
+                },
+                false,
+            );
         }
         if do_fix {
             let issues = self.path_issues.clone();
@@ -210,11 +217,17 @@ impl App {
             }
             self.path_issues.clear();
             self.refresh();
-            self.message = if bad.is_empty() {
-                crate::tf!("已修正 {} 处引用（原文件已备份为 .bak）", ok)
+            if bad.is_empty() {
+                self.set_msg(
+                    crate::tf!("已修正 {} 处引用（原文件已备份为 .bak）", ok),
+                    false,
+                );
             } else {
-                crate::tf!("修正 {} 处，失败：{}", ok, bad.join("; "))
-            };
+                self.set_msg(
+                    crate::tf!("修正 {} 处，失败：{}", ok, bad.join("; ")),
+                    true,
+                );
+            }
         }
         if self.path_issues.is_empty() {
             ui.label(
@@ -272,13 +285,16 @@ impl App {
             .changed()
         {
             self.config.comfy_pure = pure;
-            let _ = self.config.save();
-            self.message = if pure {
-                i18n::t("已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）").to_string()
-            } else {
-                i18n::t("已关闭纯净模式：ComfyUI 会加载全部插件，装过网页接管类插件的话首页会被它接管")
-                    .to_string()
-            };
+            if self.save_config() {
+                self.set_msg(
+                    if pure {
+                        i18n::t("已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）")
+                    } else {
+                        i18n::t("已关闭纯净模式：ComfyUI 会加载全部插件，装过网页接管类插件的话首页会被它接管")
+                    },
+                    false,
+                );
+            }
         }
         ui.label(
             egui::RichText::new(i18n::t("用第三方启动器打开时不受这里影响，仍走它自己的界面"))
@@ -490,18 +506,15 @@ impl App {
                 self.config.output_path = v.clone();
                 self.output_path_buf = v.clone();
                 self.output_path_synced = v;
-                match self.config.save() {
-                    Ok(_) => {
-                        let now = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
-                        self.message = crate::tf!("出图目录已保存：{}", now);
-                    }
-                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
+                if self.save_config() {
+                    let now = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
+                    self.set_msg(crate::tf!("出图目录已保存：{}", now), false);
                 }
             }
         }
         if out_open {
             let d = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
-            self.message = script::open_folder(&d);
+            self.set_msg(script::open_folder(&d), false);
         }
 
         // 处理动作（在借用结束后）
@@ -521,9 +534,11 @@ impl App {
                         self.comfy_ver = None;
                     }
                 }
-                let _ = self.config.save();
+                let saved = self.save_config();
                 self.sync_path_env_files();
-                self.message = i18n::t("已清除，恢复默认值").to_string();
+                if saved {
+                    self.set_msg(i18n::t("已清除，恢复默认值"), false);
+                }
             } else if pick {
                 let slot = i as u8;
                 self.spawn_picker(ui.ctx(), move || BgUiResult::PickedDir {
@@ -897,9 +912,11 @@ impl App {
                 *g = None;
             }
             system::invalidate_strata_archs_cache();
-            let _ = self.config.save();
+            let saved = self.save_config();
             self.sync_path_env_files();
-            self.message = i18n::t("已清除 Strata 路径，恢复自动识别").to_string();
+            if saved {
+                self.set_msg(i18n::t("已清除 Strata 路径，恢复自动识别"), false);
+            }
         } else if strata_pick {
             self.spawn_picker(ui.ctx(), || BgUiResult::PickedDir {
                 slot: 4,
@@ -1065,9 +1082,9 @@ impl App {
                         ..Default::default()
                     };
                     self.engine_poll_at = std::time::Instant::now();
-                    self.message = i18n::t("已开始下载 llama.cpp，进度见下方").to_string();
+                    self.set_msg(i18n::t("已开始下载 llama.cpp，进度见下方"), false);
                 }
-                Err(e) => self.message = crate::tf!("启动失败：{}", e),
+                Err(e) => self.set_msg(crate::tf!("启动失败：{}", e), true),
             }
         }
         if act_strata {
@@ -1081,9 +1098,9 @@ impl App {
                         ..Default::default()
                     };
                     self.engine_poll_at = std::time::Instant::now();
-                    self.message = i18n::t("已开始下载 Strata 安装包，进度见下方").to_string();
+                    self.set_msg(i18n::t("已开始下载 Strata 安装包，进度见下方"), false);
                 }
-                Err(e) => self.message = crate::tf!("启动失败：{}", e),
+                Err(e) => self.set_msg(crate::tf!("启动失败：{}", e), true),
             }
         }
         if pick_llama {
@@ -1100,7 +1117,7 @@ impl App {
         }
         if let Some(p) = open_dir {
             let _ = std::fs::create_dir_all(&p);
-            self.message = script::open_folder(&p.display().to_string());
+            self.set_msg(script::open_folder(&p.display().to_string()), false);
         }
 
         ui.add_space(12.0);
@@ -1124,12 +1141,16 @@ impl App {
         {
             self.config.lan_share = lan;
             script::set_lan_share(lan);
-            let _ = self.config.save();
-            self.message = if lan {
-                i18n::t("已开启局域网共享：启动后局域网设备可用下面的地址访问").to_string()
-            } else {
-                i18n::t("已关闭局域网共享：服务只监听 127.0.0.1").to_string()
-            };
+            if self.save_config() {
+                self.set_msg(
+                    if lan {
+                        i18n::t("已开启局域网共享：启动后局域网设备可用下面的地址访问")
+                    } else {
+                        i18n::t("已关闭局域网共享：服务只监听 127.0.0.1")
+                    },
+                    false,
+                );
+            }
         }
         ui.label(
             egui::RichText::new(i18n::t("共享时服务跑在独立端口上（不和本机默认端口抢），本机仍走原端口"))
@@ -1148,13 +1169,12 @@ impl App {
                 if p.parse::<u16>().is_ok_and(|n| n > 0) {
                     if p != self.config.lan_port_chat {
                         self.config.lan_port_chat = p.clone();
-                        let _ = self.config.save();
+                        let _ = self.save_config();
                     }
                     self.lan_port_chat_buf = p;
                 } else {
                     self.lan_port_chat_buf = self.config.lan_port_chat.clone();
-                    self.message = i18n::t("端口号必须是 1~65535 的整数").to_string();
-                    self.message_err = true;
+                    self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                 }
             }
             ui.add_space(14.0);
@@ -1169,13 +1189,12 @@ impl App {
                 if p.parse::<u16>().is_ok_and(|n| n > 0) {
                     if p != self.config.lan_port_draw {
                         self.config.lan_port_draw = p.clone();
-                        let _ = self.config.save();
+                        let _ = self.save_config();
                     }
                     self.lan_port_draw_buf = p;
                 } else {
                     self.lan_port_draw_buf = self.config.lan_port_draw.clone();
-                    self.message = i18n::t("端口号必须是 1~65535 的整数").to_string();
-                    self.message_err = true;
+                    self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                 }
             }
             ui.add_space(14.0);
@@ -1239,9 +1258,8 @@ impl App {
                     .hint_text(i18n::t("可选，留空则只用 Strata 自带 feed")),
             );
             if ui.button(i18n::t("保存")).clicked() {
-                match self.config.save() {
-                    Ok(_) => self.message = i18n::t("GitHub token 已保存").to_string(),
-                    Err(e) => self.message = crate::tf!("保存配置失败：{}", e),
+                if self.save_config() {
+                    self.set_msg(i18n::t("GitHub token 已保存"), false);
                 }
             }
             if ui
@@ -1298,20 +1316,23 @@ impl App {
         });
         if commit_proxy {
             let v = self.proxy_buf.trim().to_string();
+            let mut saved_ok = true;
             if v != self.config.proxy {
                 self.config.proxy = v.clone();
                 self.proxy_buf = v.clone();
                 self.proxy_synced = v.clone();
                 engine::set_proxy(&v);
-                let _ = self.config.save();
+                saved_ok = self.save_config();
             }
-            if proxy_save_btn && !run_proxy_test {
-                self.message = if self.config.proxy.is_empty() {
-                    i18n::t("已清除代理（恢复直连）").to_string()
-                } else {
-                    i18n::t("代理已保存").to_string()
-                };
-                self.message_err = false;
+            if saved_ok && proxy_save_btn && !run_proxy_test {
+                self.set_msg(
+                    if self.config.proxy.is_empty() {
+                        i18n::t("已清除代理（恢复直连）")
+                    } else {
+                        i18n::t("代理已保存")
+                    },
+                    false,
+                );
             }
         }
         if run_proxy_test {
@@ -1320,8 +1341,7 @@ impl App {
                 let (ok, msg) = system::test_proxy(&p);
                 BgUiResult::Toast { msg, err: !ok }
             }) {
-                self.message = i18n::t("正在测试代理连接…").to_string();
-                self.message_err = false;
+                self.set_msg(i18n::t("正在测试代理连接…"), false);
             }
         }
     }

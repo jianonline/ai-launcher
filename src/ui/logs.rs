@@ -13,9 +13,9 @@ impl App {
             if ui.button(i18n::t("清空日志")).clicked() {
                 if script::clear_log(s) {
                     self.log_cache.clear();
-                    self.message = i18n::t("日志已清空").to_string();
+                    self.set_msg(i18n::t("日志已清空"), false);
                 } else {
-                    self.message = i18n::t("日志被占用，等模型停稳再清").to_string();
+                    self.set_msg(i18n::t("日志被占用，等模型停稳再清"), true);
                 }
             }
             ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
@@ -170,6 +170,12 @@ impl App {
             if !loaded && !port.is_empty() {
                 ui.label(
                     egui::RichText::new(i18n::t("正在读取 /metrics…"))
+                        .weak()
+                        .size(12.0),
+                );
+            } else if port.is_empty() || !script::port_listening(port) {
+                ui.label(
+                    egui::RichText::new(i18n::t("模型未运行，暂无实时用量"))
                         .weak()
                         .size(12.0),
                 );

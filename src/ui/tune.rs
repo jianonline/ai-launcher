@@ -249,10 +249,13 @@ impl App {
                                 .and_then(|x| x.to_str())
                                 .unwrap_or("")
                                 .to_string();
-                            self.message = crate::tf!("已生成启动项：{}（启动后自动打开该工作流）", fname);
+                            self.set_msg(
+                                crate::tf!("已生成启动项：{}（启动后自动打开该工作流）", fname),
+                                false,
+                            );
                             self.refresh();
                         }
-                        Err(e) => self.message = crate::tf!("生成失败：{}", e),
+                        Err(e) => self.set_msg(crate::tf!("生成失败：{}", e), true),
                     }
                 }
             }
@@ -627,12 +630,8 @@ impl App {
                         {
                             entry.params = mp;
                         }
-                        let _ = self.model_store.save();
-                        self.edit_key = None;
-                        self.strata_model_edit_key = Some(format!("{}|{}|{}", m.name, new_ctx, new_par));
-                        if save_clicked {
-                            self.message = crate::tf!("已保存 {} 的 Strata 参数", m.name);
-                            self.message_err = false;
+                        if self.save_models() && save_clicked {
+                            self.set_msg(crate::tf!("已保存 {} 的 Strata 参数", m.name), false);
                         }
                     }
                 });
@@ -842,16 +841,17 @@ impl App {
                             .clicked()
                         {
                             if llama_dir.is_empty() {
-                                self.message = i18n::t("请先在设置里指定 llama.cpp 目录").to_string();
-                                self.message_err = true;
+                                self.set_msg(i18n::t("请先在设置里指定 llama.cpp 目录"), true);
                             } else if self.spawn_auto_tune(
                                 ui.ctx(),
                                 llama_dir.clone(),
                                 m.path.clone(),
                                 m.name.clone(),
                             ) {
-                                self.message = crate::tf!("正在重新调优 {}（约 1~3 分钟）…", m.name);
-                                self.message_err = false;
+                                self.set_msg(
+                                    crate::tf!("正在重新调优 {}（约 1~3 分钟）…", m.name),
+                                    false,
+                                );
                             }
                         }
                         if tuning {
@@ -863,17 +863,14 @@ impl App {
                         let trimmed_key = self.m_edit.api_key.trim().to_string();
                         if !script::valid_api_key(&trimmed_key) {
                             self.m_edit.api_key = m.params.api_key.clone();
-                            self.message = i18n::t("API Key 不能包含空格、引号或特殊符号").to_string();
-                            self.message_err = true;
+                            self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                         } else {
                             self.m_edit.api_key = trimmed_key;
                             if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
                                 entry.params = self.m_edit.clone();
                             }
-                            let _ = self.model_store.save();
-                            if save_clicked {
-                                self.message = crate::tf!("已保存 {} 的 llama.cpp 参数", m.name);
-                                self.message_err = false;
+                            if self.save_models() && save_clicked {
+                                self.set_msg(crate::tf!("已保存 {} 的 llama.cpp 参数", m.name), false);
                             }
                         }
                     }
@@ -906,7 +903,7 @@ impl App {
             self.strata_plan_slot.lock().ok().and_then(|mut g| g.take())
         {
             self.strata_plan = Some((plan_key, plan_out));
-            self.message = i18n::t("已生成调参计划").to_string();
+            self.set_msg(i18n::t("已生成调参计划"), false);
         }
         let model = self.strata_model_cache.clone();
         let bin = self
@@ -1148,10 +1145,13 @@ impl App {
                 let fresh = script::apply_strata_tune(&s.read_content(), p);
                 match s.write_content(&fresh) {
                     Ok(_) => {
-                        self.message = crate::tf!("已保存 {} 号启动参数，下次启动生效", s.num);
+                        self.set_msg(
+                            crate::tf!("已保存 {} 号启动参数，下次启动生效", s.num),
+                            false,
+                        );
                         self.strata_params_num = None;
                     }
-                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
+                    Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                 }
             }
             if ui.button(i18n::t("还原")).clicked() {
@@ -1256,9 +1256,7 @@ impl App {
                         });
                         if bad {
                             self.strata_api_key_buf = self.strata_api_key_saved.clone();
-                            self.message =
-                                i18n::t("API Key 不能包含空格、引号或特殊符号").to_string();
-                            self.message_err = true;
+                            self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                         } else if trimmed != self.strata_api_key_saved {
                             if script::set_meta(&s.path, "@api_key", &trimmed).is_ok() {
                                 self.strata_api_key_saved = trimmed.clone();
@@ -1310,7 +1308,7 @@ impl App {
                         }
                         ctx.request_repaint();
                     });
-                    self.message = i18n::t("正在生成调参计划…").to_string();
+                    self.set_msg(i18n::t("正在生成调参计划…"), false);
                 }
             }
             if ui
@@ -1328,15 +1326,17 @@ impl App {
                         .iter()
                         .any(|m| script::model_running(m, &procs_now));
                 if script::port_listening(&s.port) {
-                    self.message = crate::tf!(
-                        "端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉",
-                        s.port
+                    self.set_msg(
+                        crate::tf!("端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉", s.port),
+                        true,
                     );
                 } else if any_other_running {
-                    self.message = i18n::t("当前有其他模型在运行，调参要独占显卡，请先全部停掉")
-                        .to_string();
+                    self.set_msg(
+                        i18n::t("当前有其他模型在运行，调参要独占显卡，请先全部停掉"),
+                        true,
+                    );
                 } else if self.strata_tune_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    self.message = i18n::t("已有调参任务在跑").to_string();
+                    self.set_msg(i18n::t("已有调参任务在跑"), true);
                 } else {
                     if let Ok(mut g) = self.strata_tune_key.lock() {
                         *g = Some(skey.clone());
@@ -1418,7 +1418,7 @@ impl App {
                         }
                         ctx.request_repaint();
                     });
-                    self.message = crate::tf!("已开始调参（{}），会跑一段时间", self.strata_mode.clone());
+                    self.set_msg(crate::tf!("已开始调参（{}），会跑一段时间", self.strata_mode.clone()), false);
                 }
             }
             if busy || plan_busy {
@@ -1634,22 +1634,19 @@ impl App {
             if ui.button(i18n::t("保存并应用")).clicked() {
                 let trimmed_key = params.api_key.trim().to_string();
                 if !script::valid_api_key(&trimmed_key) {
-                    self.message = i18n::t("API Key 不能包含空格、引号或特殊符号").to_string();
-                    self.message_err = true;
+                    self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                 } else {
                     params.api_key = trimmed_key;
                     let content = s.read_content();
                     let new_content = script::apply_tune(&content, params);
                     match s.write_content(&new_content) {
                         Ok(_) => {
-                            self.message = crate::tf!("已保存 {} 号参数，下次启动生效", s.num);
-                            self.message_err = false;
+                            self.set_msg(crate::tf!("已保存 {} 号参数，下次启动生效", s.num), false);
                             // 重置调参缓存
                             self.tune_num = None;
                         }
                         Err(e) => {
-                            self.message = crate::tf!("保存失败：{}", e);
-                            self.message_err = true;
+                            self.set_msg(crate::tf!("保存失败：{}", e), true);
                         }
                     }
                 }
@@ -1680,7 +1677,6 @@ impl App {
         }
 
         // 结果展示（仅展示当前脚本的 bench 结果，防止切脚本后误应用到别的模型）
-        let mut clear_bench = false;
         if let Some((res_key, results)) = &self.bench_results {
             if res_key == &key {
                 ui.add_space(8.0);
@@ -1710,16 +1706,15 @@ impl App {
                     });
                 }
                 if let Some((ngl, fa)) = apply_best {
-                    // 把最优 ngl/fa 写入调参表单，用户再点保存，或直接写脚本
+                    // 把最优 ngl/fa 写入调参表单，保留对比表格供继续查看
                     params.ngl = ngl.to_string();
                     params.fa = fa.clone();
-                    self.message = crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa);
-                    clear_bench = true;
+                    self.set_msg(
+                        crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa),
+                        false,
+                    );
                 }
             }
-        }
-        if clear_bench {
-            self.bench_results = None;
         }
 
         if do_bench {

@@ -849,6 +849,29 @@ impl App {
         });
     }
 
+    pub(crate) fn set_msg(&mut self, msg: impl Into<String>, err: bool) {
+        self.message = msg.into();
+        self.message_err = err;
+    }
+
+    pub(crate) fn save_config(&mut self) -> bool {
+        if let Err(e) = self.config.save() {
+            self.set_msg(crate::tf!("保存配置失败：{}", e), true);
+            false
+        } else {
+            true
+        }
+    }
+
+    pub(crate) fn save_models(&mut self) -> bool {
+        if let Err(e) = self.model_store.save() {
+            self.set_msg(crate::tf!("保存失败：{}", e), true);
+            false
+        } else {
+            true
+        }
+    }
+
     fn refresh(&mut self) {
         self.scripts = script::scan_scripts();
         // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 clone

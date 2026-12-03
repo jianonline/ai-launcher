@@ -5,6 +5,34 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.85] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.0.84` GitHub Actions 交叉编译报错 (`E0433`)**：将 `Cargo.toml` 中的 `winres = "0.1"` 从 `[target.'cfg(windows)'.build-dependencies]` 移回 `[build-dependencies]`，确保在 Linux 主机执行 `cargo build --release --target x86_64-pc-windows-gnu` 时 `build.rs` 能正常链接 `winres`。
+- **修复状态提示颜色残留与静默丢弃保存错误**：在 `src/main.rs` 新增 `App::set_msg`、`App::save_config` 与 `App::save_models` 辅助方法并统一替换 `panels.rs`、`tune.rs`、`logs.rs`、`library.rs`、`settings.rs` 中的直接赋值与 `let _ = *.save()`，消除 `message_err` 错色及配置/模型库写盘失败静默吞错问题。
+- **修复手动停机误报意外退出**：在 `BgActionResult::Stop` 与 `BgActionResult::Message` 处理中同步清理 `self.was_running`，避免点击「停止」或「■ 一键停止」后误触发意外退出提示。
+- **修复界面交互与表单覆盖问题**：模型详情页 `edit_key` 仅绑定模型名（不再因切换至调参页而覆盖未保存的表单输入）；切换左侧筛选标签时自动清理 `self.editing` 原地改名状态；未选中条目时禁用「删除选中」按钮；修复浅色主题下底部「■ 一键停止」按钮文字与背景对比度。
+- **修复未运行模型的用量页误导提示**：`usage_tab` 在模型未运行或端口未监听时改显示中性提示「模型未运行，暂无实时用量」，并清理 `tune.rs` 中未使用的 `clear_bench` 残留代码。
+
+#### 改进 (Changed)
+- **清理 `i18n.rs` 冗余翻译**：移除 45 条已废弃的英文映射（含 5 条带前导空格的重复条目），补充「模型未运行，暂无实时用量」英文翻译（526 条映射，0 重复、0 缺失、0 冗余）。
+
+### English
+
+#### Fixed
+- **Fixed `v1.0.84` GitHub Actions cross-compile error (`E0433`)**: Moved `winres = "0.1"` back from `[target.'cfg(windows)'.build-dependencies]` to `[build-dependencies]` in `Cargo.toml` so `build.rs` can resolve `winres` when cross-compiling from Linux hosts (`--target x86_64-pc-windows-gnu`).
+- **Fixed stale toast error colors & silent config/model save failures**: Added `App::set_msg`, `App::save_config`, and `App::save_models` in `src/main.rs` and migrated `panels.rs`, `tune.rs`, `logs.rs`, `library.rs`, and `settings.rs` away from raw `self.message =` assignments and `let _ = *.save()`.
+- **Fixed false crash alert on manual Stop**: Cleared stopped keys (or all keys on Stop-All) from `self.was_running` in `BgActionResult::Stop` / `Message` so manual stops never trigger unexpected-exit alerts.
+- **Fixed UI state & contrast issues**: Keyed Model Detail `edit_key` on `m.name` to preserve unsaved inputs across tab switches; cleared `self.editing` when changing sidebar filters; disabled "Delete selected" when nothing is selected; improved light-theme contrast on the runbar "■ Stop all" button.
+- **Improved Usage tab idle state & dead-code cleanup**: Displayed a neutral `"Model is not running - no live usage yet"` notice in `usage_tab` when stopped, and removed unused `clear_bench` code in `tune.rs`.
+
+#### Changed
+- **Cleaned up `i18n.rs`**: Removed 45 unused entries (including 5 leading-space duplicates) and added the translation for `"Model is not running - no live usage yet"` (526 entries; 0 duplicates, 0 missing, 0 unused).
+
+---
+
 ## [v1.0.84] - 2026-12-03
 
 ### 简体中文

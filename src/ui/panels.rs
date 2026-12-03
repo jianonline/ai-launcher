@@ -355,9 +355,11 @@ impl eframe::App for App {
                     if keys.is_empty() {
                         self.launching.clear();
                         self.last_launch = None;
+                        self.was_running.clear();
                     } else {
                         for k in &keys {
                             self.launching.remove(k);
+                            self.was_running.remove(k);
                             if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
                                 self.last_launch = None;
                             }
@@ -371,6 +373,7 @@ impl eframe::App for App {
                 BgActionResult::Message { stopped, msg, failed } => {
                     for k in &stopped {
                         self.launching.remove(k);
+                        self.was_running.remove(k);
                         if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
                             self.last_launch = None;
                         }
@@ -383,8 +386,7 @@ impl eframe::App for App {
             if self.launch_log.len() > 200 {
                 self.launch_log.drain(..50);
             }
-            self.message = msg;
-            self.message_err = failed;
+            self.set_msg(msg, failed);
             self.spawn_proc_probe(ctx);
             self.refresh();
         }
@@ -415,7 +417,7 @@ impl eframe::App for App {
                     system::invalidate_strata_archs_cache();
                     self.message = crate::tf!("Strata 已就绪：{}", job.version);
                 }
-                let _ = self.config.save();
+                let _ = self.save_config();
                 self.sync_path_env_files();
                 self.refresh();
             }
@@ -492,6 +494,7 @@ impl eframe::App for App {
                     });
                 ui.add_space(4.0);
                 // 分组过滤按钮
+                let prev_filter = self.filter;
                 ui.horizontal(|ui| {
                     filter_button(ui, i18n::t("全部"), Filter::All, &mut self.filter);
                     filter_button(ui, "llama", Filter::Kind(ScriptKind::Llama), &mut self.filter);
@@ -508,6 +511,10 @@ impl eframe::App for App {
                         filter_button(ui, "SD", Filter::Kind(ScriptKind::Diffusers), &mut self.filter);
                     }
                 });
+                if self.filter != prev_filter {
+                    self.editing = None;
+                    self.edit_focus = false;
+                }
                 ui.separator();
 
                 // 删除/导入按钮
@@ -515,7 +522,10 @@ impl eframe::App for App {
                 let mut do_import = false;
                 ui.horizontal(|ui| {
                     if ui
-                        .add(egui::Button::new(egui::RichText::new(i18n::t("删除选中")).size(12.0)))
+                        .add_enabled(
+                            self.selected.is_some(),
+                            egui::Button::new(egui::RichText::new(i18n::t("删除选中")).size(12.0)),
+                        )
                         .clicked()
                     {
                         do_delete = true;
@@ -534,11 +544,11 @@ impl eframe::App for App {
                             SelectedItem::Script(path) => {
                                 if let Some(s) = self.scripts.iter().find(|x| &x.path == &path) {
                                     if s.running || s.loading {
-                                        self.message = i18n::t("模型在运行，先停止再删除").to_string();
+                                        self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
                                     } else if let Err(e) = std::fs::remove_file(&s.path) {
-                                        self.message = crate::tf!("删除失败：{}", e);
+                                        self.set_msg(crate::tf!("删除失败：{}", e), true);
                                     } else {
-                                        self.message = crate::tf!("已删除 {} 号脚本", s.num);
+                                        self.set_msg(crate::tf!("已删除 {} 号脚本", s.num), false);
                                         self.selected = None;
                                         self.refresh();
                                     }
@@ -558,13 +568,12 @@ impl eframe::App for App {
                                     .tune_busy
                                     .load(std::sync::atomic::Ordering::SeqCst);
                                 if is_running || is_tuning {
-                                    self.message = i18n::t("模型在运行，先停止再删除").to_string();
-                                    self.message_err = true;
+                                    self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
                                 } else {
                                     self.model_store.remove(&name);
-                                    let _ = self.model_store.save();
-                                    self.message = crate::tf!("已删除模型 {}", name);
-                                    self.message_err = false;
+                                    if self.save_models() {
+                                        self.set_msg(crate::tf!("已删除模型 {}", name), false);
+                                    }
                                     self.selected = None;
                                 }
                             }
@@ -784,31 +793,29 @@ impl eframe::App for App {
                                     .tune_busy
                                     .load(std::sync::atomic::Ordering::SeqCst);
                                 if is_running || is_tuning {
-                                    self.message = i18n::t("模型正在运行或调优，请先停止再改名").to_string();
-                                    self.message_err = true;
+                                    self.set_msg(i18n::t("模型正在运行或调优，请先停止再改名"), true);
                                 } else if self.model_store.rename(old, &new) {
-                                    let _ = self.model_store.save();
-                                    if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == old) {
-                                        self.selected = Some(SelectedItem::Model(new.clone()));
+                                    if self.save_models() {
+                                        if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == old) {
+                                            self.selected = Some(SelectedItem::Model(new.clone()));
+                                        }
+                                        self.edit_key = None;
+                                        self.set_msg(crate::tf!("已改名为 {}", new), false);
                                     }
-                                    self.edit_key = None;
-                                    self.message = crate::tf!("已改名为 {}", new);
-                                    self.message_err = false;
                                 } else {
-                                    self.message = i18n::t("改名失败：名字为空或重名").to_string();
-                                    self.message_err = true;
+                                    self.set_msg(i18n::t("改名失败：名字为空或重名"), true);
                                 }
                             }
                             SelectedItem::Script(path) => {
                                 if new.is_empty() {
-                                    self.message = i18n::t("名字不能为空").to_string();
+                                    self.set_msg(i18n::t("名字不能为空"), true);
                                 } else if let Some(sc) = self.scripts.iter().find(|x| &x.path == path) {
                                     match script::set_meta(&sc.path, "@name", &new) {
                                         Ok(_) => {
-                                            self.message = crate::tf!("已改名为 {}", new);
+                                            self.set_msg(crate::tf!("已改名为 {}", new), false);
                                             self.refresh();
                                         }
-                                        Err(e) => self.message = crate::tf!("改名失败：{}", e),
+                                        Err(e) => self.set_msg(crate::tf!("改名失败：{}", e), true),
                                     }
                                 }
                             }
@@ -968,9 +975,17 @@ impl eframe::App for App {
                                             !action_busy,
                                             egui::Button::new(
                                                 egui::RichText::new(i18n::t("■ 一键停止"))
-                                                    .color(egui::Color32::from_rgb(255, 92, 92)),
+                                                    .color(if th.dark {
+                                                        egui::Color32::from_rgb(255, 92, 92)
+                                                    } else {
+                                                        egui::Color32::from_rgb(185, 28, 28)
+                                                    }),
                                             )
-                                            .fill(egui::Color32::from_rgb(36, 18, 18))
+                                            .fill(if th.dark {
+                                                egui::Color32::from_rgb(36, 18, 18)
+                                            } else {
+                                                egui::Color32::from_rgb(254, 226, 226)
+                                            })
                                             .min_size(egui::vec2(130.0, 30.0)),
                                         )
                                         .clicked()
@@ -1670,24 +1685,9 @@ impl eframe::App for App {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         // key 里带上生效参数与基础字段：调优/保存后变了就重新预填，
                         // 用户手动改输入框不会动 m，所以不会被打断。
-                        let key = format!(
-                            "m:{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-                            m.name,
-                            m.port,
-                            m.path,
-                            m.note,
-                            m.params.ctx,
-                            m.params.ngl,
-                            m.params.fa,
-                            m.params.threads,
-                            m.params.batch,
-                            m.params.parallel,
-                            m.params.kv,
-                            m.params.tune,
-                            m.params.extra
-                        );
+                        let key = format!("m:{}", m.name);
                         if self.edit_key.as_deref() != Some(key.as_str()) {
-                            self.edit_key = Some(key.clone());
+                            self.edit_key = Some(key);
                             self.edit_path = m.path.clone();
                             // 端口输入框预填模型自身配置的端口，避免把临时局域网共享端口写死进配置
                             self.edit_port = if m.port.is_empty() {
@@ -1781,13 +1781,14 @@ impl eframe::App for App {
                             {
                                 entry.engine = v.clone();
                             }
-                            let _ = self.model_store.save();
-                            let shown = match v.as_str() {
-                                "llama" => "llama.cpp",
-                                "strata" => "Strata",
-                                _ => i18n::t("自动"),
-                            };
-                            self.message = crate::tf!("{} 的引擎已设为 {}", m.name, shown);
+                            if self.save_models() {
+                                let shown = match v.as_str() {
+                                    "llama" => "llama.cpp",
+                                    "strata" => "Strata",
+                                    _ => i18n::t("自动"),
+                                };
+                                self.set_msg(crate::tf!("{} 的引擎已设为 {}", m.name, shown), false);
+                            }
                         }
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(i18n::t("端口")).weak());
@@ -1908,10 +1909,10 @@ impl eframe::App for App {
                                         };
                                     }
                                 }
-                                let _ = self.model_store.save();
-                                self.edit_key = None;
-                                self.message = crate::tf!("{} 已保存", m.name);
-                                self.message_err = false;
+                                if self.save_models() {
+                                    self.edit_key = None;
+                                    self.set_msg(crate::tf!("{} 已保存", m.name), false);
+                                }
                             }
                         }
                     });

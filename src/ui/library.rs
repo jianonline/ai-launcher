@@ -169,12 +169,10 @@ impl App {
         }
 
         if added.is_empty() {
-            self.message = i18n::t("这些模型已经在库里了").to_string();
-            self.message_err = false;
+            self.set_msg(i18n::t("这些模型已经在库里了"), false);
             return;
         }
-        let _ = self.model_store.save();
-        self.message_err = false;
+        let saved_ok = self.save_models();
         if added.len() == 1 {
             self.selected = Some(SelectedItem::Model(added[0].0.clone()));
             self.edit_key = None;
@@ -182,23 +180,29 @@ impl App {
                 self.tab = Tab::Detail;
             }
         }
+        if !saved_ok {
+            return;
+        }
 
         if added.len() > 1 || llama_dir.is_empty() || added[0].3 {
             let names: Vec<String> = added
                 .iter()
                 .map(|(n, _, p, _)| format!("{}(:{})", n, p))
                 .collect();
-            self.message = crate::tf!("已添加 {}", names.join("、"));
+            self.set_msg(crate::tf!("已添加 {}", names.join("、")), false);
             return;
         }
 
         // 单个 llama.cpp 模型且配置好了 llama.cpp：保持「添加即自动调优」
         if let Some((name, path_str, port, _)) = added.into_iter().next() {
             if self.spawn_auto_tune(ctx, llama_dir.to_string(), path_str, name.clone()) {
-                self.message = crate::tf!(
-                    "已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…",
-                    name,
-                    port
+                self.set_msg(
+                    crate::tf!(
+                        "已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…",
+                        name,
+                        port
+                    ),
+                    false,
                 );
             }
         }
@@ -411,7 +415,10 @@ impl App {
                         m.path.clone(),
                         m.name.clone(),
                     ) {
-                        self.message = crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name);
+                        self.set_msg(
+                            crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name),
+                            false,
+                        );
                     }
                 }
                 "detail" => {
@@ -424,20 +431,24 @@ impl App {
                         self.selected = None;
                     }
                     self.model_store.remove(&m.name);
-                    let _ = self.model_store.save();
-                    self.message = crate::tf!("已删除 {}", m.name);
-                    self.message_err = false;
+                    if self.save_models() {
+                        self.set_msg(crate::tf!("已删除 {}", m.name), false);
+                    }
                 }
                 "add_vision" => {
                     // 自动找同目录 mmproj 文件并关联
                     if let Some(mmproj) = script::find_mmproj(&m.path) {
                         if let Some(existing) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
                             existing.mmproj = mmproj.clone();
-                            let _ = self.model_store.save();
-                            self.message = crate::tf!("已为 {} 添加视觉：{}", m.name, mmproj);
+                            if self.save_models() {
+                                self.set_msg(
+                                    crate::tf!("已为 {} 添加视觉：{}", m.name, mmproj),
+                                    false,
+                                );
+                            }
                         }
                     } else {
-                        self.message = i18n::t("未找到 mmproj 文件").to_string();
+                        self.set_msg(i18n::t("未找到 mmproj 文件"), true);
                     }
                 }
                 _ => {}
