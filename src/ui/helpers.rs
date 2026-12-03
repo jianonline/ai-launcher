@@ -271,7 +271,7 @@ if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Enc
 pub(crate) fn pick_gguf_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let filter = i18n::t("GGUF 模型 (*.gguf)|*.gguf|所有文件|*.*");
+        let filter = i18n::t("模型文件 (*.gguf;*.strata)|*.gguf;*.strata|所有文件|*.*");
         let ps = format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
@@ -288,9 +288,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(not(target_os = "windows"))]
     {
-        let zf = format!("--file-filter={}", i18n::t("GGUF 模型 | *.gguf"));
+        let zf = format!("--file-filter={}", i18n::t("模型文件 | *.gguf *.strata"));
         let (prog, args): (&str, Vec<&str>) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
-            ("kdialog", vec!["--getopenfilename", ".", "*.gguf"])
+            ("kdialog", vec!["--getopenfilename", ".", "*.gguf *.strata"])
         } else {
             ("zenity", vec!["--file-selection", zf.as_str()])
         };

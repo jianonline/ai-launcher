@@ -965,7 +965,10 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
             }
         } else {
             let _ = crate::proc::hidden("pkill")
-                .args(["-f", &format!("llama-server .*--port {}", port)])
+                .args([
+                    "-f",
+                    &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", port),
+                ])
                 .output();
         }
         invalidate_port_cache();

@@ -977,14 +977,25 @@ pub fn engine_for_arch(arch: &str) -> &'static str {
     }
 }
 
-/// 这个模型最终该用哪个引擎：用户手选优先，否则按缓存的 arch 判断（读不到就 llama.cpp，
-/// llama.cpp 覆盖面更广，失败率更低）。
+/// 判断路径是否为 Strata 专属模型格式（`.strata`）。
+pub fn is_strata_file(path: &str) -> bool {
+    std::path::Path::new(path.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("strata"))
+        .unwrap_or(false)
+}
+
+/// 这个模型最终该用哪个引擎：用户手选优先，`.strata` 文件默认走 Strata，
+/// 否则按缓存的 GGUF arch 判断（读不到就 llama.cpp，覆盖面更广、失败率更低）。
 pub fn resolve_engine(m: &crate::model_store::LlamaModel) -> &'static str {
     match m.engine.trim().to_ascii_lowercase().as_str() {
         "llama" => "llama",
         "strata" => "strata",
         _ => {
-            if m.arch.is_empty() {
+            if is_strata_file(&m.path) {
+                "strata"
+            } else if m.arch.is_empty() {
                 "llama"
             } else {
                 engine_for_arch(&m.arch)
@@ -1107,6 +1118,9 @@ pub(super) fn estimate_ctx(model_path: &str, meta: &GgufMeta) -> String {
 }
 
 pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::model_store::ModelParams> {
+    if is_strata_file(model_path) {
+        return None;
+    }
     let exe = if is_windows() { "llama-bench.exe" } else { "llama-bench" };
     let bench = std::path::Path::new(llama_bin_dir).join(exe);
     if !bench.exists() {

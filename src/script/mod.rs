@@ -593,7 +593,12 @@ fn extract_model_files(content: &str) -> Vec<String> {
     for key in ["MODEL", "MMPROJ", "MTP", "DIFFUSION", "LLM", "VAE", "LORA_FILE"] {
         if let Some(v) = extract_var(content, key) {
             if let Some(name) = Path::new(&v).file_name().and_then(|n| n.to_str()) {
-                if name.ends_with(".gguf") || name.ends_with(".safetensors") || name.ends_with(".bin") {
+                let low = name.to_ascii_lowercase();
+                if low.ends_with(".gguf")
+                    || low.ends_with(".strata")
+                    || low.ends_with(".safetensors")
+                    || low.ends_with(".bin")
+                {
                     files.push(name.to_string());
                 }
             }

@@ -774,4 +774,12 @@ static EN: &[(&str, &str)] = &[
     ("留空=不鉴权", "Empty = no auth"),
     ("已保存 {} 的 llama.cpp 参数", "Saved llama.cpp parameters for {}"),
     ("只填想改的项，留空 = 用脚本原值；改动会标黄，脚本里没有的项会自动追加", "Fill only what you want to change; empty = script default; edits are highlighted and missing flags are appended"),
+    ("模型文件 (*.gguf;*.strata)|*.gguf;*.strata|所有文件|*.*", "Model files (*.gguf;*.strata)|*.gguf;*.strata|All files|*.*"),
+    ("模型文件 | *.gguf *.strata", "Model files | *.gguf *.strata"),
+    ("选 .gguf / .strata 文件 → 自动判断引擎 → 调优参数 → 一键启动，无需脚本", "Pick a .gguf / .strata file -> auto-detect engine -> tune params -> one-click start, no scripts needed"),
+    ("（选 .gguf / .strata 文件）", "(choose a .gguf / .strata file)"),
+    ("可以把 .gguf / .strata 文件或文件夹直接拖进任意页面", "Drop .gguf / .strata files or folders anywhere in this window"),
+    ("仅支持拖入 .gguf 或 .strata 模型文件（或包含它们的文件夹）", "Only .gguf or .strata model files (or folders containing them) are supported"),
+    ("松开即可导入到模型库（支持 .gguf / .strata 文件或文件夹）", "Drop to import into Model Library (.gguf / .strata files or folders)"),
+    ("实际用 {}（.strata 格式）", "Using {} (.strata format)"),
 ];

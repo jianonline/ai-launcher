@@ -1616,7 +1616,9 @@ impl eframe::App for App {
                             let resolved = script::resolve_engine(&m);
                             let shown = if resolved == "strata" { "Strata" } else { "llama.cpp" };
                             let why = if m.engine.is_empty() {
-                                if m.arch.is_empty() {
+                                if script::is_strata_file(&m.path) {
+                                    crate::tf!("实际用 {}（.strata 格式）", shown)
+                                } else if m.arch.is_empty() {
                                     crate::tf!("实际用 {}（架构未知）", shown)
                                 } else {
                                     crate::tf!("实际用 {}（架构 {}）", shown, m.arch)
@@ -1731,10 +1733,19 @@ impl eframe::App for App {
                                     entry.params.parallel = nparams.parallel;
                                     entry.params.extra = nparams.extra;
                                     if path_changed {
-                                        entry.arch = script::read_gguf_meta(&npath)
-                                            .map(|g| g.arch)
-                                            .unwrap_or_default();
-                                        entry.mmproj = script::find_mmproj(&npath).unwrap_or_default();
+                                        let is_strata_ext = script::is_strata_file(&npath);
+                                        entry.arch = if is_strata_ext {
+                                            String::new()
+                                        } else {
+                                            script::read_gguf_meta(&npath)
+                                                .map(|g| g.arch)
+                                                .unwrap_or_default()
+                                        };
+                                        entry.mmproj = if is_strata_ext {
+                                            String::new()
+                                        } else {
+                                            script::find_mmproj(&npath).unwrap_or_default()
+                                        };
                                     }
                                 }
                                 let _ = self.model_store.save();
@@ -1838,6 +1849,49 @@ impl eframe::App for App {
             }
         });
 
+        // 全局拖拽导入模型文件（任意标签页都可拖入 .gguf / .strata 文件或包含它们的文件夹）
+        let raw_dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !raw_dropped.is_empty() {
+            let models = collect_dropped_model_paths(raw_dropped);
+            if !models.is_empty() {
+                let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                self.add_models_from_paths(ctx, models, &llama_dir);
+            } else {
+                self.message =
+                    i18n::t("仅支持拖入 .gguf 或 .strata 模型文件（或包含它们的文件夹）").to_string();
+                self.message_err = true;
+            }
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("model_drop_overlay"),
+            ));
+            painter.rect_filled(
+                screen,
+                egui::Rounding::ZERO,
+                egui::Color32::from_rgba_unmultiplied(12, 16, 24, 185),
+            );
+            painter.rect_stroke(
+                screen.shrink(28.0),
+                egui::Rounding::same(14.0),
+                egui::Stroke::new(2.0, theme::ACCENT),
+            );
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                i18n::t("松开即可导入到模型库（支持 .gguf / .strata 文件或文件夹）"),
+                egui::FontId::proportional(20.0),
+                egui::Color32::WHITE,
+            );
+        }
     }
 }
 

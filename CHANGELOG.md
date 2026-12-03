@@ -5,6 +5,38 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.80] - 2026-12-03
+
+### 简体中文
+
+#### 新增 (Added)
+- **完整支持 Strata `.strata` 格式模型**：
+  - 模型库导入、文件选择器（Windows / Linux `zenity` / `kdialog`）与脚本模型扫描同步支持 `.strata` 与 `.gguf` 文件。
+  - 新增 `is_strata_file()`，自动剥离 `.strata` 扩展名、跳过 GGUF 头部解析与 `llama-bench` 自动调优、自动路由至 Strata 引擎、默认从 `8192` 起分配端口，并在模型详情页显示「实际用 Strata（.strata 格式）」。
+- **全局拖拽导入模型文件到模型库**：
+  - 将拖拽导入由「模型库」页提升至主窗口全局生效，任意页面直接拖入 `.gguf` / `.strata` 模型文件或包含它们的文件夹即可自动入库（单层目录扫描）。
+  - 拖入文件悬停在窗口上方时显示高亮边框与提示遮罩；拖入不支持的文件类型时给出明确错误提示；单个模型导入成功后自动选中该模型。
+
+#### 修复 (Fixed)
+- **拖拽/扫目录自动过滤 `mmproj` 视觉投影文件**：新增 `is_mmproj_file()`，拖入整个模型目录或多选文件时自动跳过 `mmproj-*.gguf`，避免把视觉投影权重误当作独立对话模型入库。
+- **修复 Linux 停止模型库直启 llama.cpp 时的端口前缀误匹配**：`stop_llama_direct()` 兜底 `pkill -f` 补齐 `--port(=|[[:space:]]+)<port>([[:space:]]|$)` 词边界，防止端口 `808` 误杀 `8080`。
+
+### English
+
+#### Added
+- **Full `.strata` model format support**:
+  - Model Library import, file pickers (Windows / Linux `zenity` / `kdialog`), and script model scanning now recognize `.strata` alongside `.gguf`.
+  - Added `is_strata_file()` to strip `.strata` suffixes, skip GGUF header parsing and `llama-bench` auto-tuning, route automatically to the Strata engine, allocate default ports starting from `8192`, and display `Using Strata (.strata format)` in Model Detail.
+- **Global drag-and-drop into Model Library**:
+  - Promoted drag-and-drop import to the entire window so dropping `.gguf` / `.strata` files or folders containing them works from any tab (with 1-level directory scanning).
+  - Added a foreground drag-hover overlay with accent border and prompt, explicit feedback when dropping unsupported files, and automatic selection when a single model is imported.
+
+#### Fixed
+- **Filtered `mmproj` vision projector files during drag/folder import**: Added `is_mmproj_file()` so dropping a model folder or multi-selecting files skips `mmproj-*.gguf` instead of importing it as a standalone chat model.
+- **Fixed Linux `stop_llama_direct()` port prefix over-matching**: Added strict `--port(=|[[:space:]]+)<port>([[:space:]]|$)` word boundaries to the fallback `pkill -f` pattern so port `808` cannot match `8080`.
+
+---
+
 ## [v1.0.79] - 2026-12-03
 
 ### 简体中文
