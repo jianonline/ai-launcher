@@ -828,6 +828,18 @@ impl App {
         }
     }
 
+    /// 立即把当前引擎路径与开关同步到 scripts/*-path.bat，供外部脚本及时读取。
+    pub(crate) fn sync_path_env_files(&self) {
+        let _ = script::write_path_env_files(&script::LaunchPaths {
+            llama: self.config.llama_path.clone(),
+            sd: self.config.sd_path.clone(),
+            comfy: self.config.comfy_path.clone(),
+            strata: self.config.strata_path.clone(),
+            comfy_pure: self.config.comfy_pure,
+            open_browser: self.config.open_browser,
+        });
+    }
+
     fn refresh(&mut self) {
         self.scripts = script::scan_scripts();
         // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 clone
@@ -1201,7 +1213,13 @@ impl App {
                         m.params.parallel = params.parallel;
                         let _ = self.model_store.save();
                         // 清空详情/调参页编辑缓冲，防止停在当前页时旧值反覆写
-                        if self.edit_key.as_deref() == Some(format!("m:{}", name).as_str()) {
+                        let prefix = format!("m:{}|", name);
+                        let exact = format!("m:{}", name);
+                        if self
+                            .edit_key
+                            .as_deref()
+                            .is_some_and(|k| k == exact || k.starts_with(&prefix))
+                        {
                             self.edit_key = None;
                         }
                         self.strata_model_edit_key = None;

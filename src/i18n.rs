@@ -787,4 +787,6 @@ static EN: &[(&str, &str)] = &[
     ("如 --turbo --kv fp8\n可以换行写，更多 Strata 选项请到「调参」页设置", "e.g. --turbo --kv fp8\nMulti-line allowed; open the Tune tab for more Strata options"),
     ("整段原样追加到 strata launch 命令行最后；换行当空格处理", "Appended verbatim to strata launch args; newlines become spaces"),
     ("取不到 API Token：请先启动一次该 Strata 模型再复制", "API token unavailable: start this Strata model once first then copy"),
+    ("代理已保存", "Proxy saved"),
+    ("已清除代理（恢复直连）", "Proxy cleared (direct connection restored)"),
 ];

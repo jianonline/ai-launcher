@@ -199,7 +199,12 @@ impl eframe::App for App {
                 }
                 BgUiResult::PickedGgufForAdd(None) => {}
                 BgUiResult::PickedGgufForEdit { model_key, path: Some(p) } => {
-                    if self.edit_key.as_deref() == Some(model_key.as_str()) {
+                    let prefix = format!("{}|", model_key);
+                    if self
+                        .edit_key
+                        .as_deref()
+                        .is_some_and(|k| k == model_key || k.starts_with(&prefix))
+                    {
                         self.edit_path = p.display().to_string();
                     }
                 }
@@ -212,6 +217,7 @@ impl eframe::App for App {
                             self.llama_ver = None;
                             match self.config.save() {
                                 Ok(_) => {
+                                    self.sync_path_env_files();
                                     self.message = if slot == 5 {
                                         i18n::t("llama.cpp 路径已保存").to_string()
                                     } else {
@@ -230,6 +236,7 @@ impl eframe::App for App {
                             self.sd_ver = None;
                             match self.config.save() {
                                 Ok(_) => {
+                                    self.sync_path_env_files();
                                     self.message = i18n::t("路径已保存").to_string();
                                     self.message_err = false;
                                 }
@@ -246,6 +253,7 @@ impl eframe::App for App {
                                 self.message = crate::tf!("保存配置失败：{}", e);
                                 self.message_err = true;
                             } else {
+                                self.sync_path_env_files();
                                 self.message = i18n::t("路径已保存").to_string();
                                 self.message_err = false;
                                 match script::ensure_comfy_script(&self.config.comfy_path, &self.scripts) {
@@ -290,8 +298,15 @@ impl eframe::App for App {
                             if let Ok(mut g) = self.strata_slot.lock() {
                                 *g = None;
                             }
+                            if let Ok(mut g) = self.strata_engines.lock() {
+                                *g = None;
+                            }
+                            if let Ok(mut g) = self.strata_archs_cache.lock() {
+                                *g = None;
+                            }
                             match self.config.save() {
                                 Ok(_) => {
+                                    self.sync_path_env_files();
                                     self.message = i18n::t("Strata 路径已保存").to_string();
                                     self.message_err = false;
                                 }
@@ -392,17 +407,13 @@ impl eframe::App for App {
                     if let Ok(mut g) = self.strata_engines.lock() {
                         *g = None;
                     }
+                    if let Ok(mut g) = self.strata_archs_cache.lock() {
+                        *g = None;
+                    }
                     self.message = crate::tf!("Strata 已就绪：{}", job.version);
                 }
                 let _ = self.config.save();
-                let _ = script::write_path_env_files(&script::LaunchPaths {
-                    llama: self.config.llama_path.clone(),
-                    sd: self.config.sd_path.clone(),
-                    comfy: self.config.comfy_path.clone(),
-                    strata: self.config.strata_path.clone(),
-                    comfy_pure: self.config.comfy_pure,
-                    open_browser: self.config.open_browser,
-                });
+                self.sync_path_env_files();
                 self.refresh();
             }
             if job.done && !job.ok {
@@ -794,14 +805,24 @@ impl eframe::App for App {
                         }
                     }
 
-                    // 当前筛选下没有脚本时给个提示，避免以为脚本丢了
+                    // 当前筛选下既没有脚本也没有模型库条目时再提示，避免只放了模型库模型却误报为空
                     if self.filter != Filter::All {
-                        let n = self
+                        let n_scripts = self
                             .scripts
                             .iter()
                             .filter(|s| matches!(self.filter, Filter::Kind(k) if s.kind == k))
                             .count();
-                        if n == 0 {
+                        let n_models = self
+                            .model_store
+                            .models
+                            .iter()
+                            .filter(|m| match self.filter {
+                                Filter::Kind(ScriptKind::Llama) => script::resolve_engine(m) != "strata",
+                                Filter::Kind(ScriptKind::Strata) => script::resolve_engine(m) == "strata",
+                                _ => false,
+                            })
+                            .count();
+                        if n_scripts == 0 && n_models == 0 {
                             ui.add_space(14.0);
                             ui.label(
                                 egui::RichText::new(i18n::t("这个筛选下没有脚本"))
@@ -1601,6 +1622,7 @@ impl eframe::App for App {
                     egui::ScrollArea::vertical()
                         .max_height(log_height)
                         .auto_shrink([false, false])
+                        .stick_to_bottom(true)
                         .show(ui, |ui| {
                         if self.log_show_launch {
                             if self.launch_log.is_empty() {

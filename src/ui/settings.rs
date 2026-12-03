@@ -522,6 +522,7 @@ impl App {
                     }
                 }
                 let _ = self.config.save();
+                self.sync_path_env_files();
                 self.message = i18n::t("已清除，恢复默认值").to_string();
             } else if pick {
                 let slot = i as u8;
@@ -869,7 +870,13 @@ impl App {
         let mut strata_pick = false;
         let mut strata_clear = false;
         ui.horizontal(|ui| {
-            if ui.add_sized([140.0, 30.0], egui::Button::new(i18n::t("选择文件夹"))).clicked() {
+            if ui
+                .add_enabled(
+                    !picking,
+                    egui::Button::new(i18n::t("选择文件夹")).min_size(egui::vec2(140.0, 30.0)),
+                )
+                .clicked()
+            {
                 strata_pick = true;
             }
             if !self.config.strata_path.is_empty() && ui.button(i18n::t("清除")).clicked() {
@@ -883,7 +890,14 @@ impl App {
             if let Ok(mut g) = self.strata_slot.lock() {
                 *g = None;
             }
+            if let Ok(mut g) = self.strata_engines.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = self.strata_archs_cache.lock() {
+                *g = None;
+            }
             let _ = self.config.save();
+            self.sync_path_env_files();
             self.message = i18n::t("已清除 Strata 路径，恢复自动识别").to_string();
         } else if strata_pick {
             self.spawn_picker(ui.ctx(), || BgUiResult::PickedDir {
@@ -1258,6 +1272,7 @@ impl App {
         }
         let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
         let mut commit_proxy = false;
+        let mut proxy_save_btn = false;
         let mut run_proxy_test = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(i18n::t("  代理：")).weak());
@@ -1270,6 +1285,7 @@ impl App {
             }
             if ui.button(i18n::t("保存")).clicked() {
                 commit_proxy = true;
+                proxy_save_btn = true;
             }
             if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("测试"))).clicked() {
                 commit_proxy = true;
@@ -1287,6 +1303,14 @@ impl App {
                 self.proxy_synced = v.clone();
                 engine::set_proxy(&v);
                 let _ = self.config.save();
+            }
+            if proxy_save_btn && !run_proxy_test {
+                self.message = if self.config.proxy.is_empty() {
+                    i18n::t("已清除代理（恢复直连）").to_string()
+                } else {
+                    i18n::t("代理已保存").to_string()
+                };
+                self.message_err = false;
             }
         }
         if run_proxy_test {

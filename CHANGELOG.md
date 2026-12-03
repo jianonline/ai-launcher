@@ -5,6 +5,34 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.82] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复模型详情页「浏览…」修改模型路径无效**：`PickedGgufForEdit` 同时兼容 `edit_key` 前缀匹配（`m:<name>` / `m:<name>|...`）与当前选中的 `SelectedItem::Model`，解决选完文件后 `edit_path` 不回填的问题。
+- **修复自动调优完成后 `edit_key` 前缀匹配不一致**：`poll_tune_result()` 同步匹配 `m:<name>` 与 `m:<name>|...` 两种缓冲 key，确保停留在详情页或调参页时都能即时刷新调优参数。
+- **修复侧边栏筛选空状态误报**：在 `llama` / `strata` 筛选下同时统计脚本与模型库条目，纯模型库用户不再看到「这个筛选下没有脚本」误提示。
+- **修复手动修改/清除 Strata 路径后缓存残留与按钮连点**：修改或清除 `strata_path` 时同步清空 `strata_engines` 与 `strata_archs_cache` 并立即重写 `scripts/*-path.bat`；为设置页 Strata「选择文件夹」按钮补齐 `!picking` 门控。
+
+#### 改进 (Changed)
+- **模型库「日志/速度」页启用自动滚底**：为模型库日志滚动区补齐 `.stick_to_bottom(true)`，查看模型加载日志时自动跟随最新输出。
+- **完善设置页代理保存反馈与引擎路径同步**：点击下载代理「保存」后给出明确提示（「代理已保存」/「已清除代理（恢复直连）」），并在保存或清除各引擎路径时立即同步 `scripts/*-path.bat`。
+
+### English
+
+#### Fixed
+- **Fixed Browse button in Model Detail not updating model path**: Updated `PickedGgufForEdit` to match both `m:<name>` / `m:<name>|...` edit keys and the active `SelectedItem::Model` so newly picked paths fill in reliably.
+- **Fixed `edit_key` prefix mismatch after auto-tune**: Updated `poll_tune_result()` to invalidate both `m:<name>` and `m:<name>|...` edit buffers on Detail and Tune tabs.
+- **Fixed false empty-filter notice in sidebar**: Counted both scripts and Model Library entries under `llama` / `strata` filters so Model Library-only users no longer see "No scripts match this filter".
+- **Cleared Strata caches & gated folder picker on path changes**: Invalidated `strata_engines` and `strata_archs_cache` and synced `scripts/*-path.bat` when setting or clearing `strata_path`; disabled Strata's "Choose folder" button while a picker is already open.
+
+#### Changed
+- **Auto-scroll in Model Library Log tab**: Added `.stick_to_bottom(true)` to the Model Library log `ScrollArea` to follow live loading output.
+- **Added proxy save feedback & immediate path-env sync**: Displayed confirmation toasts when saving or clearing the download proxy, and synced `scripts/*-path.bat` immediately on engine path changes.
+
+---
+
 ## [v1.0.81] - 2026-12-03
 
 ### 简体中文
