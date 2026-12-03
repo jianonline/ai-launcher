@@ -39,7 +39,7 @@ pub fn render_comfy_script(root: &str, num: &str) -> String {
         )
     } else {
         format!(
-"#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind comfyui\n# @port 8292\n# @note 由「设置 - ComfyUI 路径」自动生成\n\nWORK_DIR=\"{root}\"\nPORT=8292\ncd \"$WORK_DIR\" || exit 1\n\"{py}\" -s \"{main}\" --listen \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
+"#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind comfyui\n# @port 8292\n# @note 由「设置 - ComfyUI 路径」自动生成\n\nif [ \"${{1:-}}\" = \"--stop\" ]; then exit 0; fi\nWORK_DIR=\"{root}\"\nPORT=8292\ncd \"$WORK_DIR\" || exit 1\n\"{py}\" -s \"{main}\" --listen \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
         )
     }
 }
@@ -255,10 +255,11 @@ impl ComfyParams {
                     }
                 }
                 other => {
-                    if let Some(rest) = other.strip_prefix("--use-") {
-                        if let Some(a) = rest.strip_suffix("-attention") {
-                            p.attention = a.to_string();
-                        }
+                    if let Some(a) = other
+                        .strip_prefix("--use-")
+                        .and_then(|rest| rest.strip_suffix("-attention"))
+                    {
+                        p.attention = a.to_string();
                     } else if is_flag(other) {
                         p.extra.push_str(other);
                         p.extra.push(' ');

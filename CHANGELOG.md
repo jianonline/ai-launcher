@@ -5,6 +5,30 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.75] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 Linux 停止自动生成的 ComfyUI 脚本时重拉服务并卡死**：`stop_script()` 仅在脚本正文包含 `--stop` 处理逻辑时才调用 `bash <script> --stop`，并为 `render_comfy_script()` 的 Linux `.sh` 模板补齐 `--stop` 立即退出逻辑，彻底避免停机变成前台重拉并阻塞后台线程。
+- **修复程序退出时遗留脚本托管的后台引擎进程**：`kill_all_owned_pids()` 对全部非 `tune:` 的已记录条目（含脚本与模型库直启）统一执行端口属主清理，解决 Strata 脚本在 `strata.cmd` 退出后关闭启动器仍残留后台 Python 服务与显存占用的问题。
+- **加固跨平台停机与系统工具路径**：Linux `stop_script()` 保留 `kill_launch_pid()` 返回值避免误走全局 `pkill -f`，`llama-server` 端口正则补齐词边界防前缀误杀；Windows `stop_script()` 与 `physical_cores()` 统一改用 `sys_tool("powershell")`，ComfyUI 兜底匹配同时兼容根目录 `main.py`、`--port=N` 与严格端口词边界。
+- **修复状态切换与缓存刷新缺陷**：「切换到此」将全部被停旧脚本 key 回传主线程移出 `self.launching`，消除残留「加载中…」假状态；Strata 自动安装写回路径后立即清空 `strata_slot` 与 `strata_engines` 缓存，使设置页与调参页即时识别新引擎。
+- **修复模型详情与模型库交互边界**：模型详情页后台选文件 `PickedGgufForEdit` 绑定发起时的 `model_key`，防止选文件期间切换模型写错路径；模型库卡片「删除」按钮补齐 `!tune_busy && !action_busy` 门控并在删除当前选中模型时清理 `self.selected`。
+- **修复 ComfyUI 参数解析与界面细节**：`ComfyParams::from_args()` 不再丢弃非 `-attention` 结尾的 `--use-*` 自定义参数；设置页 Strata 空态提示同时检查 `scanning_engines` 并为 `strata_engine_exe` 增加 5 秒缓存消除每帧同步扫盘；顶部提示条超时清空时同步重置 `message_err` 与 `message_seen`；优化浅色主题下运行栏、状态卡片与运行中列表行的文字对比度；将文件对话框、关于页致谢与环境报告标题接入 `i18n::t`，并修正 `D:\llama\current.txt` 双反斜杠显示。
+
+### English
+
+#### Fixed
+- **Fixed Linux ComfyUI stop relaunching & hanging**: `stop_script()` on Linux now invokes `bash <script> --stop` only when the script actually handles `--stop`, and `render_comfy_script()` adds an early `--stop` exit guard to generated `.sh` scripts.
+- **Fixed orphaned script-launched servers on app exit**: `kill_all_owned_pids()` now runs `kill_recorded_port_owner()` for all non-`tune:` tracked entries (both scripts and Model Library direct launches), preventing Strata Python servers from leaking VRAM/ports after `strata.cmd` exits.
+- **Hardened cross-platform stop & system tool resolution**: Preserved the `kill_launch_pid()` result in Linux `stop_script()` to avoid unnecessary global `pkill -f` fallbacks and added strict port word boundaries for `llama-server`; routed Windows `stop_script()` and `physical_cores()` through `sys_tool("powershell")` and hardened Windows ComfyUI `main.py` / `--port` matching.
+- **Fixed switch-state & Strata install cache staleness**: Propagated stopped script keys from "Switch to this" to clear `self.launching` and prevent stuck "Loading..." badges; cleared `strata_slot` and `strata_engines` caches immediately after Strata auto-install completes.
+- **Fixed Model Detail picker crosstalk & Library delete guards**: Tagged `PickedGgufForEdit` with the originating `model_key` so switching models while the dialog is open cannot overwrite another model's path; gated Library card Delete on `!tune_busy && !action_busy` and cleared `self.selected` when deleting the active model.
+- **Fixed ComfyUI arg preservation, light-theme contrast & i18n polish**: Preserved unknown `--use-*` flags not ending in `-attention` in `ComfyParams::from_args()`; checked `scanning_engines` for Strata empty state and cached `strata_engine_exe()` (5s TTL); reset `message_err` and `message_seen` on toast expiry; improved light-theme contrast across the runbar, status cards, and running sidebar rows; localized file dialogs, About credits, and environment report header; fixed double-backslash `D:\llama\current.txt` display.
+
+---
+
 ## [v1.0.74] - 2026-12-03
 
 ### 简体中文

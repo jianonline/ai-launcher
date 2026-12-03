@@ -241,7 +241,7 @@ pub fn kill_all_owned_pids() {
         .unwrap_or_default();
     for (k, p) in pids {
         kill_pid_tree(p);
-        if k.starts_with("m:") {
+        if !k.starts_with("tune:") {
             kill_recorded_port_owner(&k);
         }
         clear_port_override(&k);
@@ -373,7 +373,7 @@ pub fn lan_host() -> &'static str {
 /// Windows 上把裸命令名换成 System32 下的绝对路径。
 /// GUI 进程（尤其从资源管理器/其他启动器拉起时）的 PATH 未必含 System32，
 /// 裸名找不到会让端口检测静默失败——表现就是明明在跑却显示「已停止」。
-fn sys_tool(name: &str) -> String {
+pub(super) fn sys_tool(name: &str) -> String {
     if cfg!(windows) {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
         if name.eq_ignore_ascii_case("powershell") {

@@ -244,8 +244,12 @@ pub fn list_row(
 
     painter.circle_filled(rect.left_center() + Vec2::new(15.0, 0.0), 4.0, dot);
 
-    // 已启动：整行文字统一走亮绿，光一个小圆点不够显眼
-    let run_green = Color32::from_rgb(74, 214, 132);
+    // 已启动：深色主题用亮绿、浅色主题用深绿保证白底对比度
+    let run_green = if t.dark {
+        Color32::from_rgb(74, 214, 132)
+    } else {
+        Color32::from_rgb(20, 138, 72)
+    };
     let name_color = if selected {
         ACCENT
     } else if running {

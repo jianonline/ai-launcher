@@ -126,7 +126,7 @@ impl App {
             if d.is_empty() {
                 ui.colored_label(
                     egui::Color32::from_rgb(230, 180, 60),
-                    i18n::t("⚠ 找不到 llama.cpp：请在「设置」页指定路径，或建好 D:\\\\llama\\\\current.txt"),
+                    i18n::t("⚠ 找不到 llama.cpp：请在「设置」页指定路径，或建好 D:\\llama\\current.txt"),
                 );
                 ui.add_space(6.0);
                 String::new()
@@ -265,7 +265,7 @@ impl App {
                             .on_hover_text(i18n::t("此模型不支持视觉（无 mmproj 文件）"));
                     }
                     if ui
-                        .add_enabled(!mrunning, egui::Button::new(i18n::t("删除")))
+                        .add_enabled(!mrunning && !tune_busy && !action_busy, egui::Button::new(i18n::t("删除")))
                         .clicked()
                     {
                         action_idx = Some((idx, "delete"));
@@ -297,9 +297,13 @@ impl App {
                     }
                 }
                 "delete" => {
+                    if self.selected == Some(SelectedItem::Model(m.name.clone())) {
+                        self.selected = None;
+                    }
                     self.model_store.remove(&m.name);
                     let _ = self.model_store.save();
                     self.message = crate::tf!("已删除 {}", m.name);
+                    self.message_err = false;
                 }
                 "add_vision" => {
                     // 自动找同目录 mmproj 文件并关联

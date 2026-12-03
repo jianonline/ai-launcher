@@ -289,7 +289,7 @@ impl App {
 
         ui.label(egui::RichText::new(i18n::t("程序路径")).strong());
         ui.label(
-            egui::RichText::new(i18n::t("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；llama.cpp 留空则跟随 D:\\\\llama\\\\current.txt 里的版本")).weak(),
+            egui::RichText::new(i18n::t("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；llama.cpp 留空则跟随 D:\\llama\\current.txt 里的版本")).weak(),
         );
         ui.add_space(8.0);
 
@@ -627,7 +627,7 @@ impl App {
         }
 
         if engines.is_empty() {
-            let (text, color) = if probing {
+            let (text, color) = if probing || scanning_engines {
                 (i18n::t("检测中…").to_string(), egui::Color32::from_rgb(150, 150, 150))
             } else {
                 (
@@ -960,9 +960,10 @@ impl App {
         ui.add_space(8.0);
 
         let cur_strata = self.config.strata_path.clone();
+        let detected_strata_exe = strata_engine_exe_cached();
         // 两套检测要对齐：既认 strata.cmd / components/engine/*/strata(.exe)，也认 probe 到的 strata_info.bin（覆盖 Linux/PATH）
         let strata_ok = engine::has_strata_cmd(&cur_strata)
-            || crate::system::strata_engine_exe().is_some()
+            || detected_strata_exe.is_some()
             || !strata_info.bin.is_empty();
         egui::Frame::none()
             .fill(card_fill)
@@ -975,8 +976,8 @@ impl App {
                     if strata_ok {
                         // 没手动指定路径时，显示实际找到的引擎本体，别显示空串
                         let shown = if cur_strata.trim().is_empty() {
-                            crate::system::strata_engine_exe()
-                                .map(|p| p.display().to_string())
+                            detected_strata_exe
+                                .clone()
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| strata_info.bin.clone())
                         } else {
@@ -1333,12 +1334,13 @@ impl App {
                         .and_then(|g| g.as_ref().cloned());
                     if let Some(items) = &snapshot {
                         if ui.button(i18n::t("复制报告")).clicked() {
-                            let mut txt = String::from("ai-launcher 环境检测\n");
+                            let mut txt = format!("{}\n", i18n::t("ai-launcher 环境检测"));
                             for it in items {
                                 txt.push_str(&format!("{}：{}\n", it.label, it.value));
                             }
                             ui.ctx().copy_text(txt);
                             self.message = i18n::t("环境报告已复制到剪贴板").to_string();
+                            self.message_err = false;
                         }
                     }
                 });
@@ -1392,4 +1394,25 @@ impl App {
         self.about_body(ui);
     }
 
+}
+
+/// 缓存 Strata 引擎可执行文件探测结果（5 秒 TTL），避免设置页每帧同步 read_dir。
+fn strata_engine_exe_cached() -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<(Option<Instant>, Option<String>)>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new((None, None)));
+    let now = Instant::now();
+    if let Ok(g) = cell.lock() {
+        if let Some(t) = g.0 {
+            if now.duration_since(t) < Duration::from_secs(5) {
+                return g.1.clone();
+            }
+        }
+    }
+    let val = crate::system::strata_engine_exe().map(|p| p.display().to_string());
+    if let Ok(mut g) = cell.lock() {
+        *g = (Some(now), val.clone());
+    }
+    val
 }

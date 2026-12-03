@@ -979,9 +979,9 @@ $p=$env:AI_STOP_PORT; $sn=$env:AI_STOP_SN; \
 if ($p) { $ids += (Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue).OwningProcess }; \
 $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; \
 if ($sn) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^(cmd|conhost|bash|sh|pythonw?|llama-server|strata|sd-server|sd|ai-launcher)' -and $_.CommandLine -and $_.CommandLine.IndexOf($sn, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).ProcessId }; \
-if ($p) { $pf = '--port ' + $p; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine.IndexOf('ComfyUI\\main.py', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine.IndexOf($pf, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).ProcessId }; \
+if ($p) { $pr = '(^|\\s)--port(\\s+|=)' + [regex]::Escape($p) + '(\\s|$)'; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine -match '[/\\\\]main\\.py(\\s|\"|$)' -and $_.CommandLine -match $pr }).ProcessId }; \
 $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }";
-            let mut cmd = crate::proc::hidden("powershell");
+            let mut cmd = crate::proc::hidden(sys_tool("powershell"));
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
             if port.is_empty() {
                 cmd.env_remove("AI_STOP_PORT");
@@ -1005,19 +1005,20 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = kill_launch_pid(&skey);
+        let mut killed = kill_launch_pid(&skey);
         // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
         // 所以先按「实际监听的端口」把进程收掉。
         let port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
-        let mut killed = false;
         if let Some(pid) = port_pid(&port) {
             if let Ok(p) = pid.trim().parse::<u32>() {
                 kill_pid_tree(p);
                 killed = true;
             }
         }
-        // 顺手跑脚本自己的 --stop，清掉它维护的附带状态
-        let _ = crate::proc::hidden("bash").arg(&s.path).arg("--stop").output();
+        // 仅在脚本正文确实实现了 --stop 处理时才调用，避免把普通启动脚本（如自动生成的 ComfyUI .sh）重新拉起并阻塞
+        if s.read_content().contains("--stop") {
+            let _ = crate::proc::hidden("bash").arg(&s.path).arg("--stop").output();
+        }
         if !killed {
             match s.kind {
                 ScriptKind::Strata => {
@@ -1030,7 +1031,10 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
                 }
                 ScriptKind::Llama => {
                     let _ = crate::proc::hidden("pkill")
-                        .args(["-f", &format!("llama-server .*--port {}", port)])
+                        .args([
+                            "-f",
+                            &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", port),
+                        ])
                         .output();
                 }
             }

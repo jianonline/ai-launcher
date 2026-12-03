@@ -893,7 +893,7 @@ pub(super) fn vram_mb() -> Option<(u64, u64)> {
 pub fn physical_cores() -> usize {
     #[cfg(target_os = "windows")]
     {
-        let out = crate::proc::hidden("powershell")
+        let out = crate::proc::hidden(sys_tool("powershell"))
             .args([
                 "-NoProfile",
                 "-Command",

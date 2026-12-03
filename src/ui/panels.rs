@@ -19,7 +19,12 @@ impl eframe::App for App {
         // 顶部消息几秒后自动消失（「llama.cpp 已更新到 …」这类提示不该常驻）
         if self.message != self.message_seen {
             self.message_seen = self.message.clone();
-            self.message_since = Some(std::time::Instant::now());
+            self.message_since = if self.message.is_empty() {
+                self.message_err = false;
+                None
+            } else {
+                Some(std::time::Instant::now())
+            };
         }
         if let Some(t) = self.message_since {
             let window = if self.message_err {
@@ -29,6 +34,8 @@ impl eframe::App for App {
             };
             if t.elapsed() > window {
                 self.message.clear();
+                self.message_seen.clear();
+                self.message_err = false;
                 self.message_since = None;
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -191,10 +198,12 @@ impl eframe::App for App {
                     self.add_models_from_paths(ctx, vec![model_path], &llama_dir);
                 }
                 BgUiResult::PickedGgufForAdd(None) => {}
-                BgUiResult::PickedGgufForEdit(Some(p)) => {
-                    self.edit_path = p.display().to_string();
+                BgUiResult::PickedGgufForEdit { model_key, path: Some(p) } => {
+                    if self.edit_key.as_deref() == Some(model_key.as_str()) {
+                        self.edit_path = p.display().to_string();
+                    }
                 }
-                BgUiResult::PickedGgufForEdit(None) => {}
+                BgUiResult::PickedGgufForEdit { path: None, .. } => {}
                 BgUiResult::PickedDir { slot, dir: Some(dir) } => {
                     let raw = dir.display().to_string();
                     match slot {
@@ -301,7 +310,13 @@ impl eframe::App for App {
         // 轮询后台启停/切换/一键停止结果（不阻塞 UI 线程）
         if let Some(res) = self.switch_result.lock().ok().and_then(|mut g| g.take()) {
             let (msg, failed) = match res {
-                BgActionResult::StartScript { tkey, msg, failed } => {
+                BgActionResult::StartScript { tkey, stopped, msg, failed } => {
+                    for k in &stopped {
+                        self.launching.remove(k);
+                        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
+                            self.last_launch = None;
+                        }
+                    }
                     if failed {
                         self.launching.remove(&tkey);
                         if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &tkey) {
@@ -363,6 +378,12 @@ impl eframe::App for App {
                     self.message = crate::tf!("llama.cpp 已更新到 {}", job.version);
                 } else if job.kind == "strata" {
                     self.config.strata_path = job.new_path.clone();
+                    if let Ok(mut g) = self.strata_slot.lock() {
+                        *g = None;
+                    }
+                    if let Ok(mut g) = self.strata_engines.lock() {
+                        *g = None;
+                    }
                     self.message = crate::tf!("Strata 已就绪：{}", job.version);
                 }
                 let _ = self.config.save();
@@ -857,7 +878,7 @@ impl eframe::App for App {
                                 };
                                 let label = egui::RichText::new(format!("{} | {}", kind, s.name))
                                     .size(15.0)
-                                    .color(egui::Color32::from_rgb(190, 190, 200));
+                                    .color(th.text);
                                 let resp = ui
                                     .add(egui::Label::new(label).sense(egui::Sense::click()))
                                     .on_hover_text(i18n::t("点击复制模型名"));
@@ -874,7 +895,7 @@ impl eframe::App for App {
                                 };
                                 let label = egui::RichText::new(format!("{} | {}", eng, m.name))
                                     .size(15.0)
-                                    .color(egui::Color32::from_rgb(190, 190, 200));
+                                    .color(th.text);
                                 let resp = ui
                                     .add(egui::Label::new(label).sense(egui::Sense::click()))
                                     .on_hover_text(i18n::t("点击复制模型名"));
@@ -1156,7 +1177,12 @@ impl eframe::App for App {
                                 let failed = res.is_err();
                                 let msg = res.unwrap_or_else(|e| e);
                                 if let Ok(mut g) = slot.lock() {
-                                    *g = Some(BgActionResult::StartScript { tkey, msg, failed });
+                                    *g = Some(BgActionResult::StartScript {
+                                        tkey,
+                                        stopped: Vec::new(),
+                                        msg,
+                                        failed,
+                                    });
                                 }
                                 ctx2.request_repaint();
                             });
@@ -1615,7 +1641,11 @@ impl eframe::App for App {
                             ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(520.0));
                             let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                             if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
-                                self.spawn_picker(ui.ctx(), || BgUiResult::PickedGgufForEdit(pick_gguf_file()));
+                                let model_key = format!("m:{}", m.name);
+                                self.spawn_picker(ui.ctx(), move || BgUiResult::PickedGgufForEdit {
+                                    model_key,
+                                    path: pick_gguf_file(),
+                                });
                             }
                         });
                         ui.horizontal(|ui| {
@@ -1753,11 +1783,13 @@ impl eframe::App for App {
                             let _guard = proc::BusyGuard::new(busy);
                             // 先把其它正在跑或加载中的脚本与直启模型全部收掉（真正释放显存/端口）
                             let mut killed = false;
+                            let mut stopped_keys: Vec<String> = Vec::new();
                             for o in all_scripts
                                 .iter()
                                 .filter(|x| (x.running || x.loading) && x.path != tpath)
                             {
                                 let _ = script::stop_script(o);
+                                stopped_keys.push(script::script_key(o));
                                 killed = true;
                             }
                             for m in &active_models {
@@ -1777,7 +1809,12 @@ impl eframe::App for App {
                             let failed = res.is_err();
                             let msg = res.unwrap_or_else(|e| e);
                             if let Ok(mut g) = slot.lock() {
-                                *g = Some(BgActionResult::StartScript { tkey, msg, failed });
+                                *g = Some(BgActionResult::StartScript {
+                                    tkey,
+                                    stopped: stopped_keys,
+                                    msg,
+                                    failed,
+                                });
                             }
                             ctx2.request_repaint();
                         });

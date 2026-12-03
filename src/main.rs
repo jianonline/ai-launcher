@@ -115,6 +115,7 @@ const FONT_TITLE_S: f32 = 13.0;
 pub(crate) enum BgActionResult {
     StartScript {
         tkey: String,
+        stopped: Vec<String>,
         msg: String,
         failed: bool,
     },
@@ -137,7 +138,10 @@ pub(crate) enum BgUiResult {
     EngineVer { kind: u8, path: String, ver: String },
     PickedScript(Option<std::path::PathBuf>),
     PickedGgufForAdd(Option<std::path::PathBuf>),
-    PickedGgufForEdit(Option<std::path::PathBuf>),
+    PickedGgufForEdit {
+        model_key: String,
+        path: Option<std::path::PathBuf>,
+    },
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
 }
 

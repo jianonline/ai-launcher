@@ -69,9 +69,15 @@ pub(crate) fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: eg
             t.text_weak,
         )
     };
-    // 调用方常传 WHITE，浅色主题下会白字白底看不见，这里统一换成高对比文字色
+    // 调用方常传 WHITE 或暗色系亮色，浅色主题下统一压深以保证白底对比度
     let value_color = if color == egui::Color32::WHITE {
         ui.visuals().strong_text_color()
+    } else if !t.dark {
+        egui::Color32::from_rgb(
+            (color.r() as f32 * 0.62) as u8,
+            (color.g() as f32 * 0.62) as u8,
+            (color.b() as f32 * 0.62) as u8,
+        )
     } else {
         color
     };
@@ -125,23 +131,28 @@ fn ps_pick(ps_body: &str) -> Option<String> {
 pub(crate) fn pick_sh_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let ps = r#"
+        let filter = i18n::t("批处理 (*.bat)|*.bat|所有文件|*.*");
+        let ps = format!(
+            r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Filter = "批处理 (*.bat)|*.bat|所有文件|*.*"
-if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }
-"#;
-        let path = ps_pick(ps)?;
+$d.Filter = "{}"
+if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
+"#,
+            filter
+        );
+        let path = ps_pick(&ps)?;
         let p = std::path::PathBuf::from(path);
         return if p.is_file() { Some(p) } else { None };
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let (prog, args): (&str, &[&str]) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
-            ("kdialog", &["--getopenfilename", ".", "*.sh *.bash"])
+        let zf = format!("--file-filter={}", i18n::t("Shell 脚本 | *.sh"));
+        let (prog, args): (&str, Vec<&str>) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
+            ("kdialog", vec!["--getopenfilename", ".", "*.sh *.bash"])
         } else {
-            ("zenity", &["--file-selection", "--file-filter=Shell 脚本 | *.sh"])
+            ("zenity", vec!["--file-selection", zf.as_str()])
         };
         let out = crate::proc::hidden(prog).args(args).output().ok()?;
         if !out.status.success() {
@@ -210,7 +221,7 @@ public static class FolderPicker {
         dlg.GetOptions(out opts);
         dlg.SetOptions(opts | 0x20u | 0x40u | 0x800u);
         dlg.SetTitle(title);
-        dlg.SetOkButtonLabel("选择此文件夹");
+        dlg.SetOkButtonLabel("@@OK_BTN@@");
         if (dlg.Show(IntPtr.Zero) != 0) return null;
         IntPtr item;
         dlg.GetResult(out item);
@@ -222,10 +233,13 @@ public static class FolderPicker {
     }
 }
 "@
-$p = [FolderPicker]::Pick("选择目录（可直接在地址栏或「文件夹」框粘贴路径）")
+$p = [FolderPicker]::Pick("@@PICK_TITLE@@")
 if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Encoding($false))) }
 "#;
-        let path = ps_pick(ps)?;
+        let ps = ps
+            .replace("@@OK_BTN@@", i18n::t("选择此文件夹"))
+            .replace("@@PICK_TITLE@@", i18n::t("选择目录（可直接在地址栏或「文件夹」框粘贴路径）"));
+        let path = ps_pick(&ps)?;
         let p = std::path::PathBuf::from(path);
         return if p.is_dir() { Some(p) } else { None };
     }
@@ -257,23 +271,28 @@ if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Enc
 pub(crate) fn pick_gguf_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let ps = r#"
+        let filter = i18n::t("GGUF 模型 (*.gguf)|*.gguf|所有文件|*.*");
+        let ps = format!(
+            r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Filter = "GGUF 模型 (*.gguf)|*.gguf|所有文件|*.*"
-if ($d.ShowDialog() -eq 'OK') { [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }
-"#;
-        let path = ps_pick(ps)?;
+$d.Filter = "{}"
+if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
+"#,
+            filter
+        );
+        let path = ps_pick(&ps)?;
         let p = std::path::PathBuf::from(path);
         return if p.is_file() { Some(p) } else { None };
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let (prog, args): (&str, &[&str]) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
-            ("kdialog", &["--getopenfilename", ".", "*.gguf"])
+        let zf = format!("--file-filter={}", i18n::t("GGUF 模型 | *.gguf"));
+        let (prog, args): (&str, Vec<&str>) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
+            ("kdialog", vec!["--getopenfilename", ".", "*.gguf"])
         } else {
-            ("zenity", &["--file-selection", "--file-filter=GGUF 模型 | *.gguf"])
+            ("zenity", vec!["--file-selection", zf.as_str()])
         };
         let out = crate::proc::hidden(prog).args(args).output().ok()?;
         if !out.status.success() {

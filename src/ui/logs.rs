@@ -313,7 +313,7 @@ impl App {
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
                     for (name, repo, author, lic) in [
-                        ("llama.cpp", "ggml-org/llama.cpp", "Georgi Gerganov 与贡献者", "MIT"),
+                        ("llama.cpp", "ggml-org/llama.cpp", i18n::t("Georgi Gerganov 与贡献者"), "MIT"),
                         ("Strata", "Niko1221/Strata", "Niko1221", "MIT"),
                         ("ComfyUI", "comfyanonymous/ComfyUI", "comfyanonymous", "GPL-3.0"),
                         (
