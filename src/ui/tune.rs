@@ -1138,11 +1138,21 @@ impl App {
                 )
                 .clicked()
             {
+                let procs_now = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
+                let any_other_running = self.scripts.iter().any(|x| x.running || x.loading)
+                    || self
+                        .model_store
+                        .models
+                        .iter()
+                        .any(|m| script::model_running(m, &procs_now));
                 if script::port_listening(&s.port) {
                     self.message = crate::tf!(
                         "端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉",
                         s.port
                     );
+                } else if any_other_running {
+                    self.message = i18n::t("当前有其他模型在运行，调参要独占显卡，请先全部停掉")
+                        .to_string();
                 } else if self.strata_tune_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     self.message = i18n::t("已有调参任务在跑").to_string();
                 } else {
@@ -1190,14 +1200,20 @@ impl App {
                             .stderr(std::process::Stdio::piped());
                         let (ok, summary) = match cmd.spawn() {
                             Ok(mut child) => {
-                                if let Some(err) = child.stderr.take() {
+                                let tune_pid_key = format!("tune:{}", skey2);
+                                script::record_launch_pid(&tune_pid_key, child.id());
+                                let err_handle = child.stderr.take().map(|err| {
                                     let out2 = out.clone();
-                                    std::thread::spawn(move || Self::pump_output(err, out2));
-                                }
+                                    std::thread::spawn(move || Self::pump_output(err, out2))
+                                });
                                 if let Some(stdout) = child.stdout.take() {
                                     Self::pump_output(stdout, out.clone());
                                 }
                                 let code = child.wait().map(|st| st.code().unwrap_or(-1)).unwrap_or(-1);
+                                if let Some(h) = err_handle {
+                                    let _ = h.join();
+                                }
+                                script::clear_launch_pid(&tune_pid_key);
                                 if code == 0 {
                                     (
                                         true,

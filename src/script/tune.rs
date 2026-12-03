@@ -410,23 +410,28 @@ fn remove_set_key_non_comment(content: &str, key: &str) -> String {
     out
 }
 
-/// 把片段 `snippet` 插到第一个非注释 `launch` 关键字后面。
+/// 把片段 `snippet` 插到第一个非注释 `launch` 关键字后面（兼容行尾与 Tab 分隔）。
 fn insert_after_launch(content: &str, snippet: &str) -> String {
     let crlf = content.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
+    let re = regex::Regex::new(r"(^|\s)launch(\s|$)").ok();
     let mut inserted = false;
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
         if !inserted && !is_script_comment(line) {
-            if let Some(pos) = line.find(" launch ") {
-                let mut l = line.to_string();
-                let ins = format!(" launch {}", snippet);
-                l.replace_range(pos..pos + " launch".len(), &ins);
-                lines.push(l);
-                inserted = true;
-                continue;
+            if let Some(m) = re.as_ref().and_then(|r| r.captures(line)) {
+                if let Some(full) = m.get(0) {
+                    let pre = m.get(1).map(|x| x.as_str()).unwrap_or("");
+                    let post = m.get(2).map(|x| x.as_str()).unwrap_or("");
+                    let mut l = line.to_string();
+                    let ins = format!("{}launch {}{}", pre, snippet, post);
+                    l.replace_range(full.start()..full.end(), &ins);
+                    lines.push(l);
+                    inserted = true;
+                    continue;
+                }
             }
         }
         lines.push(line.to_string());
@@ -611,8 +616,10 @@ impl GgufMeta {
         if layers == 0 {
             return 0;
         }
-        // k + v 两份，每份 f16 两个字节
-        layers * self.head_count_kv * (k + v) * 2
+        // k + v 两份，每份 f16 两个字节（防损坏 GGUF 头部超大数值触发溢出）
+        k.checked_add(v)
+            .and_then(|kv| layers.checked_mul(self.head_count_kv)?.checked_mul(kv)?.checked_mul(2))
+            .unwrap_or(0)
     }
 }
 

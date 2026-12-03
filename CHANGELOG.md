@@ -5,6 +5,34 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.74] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复引擎下载启动失败后状态永久锁死**：`spawn_llama_update` 与 `spawn_strata_install` 在非 Windows 或启动 PowerShell 失败时立即调用 `clear_job()` 清理 `engine-job.json`，避免按钮与进度条长期卡在「运行中」。
+- **消除 Strata 版本检测并发竞态并隐藏 GitHub Token 明文**：`do_check_latest` 改用 `strata_busy.swap(true, SeqCst)` 原子防重入；设置页 GitHub Token 输入框启用 `.password(true)` 掩码显示，避免屏幕共享或截图时泄露凭据。
+- **加固 Strata 自动调参的互斥校验与进程生命周期**：启动 `strata tune auto` 前同时检查其他运行/加载中的脚本与模型库直启模型；记录调参子进程 PID 至 `launch_pids` 并在退出后清理，防止关闭启动器遗留孤儿占卡进程；`child.wait()` 后 `join` `stderr` 读取线程避免丢失末尾报错输出。
+- **修复 Strata 脚本参数回写边界与 GGUF 溢出风险**：`insert_after_launch` 改用正则边界 `(^|\s)launch(\s|$)` 兼容行尾与 Tab 分隔；`GgufMeta::kv_bytes_per_token` 改用 `checked_add` / `checked_mul` 防止损坏 GGUF 头部超大数值触发整数溢出。
+- **清理 `i18n` 重复键**：移除 `src/i18n.rs` 中 5 处不可达重复英文映射并补充新增提示译文。
+
+#### 改进 (Changed)
+- **GitHub Release 自动填充更新日志**：`build.yml` 的 `release` 任务新增检出仓库并从 `CHANGELOG.md` 自动提取对应版本章节写入 `release_notes.md`，通过 `body_path` 传入 GitHub Release，发布页不再空白。
+
+### English
+
+#### Fixed
+- **Fixed permanent engine-updater lock on spawn failure**: `spawn_llama_update` and `spawn_strata_install` now call `clear_job()` whenever launching the background PowerShell installer fails (including on non-Windows), preventing `engine-job.json` from staying stuck in a running state.
+- **Eliminated Strata version-check race & masked GitHub Token input**: Switched `do_check_latest` to atomic `strata_busy.swap(true, SeqCst)` and enabled `.password(true)` on the GitHub Token `TextEdit` in Settings.
+- **Hardened Strata auto-tune exclusivity & child process lifecycle**: Checked all active scripts and Model Library models before starting `strata tune auto`, tracked the child PID in `launch_pids` so closing the app cleans up the GPU process tree, and joined the `stderr` reader thread after `child.wait()` so trailing errors are never truncated.
+- **Fixed Strata script writeback boundary & GGUF overflow guard**: Updated `insert_after_launch` to match `(^|\s)launch(\s|$)` (handling EOL and tabs), and switched `GgufMeta::kv_bytes_per_token` to checked arithmetic (`checked_add` / `checked_mul`).
+- **Removed duplicate i18n keys**: Cleaned up 5 unreachable duplicate entries in `src/i18n.rs` and added the English translation for the new tuning conflict notice.
+
+#### Changed
+- **Automatic Changelog in GitHub Releases**: Updated `.github/workflows/build.yml` so the `release` job checks out the repository, extracts the matching version section from `CHANGELOG.md` into `release_notes.md`, and publishes it via `body_path` instead of creating blank Release notes.
+
+---
+
 ## [v1.0.73] - 2026-12-03
 
 ### 简体中文

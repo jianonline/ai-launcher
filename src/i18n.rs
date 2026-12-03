@@ -356,7 +356,6 @@ static EN: &[(&str, &str)] = &[
     ("作者", "Author"),
     ("项目地址", "Project"),
     ("问题反馈", "Issues"),
-    ("打开", "Open"),
     ("技术栈", "Tech stack"),
     ("许可证", "License"),
     ("协助", "Assistance"),
@@ -396,7 +395,6 @@ static EN: &[(&str, &str)] = &[
     ("不调参（最快启动）", "Skip (fastest start)"),
     ("quick（首次启动约 20 分钟）", "quick (about 20 min on first start)"),
     ("Strata 没有独立调参命令，它是启动时顺手测的：选 quick 后第一次启动会测一轮并存成 preset，之后启动直接套用。", "Strata has no standalone tuning command; it tunes during launch. Pick quick and the first start measures once and saves a preset that later starts reuse."),
-    ("保存参数", "Save parameters"),
     ("已保存 {} 的 Strata 参数", "Saved Strata parameters for {}"),
     ("llama.cpp 的参数在「详情」页的启动参数里逐项改；这里可以重跑一遍自动调优。", "Edit llama.cpp parameters field by field on the Detail page; here you can re-run auto-tune."),
     ("上下文 ctx", "Context ctx"),
@@ -460,7 +458,6 @@ static EN: &[(&str, &str)] = &[
     ("调参输出", "Tuner output"),
     ("这个脚本里没找到 --model 参数，无法确定要调哪个模型", "No --model argument in this script, so the target model is unknown"),
     ("（引擎：{}）", " (engine: {})"),
-    ("引擎", "Engines"),
     (
         "本机没有、或想升级时，直接下到程序目录的 llamacpp\\ / strata\\，装完自动改指向。",
         "When an engine is missing or outdated, download it into llamacpp\\ / strata\\ next to the app - the path is repointed automatically.",
@@ -479,7 +476,6 @@ static EN: &[(&str, &str)] = &[
     ),
     ("完成：{}", "Done: {}"),
     ("失败", "Failed"),
-    ("清除", "Dismiss"),
     ("未找到", "Not found"),
     ("依赖的开源项目", "Open-source projects used"),
     (
@@ -488,7 +484,6 @@ static EN: &[(&str, &str)] = &[
     ),
     ("已开始下载 llama.cpp，进度见下方", "llama.cpp download started - progress below"),
     ("已开始下载 Strata 安装包，进度见下方", "Strata installer download started - progress below"),
-    ("启动失败：{}", "Failed to start: {}"),
     ("  代理：", "  Proxy: "),
     ("API Key", "API Key"),
     ("ComfyUI 工作目录", "ComfyUI working directory"),
@@ -754,4 +749,5 @@ static EN: &[(&str, &str)] = &[
     ("草稿与多卡 / KV 策略", "Drafting, multi-GPU & KV policies"),
     ("草稿词表 (--draft-vocab)", "Draft vocab (--draft-vocab)"),
     ("预测草稿 (--drafting)", "Speculative draft (--drafting)"),
+    ("当前有其他模型在运行，调参要独占显卡，请先全部停掉", "Another model is currently running; stop all models first since tuning needs exclusive GPU access"),
 ];

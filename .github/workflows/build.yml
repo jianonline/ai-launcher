@@ -70,13 +70,44 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+
+          tag = os.environ["TAG"]
+          notes = ""
+          if os.path.exists("CHANGELOG.md"):
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+              pat = re.compile(
+                  rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              m = pat.search(text)
+              if m:
+                  body = m.group(1).strip()
+                  body = re.sub(r"\n+---\s*$", "", body).strip()
+                  notes = body
+
+          if not notes:
+              notes = f"Release {tag}"
+
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
+          PY
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release_notes.md
           files: |
             artifacts/ai-launcher-linux/ai-launcher
             artifacts/ai-launcher-windows/ai-launcher.exe

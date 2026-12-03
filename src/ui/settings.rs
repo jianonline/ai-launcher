@@ -721,8 +721,8 @@ impl App {
             }
         });
 
-        if do_check_latest {
-            // 走 stratum 自己的签名 feed 要起子进程，同样丢后台
+        if do_check_latest && !self.strata_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // 走 strata 自己的签名 feed 要起子进程，同样丢后台
             let slot = self.strata_slot.clone();
             let latest_slot = self.strata_latest.clone();
             let busy = self.strata_busy.clone();
@@ -737,7 +737,6 @@ impl App {
                 Some(self.config.github_token.clone())
             };
             let ctx = ui.ctx().clone();
-            busy.store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::spawn(move || {
                 let _guard = proc::BusyGuard::new(busy);
                 let info = system::StrataInfo::probe_with_hint(hint.as_deref());
@@ -1220,6 +1219,7 @@ impl App {
             ui.add_sized(
                 [300.0, 22.0],
                 egui::TextEdit::singleline(&mut self.config.github_token)
+                    .password(true)
                     .hint_text(i18n::t("可选，留空则只用 Strata 自带 feed")),
             );
             if ui.button(i18n::t("保存")).clicked() {

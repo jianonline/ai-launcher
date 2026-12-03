@@ -297,7 +297,11 @@ try {{
     );
     let script = write_script("engine-llama.ps1", &body)?;
     write_initial_job("llama");
-    run_hidden(&script)
+    if let Err(e) = run_hidden(&script) {
+        clear_job();
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// 写一份初始运行态进度，防止 PowerShell 冷启动期间 UI 轮询读到空文件把按钮重新解锁。
@@ -372,7 +376,11 @@ try {{
     );
     let script = write_script("engine-strata.ps1", &body)?;
     write_initial_job("strata");
-    run_hidden(&script)
+    if let Err(e) = run_hidden(&script) {
+        clear_job();
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// 路径里是否有 control\bin\strata.cmd。
