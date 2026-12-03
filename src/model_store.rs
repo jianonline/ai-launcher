@@ -25,21 +25,110 @@ pub struct LlamaModel {
     pub arch: String,
 }
 
-/// llama.cpp 启动参数。
-#[derive(Clone, Debug, Default)]
+/// llama.cpp 与 Strata 启动参数。
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ModelParams {
-    pub ctx: String,      // --ctx-size
+    pub ctx: String,      // --ctx-size / --context
     pub ngl: String,      // -ngl
     pub fa: String,       // -fa on/off
     pub threads: String,  // -t
     pub batch: String,    // -b
-    pub parallel: String, // -np
-    /// 用户自己追加的其它 llama-server 参数（原样拼到命令行最后）
+    pub parallel: String, // -np / --parallel (Strata 最高 64)
+    /// 用户自己追加的其它引擎参数（原样拼到命令行最后）
     pub extra: String,
-    /// Strata 专用：KV 缓存类型 int8 / q4_0 / k8v4 / fp16
+    /// Strata 专用：KV 缓存类型 int8 / q4_0 / k8v4 / fp8 / k8v8 / fp16（空=引擎默认）
     pub kv: String,
     /// Strata 专用：启动时是否附带调参 skip / quick / thorough
     pub tune: String,
+    /// Strata 专用：视觉模式 ""(默认) / on / gpu / cpu / off
+    pub vision: String,
+    /// Strata 专用：草稿策略 ""(默认) / auto / mtp / dflash2 / dfly / off
+    pub drafting: String,
+    /// Strata 专用：Inkling-2-Mini DFlash 2 强制开关 ""(默认) / on / off
+    pub draft: String,
+    /// Strata 专用：草稿词表 ""(默认) / cjk / en / cyrillic / fr / latin / arabic
+    pub draft_vocab: String,
+    /// Strata 专用：MTP 层开关 ""(默认) / on / off
+    pub mtp: String,
+    /// Strata 专用：多卡层切分引擎 ""(默认) / auto / on / off
+    pub split_engine: String,
+    /// Strata 专用：Inkling 专家剪枝加速 ""(关闭) / turbo / turbo-max
+    pub turbo: String,
+    /// Strata 专用：Inkling R9700 快速核 (--fast-kernels)
+    pub fast_kernels: bool,
+    /// Strata 专用：Qwen 确定性输出 (--deterministic)
+    pub deterministic: bool,
+    /// Strata 专用：启动时一次性映射全部 KV 显存 (--set STRATA_INK_KV_PREALLOC=1)
+    pub kv_prealloc: bool,
+    /// Strata 专用：KV 内存卸载策略 ""(默认) / auto / on / off (--set kv-offload=...)
+    pub kv_offload: String,
+    /// Strata 专用：自动调参允许尝试轻微改变措辞的加速项 (--tune-allow-small)
+    pub tune_allow_small: bool,
+}
+
+impl ModelParams {
+    fn from_json(obj: Option<&serde_json::Value>) -> Self {
+        let s = |k: &str| -> String {
+            obj.and_then(|p| p.get(k))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let b = |k: &str| -> bool {
+            obj.and_then(|p| p.get(k))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+        };
+        Self {
+            ctx: s("ctx"),
+            ngl: s("ngl"),
+            fa: s("fa"),
+            threads: s("threads"),
+            batch: s("batch"),
+            parallel: s("parallel"),
+            extra: s("extra"),
+            kv: s("kv"),
+            tune: s("tune"),
+            vision: s("vision"),
+            drafting: s("drafting"),
+            draft: s("draft"),
+            draft_vocab: s("draft_vocab"),
+            mtp: s("mtp"),
+            split_engine: s("split_engine"),
+            turbo: s("turbo"),
+            fast_kernels: b("fast_kernels"),
+            deterministic: b("deterministic"),
+            kv_prealloc: b("kv_prealloc"),
+            kv_offload: s("kv_offload"),
+            tune_allow_small: b("tune_allow_small"),
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "ctx": self.ctx,
+            "ngl": self.ngl,
+            "fa": self.fa,
+            "threads": self.threads,
+            "batch": self.batch,
+            "parallel": self.parallel,
+            "extra": self.extra,
+            "kv": self.kv,
+            "tune": self.tune,
+            "vision": self.vision,
+            "drafting": self.drafting,
+            "draft": self.draft,
+            "draft_vocab": self.draft_vocab,
+            "mtp": self.mtp,
+            "split_engine": self.split_engine,
+            "turbo": self.turbo,
+            "fast_kernels": self.fast_kernels,
+            "deterministic": self.deterministic,
+            "kv_prealloc": self.kv_prealloc,
+            "kv_offload": self.kv_offload,
+            "tune_allow_small": self.tune_allow_small,
+        })
+    }
 }
 
 /// 模型库（多个 llama 模型）。
@@ -66,20 +155,6 @@ impl ModelStore {
                         let get = |k: &str| -> String {
                             item.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
                         };
-                        let pget = |k: &str| -> String {
-                            item.get("params")
-                                .and_then(|p| p.get(k))
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .to_string()
-                        };
-                        let tget = |k: &str| -> String {
-                            item.get("tuned")
-                                .and_then(|p| p.get(k))
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .to_string()
-                        };
                         store.models.push(LlamaModel {
                             name: get("name"),
                             path: get("path"),
@@ -88,28 +163,8 @@ impl ModelStore {
                             note: get("note"),
                             engine: get("engine"),
                             arch: get("arch"),
-                            params: ModelParams {
-                                ctx: pget("ctx"),
-                                ngl: pget("ngl"),
-                                fa: pget("fa"),
-                                threads: pget("threads"),
-                                batch: pget("batch"),
-                                parallel: pget("parallel"),
-                                extra: pget("extra"),
-                                kv: pget("kv"),
-                                tune: pget("tune"),
-                            },
-                            tuned: ModelParams {
-                                ctx: tget("ctx"),
-                                ngl: tget("ngl"),
-                                fa: tget("fa"),
-                                threads: tget("threads"),
-                                batch: tget("batch"),
-                                parallel: tget("parallel"),
-                                extra: tget("extra"),
-                                kv: tget("kv"),
-                                tune: tget("tune"),
-                            },
+                            params: ModelParams::from_json(item.get("params")),
+                            tuned: ModelParams::from_json(item.get("tuned")),
                         });
                     }
                 }
@@ -137,28 +192,8 @@ impl ModelStore {
                     "port": m.port,
                     "engine": m.engine,
                     "arch": m.arch,
-                    "params": {
-                        "ctx": m.params.ctx,
-                        "ngl": m.params.ngl,
-                        "fa": m.params.fa,
-                        "threads": m.params.threads,
-                        "batch": m.params.batch,
-                        "parallel": m.params.parallel,
-                        "extra": m.params.extra,
-                        "kv": m.params.kv,
-                        "tune": m.params.tune,
-                    },
-                    "tuned": {
-                        "ctx": m.tuned.ctx,
-                        "ngl": m.tuned.ngl,
-                        "fa": m.tuned.fa,
-                        "threads": m.tuned.threads,
-                        "batch": m.tuned.batch,
-                        "parallel": m.tuned.parallel,
-                        "extra": m.tuned.extra,
-                        "kv": m.tuned.kv,
-                        "tune": m.tuned.tune,
-                    },
+                    "params": m.params.to_json(),
+                    "tuned": m.tuned.to_json(),
                     "note": m.note,
                 })
             })

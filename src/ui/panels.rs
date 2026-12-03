@@ -1674,7 +1674,14 @@ impl eframe::App for App {
                                     entry.port = np.clone();
                                     entry.path = npath.clone();
                                     entry.note = nnote.clone();
-                                    entry.params = nparams;
+                                    // 只覆盖详情页表单编辑的通用字段，保留「调参」页里的 Strata 专用开关
+                                    entry.params.ctx = nparams.ctx;
+                                    entry.params.ngl = nparams.ngl;
+                                    entry.params.fa = nparams.fa;
+                                    entry.params.threads = nparams.threads;
+                                    entry.params.batch = nparams.batch;
+                                    entry.params.parallel = nparams.parallel;
+                                    entry.params.extra = nparams.extra;
                                     if path_changed {
                                         entry.arch = script::read_gguf_meta(&npath)
                                             .map(|g| g.arch)

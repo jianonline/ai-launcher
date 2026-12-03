@@ -866,4 +866,98 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         assert!(&cutoff[..] <= &stamp[..10]);
     }
 
+    #[test]
+    fn test_strata_v0224_params_roundtrip_and_toggle_off() {
+        let script = "@echo off\r\nREM %STRATA% launch --turbo --fast-kernels\r\n\"%STRATA%\" launch --model inkling-sq20 --context 64k --kv fp8 --parallel 32 --draft on --draft-vocab cjk --mtp on --split-engine auto --turbo-max --fast-kernels --deterministic --set STRATA_INK_KV_PREALLOC=1 --set kv-offload=off --tune-allow-small\r\n";
+        let parsed = StrataTuneParams::from_content(script);
+        assert_eq!(parsed.context, "64k");
+        assert_eq!(parsed.kv, "fp8");
+        assert_eq!(parsed.parallel, "32");
+        assert_eq!(parsed.draft, "on");
+        assert_eq!(parsed.draft_vocab, "cjk");
+        assert_eq!(parsed.mtp, "on");
+        assert_eq!(parsed.split_engine, "auto");
+        assert_eq!(parsed.turbo, "turbo-max");
+        assert!(parsed.fast_kernels);
+        assert!(parsed.deterministic);
+        assert!(parsed.kv_prealloc);
+        assert_eq!(parsed.kv_offload, "off");
+        assert!(parsed.tune_allow_small);
+
+        // 切换为 --turbo、关闭多个开关并清空 --parallel / --kv-offload
+        let mut next = parsed.clone();
+        next.kv = "k8v8".to_string();
+        next.parallel.clear();
+        next.drafting = "dfly".to_string();
+        next.turbo = "turbo".to_string();
+        next.fast_kernels = false;
+        next.deterministic = false;
+        next.kv_prealloc = false;
+        next.kv_offload.clear();
+        next.tune_allow_small = false;
+
+        let updated = apply_strata_tune(script, &next);
+        // 注释行原样不动
+        assert!(updated.contains("REM %STRATA% launch --turbo --fast-kernels\r\n"));
+        let reparsed = StrataTuneParams::from_content(&updated);
+        assert_eq!(reparsed, next);
+        assert!(!updated.lines().nth(2).unwrap().contains("--turbo-max"));
+        assert!(!updated.lines().nth(2).unwrap().contains("--fast-kernels"));
+        assert!(!updated.lines().nth(2).unwrap().contains("--parallel"));
+        assert!(!updated.lines().nth(2).unwrap().contains("STRATA_INK_KV_PREALLOC"));
+        assert!(!updated.lines().nth(2).unwrap().contains("kv-offload"));
+    }
+
+    #[test]
+    fn test_build_strata_direct_args_v0224() {
+        let mut m = crate::model_store::LlamaModel::default();
+        m.name = "Inkling Mini".to_string();
+        m.path = "/models/inkling.gguf".to_string();
+        m.params.ctx = "128k".to_string();
+        m.params.kv = "fp8".to_string();
+        m.params.parallel = "32".to_string();
+        m.params.vision = "gpu".to_string();
+        m.params.drafting = "dflash2".to_string();
+        m.params.draft = "on".to_string();
+        m.params.draft_vocab = "cjk".to_string();
+        m.params.mtp = "off".to_string();
+        m.params.split_engine = "on".to_string();
+        m.params.turbo = "turbo".to_string();
+        m.params.fast_kernels = true;
+        m.params.deterministic = true;
+        m.params.kv_prealloc = true;
+        m.params.kv_offload = "auto".to_string();
+        m.params.tune_allow_small = true;
+        m.params.extra = "--set prefill=65536".to_string();
+
+        let args = launch::build_strata_direct_args(&m, "8095", true);
+        let joined = args.join(" ");
+        assert!(joined.contains("--model-path /models/inkling.gguf"));
+        assert!(joined.contains("--kv fp8"));
+        assert!(joined.contains("--parallel 32"));
+        assert!(joined.contains("--vision gpu"));
+        assert!(joined.contains("--drafting dflash2"));
+        assert!(joined.contains("--draft on"));
+        assert!(joined.contains("--draft-vocab cjk"));
+        assert!(joined.contains("--mtp off"));
+        assert!(joined.contains("--split-engine on"));
+        assert!(joined.contains("--turbo"));
+        assert!(!joined.contains("--turbo-max"));
+        assert!(joined.contains("--fast-kernels"));
+        assert!(joined.contains("--deterministic"));
+        assert!(joined.contains("--set STRATA_INK_KV_PREALLOC=1"));
+        assert!(joined.contains("--set kv-offload=auto"));
+        assert!(joined.contains("--tune-allow-small"));
+        assert!(joined.contains("--set prefill=65536"));
+        assert!(joined.contains("--access lan"));
+
+        // 默认留空的 kv 与 parallel 不强行写死，交由引擎自动选择
+        let mut m_def = crate::model_store::LlamaModel::default();
+        m_def.name = "Default".to_string();
+        m_def.path = "/models/a.gguf".to_string();
+        let def_args = launch::build_strata_direct_args(&m_def, "8096", false);
+        assert!(!def_args.iter().any(|a| a == "--kv"));
+        assert!(!def_args.iter().any(|a| a == "--parallel"));
+    }
+
 }

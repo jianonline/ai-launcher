@@ -685,10 +685,96 @@ fn reap_in_background(#[allow(unused_mut)] mut child: std::process::Child) {
     }
 }
 
+/// 组装模型库 Strata 直启参数（对齐 Strata v0.2.24 `strata launch` CLI）。
+/// 留空的 `--kv` / `--parallel` 不强行传死值，交由引擎按模型（Qwen / Inkling）与显卡自动选优。
+pub(super) fn build_strata_direct_args(
+    m: &crate::model_store::LlamaModel,
+    port: &str,
+    lan: bool,
+) -> Vec<String> {
+    let ctx = {
+        let v = m.params.ctx.trim();
+        if v.is_empty() { "128k".to_string() } else { v.to_string() }
+    };
+    let tune = {
+        let v = m.params.tune.trim();
+        if v.is_empty() { "skip".to_string() } else { v.to_string() }
+    };
+    let access = if lan { "lan" } else { "local" };
+    let preset = format!("{}-{}", m.name.replace(' ', "-"), ctx);
+
+    let mut args: Vec<String> = vec![
+        "launch".into(),
+        "--model-path".into(),
+        m.path.clone(),
+        "--context".into(),
+        ctx,
+        "--access".into(),
+        access.into(),
+        "--port".into(),
+        port.to_string(),
+        "--tune".into(),
+        tune,
+        "--save-preset".into(),
+        preset,
+        "--no-tui".into(),
+        "--yes".into(),
+    ];
+
+    let push_opt = |args: &mut Vec<String>, flag: &str, raw: &str| {
+        let v = raw.trim();
+        if !v.is_empty() {
+            args.push(flag.into());
+            args.push(v.to_string());
+        }
+    };
+    push_opt(&mut args, "--kv", &m.params.kv);
+    push_opt(&mut args, "--parallel", &m.params.parallel);
+    let vis = m.params.vision.trim();
+    if !vis.is_empty() && vis != "auto" {
+        args.push("--vision".into());
+        args.push(vis.to_string());
+    }
+    push_opt(&mut args, "--drafting", &m.params.drafting);
+    push_opt(&mut args, "--draft", &m.params.draft);
+    push_opt(&mut args, "--draft-vocab", &m.params.draft_vocab);
+    push_opt(&mut args, "--mtp", &m.params.mtp);
+    push_opt(&mut args, "--split-engine", &m.params.split_engine);
+
+    match m.params.turbo.trim() {
+        "turbo" => args.push("--turbo".into()),
+        "turbo-max" => args.push("--turbo-max".into()),
+        _ => {}
+    }
+    if m.params.fast_kernels {
+        args.push("--fast-kernels".into());
+    }
+    if m.params.deterministic {
+        args.push("--deterministic".into());
+    }
+    if m.params.kv_prealloc {
+        args.push("--set".into());
+        args.push("STRATA_INK_KV_PREALLOC=1".into());
+    }
+    let kvo = m.params.kv_offload.trim();
+    if !kvo.is_empty() {
+        args.push("--set".into());
+        args.push(format!("kv-offload={}", kvo));
+    }
+    if m.params.tune_allow_small {
+        args.push("--tune-allow-small".into());
+    }
+    let extra_clean = m.params.extra.replace(['\r', '\n'], " ");
+    for tok in extra_clean.split_whitespace() {
+        args.push(tok.to_string());
+    }
+    args
+}
+
 /// 用 Strata 引擎直启模型库里的模型。
 ///
-/// 和 llama.cpp 那套参数完全不同：Strata 自己管 KV 量化、显存、并行，
-/// 只认 `--context / --kv / --parallel / --access`。
+/// 和 llama.cpp 那套参数完全不同：Strata 自己管显存分配与专家路由，
+/// 支持 `--context / --kv / --parallel / --vision / --drafting / --draft / --turbo / --fast-kernels / --deterministic` 等参数。
 pub fn start_strata_direct(
     strata_bin: &str,
     m: &crate::model_store::LlamaModel,
@@ -727,52 +813,13 @@ pub fn start_strata_direct(
         );
     }
 
-    let ctx = {
-        let v = m.params.ctx.trim();
-        if v.is_empty() { "128k".to_string() } else { v.to_string() }
-    };
-    let parallel = {
-        let v = m.params.parallel.trim();
-        if v.is_empty() { "4".to_string() } else { v.to_string() }
-    };
-    let kv = {
-        let v = m.params.kv.trim();
-        if v.is_empty() { "int8".to_string() } else { v.to_string() }
-    };
-    let tune = {
-        let v = m.params.tune.trim();
-        if v.is_empty() { "skip".to_string() } else { v.to_string() }
-    };
-    let access = if lan_share() { "lan" } else { "local" };
-    let preset = format!("{}-{}", m.name.replace(' ', "-"), ctx);
-
     let log = model_log_path(m);
     if let Some(parent) = std::path::Path::new(&log).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let out = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
 
-    let launch_args: Vec<String> = vec![
-        "launch".into(),
-        "--model-path".into(),
-        m.path.clone(),
-        "--context".into(),
-        ctx.clone(),
-        "--kv".into(),
-        kv,
-        "--access".into(),
-        access.into(),
-        "--port".into(),
-        port.clone(),
-        "--parallel".into(),
-        parallel,
-        "--tune".into(),
-        tune,
-        "--save-preset".into(),
-        preset,
-        "--no-tui".into(),
-        "--yes".into(),
-    ];
+    let launch_args = build_strata_direct_args(m, &port, lan_share());
 
     #[cfg(target_os = "windows")]
     let mut cmd = {

@@ -93,7 +93,7 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
         }
         let mut cur = line.to_string();
         for flag in aliases {
-            let pat = format!(r"(^|[\s(])({})\s+\S+", regex::escape(flag));
+            let pat = format!(r"(^|[\s(])({})(?:\s+|=)\S+", regex::escape(flag));
             if let Ok(re) = Regex::new(&pat) {
                 if let Some(m) = re.captures(&cur) {
                     let lead = m.get(1).map(|x| x.as_str()).unwrap_or("");
@@ -149,84 +149,312 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     out
 }
 
-/// Strata 引擎启动前可改的参数（对齐 `strata launch` 的 --context/--parallel/--kv/--drafting）。
-#[derive(Clone, Default)]
+/// Strata 引擎启动前可改的参数（对齐 Strata v0.2.24 `strata launch` 的全部常用参数与开关）。
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct StrataTuneParams {
-    pub context: String,  // --context 8k..512k
-    pub parallel: String, // --parallel 1..16（空=引擎按显卡决定）
-    pub kv: String,       // --kv int8/q4_0/k8v4/fp16
-    pub drafting: String, // --drafting auto/mtp/dflash2/off
+    pub context: String,        // --context 8k..512k（空=引擎默认）
+    pub parallel: String,       // --parallel 1..64（空=引擎按显卡决定）
+    pub kv: String,             // --kv int8/q4_0/k8v4/fp8/k8v8/fp16（空=引擎默认）
+    pub drafting: String,       // --drafting auto/mtp/dflash2/dfly/off（空=引擎默认）
+    pub draft: String,          // --draft on/off（Inkling-2-Mini DFlash 2 强制开关）
+    pub draft_vocab: String,    // --draft-vocab cjk/en/cyrillic/fr/latin/arabic
+    pub mtp: String,            // --mtp on/off
+    pub split_engine: String,   // --split-engine auto/on/off
+    pub turbo: String,          // "" | "turbo" (--turbo) | "turbo-max" (--turbo-max)
+    pub fast_kernels: bool,     // --fast-kernels（Inkling R9700 快速核）
+    pub deterministic: bool,    // --deterministic（Qwen 确定性输出）
+    pub kv_prealloc: bool,      // --set STRATA_INK_KV_PREALLOC=1（启动时预分配全部 KV）
+    pub kv_offload: String,     // --set kv-offload=auto|on|off（空=默认）
+    pub tune_allow_small: bool, // --tune-allow-small（调参允许轻微改措辞项）
 }
 
 impl StrataTuneParams {
     pub fn from_content(content: &str) -> Self {
-        let get = |flag: &str| -> String {
+        let tokens_of = |line: &str| -> Vec<String> {
+            line.split_whitespace()
+                .map(|t| t.trim_matches('"').trim_matches('\'').to_string())
+                .collect()
+        };
+        let get_val = |flag: &str| -> String {
+            let eq_prefix = format!("{}=", flag);
             for line in content.lines() {
                 if is_script_comment(line) {
                     continue;
                 }
-                let l = line.trim();
-                if let Some(idx) = l.find(&format!("{} ", flag)) {
-                    let rest = &l[idx + flag.len()..];
-                    let v = rest.trim_start().split_whitespace().next().unwrap_or("");
-                    let v = v.trim_matches('"').trim_matches('\'');
-                    if !v.is_empty() && !v.starts_with('%') && !v.starts_with('^') {
-                        return v.to_string();
+                let toks = tokens_of(line);
+                for (i, tok) in toks.iter().enumerate() {
+                    let cand = if let Some(v) = tok.strip_prefix(&eq_prefix) {
+                        v.trim_matches('"').trim_matches('\'')
+                    } else if tok == flag {
+                        toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+                    } else {
+                        continue;
+                    };
+                    if !cand.is_empty() && !cand.starts_with('%') && !cand.starts_with('^') && !cand.starts_with('-') {
+                        return cand.to_string();
                     }
                 }
             }
             String::new()
         };
+        let has_flag = |flag: &str| -> bool {
+            for line in content.lines() {
+                if is_script_comment(line) {
+                    continue;
+                }
+                if tokens_of(line).iter().any(|t| t == flag) {
+                    return true;
+                }
+            }
+            false
+        };
+        let get_set = |key: &str| -> String {
+            let k_eq = format!("{}=", key);
+            for line in content.lines() {
+                if is_script_comment(line) {
+                    continue;
+                }
+                let toks = tokens_of(line);
+                for (i, tok) in toks.iter().enumerate() {
+                    let pair = if let Some(rest) = tok.strip_prefix("--set=") {
+                        rest
+                    } else if tok == "--set" {
+                        toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+                    } else {
+                        continue;
+                    };
+                    if let Some(v) = pair.strip_prefix(&k_eq) {
+                        return v.trim_matches('"').trim_matches('\'').to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+
+        let turbo = if has_flag("--turbo-max") {
+            "turbo-max".to_string()
+        } else if has_flag("--turbo") {
+            "turbo".to_string()
+        } else {
+            String::new()
+        };
+        let kv_prealloc = has_flag("--kv-prealloc")
+            || get_set("STRATA_INK_KV_PREALLOC") == "1"
+            || get_set("kv-prealloc") == "1";
+        let kv_offload = {
+            let v = get_set("kv-offload");
+            if !v.is_empty() { v } else { get_val("--kv-offload") }
+        };
+
         StrataTuneParams {
-            context: get("--context"),
-            parallel: get("--parallel"),
-            kv: get("--kv"),
-            drafting: get("--drafting"),
+            context: get_val("--context"),
+            parallel: get_val("--parallel"),
+            kv: get_val("--kv"),
+            drafting: get_val("--drafting"),
+            draft: get_val("--draft"),
+            draft_vocab: get_val("--draft-vocab"),
+            mtp: get_val("--mtp"),
+            split_engine: get_val("--split-engine"),
+            turbo,
+            fast_kernels: has_flag("--fast-kernels"),
+            deterministic: has_flag("--deterministic"),
+            kv_prealloc,
+            kv_offload,
+            tune_allow_small: has_flag("--tune-allow-small"),
         }
     }
 }
 
-/// 把 Strata 调参写回脚本：跳过注释行，已有参数就替换值，没有就插在非注释行的 `launch` 后面。
-pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
-    let mut out = content.to_string();
+/// 从非注释行里删掉带值的 `--flag value` 或 `--flag=value`。
+fn remove_kv_flag_non_comment(content: &str, flag: &str) -> String {
     let crlf = content.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
+    let pat = format!(
+        r#"(?i)(?:^|\s){}(?:=\S+|\s+\S+)"#,
+        regex::escape(flag)
+    );
+    let Ok(re) = regex::Regex::new(&pat) else {
+        return content.to_string();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if is_script_comment(line) {
+            lines.push(line.to_string());
+        } else {
+            lines.push(re.replace_all(line, "").to_string());
+        }
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// 从非注释行里删掉独立布尔参数 `--flag`（严格词边界，避免 `--turbo` 误删 `--turbo-max`）。
+fn remove_bool_flag_non_comment(content: &str, flag: &str) -> String {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let pat = format!(r#"(?i)(^|\s){}(\s|$)"#, regex::escape(flag));
+    let Ok(re) = regex::Regex::new(&pat) else {
+        return content.to_string();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if is_script_comment(line) {
+            lines.push(line.to_string());
+        } else {
+            let mut cur = line.to_string();
+            loop {
+                let next = re
+                    .replace_all(&cur, |caps: &regex::Captures| {
+                        let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                        let trail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                        if !lead.is_empty() && !trail.is_empty() {
+                            trail.to_string()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .into_owned();
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            lines.push(cur);
+        }
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// 从非注释行里删掉 `--set KEY=...` 或 `--set=KEY=...`。
+fn remove_set_key_non_comment(content: &str, key: &str) -> String {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let pat = format!(
+        r#"(?i)(?:^|\s)--set(?:=|\s+){}=\S+"#,
+        regex::escape(key)
+    );
+    let Ok(re) = regex::Regex::new(&pat) else {
+        return content.to_string();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if is_script_comment(line) {
+            lines.push(line.to_string());
+        } else {
+            lines.push(re.replace_all(line, "").to_string());
+        }
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// 把片段 `snippet` 插到第一个非注释 `launch` 关键字后面。
+fn insert_after_launch(content: &str, snippet: &str) -> String {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let mut inserted = false;
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if !inserted && !is_script_comment(line) {
+            if let Some(pos) = line.find(" launch ") {
+                let mut l = line.to_string();
+                let ins = format!(" launch {}", snippet);
+                l.replace_range(pos..pos + " launch".len(), &ins);
+                lines.push(l);
+                inserted = true;
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// 把 Strata 调参写回脚本：跳过注释行，已有参数就替换值，清空则移除旧参数，新增插在 `launch` 后。
+pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
+    let mut out = content.to_string();
     for (flag, val) in [
         ("--context", &p.context),
         ("--parallel", &p.parallel),
         ("--kv", &p.kv),
         ("--drafting", &p.drafting),
+        ("--draft", &p.draft),
+        ("--draft-vocab", &p.draft_vocab),
+        ("--mtp", &p.mtp),
+        ("--split-engine", &p.split_engine),
     ] {
         let v = val.trim();
         if v.is_empty() {
+            out = remove_kv_flag_non_comment(&out, flag);
             continue;
         }
         let (next, hit) = replace_flag_non_comment(&out, &[flag], v);
         if hit {
             out = next;
         } else {
-            let mut inserted = false;
-            let mut lines: Vec<String> = Vec::new();
-            for line in out.lines() {
-                if !inserted && !is_script_comment(line) {
-                    if let Some(pos) = line.find(" launch ") {
-                        let mut l = line.to_string();
-                        let ins = format!(" launch {} {}", flag, v);
-                        l.replace_range(pos..pos + " launch".len(), &ins);
-                        lines.push(l);
-                        inserted = true;
-                        continue;
-                    }
-                }
-                lines.push(line.to_string());
-            }
-            out = lines.join(nl);
-            if trailing_nl {
-                out.push_str(nl);
-            }
+            out = insert_after_launch(&out, &format!("{} {}", flag, v));
         }
     }
+
+    // 加速模式：--turbo 与 --turbo-max 互斥，先清旧再按需写回
+    out = remove_bool_flag_non_comment(&out, "--turbo-max");
+    out = remove_bool_flag_non_comment(&out, "--turbo");
+    match p.turbo.trim() {
+        "turbo" => out = insert_after_launch(&out, "--turbo"),
+        "turbo-max" => out = insert_after_launch(&out, "--turbo-max"),
+        _ => {}
+    }
+
+    // 独立布尔开关
+    for (flag, enabled) in [
+        ("--fast-kernels", p.fast_kernels),
+        ("--deterministic", p.deterministic),
+        ("--tune-allow-small", p.tune_allow_small),
+    ] {
+        out = remove_bool_flag_non_comment(&out, flag);
+        if enabled {
+            out = insert_after_launch(&out, flag);
+        }
+    }
+
+    // KV 预分配（v0.2.24）：统一写为 --set STRATA_INK_KV_PREALLOC=1，先清旧格式
+    out = remove_bool_flag_non_comment(&out, "--kv-prealloc");
+    out = remove_set_key_non_comment(&out, "STRATA_INK_KV_PREALLOC");
+    out = remove_set_key_non_comment(&out, "kv-prealloc");
+    if p.kv_prealloc {
+        out = insert_after_launch(&out, "--set STRATA_INK_KV_PREALLOC=1");
+    }
+
+    // KV 内存卸载策略（v0.2.24）：统一写为 --set kv-offload=<val>
+    out = remove_kv_flag_non_comment(&out, "--kv-offload");
+    out = remove_set_key_non_comment(&out, "kv-offload");
+    let kvo = p.kv_offload.trim();
+    if !kvo.is_empty() {
+        out = insert_after_launch(&out, &format!("--set kv-offload={}", kvo));
+    }
+
     out
 }
 
@@ -744,9 +972,8 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
         batch: "2048".to_string(),
         parallel: "1".to_string(),
         extra: String::new(),
-        // llama.cpp 的自动调优不碰 Strata 专用项，留空即用默认（int8 / skip）
-        kv: String::new(),
-        tune: String::new(),
+        // llama.cpp 的自动调优不碰 Strata 专用项，留空即用默认
+        ..Default::default()
     })
 }
 

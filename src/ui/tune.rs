@@ -292,120 +292,348 @@ impl App {
         ui.add_space(10.0);
 
         if eng == "strata" {
-            ui.label(
-                egui::RichText::new(i18n::t(
-                    "Strata 自己分配显存、自己量化 KV，所以没有 ngl / fa / 批大小这些可调项。",
-                ))
-                .weak()
-                .size(12.0),
-            );
-            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .id_salt("strata_model_tune_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(i18n::t(
+                            "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持 v0.2.24 全部启动参数与加速开关。",
+                        ))
+                        .weak()
+                        .size(12.0),
+                    );
+                    ui.add_space(8.0);
 
-            let edit_key = format!("{}|{}|{}", m.name, m.params.ctx, m.params.parallel);
-            if self.strata_model_edit_key.as_deref() != Some(edit_key.as_str()) {
-                self.strata_model_edit_key = Some(edit_key);
-                self.strata_model_ctx = m.params.ctx.clone();
-                self.strata_model_parallel = m.params.parallel.clone();
-            }
-            let mut kv = m.params.kv.clone();
-            let mut tune = m.params.tune.clone();
-            let mut dirty = false;
-
-            // 上下文
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(i18n::t("上下文")).weak());
-                for v in ["32k", "64k", "128k", "256k"] {
-                    let sel = self.strata_model_ctx.trim().eq_ignore_ascii_case(v);
-                    if theme::pill(ui, v, sel).clicked() {
-                        self.strata_model_ctx = v.to_string();
-                        dirty = true;
+                    let edit_key = format!("{}|{}|{}", m.name, m.params.ctx, m.params.parallel);
+                    if self.strata_model_edit_key.as_deref() != Some(edit_key.as_str()) {
+                        self.strata_model_edit_key = Some(edit_key);
+                        self.strata_model_ctx = m.params.ctx.clone();
+                        self.strata_model_parallel = m.params.parallel.clone();
                     }
-                }
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.strata_model_ctx)
-                        .desired_width(90.0)
-                        .hint_text("262144"),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    dirty = true;
-                }
-                ui.label(egui::RichText::new(i18n::t("可填 128k 或数字")).weak().size(11.0));
-            });
+                    let mut mp = m.params.clone();
+                    let mut dirty = false;
 
-            // KV 类型
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(i18n::t("KV 类型")).weak());
-                let cur = if kv.trim().is_empty() { "int8".to_string() } else { kv.clone() };
-                for v in ["int8", "q4_0", "k8v4", "fp16"] {
-                    if theme::pill(ui, v, cur.eq_ignore_ascii_case(v)).clicked() {
-                        kv = v.to_string();
-                        dirty = true;
+                    // 上下文
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("上下文")).weak());
+                        for v in ["32k", "64k", "128k", "256k", "512k"] {
+                            let sel = self.strata_model_ctx.trim().eq_ignore_ascii_case(v);
+                            if theme::pill(ui, v, sel).clicked() {
+                                self.strata_model_ctx = v.to_string();
+                                dirty = true;
+                            }
+                        }
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.strata_model_ctx)
+                                .desired_width(90.0)
+                                .hint_text("128k"),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            dirty = true;
+                        }
+                        ui.label(egui::RichText::new(i18n::t("可填 128k 或数字")).weak().size(11.0));
+                    });
+
+                    // KV 缓存类型（含 v0.2.24 新增 fp8 / k8v8；留空交由引擎按模型自动选优）
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("KV 缓存")).weak());
+                        for (val, lbl) in [
+                            ("", i18n::t("引擎默认")),
+                            ("int8", "int8"),
+                            ("q4_0", "q4_0"),
+                            ("k8v4", "k8v4"),
+                            ("fp8", "fp8"),
+                            ("k8v8", "k8v8"),
+                            ("fp16", "fp16"),
+                        ] {
+                            let sel = if val.is_empty() {
+                                mp.kv.trim().is_empty()
+                            } else {
+                                mp.kv.trim().eq_ignore_ascii_case(val)
+                            };
+                            if theme::pill(ui, lbl, sel).clicked() {
+                                mp.kv = val.to_string();
+                                dirty = true;
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(i18n::t(
+                            "留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8）；fp16 精度最高但 KV 占一倍",
+                        ))
+                        .weak()
+                        .size(11.0),
+                    );
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("并行槽")).weak());
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.strata_model_parallel)
+                                .desired_width(70.0)
+                                .hint_text(i18n::t("自动")),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            dirty = true;
+                        }
+                        for v in ["", "1", "2", "4", "8", "16", "32", "64"] {
+                            let lbl = if v.is_empty() { i18n::t("自动") } else { v };
+                            if theme::pill(ui, lbl, self.strata_model_parallel.trim() == v).clicked() {
+                                self.strata_model_parallel = v.to_string();
+                                dirty = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("视觉")).weak());
+                        for (val, lbl) in [
+                            ("", i18n::t("自动（推荐）")),
+                            ("on", i18n::t("开启")),
+                            ("gpu", "GPU"),
+                            ("cpu", "CPU"),
+                            ("off", i18n::t("关闭")),
+                        ] {
+                            let sel = if val.is_empty() {
+                                mp.vision.trim().is_empty() || mp.vision.trim() == "auto"
+                            } else {
+                                mp.vision.trim() == val
+                            };
+                            if theme::pill(ui, lbl, sel).clicked() {
+                                mp.vision = val.to_string();
+                                dirty = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(i18n::t("草稿与多卡 / KV 策略")).strong());
+                    ui.add_space(4.0);
+                    egui::Grid::new("strata_model_adv_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label(i18n::t("预测草稿 (--drafting)"));
+                            let draft_lbl = match mp.drafting.as_str() {
+                                "auto" => i18n::t("自动（MTP/DFlash2）"),
+                                "dflash2" => i18n::t("DFlash2"),
+                                "mtp" => i18n::t("MTP"),
+                                "dfly" => "Dfly (Hy4)",
+                                "off" => i18n::t("关闭"),
+                                _ => i18n::t("引擎默认"),
+                            };
+                            egui::ComboBox::from_id_salt("sm_drafting")
+                                .selected_text(draft_lbl)
+                                .show_ui(ui, |ui| {
+                                    for (v, l) in [
+                                        ("", i18n::t("引擎默认")),
+                                        ("auto", i18n::t("自动（MTP/DFlash2）")),
+                                        ("dflash2", i18n::t("DFlash2")),
+                                        ("mtp", i18n::t("MTP")),
+                                        ("dfly", "Dfly (Hy4)"),
+                                        ("off", i18n::t("关闭")),
+                                    ] {
+                                        if ui.selectable_value(&mut mp.drafting, v.to_string(), l).changed() {
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(i18n::t("Inkling 草稿 (--draft)"));
+                            ui.horizontal(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("引擎默认")),
+                                    ("on", i18n::t("强制开启")),
+                                    ("off", i18n::t("关闭")),
+                                ] {
+                                    if theme::pill(ui, l, mp.draft == v).clicked() {
+                                        mp.draft = v.to_string();
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(i18n::t("草稿词表 (--draft-vocab)"));
+                            let vocab_lbl = if mp.draft_vocab.is_empty() {
+                                i18n::t("引擎默认")
+                            } else {
+                                mp.draft_vocab.as_str()
+                            };
+                            egui::ComboBox::from_id_salt("sm_vocab")
+                                .selected_text(vocab_lbl)
+                                .show_ui(ui, |ui| {
+                                    for (v, l) in [
+                                        ("", i18n::t("引擎默认")),
+                                        ("cjk", i18n::t("cjk（中日韩+英文）")),
+                                        ("en", i18n::t("en（英文/代码）")),
+                                        ("cyrillic", "cyrillic"),
+                                        ("fr", "fr"),
+                                        ("latin", "latin"),
+                                        ("arabic", "arabic"),
+                                    ] {
+                                        if ui.selectable_value(&mut mp.draft_vocab, v.to_string(), l).changed() {
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label(i18n::t("MTP 层 (--mtp)"));
+                            ui.horizontal(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("引擎默认")),
+                                    ("on", i18n::t("开启")),
+                                    ("off", i18n::t("关闭（省显存）")),
+                                ] {
+                                    if theme::pill(ui, l, mp.mtp == v).clicked() {
+                                        mp.mtp = v.to_string();
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(i18n::t("多卡切分 (--split-engine)"));
+                            ui.horizontal(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("引擎默认")),
+                                    ("auto", i18n::t("自动")),
+                                    ("on", i18n::t("开启")),
+                                    ("off", i18n::t("关闭")),
+                                ] {
+                                    if theme::pill(ui, l, mp.split_engine == v).clicked() {
+                                        mp.split_engine = v.to_string();
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label(i18n::t("KV 卸载 (--set kv-offload)"));
+                            ui.horizontal(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("引擎默认")),
+                                    ("auto", i18n::t("自动")),
+                                    ("on", i18n::t("开启")),
+                                    ("off", i18n::t("关闭（纯显存）")),
+                                ] {
+                                    if theme::pill(ui, l, mp.kv_offload == v).clicked() {
+                                        mp.kv_offload = v.to_string();
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(i18n::t("新引擎加速与实验开关 (v0.2.23 / v0.2.24)")).strong());
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("专家剪枝加速")).weak());
+                        for (v, l) in [
+                            ("", i18n::t("关闭（精确）")),
+                            ("turbo", "--turbo (~3%)"),
+                            ("turbo-max", "--turbo-max (~16%)"),
+                        ] {
+                            if theme::pill(ui, l, mp.turbo == v).clicked() {
+                                mp.turbo = v.to_string();
+                                dirty = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .checkbox(&mut mp.fast_kernels, i18n::t("--fast-kernels（R9700 快速核）"))
+                            .on_hover_text(i18n::t(
+                                "Inkling-2-Mini 在 Radeon AI PRO R9700 上启用整套快速核（解码提速 23%~55%，回答措辞略有差异）",
+                            ))
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut mp.deterministic, i18n::t("--deterministic（Qwen 确定性输出）"))
+                            .on_hover_text(i18n::t(
+                                "Qwen 在 NVIDIA/AMD 上同提示词每次给出完全一致的回答（略降速约 2%~3%）",
+                            ))
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut mp.kv_prealloc, i18n::t("KV 预分配 (STRATA_INK_KV_PREALLOC)"))
+                            .on_hover_text(i18n::t(
+                                "NVIDIA 单槽启动时一次性映射全部上下文 KV 显存，避免推理途中虚拟内存动态扩容",
+                            ))
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut mp.tune_allow_small, i18n::t("--tune-allow-small（调参含微变项）"))
+                            .on_hover_text(i18n::t(
+                                "启用启动调参时允许尝试可能轻微改变措辞的加速参数",
+                            ))
+                            .changed()
+                        {
+                            dirty = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(i18n::t("启动时调参")).weak());
+                    ui.horizontal(|ui| {
+                        let cur = if mp.tune.trim().is_empty() { "skip".to_string() } else { mp.tune.clone() };
+                        for (v, label) in [
+                            ("skip", i18n::t("不调参（最快启动）")),
+                            ("quick", i18n::t("quick（首次启动约 20 分钟）")),
+                            ("thorough", i18n::t("thorough（最多 2 小时，更准）")),
+                        ] {
+                            if theme::pill(ui, label, cur == v).clicked() {
+                                mp.tune = v.to_string();
+                                dirty = true;
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(i18n::t(
+                            "Strata 没有独立调参命令，它是启动时顺手测的：选 quick 后第一次启动会测一轮并存成 preset，之后启动直接套用。",
+                        ))
+                        .weak()
+                        .size(11.0),
+                    );
+
+                    ui.add_space(12.0);
+                    let save_clicked = ui.button(i18n::t("保存参数")).clicked();
+                    if save_clicked || dirty {
+                        let new_ctx = self.strata_model_ctx.trim().to_string();
+                        let new_par = self.strata_model_parallel.trim().to_string();
+                        mp.ctx = new_ctx.clone();
+                        mp.parallel = new_par.clone();
+                        if let Some(entry) =
+                            self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                        {
+                            entry.params = mp;
+                        }
+                        let _ = self.model_store.save();
+                        self.strata_model_edit_key = Some(format!("{}|{}|{}", m.name, new_ctx, new_par));
+                        if save_clicked {
+                            self.message = crate::tf!("已保存 {} 的 Strata 参数", m.name);
+                        }
                     }
-                }
-            });
-            ui.label(
-                egui::RichText::new(i18n::t("int8 最省显存（默认）；fp16 精度最高但 KV 占一倍"))
-                    .weak()
-                    .size(11.0),
-            );
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(i18n::t("并行")).weak());
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.strata_model_parallel)
-                        .desired_width(70.0)
-                        .hint_text("4"),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    dirty = true;
-                }
-                ui.label(egui::RichText::new(i18n::t("同时服务的请求数")).weak().size(11.0));
-            });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(i18n::t("启动时调参")).weak());
-            ui.horizontal(|ui| {
-                let cur = if tune.trim().is_empty() { "skip".to_string() } else { tune.clone() };
-                for (v, label) in [
-                    ("skip", i18n::t("不调参（最快启动）")),
-                    ("quick", i18n::t("quick（首次启动约 20 分钟）")),
-                ] {
-                    if theme::pill(ui, label, cur == v).clicked() {
-                        tune = v.to_string();
-                        dirty = true;
-                    }
-                }
-            });
-            ui.label(
-                egui::RichText::new(i18n::t(
-                    "Strata 没有独立调参命令，它是启动时顺手测的：选 quick 后第一次启动会测一轮并存成 preset，之后启动直接套用。",
-                ))
-                .weak()
-                .size(11.0),
-            );
-
-            ui.add_space(12.0);
-            let save_clicked = ui.button(i18n::t("保存参数")).clicked();
-            if save_clicked || dirty {
-                let new_ctx = self.strata_model_ctx.trim().to_string();
-                let new_par = self.strata_model_parallel.trim().to_string();
-                if let Some(entry) =
-                    self.model_store.models.iter_mut().find(|x| x.name == m.name)
-                {
-                    entry.params.ctx = new_ctx.clone();
-                    entry.params.kv = kv.clone();
-                    entry.params.parallel = new_par.clone();
-                    entry.params.tune = tune.clone();
-                }
-                let _ = self.model_store.save();
-                self.strata_model_edit_key = Some(format!("{}|{}|{}", m.name, new_ctx, new_par));
-                if save_clicked {
-                    self.message = crate::tf!("已保存 {} 的 Strata 参数", m.name);
-                }
-            }
+                });
         } else {
             ui.label(
                 egui::RichText::new(i18n::t(
@@ -472,6 +700,13 @@ impl App {
     }
 
     pub(crate) fn strata_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+        egui::ScrollArea::vertical()
+            .id_salt("strata_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.strata_tab_inner(ui, s));
+    }
+
+    fn strata_tab_inner(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
         self.ensure_strata_probe(ui.ctx());
         let skey = script::script_key(s);
         // 切换脚本时再读盘一次并缓存，避免每帧重复 read_content / read_meta
@@ -507,17 +742,16 @@ impl App {
         );
         ui.add_space(6.0);
 
-        if model.is_empty() {
-            ui.colored_label(
-                egui::Color32::from_rgb(210, 140, 50),
-                i18n::t("这个脚本里没找到 --model 参数，无法确定要调哪个模型"),
-            );
-            return;
-        }
-
         ui.horizontal(|ui| {
             ui.label(i18n::t("调参对象："));
-            ui.label(egui::RichText::new(&model).strong());
+            if model.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(210, 140, 50),
+                    i18n::t("未指定 --model（仅可改启动参数）"),
+                );
+            } else {
+                ui.label(egui::RichText::new(&model).strong());
+            }
             ui.label(egui::RichText::new(crate::tf!("（引擎：{}）", if bin.is_empty() { i18n::t("未检测到") } else { bin.as_str() })).weak());
         });
         ui.add_space(4.0);
@@ -552,10 +786,16 @@ impl App {
             "auto" => i18n::t("自动（MTP/DFlash2）"),
             "dflash2" => i18n::t("DFlash2"),
             "mtp" => i18n::t("MTP"),
+            "dfly" => "Dfly (Hy4)",
             "off" => i18n::t("关闭"),
             _ => i18n::t("引擎默认"),
         }
         .to_string();
+        let vocab_label = if p.draft_vocab.is_empty() {
+            i18n::t("引擎默认").to_string()
+        } else {
+            p.draft_vocab.clone()
+        };
         egui::Grid::new("strata_launch_params")
             .num_columns(2)
             .spacing([10.0, 8.0])
@@ -564,6 +804,7 @@ impl App {
                 egui::ComboBox::from_id_salt("st_ctx")
                     .selected_text(ctx_label)
                     .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut p.context, String::new(), i18n::t("引擎默认"));
                         for v in ["8k", "16k", "32k", "64k", "128k", "256k", "512k"] {
                             ui.selectable_value(&mut p.context, v.to_string(), v);
                         }
@@ -575,7 +816,7 @@ impl App {
                     .selected_text(par_label)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut p.parallel, String::new(), i18n::t("自动（引擎决定）"));
-                        for n in 1..=16u32 {
+                        for n in [1u32, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64] {
                             let v = n.to_string();
                             ui.selectable_value(&mut p.parallel, v.clone(), v);
                         }
@@ -586,7 +827,8 @@ impl App {
                 egui::ComboBox::from_id_salt("st_kv")
                     .selected_text(kv_label)
                     .show_ui(ui, |ui| {
-                        for v in ["int8", "q4_0", "k8v4", "fp16"] {
+                        ui.selectable_value(&mut p.kv, String::new(), i18n::t("引擎默认"));
+                        for v in ["int8", "q4_0", "k8v4", "fp8", "k8v8", "fp16"] {
                             ui.selectable_value(&mut p.kv, v.to_string(), v);
                         }
                     });
@@ -597,16 +839,128 @@ impl App {
                     .selected_text(draft_label)
                     .show_ui(ui, |ui| {
                         for (v, l) in [
+                            ("", i18n::t("引擎默认")),
                             ("auto", i18n::t("自动（MTP/DFlash2）")),
                             ("dflash2", i18n::t("DFlash2")),
                             ("mtp", i18n::t("MTP")),
+                            ("dfly", "Dfly (Hy4)"),
                             ("off", i18n::t("关闭")),
                         ] {
                             ui.selectable_value(&mut p.drafting, v.to_string(), l);
                         }
                     });
                 ui.end_row();
+
+                ui.label(i18n::t("Inkling 草稿 (--draft)"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("on", i18n::t("强制开启")),
+                        ("off", i18n::t("关闭")),
+                    ] {
+                        if theme::pill(ui, l, p.draft == v).clicked() {
+                            p.draft = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("草稿词表 (--draft-vocab)"));
+                egui::ComboBox::from_id_salt("st_vocab")
+                    .selected_text(vocab_label)
+                    .show_ui(ui, |ui| {
+                        for (v, l) in [
+                            ("", i18n::t("引擎默认")),
+                            ("cjk", i18n::t("cjk（中日韩+英文）")),
+                            ("en", i18n::t("en（英文/代码）")),
+                            ("cyrillic", "cyrillic"),
+                            ("fr", "fr"),
+                            ("latin", "latin"),
+                            ("arabic", "arabic"),
+                        ] {
+                            ui.selectable_value(&mut p.draft_vocab, v.to_string(), l);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label(i18n::t("MTP 层 (--mtp)"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭（省显存）")),
+                    ] {
+                        if theme::pill(ui, l, p.mtp == v).clicked() {
+                            p.mtp = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("多卡切分 (--split-engine)"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("auto", i18n::t("自动")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭")),
+                    ] {
+                        if theme::pill(ui, l, p.split_engine == v).clicked() {
+                            p.split_engine = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("KV 卸载 (--set kv-offload)"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("auto", i18n::t("自动")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭（纯显存）")),
+                    ] {
+                        if theme::pill(ui, l, p.kv_offload == v).clicked() {
+                            p.kv_offload = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(i18n::t("专家剪枝加速"));
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("关闭（精确）")),
+                        ("turbo", "--turbo (~3%)"),
+                        ("turbo-max", "--turbo-max (~16%)"),
+                    ] {
+                        if theme::pill(ui, l, p.turbo == v).clicked() {
+                            p.turbo = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
             });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut p.fast_kernels, i18n::t("--fast-kernels（R9700 快速核）"))
+                .on_hover_text(i18n::t(
+                    "Inkling-2-Mini 在 Radeon AI PRO R9700 上启用整套快速核（解码提速 23%~55%，回答措辞略有差异）",
+                ));
+            ui.checkbox(&mut p.deterministic, i18n::t("--deterministic（Qwen 确定性输出）"))
+                .on_hover_text(i18n::t(
+                    "Qwen 在 NVIDIA/AMD 上同提示词每次给出完全一致的回答（略降速约 2%~3%）",
+                ));
+            ui.checkbox(&mut p.kv_prealloc, i18n::t("KV 预分配 (STRATA_INK_KV_PREALLOC)"))
+                .on_hover_text(i18n::t(
+                    "NVIDIA 单槽启动时一次性映射全部上下文 KV 显存，避免推理途中虚拟内存动态扩容",
+                ));
+            ui.checkbox(&mut p.tune_allow_small, i18n::t("--tune-allow-small（调参含微变项）"))
+                .on_hover_text(i18n::t(
+                    "启用启动调参时允许尝试可能轻微改变措辞的加速参数",
+                ));
+        });
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button(i18n::t("保存启动参数")).clicked() {
                 let fresh = script::apply_strata_tune(&s.read_content(), p);
@@ -622,7 +976,7 @@ impl App {
                 self.strata_params_num = None;
             }
             ui.label(
-                egui::RichText::new(i18n::t("上下文 8K→512K；20G 卡 64K 上下文建议并行 2"))
+                egui::RichText::new(i18n::t("上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认"))
                     .weak()
                     .size(12.0),
             );
@@ -681,6 +1035,8 @@ impl App {
                     for (v, l) in [
                         ("auto", i18n::t("自动（推荐）")),
                         ("on", i18n::t("开启")),
+                        ("gpu", "GPU"),
+                        ("cpu", "CPU"),
                         ("off", i18n::t("关闭")),
                     ] {
                         let selected = if v == "auto" {
@@ -741,7 +1097,7 @@ impl App {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
-                    !busy && !plan_busy && !bin.is_empty(),
+                    !busy && !plan_busy && !bin.is_empty() && !model.is_empty(),
                     egui::Button::new(i18n::t("查看调参计划")),
                 )
                 .clicked()
@@ -777,7 +1133,7 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    !busy && !bin.is_empty(),
+                    !busy && !bin.is_empty() && !model.is_empty(),
                     egui::Button::new(i18n::t("开始自动调参")),
                 )
                 .clicked()

@@ -5,6 +5,40 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.72] - 2026-12-02
+
+### 简体中文
+
+#### 新增 (Added)
+- **完整支持 Strata v0.2.22～v0.2.24 启动参数与加速开关**：同步适配模型库 Strata 直启与 Strata 脚本调参页，新增/扩展全部常用参数：
+  - **KV 精度 (`--kv`)**：新增 `fp8`、`k8v8` 选项并支持「引擎默认」（留空时不强传 `--kv`，适配 Inkling-2-Mini N 卡默认 `fp8` 且拒绝 `int8`、Qwen 默认 `int8` 的差异）。
+  - **并发槽数 (`--parallel`)**：扩展至最高 `64`（适配 Inkling-2-Mini 并发槽），支持留空由引擎自动决定。
+  - **视觉编码器 (`--vision` / `@vision`)**：新增 `gpu` / `cpu` 强制设备选项。
+  - **推测解码与分离引擎**：`--drafting` 新增 `dfly`（Hy4）并支持回退引擎默认；新增 `--draft`（`on`/`off`）、`--draft-vocab`（`cjk`/`en`/`cyrillic`/`fr`/`latin`/`arabic`）、`--mtp`（`on`/`off`）与 `--split-engine`（`auto`/`on`/`off`）。
+  - **专家剪枝加速 (`--turbo` / `--turbo-max`)**：提供互斥单选开关（关闭 / `--turbo` / `--turbo-max`）。
+  - **独立引擎开关与 KV 策略**：新增 `--fast-kernels`（R9700 快速核）、`--deterministic`（Qwen 确定性输出）、`--tune-allow-small`（调参放宽项）、`--set STRATA_INK_KV_PREALLOC=1`（NVIDIA 单槽 KV 预分配，兼容解析 `--kv-prealloc`）及 `--set kv-offload=<auto|on|off>`（兼容解析 `--kv-offload`）。
+
+#### 改进 (Changed)
+- **Strata 脚本参数解析与回写增强**：`StrataTuneParams` 与 `apply_strata_tune` 支持 `--flag val`、`--flag=val`、独立布尔开关及 `--set KEY=VAL` 的解析与无损回写；清空选项或关闭开关时自动移除旧参数且跳过注释行，严格词边界避免 `--turbo` 误删 `--turbo-max`。
+- **界面与兼容优化**：Strata 脚本调参页支持垂直滚动，无 `--model` 的自定义 `--model-path` 脚本也可编辑启动参数（仅禁用 `strata tune auto` 按钮）；模型详情页保存常规字段时保留 Strata 专属参数；`models.json` 完全向后兼容旧配置；补齐全部 27 条新增英文翻译（526 条映射，0 缺失）。
+
+### English
+
+#### Added
+- **Full support for Strata v0.2.22–v0.2.24 launch parameters & switches**: Added consistent support across both Model Library Strata direct launch and the Strata script tuning tab:
+  - **KV precision (`--kv`)**: Added `fp8` and `k8v8` options plus "Engine default" (omits `--kv` when blank so Inkling-2-Mini uses its default `fp8` on NVIDIA while Qwen uses `int8`).
+  - **Parallel slots (`--parallel`)**: Expanded up to `64` concurrent slots (for Inkling-2-Mini), with blank left to engine auto-selection.
+  - **Vision encoder (`--vision` / `@vision`)**: Added explicit `gpu` and `cpu` device modes.
+  - **Speculative decoding & split engine**: Added `dfly` (Hy4) and engine-default option to `--drafting`; added `--draft` (`on`/`off`), `--draft-vocab` (`cjk`/`en`/`cyrillic`/`fr`/`latin`/`arabic`), `--mtp` (`on`/`off`), and `--split-engine` (`auto`/`on`/`off`).
+  - **Expert pruning acceleration (`--turbo` / `--turbo-max`)**: Added mutually exclusive acceleration selector (Off / `--turbo` / `--turbo-max`).
+  - **Feature toggles & KV policies**: Added `--fast-kernels` (R9700 fast kernels), `--deterministic` (Qwen deterministic output), `--tune-allow-small`, `--set STRATA_INK_KV_PREALLOC=1` (NVIDIA single-slot KV preallocation, also parses `--kv-prealloc`), and `--set kv-offload=<auto|on|off>` (also parses `--kv-offload`).
+
+#### Changed
+- **Improved Strata script parsing & writeback**: `StrataTuneParams` and `apply_strata_tune` now parse and rewrite `--flag val`, `--flag=val`, standalone boolean flags, and `--set KEY=VAL` pairs without touching comment lines; clearing options or toggling off switches removes old flags cleanly with strict word boundaries (`--turbo` never clobbers `--turbo-max`).
+- **UI & compatibility polish**: Added vertical scrolling to the Strata script tuning tab and allowed editing launch parameters even for custom `--model-path` scripts without `--model` (disabling only `strata tune auto` actions); preserved Strata-specific fields when saving general settings in Model Detail; kept `models.json` backwards-compatible; added all 27 new English translations (100% i18n coverage).
+
+---
+
 ## [v1.0.71] - 2026-12-02
 
 ### 简体中文
