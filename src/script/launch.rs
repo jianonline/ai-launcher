@@ -1145,7 +1145,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
                 let _ = crate::proc::hidden("pkill")
                     .args([
                         "-f",
-                        &format!("main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                        &format!(r"main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
                     ])
                     .output();
             }

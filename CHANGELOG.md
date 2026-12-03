@@ -5,6 +5,22 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.87] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.0.86` Actions 构建错误**：`launch.rs` 中正则表达式改用 Rust raw string，避免普通字符串的非法转义；`process.rs` 中 Windows `tasklist` CSV 字段分隔符修正为逗号与引号组合。
+- **修复 CI 中 Strata 架构测试的环境依赖**：`inkling2` 仅在本机安装对应 shape 组件时才由运行时动态识别，测试不再假设 CI runner 已安装 Strata；不改变产品运行逻辑。
+
+### English
+
+#### Fixed
+- **Fixed the `v1.0.86` Actions build errors**: used a Rust raw string for the regex in `launch.rs` and corrected the Windows `tasklist` CSV delimiter in `process.rs`.
+- **Removed an environment-dependent Strata architecture test assumption**: `inkling2` is detected dynamically only when its shape component is installed; product runtime behavior is unchanged.
+
+---
+
 ## [v1.0.86] - 2026-12-03
 
 ### 简体中文

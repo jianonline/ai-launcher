@@ -459,8 +459,8 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
         let name = t
             .lines()
             .map(str::trim)
-            .find(|l| l.starts_with('"') && l.contains("",""))
-            .and_then(|l| l.trim_matches('"').split("","").next())
+            .find(|l| l.starts_with('"') && l.contains("\",\""))
+            .and_then(|l| l.trim_matches('"').split("\",\"").next())
             .unwrap_or("")
             .to_string();
         Some((pid, name))
