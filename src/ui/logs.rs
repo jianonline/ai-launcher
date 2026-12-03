@@ -99,14 +99,15 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         port: &str,
-        strata_script: Option<&ModelScript>,
+        strata_target: Option<UsageStrata>,
     ) {
         let port = port.trim();
-        let cache_key = match strata_script {
-            Some(s) => format!("strata:{}:{}", port, script::script_key(s)),
+        let cache_key = match &strata_target {
+            Some(UsageStrata::Script(s)) => format!("strata:{}:{}", port, script::script_key(s)),
+            Some(UsageStrata::ModelPreset { cache_id, .. }) => format!("strata:{}:{}", port, cache_id),
             None => port.to_string(),
         };
-        self.spawn_usage_probe(ui.ctx(), port, strata_script);
+        self.spawn_usage_probe(ui.ctx(), port, strata_target);
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(1000));
         if self

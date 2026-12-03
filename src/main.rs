@@ -146,6 +146,13 @@ pub(crate) enum BgUiResult {
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
 }
 
+/// 用量统计的 Strata 鉴权目标（脚本或模型库直启 preset）。
+#[derive(Clone)]
+pub(crate) enum UsageStrata {
+    Script(script::ModelScript),
+    ModelPreset { cache_id: String, preset: String },
+}
+
 struct App {
     /// 顶部条 logo（Saya 头像，64x64 RGBA 内嵌，零依赖）
     saya_logo: egui::TextureHandle,
@@ -580,6 +587,40 @@ impl App {
         });
     }
 
+    /// 模型库直启 Strata 模型的实时监控探活（复用 strata_cache，2.5 秒冷却）。
+    pub(crate) fn spawn_strata_model_probe(
+        &mut self,
+        ctx: &egui::Context,
+        m: &model_store::LlamaModel,
+        port: &str,
+    ) {
+        use std::sync::atomic::Ordering;
+        let mkey = format!("m:{}", m.name);
+        let fresh = self.strata_probe_at.as_ref().is_some_and(|(k, t)| {
+            k == &mkey && t.elapsed() < std::time::Duration::from_millis(2500)
+        });
+        if fresh {
+            return;
+        }
+        if self.strata_probe_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.strata_probe_at = Some((mkey.clone(), std::time::Instant::now()));
+        let cell = self.strata_cache.clone();
+        let busy = self.strata_probe_busy.clone();
+        let ctx = ctx.clone();
+        let port_owned = port.trim().to_string();
+        let preset = script::strata_model_preset(m);
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let snap = script::strata_snapshot_by_preset(&port_owned, &mkey, &preset);
+            if let Ok(mut g) = cell.lock() {
+                *g = snap.map(|v| (mkey, v));
+            }
+            ctx.request_repaint();
+        });
+    }
+
     /// 后台探测 Strata 支持的架构清单，避免首次进入模型库在 UI 线程同步起 `strata --families`。
     pub(crate) fn strata_archs_cached(&self, ctx: &egui::Context) -> Option<Vec<String>> {
         if let Ok(g) = self.strata_archs_cache.lock() {
@@ -656,20 +697,21 @@ impl App {
     }
 
     /// 后台线程抓取用量页 `/metrics`（1 秒节流，绝不阻塞 UI 主线程）。
-    /// Strata 脚本会自动携带 API Key 请求 `/metrics/prometheus`。
+    /// Strata 脚本或模型库直启 Strata 会自动携带 API Key 请求 `/metrics/prometheus`。
     pub(crate) fn spawn_usage_probe(
         &mut self,
         ctx: &egui::Context,
         port: &str,
-        strata_script: Option<&script::ModelScript>,
+        strata_target: Option<UsageStrata>,
     ) {
         use std::sync::atomic::Ordering;
         let port = port.trim();
         if port.is_empty() {
             return;
         }
-        let cache_key = match strata_script {
-            Some(s) => format!("strata:{}:{}", port, script::script_key(s)),
+        let cache_key = match &strata_target {
+            Some(UsageStrata::Script(s)) => format!("strata:{}:{}", port, script::script_key(s)),
+            Some(UsageStrata::ModelPreset { cache_id, .. }) => format!("strata:{}:{}", port, cache_id),
             None => port.to_string(),
         };
         let fresh = self.usage_at.as_ref().is_some_and(|(k, t)| {
@@ -687,11 +729,13 @@ impl App {
         let busy = self.usage_busy.clone();
         let ctx = ctx.clone();
         let port_owned = port.to_string();
-        let strata_owned = strata_script.cloned();
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
-            let u = match strata_owned {
-                Some(ref s) => script::usage_tick_strata(&port_owned, s),
+            let u = match strata_target {
+                Some(UsageStrata::Script(ref s)) => script::usage_tick_strata(&port_owned, s),
+                Some(UsageStrata::ModelPreset { ref cache_id, ref preset }) => {
+                    script::usage_tick_strata_preset(&port_owned, cache_id, preset)
+                }
                 None => script::usage_tick(&port_owned),
             };
             if let Ok(mut g) = cell.lock() {

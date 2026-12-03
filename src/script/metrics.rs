@@ -195,6 +195,12 @@ pub fn usage_tick_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
     accumulate_usage(port, u)
 }
 
+/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（按 preset 自动携带 Bearer API Key）并累加进持久总量。
+pub fn usage_tick_strata_preset(port: &str, cache_id: &str, preset: &str) -> Option<TokenUsage> {
+    let u = fetch_usage_strata_preset(port, cache_id, preset)?;
+    accumulate_usage(port, u)
+}
+
 /// 把内存里的累计用量与各端口基线写盘（停止模型 / 退出启动器时调用）。
 pub fn flush_usage() {
     if let Ok(st) = usage_state().lock() {
@@ -305,6 +311,26 @@ fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String>
     Some(fresh)
 }
 
+/// 缓存按 preset 名读取的 Strata API Key（供模型库直启 Strata 使用）。
+fn strata_api_key_by_preset_cached(cache_id: &str, preset: &str, force_refresh: bool) -> Option<String> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+    > = std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if !force_refresh {
+        if let Ok(g) = map.lock() {
+            if let Some(k) = g.get(cache_id) {
+                return Some(k.clone());
+            }
+        }
+    }
+    let fresh = strata_api_key_for_preset(preset)?;
+    if let Ok(mut g) = map.lock() {
+        g.insert(cache_id.to_string(), fresh.clone());
+    }
+    Some(fresh)
+}
+
 /// 读 Strata 服务的 `/metrics/prometheus`（带 Bearer API Key）。
 /// 缓存的 key 失效（如模型重启换了新随机 key 返回 401）时自动刷新一次 key 再重试。
 pub fn fetch_usage_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
@@ -316,6 +342,25 @@ pub fn fetch_usage_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
     }
     // 可能模型重启换了随机 key，刷新一次 key 再试
     let fresh = strata_api_key_cached(s, true);
+    if fresh != key {
+        if let Some(body) = http_get_auth(port, "/metrics/prometheus", fresh.as_deref()) {
+            if let Some(u) = parse_usage_prometheus(&body) {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（按 preset 带 Bearer API Key，401 自动刷新重试）。
+pub fn fetch_usage_strata_preset(port: &str, cache_id: &str, preset: &str) -> Option<TokenUsage> {
+    let key = strata_api_key_by_preset_cached(cache_id, preset, false);
+    if let Some(body) = http_get_auth(port, "/metrics/prometheus", key.as_deref()) {
+        if let Some(u) = parse_usage_prometheus(&body) {
+            return Some(u);
+        }
+    }
+    let fresh = strata_api_key_by_preset_cached(cache_id, preset, true);
     if fresh != key {
         if let Some(body) = http_get_auth(port, "/metrics/prometheus", fresh.as_deref()) {
             if let Some(u) = parse_usage_prometheus(&body) {
@@ -961,13 +1006,16 @@ fn strata_preset_from_script(s: &ModelScript) -> Option<String> {
     re.captures(&text)?.get(1).map(|m| m.as_str().to_string())
 }
 
-/// 取 strata 真实 API key（日志里是星号，用 `strata launch --show-key` 拿）。
-pub fn strata_api_key(s: &ModelScript) -> Option<String> {
+/// 按 preset 名读取 strata 真实 API key（`strata launch --show-key --preset <preset>`）。
+pub fn strata_api_key_for_preset(preset: &str) -> Option<String> {
+    let preset = preset.trim();
+    if preset.is_empty() {
+        return None;
+    }
     let cmd = strata_cmd_from_env()?;
-    let preset = strata_preset_from_script(s)?;
     let key_out = strata_cli_command(&cmd)
         .args(["launch", "--show-key", "--preset"])
-        .arg(&preset)
+        .arg(preset)
         .output()
         .ok()?;
     let key = String::from_utf8_lossy(&key_out.stdout).trim().to_string();
@@ -976,6 +1024,51 @@ pub fn strata_api_key(s: &ModelScript) -> Option<String> {
     } else {
         Some(key)
     }
+}
+
+/// 取 strata 脚本的真实 API key（日志里是星号，用 `strata launch --show-key` 拿）。
+pub fn strata_api_key(s: &ModelScript) -> Option<String> {
+    let preset = strata_preset_from_script(s)?;
+    strata_api_key_for_preset(&preset)
+}
+
+fn strata_snapshot_with_key(cmd: &std::path::Path, port: &str, key: &str) -> Option<StrataSnapshot> {
+    let out = strata_cli_command(cmd)
+        .args([
+            "monitor",
+            "--once",
+            "--output",
+            "json",
+            "--url",
+            &format!("http://127.0.0.1:{}", port),
+            "--credential-env",
+            "STRATA_API_KEY",
+            "--timeout",
+            "4",
+        ])
+        .env("STRATA_API_KEY", key)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let start = text.find('{')?;
+    let v = serde_json::from_str::<serde_json::Value>(&text[start..]).ok()?;
+    let snap = &v["snapshot"];
+    if snap.is_null() {
+        return None;
+    }
+    Some(StrataSnapshot {
+        prefill_tok_s: snap["rates"]["prefill_tok_s"].as_f64(),
+        answer_tok_s: snap["rates"]["answer_tok_s"].as_f64(),
+        context: snap["model"]["context"].as_u64(),
+        active: snap["work"]["active"].as_u64(),
+        slots: snap["work"]["slots_effective"].as_u64(),
+        held_tokens: snap["work"]["slots"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|x| x["held_tokens"].as_u64()).sum()),
+    })
 }
 
 /// 拉一次 strata 服务快照（`strata monitor --once --json`）。
@@ -990,42 +1083,26 @@ pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
             return None;
         }
         prev_key = Some(key.clone());
-        let out_res = strata_cli_command(&cmd)
-            .args([
-                "monitor",
-                "--once",
-                "--output",
-                "json",
-                "--url",
-                &format!("http://127.0.0.1:{}", port),
-            "--credential-env",
-            "STRATA_API_KEY",
-            "--timeout",
-            "4",
-        ])
-        .env("STRATA_API_KEY", &key)
-            .output();
-        let Ok(out) = out_res else { continue };
-        if !out.status.success() {
-            continue;
+        if let Some(st) = strata_snapshot_with_key(&cmd, &port, &key) {
+            return Some(st);
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let Some(start) = text.find('{') else { continue };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text[start..]) else { continue };
-        let snap = &v["snapshot"];
-        if snap.is_null() {
-            continue;
+    }
+    None
+}
+
+/// 拉一次模型库直启 Strata 服务的监控快照（按 preset 自动取 key 并在失效时刷新重试）。
+pub fn strata_snapshot_by_preset(port: &str, cache_id: &str, preset: &str) -> Option<StrataSnapshot> {
+    let cmd = strata_cmd_from_env()?;
+    let mut prev_key: Option<String> = None;
+    for attempt in 0..2 {
+        let key = strata_api_key_by_preset_cached(cache_id, preset, attempt == 1)?;
+        if attempt == 1 && prev_key.as_deref() == Some(key.as_str()) {
+            return None;
         }
-        let mut st = StrataSnapshot::default();
-        st.prefill_tok_s = snap["rates"]["prefill_tok_s"].as_f64();
-        st.answer_tok_s = snap["rates"]["answer_tok_s"].as_f64();
-        st.context = snap["model"]["context"].as_u64();
-        st.active = snap["work"]["active"].as_u64();
-        st.slots = snap["work"]["slots_effective"].as_u64();
-        st.held_tokens = snap["work"]["slots"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(|x| x["held_tokens"].as_u64()).sum());
-        return Some(st);
+        prev_key = Some(key.clone());
+        if let Some(st) = strata_snapshot_with_key(&cmd, port, &key) {
+            return Some(st);
+        }
     }
     None
 }

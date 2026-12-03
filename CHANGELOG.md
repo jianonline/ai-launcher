@@ -5,6 +5,36 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.81] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.0.80` 编译报错**：修正 `src/ui/panels.rs` 中 `super::library::collect_dropped_model_paths` 的模块路径引用（解决 `E0425`）。
+- **补齐模型库直启 Strata 模型的实时监控、API Token 复制与鉴权用量统计**：新增 `strata_model_preset()`、`strata_api_key_for_preset()`、`strata_snapshot_by_preset()` 与 `usage_tick_strata_preset()`，模型库直启 Strata 模型现可正常显示预填/解码/上下文占用指标、一键复制 API Token 并携带 Bearer Key 读取 `/metrics/prometheus` 用量。
+- **补齐模型库直启「加载中…」状态与防重复启动门控**：新增 `model_loading()`（结合启动 PID 与近期启动窗口），大型 GGUF 与 Strata 冷启动期间在侧边栏、模型库卡片与详情页显示黄色「加载中…」(`◐`)，锁定重复启动/删除/改名并支持点击「停止」或「■ 一键停止」中止加载。
+- **拖拽目录自动过滤分片 GGUF 后续分片**：新增 `is_secondary_gguf_shard()`，拖入含 `*-00001-of-00004.gguf` 等分片模型的文件夹时仅导入首片，不再把 `00002`～`0000N` 误当作独立模型入库。
+- **修复 Strata 模型库直启日志不断追加堆积**：`start_strata_direct()` 改为每次启动优先截断重建日志（文件被占用时再回退追加），与脚本和 llama.cpp 直启行为一致。
+
+#### 改进 (Changed)
+- **模型库卡片与详情页按引擎区分展示字段**：Strata 模型卡片改为展示 `strata · ctx / kv / parallel / turbo` 并隐藏 llama.cpp 专属的 `mmproj` 视觉提示；模型详情页对 Strata 仅展示 `ctx / parallel / 额外参数` 及对应说明。
+- **模型库详情页补齐「局域网」接口地址**：开启局域网共享后同步展示可点击复制的 `http://<LAN_IP>:<port>/v1` 地址。
+
+### English
+
+#### Fixed
+- **Fixed `v1.0.80` build error (`E0425`)**: Qualified `super::library::collect_dropped_model_paths` in `src/ui/panels.rs`.
+- **Added live monitoring, API Token copy, and authenticated Usage for Model Library Strata models**: Added `strata_model_preset()`, `strata_api_key_for_preset()`, `strata_snapshot_by_preset()`, and `usage_tick_strata_preset()` so direct-launched Strata models show Prefill/Decode/Context cards, a Copy API Token button, and Bearer-authenticated `/metrics/prometheus` usage.
+- **Added "Loading..." state & launch guards for Model Library models**: Added `model_loading()` so large GGUF and Strata cold starts show amber "Loading..." (`◐`) in the sidebar, Library cards, and Detail view, blocking duplicate launches/deletes/renames while allowing Stop / Stop-All to abort.
+- **Skipped secondary split-GGUF shards on folder drag-and-drop**: Added `is_secondary_gguf_shard()` so dropping a sharded GGUF folder imports only shard `00001` instead of adding every shard separately.
+- **Truncated logs on `start_strata_direct()`**: Truncated the model log file on each direct Strata launch (falling back to append only if locked), matching `start_script()` and `start_llama_direct()`.
+
+#### Changed
+- **Engine-aware Model Library cards & Detail fields**: Displayed `strata · ctx / kv / parallel / turbo` (hiding llama.cpp `mmproj` rows) on Strata Library cards, and showed only `ctx / parallel / Extra args` with Strata hints on Strata Model Detail.
+- **Added clickable LAN endpoint to Model Library Detail**: Displayed the `http://<LAN_IP>:<port>/v1` copyable address when LAN sharing is enabled.
+
+---
+
 ## [v1.0.80] - 2026-12-03
 
 ### 简体中文

@@ -782,4 +782,9 @@ static EN: &[(&str, &str)] = &[
     ("仅支持拖入 .gguf 或 .strata 模型文件（或包含它们的文件夹）", "Only .gguf or .strata model files (or folders containing them) are supported"),
     ("松开即可导入到模型库（支持 .gguf / .strata 文件或文件夹）", "Drop to import into Model Library (.gguf / .strata files or folders)"),
     ("实际用 {}（.strata 格式）", "Using {} (.strata format)"),
+    ("如 128k", "e.g. 128k"),
+    ("留空=自动", "Empty = auto"),
+    ("如 --turbo --kv fp8\n可以换行写，更多 Strata 选项请到「调参」页设置", "e.g. --turbo --kv fp8\nMulti-line allowed; open the Tune tab for more Strata options"),
+    ("整段原样追加到 strata launch 命令行最后；换行当空格处理", "Appended verbatim to strata launch args; newlines become spaces"),
+    ("取不到 API Token：请先启动一次该 Strata 模型再复制", "API token unavailable: start this Strata model once first then copy"),
 ];

@@ -222,6 +222,7 @@ pub fn kill_owned_model_pids() {
         kill_pid_tree(p);
         kill_recorded_port_owner(&k);
         clear_port_override(&k);
+        clear_launch_mark(&k);
     }
     invalidate_port_cache();
 }
@@ -245,6 +246,7 @@ pub fn kill_all_owned_pids() {
             kill_recorded_port_owner(&k);
         }
         clear_port_override(&k);
+        clear_launch_mark(&k);
     }
     invalidate_port_cache();
 }
@@ -899,5 +901,14 @@ pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> boo
         return true;
     }
     procs.contains(name)
+}
+
+/// 模型库里直接启动的模型是否正在加载（端口未监听，但刚点过启动或记录的启动 PID 仍存活）。
+pub fn model_loading(model: &crate::model_store::LlamaModel, procs: &str) -> bool {
+    if model_running(model, procs) {
+        return false;
+    }
+    let key = format!("m:{}", model.name);
+    launch_pid_alive(&key) || launch_recent(&key)
 }
 

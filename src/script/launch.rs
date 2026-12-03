@@ -723,6 +723,7 @@ pub fn start_llama_direct(
             reap_in_background(child);
             let mkey = format!("m:{}", model.name);
             record_launch_pid(&mkey, pid);
+            mark_launch(&mkey);
             set_port_override(&mkey, &port);
             crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port)
         }
@@ -744,6 +745,15 @@ fn reap_in_background(#[allow(unused_mut)] mut child: std::process::Child) {
     }
 }
 
+/// 模型库直启 Strata 时使用的 preset 名（启动、读取 API Token 与实时监控共用）。
+pub fn strata_model_preset(m: &crate::model_store::LlamaModel) -> String {
+    let ctx = {
+        let v = m.params.ctx.trim();
+        if v.is_empty() { "128k" } else { v }
+    };
+    format!("{}-{}", m.name.replace(' ', "-"), ctx)
+}
+
 /// 组装模型库 Strata 直启参数（对齐 Strata v0.2.24 `strata launch` CLI）。
 /// 留空的 `--kv` / `--parallel` 不强行传死值，交由引擎按模型（Qwen / Inkling）与显卡自动选优。
 pub(super) fn build_strata_direct_args(
@@ -760,7 +770,7 @@ pub(super) fn build_strata_direct_args(
         if v.is_empty() { "skip".to_string() } else { v.to_string() }
     };
     let access = if lan { "lan" } else { "local" };
-    let preset = format!("{}-{}", m.name.replace(' ', "-"), ctx);
+    let preset = strata_model_preset(m);
 
     let mut args: Vec<String> = vec![
         "launch".into(),
@@ -874,7 +884,10 @@ pub fn start_strata_direct(
     if let Some(parent) = std::path::Path::new(&log).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let out = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
+    // 每次启动截断旧日志，文件被占用时再回退追加
+    let out = std::fs::File::create(&log)
+        .or_else(|_| std::fs::OpenOptions::new().create(true).append(true).open(&log))
+        .ok();
 
     let launch_args = build_strata_direct_args(m, &port, lan_share());
 
@@ -913,6 +926,7 @@ pub fn start_strata_direct(
             reap_in_background(child);
             let mkey = format!("m:{}", m.name);
             record_launch_pid(&mkey, pid);
+            mark_launch(&mkey);
             set_port_override(&mkey, &port);
             let url = format!("http://127.0.0.1:{}/v1", port);
             let lan_note = if lan_share() {
@@ -946,6 +960,7 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
         }
     });
     let _ = kill_launch_pid(&mkey);
+    clear_launch_mark(&mkey);
     clear_port_override(&mkey);
     #[cfg(target_os = "windows")]
     {

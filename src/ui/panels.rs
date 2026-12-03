@@ -532,7 +532,10 @@ impl eframe::App for App {
                                     .models
                                     .iter()
                                     .find(|x| x.name == name)
-                                    .is_some_and(|m| script::model_running(m, &procs_now));
+                                    .is_some_and(|m| {
+                                        script::model_running(m, &procs_now)
+                                            || script::model_loading(m, &procs_now)
+                                    });
                                 let is_tuning = self
                                     .tune_busy
                                     .load(std::sync::atomic::Ordering::SeqCst);
@@ -696,8 +699,11 @@ impl eframe::App for App {
                                     .unwrap_or_else(|| if m.port.is_empty() { script::model_default_port(m).to_string() } else { m.port.clone() });
                                 let mport = &mport_owned;
                                 let running = script::model_running(m, &procs_now);
+                                let loading = !running && script::model_loading(m, &procs_now);
                                 let (dot, dot_color) = if running {
                                     ("●", egui::Color32::from_rgb(150, 240, 190))
+                                } else if loading {
+                                    ("◐", egui::Color32::from_rgb(230, 180, 60))
                                 } else {
                                     ("○", egui::Color32::from_rgb(200, 180, 255))
                                 };
@@ -749,7 +755,10 @@ impl eframe::App for App {
                                     .models
                                     .iter()
                                     .find(|x| &x.name == old)
-                                    .is_some_and(|m| script::model_running(m, &procs_now));
+                                    .is_some_and(|m| {
+                                        script::model_running(m, &procs_now)
+                                            || script::model_loading(m, &procs_now)
+                                    });
                                 let is_tuning = self
                                     .tune_busy
                                     .load(std::sync::atomic::Ordering::SeqCst);
@@ -868,7 +877,9 @@ impl eframe::App for App {
                 .model_store
                 .models
                 .iter()
-                .filter(|m| script::model_running(m, &procs_now))
+                .filter(|m| {
+                    script::model_running(m, &procs_now) || script::model_loading(m, &procs_now)
+                })
                 .cloned()
                 .collect();
             if any_script_active || !running_models_now.is_empty() {
@@ -1390,7 +1401,7 @@ impl eframe::App for App {
                     }
                     Tab::Usage => {
                         let strata_opt = if s.kind == ScriptKind::Strata {
-                            Some(&s)
+                            Some(UsageStrata::Script(s.clone()))
                         } else {
                             None
                         };
@@ -1409,6 +1420,8 @@ impl eframe::App for App {
                 let mport = script::port_override_for(&format!("m:{}", m.name))
                     .unwrap_or_else(|| if m.port.is_empty() { script::model_default_port(&m).to_string() } else { m.port.clone() });
                 let mrunning = script::model_running(&m, &procs_now);
+                let mloading = !mrunning && script::model_loading(&m, &procs_now);
+                let mactive = mrunning || mloading;
                 let is_strata = script::resolve_engine(&m) == "strata";
                 let eng_label = if is_strata { "strata" } else { "llama" };
                 ui.label(egui::RichText::new(crate::tf!("{} · 端口 {}", eng_label, mport)).weak());
@@ -1418,6 +1431,8 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     let (state, sc) = if mrunning {
                         (i18n::t("运行中"), egui::Color32::from_rgb(70, 200, 120))
+                    } else if mloading {
+                        (i18n::t("加载中…"), egui::Color32::from_rgb(230, 180, 60))
                     } else {
                         (i18n::t("已停止"), egui::Color32::from_rgb(150, 150, 150))
                     };
@@ -1428,8 +1443,72 @@ impl eframe::App for App {
                     status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
                 });
 
-                // 运行时指标（预填 / 解码 / 草稿接受率 / KV）
-                {
+                // 运行时指标：Strata 走 strata monitor，llama.cpp 走日志 + /metrics + /props
+                if is_strata {
+                    if mactive {
+                        self.spawn_strata_model_probe(ui.ctx(), &m, &mport);
+                    }
+                    let mkey = format!("m:{}", m.name);
+                    let snap = self
+                        .strata_cache
+                        .lock()
+                        .ok()
+                        .and_then(|g| match g.as_ref() {
+                            Some((k, v)) if k == &mkey => Some(v.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let dash = "-/-".to_string();
+                    let pv = snap
+                        .prefill_tok_s
+                        .map(|v| format!("{:.1} t/s", v))
+                        .unwrap_or_else(|| dash.clone());
+                    let ev = snap
+                        .answer_tok_s
+                        .map(|v| format!("{:.1} t/s", v))
+                        .unwrap_or_else(|| dash.clone());
+                    let ctx_s = snap
+                        .context
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| dash.clone());
+                    let occ = match (snap.held_tokens, snap.context) {
+                        (Some(h), Some(c)) if c > 0 => format!("{:.0}%", (h as f64 / c as f64) * 100.0),
+                        _ => dash.clone(),
+                    };
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        status_card(ui, i18n::t("预填速度"), &pv, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, i18n::t("解码速度"), &ev, egui::Color32::from_rgb(80, 200, 120));
+                        status_card(ui, i18n::t("上下文占用"), &occ, egui::Color32::from_rgb(120, 170, 255));
+                        status_card(ui, i18n::t("上下文"), &ctx_s, egui::Color32::from_rgb(200, 160, 255));
+                    });
+                    if mactive {
+                        ui.add_space(6.0);
+                        let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+                        if ui
+                            .add_enabled(!bg_busy, egui::Button::new(i18n::t("复制 API Token")))
+                            .clicked()
+                        {
+                            let preset = script::strata_model_preset(&m);
+                            if self.spawn_bg_ui(ui.ctx(), move || {
+                                match script::strata_api_key_for_preset(&preset) {
+                                    Some(k) => BgUiResult::CopyText {
+                                        msg: crate::tf!("已复制 API Token：{}", k),
+                                        text: k,
+                                    },
+                                    None => BgUiResult::Toast {
+                                        msg: i18n::t("取不到 API Token：请先启动一次该 Strata 模型再复制")
+                                            .to_string(),
+                                        err: true,
+                                    },
+                                }
+                            }) {
+                                self.message = i18n::t("正在读取 API Token…").to_string();
+                                self.message_err = false;
+                            }
+                        }
+                    }
+                } else {
                     let stats = self.llama_runtime_stats(ui.ctx(), &mport, mrunning);
                     let dash = "-/-".to_string();
                     let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };
@@ -1453,14 +1532,14 @@ impl eframe::App for App {
                 let can_start = is_strata || !llama_dir.is_empty();
                 ui.horizontal(|ui| {
                     if can_start
-                        && !mrunning
+                        && !mactive
                         && ui
                             .add_enabled(!action_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
                             .clicked()
                     {
                         self.spawn_model_start(ctx, llama_dir.clone(), m.clone());
                     }
-                    if mrunning
+                    if mactive
                         && ui
                             .add_enabled(!action_busy, egui::Button::new(i18n::t("停止")).min_size(egui::vec2(110.0, 40.0)))
                             .clicked()
@@ -1476,7 +1555,7 @@ impl eframe::App for App {
                     if !llama_dir.is_empty()
                         && !is_strata
                         && ui
-                            .add_enabled(!mrunning && !tune_busy, egui::Button::new(i18n::t("自动调优")).min_size(egui::vec2(110.0, 40.0)))
+                            .add_enabled(!mactive && !tune_busy, egui::Button::new(i18n::t("自动调优")).min_size(egui::vec2(110.0, 40.0)))
                             .clicked()
                     {
                         if self.spawn_auto_tune(
@@ -1541,7 +1620,15 @@ impl eframe::App for App {
                         }
                     });
                 } else if self.tab == Tab::Usage {
-                    self.usage_tab(ui, &mport, None);
+                    let strata_opt = if is_strata {
+                        Some(UsageStrata::ModelPreset {
+                            cache_id: format!("m:{}", m.name),
+                            preset: script::strata_model_preset(&m),
+                        })
+                    } else {
+                        None
+                    };
+                    self.usage_tab(ui, &mport, strata_opt);
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         // key 里带上生效参数与基础字段：调优/保存后变了就重新预填，
@@ -1592,6 +1679,29 @@ impl eframe::App for App {
                                 self.message = crate::tf!("已复制 {}", api_url);
                             }
                         });
+                        if self.config.lan_share {
+                            if let Some(ip) = self.lan_ips.first() {
+                                let lp = self
+                                    .lan_port_for(ScriptKind::Llama)
+                                    .unwrap_or_else(|| mport.clone());
+                                let lan_url = format!("http://{}:{}/v1", ip, lp);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(i18n::t("局域网")).weak());
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            egui::RichText::new(&lan_url)
+                                                .color(egui::Color32::from_rgb(120, 170, 255)),
+                                        )
+                                        .on_hover_text(i18n::t("点击复制"))
+                                        .clicked()
+                                    {
+                                        ui.output_mut(|o| o.copied_text = lan_url.clone());
+                                        self.message = crate::tf!("已复制 {}", lan_url);
+                                    }
+                                });
+                            }
+                        }
                         if ui.button(i18n::t("改名")).clicked() {
                             self.editing = Some(SelectedItem::Model(m.name.clone()));
                             self.editing_buf = m.name.clone();
@@ -1681,12 +1791,17 @@ impl eframe::App for App {
                             .spacing([12.0, 8.0])
                             .show(ui, |ui| {
                                 let t = m.tuned.clone();
-                                param_row(ui, i18n::t("上下文 ctx"), &mut self.m_edit.ctx, i18n::t("如 8192"), &t.ctx);
-                                param_row(ui, i18n::t("GPU 层数 ngl"), &mut self.m_edit.ngl, i18n::t("如 99"), &t.ngl);
-                                param_row(ui, i18n::t("FlashAttn fa"), &mut self.m_edit.fa, "auto / on / off", &t.fa);
-                                param_row(ui, i18n::t("线程数 threads"), &mut self.m_edit.threads, i18n::t("如 12"), &t.threads);
-                                param_row(ui, i18n::t("批大小 batch"), &mut self.m_edit.batch, i18n::t("如 2048"), &t.batch);
-                                param_row(ui, i18n::t("并发 parallel"), &mut self.m_edit.parallel, i18n::t("如 1"), &t.parallel);
+                                if is_strata {
+                                    param_row(ui, i18n::t("上下文 ctx"), &mut self.m_edit.ctx, i18n::t("如 128k"), "");
+                                    param_row(ui, i18n::t("并发 parallel"), &mut self.m_edit.parallel, i18n::t("留空=自动"), "");
+                                } else {
+                                    param_row(ui, i18n::t("上下文 ctx"), &mut self.m_edit.ctx, i18n::t("如 8192"), &t.ctx);
+                                    param_row(ui, i18n::t("GPU 层数 ngl"), &mut self.m_edit.ngl, i18n::t("如 99"), &t.ngl);
+                                    param_row(ui, i18n::t("FlashAttn fa"), &mut self.m_edit.fa, "auto / on / off", &t.fa);
+                                    param_row(ui, i18n::t("线程数 threads"), &mut self.m_edit.threads, i18n::t("如 12"), &t.threads);
+                                    param_row(ui, i18n::t("批大小 batch"), &mut self.m_edit.batch, i18n::t("如 2048"), &t.batch);
+                                    param_row(ui, i18n::t("并发 parallel"), &mut self.m_edit.parallel, i18n::t("如 1"), &t.parallel);
+                                }
                             });
 
                         // 额外参数用多行框：参数多了能换行，不会被遮住
@@ -1696,12 +1811,20 @@ impl eframe::App for App {
                             egui::TextEdit::multiline(&mut self.m_edit.extra)
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY)
-                                .hint_text(i18n::t("如 --jinja --temp 0.7 --no-mmap\n可以换行写，也可以一次填很多个")),
+                                .hint_text(if is_strata {
+                                    i18n::t("如 --turbo --kv fp8\n可以换行写，更多 Strata 选项请到「调参」页设置")
+                                } else {
+                                    i18n::t("如 --jinja --temp 0.7 --no-mmap\n可以换行写，也可以一次填很多个")
+                                }),
                         );
                         ui.label(
-                            egui::RichText::new(i18n::t(
-                                "整段原样追加到 llama-server 命令行最后；换行当空格处理，后面的参数覆盖前面的",
-                            ))
+                            egui::RichText::new(if is_strata {
+                                i18n::t("整段原样追加到 strata launch 命令行最后；换行当空格处理")
+                            } else {
+                                i18n::t(
+                                    "整段原样追加到 llama-server 命令行最后；换行当空格处理，后面的参数覆盖前面的",
+                                )
+                            })
                             .weak()
                             .size(11.0),
                         );
@@ -1858,7 +1981,7 @@ impl eframe::App for App {
                 .collect()
         });
         if !raw_dropped.is_empty() {
-            let models = collect_dropped_model_paths(raw_dropped);
+            let models = super::library::collect_dropped_model_paths(raw_dropped);
             if !models.is_empty() {
                 let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 self.add_models_from_paths(ctx, models, &llama_dir);

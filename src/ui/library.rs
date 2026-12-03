@@ -22,12 +22,41 @@ pub(crate) fn is_mmproj_file(p: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 从拖入的文件/文件夹路径中提取全部可入库的模型文件（支持 `.gguf` / `.strata`、单层目录扫描，并过滤 `mmproj` 与重复路径）。
+/// 判断路径是否是分片 GGUF 的非首片（如 `model-00002-of-00004.gguf`）。
+/// `llama-server` 只需传入首片（`00001`），后续分片会自动加载，拖拽目录时应跳过后续分片。
+pub(crate) fn is_secondary_gguf_shard(p: &std::path::Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    let Some(stem) = low.strip_suffix(".gguf") else {
+        return false;
+    };
+    let Some((before_of, total_str)) = stem.rsplit_once("-of-") else {
+        return false;
+    };
+    if total_str.is_empty() || !total_str.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let Some((_, idx_str)) = before_of.rsplit_once('-') else {
+        return false;
+    };
+    if idx_str.is_empty() || !idx_str.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    idx_str.parse::<u32>().is_ok_and(|idx| idx > 1)
+}
+
+/// 从拖入的文件/文件夹路径中提取全部可入库的模型文件（支持 `.gguf` / `.strata`、单层目录扫描，自动过滤 `mmproj`、分片 GGUF 后续分片与重复路径）。
 pub(crate) fn collect_dropped_model_paths(raw_paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
     let mut out: Vec<std::path::PathBuf> = Vec::new();
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     let mut push_if_ok = |p: std::path::PathBuf| {
-        if is_supported_model_file(&p) && !is_mmproj_file(&p) && seen.insert(p.clone()) {
+        if is_supported_model_file(&p)
+            && !is_mmproj_file(&p)
+            && !is_secondary_gguf_shard(&p)
+            && seen.insert(p.clone())
+        {
             out.push(p);
         }
     };
@@ -239,6 +268,9 @@ impl App {
         while idx < self.model_store.models.len() {
             let m = &self.model_store.models[idx];
             let mrunning = script::model_running(m, &procs_now);
+            let mloading = !mrunning && script::model_loading(m, &procs_now);
+            let mactive = mrunning || mloading;
+            let is_strata = script::resolve_engine(m) == "strata";
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(&m.name).strong());
@@ -249,48 +281,72 @@ impl App {
                                 .color(egui::Color32::from_rgb(70, 200, 120))
                                 .size(11.0),
                         );
+                    } else if mloading {
+                        ui.label(
+                            egui::RichText::new(i18n::t("加载中…"))
+                                .color(egui::Color32::from_rgb(230, 180, 60))
+                                .size(11.0),
+                        );
                     }
                 });
                 ui.label(egui::RichText::new(&m.path).weak().size(11.0));
 
-                // 视觉状态（5 秒缓存，避免每帧同步扫盘拖慢 UI）
-                let vision_supported = !m.mmproj.is_empty() || has_mmproj_cached(&m.path);
-                let vision_text = if !m.mmproj.is_empty() {
-                    egui::RichText::new(i18n::t("视觉 ✓"))
-                        .color(egui::Color32::from_rgb(80, 200, 120))
-                } else if vision_supported {
-                    egui::RichText::new(i18n::t("视觉（可添加）"))
-                        .color(egui::Color32::from_rgb(120, 170, 255))
+                // 视觉状态（仅 llama.cpp 使用 mmproj；Strata 在「调参」页用 --vision 控制）
+                let vision_supported = if is_strata {
+                    false
                 } else {
-                    egui::RichText::new(i18n::t("不支持视觉")).weak()
+                    !m.mmproj.is_empty() || has_mmproj_cached(&m.path)
                 };
-                ui.label(vision_text.size(11.0));
+                if !is_strata {
+                    let vision_text = if !m.mmproj.is_empty() {
+                        egui::RichText::new(i18n::t("视觉 ✓"))
+                            .color(egui::Color32::from_rgb(80, 200, 120))
+                    } else if vision_supported {
+                        egui::RichText::new(i18n::t("视觉（可添加）"))
+                            .color(egui::Color32::from_rgb(120, 170, 255))
+                    } else {
+                        egui::RichText::new(i18n::t("不支持视觉")).weak()
+                    };
+                    ui.label(vision_text.size(11.0));
+                }
 
-                // 参数摘要
+                // 参数摘要（按引擎展示对应参数）
                 let p = &m.params;
-                let summary = format!(
-                    "ngl={} fa={} ctx={} threads={}",
-                    if p.ngl.is_empty() { "-" } else { &p.ngl },
-                    if p.fa.is_empty() { "-" } else { &p.fa },
-                    if p.ctx.is_empty() { "-" } else { &p.ctx },
-                    if p.threads.is_empty() { "-" } else { &p.threads },
-                );
+                let summary = if is_strata {
+                    let mut s = format!(
+                        "strata · ctx={} kv={} parallel={}",
+                        if p.ctx.is_empty() { "128k" } else { &p.ctx },
+                        if p.kv.is_empty() { "auto" } else { &p.kv },
+                        if p.parallel.is_empty() { "auto" } else { &p.parallel },
+                    );
+                    if !p.turbo.trim().is_empty() {
+                        s.push_str(&format!(" --{}", p.turbo.trim()));
+                    }
+                    s
+                } else {
+                    format!(
+                        "ngl={} fa={} ctx={} threads={}",
+                        if p.ngl.is_empty() { "-" } else { &p.ngl },
+                        if p.fa.is_empty() { "-" } else { &p.fa },
+                        if p.ctx.is_empty() { "-" } else { &p.ctx },
+                        if p.threads.is_empty() { "-" } else { &p.threads },
+                    )
+                };
                 ui.label(egui::RichText::new(summary).weak().size(11.0));
 
                 let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
-                let is_strata = script::resolve_engine(m) == "strata";
                 let can_start = is_strata || !llama_dir.is_empty();
                 ui.horizontal(|ui| {
                     if can_start
                         && ui
-                            .add_enabled(!mrunning && !action_busy, egui::Button::new(i18n::t("▶ 启动")))
+                            .add_enabled(!mactive && !action_busy, egui::Button::new(i18n::t("▶ 启动")))
                             .clicked()
                     {
                         action_idx = Some((idx, "start"));
                     }
                     if ui
-                        .add_enabled(mrunning && !action_busy, egui::Button::new(i18n::t("停止")))
+                        .add_enabled(mactive && !action_busy, egui::Button::new(i18n::t("停止")))
                         .clicked()
                     {
                         action_idx = Some((idx, "stop"));
@@ -298,22 +354,24 @@ impl App {
                     if !llama_dir.is_empty()
                         && !is_strata
                         && ui
-                            .add_enabled(!mrunning && !tune_busy, egui::Button::new(i18n::t("自动调优")))
+                            .add_enabled(!mactive && !tune_busy, egui::Button::new(i18n::t("自动调优")))
                             .clicked()
                     {
                         action_idx = Some((idx, "tune"));
                     }
-                    // 视觉按钮：支持→可点，不支持→灰色禁用
-                    if vision_supported {
-                        if ui.button(i18n::t("添加视觉")).clicked() {
-                            action_idx = Some((idx, "add_vision"));
+                    // 视觉按钮仅针对 llama.cpp（mmproj）
+                    if !is_strata {
+                        if vision_supported {
+                            if ui.button(i18n::t("添加视觉")).clicked() {
+                                action_idx = Some((idx, "add_vision"));
+                            }
+                        } else {
+                            ui.add_enabled(false, egui::Button::new(i18n::t("添加视觉")))
+                                .on_hover_text(i18n::t("此模型不支持视觉（无 mmproj 文件）"));
                         }
-                    } else {
-                        ui.add_enabled(false, egui::Button::new(i18n::t("添加视觉")))
-                            .on_hover_text(i18n::t("此模型不支持视觉（无 mmproj 文件）"));
                     }
                     if ui
-                        .add_enabled(!mrunning && !tune_busy && !action_busy, egui::Button::new(i18n::t("删除")))
+                        .add_enabled(!mactive && !tune_busy && !action_busy, egui::Button::new(i18n::t("删除")))
                         .clicked()
                     {
                         action_idx = Some((idx, "delete"));
