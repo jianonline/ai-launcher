@@ -35,11 +35,11 @@ pub fn render_comfy_script(root: &str, num: &str) -> String {
     let name = "出图-ComfyUI";
     if cfg!(windows) {
         format!(
-"@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind comfyui\r\nrem @port 8292\r\nrem @note 由「设置 - ComfyUI 路径」自动生成，端口和参数在详情页改\r\n\r\nset \"WORK_DIR={root}\"\r\nset \"PORT=8292\"\r\ncd /d \"%WORK_DIR%\"\r\n\"{py}\" -s \"{main}\" --port %PORT%\r\n"
+"@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind comfyui\r\nrem @port 8292\r\nrem @note 由「设置 - ComfyUI 路径」自动生成，端口和参数在详情页改\r\n\r\nset \"WORK_DIR={root}\"\r\nset \"PORT=8292\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\ncd /d \"%WORK_DIR%\"\r\n\"{py}\" -s \"{main}\" --listen %LAN_HOST% --port %PORT%\r\n"
         )
     } else {
         format!(
-"#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind comfyui\n# @port 8292\n# @note 由「设置 - ComfyUI 路径」自动生成\n\nWORK_DIR=\"{root}\"\nPORT=8292\ncd \"$WORK_DIR\" || exit 1\n\"{py}\" -s \"{main}\" --port \"$PORT\"\n"
+"#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind comfyui\n# @port 8292\n# @note 由「设置 - ComfyUI 路径」自动生成\n\nWORK_DIR=\"{root}\"\nPORT=8292\ncd \"$WORK_DIR\" || exit 1\n\"{py}\" -s \"{main}\" --listen \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
         )
     }
 }

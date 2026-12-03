@@ -18,20 +18,27 @@ pub struct LaunchPaths {
 /// 把脚本里的端口写法替换成新端口。
 /// 脚本自己 `set "PORT=8080"` 是硬编码的，环境变量盖不住，只能改文本。
 fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
-    if old.trim().is_empty() || old == new {
+    let old = old.trim();
+    let new = new.trim();
+    if old.is_empty() || old == new {
         return content.to_string();
     }
+    let old_esc = regex::escape(old);
+    // 使用词边界与非数字后缀校验，防止例如 80 误改 8080 或 MY_PORT=8080
+    let pats = [
+        format!(r#"(?P<pfx>(?:^|[^A-Za-z0-9_])PORT=\"?){}(?P<sfx>\"?(?:[^0-9]|$))"#, old_esc),
+        format!(r#"(?P<pfx>(?:^|\s)--port(?:\s+|=)\"?){}(?P<sfx>\"?(?:[^0-9]|$))"#, old_esc),
+        format!(r#"(?P<pfx>(?:^|\s)-p\s+\"?){}(?P<sfx>\"?(?:[^0-9]|$))"#, old_esc),
+        format!(r#"(?P<pfx>@port\s+){}(?P<sfx>[^0-9]|$)"#, old_esc),
+    ];
     let mut out = content.to_string();
-    for pat in [
-        format!("PORT=\"{}\"", old),
-        format!("PORT={}", old),
-        format!("--port {}", old),
-        format!("--port={}", old),
-        format!("-p {}", old),
-        format!("@port {}", old),
-    ] {
-        if pat.contains(old) {
-            out = out.replace(&pat, &pat.replace(old, new));
+    for pat in &pats {
+        if let Ok(re) = regex::Regex::new(pat) {
+            out = re
+                .replace_all(&out, |caps: &regex::Captures| {
+                    format!("{}{}{}", &caps["pfx"], new, &caps["sfx"])
+                })
+                .into_owned();
         }
     }
     out
@@ -222,7 +229,8 @@ pub fn start_script(
     let override_port = port_override
         .map(|np| np.trim().to_string())
         .filter(|np| !np.is_empty() && np != &s.port);
-    let launch_path = if override_port.is_some() || !extra_args.trim().is_empty() {
+    let is_lan_override = override_port.is_some();
+    let launch_path = if is_lan_override || !extra_args.trim().is_empty() {
         let np = override_port.unwrap_or_else(|| s.port.clone());
         match make_port_override_script(s, &np, &extra_args) {
             Ok(p) => p,
@@ -250,16 +258,12 @@ pub fn start_script(
             ));
         }
         let mut cmd = crate::proc::hidden("cmd");
-        // 显式给 cmd 定工作目录：脚本里那句 cd /d "%WORK_DIR%" 靠不住——
-        // 工作流自动生成的副本、路径带空格、行尾标点吃掉 CR 都会让它失效，
-        // 一旦失效 python.exe 就会去 D:\codex\ai-launcher\ComfyUI\main.py 找文件。
-        // 启动器自己把 cwd 定对，脚本里 cd 成不成功都不影响。
-        let want_cwd = if s.kind == ScriptKind::Sd {
-            if paths.comfy.is_empty() { None } else { Some(paths.comfy.clone()) }
-        } else if paths.llama.is_empty() {
-            None
-        } else {
-            Some(paths.llama.clone())
+        // 显式给 cmd 定工作目录：按引擎类型匹配各自目录，避免 Strata/SD 误用 llama.cpp 目录。
+        let want_cwd = match s.kind {
+            ScriptKind::Sd => if paths.comfy.is_empty() { None } else { Some(paths.comfy.clone()) },
+            ScriptKind::Strata => if paths.strata.is_empty() { None } else { Some(paths.strata.clone()) },
+            ScriptKind::Diffusers => if paths.sd.is_empty() { None } else { Some(paths.sd.clone()) },
+            ScriptKind::Llama => if paths.llama.is_empty() { None } else { Some(paths.llama.clone()) },
         };
         if let Some(d) = want_cwd {
             let p = std::path::PathBuf::from(&d);
@@ -472,7 +476,7 @@ pub fn start_script(
             reap_in_background(child);
             record_launch_pid(&script_key(s), pid);
             mark_guard.1 = false;
-            let lan_note = if launch_path != s.path {
+            let lan_note = if is_lan_override {
                 crate::tf!("，局域网端口 {}", port_override.unwrap_or("").trim())
             } else {
                 String::new()
@@ -765,9 +769,7 @@ pub(super) fn build_strata_direct_args(
         args.push("--tune-allow-small".into());
     }
     let extra_clean = m.params.extra.replace(['\r', '\n'], " ");
-    for tok in extra_clean.split_whitespace() {
-        args.push(tok.to_string());
-    }
+    args.extend(parse_extra_args(&extra_clean));
     args
 }
 
@@ -976,7 +978,7 @@ pub fn stop_script(s: &ModelScript) -> String {
 $p=$env:AI_STOP_PORT; $sn=$env:AI_STOP_SN; \
 if ($p) { $ids += (Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue).OwningProcess }; \
 $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; \
-if ($sn) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf($sn, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).ProcessId }; \
+if ($sn) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^(cmd|conhost|bash|sh|pythonw?|llama-server|strata|sd-server|sd|ai-launcher)' -and $_.CommandLine -and $_.CommandLine.IndexOf($sn, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).ProcessId }; \
 if ($p) { $pf = '--port ' + $p; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine.IndexOf('ComfyUI\\main.py', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine.IndexOf($pf, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).ProcessId }; \
 $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }";
             let mut cmd = crate::proc::hidden("powershell");

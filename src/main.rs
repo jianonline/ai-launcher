@@ -1047,6 +1047,7 @@ impl App {
 
         let skey = script::script_key(&s);
         let all = self.scripts.clone();
+        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
         let handle = Arc::new(Mutex::new(None));
         let h2 = handle.clone();
         let busy = self.bench_busy.clone();
@@ -1061,7 +1062,7 @@ impl App {
             }
             script::kill_owned_model_pids();
             std::thread::sleep(std::time::Duration::from_secs(3));
-            let res = script::bench_optimize(&s).map(|pts| (skey, pts));
+            let res = script::bench_optimize(&s, &llama_dir).map(|pts| (skey, pts));
             if let Ok(mut guard) = h2.lock() {
                 *guard = Some(res);
             }
@@ -1199,6 +1200,7 @@ impl App {
             Some(self.config.strata_path.clone())
         };
         let strata_slot = self.strata_slot.clone();
+        let all_scripts = self.scripts.clone();
         let lan_port = self.lan_port_for(script::ScriptKind::Llama);
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
@@ -1207,6 +1209,17 @@ impl App {
         self.message_err = false;
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
+            // 同组互斥：启动模型库模型前，先停掉正在运行或加载中的对话类脚本，避免双模型占显存 OOM
+            let mut stopped_any = false;
+            for other in &all_scripts {
+                if (other.running || other.loading) && script::kind_group(other.kind) == 0 {
+                    let _ = script::stop_script(other);
+                    stopped_any = true;
+                }
+            }
+            if stopped_any {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
             let msg = if eng == "strata" {
                 // 首次直启 Strata 时可能还没打开过设置/调参页，后台按需探测一次并回填缓存
                 if sb.is_empty() {

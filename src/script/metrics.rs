@@ -544,6 +544,7 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
 
     // 对端不一定按 Connection: close 收尾，读超时后 read_to_end 会返回 Err；
     // 如果响应头带 Content-Length，读满后立刻返回，避免每次都傻等 800ms 读超时。
+    const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let mut expected_total: Option<usize> = None;
@@ -551,7 +552,11 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
+                let remain = MAX_RESP_BYTES.saturating_sub(buf.len());
+                if remain == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n.min(remain)]);
                 if expected_total.is_none() {
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let header = String::from_utf8_lossy(&buf[..pos]);
@@ -559,13 +564,16 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
                             if let Some((k, v)) = line.split_once(':') {
                                 if k.trim().eq_ignore_ascii_case("content-length") {
                                     if let Ok(len) = v.trim().parse::<usize>() {
-                                        expected_total = Some(pos + 4 + len);
+                                        expected_total = Some((pos + 4).saturating_add(len));
                                     }
                                     break;
                                 }
                             }
                         }
                     }
+                }
+                if buf.len() >= MAX_RESP_BYTES {
+                    break;
                 }
                 if let Some(total) = expected_total {
                     if buf.len() >= total {
@@ -939,39 +947,55 @@ pub fn strata_api_key(s: &ModelScript) -> Option<String> {
 }
 
 /// 拉一次 strata 服务快照（`strata monitor --once --json`）。
+/// 缓存 key 失效（如模型重启换了新随机 key）时自动刷新一次 key 再重试。
 pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
     let cmd = strata_cmd_from_env()?;
-    let key = strata_api_key_cached(s, false)?;
-    let out = strata_cli_command(&cmd)
-        .args([
-            "monitor",
-            "--once",
-            "--output",
-            "json",
-            "--url",
-            &format!("http://127.0.0.1:{}", s.port),
+    let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
+    let mut prev_key: Option<String> = None;
+    for attempt in 0..2 {
+        let key = strata_api_key_cached(s, attempt == 1)?;
+        if attempt == 1 && prev_key.as_deref() == Some(key.as_str()) {
+            return None;
+        }
+        prev_key = Some(key.clone());
+        let out_res = strata_cli_command(&cmd)
+            .args([
+                "monitor",
+                "--once",
+                "--output",
+                "json",
+                "--url",
+                &format!("http://127.0.0.1:{}", port),
             "--credential-env",
             "STRATA_API_KEY",
             "--timeout",
             "4",
         ])
         .env("STRATA_API_KEY", &key)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let start = text.find('{')?;
-    let v: serde_json::Value = serde_json::from_str(&text[start..]).ok()?;
-    let snap = &v["snapshot"];
-    let mut s = StrataSnapshot::default();
-    s.prefill_tok_s = snap["rates"]["prefill_tok_s"].as_f64();
-    s.answer_tok_s = snap["rates"]["answer_tok_s"].as_f64();
-    s.context = snap["model"]["context"].as_u64();
-    s.active = snap["work"]["active"].as_u64();
-    s.slots = snap["work"]["slots_effective"].as_u64();
-    s.held_tokens = snap["work"]["slots"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|x| x["held_tokens"].as_u64()).sum());
-    Some(s)
+            .output();
+        let Ok(out) = out_res else { continue };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(start) = text.find('{') else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text[start..]) else { continue };
+        let snap = &v["snapshot"];
+        if snap.is_null() {
+            continue;
+        }
+        let mut st = StrataSnapshot::default();
+        st.prefill_tok_s = snap["rates"]["prefill_tok_s"].as_f64();
+        st.answer_tok_s = snap["rates"]["answer_tok_s"].as_f64();
+        st.context = snap["model"]["context"].as_u64();
+        st.active = snap["work"]["active"].as_u64();
+        st.slots = snap["work"]["slots_effective"].as_u64();
+        st.held_tokens = snap["work"]["slots"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|x| x["held_tokens"].as_u64()).sum());
+        return Some(st);
+    }
+    None
 }
 
 pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
@@ -979,9 +1003,15 @@ pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {
 }
 
 /// 清空某个脚本的日志文件（详情页「清空日志」按钮）。
-/// 文件被运行中的进程占着时返回 false，界面提示一下即可。
+/// 优先清空当前实际显示的日志（含备用 `<stem>.<pid>.log`），文件被运行中的进程占着时返回 false。
 pub fn clear_log(s: &ModelScript) -> bool {
-    std::fs::File::create(s.log_path()).is_ok()
+    let actual = s.log_actual_path();
+    let ok = std::fs::File::create(&actual).is_ok();
+    let main = s.log_path();
+    if actual != main {
+        let _ = std::fs::File::create(&main);
+    }
+    ok
 }
 
 /// 从一段文本里找速度单位（`tokens per second` / `tok/s` / `t/s`）前的数字，返回 `"NNN t/s"`。

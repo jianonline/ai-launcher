@@ -567,6 +567,7 @@ fn pump<R: std::io::Read>(mut reader: BufReader<R>, state: Arc<Mutex<State>>, po
 
         if let Some(c) = r.cancel.captures(line) {
             say(&format!("⚠ 请求 #{} 被中断（点了停止，或者超时）", &c[1]));
+            state.lock().unwrap_or_else(|e| e.into_inner()).task = None;
             continue;
         }
 

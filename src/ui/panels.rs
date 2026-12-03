@@ -625,13 +625,23 @@ impl eframe::App for App {
 
                     }
 
-                    // 第二段：模型库模型（只在「全部」或「llama」过滤下显示）
+                    // 第二段：模型库模型（按解析出的实际引擎匹配「全部」「llama」「strata」筛选）
                     if !self.model_store.models.is_empty() {
-                        let show = matches!(self.filter, Filter::All | Filter::Kind(ScriptKind::Llama));
-                        if show {
+                        let models: Vec<LlamaModel> = self
+                            .model_store
+                            .models
+                            .iter()
+                            .filter(|m| match self.filter {
+                                Filter::All => true,
+                                Filter::Kind(ScriptKind::Llama) => script::resolve_engine(m) != "strata",
+                                Filter::Kind(ScriptKind::Strata) => script::resolve_engine(m) == "strata",
+                                _ => false,
+                            })
+                            .cloned()
+                            .collect();
+                        if !models.is_empty() {
                             ui.add_space(6.0);
                             theme::section(ui, i18n::t("模型库"));
-                            let models = self.model_store.models.clone();
                             for m in models.iter() {
                                 let item = SelectedItem::Model(m.name.clone());
                                 if self.editing.as_ref() == Some(&item) {

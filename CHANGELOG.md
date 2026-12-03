@@ -5,6 +5,28 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.73] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **消除两处高风险 Panic 崩溃**：`port_cache` 改为 `Option<Instant>` 消除系统开机 60 秒内 `Instant` 减法下溢崩溃；模型库导入剥离 `.gguf` 后缀前增加 UTF-8 字符边界校验，修复导入非 `.gguf` 中文文件名时切片崩溃。
+- **修复 llama.cpp 调参解析、可逆视觉开关与基准测试**：`TuneParams::from_content` 改为跳过注释并按 token 解析，兼容单行与多行脚本；`apply_tune` 切换 `vision` 改为注释/取消注释 `--mmproj` 行使其可逆；`bench_optimize` 优先使用设置页 / `current.txt` 解析的 `llama_dir` 并移除非 Windows 平台硬编码的 `HSA_OVERRIDE_GFX_VERSION=10.3.0`。
+- **补齐模型库直启互斥停机与参数/路径修复**：`spawn_model_start` 启动模型库模型前先停同组运行/加载中的对话类脚本；`rewrite_port_text` 补齐正则边界校验防止前缀端口误改；`build_strata_direct_args` 改用 `parse_extra_args` 保留引号与空格参数；Windows 启动脚本按引擎类型设置 `cwd`，停机兜底限定脚本/引擎进程名防误杀编辑器；修复非局域网共享时误显空「局域网端口」提示。
+- **修复局域网 ComfyUI、防火墙与监控/日志缺陷**：`render_comfy_script` 补齐 `--listen %LAN_HOST%`；「放行防火墙」将自定义对话/绘图端口纳入放行并在添加前先清理旧同名规则；`strata_snapshot` 改用实际覆盖端口并在 Key 失效时强制刷新重试；`clear_log` 同步清空备用日志；`http_get_auth` 增加 4 MiB 响应体上限；`--wrap` 取消事件清除 `state.task`；`port_owner` / `port_pid` 走 `sys_tool` 与精确列匹配。
+- **加固引擎下载与界面体验**：引擎下载进度改用临时文件原子替换并在启动前立即写入初始运行态锁定按钮，Strata 安装包 sha256 校验失败自动删除损坏文件；左侧筛选栏按实际解析引擎正确归类模型库中的 Strata 模型；模型库 `find_mmproj` 增加 5 秒缓存避免每帧同步扫盘。
+
+### English
+
+#### Fixed
+- **Eliminated two crash/panic bugs**: Switched `port_cache` timestamps to `Option<Instant>` to prevent `Instant` underflow panics within 60s of boot; added UTF-8 char boundary checks before slicing `.gguf` suffixes in `add_models_from_paths`.
+- **Fixed llama.cpp tuning parser, reversible vision toggle & benchmark runner**: Rewrote `TuneParams::from_content` to skip comments and parse single-line/multi-line flags via tokens; made `vision` toggle in `apply_tune` reversible by commenting/uncommenting `--mmproj`; passed resolved `llama_dir` into `bench_optimize` and removed hardcoded `HSA_OVERRIDE_GFX_VERSION=10.3.0` on non-Windows.
+- **Fixed Model Library launch exclusivity, port rewriting & process lifecycle**: Stopped active group-0 scripts before direct-launching a Model Library model; added regex boundary checks to `rewrite_port_text`; parsed quoted `extra` args via `parse_extra_args` in `build_strata_direct_args`; set Windows script `cwd` per `ScriptKind`, restricted Windows `stop_script` fallback to script/engine executables, and fixed empty LAN port notice when LAN override is off.
+- **Fixed ComfyUI LAN binding, firewall rules, Strata monitoring & logging**: Added `--listen %LAN_HOST%` to `render_comfy_script`; included custom LAN chat/draw ports in firewall rules and removed duplicate rules before adding; retried `strata_snapshot` with refreshed API key on failure using actual override port; cleared active fallback log in `clear_log`; capped `http_get_auth` responses at 4 MiB; cleared `state.task` on `--wrap` cancel; hardened `port_owner` and `port_pid`.
+- **Hardened engine updater & UI filtering/performance**: Made PowerShell progress updates atomic, wrote initial running state immediately to prevent concurrent download clicks, and deleted corrupt Strata installers on sha256 mismatch; routed Model Library Strata entries to the `strata` sidebar filter; cached `find_mmproj` lookups (5s TTL) in `library_tab`.
+
+---
+
 ## [v1.0.72] - 2026-12-02
 
 ### 简体中文

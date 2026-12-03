@@ -1466,6 +1466,13 @@ pub fn lan_ips() -> Vec<String> {
 pub fn open_firewall(port_range: &str) -> String {
     #[cfg(target_os = "windows")]
     {
+        // 先删同名旧规则，避免反复点击堆积多条重复的 ai-launcher-lan 规则
+        let mut del = crate::proc::hidden("netsh");
+        del.args([
+            "advfirewall", "firewall", "delete", "rule", "name=ai-launcher-lan",
+        ]);
+        let _ = run_cmd_timeout(del, std::time::Duration::from_secs(10), true);
+
         let port = format!("localport={}", port_range);
         let mut cmd = crate::proc::hidden("netsh");
         cmd.args([

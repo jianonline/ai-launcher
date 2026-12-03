@@ -607,23 +607,16 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
 ///
 /// 不能用 TcpStream::connect 探测：本机对未监听端口是丢包而不是 RST，
 /// 一次 `connect_timeout` 就要等满超时（实测 200ms），界面每帧查几个端口就卡死。
-fn port_cache() -> &'static std::sync::Mutex<(std::time::Instant, std::collections::HashMap<String, u32>)> {
+fn port_cache() -> &'static std::sync::Mutex<(Option<std::time::Instant>, std::collections::HashMap<String, u32>)> {
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<(Instant, std::collections::HashMap<String, u32>)>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new((
-            Instant::now() - Duration::from_secs(60),
-            std::collections::HashMap::new(),
-        ))
-    })
+    static CACHE: OnceLock<Mutex<(Option<std::time::Instant>, std::collections::HashMap<String, u32>)>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new((None, std::collections::HashMap::new())))
 }
 
 /// 立即使端口缓存失效（停机/清场后调用，避免紧接着的启动检查命中 1.2s 旧快照误报端口冲突）。
 pub fn invalidate_port_cache() {
-    use std::time::{Duration, Instant};
     if let Ok(mut g) = port_cache().lock() {
-        g.0 = Instant::now() - Duration::from_secs(60);
+        g.0 = None;
     }
 }
 
@@ -636,7 +629,10 @@ fn listening_port_pids() -> std::collections::HashMap<String, u32> {
     // 只读缓存快照，绝不在这里 spawn 子进程：调用方是刷新主线程，
     // 一次 netstat 就要 150–500ms，拖动窗口时每 3 秒卡一下就是这么来的。
     let (stale, snapshot) = match cell.lock() {
-        Ok(g) => (g.0.elapsed() >= Duration::from_millis(1200), g.1.clone()),
+        Ok(g) => (
+            g.0.map_or(true, |t| t.elapsed() >= Duration::from_millis(1200)),
+            g.1.clone(),
+        ),
         Err(_) => (true, std::collections::HashMap::new()),
     };
     if stale && !REFRESHING.swap(true, Ordering::SeqCst) {
@@ -646,7 +642,7 @@ fn listening_port_pids() -> std::collections::HashMap<String, u32> {
             if let Ok(mut g) = cell.lock() {
                 // 采集失败（偶尔被安全软件拦）时保留上一次的结果，避免状态全灭
                 let keep = if fresh.is_empty() { g.1.clone() } else { fresh.clone() };
-                *g = (Instant::now(), keep);
+                *g = (Some(Instant::now()), keep);
             }
         });
     }
@@ -771,15 +767,19 @@ pub fn port_listening_fresh(port: &str) -> bool {
     }
     let fresh = collect_listening_ports();
     if let Ok(mut g) = port_cache().lock() {
-        *g = (std::time::Instant::now(), fresh.clone());
+        *g = (Some(std::time::Instant::now()), fresh.clone());
     }
     fresh.contains_key(p)
 }
 /// 查明是谁占着端口，给「端口已占用」的提示补一句人话。
 pub fn port_owner(port: &str) -> String {
+    let want = port.trim();
+    if want.is_empty() {
+        return String::new();
+    }
     #[cfg(target_os = "windows")]
     {
-        let out = crate::proc::hidden("netstat")
+        let out = crate::proc::hidden(sys_tool("netstat"))
             .args(["-ano"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -788,7 +788,7 @@ pub fn port_owner(port: &str) -> String {
             let cols: Vec<&str> = l.split_whitespace().collect();
             if cols.len() >= 5
                 && cols[0].eq_ignore_ascii_case("TCP")
-                && cols[1].ends_with(&format!(":{}", port))
+                && cols[1].rsplit(':').next() == Some(want)
                 && cols[3].eq_ignore_ascii_case("LISTENING")
             {
                 Some(cols[4].to_string())
@@ -797,15 +797,16 @@ pub fn port_owner(port: &str) -> String {
             }
         });
         if let Some(pid) = pid {
-            let tl = crate::proc::hidden("tasklist")
+            let tl = crate::proc::hidden(sys_tool("tasklist"))
                 .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
                 .unwrap_or_default();
             let name = tl
                 .lines()
-                .next()
-                .and_then(|l| l.trim().trim_matches('"').split("\",\"").next())
+                .map(str::trim)
+                .find(|l| l.starts_with('"') && l.contains("\",\""))
+                .and_then(|l| l.trim_matches('"').split("\",\"").next())
                 .unwrap_or("")
                 .to_string();
             if !name.is_empty() {
@@ -821,7 +822,15 @@ pub fn port_owner(port: &str) -> String {
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
-        if let Some(line) = out.lines().find(|l| l.contains(&format!(":{} ", port))) {
+        if let Some(line) = out.lines().find(|l| {
+            let mut it = l.split_whitespace();
+            if it.next() != Some("LISTEN") {
+                return false;
+            }
+            let _ = it.next();
+            let _ = it.next();
+            it.next().and_then(|local| local.rsplit(':').next()) == Some(want)
+        }) {
             if let Some(i) = line.find("users:((") {
                 let tail = &line[i + 8..];
                 if let Some(end) = tail.find(')') {
@@ -850,13 +859,23 @@ pub fn port_owner(port: &str) -> String {
 /// 查出监听某个端口的进程 PID（Linux：ss -ltnp）。
 #[cfg(not(target_os = "windows"))]
 pub(super) fn port_pid(port: &str) -> Option<String> {
+    let want = port.trim();
+    if want.is_empty() {
+        return None;
+    }
     let out = crate::proc::hidden("ss")
         .args(["-ltnp"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     for line in out.lines() {
-        if !line.contains(&format!(":{} ", port)) {
+        let mut it = line.split_whitespace();
+        if it.next() != Some("LISTEN") {
+            continue;
+        }
+        let _ = it.next();
+        let _ = it.next();
+        if it.next().and_then(|local| local.rsplit(':').next()) != Some(want) {
             continue;
         }
         if let Some(i) = line.find("pid=") {

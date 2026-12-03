@@ -1043,6 +1043,13 @@ impl App {
             match engine::spawn_llama_update() {
                 Ok(_) => {
                     self.engine_applied = false;
+                    self.engine_job = engine::Job {
+                        running: true,
+                        kind: "llama".to_string(),
+                        phase: i18n::t("检测中…").to_string(),
+                        ..Default::default()
+                    };
+                    self.engine_poll_at = std::time::Instant::now();
                     self.message = i18n::t("已开始下载 llama.cpp，进度见下方").to_string();
                 }
                 Err(e) => self.message = crate::tf!("启动失败：{}", e),
@@ -1052,6 +1059,13 @@ impl App {
             match engine::spawn_strata_install() {
                 Ok(_) => {
                     self.engine_applied = false;
+                    self.engine_job = engine::Job {
+                        running: true,
+                        kind: "strata".to_string(),
+                        phase: i18n::t("检测中…").to_string(),
+                        ..Default::default()
+                    };
+                    self.engine_poll_at = std::time::Instant::now();
                     self.message = i18n::t("已开始下载 Strata 安装包，进度见下方").to_string();
                 }
                 Err(e) => self.message = crate::tf!("启动失败：{}", e),
@@ -1152,8 +1166,20 @@ impl App {
             ui.add_space(14.0);
             let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
             if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("放行防火墙")).small()).clicked() {
-                if self.spawn_bg_ui(ui.ctx(), || {
-                    let msg = system::open_firewall("8090-8299");
+                let mut ports = vec!["8090-8299".to_string()];
+                for p in [&self.config.lan_port_chat, &self.config.lan_port_draw] {
+                    if let Ok(n) = p.trim().parse::<u16>() {
+                        if n > 0 && !(8090..=8299).contains(&n) {
+                            let s = n.to_string();
+                            if !ports.contains(&s) {
+                                ports.push(s);
+                            }
+                        }
+                    }
+                }
+                let port_spec = ports.join(",");
+                if self.spawn_bg_ui(ui.ctx(), move || {
+                    let msg = system::open_firewall(&port_spec);
                     let err = msg.contains("失败") || msg.contains("failed");
                     BgUiResult::Toast { msg, err }
                 }) {

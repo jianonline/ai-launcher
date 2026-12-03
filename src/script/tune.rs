@@ -17,21 +17,34 @@ pub struct TuneParams {
 }
 
 impl TuneParams {
-    /// 从脚本内容解析当前参数值（未设置则空字符串）。
+    /// 从脚本内容解析当前参数值（跳过注释行，同时兼容单行命令与多行续行脚本）。
     pub fn from_content(content: &str) -> Self {
+        let non_comment_lines: Vec<Vec<String>> = content
+            .lines()
+            .filter(|l| !is_script_comment(l))
+            .map(|l| {
+                l.split_whitespace()
+                    .map(|t| t.trim_matches('"').trim_matches('\'').to_string())
+                    .collect()
+            })
+            .collect();
         let get_flag = |flags: &[&str]| -> String {
-            // 返回标志后面的值，或 "on"（开关型）
-            for line in content.lines() {
-                let line = line.trim();
-                for f in flags {
-                    if line.starts_with(f) {
-                        let rest = line.trim_start_matches(f).trim();
-                        // 取第一个 token
-                        let val = rest.split_whitespace().next().unwrap_or("").trim_matches('"').trim_matches('\'');
-                        if val.is_empty() {
-                            return "on".to_string();
+            for toks in &non_comment_lines {
+                for (i, tok) in toks.iter().enumerate() {
+                    for f in flags {
+                        if tok == f {
+                            let next = toks.get(i + 1).map(|s| s.as_str()).unwrap_or("");
+                            if next.is_empty() || next == "^" || next == "\\" || next.starts_with('-') {
+                                return "on".to_string();
+                            }
+                            return next.to_string();
                         }
-                        return val.to_string();
+                        if let Some(rest) = tok.strip_prefix(&format!("{}=", f)) {
+                            let v = rest.trim_matches('"').trim_matches('\'');
+                            if !v.is_empty() {
+                                return v.to_string();
+                            }
+                        }
                     }
                 }
             }
@@ -41,24 +54,18 @@ impl TuneParams {
             get_flag(flags).trim_matches(|c: char| !c.is_ascii_digit()).to_string()
         };
 
-        // ctx
-        let ctx = get_num(&["--ctx-size", "-c "]);
-        // kv: 从 -ctk/-ctv 取值（两者通常一致）
-        let kv = get_flag(&["-ctk ", "-ctv ", "--cache-type-k "]);
-        // fa
-        let fa = get_flag(&["-fa ", "--flash-attn "]);
-        // ngl
-        let ngl = get_num(&["-ngl ", "--gpu-layers "]);
-        // threads
-        let threads = get_num(&["-t ", "--threads "]);
-        // batch
-        let batch = get_num(&["-b ", "--batch-size "]);
-        // parallel
-        let parallel = get_num(&["-np ", "--parallel "]);
-        // think: --reasoning 或 -rea
-        let think = get_flag(&["--reasoning ", "-rea "]);
-        // vision: 是否有 --mmproj
-        let vision = if content.contains("--mmproj") { "on".to_string() } else { "off".to_string() };
+        let ctx = get_num(&["--ctx-size", "-c"]);
+        let kv = get_flag(&["-ctk", "-ctv", "--cache-type-k"]);
+        let fa = get_flag(&["-fa", "--flash-attn"]);
+        let ngl = get_num(&["-ngl", "--gpu-layers"]);
+        let threads = get_num(&["-t", "--threads"]);
+        let batch = get_num(&["-b", "--batch-size"]);
+        let parallel = get_num(&["-np", "--parallel"]);
+        let think = get_flag(&["--reasoning", "-rea"]);
+        let has_mmproj = non_comment_lines
+            .iter()
+            .any(|toks| toks.iter().any(|t| t == "--mmproj" || t.starts_with("--mmproj=")));
+        let vision = if has_mmproj { "on".to_string() } else { "off".to_string() };
 
         TuneParams { ctx, kv, fa, ngl, threads, batch, parallel, think, vision }
     }
@@ -117,7 +124,6 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
 /// 把调参结果写回脚本（只改 llama.cpp 组，跳过注释行并支持短/长别名）。
 /// 返回新的脚本内容。
 pub fn apply_tune(content: &str, p: &TuneParams) -> String {
-    use regex::Regex;
     let mut out = content.to_string();
 
     let specs: &[(&[&str], &str)] = &[
@@ -137,13 +143,53 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         out = next;
     }
 
-    // vision 开关：off 时摘掉 --mmproj 行
+    // vision 开关：off 时注释掉 --mmproj 行，on 时取消注释，确保开关可逆
+    let is_bat = out.contains("\r\n") || out.to_ascii_lowercase().contains("@echo off");
+    let nl = if out.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_nl = out.ends_with('\n');
     if p.vision == "off" {
-        static RE_MMPROJ: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-        let re = RE_MMPROJ.get_or_init(|| {
-            Regex::new(r#"(?m)^\s*--mmproj\s+\S+.*\r?\n?"#).expect("valid mmproj regex")
-        });
-        out = re.replace_all(&out, "").to_string();
+        let prefix = if is_bat { "rem " } else { "# " };
+        let lines: Vec<String> = out
+            .lines()
+            .map(|raw| {
+                let line = raw.trim_end_matches('\r');
+                let t = line.trim_start();
+                if !is_script_comment(line) && (t.starts_with("--mmproj ") || t.starts_with("--mmproj=")) {
+                    format!("{}{}", prefix, line)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        out = lines.join(nl);
+        if trailing_nl {
+            out.push_str(nl);
+        }
+    } else if p.vision == "on" {
+        let lines: Vec<String> = out
+            .lines()
+            .map(|raw| {
+                let line = raw.trim_end_matches('\r');
+                let t = line.trim_start();
+                let uncommented = t
+                    .strip_prefix("rem ")
+                    .or_else(|| t.strip_prefix("REM "))
+                    .or_else(|| t.strip_prefix("Rem "))
+                    .or_else(|| t.strip_prefix("# "))
+                    .or_else(|| t.strip_prefix('#'));
+                if let Some(rest) = uncommented {
+                    let rt = rest.trim_start();
+                    if rt.starts_with("--mmproj ") || rt.starts_with("--mmproj=") {
+                        return rest.to_string();
+                    }
+                }
+                line.to_string()
+            })
+            .collect();
+        out = lines.join(nl);
+        if trailing_nl {
+            out.push_str(nl);
+        }
     }
 
     out
@@ -468,24 +514,21 @@ pub struct BenchPoint {
 }
 
 /// 实测基准优化：跑 llama-bench 测多组参数，返回结果列表（按 tps 降序）。
-/// 返回 None 表示无法获取模型路径。
-pub fn bench_optimize(s: &ModelScript) -> Option<Vec<BenchPoint>> {
+/// 返回 None 表示无法获取模型路径或找不到 llama-bench。
+pub fn bench_optimize(s: &ModelScript, configured_llama_dir: &str) -> Option<Vec<BenchPoint>> {
     let content = s.read_content();
     let model = extract_model_path(&content)?;
+    let exe = if is_windows() { "llama-bench.exe" } else { "llama-bench" };
 
-    // llama-bench 路径：优先从脚本的 LLAMA_DIR 提取，否则用默认路径
+    // llama-bench 路径：优先用设置页 / current.txt 解析出的目录，其次脚本内的 LLAMA_DIR，最后回落 PATH
     let llama_bin = {
-        if let Some(dir) = extract_var(&content, "LLAMA_DIR") {
-            let exe = if is_windows() { "llama-bench.exe" } else { "llama-bench" };
-            format!("{}/{}", dir.trim_end_matches(['/', '\\']), exe)
+        let cfg_dir = configured_llama_dir.trim();
+        if !cfg_dir.is_empty() {
+            std::path::Path::new(cfg_dir).join(exe).display().to_string()
+        } else if let Some(dir) = extract_var(&content, "LLAMA_DIR").filter(|d| !d.trim().is_empty()) {
+            std::path::Path::new(dir.trim()).join(exe).display().to_string()
         } else {
-            #[cfg(target_os = "windows")]
-            { "llama-bench.exe".to_string() }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-                format!("{}/llama.cpp/build-v100/bin/llama-bench", home)
-            }
+            exe.to_string()
         }
     };
 
@@ -511,9 +554,6 @@ pub fn bench_optimize(s: &ModelScript) -> Option<Vec<BenchPoint>> {
             .arg("-p").arg("256")
             .arg("-r").arg("1")
             .arg("--no-warmup");
-        // AMD ROCm 需要指定 GFX 版本（仅 Linux AMD）
-        #[cfg(not(target_os = "windows"))]
-        cmd.env("HSA_OVERRIDE_GFX_VERSION", "10.3.0");
         let out = cmd.output().ok()?;
 
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -940,8 +980,6 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
             .arg("-p").arg("256")
             .arg("-r").arg("1")
             .arg("--no-warmup");
-        #[cfg(not(target_os = "windows"))]
-        cmd.env("HSA_OVERRIDE_GFX_VERSION", "10.3.0");
         if let Ok(out) = cmd.output() {
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
             let tps = parse_bench_tg(&stdout);

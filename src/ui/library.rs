@@ -19,6 +19,7 @@ impl App {
                 .and_then(|n| n.to_str())
                 .unwrap_or("model");
             let base_name = if raw_name.len() > 5
+                && raw_name.is_char_boundary(raw_name.len() - 5)
                 && raw_name[raw_name.len() - 5..].eq_ignore_ascii_case(".gguf")
             {
                 &raw_name[..raw_name.len() - 5]
@@ -204,9 +205,8 @@ impl App {
                 });
                 ui.label(egui::RichText::new(&m.path).weak().size(11.0));
 
-                // 视觉状态
-                let mmproj = script::find_mmproj(&m.path);
-                let vision_supported = mmproj.is_some() || !m.mmproj.is_empty();
+                // 视觉状态（5 秒缓存，避免每帧同步扫盘拖慢 UI）
+                let vision_supported = !m.mmproj.is_empty() || has_mmproj_cached(&m.path);
                 let vision_text = if !m.mmproj.is_empty() {
                     egui::RichText::new(i18n::t("视觉 ✓"))
                         .color(egui::Color32::from_rgb(80, 200, 120))
@@ -317,4 +317,29 @@ impl App {
             }
         }
     }
+}
+
+/// 缓存同目录 mmproj 探测结果（5 秒 TTL），避免模型库页面每帧同步 read_dir。
+fn has_mmproj_cached(model_path: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(g) = cell.lock() {
+        if let Some((t, v)) = g.get(model_path) {
+            if now.duration_since(*t) < Duration::from_secs(5) {
+                return *v;
+            }
+        }
+    }
+    let found = script::find_mmproj(model_path).is_some();
+    if let Ok(mut g) = cell.lock() {
+        if g.len() > 256 {
+            g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(30));
+        }
+        g.insert(model_path.to_string(), (now, found));
+    }
+    found
 }

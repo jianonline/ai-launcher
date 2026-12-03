@@ -178,7 +178,9 @@ function SetProg([string]$phase, [double]$pct, [string]$detail, [bool]$done, [bo
     detail = $detail; done = $done; ok = $ok; version = $ver; new_path = $np
   }}
   $json = $o | ConvertTo-Json -Compress
-  [IO.File]::WriteAllText($prog, $json, (New-Object System.Text.UTF8Encoding($false)))
+  $tmp = $prog + '.tmp'
+  [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+  Move-Item -LiteralPath $tmp -Destination $prog -Force
 }}
 "#
     )
@@ -294,7 +296,28 @@ try {{
         download = download_fn()
     );
     let script = write_script("engine-llama.ps1", &body)?;
+    write_initial_job("llama");
     run_hidden(&script)
+}
+
+/// 写一份初始运行态进度，防止 PowerShell 冷启动期间 UI 轮询读到空文件把按钮重新解锁。
+fn write_initial_job(kind: &str) {
+    let dir = appdata_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let init = serde_json::json!({
+        "running": true,
+        "kind": kind,
+        "phase": "检查更新",
+        "pct": 0.0,
+        "detail": "",
+        "done": false,
+        "ok": false,
+        "version": "",
+        "new_path": "",
+    });
+    if let Ok(text) = serde_json::to_string(&init) {
+        let _ = crate::config::atomic_write(&job_file(), text.as_bytes());
+    }
 }
 
 /// 启动 Strata 安装/更新（官方 setup.exe 静默装到程序子目录）。
@@ -327,7 +350,11 @@ try {{
   }}
   SetProg '校验' 100 '正在校验 sha256' $false $false $ver ''
   $h = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
-  if ($h -ne $p.sha256.ToLower()) {{ throw ('sha256 不匹配：' + $h) }}
+  $wantHash = if ($p.sha256) {{ ([string]$p.sha256).ToLower() }} else {{ '' }}
+  if ([string]::IsNullOrEmpty($wantHash) -or $h -ne $wantHash) {{
+    Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+    throw ('sha256 不匹配：' + $h)
+  }}
   SetProg '安装' 100 '正在静默安装到程序目录' $false $false $ver ''
   $proc = Start-Process -FilePath $exe -ArgumentList '/S', ('/D=' + $root) -Wait -PassThru
   if ($proc.ExitCode -ne 0) {{ throw ('安装器返回 ' + $proc.ExitCode) }}
@@ -344,6 +371,7 @@ try {{
         download = download_fn()
     );
     let script = write_script("engine-strata.ps1", &body)?;
+    write_initial_job("strata");
     run_hidden(&script)
 }
 
