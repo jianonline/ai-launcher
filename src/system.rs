@@ -73,23 +73,41 @@ fn kill_timed_out_child(child: &mut std::process::Child) {
 /// 执行自定义 `Command` 并施加超时与 16 MiB 输出上限；返回 `(退出码为 0, 输出文本)`。
 /// 超时时终止进程树并**不再 `join` 读线程**，避免存活孙进程继承管道句柄导致调用线程永久卡死。
 fn run_cmd_timeout(
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     timeout: std::time::Duration,
     capture_stderr: bool,
 ) -> (bool, String) {
-    use std::io::Read;
+    run_cmd_timeout_stdin(cmd, timeout, capture_stderr, None)
+}
+
+fn run_cmd_timeout_stdin(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    capture_stderr: bool,
+    stdin_bytes: Option<&[u8]>,
+) -> (bool, String) {
+    use std::io::{Read, Write};
     use std::process::Stdio;
     const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(if capture_stderr {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(if capture_stderr {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     let Ok(mut child) = cmd.spawn() else {
         return (false, String::new());
     };
+    if let Some(data) = stdin_bytes {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(data);
+        }
+    }
     let out_reader = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -228,8 +246,47 @@ fn read_gpu_util() -> String {
 
 #[cfg(not(target_os = "windows"))]
 pub fn all_processes() -> String {
-    // 输出 "<进程名>|<命令行>"：run_state 靠进程名精确判断引擎在不在跑，
-    // 只匹配命令行会撞上「命令行里恰好提到 llama-server」的无关进程。
+    // Linux 上直接遍历 /proc/<pid>，避免每 3 秒 spawn `ps` 子进程；macOS 等无 /proc 平台回退 `ps`。
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        let mut out = String::new();
+        for entry in rd.flatten() {
+            let pid_os = entry.file_name();
+            let pid_str = pid_os.to_string_lossy();
+            if !pid_str.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let p = entry.path();
+            let Ok(comm_raw) = std::fs::read_to_string(p.join("comm")) else {
+                continue;
+            };
+            let name = comm_raw.trim_end_matches(&['\r', '\n'][..]);
+            let args = std::fs::read(p.join("cmdline"))
+                .map(|bytes| {
+                    let mut s = String::with_capacity(bytes.len());
+                    for chunk in bytes.split(|&b| b == 0) {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        if !s.is_empty() {
+                            s.push(' ');
+                        }
+                        s.push_str(&String::from_utf8_lossy(chunk));
+                    }
+                    s
+                })
+                .unwrap_or_default();
+            out.push_str(&pid_str);
+            out.push('|');
+            out.push_str(name);
+            out.push('|');
+            out.push_str(&args);
+            out.push('\n');
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
     let raw = run_stdout("ps", &["-eo", "pid=,comm=,args="]);
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
@@ -255,7 +312,7 @@ pub fn all_processes() -> String {
                 }
             },
             None => {
-                out.push_str("|");
+                out.push('|');
                 out.push_str(line);
                 out.push_str("|\n");
             }
@@ -608,20 +665,35 @@ fn parse_strata_version(out: &str) -> String {
 /// 从 bin 路径推断安装根目录：往上找名字含 "strata" 的目录。
 fn infer_strata_root(bin: &str) -> String {
     let path = std::path::Path::new(bin);
+    if let Some(parent) = path.parent() {
+        if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
+            if let Some(local) = parent.parent() {
+                if local.file_name().and_then(|n| n.to_str()) == Some(".local") {
+                    let sibling = local.join("share").join("strata");
+                    if sibling.is_dir() {
+                        return sibling.display().to_string();
+                    }
+                }
+            }
+        }
+    }
+    let mut fallback: Option<String> = None;
     let mut cur = path.parent();
     while let Some(dir) = cur {
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let lower = name.to_ascii_lowercase();
-        // 安装根目录本身
+        // 安装根目录本身（优先最外层或含 strata 的目录，跳过 engine-*）
         if lower.contains("strata") && !lower.starts_with("engine") {
             return dir.display().to_string();
         }
-        // D:\strata-official\engine-0.1.59\strata.exe → 根目录是 engine-* 的父目录
-        if lower.starts_with("engine-") || lower.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        if fallback.is_none()
+            && (lower.starts_with("engine-")
+                || lower.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+        {
             if let Some(parent) = dir.parent() {
                 let pname = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if !pname.is_empty() {
-                    return parent.display().to_string();
+                    fallback = Some(parent.display().to_string());
                 }
             }
         }
@@ -634,7 +706,7 @@ fn infer_strata_root(bin: &str) -> String {
         }
         cur = dir.parent();
     }
-    String::new()
+    fallback.unwrap_or_default()
 }
 
 /// Strata 最新版本查询结果。
@@ -756,14 +828,31 @@ pub fn list_strata_engines() -> Vec<StrataEngine> {
                             .flatten()
                             .map(|e| e.path())
                             .filter(|p| {
-                                p.is_file()
-                                    && p.file_name()
-                                        .map(|n| {
-                                            n.to_string_lossy()
-                                                .to_lowercase()
-                                                .starts_with("strata")
-                                        })
+                                if !p.is_file() {
+                                    return false;
+                                }
+                                let starts = p
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_lowercase().starts_with("strata"))
+                                    .unwrap_or(false);
+                                if !starts {
+                                    return false;
+                                }
+                                #[cfg(target_os = "windows")]
+                                {
+                                    let ext = p
+                                        .extension()
+                                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                                        .unwrap_or_default();
+                                    matches!(ext.as_str(), "exe" | "cmd" | "bat")
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    std::fs::metadata(p)
+                                        .map(|m| m.permissions().mode() & 0o111 != 0)
                                         .unwrap_or(false)
+                                }
                             })
                             .collect();
                         exes.sort();
@@ -796,8 +885,25 @@ fn version_from_dir(name: &str) -> String {
     name.split(['-', '_']).next().unwrap_or(name).to_string()
 }
 
-/// Strata 组件目录：`%LOCALAPPDATA%\Strata\components` 或 `~/.local/share/strata/components`。
+/// Strata 组件目录：`hint/components` 或 `%LOCALAPPDATA%\Strata\components` / `~/.local/share/strata/components`。
 fn strata_components_dir() -> Option<std::path::PathBuf> {
+    strata_components_dir_with_hint(None)
+}
+
+pub(crate) fn strata_components_dir_with_hint(hint: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(h) = hint {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            let hp = std::path::PathBuf::from(trimmed);
+            let comp = hp.join("components");
+            if comp.is_dir() {
+                return Some(comp);
+            }
+            if hp.file_name().and_then(|n| n.to_str()) == Some("components") && hp.is_dir() {
+                return Some(hp);
+            }
+        }
+    }
     if let Ok(v) = std::env::var("STRATA_COMPONENTS_DIR") {
         let p = std::path::PathBuf::from(v);
         if p.is_dir() {
@@ -852,6 +958,12 @@ pub fn test_proxy(proxy: &str) -> (bool, String) {
 
     #[cfg(target_os = "windows")]
     {
+        if p.starts_with("socks5://") || p.starts_with("socks5h://") {
+            return (
+                false,
+                crate::i18n::t("Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://").to_string(),
+            );
+        }
         // 通过环境变量传递代理地址，彻底消除引号/Unicode 弯引号注入；强制 UTF-8 输出避免中文乱码
         let ps = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
 try { \
@@ -939,13 +1051,24 @@ try { \
     }
 }
 
+fn strata_archs_cell() -> &'static std::sync::RwLock<Option<Vec<String>>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<Option<Vec<String>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// 清空 Strata 架构缓存（在安装 Strata 或修改 Strata 目录后调用，触发重新探测）。
+pub fn invalidate_strata_archs_cache() {
+    if let Ok(mut g) = strata_archs_cell().write() {
+        *g = None;
+    }
+}
+
 pub fn strata_supported_archs() -> Vec<String> {
     // 结果进程内缓存且首次探测放后台，避免 UI 主线程首帧同步 spawn `strata --families`。
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Vec<String>>>> =
-        std::sync::OnceLock::new();
     static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let cell = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(g) = cell.lock() {
+    let cell = strata_archs_cell();
+    if let Ok(g) = cell.read() {
         if let Some(v) = g.as_ref() {
             return v.clone();
         }
@@ -954,7 +1077,7 @@ pub fn strata_supported_archs() -> Vec<String> {
         std::thread::spawn(move || {
             let _guard = crate::proc::StaticBusyGuard::new(&PROBING);
             let v = compute_strata_supported_archs();
-            if let Ok(mut g) = cell.lock() {
+            if let Ok(mut g) = cell.write() {
                 *g = Some(v);
             }
         });
@@ -1102,8 +1225,9 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
         .unwrap_or("")
         .trim()
         .chars()
-        .filter(|c| !c.is_control() && *c != '"')
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
         .collect::<String>();
+    let proxy = crate::engine::current_proxy();
 
     #[cfg(target_os = "windows")]
     let body = {
@@ -1111,7 +1235,9 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              $h = @{{'User-Agent'='ai-launcher'}}; \
              if ($env:AI_LAUNCHER_GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:AI_LAUNCHER_GH_TOKEN }}; \
-             try {{ (Invoke-RestMethod -Uri '{}' -Headers $h -TimeoutSec 12) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
+             $ht = @{{ Uri='{}'; Headers=$h; TimeoutSec=12 }}; \
+             if ($env:AI_LAUNCHER_PROXY) {{ $ht['Proxy'] = $env:AI_LAUNCHER_PROXY }}; \
+             try {{ (Invoke-RestMethod @ht) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
             url
         );
         let mut cmd = crate::proc::hidden(crate::proc::sys_tool("powershell"));
@@ -1120,6 +1246,11 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
             cmd.env_remove("AI_LAUNCHER_GH_TOKEN");
         } else {
             cmd.env("AI_LAUNCHER_GH_TOKEN", &tok);
+        }
+        if proxy.is_empty() {
+            cmd.env_remove("AI_LAUNCHER_PROXY");
+        } else {
+            cmd.env("AI_LAUNCHER_PROXY", &proxy);
         }
         let (ok, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(15), false);
         if !ok {
@@ -1130,26 +1261,32 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
 
     #[cfg(not(target_os = "windows"))]
     let body = {
-        use std::io::Write;
-        use std::process::Stdio;
         let mut c = crate::proc::hidden("curl");
         c.args(["-sL", "--max-time", "12", "-H", "User-Agent: ai-launcher"]);
+        if !proxy.is_empty() {
+            c.args(["-x", &proxy]);
+        }
         if !tok.is_empty() {
             // 经 stdin (--config -) 传递 Authorization，避免 token 暴露在 /proc/<pid>/cmdline
             c.args(["--config", "-"]);
-            c.arg(url)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let mut child = c.spawn().ok()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = writeln!(stdin, "header = \"Authorization: Bearer {}\"", tok);
+            c.arg(url);
+            let cfg_line = format!("header = \"Authorization: Bearer {}\"\n", tok);
+            let (ok, out) = run_cmd_timeout_stdin(
+                c,
+                std::time::Duration::from_secs(15),
+                false,
+                Some(cfg_line.as_bytes()),
+            );
+            if !ok {
+                return None;
             }
-            let out = child.wait_with_output().ok()?;
-            String::from_utf8_lossy(&out.stdout).to_string()
+            out
         } else {
             c.arg(url);
-            let (_, out) = run_cmd_timeout(c, std::time::Duration::from_secs(15), false);
+            let (ok, out) = run_cmd_timeout(c, std::time::Duration::from_secs(15), false);
+            if !ok {
+                return None;
+            }
             out
         }
     };
@@ -1423,9 +1560,11 @@ pub fn sd_version(root: &str) -> String {
             }
             let mut cmd = crate::proc::hidden(&exe);
             cmd.arg("--version");
-            let (_, txt) = run_cmd_timeout(cmd, std::time::Duration::from_secs(8), true);
-            if let Some(v) = pick_version_line(&txt) {
-                return v;
+            let (ok, txt) = run_cmd_timeout(cmd, std::time::Duration::from_secs(8), true);
+            if ok {
+                if let Some(v) = pick_version_line(&txt) {
+                    return v;
+                }
             }
         }
     }
@@ -1605,11 +1744,8 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
     }
 
     // ── HIP / ROCm（A 卡）───────────────────────────────────────
-    let hip = run_stdout("hipconfig", &["--version"]);
-    let hip = hip.trim();
-    if !hip.is_empty() {
-        let line = hip.lines().next().unwrap_or(hip);
-        items.push(EnvItem::good("HIP / ROCm", truncate_utf8(line, 140)));
+    if let Some(hip_ver) = detect_amd_hip_version() {
+        items.push(EnvItem::good("HIP / ROCm", hip_ver));
     } else if cfg!(windows) && std::path::Path::new("C:/Program Files/AMD/ROCm").is_dir() {
         items.push(EnvItem::info(
             "HIP / ROCm",
@@ -1622,6 +1758,174 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
     }
 
     items
+}
+
+/// llama.cpp 自动下载的目标后端。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LlamaDownloadBackend {
+    NvidiaCuda13,
+    NvidiaCuda12,
+    AmdHip(String),
+    Vulkan,
+    Cpu,
+}
+
+/// 自动检测本机 AMD HIP / ROCm 版本（支持 `hipconfig`、`HIP_PATH`、Windows `C:\Program Files\AMD\ROCm`、
+/// 系统目录 `amdhip64*.dll` 以及 Linux `/opt/rocm/.info/version`）。
+pub fn detect_amd_hip_version() -> Option<String> {
+    let hip = run_stdout("hipconfig", &["--version"]);
+    let hip = hip.trim();
+    if !hip.is_empty() {
+        if let Some(line) = hip.lines().next() {
+            return Some(truncate_utf8(line.trim(), 140));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hp) = std::env::var("HIP_PATH") {
+            let hp = hp.trim();
+            if !hp.is_empty() && std::path::Path::new(hp).is_dir() {
+                let hc = std::path::Path::new(hp).join("bin").join("hipconfig.exe");
+                if hc.is_file() {
+                    let out = run_stdout(&hc.to_string_lossy(), &["--version"]);
+                    if let Some(line) = out.trim().lines().next() {
+                        if !line.is_empty() {
+                            return Some(truncate_utf8(line.trim(), 140));
+                        }
+                    }
+                }
+                if let Some(name) = std::path::Path::new(hp).file_name().and_then(|n| n.to_str()) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        let rocm_root = std::path::Path::new("C:/Program Files/AMD/ROCm");
+        if rocm_root.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(rocm_root) {
+                let mut vers: Vec<String> = rd
+                    .flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| n.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                    .collect();
+                vers.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
+                if let Some(best) = vers.into_iter().next() {
+                    let hc = rocm_root.join(&best).join("bin").join("hipconfig.exe");
+                    if hc.is_file() {
+                        let out = run_stdout(&hc.to_string_lossy(), &["--version"]);
+                        if let Some(line) = out.trim().lines().next() {
+                            if !line.is_empty() {
+                                return Some(truncate_utf8(line.trim(), 140));
+                            }
+                        }
+                    }
+                    return Some(best);
+                }
+            }
+        }
+        // AMD Adrenalin 驱动或 HIP 运行时会在 System32 安装 amdhip64*.dll
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            let sys32 = std::path::Path::new(&sys_root).join("System32");
+            if let Ok(rd) = std::fs::read_dir(&sys32) {
+                let mut dlls: Vec<String> = rd
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| {
+                        let low = n.to_ascii_lowercase();
+                        low.starts_with("amdhip64") && low.ends_with(".dll")
+                    })
+                    .collect();
+                dlls.sort();
+                if let Some(last) = dlls.pop() {
+                    let ver = last
+                        .trim_start_matches(|c: char| !c.is_ascii_digit())
+                        .trim_end_matches(".dll")
+                        .trim_start_matches('_')
+                        .to_string();
+                    return Some(if ver.is_empty() { last } else { format!("HIP {} ({})", ver, last) });
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        for p in ["/opt/rocm/.info/version", "/opt/rocm/.info/version-hip"] {
+            if let Ok(s) = std::fs::read_to_string(p) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(truncate_utf8(t, 140));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// 根据本机显卡与驱动自动选择 llama.cpp 下载包后端：
+/// NVIDIA -> CUDA 13/12；AMD + HIP -> HIP(Radeon)；其他独显/A 卡无 HIP -> Vulkan；无独显 -> CPU。
+pub fn detect_llama_download_backend() -> LlamaDownloadBackend {
+    // 1. NVIDIA CUDA
+    let nv_head = run_stdout("nvidia-smi", &[]);
+    if !nv_head.trim().is_empty() {
+        let cuda = nv_head
+            .split("CUDA UMD Version:")
+            .nth(1)
+            .or_else(|| nv_head.split("CUDA Version:").nth(1))
+            .map(|r| r.split('|').next().unwrap_or("").trim().to_string())
+            .unwrap_or_default();
+        let major = cuda
+            .split('.')
+            .next()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(12);
+        return if major >= 13 {
+            LlamaDownloadBackend::NvidiaCuda13
+        } else {
+            LlamaDownloadBackend::NvidiaCuda12
+        };
+    }
+
+    // 2. AMD HIP / ROCm
+    if let Some(ver) = detect_amd_hip_version() {
+        return LlamaDownloadBackend::AmdHip(ver);
+    }
+
+    // 3. 检测是否有 AMD / Intel / 其他独立显卡可走 Vulkan
+    #[cfg(target_os = "windows")]
+    {
+        let gpus = run_stdout(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }",
+            ],
+        );
+        for line in gpus.lines() {
+            let low = line.trim().to_ascii_lowercase();
+            if low.contains("amd") || low.contains("radeon") || low.contains("intel") || low.contains("arc") {
+                return LlamaDownloadBackend::Vulkan;
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        for card in 0..8 {
+            let p = format!("/sys/class/drm/card{}/device/vendor", card);
+            if let Ok(v) = std::fs::read_to_string(&p) {
+                let t = v.trim().to_ascii_lowercase();
+                if t == "0x1002" || t == "0x8086" {
+                    return LlamaDownloadBackend::Vulkan;
+                }
+            }
+        }
+    }
+
+    LlamaDownloadBackend::Cpu
 }
 
 /// 系统是不是深色模式（Windows 读注册表 AppsUseLightTheme；其它平台按深色算）。

@@ -5,6 +5,42 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.83] - 2026-12-03
+
+### 简体中文
+
+#### 新增 (Added)
+- **自动检测 AMD HIP / ROCm 版本并匹配 `llama.cpp` 后端包**：新增 `detect_amd_hip_version()` 与 `detect_llama_download_backend()`，自动识别本机 CUDA（`13.*` → `12.*`）与 AMD HIP/ROCm（`hip-radeon` / `hip-*`），在缺少对应 GPU 发行包时依次回退至 `vulkan` 与 `cpu`，并在环境检测报告中显示检测到的后端与版本。
+
+#### 修复 (Fixed)
+- **加固后台引擎下载与并发控制**：新增 `read_job_checked()` 与并发锁检查防止重复启动下载/安装任务；PowerShell 进度文件改用 `$PID.tmp` 原子替换并增加重试，`Get-File` 校对实际下载字节数，外层按后端优先级遍历正则、内层过滤非草稿版本挑选最新可用发行包。
+- **修复配置文件、模型库与控制台包装器边界**：`config.rs` 与 `model_store.rs` 自动剥离 UTF-8 BOM 并在读取异常或结构损坏时备份原文件；`wrap.rs` 新增 Windows Job Object (`KILL_ON_JOB_CLOSE`) 防孤儿进程、恢复控制台代码页、`cmd /c` 包装 `.cmd`/`.bat`、64 KiB 有界行缓冲与 `BrokenPipe` 安全输出；`main.rs` 改用 `appdata_dir/instance.lock` 单实例锁、UTF-8 跨块缓冲解码及调优保存失败提示。
+- **修复系统探测与代理校验**：`system.rs` 补齐 Linux `/proc` 进程扫描、`strata` 相对路径与可执行权限过滤、`socks5://` 下载代理拦截、Strata 架构 `RwLock` 缓存与清空接口，以及超时子进程 `stdin` 关闭。
+
+#### 改进 (Changed)
+- **优化左右侧边栏与顶部标签页切换逻辑**：
+  - 点击左侧任意脚本或模型（即使当前已选中）自动从「设置 / 模型库 / 关于」切回「详情」页。
+  - 底部「设置」按钮改为在「设置 ↔ 详情」之间切换；未选中任何项目时，顶部栏隐藏仅针对具体项目的「调参 / 日志/速度 / 用量」标签。
+  - 模型库卡片新增「查看详情」快捷按钮，在「设置 / 关于」页拖入单个模型时自动跳转至该模型详情页。
+
+### English
+
+#### Added
+- **Auto-detect AMD HIP / ROCm version for `llama.cpp` downloads**: Added `detect_amd_hip_version()` and `detect_llama_download_backend()` to match NVIDIA CUDA (`13.*` -> `12.*`) and AMD HIP/ROCm (`hip-radeon` / `hip-*`) Windows releases, falling back cleanly through `vulkan` to `cpu` and reporting detected backends in environment diagnostics.
+
+#### Fixed
+- **Hardened engine downloader & concurrency guards**: Added `read_job_checked()` and concurrent launch checks; used `$PID.tmp` atomic writes with retries for PowerShell progress, verified exact downloaded byte counts in `Get-File`, and selected the newest non-draft release matching backend priority order.
+- **Hardened config, model store, wrapper & app lifecycle**: Stripped UTF-8 BOM and backed up corrupt/unreadable files in `config.rs` and `model_store.rs`; added Windows Job Objects (`KILL_ON_JOB_CLOSE`), console codepage restoration, `.cmd`/`.bat` `cmd /c` wrapping, 64 KiB bounded line buffering, and `BrokenPipe`-safe stdout in `wrap.rs`; moved `instance.lock` to `appdata_dir`, added UTF-8 chunk buffering, and surfaced auto-tune save errors in `main.rs`.
+- **Hardened system probes & proxy checks**: Added Linux `/proc` enumeration, relative `.local/bin` Strata root inference, executable filtering, Windows `socks5://` proxy rejection, and `RwLock`-backed `strata_supported_archs` invalidation.
+
+#### Changed
+- **Streamlined sidebar & top-tab navigation**:
+  - Clicking any sidebar script or model now switches from Settings / Models / About back to Detail (even if already selected).
+  - Bottom Settings button toggles between Settings and Detail; item-only tabs (Tune / Log / Usage) are hidden when no item is selected.
+  - Added a "View detail" button to Model Library cards and switched to Detail when dropping a single model from Settings or About.
+
+---
+
 ## [v1.0.82] - 2026-12-03
 
 ### 简体中文

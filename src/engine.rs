@@ -65,10 +65,20 @@ pub fn job_file() -> PathBuf {
     appdata_dir().join("engine-job.json")
 }
 
-/// 读回进度；文件不存在或坏了都返回默认值。
+/// 读回进度；文件不存在时返回默认值，若文件正被写入导致短暂解析失败则保留 `prev`。
 pub fn read_job() -> Job {
-    let text = std::fs::read_to_string(job_file()).unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    read_job_checked(&Job::default())
+}
+
+pub fn read_job_checked(prev: &Job) -> Job {
+    let text = match std::fs::read_to_string(job_file()) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Job::default(),
+        Err(_) => return prev.clone(),
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return prev.clone();
+    };
     Job {
         running: v["running"].as_bool().unwrap_or(false),
         kind: v["kind"].as_str().unwrap_or("").to_string(),
@@ -129,8 +139,7 @@ fn proxy_store() -> &'static std::sync::Mutex<String> {
     STORE.get_or_init(|| std::sync::Mutex::new(String::new()))
 }
 
-#[cfg(target_os = "windows")]
-fn current_proxy() -> String {
+pub(crate) fn current_proxy() -> String {
     proxy_store()
         .lock()
         .ok()
@@ -178,9 +187,16 @@ function SetProg([string]$phase, [double]$pct, [string]$detail, [bool]$done, [bo
     detail = $detail; done = $done; ok = $ok; version = $ver; new_path = $np
   }}
   $json = $o | ConvertTo-Json -Compress
-  $tmp = $prog + '.tmp'
-  [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
-  Move-Item -LiteralPath $tmp -Destination $prog -Force
+  $tmp = $prog + '.' + $PID + '.tmp'
+  for ($try = 0; $try -lt 4; $try++) {{
+    try {{
+      [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+      Move-Item -LiteralPath $tmp -Destination $prog -Force
+      break
+    }} catch {{
+      Start-Sleep -Milliseconds 30
+    }}
+  }}
 }}
 "#
     )
@@ -230,6 +246,11 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
         $last = $pct
       }
     }
+    if ($size -gt 0 -and $got -ne $size) {
+      if ($fs) { $fs.Dispose(); $fs = $null }
+      Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+      throw ("下载不完整：收到 $got / $size 字节")
+    }
   } finally {
     if ($fs) { $fs.Dispose() }
     if ($src) { $src.Dispose() }
@@ -239,10 +260,44 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
 "#
 }
 
-/// 启动 llama.cpp 更新（下载最新带 Windows CUDA 13.5 二进制的 pre-release）。
+/// 启动 llama.cpp 更新（自动检测 NVIDIA CUDA / AMD HIP(ROCm) / Vulkan / CPU 并下载最新二进制包）。
 pub fn spawn_llama_update() -> std::io::Result<()> {
+    if read_job().running {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            crate::i18n::t("已有引擎下载或安装任务正在运行"),
+        ));
+    }
+    let backend = crate::system::detect_llama_download_backend();
+    let (pats_ps, backend_desc) = match &backend {
+        crate::system::LlamaDownloadBackend::NvidiaCuda13 => (
+            "@('llama-b*-bin-win-cuda-13.*-x64.zip', 'llama-b*-bin-win-cuda-12.*-x64.zip', 'llama-b*-bin-win-vulkan-x64.zip', 'llama-b*-bin-win-cpu-x64.zip')",
+            "CUDA 13+".to_string(),
+        ),
+        crate::system::LlamaDownloadBackend::NvidiaCuda12 => (
+            "@('llama-b*-bin-win-cuda-12.*-x64.zip', 'llama-b*-bin-win-vulkan-x64.zip', 'llama-b*-bin-win-cpu-x64.zip')",
+            "CUDA 12".to_string(),
+        ),
+        crate::system::LlamaDownloadBackend::AmdHip(ver) => (
+            "@('llama-b*-bin-win-hip-radeon-x64.zip', 'llama-b*-bin-win-hip-*-x64.zip', 'llama-b*-bin-win-vulkan-x64.zip', 'llama-b*-bin-win-cpu-x64.zip')",
+            if ver.is_empty() {
+                "AMD HIP".to_string()
+            } else {
+                format!("AMD HIP {}", ver)
+            },
+        ),
+        crate::system::LlamaDownloadBackend::Vulkan => (
+            "@('llama-b*-bin-win-vulkan-x64.zip', 'llama-b*-bin-win-cpu-x64.zip')",
+            "Vulkan".to_string(),
+        ),
+        crate::system::LlamaDownloadBackend::Cpu => (
+            "@('llama-b*-bin-win-cpu-x64.zip')",
+            "CPU".to_string(),
+        ),
+    };
     let prog = ps_quote(&job_file().to_string_lossy());
     let root = ps_quote(&llama_root().to_string_lossy());
+    let check_msg = ps_quote(&format!("正在读取 llama.cpp 的 release 列表（目标：{}）", backend_desc));
     let body = format!(
         r#"$ErrorActionPreference = 'Stop'
 $prog = {prog}
@@ -251,12 +306,13 @@ New-Item -ItemType Directory -Force -Path (Join-Path $root 'downloads') | Out-Nu
 $HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
 {progress}{download}
 try {{
-  SetProg '检查更新' 0 '正在读取 llama.cpp 的 release 列表' $false $false '' ''
+  SetProg '检查更新' 0 {check_msg} $false $false '' ''
   $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20' -Headers @{{ 'User-Agent' = 'ai-launcher' }} -TimeoutSec 40 @HT
-  $pats = @('llama-b*-bin-win-cuda-13.5-x64.zip', 'llama-b*-bin-win-cuda-12.4-x64.zip', 'llama-b*-bin-win-cpu-x64.zip')
+  $pats = {pats_ps}
   $pick = $null
-  foreach ($r in $rels) {{
-    foreach ($pat in $pats) {{
+  foreach ($pat in $pats) {{
+    foreach ($r in $rels) {{
+      if ($r.draft) {{ continue }}
       $a = $r.assets | Where-Object {{ $_.name -like $pat }} | Select-Object -First 1
       if ($a) {{ $pick = [ordered]@{{ tag = $r.tag_name; name = $a.name; url = $a.browser_download_url; size = [int64]$a.size }}; break }}
     }}
@@ -292,6 +348,8 @@ try {{
 "#,
         prog = prog,
         root = root,
+        check_msg = check_msg,
+        pats_ps = pats_ps,
         progress = progress_fn("llama"),
         download = download_fn()
     );
@@ -326,6 +384,12 @@ fn write_initial_job(kind: &str) {
 
 /// 启动 Strata 安装/更新（官方 setup.exe 静默装到程序子目录）。
 pub fn spawn_strata_install() -> std::io::Result<()> {
+    if read_job().running {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            crate::i18n::t("已有引擎下载或安装任务正在运行"),
+        ));
+    }
     let prog = ps_quote(&job_file().to_string_lossy());
     let root = ps_quote(&strata_root().to_string_lossy());
     let body = format!(

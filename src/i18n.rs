@@ -789,4 +789,8 @@ static EN: &[(&str, &str)] = &[
     ("取不到 API Token：请先启动一次该 Strata 模型再复制", "API token unavailable: start this Strata model once first then copy"),
     ("代理已保存", "Proxy saved"),
     ("已清除代理（恢复直连）", "Proxy cleared (direct connection restored)"),
+    ("已有引擎下载或安装任务正在运行", "An engine download or install task is already running"),
+    ("Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://", "Windows does not support SOCKS5 download proxies; use http:// or https:// instead"),
+    ("{} 调优完成，但保存失败：{}", "{} tuned, but failed to save: {}"),
+    ("查看详情", "View detail"),
 ];

@@ -75,48 +75,55 @@ impl Config {
     /// 从 config.json 加载；若文件损坏则自动备份为 `.corrupt.<ts>` 再回落默认，避免下次保存永久覆盖丢失数据。
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                let get = |k: &str| -> String {
-                    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
-                };
-                return Config {
-                    llama_path: get("llama_path"),
-                    sd_path: get("sd_path"),
-                    comfy_path: get("comfy_path"),
-                    strata_path: get("strata_path"),
-                    lan_share: v.get("lan_share").and_then(|x| x.as_bool()).unwrap_or(false),
-                    lan_port_chat: {
-                        let t = get("lan_port_chat");
-                        if t.is_empty() { "8090".to_string() } else { t }
-                    },
-                    lan_port_draw: {
-                        let t = get("lan_port_draw");
-                        if t.is_empty() { "8091".to_string() } else { t }
-                    },
-                    comfy_pure: v.get("comfy_pure").and_then(|x| x.as_bool()).unwrap_or(true),
-                    output_path: get("output_path"),
-                    lang: get("lang"),
-                    theme: get("theme"),
-                    github_token: get("github_token"),
-                    proxy: get("proxy"),
-                    always_on_top: v
-                        .get("always_on_top")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false),
-                    open_browser: v
-                        .get("open_browser")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false),
-                    log_retention_days: v
-                        .get("log_retention_days")
-                        .and_then(|x| x.as_u64())
-                        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-                        .unwrap_or(3),
-                };
-            } else if !content.trim().is_empty() {
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let clean = content.trim_start_matches('\u{FEFF}');
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(clean) {
+                    let get = |k: &str| -> String {
+                        v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+                    };
+                    return Config {
+                        llama_path: get("llama_path"),
+                        sd_path: get("sd_path"),
+                        comfy_path: get("comfy_path"),
+                        strata_path: get("strata_path"),
+                        lan_share: v.get("lan_share").and_then(|x| x.as_bool()).unwrap_or(false),
+                        lan_port_chat: {
+                            let t = get("lan_port_chat");
+                            if t.is_empty() { "8090".to_string() } else { t }
+                        },
+                        lan_port_draw: {
+                            let t = get("lan_port_draw");
+                            if t.is_empty() { "8091".to_string() } else { t }
+                        },
+                        comfy_pure: v.get("comfy_pure").and_then(|x| x.as_bool()).unwrap_or(true),
+                        output_path: get("output_path"),
+                        lang: get("lang"),
+                        theme: get("theme"),
+                        github_token: get("github_token"),
+                        proxy: get("proxy"),
+                        always_on_top: v
+                            .get("always_on_top")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false),
+                        open_browser: v
+                            .get("open_browser")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false),
+                        log_retention_days: v
+                            .get("log_retention_days")
+                            .and_then(|x| x.as_u64())
+                            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                            .unwrap_or(3),
+                    };
+                } else if !clean.trim().is_empty() {
+                    backup_corrupt_file(&path);
+                }
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 backup_corrupt_file(&path);
             }
+            Err(_) => {}
         }
         Config::default()
     }

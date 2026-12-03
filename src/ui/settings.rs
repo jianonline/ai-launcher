@@ -896,6 +896,7 @@ impl App {
             if let Ok(mut g) = self.strata_archs_cache.lock() {
                 *g = None;
             }
+            system::invalidate_strata_archs_cache();
             let _ = self.config.save();
             self.sync_path_env_files();
             self.message = i18n::t("已清除 Strata 路径，恢复自动识别").to_string();

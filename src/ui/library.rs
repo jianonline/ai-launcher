@@ -175,6 +175,9 @@ impl App {
         if added.len() == 1 {
             self.selected = Some(SelectedItem::Model(added[0].0.clone()));
             self.edit_key = None;
+            if matches!(self.tab, Tab::Settings | Tab::About) {
+                self.tab = Tab::Detail;
+            }
         }
 
         if added.len() > 1 || llama_dir.is_empty() || added[0].3 {
@@ -370,6 +373,9 @@ impl App {
                                 .on_hover_text(i18n::t("此模型不支持视觉（无 mmproj 文件）"));
                         }
                     }
+                    if ui.button(i18n::t("查看详情")).clicked() {
+                        action_idx = Some((idx, "detail"));
+                    }
                     if ui
                         .add_enabled(!mactive && !tune_busy && !action_busy, egui::Button::new(i18n::t("删除")))
                         .clicked()
@@ -401,6 +407,11 @@ impl App {
                     ) {
                         self.message = crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name);
                     }
+                }
+                "detail" => {
+                    self.selected = Some(SelectedItem::Model(m.name.clone()));
+                    self.tab = Tab::Detail;
+                    self.refresh_selected_log();
                 }
                 "delete" => {
                     if self.selected == Some(SelectedItem::Model(m.name.clone())) {

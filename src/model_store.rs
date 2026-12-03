@@ -195,31 +195,40 @@ impl ModelStore {
 
     pub fn load() -> Self {
         let path = Self::store_path();
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
-                let mut store = ModelStore::default();
-                if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
-                    for item in arr {
-                        let get = |k: &str| -> String {
-                            item.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
-                        };
-                        store.models.push(LlamaModel {
-                            name: get("name"),
-                            path: get("path"),
-                            mmproj: get("mmproj"),
-                            port: get("port"),
-                            note: get("note"),
-                            engine: get("engine"),
-                            arch: get("arch"),
-                            params: ModelParams::from_json(item.get("params")),
-                            tuned: ModelParams::from_json(item.get("tuned")),
-                        });
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let clean = content.trim_start_matches('\u{FEFF}');
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(clean) {
+                    if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
+                        let mut store = ModelStore::default();
+                        for item in arr {
+                            let get = |k: &str| -> String {
+                                item.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+                            };
+                            store.models.push(LlamaModel {
+                                name: get("name"),
+                                path: get("path"),
+                                mmproj: get("mmproj"),
+                                port: get("port"),
+                                note: get("note"),
+                                engine: get("engine"),
+                                arch: get("arch"),
+                                params: ModelParams::from_json(item.get("params")),
+                                tuned: ModelParams::from_json(item.get("tuned")),
+                            });
+                        }
+                        return store;
+                    } else if !clean.trim().is_empty() {
+                        crate::config::backup_corrupt_file(&path);
                     }
+                } else if !clean.trim().is_empty() {
+                    crate::config::backup_corrupt_file(&path);
                 }
-                return store;
-            } else if !content.trim().is_empty() {
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 crate::config::backup_corrupt_file(&path);
             }
+            Err(_) => {}
         }
         ModelStore::default()
     }

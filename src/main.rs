@@ -27,16 +27,21 @@ use system::SystemStatus;
 
 /// 单实例锁：第二个 GUI 实例拿不到锁就静默退出（防多开打架）。
 fn acquire_instance_lock() -> Option<std::fs::File> {
-    let path = std::env::temp_dir().join("ai-launcher.instance.lock");
-    let f = std::fs::OpenOptions::new()
+    let dir = engine::appdata_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("instance.lock");
+    let Ok(f) = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .open(path)
-        .ok()?;
-    if f.try_lock().is_ok() {
-        Some(f)
-    } else {
-        None
+    else {
+        // 打开锁文件失败（权限/路径异常）时放行启动，避免永久无法打开应用
+        return std::fs::File::open(std::env::current_exe().ok()?).ok();
+    };
+    match f.try_lock() {
+        Ok(()) => Some(f),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(_) => Some(f),
     }
 }
 
@@ -82,8 +87,8 @@ fn app_icon() -> egui::IconData {
     eframe::run_native(
         "ai-launcher",
         options,
-        Box::new(|cc| {
-            let app = App::new(cc);
+        Box::new(move |cc| {
+            let app = App::new(cc, cfg_head);
             // 启动时按保留天数清一次旧日志
             let _ = script::prune_logs(app.config.log_retention_days);
             Ok(Box::new(app))
@@ -352,9 +357,7 @@ enum Tab {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // 语言：config 里指定就听它的，否则按宿主机语言自动判定
-        let cfg0 = Config::load();
+    fn new(cc: &eframe::CreationContext<'_>, cfg0: Config) -> Self {
         // 代理要在任何下载发生之前进环境变量（引擎更新脚本读它）
         engine::set_proxy(&cfg0.proxy);
         i18n::set(match i18n::Lang::from_code(&cfg0.lang) {
@@ -865,9 +868,7 @@ impl App {
             s.running = running;
             s.loading = loading;
         }
-        // 同端口只让一个脚本算「运行中」：多个条目共用一个端口时，
-        // 端口监听一真全真，全显示绿点会让人以为两个都起来了。
-        // 优先保留「这次点过启动 / 启动 pid 还活着」的那个，其次能对上模型文件的，再次按编号小的。
+        // 同端口只让一个脚本算「运行中」或「加载中」（共享同一张 taken 集合，避免一个在跑另一个仍标黄圈）
         {
             let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
@@ -889,46 +890,24 @@ impl App {
                     self.scripts[i].num.clone(),
                 )
             });
-            for i in idx {
+            for &i in &idx {
                 if !self.scripts[i].running {
                     continue;
                 }
-                if taken.contains(&self.scripts[i].port) {
+                let port = self.scripts[i].port.trim();
+                if !port.is_empty() && taken.contains(port) {
                     self.scripts[i].running = false;
                     self.scripts[i].loading = false;
-                } else {
-                    taken.insert(self.scripts[i].port.clone());
+                } else if !port.is_empty() {
+                    taken.insert(port.to_string());
                 }
             }
-        }
-        // 同端口也只让一个算「加载中」：多个脚本共用同一个 gguf 时，
-        // 一个在启动会让它们一起变黄。优先保留「点过启动/pid 活着」的那个，其次能对上模型文件的，再次编号小的。
-        {
-            let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
-            idx.sort_by_key(|&i| {
-                let k = script::script_key(&self.scripts[i]);
-                // 最近一次点过「启动」的脚本绝对优先：同端口多脚本时不能让编号小的抢
-                let is_last = self
-                    .last_launch
-                    .as_ref()
-                    .is_some_and(|(kk, _)| kk == &k);
-                let primary = launching.contains(&k)
-                    || script::launch_pid_alive(&k)
-                    || script::port_override_for(&k).as_deref()
-                        == Some(self.scripts[i].port.as_str());
-                (
-                    !is_last,
-                    !primary,
-                    self.scripts[i].model_files.is_empty(),
-                    self.scripts[i].num.clone(),
-                )
-            });
-            for i in idx {
+            for &i in &idx {
                 if !self.scripts[i].loading {
                     continue;
                 }
-                if !taken.insert(self.scripts[i].port.clone()) {
+                let port = self.scripts[i].port.trim();
+                if !port.is_empty() && !taken.insert(port.to_string()) {
                     self.scripts[i].loading = false;
                 }
             }
@@ -1021,22 +1000,32 @@ impl App {
     /// 所以 `\r` 也当换行，连续相同的行只留一条，并限制总长度。
     fn pump_output<R: std::io::Read>(mut r: R, out: std::sync::Arc<std::sync::Mutex<String>>) {
         let mut buf = [0u8; 8192];
-        let mut cur = String::new();
+        let mut line_bytes: Vec<u8> = Vec::new();
         loop {
             let n = match r.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(_) => break,
             };
-            for ch in String::from_utf8_lossy(&buf[..n]).chars() {
-                if ch == '\n' || ch == '\r' {
-                    Self::commit_line(&out, &mut cur);
+            for &b in &buf[..n] {
+                if b == b'\n' || b == b'\r' {
+                    let mut s = String::from_utf8_lossy(&line_bytes).into_owned();
+                    line_bytes.clear();
+                    Self::commit_line(&out, &mut s);
                 } else {
-                    cur.push(ch);
+                    line_bytes.push(b);
+                    if line_bytes.len() > 65_536 {
+                        let mut s = String::from_utf8_lossy(&line_bytes).into_owned();
+                        line_bytes.clear();
+                        Self::commit_line(&out, &mut s);
+                    }
                 }
             }
         }
-        Self::commit_line(&out, &mut cur);
+        if !line_bytes.is_empty() {
+            let mut s = String::from_utf8_lossy(&line_bytes).into_owned();
+            Self::commit_line(&out, &mut s);
+        }
     }
 
     fn commit_line(out: &std::sync::Arc<std::sync::Mutex<String>>, cur: &mut String) {
@@ -1211,7 +1200,8 @@ impl App {
                         m.params.threads = params.threads;
                         m.params.batch = params.batch;
                         m.params.parallel = params.parallel;
-                        let _ = self.model_store.save();
+                        self.m_edit = m.params.clone();
+                        let save_res = self.model_store.save();
                         // 清空详情/调参页编辑缓冲，防止停在当前页时旧值反覆写
                         let prefix = format!("m:{}|", name);
                         let exact = format!("m:{}", name);
@@ -1223,8 +1213,13 @@ impl App {
                             self.edit_key = None;
                         }
                         self.strata_model_edit_key = None;
-                        self.message = crate::tf!("{} 调优完成，参数已保存", name);
-                        self.message_err = false;
+                        if let Err(e) = save_res {
+                            self.message = crate::tf!("{} 调优完成，但保存失败：{}", name, e);
+                            self.message_err = true;
+                        } else {
+                            self.message = crate::tf!("{} 调优完成，参数已保存", name);
+                            self.message_err = false;
+                        }
                     }
                 }
                 Ok(Some(None)) => {

@@ -304,6 +304,7 @@ impl eframe::App for App {
                             if let Ok(mut g) = self.strata_archs_cache.lock() {
                                 *g = None;
                             }
+                            system::invalidate_strata_archs_cache();
                             match self.config.save() {
                                 Ok(_) => {
                                     self.sync_path_env_files();
@@ -390,7 +391,7 @@ impl eframe::App for App {
         // 轮询引擎下载进度：后台 PowerShell 写 engine-job.json，这里 0.5 秒读一次
         if self.engine_poll_at.elapsed().as_millis() >= 500 {
             self.engine_poll_at = std::time::Instant::now();
-            let job = engine::read_job();
+            let job = engine::read_job_checked(&self.engine_job);
             if job.running {
                 ctx.request_repaint_after(std::time::Duration::from_millis(400));
             }
@@ -410,6 +411,7 @@ impl eframe::App for App {
                     if let Ok(mut g) = self.strata_archs_cache.lock() {
                         *g = None;
                     }
+                    system::invalidate_strata_archs_cache();
                     self.message = crate::tf!("Strata 已就绪：{}", job.version);
                 }
                 let _ = self.config.save();
@@ -480,7 +482,11 @@ impl eframe::App for App {
                             .on_hover_text(i18n::t("语言、主题、路径、局域网共享都在这里"))
                             .clicked()
                         {
-                            self.tab = Tab::Settings;
+                            self.tab = if self.tab == Tab::Settings {
+                                Tab::Detail
+                            } else {
+                                Tab::Settings
+                            };
                         }
                     });
                 ui.add_space(4.0);
@@ -755,6 +761,9 @@ impl eframe::App for App {
                         if changed {
                             self.refresh_selected_log();
                         }
+                        if matches!(self.tab, Tab::Settings | Tab::Library | Tab::About) {
+                            self.tab = Tab::Detail;
+                        }
                     }
                     if let Some(item) = commit_edit {
                         let new = self.editing_buf.trim().to_string();
@@ -853,8 +862,8 @@ impl eframe::App for App {
             let mut switch_to: Option<std::path::PathBuf> = None;
 
             // 全局 tab 栏（设置页/模型库不依赖选中模型）
-            // 「调参」只对 llama 脚本有意义（ctx/ngl/fa 那一套是 llama-server 的参数）：
-            // ComfyUI / SD / Strata 没有这些参数可填，显示出来只会是空的，干脆不画。
+            // 未选中任何脚本或模型时隐藏只对单个条目有意义的标签（调参/日志/用量），避免点过去只看到空提示。
+            let has_item = self.selected_script().is_some() || self.selected_model().is_some();
             let tune_ok = if self.selected_model().is_some() {
                 true
             } else {
@@ -870,7 +879,9 @@ impl eframe::App for App {
                     })
                     .unwrap_or(false)
             };
-            if !tune_ok && self.tab == Tab::Tune {
+            if (!has_item && matches!(self.tab, Tab::Tune | Tab::Log | Tab::Usage))
+                || (!tune_ok && self.tab == Tab::Tune)
+            {
                 self.tab = Tab::Detail;
             }
             ui.horizontal(|ui| {
@@ -882,6 +893,9 @@ impl eframe::App for App {
                     (Tab::Library, i18n::t("模型库")),
                     (Tab::About, i18n::t("关于")),
                 ] {
+                    if !has_item && matches!(tab, Tab::Tune | Tab::Log | Tab::Usage) {
+                        continue;
+                    }
                     if tab == Tab::Tune && !tune_ok {
                         continue;
                     }

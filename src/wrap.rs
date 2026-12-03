@@ -16,26 +16,39 @@
 //! 引擎会自己退出，不会留下孤儿。
 
 use regex::Regex;
-use std::io::{BufRead, BufReader};
+use std::io::{BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // ============================ 控制台接回 ============================
 
+#[cfg(windows)]
+struct ConsoleGuard(Option<u32>);
+
+#[cfg(windows)]
+impl Drop for ConsoleGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0 {
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleOutputCP(prev);
+            }
+        }
+    }
+}
+
 /// release 版是 `windows_subsystem = "windows"`，自己不带控制台。
 /// 被 bat 调用时先用 `AttachConsole` 挂回父控制台，再把 stdio 指向 `CONOUT$`，
-/// 否则所有输出都会丢掉。必须在任何 `println!` 之前调用 —— Rust 的 stdout
-/// 句柄是懒取的，先打印就会把 NULL 句柄缓存下来。
+/// 否则所有输出都会丢掉。必须在任何输出之前调用，并在退出时通过 RAII 恢复原代码页。
 #[cfg(windows)]
-fn attach_console() {
+fn attach_console() -> ConsoleGuard {
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Console::{
-        AttachConsole, GetStdHandle, SetConsoleOutputCP, SetStdHandle, ATTACH_PARENT_PROCESS,
-        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        AttachConsole, GetConsoleOutputCP, GetStdHandle, SetConsoleOutputCP, SetStdHandle,
+        ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
 
     unsafe {
@@ -45,10 +58,13 @@ fn attach_console() {
         let cur = GetStdHandle(STD_OUTPUT_HANDLE);
         let have_out = !cur.is_null() && cur != INVALID_HANDLE_VALUE;
         if have_out {
-            return;
+            return ConsoleGuard(None);
         }
 
-        AttachConsole(ATTACH_PARENT_PROCESS);
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return ConsoleGuard(None);
+        }
+        let prev_cp = GetConsoleOutputCP();
         // 中文进度在 cmd 的默认 936 代码页里会变乱码，统一切到 UTF-8。
         SetConsoleOutputCP(65001);
 
@@ -74,6 +90,7 @@ fn attach_console() {
         if input != INVALID_HANDLE_VALUE {
             SetStdHandle(STD_INPUT_HANDLE, input);
         }
+        ConsoleGuard(if prev_cp != 0 && prev_cp != 65001 { Some(prev_cp) } else { None })
     }
 }
 
@@ -92,8 +109,13 @@ fn ts() -> String {
     "--:--:--".to_string()
 }
 
+fn write_stdout_line(s: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{}", s).is_ok()
+}
+
 fn say(msg: &str) {
-    println!("{}    {}", ts(), msg);
+    let _ = write_stdout_line(&format!("{}    {}", ts(), msg));
 }
 
 // ============================ 日志规则 ============================
@@ -214,6 +236,51 @@ impl State {
 
 /// `main()` 最开头调用：命中 `--wrap` 就接管整个进程，返回退出码；
 /// 否则返回 `None` 让 GUI 照常起来。
+#[cfg(windows)]
+struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Windows 下把子进程放进 `KILL_ON_JOB_CLOSE` 的 Job Object：包装器无论因 Ctrl+C、关窗或崩溃退出，系统都会自动回收整个子进程树。
+#[cfg(windows)]
+fn bind_kill_on_close_job(child: &std::process::Child) -> Option<JobGuard> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(JobGuard(job))
+    }
+}
+
 pub fn maybe_run() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) != Some("--wrap") {
@@ -221,12 +288,12 @@ pub fn maybe_run() -> Option<i32> {
     }
 
     #[cfg(windows)]
-    attach_console();
+    let _console_guard = attach_console();
 
     let cmd = &args[1..];
     if cmd.is_empty() {
-        println!("用法: ai-launcher.exe --wrap <要启动的命令...>");
-        println!("  例如: ai-launcher.exe --wrap \"D:\\llama\\llama-server.exe\" -m model.gguf -c 16384");
+        let _ = write_stdout_line("用法: ai-launcher.exe --wrap <要启动的命令...>");
+        let _ = write_stdout_line("  例如: ai-launcher.exe --wrap \"D:\\llama\\llama-server.exe\" -m model.gguf -c 16384");
         return Some(2);
     }
 
@@ -235,7 +302,14 @@ pub fn maybe_run() -> Option<i32> {
 
 fn run_wrapped(cmd: &[String]) -> i32 {
     let joined = cmd.join(" ").to_lowercase();
-    let poly = joined.contains("server.py") || joined.contains("--engine strata");
+    let cmd0_name = std::path::Path::new(&cmd[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let poly = joined.contains("server.py")
+        || joined.contains("--engine strata")
+        || cmd0_name.contains("strata");
 
     let title = if poly {
         "PolyStrata（strata 引擎）"
@@ -243,16 +317,33 @@ fn run_wrapped(cmd: &[String]) -> i32 {
         "llama.cpp（llama-server）"
     };
 
-    println!();
-    println!("  ========================================================");
-    println!("   速度显示已启动 —— 引擎：{}", title);
-    println!("   加载通常 10-60 秒，看到「✅ 服务就绪」再提问");
-    println!("  ========================================================");
-    println!();
+    let _ = write_stdout_line("");
+    let _ = write_stdout_line("  ========================================================");
+    let _ = write_stdout_line(&format!("   速度显示已启动 —— 引擎：{}", title));
+    let _ = write_stdout_line("   加载通常 10-60 秒，看到「✅ 服务就绪」再提问");
+    let _ = write_stdout_line("  ========================================================");
+    let _ = write_stdout_line("");
 
-    let mut command = Command::new(&cmd[0]);
+    #[cfg(windows)]
+    let mut command = {
+        let low0 = cmd[0].to_ascii_lowercase();
+        if low0.ends_with(".cmd") || low0.ends_with(".bat") {
+            let mut c = Command::new(crate::proc::sys_tool("cmd"));
+            c.arg("/c").args(cmd);
+            c
+        } else {
+            let mut c = Command::new(&cmd[0]);
+            c.args(&cmd[1..]);
+            c
+        }
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut c = Command::new(&cmd[0]);
+        c.args(&cmd[1..]);
+        c
+    };
     command
-        .args(&cmd[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -270,6 +361,8 @@ fn run_wrapped(cmd: &[String]) -> i32 {
             return 1;
         }
     };
+    #[cfg(windows)]
+    let _job_guard = bind_kill_on_close_job(&child);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -329,30 +422,62 @@ fn run_wrapped(cmd: &[String]) -> i32 {
     }
 
     let code = match child.wait() {
-        Ok(st) => st.code().unwrap_or(0),
-        Err(_) => 0,
+        Ok(st) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                st.code().unwrap_or_else(|| {
+                    st.signal()
+                        .map(|s| 128 + s)
+                        .unwrap_or(if st.success() { 0 } else { 1 })
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                st.code().unwrap_or(if st.success() { 0 } else { 1 })
+            }
+        }
+        Err(_) => 1,
     };
     say(&format!("ℹ 引擎已退出（退出码 {}）", code));
     code
 }
 
 fn pump<R: std::io::Read>(mut reader: BufReader<R>, state: Arc<Mutex<State>>, poly: bool) {
-    let r = rules();
+    const MAX_LINE_BYTES: usize = 64 * 1024;
+    let mut buf = [0u8; 4096];
     let mut raw = Vec::with_capacity(512);
 
     loop {
-        raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
+        let n = match reader.read(&mut buf) {
             Ok(0) => break,
-            Ok(_) => {}
+            Ok(n) => n,
             Err(_) => break,
+        };
+        for &b in &buf[..n] {
+            if b == b'\n' || b == b'\r' {
+                if !raw.is_empty() {
+                    process_line(&raw, &state, poly);
+                    raw.clear();
+                }
+            } else if raw.len() < MAX_LINE_BYTES {
+                raw.push(b);
+            }
         }
-        // 使用 from_utf8_lossy 防止 Windows GBK 报错或任意非法字节触发 InvalidData 提前断开管道
-        let line_cow = String::from_utf8_lossy(&raw);
-        let line = line_cow.trim_end_matches(['\r', '\n']);
-        if line.is_empty() {
-            continue;
-        }
+    }
+    if !raw.is_empty() {
+        process_line(&raw, &state, poly);
+    }
+}
+
+fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
+    let r = rules();
+    // 使用 from_utf8_lossy 防止 Windows GBK 报错或任意非法字节触发 InvalidData 提前断开管道
+    let line_cow = String::from_utf8_lossy(raw);
+    let line = line_cow.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return;
+    }
         state.lock().unwrap_or_else(|e| e.into_inner()).last_line = Instant::now();
 
         if poly {
@@ -468,7 +593,7 @@ fn pump<R: std::io::Read>(mut reader: BufReader<R>, state: Arc<Mutex<State>>, po
                 say(&format!("❌ {}", line.trim()));
                 continue;
             }
-            println!("        {}", clip(line, 160));
+            let _ = write_stdout_line(&format!("        {}", clip(line, 160)));
             continue;
         }
 
@@ -598,7 +723,7 @@ fn pump<R: std::io::Read>(mut reader: BufReader<R>, state: Arc<Mutex<State>>, po
             continue;
         }
 
-        println!("        {}", clip(line, 160));
+        let _ = write_stdout_line(&format!("        {}", clip(line, 160)));
     }
 }
 
