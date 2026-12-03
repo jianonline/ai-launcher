@@ -5,6 +5,26 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.91] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **加固 `run_strata_cli()` 的系统工具路径与超时保护**：`src/script/mod.rs` 改用大小写不敏感判断 `.cmd`/`.bat`、统一走 `crate::proc::sys_tool("cmd")`，并复用 `system::run_cmd_timeout()` 增加 30 秒超时与进程树清理，防止子进程挂死。
+
+#### 改进 (Changed)
+- **消除冷启动首帧状态卡短暂空白**：为 `SystemStatus::default()` 提供 `"-"` 默认占位符，后台探测返回前的首帧视觉过渡更平滑。
+
+### English
+
+#### Fixed
+- **Hardened `run_strata_cli()` with `sys_tool("cmd")` & timeout protection**: Switched `.cmd`/`.bat` detection in `src/script/mod.rs` to case-insensitive matching via `crate::proc::sys_tool("cmd")` and enforced a 30s timeout with process-tree cleanup via `system::run_cmd_timeout()`.
+
+#### Changed
+- **Smoothed cold-start first-frame status cards**: Initialized `SystemStatus::default()` with `"-"` placeholders so top-bar and status cards do not flash empty before background probes return.
+
+---
+
 ## [v1.0.90] - 2026-12-03
 
 ### 简体中文

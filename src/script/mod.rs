@@ -1257,30 +1257,20 @@ pub fn run_strata_cli(bin: &str, args: &[&str]) -> String {
     if bin.is_empty() {
         return String::new();
     }
-    let mut cmd = if bin.ends_with(".cmd") || bin.ends_with(".bat") {
-        let mut c = crate::proc::hidden("cmd");
+    let low = bin.to_ascii_lowercase();
+    let mut cmd = if low.ends_with(".cmd") || low.ends_with(".bat") {
+        let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
         c.arg("/c").arg(bin);
         c
     } else {
         crate::proc::hidden(bin)
     };
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    match cmd.output() {
-        Ok(o) => {
-            let mut t = String::from_utf8_lossy(&o.stdout).to_string();
-            let e = String::from_utf8_lossy(&o.stderr);
-            if !e.trim().is_empty() {
-                if !t.trim().is_empty() {
-                    t.push('\n');
-                }
-                t.push_str(&e);
-            }
-            t
-        }
-        Err(e) => format!("执行失败：{}", e),
-    }
+    cmd.args(args);
+    let (_ok, out) = crate::system::run_cmd_timeout(
+        cmd,
+        std::time::Duration::from_secs(30),
+        true,
+    );
+    out
 }
 

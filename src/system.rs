@@ -2,11 +2,21 @@
 //! 跨平台：Linux 读 sysfs（AMD ROCm），Windows 读 nvidia-smi。
 
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SystemStatus {
     pub vram: String,
     pub temp: String,
     pub util: String,
+}
+
+impl Default for SystemStatus {
+    fn default() -> Self {
+        Self {
+            vram: "-".to_string(),
+            temp: "-".to_string(),
+            util: "-".to_string(),
+        }
+    }
 }
 
 impl SystemStatus {
@@ -77,7 +87,7 @@ fn kill_timed_out_child(child: &mut std::process::Child) {
 
 /// 执行自定义 `Command` 并施加超时与 16 MiB 输出上限；返回 `(退出码为 0, 输出文本)`。
 /// 超时时终止进程树并**不再 `join` 读线程**，避免存活孙进程继承管道句柄导致调用线程永久卡死。
-fn run_cmd_timeout(
+pub(crate) fn run_cmd_timeout(
     cmd: std::process::Command,
     timeout: std::time::Duration,
     capture_stderr: bool,
