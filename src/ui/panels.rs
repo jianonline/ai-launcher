@@ -96,13 +96,11 @@ impl eframe::App for App {
         for res in ui_results {
             match res {
                 BgUiResult::Toast { msg, err } => {
-                    self.message = msg;
-                    self.message_err = err;
+                    self.set_msg(msg, err);
                 }
                 BgUiResult::CopyText { text, msg } => {
                     ctx.copy_text(text);
-                    self.message = msg;
-                    self.message_err = false;
+                    self.set_msg(msg, false);
                 }
                 BgUiResult::LanIps(ips) => {
                     self.lan_ips = ips;
@@ -215,16 +213,15 @@ impl eframe::App for App {
                             match self.config.save() {
                                 Ok(_) => {
                                     self.sync_path_env_files();
-                                    self.message = if slot == 5 {
-                                        i18n::t("llama.cpp 路径已保存").to_string()
+                                    let msg = if slot == 5 {
+                                        i18n::t("llama.cpp 路径已保存")
                                     } else {
-                                        i18n::t("路径已保存").to_string()
+                                        i18n::t("路径已保存")
                                     };
-                                    self.message_err = false;
+                                    self.set_msg(msg, false);
                                 }
                                 Err(e) => {
-                                    self.message = crate::tf!("保存配置失败：{}", e);
-                                    self.message_err = true;
+                                    self.set_msg(crate::tf!("保存配置失败：{}", e), true);
                                 }
                             }
                         }
@@ -234,12 +231,10 @@ impl eframe::App for App {
                             match self.config.save() {
                                 Ok(_) => {
                                     self.sync_path_env_files();
-                                    self.message = i18n::t("路径已保存").to_string();
-                                    self.message_err = false;
+                                    self.set_msg(i18n::t("路径已保存"), false);
                                 }
                                 Err(e) => {
-                                    self.message = crate::tf!("保存配置失败：{}", e);
-                                    self.message_err = true;
+                                    self.set_msg(crate::tf!("保存配置失败：{}", e), true);
                                 }
                             }
                         }
@@ -247,12 +242,10 @@ impl eframe::App for App {
                             self.config.comfy_path = raw;
                             self.comfy_ver = None;
                             if let Err(e) = self.config.save() {
-                                self.message = crate::tf!("保存配置失败：{}", e);
-                                self.message_err = true;
+                                self.set_msg(crate::tf!("保存配置失败：{}", e), true);
                             } else {
                                 self.sync_path_env_files();
-                                self.message = i18n::t("路径已保存").to_string();
-                                self.message_err = false;
+                                self.set_msg(i18n::t("路径已保存"), false);
                                 match script::ensure_comfy_script(&self.config.comfy_path, &self.scripts) {
                                     Ok(Some(p)) => {
                                         let name = p
@@ -260,13 +253,12 @@ impl eframe::App for App {
                                             .and_then(|n| n.to_str())
                                             .unwrap_or("")
                                             .to_string();
-                                        self.message = crate::tf!("路径已保存，并自动生成启动项：{}", name);
+                                        self.set_msg(crate::tf!("路径已保存，并自动生成启动项：{}", name), false);
                                         self.refresh();
                                     }
                                     Ok(None) => {}
                                     Err(e) => {
-                                        self.message = crate::tf!("自动生成 ComfyUI 启动项失败：{}", e);
-                                        self.message_err = true;
+                                        self.set_msg(crate::tf!("自动生成 ComfyUI 启动项失败：{}", e), true);
                                     }
                                 }
                             }
@@ -281,12 +273,10 @@ impl eframe::App for App {
                                         &self.config.comfy_path,
                                         &self.config.output_path,
                                     );
-                                    self.message = crate::tf!("出图目录已保存：{}", now);
-                                    self.message_err = false;
+                                    self.set_msg(crate::tf!("出图目录已保存：{}", now), false);
                                 }
                                 Err(e) => {
-                                    self.message = crate::tf!("保存失败：{}", e);
-                                    self.message_err = true;
+                                    self.set_msg(crate::tf!("保存失败：{}", e), true);
                                 }
                             }
                         }
@@ -301,16 +291,14 @@ impl eframe::App for App {
                             if let Ok(mut g) = self.strata_archs_cache.lock() {
                                 *g = None;
                             }
-                            system::invalidate_strata_archs_cache();
+                            system::set_strata_hint(&self.config.strata_path);
                             match self.config.save() {
                                 Ok(_) => {
                                     self.sync_path_env_files();
-                                    self.message = i18n::t("Strata 路径已保存").to_string();
-                                    self.message_err = false;
+                                    self.set_msg(i18n::t("Strata 路径已保存"), false);
                                 }
                                 Err(e) => {
-                                    self.message = crate::tf!("保存配置失败：{}", e);
-                                    self.message_err = true;
+                                    self.set_msg(crate::tf!("保存配置失败：{}", e), true);
                                 }
                             }
                         }
@@ -398,7 +386,7 @@ impl eframe::App for App {
                 self.engine_applied = true;
                 if job.kind == "llama" {
                     self.config.llama_path = job.new_path.clone();
-                    self.message = crate::tf!("llama.cpp 已更新到 {}", job.version);
+                    self.set_msg(crate::tf!("llama.cpp 已更新到 {}", job.version), false);
                 } else if job.kind == "strata" {
                     self.config.strata_path = job.new_path.clone();
                     if let Ok(mut g) = self.strata_slot.lock() {
@@ -410,8 +398,8 @@ impl eframe::App for App {
                     if let Ok(mut g) = self.strata_archs_cache.lock() {
                         *g = None;
                     }
-                    system::invalidate_strata_archs_cache();
-                    self.message = crate::tf!("Strata 已就绪：{}", job.version);
+                    system::set_strata_hint(&self.config.strata_path);
+                    self.set_msg(crate::tf!("Strata 已就绪：{}", job.version), false);
                 }
                 let _ = self.save_config();
                 self.sync_path_env_files();
@@ -1127,8 +1115,7 @@ impl eframe::App for App {
                         if !fixed.trim().is_empty() {
                             let k = fixed.trim().to_string();
                             ui.ctx().copy_text(k.clone());
-                            self.message = crate::tf!("已复制 API Token：{}", k);
-                            self.message_err = false;
+                            self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
                         } else {
                             let s_clone = s.clone();
                             if self.spawn_bg_ui(ui.ctx(), move || match script::strata_api_key(&s_clone) {
@@ -1141,8 +1128,7 @@ impl eframe::App for App {
                                     err: true,
                                 },
                             }) {
-                                self.message = i18n::t("正在读取 API Token…").to_string();
-                                self.message_err = false;
+                                self.set_msg(i18n::t("正在读取 API Token…"), false);
                             }
                         }
                     }
@@ -1190,8 +1176,7 @@ impl eframe::App for App {
                                 let busy = self.switch_busy.clone();
                                 let slot = self.switch_result.clone();
                                 let ctx2 = ctx.clone();
-                                self.message = crate::tf!("正在停止 {} 号…", s.num);
-                                self.message_err = false;
+                                self.set_msg(crate::tf!("正在停止 {} 号…", s.num), false);
                                 std::thread::spawn(move || {
                                     let _guard = proc::BusyGuard::new(busy);
                                     let msg = script::stop_script(&s2);
@@ -1227,8 +1212,7 @@ impl eframe::App for App {
                             let busy = self.switch_busy.clone();
                             let slot = self.switch_result.clone();
                             let ctx2 = ctx.clone();
-                            self.message = crate::tf!("正在启动 {} 号…", s.num);
-                            self.message_err = false;
+                            self.set_msg(crate::tf!("正在启动 {} 号…", s.num), false);
                             std::thread::spawn(move || {
                                 let _guard = proc::BusyGuard::new(busy);
                                 let res = script::start_script(
@@ -1426,13 +1410,14 @@ impl eframe::App for App {
                             if let Some(args) = self.comfy_tab(ui, &s) {
                                 match script::set_meta(&s.path, "@comfy_args", &args) {
                                     Ok(_) => {
-                                        self.message = if args.trim().is_empty() {
+                                        let msg = if args.trim().is_empty() {
                                             i18n::t("已清空 ComfyUI 参数").to_string()
                                         } else {
                                             crate::tf!("已保存 ComfyUI 参数：{}", args)
-                                        }
+                                        };
+                                        self.set_msg(msg, false);
                                     }
-                                    Err(e) => self.message = crate::tf!("保存失败：{}", e),
+                                    Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                                 }
                             }
                         }
@@ -1544,8 +1529,7 @@ impl eframe::App for App {
                                     },
                                 }
                             }) {
-                                self.message = i18n::t("正在读取 API Token…").to_string();
-                                self.message_err = false;
+                                self.set_msg(i18n::t("正在读取 API Token…"), false);
                             }
                         }
                     }
@@ -1933,8 +1917,7 @@ impl eframe::App for App {
                         .switch_busy
                         .swap(true, std::sync::atomic::Ordering::SeqCst)
                     {
-                        self.message = i18n::t("正在切换模型，请稍候…").to_string();
-                        self.message_err = false;
+                        self.set_msg(i18n::t("正在切换模型，请稍候…"), false);
                     } else {
                         let target = self.scripts[idx].clone();
                         let tpath = target.path.clone();
@@ -1946,8 +1929,7 @@ impl eframe::App for App {
                         let busy = self.switch_busy.clone();
                         let slot = self.switch_result.clone();
                         let ctx2 = ctx.clone();
-                        self.message = crate::tf!("正在切换到 {}…", target.name);
-                        self.message_err = false;
+                        self.set_msg(crate::tf!("正在切换到 {}…", target.name), false);
                         std::thread::spawn(move || {
                             let _guard = proc::BusyGuard::new(busy);
                             // 先把其它正在跑或加载中的脚本与直启模型全部收掉（真正释放显存/端口）
@@ -1995,7 +1977,7 @@ impl eframe::App for App {
                 if self.launch_log.len() > 200 {
                     self.launch_log.drain(..50);
                 }
-                self.message = msg;
+                self.set_msg(msg, false);
             }
         });
 
@@ -2013,9 +1995,10 @@ impl eframe::App for App {
                 let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 self.add_models_from_paths(ctx, models, &llama_dir);
             } else {
-                self.message =
-                    i18n::t("仅支持拖入 .gguf 或 .strata 模型文件（或包含它们的文件夹）").to_string();
-                self.message_err = true;
+                self.set_msg(
+                    i18n::t("仅支持拖入 .gguf 或 .strata 模型文件（或包含它们的文件夹）"),
+                    true,
+                );
             }
         }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {

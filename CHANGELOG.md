@@ -5,6 +5,34 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.88] - 2026-12-03
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 Strata 动态架构缓存卡死与自定义路径未联动**：
+  - `src/system.rs` 新增 `probe_strata_supported_archs_sync()` 与进程内 `set_strata_hint()` 路径提示，使 `strata_components_dir()` 在默认目录之外也能识别用户在设置页配置的自定义 `strata_path`（启动、修改或清空 Strata 路径以及 Strata 自动安装完成后同步更新并失效缓存）。
+  - `src/main.rs` 后台探测线程 `strata_archs_cached()` 改为直接调用 `probe_strata_supported_archs_sync()`，避免在异步缓存尚未完成填充前把空结果对应的基础列表（`["qwen4exp", "qwen35moe"]`）永久缓存，从而导致已安装 `inkling2` 等额外 shape 组件时界面误路由到 `llama.cpp`。
+- **统一收口残留的状态提示赋值**：将 `src/ui/panels.rs`（27 处）与 `src/ui/settings.rs`（2 处）中直接修改 `self.message` 的逻辑全部迁移至 `self.set_msg(..., err)`，消除成功/失败提示颜色偶发残留问题。
+- **统一 Windows `cmd` 系统工具绝对路径**：将 `src/system.rs` 与 `src/ui/tune.rs` 中裸调用 `"cmd"` 改为 `crate::proc::sys_tool("cmd")`，提升精简 `PATH` 环境下的稳定性。
+
+#### 改进 (Changed)
+- **设置页 Strata 可执行文件探测后台化**：`src/ui/settings.rs` 中 `strata_engine_exe_cached()` 改为后台线程异步刷新（5 秒 TTL + `StaticBusyGuard` 防重入），消除设置页在缓存过期帧上于 UI 线程同步 `read_dir` 扫盘的微卡顿。
+
+### English
+
+#### Fixed
+- **Fixed Strata dynamic architecture cache pinning & custom path propagation**:
+  - Added `probe_strata_supported_archs_sync()` and an in-process `set_strata_hint()` in `src/system.rs` so `strata_components_dir()` honors the user's configured `config.strata_path` (updated and cache-invalidated on startup, path change/clear, and Strata auto-install completion).
+  - Updated `strata_archs_cached()` in `src/main.rs` to call `probe_strata_supported_archs_sync()` on its background thread instead of reading the async cache prematurely and pinning the baseline list (`["qwen4exp", "qwen35moe"]`), ensuring installed shape components such as `inkling2` route dynamically to Strata.
+- **Migrated all remaining raw toast assignments**: Converted the last 29 raw `self.message = ...` writes (`src/ui/panels.rs` and `src/ui/settings.rs`) to `self.set_msg(..., err)` so stale error colors never leak across toasts.
+- **Unified Windows `cmd` resolution via `sys_tool`**: Replaced remaining bare `"cmd"` invocations in `src/system.rs` and `src/ui/tune.rs` with `crate::proc::sys_tool("cmd")`.
+
+#### Changed
+- **Backgrounded Strata executable lookup in Settings**: Converted `strata_engine_exe_cached()` in `src/ui/settings.rs` to an async background refresh (5s TTL with `StaticBusyGuard`), eliminating synchronous `read_dir` scans on the UI thread when the cache expires.
+
+---
+
 ## [v1.0.87] - 2026-12-03
 
 ### 简体中文

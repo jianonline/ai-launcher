@@ -1378,7 +1378,7 @@ impl App {
                         let _guard = proc::BusyGuard::new(busy_flag);
                         let started = std::time::Instant::now();
                         let mut cmd = if bin2.ends_with(".cmd") || bin2.ends_with(".bat") {
-                            let mut c = crate::proc::hidden("cmd");
+                            let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
                             c.arg("/c").arg(&bin2);
                             c
                         } else {

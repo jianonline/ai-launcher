@@ -911,7 +911,7 @@ impl App {
             if let Ok(mut g) = self.strata_archs_cache.lock() {
                 *g = None;
             }
-            system::invalidate_strata_archs_cache();
+            system::set_strata_hint("");
             let saved = self.save_config();
             self.sync_path_env_files();
             if saved {
@@ -992,7 +992,7 @@ impl App {
         ui.add_space(8.0);
 
         let cur_strata = self.config.strata_path.clone();
-        let detected_strata_exe = strata_engine_exe_cached();
+        let detected_strata_exe = strata_engine_exe_cached(ui.ctx());
         // 两套检测要对齐：既认 strata.cmd / components/engine/*/strata(.exe)，也认 probe 到的 strata_info.bin（覆盖 Linux/PATH）
         let strata_ok = engine::has_strata_cmd(&cur_strata)
             || detected_strata_exe.is_some()
@@ -1217,8 +1217,7 @@ impl App {
                     let err = msg.contains("失败") || msg.contains("failed");
                     BgUiResult::Toast { msg, err }
                 }) {
-                    self.message = i18n::t("正在放行防火墙…").to_string();
-                    self.message_err = false;
+                    self.set_msg(i18n::t("正在放行防火墙…"), false);
                 }
             }
             if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("刷新 IP")).small()).clicked() {
@@ -1384,8 +1383,7 @@ impl App {
                                 txt.push_str(&format!("{}：{}\n", it.label, it.value));
                             }
                             ui.ctx().copy_text(txt);
-                            self.message = i18n::t("环境报告已复制到剪贴板").to_string();
-                            self.message_err = false;
+                            self.set_msg(i18n::t("环境报告已复制到剪贴板"), false);
                         }
                     }
                 });
@@ -1441,23 +1439,35 @@ impl App {
 
 }
 
-/// 缓存 Strata 引擎可执行文件探测结果（5 秒 TTL），避免设置页每帧同步 read_dir。
-fn strata_engine_exe_cached() -> Option<String> {
+/// 缓存 Strata 引擎可执行文件探测结果（5 秒 TTL，后台异步刷新），避免设置页 UI 线程同步 read_dir。
+fn strata_engine_exe_cached(ctx: &egui::Context) -> Option<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     static CACHE: OnceLock<Mutex<(Option<Instant>, Option<String>)>> = OnceLock::new();
+    static PROBING: AtomicBool = AtomicBool::new(false);
     let cell = CACHE.get_or_init(|| Mutex::new((None, None)));
     let now = Instant::now();
+    let mut cached: Option<String> = None;
+    let mut stale = true;
     if let Ok(g) = cell.lock() {
+        cached = g.1.clone();
         if let Some(t) = g.0 {
             if now.duration_since(t) < Duration::from_secs(5) {
-                return g.1.clone();
+                stale = false;
             }
         }
     }
-    let val = crate::system::strata_engine_exe().map(|p| p.display().to_string());
-    if let Ok(mut g) = cell.lock() {
-        *g = (Some(now), val.clone());
+    if stale && !PROBING.swap(true, Ordering::SeqCst) {
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let _guard = crate::proc::StaticBusyGuard::new(&PROBING);
+            let val = crate::system::strata_engine_exe().map(|p| p.display().to_string());
+            if let Ok(mut g) = cell.lock() {
+                *g = (Some(Instant::now()), val);
+            }
+            ctx2.request_repaint();
+        });
     }
-    val
+    cached
 }

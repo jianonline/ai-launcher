@@ -33,7 +33,7 @@ fn run_strata_cmd(bin: &str, args: &[&str]) -> String {
         if low.ends_with(".cmd") || low.ends_with(".bat") {
             let mut v: Vec<&str> = vec!["/c", bin];
             v.extend_from_slice(args);
-            return run_stdout("cmd", &v);
+            return run_stdout(&crate::proc::sys_tool("cmd"), &v);
         }
     }
     run_stdout(bin, args)
@@ -878,9 +878,30 @@ fn version_from_dir(name: &str) -> String {
     name.split(['-', '_']).next().unwrap_or(name).to_string()
 }
 
+fn strata_hint_cell() -> &'static std::sync::RwLock<Option<String>> {
+    static HINT: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+        std::sync::OnceLock::new();
+    HINT.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// 更新进程内 Strata 安装目录提示（同步清空架构探测缓存，使自定义路径立即生效）。
+pub fn set_strata_hint(path: &str) {
+    let trimmed = path.trim();
+    let next = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+    if let Ok(mut g) = strata_hint_cell().write() {
+        *g = next;
+    }
+    invalidate_strata_archs_cache();
+}
+
 /// Strata 组件目录：`hint/components` 或 `%LOCALAPPDATA%\Strata\components` / `~/.local/share/strata/components`。
 fn strata_components_dir() -> Option<std::path::PathBuf> {
-    strata_components_dir_with_hint(None)
+    let hint = strata_hint_cell().read().ok().and_then(|g| g.clone());
+    strata_components_dir_with_hint(hint.as_deref())
 }
 
 pub(crate) fn strata_components_dir_with_hint(hint: Option<&str>) -> Option<std::path::PathBuf> {
@@ -1057,6 +1078,15 @@ pub fn invalidate_strata_archs_cache() {
     }
 }
 
+/// 同步探测 Strata 支持的架构清单并写入进程缓存（供后台线程直接调用，避免先缓存基线值）。
+pub fn probe_strata_supported_archs_sync() -> Vec<String> {
+    let v = compute_strata_supported_archs();
+    if let Ok(mut g) = strata_archs_cell().write() {
+        *g = Some(v.clone());
+    }
+    v
+}
+
 pub fn strata_supported_archs() -> Vec<String> {
     // 结果进程内缓存且首次探测放后台，避免 UI 主线程首帧同步 spawn `strata --families`。
     static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1069,10 +1099,7 @@ pub fn strata_supported_archs() -> Vec<String> {
     if !PROBING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         std::thread::spawn(move || {
             let _guard = crate::proc::StaticBusyGuard::new(&PROBING);
-            let v = compute_strata_supported_archs();
-            if let Ok(mut g) = cell.write() {
-                *g = Some(v);
-            }
+            let _ = probe_strata_supported_archs_sync();
         });
     }
     vec!["qwen4exp".to_string(), "qwen35moe".to_string()]

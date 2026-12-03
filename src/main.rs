@@ -361,6 +361,7 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, cfg0: Config) -> Self {
         // 代理要在任何下载发生之前进环境变量（引擎更新脚本读它）
         engine::set_proxy(&cfg0.proxy);
+        system::set_strata_hint(&cfg0.strata_path);
         i18n::set(match i18n::Lang::from_code(&cfg0.lang) {
             Some(l) => l,
             None => i18n::detect(),
@@ -642,7 +643,7 @@ impl App {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let _guard = proc::BusyGuard::new(busy);
-                let archs = system::strata_supported_archs();
+                let archs = system::probe_strata_supported_archs_sync();
                 if let Ok(mut g) = cell.lock() {
                     *g = Some(archs);
                 }
