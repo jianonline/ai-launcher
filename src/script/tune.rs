@@ -64,36 +64,85 @@ impl TuneParams {
     }
 }
 
-/// 把调参结果写回脚本（只改 llama.cpp 组，用正则替换 ARGS 里的参数值）。
+fn is_script_comment(line: &str) -> bool {
+    let t = line.trim_start();
+    let low = t.to_ascii_lowercase();
+    t.starts_with('#')
+        || t.starts_with("::")
+        || low == "rem"
+        || low.starts_with("rem ")
+        || low.starts_with("rem\t")
+}
+
+/// 在非注释行上替换指定参数及其取值（兼容别名、前导边界与 `$` 字面量 `NoExpand`）。
+fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (String, bool) {
+    use regex::{NoExpand, Regex};
+    let v = val.trim();
+    if v.is_empty() {
+        return (content.to_string(), false);
+    }
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        if replaced || is_script_comment(line) {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let mut cur = line.to_string();
+        for flag in aliases {
+            let pat = format!(r"(^|[\s(])({})\s+\S+", regex::escape(flag));
+            if let Ok(re) = Regex::new(&pat) {
+                if let Some(m) = re.captures(&cur) {
+                    let lead = m.get(1).map(|x| x.as_str()).unwrap_or("");
+                    let matched_flag = m.get(2).map(|x| x.as_str()).unwrap_or(flag);
+                    let rep = format!("{}{} {}", lead, matched_flag, v);
+                    cur = re.replace(&cur, NoExpand(&rep)).to_string();
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        out_lines.push(cur);
+    }
+    let mut out = out_lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    (out, replaced)
+}
+
+/// 把调参结果写回脚本（只改 llama.cpp 组，跳过注释行并支持短/长别名）。
 /// 返回新的脚本内容。
 pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     use regex::Regex;
     let mut out = content.to_string();
 
-    // (参数名, 新值)；新值非空才替换
-    let flag_value: Vec<(&str, &str)> = vec![
-        ("--ctx-size", &p.ctx),
-        ("-ctk", &p.kv),
-        ("-ctv", &p.kv),
-        ("-fa", &p.fa),
-        ("-ngl", &p.ngl),
-        ("-t", &p.threads),
-        ("-b", &p.batch),
-        ("-np", &p.parallel),
-        ("--reasoning", &p.think),
+    let specs: &[(&[&str], &str)] = &[
+        (&["--ctx-size", "-c"], &p.ctx),
+        (&["-ctk", "--cache-type-k"], &p.kv),
+        (&["-ctv", "--cache-type-v"], &p.kv),
+        (&["-fa", "--flash-attn"], &p.fa),
+        (&["-ngl", "--gpu-layers"], &p.ngl),
+        (&["-t", "--threads"], &p.threads),
+        (&["-b", "--batch-size"], &p.batch),
+        (&["-np", "--parallel"], &p.parallel),
+        (&["--reasoning", "-rea"], &p.think),
     ];
 
-    for (flag, val) in flag_value {
-        if val.trim().is_empty() {
-            continue;
-        }
-        let re = Regex::new(&format!(r"{}\s+\S+", regex::escape(flag))).unwrap();
-        out = re.replace(&out, format!("{} {}", flag, val.trim())).to_string();
+    for (aliases, val) in specs {
+        let (next, _) = replace_flag_non_comment(&out, aliases, val);
+        out = next;
     }
 
     // vision 开关：off 时摘掉 --mmproj 行
     if p.vision == "off" {
-        let re = Regex::new(r#"(?m)^\s*--mmproj\s+\S+.*\n"#).unwrap();
+        static RE_MMPROJ: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let re = RE_MMPROJ.get_or_init(|| {
+            Regex::new(r#"(?m)^\s*--mmproj\s+\S+.*\r?\n?"#).expect("valid mmproj regex")
+        });
         out = re.replace_all(&out, "").to_string();
     }
 
@@ -113,6 +162,9 @@ impl StrataTuneParams {
     pub fn from_content(content: &str) -> Self {
         let get = |flag: &str| -> String {
             for line in content.lines() {
+                if is_script_comment(line) {
+                    continue;
+                }
                 let l = line.trim();
                 if let Some(idx) = l.find(&format!("{} ", flag)) {
                     let rest = &l[idx + flag.len()..];
@@ -134,10 +186,12 @@ impl StrataTuneParams {
     }
 }
 
-/// 把 Strata 调参写回脚本：已有参数就替换值，没有就插在 `launch` 后面。
+/// 把 Strata 调参写回脚本：跳过注释行，已有参数就替换值，没有就插在非注释行的 `launch` 后面。
 pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
-    use regex::Regex;
     let mut out = content.to_string();
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
     for (flag, val) in [
         ("--context", &p.context),
         ("--parallel", &p.parallel),
@@ -148,12 +202,29 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         if v.is_empty() {
             continue;
         }
-        let re = Regex::new(&format!(r"{}\s+\S+", regex::escape(flag))).unwrap();
-        if re.is_match(&out) {
-            out = re.replace(&out, format!("{} {}", flag, v)).to_string();
-        } else if let Some(pos) = out.find(" launch ") {
-            let ins = format!(" launch {} {}", flag, v);
-            out.replace_range(pos..pos + " launch".len(), &ins);
+        let (next, hit) = replace_flag_non_comment(&out, &[flag], v);
+        if hit {
+            out = next;
+        } else {
+            let mut inserted = false;
+            let mut lines: Vec<String> = Vec::new();
+            for line in out.lines() {
+                if !inserted && !is_script_comment(line) {
+                    if let Some(pos) = line.find(" launch ") {
+                        let mut l = line.to_string();
+                        let ins = format!(" launch {} {}", flag, v);
+                        l.replace_range(pos..pos + " launch".len(), &ins);
+                        lines.push(l);
+                        inserted = true;
+                        continue;
+                    }
+                }
+                lines.push(line.to_string());
+            }
+            out = lines.join(nl);
+            if trailing_nl {
+                out.push_str(nl);
+            }
         }
     }
     out
@@ -643,14 +714,19 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
             .arg("--no-warmup");
         #[cfg(not(target_os = "windows"))]
         cmd.env("HSA_OVERRIDE_GFX_VERSION", "10.3.0");
-        let out = cmd.output().ok()?;
-        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-        let tps = parse_bench_tg(&stdout);
-        if tps > best_tps {
-            best_tps = tps;
-            best_ngl = ngl;
-            best_fa = fa.to_string();
+        if let Ok(out) = cmd.output() {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let tps = parse_bench_tg(&stdout);
+            if tps > best_tps {
+                best_tps = tps;
+                best_ngl = ngl;
+                best_fa = fa.to_string();
+            }
         }
+    }
+
+    if best_tps <= 0.0 {
+        return None;
     }
 
     // ctx 按 gguf 头 + 当前显存余量估；读不出头就留空（= 用 llama.cpp 默认）

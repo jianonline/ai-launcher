@@ -190,8 +190,12 @@ fn read_vram() -> String {
 fn read_temp() -> String {
     let mut max_t: Option<f64> = None;
     for card in 0..8 {
-        for hwmon in 0..8 {
-            let p = format!("/sys/class/drm/card{}/device/hwmon/hwmon{}/temp1_input", card, hwmon);
+        let dir = format!("/sys/class/drm/card{}/device/hwmon", card);
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path().join("temp1_input");
             if let Ok(v) = std::fs::read_to_string(&p) {
                 if let Ok(t) = v.trim().parse::<f64>() {
                     let c = t / 1000.0;
@@ -334,8 +338,21 @@ pub fn all_processes() -> String {
     if !ps.trim().is_empty() {
         return ps;
     }
-    // 兜底：PowerShell 不可用时至少给进程名（命令行指纹会失效，但列表不至于全空）
-    run_stdout("tasklist", &["/FO", "CSV"])
+    // 兜底：PowerShell 不可用时用 tasklist CSV 转为统一的 `PID|Name|` 格式供 process.rs 解析
+    let csv = run_stdout("tasklist", &["/FO", "CSV", "/NH"]);
+    let mut out = String::new();
+    for line in csv.lines() {
+        let mut cols = line.split("\",\"");
+        let name = cols.next().unwrap_or("").trim().trim_matches('"');
+        let pid = cols.next().unwrap_or("").trim().trim_matches('"');
+        if !name.is_empty() && !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+            out.push_str(pid);
+            out.push('|');
+            out.push_str(name);
+            out.push_str("|\n");
+        }
+    }
+    out
 }
 
 // ============ Strata 引擎探测（跨平台） ============
@@ -352,12 +369,6 @@ pub struct StrataInfo {
 }
 
 impl StrataInfo {
-    /// 探测 Strata 引擎的安装位置和版本号。
-    /// 优先用 `strata --version` 拿版本，找不到命令则尝试常见安装目录。
-    pub fn probe() -> Self {
-        Self::probe_with_hint(None)
-    }
-
     /// 带目录提示的探测：设置页填了 strata 目录时优先用那里的可执行文件。
     pub fn probe_with_hint(hint: Option<&str>) -> Self {
         // 1. 找 strata 命令（显式目录 → 注册表 → 常见安装位置 → PATH）
@@ -465,11 +476,14 @@ fn find_strata_bin(hint: Option<&str>) -> Option<String> {
                 }
             }
         }
-        // 版本号子目录：engine-0.1.69 / 0.1.69 之类
+        // 版本号子目录：engine-0.1.69 / 0.1.100 之类，按数值版本号降序
         if let Ok(rd) = std::fs::read_dir(dir) {
             let mut subs: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-            subs.sort();
-            subs.reverse(); // 版本号大的排前面
+            subs.sort_by(|a, b| {
+                let ka = version_sort_key(&a.file_name().unwrap_or_default().to_string_lossy());
+                let kb = version_sort_key(&b.file_name().unwrap_or_default().to_string_lossy());
+                kb.cmp(&ka).then_with(|| b.cmp(a))
+            });
             for sub in subs {
                 if !sub.is_dir() {
                     continue;
@@ -931,23 +945,42 @@ pub fn strata_supported_archs() -> Vec<String> {
     CACHE.get_or_init(compute_strata_supported_archs).clone()
 }
 
+/// 把形如 `"0.1.100-windows-..."` 或 `"engine-0.1.70"` 的版本字符串拆成数值元组，避免 `"0.1.99" > "0.1.100"` 字典序错判。
+fn version_sort_key(name: &str) -> Vec<u64> {
+    let start = name.find(|c: char| c.is_ascii_digit()).unwrap_or(name.len());
+    let ver_part = name[start..]
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()
+        .unwrap_or("");
+    ver_part
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
 /// 真正干活的版本：主引擎 `--families` ∪ shapes 目录名。
-/// 从 `components/engine/<ver>/strata.exe` 里挑最新的一版主引擎。
+/// 从 `components/engine/<ver>/strata(.exe)` 里挑最新的一版主引擎。
 /// 只用来问 `--families`，不加载模型，所以挑哪版都行，取最新最稳。
 pub fn strata_engine_exe() -> Option<std::path::PathBuf> {
     let engines = strata_components_dir()?.join("engine");
-    let mut best: Option<(String, std::path::PathBuf)> = None;
+    let exe_name = if cfg!(target_os = "windows") {
+        "strata.exe"
+    } else {
+        "strata"
+    };
+    let mut best: Option<(Vec<u64>, std::path::PathBuf)> = None;
     for e in std::fs::read_dir(&engines).ok()?.flatten() {
         if !e.path().is_dir() {
             continue;
         }
-        let exe = e.path().join("strata.exe");
+        let exe = e.path().join(exe_name);
         if !exe.is_file() {
             continue;
         }
-        // 目录名形如 0.1.70-windows-x86_64-cuda-cuda12，取第一段的版本号比较
+        // 目录名形如 0.1.70-windows-x86_64-cuda-cuda12，按数值版本号比较
         let name = e.file_name().to_string_lossy().to_string();
-        let ver = name.split('-').next().unwrap_or("").to_string();
+        let ver = version_sort_key(&name);
         if best.as_ref().map(|(v, _)| ver > *v).unwrap_or(true) {
             best = Some((ver, exe));
         }
@@ -1235,6 +1268,36 @@ mod tests {
         assert_eq!(extract_json_string(json, "name"), Some("Strata 0.2.22".to_string()));
         assert_eq!(extract_json_string(json, "nonexistent"), None);
     }
+
+    #[test]
+    fn test_version_sort_key_numeric() {
+        assert!(version_sort_key("0.1.100-linux") > version_sort_key("0.1.99-linux"));
+        assert!(version_sort_key("0.2.0") > version_sort_key("0.1.999"));
+        assert!(version_sort_key("0.1.10") > version_sort_key("0.1.2"));
+    }
+
+    #[test]
+    fn test_git_head_short_unicode_and_packed_refs() {
+        let tmp = std::env::temp_dir().join(format!("ai-launcher-git-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let git_dir = tmp.join(".git");
+        let _ = std::fs::create_dir_all(&git_dir);
+
+        // 非 ASCII 损坏 HEAD 不得 panic，应返回 None
+        std::fs::write(git_dir.join("HEAD"), "中文内容破坏字节边界").unwrap();
+        assert_eq!(git_head_short(&tmp), None);
+
+        // packed-refs 回退（无松散 refs/heads/main 文件）
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            git_dir.join("packed-refs"),
+            "# pack-refs with: peeled fully-peeled\nabcdef1234567890abcdef1234567890abcdef12 refs/heads/main\n",
+        )
+        .unwrap();
+        assert_eq!(git_head_short(&tmp).as_deref(), Some("abcdef1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 
@@ -1251,23 +1314,45 @@ fn truncate_utf8(s: &str, max: usize) -> String {
     s[..end].to_string()
 }
 
-/// 读 .git/HEAD 猜版本：返回 7 位 commit。
+/// 读 .git/HEAD 猜版本：返回 7 位 commit（兼容 packed-refs，且不按字节切片防非 ASCII panic）。
 fn git_head_short(base: &std::path::Path) -> Option<String> {
+    let take7 = |s: &str| -> Option<String> {
+        let short: String = s.trim().chars().take(7).collect();
+        if short.len() >= 7 && short.chars().all(|c| c.is_ascii_hexdigit()) {
+            Some(short)
+        } else {
+            None
+        }
+    };
     let head = base.join(".git").join("HEAD");
     let s = std::fs::read_to_string(head).ok()?;
     let s = s.trim();
     if let Some(r) = s.strip_prefix("ref: ") {
+        let r = r.trim();
         let p = base.join(".git").join(r);
-        let t = std::fs::read_to_string(&p).ok()?;
-        let t = t.trim();
-        if t.len() >= 7 {
-            return Some(t[..7].to_string());
+        if let Ok(t) = std::fs::read_to_string(&p) {
+            if let Some(h) = take7(&t) {
+                return Some(h);
+            }
+        }
+        // git clone / git gc 后分支引用可能在 .git/packed-refs 中
+        if let Ok(packed) = std::fs::read_to_string(base.join(".git").join("packed-refs")) {
+            for line in packed.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                    continue;
+                }
+                let mut it = line.split_whitespace();
+                if let (Some(hash), Some(ref_name)) = (it.next(), it.next()) {
+                    if ref_name == r {
+                        return take7(hash);
+                    }
+                }
+            }
         }
         None
-    } else if s.len() >= 7 {
-        Some(s[..7].to_string())
     } else {
-        None
+        take7(s)
     }
 }
 
@@ -1361,12 +1446,19 @@ pub fn lan_ips() -> Vec<String> {
     );
     #[cfg(not(target_os = "windows"))]
     let raw = run_stdout("hostname", &["-I"]);
-    let mut out: Vec<String> = raw
-        .split_whitespace()
-        .filter(|s| !s.is_empty() && !s.starts_with("127.") && !s.starts_with("169.254."))
-        .map(|s| s.to_string())
-        .collect();
-    out.dedup();
+    let mut out: Vec<String> = Vec::new();
+    for s in raw.split_whitespace() {
+        if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+            let oct = ip.octets();
+            if oct[0] == 127 || (oct[0] == 169 && oct[1] == 254) {
+                continue;
+            }
+            let ip_s = ip.to_string();
+            if !out.contains(&ip_s) {
+                out.push(ip_s);
+            }
+        }
+    }
     out
 }
 

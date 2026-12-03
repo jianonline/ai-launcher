@@ -12,7 +12,7 @@ impl App {
         paths: Vec<std::path::PathBuf>,
         llama_dir: &str,
     ) {
-        let mut added: Vec<(String, String, String)> = Vec::new(); // (name, path, port)
+        let mut added: Vec<(String, String, String, bool)> = Vec::new(); // (name, path, port, is_strata)
         for model_path in paths {
             let raw_name = model_path
                 .file_name()
@@ -70,8 +70,9 @@ impl App {
                 engine: String::new(),
                 arch,
             };
+            let is_strata = script::resolve_engine(&model) == "strata";
             self.model_store.upsert(model);
-            added.push((name, path_str, port.to_string()));
+            added.push((name, path_str, port.to_string(), is_strata));
         }
 
         if added.is_empty() {
@@ -80,23 +81,24 @@ impl App {
         }
         let _ = self.model_store.save();
 
-        if added.len() > 1 || llama_dir.is_empty() {
+        if added.len() > 1 || llama_dir.is_empty() || added[0].3 {
             let names: Vec<String> = added
                 .iter()
-                .map(|(n, _, p)| format!("{}(:{})", n, p))
+                .map(|(n, _, p, _)| format!("{}(:{})", n, p))
                 .collect();
             self.message = crate::tf!("已添加 {}", names.join("、"));
             return;
         }
 
-        // 单个且配置好了 llama.cpp：保持「添加即自动调优」
-        let (name, path_str, port) = added.into_iter().next().unwrap();
-        if self.spawn_auto_tune(ctx, llama_dir.to_string(), path_str, name.clone()) {
-            self.message = crate::tf!(
-                "已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…",
-                name,
-                port
-            );
+        // 单个 llama.cpp 模型且配置好了 llama.cpp：保持「添加即自动调优」
+        if let Some((name, path_str, port, _)) = added.into_iter().next() {
+            if self.spawn_auto_tune(ctx, llama_dir.to_string(), path_str, name.clone()) {
+                self.message = crate::tf!(
+                    "已添加 {}（端口 {}），正在自动调优（约 1~3 分钟）…",
+                    name,
+                    port
+                );
+            }
         }
     }
 
@@ -228,8 +230,11 @@ impl App {
                 ui.label(egui::RichText::new(summary).weak().size(11.0));
 
                 let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let is_strata = script::resolve_engine(m) == "strata";
+                let can_start = is_strata || !llama_dir.is_empty();
                 ui.horizontal(|ui| {
-                    if !llama_dir.is_empty()
+                    if can_start
                         && ui
                             .add_enabled(!mrunning && !action_busy, egui::Button::new(i18n::t("▶ 启动")))
                             .clicked()
@@ -243,8 +248,9 @@ impl App {
                         action_idx = Some((idx, "stop"));
                     }
                     if !llama_dir.is_empty()
+                        && !is_strata
                         && ui
-                            .add_enabled(!mrunning, egui::Button::new(i18n::t("自动调优")))
+                            .add_enabled(!mrunning && !tune_busy, egui::Button::new(i18n::t("自动调优")))
                             .clicked()
                     {
                         action_idx = Some((idx, "tune"));

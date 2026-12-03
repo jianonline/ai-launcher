@@ -93,9 +93,13 @@ pub fn start_script(
     // 只在同一互斥组内清场：llama/strata 一组、ComfyUI/SD 一组，两组可各跑一个
     let _ = take_script_log_note();
     let group = kind_group(s.kind);
+    let skey = script_key(s);
     let mut stopped = Vec::new();
     for other in all {
-        if other.num != s.num && other.running && kind_group(other.kind) == group {
+        if script_key(other) != skey
+            && (other.running || other.loading)
+            && kind_group(other.kind) == group
+        {
             stop_script(other);
             stopped.push(other.num.clone());
         }
@@ -404,7 +408,21 @@ pub fn start_script(
 
     #[cfg(not(target_os = "windows"))]
     let out = {
-        // Linux: setsid bash 脱离进程组，stdin 重定向 null
+        // Linux: setsid bash 脱离进程组，stdout/stderr 落到脚本日志，避免全部进 /dev/null
+        let log_path = s.log_path();
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let (stdout_io, stderr_io) = match std::fs::File::create(&log_path) {
+            Ok(f) => {
+                let err = f
+                    .try_clone()
+                    .map(std::process::Stdio::from)
+                    .unwrap_or_else(|_| std::process::Stdio::null());
+                (std::process::Stdio::from(f), err)
+            }
+            Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
+        };
         let mut cmd = crate::proc::hidden("setsid");
         cmd.arg("bash")
             .env("LAN_HOST", lan_host())
@@ -416,8 +434,8 @@ pub fn start_script(
             .arg(&launch_path)
             .env("AI_IN_TERMINAL", "1")
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stdout(stdout_io)
+            .stderr(stderr_io);
         if !paths.llama.is_empty() {
             cmd.env("LLAMA", &paths.llama);
         }
@@ -677,13 +695,13 @@ pub fn start_strata_direct(
     port_override: Option<&str>,
 ) -> String {
     if strata_bin.trim().is_empty() {
-        return "Strata 引擎路径未知，请到设置页点「检测最新版」".to_string();
+        return crate::i18n::t("Strata 引擎路径未知，请到设置页点「检测最新版」").to_string();
     }
     if !std::path::Path::new(strata_bin).exists() {
-        return format!("找不到 Strata 可执行文件：{}", strata_bin);
+        return crate::tf!("找不到 Strata 可执行文件：{}", strata_bin);
     }
     if !std::path::Path::new(&m.path).exists() {
-        return format!("模型文件不存在：{}", m.path);
+        return crate::tf!("模型文件不存在：{}", m.path);
     }
 
     let port = port_override
@@ -793,13 +811,21 @@ pub fn start_strata_direct(
             record_launch_pid(&mkey, pid);
             set_port_override(&mkey, &port);
             let url = format!("http://127.0.0.1:{}/v1", port);
-            let lan_note = if lan_share() { "，局域网可访问" } else { "" };
-            format!(
+            let lan_note = if lan_share() {
+                crate::i18n::t("，局域网可访问")
+            } else {
+                ""
+            };
+            crate::tf!(
                 "已用 Strata 启动 {}（端口 {}{}，PID {}），接口 {}；Strata 加载要两三分钟",
-                m.name, port, lan_note, pid, url
+                m.name,
+                port,
+                lan_note,
+                pid,
+                url
             )
         }
-        Err(e) => format!("启动失败：{}", e),
+        Err(e) => crate::tf!("启动失败：{}", e),
     }
 }
 
@@ -850,7 +876,9 @@ fn model_log_path(model: &crate::model_store::LlamaModel) -> PathBuf {
     #[cfg(not(target_os = "windows"))]
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
 
-    let safe_name = model.name.replace(['/', '\\', ' '], "_");
+    let safe_name = model
+        .name
+        .replace(['/', '\\', ' ', ':', '*', '?', '"', '<', '>', '|'], "_");
     PathBuf::from(format!("{}/ai-launcher", home)).join(format!("{}.log", safe_name))
 }
 
@@ -962,41 +990,6 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
         clear_launch_pid(&skey);
         invalidate_port_cache();
         crate::tf!("已停止 {} 号", s.num)
-    }
-}
-
-/// 一键组合：调用 50-一键脚本。
-#[allow(dead_code)] // 一键组合按钮已从界面移除，函数留着备用
-pub fn combo(mode: &str) -> String {
-    let arg = match mode {
-        "all" => "",
-        "chat" => "--chat-only",
-        "draw" => "--draw-only",
-        "stop" => "--stop",
-        "status" => "--status",
-        _ => "",
-    };
-    let script = scripts_dir().parent().map(|p| p.join("50-一键-聊天加自拍.sh"));
-    let script = match script {
-        Some(p) if p.exists() => p,
-        _ => {
-            // 兜底：从旧目录找
-            let old = std::path::PathBuf::from("/home/hermit/Desktop/AI/50-一键-聊天加自拍.sh");
-            if old.exists() {
-                old
-            } else {
-                return "找不到 50-一键脚本".to_string();
-            }
-        }
-    };
-    let mut cmd = crate::proc::hidden("bash");
-    cmd.arg(&script).env("AI_IN_TERMINAL", "1");
-    if !arg.is_empty() {
-        cmd.arg(arg);
-    }
-    match cmd.output() {
-        Ok(_o) => crate::tf!("一键组合 {} 完成", mode),
-        Err(e) => crate::tf!("失败：{}", e),
     }
 }
 

@@ -50,6 +50,14 @@ impl eframe::App for App {
         // 那样「每 3 秒刷新状态」的定时器永远不会到点。这里主动排一次重绘。
         ctx.request_repaint_after(std::time::Duration::from_secs(2));
 
+        // 后台进程/GPU 探测完成后立刻同步到界面，避免多等一个 3 秒周期
+        if self
+            .probe_dirty
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.refresh();
+        }
+
         // 每 3 秒刷新一次状态（进程列表在后台线程探测，避免 PowerShell 冷启动卡 UI）
         if self.last_refresh.elapsed().as_secs() >= 3 {
             self.spawn_proc_probe(ctx);
@@ -772,8 +780,8 @@ impl eframe::App for App {
             // 闭包里构造的 LaunchPaths 要带出去给「先停后起」用
             let mut switch_paths: Option<script::LaunchPaths> = None;
             let mut action: Option<String> = None;
-            // 这一帧点了「切换到此」的脚本名：先停其它 running，再起它
-            let mut switch_to: Option<String> = None;
+            // 这一帧点了「切换到此」的脚本路径：先停其它运行中的脚本与直启模型，再起它
+            let mut switch_to: Option<std::path::PathBuf> = None;
 
             // 全局 tab 栏（设置页/模型库不依赖选中模型）
             // 「调参」只对 llama 脚本有意义（ctx/ngl/fa 那一套是 llama-server 的参数）：
@@ -814,6 +822,119 @@ impl eframe::App for App {
                 }
             });
             ui.add_space(6.0);
+
+            // 右侧底部固定条：无论选中脚本、模型库还是未选中条目，只要有运行中/加载中的服务就显示「■ 一键停止」。
+            let any_script_active = self.scripts.iter().any(|s| s.running || s.loading);
+            let running_models_now: Vec<LlamaModel> = self
+                .model_store
+                .models
+                .iter()
+                .filter(|m| script::model_running(m, &procs_now))
+                .cloned()
+                .collect();
+            if any_script_active || !running_models_now.is_empty() {
+                let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+                egui::TopBottomPanel::bottom("runbar")
+                    .frame(egui::Frame::none())
+                    .show_inside(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(s) = self.scripts.iter().find(|s| s.running || s.loading) {
+                                let kind = match s.kind {
+                                    script::ScriptKind::Llama => "llamacpp",
+                                    script::ScriptKind::Strata => "strata",
+                                    script::ScriptKind::Sd => "sd",
+                                    script::ScriptKind::Diffusers => "diffusers",
+                                };
+                                let label = egui::RichText::new(format!("{} | {}", kind, s.name))
+                                    .size(15.0)
+                                    .color(egui::Color32::from_rgb(190, 190, 200));
+                                let resp = ui
+                                    .add(egui::Label::new(label).sense(egui::Sense::click()))
+                                    .on_hover_text(i18n::t("点击复制模型名"));
+                                if resp.clicked() {
+                                    ui.ctx().copy_text(s.name.clone());
+                                    self.message = i18n::t("已复制模型名").to_string();
+                                    self.message_err = false;
+                                }
+                            } else if let Some(m) = running_models_now.first() {
+                                let eng = if script::resolve_engine(m) == "strata" {
+                                    "strata"
+                                } else {
+                                    "llamacpp"
+                                };
+                                let label = egui::RichText::new(format!("{} | {}", eng, m.name))
+                                    .size(15.0)
+                                    .color(egui::Color32::from_rgb(190, 190, 200));
+                                let resp = ui
+                                    .add(egui::Label::new(label).sense(egui::Sense::click()))
+                                    .on_hover_text(i18n::t("点击复制模型名"));
+                                if resp.clicked() {
+                                    ui.ctx().copy_text(m.name.clone());
+                                    self.message = i18n::t("已复制模型名").to_string();
+                                    self.message_err = false;
+                                }
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !action_busy,
+                                            egui::Button::new(
+                                                egui::RichText::new(i18n::t("■ 一键停止"))
+                                                    .color(egui::Color32::from_rgb(255, 92, 92)),
+                                            )
+                                            .fill(egui::Color32::from_rgb(36, 18, 18))
+                                            .min_size(egui::vec2(130.0, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        if !self
+                                            .switch_busy
+                                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                                        {
+                                            let scripts_snap = self.scripts.clone();
+                                            let models_snap = running_models_now.clone();
+                                            let busy = self.switch_busy.clone();
+                                            let slot = self.switch_result.clone();
+                                            let ctx2 = ctx.clone();
+                                            self.message = i18n::t("正在停止全部运行中的模型…").to_string();
+                                            self.message_err = false;
+                                            std::thread::spawn(move || {
+                                                let _guard = proc::BusyGuard::new(busy);
+                                                let mut n = 0usize;
+                                                for s in &scripts_snap {
+                                                    if s.running || s.loading {
+                                                        let _ = script::stop_script(s);
+                                                        n += 1;
+                                                    }
+                                                }
+                                                for m in &models_snap {
+                                                    let _ = script::stop_llama_direct(m);
+                                                    n += 1;
+                                                }
+                                                script::kill_owned_model_pids();
+                                                let msg = if n == 0 {
+                                                    i18n::t("没有正在运行的模型").to_string()
+                                                } else {
+                                                    crate::tf!("已停止 {} 个运行中的模型", n)
+                                                };
+                                                if let Ok(mut g) = slot.lock() {
+                                                    *g = Some(BgActionResult::Stop {
+                                                        keys: Vec::new(),
+                                                        msg,
+                                                        reset_tab: true,
+                                                    });
+                                                }
+                                                ctx2.request_repaint();
+                                            });
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+            }
 
             if self.tab == Tab::Settings {
                 let t0 = std::time::Instant::now();
@@ -1036,7 +1157,7 @@ impl eframe::App for App {
                         .clicked()
                     {
                         // 真正的「先停别的、只留它」在闭包外面做（这里借不到 self.scripts 的写权限）
-                        switch_to = Some(s.name.clone());
+                        switch_to = Some(s.path.clone());
                     }
                     if action_busy {
                         ui.spinner();
@@ -1062,91 +1183,6 @@ impl eframe::App for App {
                 });
 
                 ui.add_space(8.0);
-
-                // 右侧底部固定条：左「运行中状态」，右「一键停止」。
-                egui::TopBottomPanel::bottom("runbar")
-                    .frame(egui::Frame::none())
-                    .show_inside(ui, |ui| {
-                        if self.scripts.iter().any(|s| s.running || s.loading) {
-                            ui.horizontal(|ui| {
-                                if let Some(s) = self.scripts.iter().find(|s| s.running || s.loading) {
-                                    let kind = match s.kind {
-                                        script::ScriptKind::Llama => "llamacpp",
-                                        script::ScriptKind::Strata => "strata",
-                                        script::ScriptKind::Sd => "sd",
-                                        script::ScriptKind::Diffusers => "diffusers",
-                                    };
-                                    let label = egui::RichText::new(format!("{} | {}", kind, s.name))
-                                        .size(15.0)
-                                        .color(egui::Color32::from_rgb(190, 190, 200));
-                                    let resp = ui
-                                        .add(egui::Label::new(label).sense(egui::Sense::click()))
-                                        .on_hover_text(i18n::t("点击复制模型名"));
-                                    if resp.clicked() {
-                                        ui.ctx().copy_text(s.name.clone());
-                                        self.message = i18n::t("已复制模型名").to_string();
-                                        self.message_err = false;
-                                    }
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !action_busy,
-                                                egui::Button::new(
-                                                    egui::RichText::new(i18n::t("■ 一键停止"))
-                                                        .color(egui::Color32::from_rgb(255, 92, 92)),
-                                                )
-                                                .fill(egui::Color32::from_rgb(36, 18, 18))
-                                                .min_size(egui::vec2(130.0, 30.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            if !self
-                                                .switch_busy
-                                                .swap(true, std::sync::atomic::Ordering::SeqCst)
-                                            {
-                                                let scripts_snap = self.scripts.clone();
-                                                let models_snap = self.model_store.models.clone();
-                                                let busy = self.switch_busy.clone();
-                                                let slot = self.switch_result.clone();
-                                                let ctx2 = ctx.clone();
-                                                self.message = i18n::t("正在停止全部运行中的模型…").to_string();
-                                                self.message_err = false;
-                                                std::thread::spawn(move || {
-                                                    let _guard = proc::BusyGuard::new(busy);
-                                                    let mut n = 0usize;
-                                                    for s in &scripts_snap {
-                                                        if s.running || s.loading {
-                                                            let _ = script::stop_script(s);
-                                                            n += 1;
-                                                        }
-                                                    }
-                                                    for m in &models_snap {
-                                                        let _ = script::stop_llama_direct(m);
-                                                    }
-                                                    let msg = if n == 0 {
-                                                        i18n::t("没有正在运行的模型").to_string()
-                                                    } else {
-                                                        crate::tf!("已停止 {} 个运行中的模型", n)
-                                                    };
-                                                    if let Ok(mut g) = slot.lock() {
-                                                        *g = Some(BgActionResult::Stop {
-                                                            keys: Vec::new(),
-                                                            msg,
-                                                            reset_tab: true,
-                                                        });
-                                                    }
-                                                    ctx2.request_repaint();
-                                                });
-                                            }
-                                        }
-                                    },
-                                );
-                            });
-                        }
-                    });
 
                 match self.tab {
                     Tab::About => {}
@@ -1261,7 +1297,7 @@ impl eframe::App for App {
 
                             // 备注（写回脚本的 # @note / rem @note）
                             ui.separator();
-                            let note_key = format!("s:{}", s.num);
+                            let note_key = format!("s:{}", script::script_key(&s));
                             if self.edit_key.as_deref() != Some(note_key.as_str()) {
                                 self.edit_key = Some(note_key.clone());
                                 self.edit_note = script::read_meta(&s.path, "@note").unwrap_or_default();
@@ -1329,7 +1365,9 @@ impl eframe::App for App {
                 let mport = script::port_override_for(&format!("m:{}", m.name))
                     .unwrap_or_else(|| if m.port.is_empty() { script::model_default_port(&m).to_string() } else { m.port.clone() });
                 let mrunning = script::model_running(&m, &procs_now);
-                ui.label(egui::RichText::new(crate::tf!("llama · 端口 {}", mport)).weak());
+                let is_strata = script::resolve_engine(&m) == "strata";
+                let eng_label = if is_strata { "strata" } else { "llama" };
+                ui.label(egui::RichText::new(crate::tf!("{} · 端口 {}", eng_label, mport)).weak());
                 ui.add_space(8.0);
 
                 // 状态卡片（和脚本详情一致）
@@ -1367,8 +1405,10 @@ impl eframe::App for App {
 
                 let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let can_start = is_strata || !llama_dir.is_empty();
                 ui.horizontal(|ui| {
-                    if !llama_dir.is_empty()
+                    if can_start
                         && !mrunning
                         && ui
                             .add_enabled(!action_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
@@ -1383,11 +1423,17 @@ impl eframe::App for App {
                     {
                         self.spawn_model_stop(ctx, m.clone());
                     }
-                    if ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("打开网页"))).clicked() {
+                    if ui
+                        .add_enabled(mrunning, egui::Button::new(i18n::t("打开网页")).min_size(egui::vec2(110.0, 40.0)))
+                        .clicked()
+                    {
                         open_in_browser(&format!("http://127.0.0.1:{}/", mport));
                     }
                     if !llama_dir.is_empty()
-                        && ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("自动调优"))).clicked()
+                        && !is_strata
+                        && ui
+                            .add_enabled(!mrunning && !tune_busy, egui::Button::new(i18n::t("自动调优")).min_size(egui::vec2(110.0, 40.0)))
+                            .clicked()
                     {
                         if self.spawn_auto_tune(
                             ui.ctx(),
@@ -1398,7 +1444,7 @@ impl eframe::App for App {
                             self.message = crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name);
                         }
                     }
-                    if action_busy {
+                    if action_busy || tune_busy {
                         ui.spinner();
                     }
                 });
@@ -1454,22 +1500,33 @@ impl eframe::App for App {
                     self.usage_tab(ui, &mport, None);
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        // key 里带上生效参数：调优/保存后 params 变了就重新预填，
-                        // 用户手动改输入框不会动 params，所以不会被打断。
+                        // key 里带上生效参数与基础字段：调优/保存后变了就重新预填，
+                        // 用户手动改输入框不会动 m，所以不会被打断。
                         let key = format!(
-                            "m:{}|{}|{}|{}|{}|{}|{}",
+                            "m:{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
                             m.name,
+                            m.port,
+                            m.path,
+                            m.note,
                             m.params.ctx,
                             m.params.ngl,
                             m.params.fa,
                             m.params.threads,
                             m.params.batch,
-                            m.params.parallel
+                            m.params.parallel,
+                            m.params.kv,
+                            m.params.tune,
+                            m.params.extra
                         );
                         if self.edit_key.as_deref() != Some(key.as_str()) {
                             self.edit_key = Some(key.clone());
                             self.edit_path = m.path.clone();
-                            self.edit_port = mport.clone();
+                            // 端口输入框预填模型自身配置的端口，避免把临时局域网共享端口写死进配置
+                            self.edit_port = if m.port.is_empty() {
+                                script::model_default_port(&m).to_string()
+                            } else {
+                                m.port.clone()
+                            };
                             self.edit_note = m.note.clone();
                             self.m_edit = m.params.clone();
                         }
@@ -1602,20 +1659,34 @@ impl eframe::App for App {
                         ui.add_space(8.0);
                         if ui.button(i18n::t("保存修改")).clicked() {
                             let np = self.edit_port.trim().to_string();
-                            let npath = self.edit_path.trim().to_string();
-                            let nnote = self.edit_note.clone();
-                            let nparams = self.m_edit.clone();
-                            if let Some(entry) =
-                                self.model_store.models.iter_mut().find(|x| x.name == m.name)
-                            {
-                                entry.port = np.clone();
-                                entry.path = npath.clone();
-                                entry.note = nnote.clone();
-                                entry.params = nparams;
+                            let port_ok = np.is_empty() || np.parse::<u16>().is_ok_and(|n| n > 0);
+                            if !port_ok {
+                                self.message = i18n::t("端口号必须是 1~65535 的整数").to_string();
+                                self.message_err = true;
+                            } else {
+                                let npath = self.edit_path.trim().to_string();
+                                let nnote = self.edit_note.clone();
+                                let nparams = self.m_edit.clone();
+                                if let Some(entry) =
+                                    self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                                {
+                                    let path_changed = entry.path != npath;
+                                    entry.port = np.clone();
+                                    entry.path = npath.clone();
+                                    entry.note = nnote.clone();
+                                    entry.params = nparams;
+                                    if path_changed {
+                                        entry.arch = script::read_gguf_meta(&npath)
+                                            .map(|g| g.arch)
+                                            .unwrap_or_default();
+                                        entry.mmproj = script::find_mmproj(&npath).unwrap_or_default();
+                                    }
+                                }
+                                let _ = self.model_store.save();
+                                self.edit_key = None;
+                                self.message = crate::tf!("{} 已保存", m.name);
+                                self.message_err = false;
                             }
-                            let _ = self.model_store.save();
-                            self.edit_key = None;
-                            self.message = crate::tf!("{} 已保存", m.name);
                         }
                     });
                 }
@@ -1640,8 +1711,8 @@ impl eframe::App for App {
                 });
             }
 
-            if let Some(nm) = switch_to {
-                if let Some(idx) = self.scripts.iter().position(|x| x.name == nm) {
+            if let Some(target_path) = switch_to {
+                if let Some(idx) = self.scripts.iter().position(|x| x.path == target_path) {
                     if self
                         .switch_busy
                         .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -1651,8 +1722,9 @@ impl eframe::App for App {
                     } else {
                         let target = self.scripts[idx].clone();
                         let tpath = target.path.clone();
-                        let tkey = tpath.to_string_lossy().to_string();
+                        let tkey = script::script_key(&target);
                         let all_scripts = self.scripts.clone();
+                        let active_models = running_models_now.clone();
                         let paths = switch_paths.clone().unwrap_or_default();
                         let lan_port = self.lan_port_for(target.kind);
                         let busy = self.switch_busy.clone();
@@ -1662,12 +1734,20 @@ impl eframe::App for App {
                         self.message_err = false;
                         std::thread::spawn(move || {
                             let _guard = proc::BusyGuard::new(busy);
-                            // 先把其它正在跑的引擎收掉（这才会真正释放显存/端口）
+                            // 先把其它正在跑或加载中的脚本与直启模型全部收掉（真正释放显存/端口）
                             let mut killed = false;
-                            for o in all_scripts.iter().filter(|x| x.running && x.path != tpath) {
+                            for o in all_scripts
+                                .iter()
+                                .filter(|x| (x.running || x.loading) && x.path != tpath)
+                            {
                                 let _ = script::stop_script(o);
                                 killed = true;
                             }
+                            for m in &active_models {
+                                let _ = script::stop_llama_direct(m);
+                                killed = true;
+                            }
+                            script::kill_owned_model_pids();
                             if killed {
                                 std::thread::sleep(std::time::Duration::from_millis(900));
                             }

@@ -405,16 +405,32 @@ fn has_proc(procs: &str, names: &[&str]) -> bool {
 /// 端口上的 LISTENING 进程：(PID, 进程名)。
 #[allow(dead_code)]
 pub fn port_proc(port: &str) -> Option<(u32, String)> {
-    let needle = format!(":{}", port);
+    let want = port.trim();
+    if want.is_empty() {
+        return None;
+    }
     if cfg!(windows) {
-        let out = crate::proc::hidden("netstat").args(["-ano"]).output().ok()?;
+        let out = crate::proc::hidden(sys_tool("netstat"))
+            .args(["-ano"])
+            .output()
+            .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
-        let pid = text
-            .lines()
-            .find(|l| l.contains(&needle) && l.contains("LISTENING"))
-            .and_then(|l| l.split_whitespace().last())
-            .and_then(|p| p.parse::<u32>().ok())?;
-        let tl = crate::proc::hidden("tasklist")
+        let pid = text.lines().find_map(|line| {
+            let mut it = line.split_whitespace();
+            if it.next() != Some("TCP") {
+                return None;
+            }
+            let local = it.next()?;
+            it.next()?; // foreign
+            if it.next() != Some("LISTENING") {
+                return None;
+            }
+            if local.rsplit(':').next() != Some(want) {
+                return None;
+            }
+            it.next()?.parse::<u32>().ok()
+        })?;
+        let tl = crate::proc::hidden(sys_tool("tasklist"))
             .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
             .output()
             .ok()?;
@@ -430,7 +446,17 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
     } else {
         let out = crate::proc::hidden("ss").args(["-ltnp"]).output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().find(|l| l.contains(&format!("{} ", needle)))?;
+        let line = text.lines().find(|l| {
+            let mut it = l.split_whitespace();
+            let state = it.next().unwrap_or("");
+            if state != "LISTEN" {
+                return false;
+            }
+            let _recv_q = it.next();
+            let _send_q = it.next();
+            let local = it.next().unwrap_or("");
+            local.rsplit(':').next() == Some(want)
+        })?;
         let pid = line
             .split("pid=")
             .nth(1)

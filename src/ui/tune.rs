@@ -16,18 +16,18 @@ impl App {
     }
 
     fn comfy_tab_inner(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<String> {
-        if self.comfy_num.as_deref() != Some(s.num.as_str()) {
-            self.comfy_num = Some(s.num.clone());
+        let skey = script::script_key(s);
+        if self.comfy_num.as_deref() != Some(skey.as_str()) {
+            self.comfy_num = Some(skey);
             let cur = script::read_meta(&s.path, "@comfy_args").unwrap_or_default();
             self.comfy_edit = script::ComfyParams::from_args(&cur);
         }
         let p = self.comfy_edit.clone();
 
         ui.label(
-            egui::RichText::new(
-                "ComfyUI 自己的启动优化参数（切到 --help 里实际存在的那些）。\
-                 留「默认」= 不加参数；保存后下次启动生效，原脚本不会被改动。",
-            )
+            egui::RichText::new(i18n::t(
+                "ComfyUI 自己的启动优化参数（切到 --help 里实际存在的那些）。留「默认」= 不加参数；保存后下次启动生效，原脚本不会被改动。",
+            ))
             .weak(),
         );
         ui.add_space(6.0);
@@ -38,34 +38,42 @@ impl App {
             .show(ui, |ui| {
                 ui.label(i18n::t("显存模式"));
                 egui::ComboBox::from_id_salt("cvram")
-                    .selected_text(if p.vram.is_empty() { "默认（自动）" } else { p.vram.as_str() })
+                    .selected_text(if p.vram.is_empty() {
+                        i18n::t("默认（自动）")
+                    } else {
+                        p.vram.as_str()
+                    })
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.comfy_edit.vram, String::new(), "默认（自动）");
-                        ui.selectable_value(&mut self.comfy_edit.vram, "highvram".into(), "--highvram 全进显存");
-                        ui.selectable_value(&mut self.comfy_edit.vram, "lowvram".into(), "--lowvram 省显存");
-                        ui.selectable_value(&mut self.comfy_edit.vram, "novram".into(), "--novram 几乎全放内存");
-                        ui.selectable_value(&mut self.comfy_edit.vram, "gpu-only".into(), "--gpu-only 只留 GPU");
-                        ui.selectable_value(&mut self.comfy_edit.vram, "cpu".into(), "--cpu 纯 CPU");
+                        ui.selectable_value(&mut self.comfy_edit.vram, String::new(), i18n::t("默认（自动）"));
+                        ui.selectable_value(&mut self.comfy_edit.vram, "highvram".into(), i18n::t("--highvram 全进显存"));
+                        ui.selectable_value(&mut self.comfy_edit.vram, "lowvram".into(), i18n::t("--lowvram 省显存"));
+                        ui.selectable_value(&mut self.comfy_edit.vram, "novram".into(), i18n::t("--novram 几乎全放内存"));
+                        ui.selectable_value(&mut self.comfy_edit.vram, "gpu-only".into(), i18n::t("--gpu-only 只留 GPU"));
+                        ui.selectable_value(&mut self.comfy_edit.vram, "cpu".into(), i18n::t("--cpu 纯 CPU"));
                     });
                 ui.end_row();
 
                 ui.label(i18n::t("预留显存(G)"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.comfy_edit.reserve)
-                        .hint_text("空=默认，例如 1.5")
+                        .hint_text(i18n::t("空=默认，例如 1.5"))
                         .desired_width(120.0),
                 );
                 ui.end_row();
 
                 ui.label("Attention");
                 egui::ComboBox::from_id_salt("cattn")
-                    .selected_text(if p.attention.is_empty() { "默认" } else { p.attention.as_str() })
+                    .selected_text(if p.attention.is_empty() {
+                        i18n::t("默认")
+                    } else {
+                        p.attention.as_str()
+                    })
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.comfy_edit.attention, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.attention, String::new(), i18n::t("默认"));
                         ui.selectable_value(&mut self.comfy_edit.attention, "pytorch".into(), "--use-pytorch-cross-attention");
-                        ui.selectable_value(&mut self.comfy_edit.attention, "sage".into(), "--use-sage-attention（快）");
+                        ui.selectable_value(&mut self.comfy_edit.attention, "sage".into(), i18n::t("--use-sage-attention（快）"));
                         ui.selectable_value(&mut self.comfy_edit.attention, "flash".into(), "--use-flash-attention");
                         ui.selectable_value(&mut self.comfy_edit.attention, "split".into(), "--use-split-cross-attention");
                         ui.selectable_value(&mut self.comfy_edit.attention, "quad".into(), "--use-quad-cross-attention");
@@ -80,37 +88,45 @@ impl App {
                         "none" => "--cache-none",
                         "high" => "--high-ram",
                         "classic" => "--cache-classic",
-                        _ => "默认",
+                        _ => i18n::t("默认"),
                     })
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.comfy_edit.cache, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.cache, String::new(), i18n::t("默认"));
                         ui.selectable_value(&mut self.comfy_edit.cache, "ram".into(), "--cache-ram");
                         ui.selectable_value(&mut self.comfy_edit.cache, "high".into(), "--high-ram");
-                        ui.selectable_value(&mut self.comfy_edit.cache, "none".into(), "--cache-none（最省内存）");
+                        ui.selectable_value(&mut self.comfy_edit.cache, "none".into(), i18n::t("--cache-none（最省内存）"));
                         ui.selectable_value(&mut self.comfy_edit.cache, "classic".into(), "--cache-classic");
                     });
                 ui.end_row();
 
                 ui.label(i18n::t("VAE 精度"));
                 egui::ComboBox::from_id_salt("cvae")
-                    .selected_text(if p.vae.is_empty() { "默认" } else { p.vae.as_str() })
+                    .selected_text(if p.vae.is_empty() {
+                        i18n::t("默认")
+                    } else {
+                        p.vae.as_str()
+                    })
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.comfy_edit.vae, String::new(), "默认");
-                        ui.selectable_value(&mut self.comfy_edit.vae, "fp16".into(), "--fp16-vae（省显存）");
+                        ui.selectable_value(&mut self.comfy_edit.vae, String::new(), i18n::t("默认"));
+                        ui.selectable_value(&mut self.comfy_edit.vae, "fp16".into(), i18n::t("--fp16-vae（省显存）"));
                         ui.selectable_value(&mut self.comfy_edit.vae, "bf16".into(), "--bf16-vae");
-                        ui.selectable_value(&mut self.comfy_edit.vae, "fp32".into(), "--fp32-vae（质量优先）");
+                        ui.selectable_value(&mut self.comfy_edit.vae, "fp32".into(), i18n::t("--fp32-vae（质量优先）"));
                         ui.selectable_value(&mut self.comfy_edit.vae, "cpu".into(), "--cpu-vae");
                     });
                 ui.end_row();
 
                 ui.label(i18n::t("采样预览"));
                 egui::ComboBox::from_id_salt("cprev")
-                    .selected_text(if p.preview.is_empty() { "默认" } else { p.preview.as_str() })
+                    .selected_text(if p.preview.is_empty() {
+                        i18n::t("默认")
+                    } else {
+                        p.preview.as_str()
+                    })
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.comfy_edit.preview, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.preview, String::new(), i18n::t("默认"));
                         ui.selectable_value(&mut self.comfy_edit.preview, "none".into(), "--preview-method none");
                         ui.selectable_value(&mut self.comfy_edit.preview, "auto".into(), "--preview-method auto");
                         ui.selectable_value(&mut self.comfy_edit.preview, "latent2rgb".into(), "--preview-method latent2rgb");
@@ -123,11 +139,11 @@ impl App {
                     .selected_text(match p.cuda_malloc.as_str() {
                         "on" => "--cuda-malloc",
                         "off" => "--disable-cuda-malloc",
-                        _ => "默认",
+                        _ => i18n::t("默认"),
                     })
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.comfy_edit.cuda_malloc, String::new(), "默认");
+                        ui.selectable_value(&mut self.comfy_edit.cuda_malloc, String::new(), i18n::t("默认"));
                         ui.selectable_value(&mut self.comfy_edit.cuda_malloc, "on".into(), "--cuda-malloc");
                         ui.selectable_value(&mut self.comfy_edit.cuda_malloc, "off".into(), "--disable-cuda-malloc");
                     });
@@ -145,7 +161,7 @@ impl App {
                 ui.label(i18n::t("额外参数"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.comfy_edit.extra)
-                        .hint_text("原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend")
+                        .hint_text(i18n::t("原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend"))
                         .desired_width(430.0),
                 );
                 ui.end_row();
@@ -155,9 +171,13 @@ impl App {
         ui.add_space(8.0);
         ui.label(egui::RichText::new(i18n::t("将要追加到启动行：")).weak());
         ui.label(
-            egui::RichText::new(if args.is_empty() { "（无参数，按原脚本启动）".to_string() } else { args.clone() })
-                .monospace()
-                .color(egui::Color32::from_rgb(80, 160, 220)),
+            egui::RichText::new(if args.is_empty() {
+                i18n::t("（无参数，按原脚本启动）").to_string()
+            } else {
+                args.clone()
+            })
+            .monospace()
+            .color(egui::Color32::from_rgb(80, 160, 220)),
         );
         ui.add_space(8.0);
         let mut out: Option<String> = None;
@@ -177,9 +197,9 @@ impl App {
         ui.separator();
         ui.label(egui::RichText::new(i18n::t("工作流")).strong());
         ui.label(
-            egui::RichText::new(
+            egui::RichText::new(i18n::t(
                 "选一个工作流生成独立条目：启动它就是启动 ComfyUI，并在浏览器里直接打开这个工作流。",
-            )
+            ))
             .weak()
             .size(11.0),
         );
@@ -200,9 +220,9 @@ impl App {
                 .map(|w| w.name.clone())
                 .unwrap_or_else(|| {
                     if self.config.comfy_path.trim().is_empty() {
-                        "（先在设置里填 ComfyUI 目录）".to_string()
+                        i18n::t("（先在设置里填 ComfyUI 目录）").to_string()
                     } else {
-                        "（没扫到工作流）".to_string()
+                        i18n::t("（没扫到工作流）").to_string()
                     }
                 });
             egui::ComboBox::from_id_salt("comfy_wf_sel")
@@ -425,23 +445,35 @@ impl App {
 
             ui.add_space(12.0);
             let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-            if ui.button(i18n::t("重新自动调优")).clicked() {
-                if llama_dir.is_empty() {
-                    self.message = i18n::t("请先在设置里指定 llama.cpp 目录").to_string();
-                } else if self.spawn_auto_tune(
-                    ui.ctx(),
-                    llama_dir.clone(),
-                    m.path.clone(),
-                    m.name.clone(),
-                ) {
-                    self.message = crate::tf!("正在重新调优 {}（约 1~3 分钟）…", m.name);
+            let procs_now = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
+            let mrunning = script::model_running(m, &procs_now);
+            let tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!mrunning && !tuning, egui::Button::new(i18n::t("重新自动调优")))
+                    .clicked()
+                {
+                    if llama_dir.is_empty() {
+                        self.message = i18n::t("请先在设置里指定 llama.cpp 目录").to_string();
+                    } else if self.spawn_auto_tune(
+                        ui.ctx(),
+                        llama_dir.clone(),
+                        m.path.clone(),
+                        m.name.clone(),
+                    ) {
+                        self.message = crate::tf!("正在重新调优 {}（约 1~3 分钟）…", m.name);
+                    }
                 }
-            }
+                if tuning {
+                    ui.spinner();
+                }
+            });
         }
     }
 
     pub(crate) fn strata_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
         self.ensure_strata_probe(ui.ctx());
+        let skey = script::script_key(s);
         // 切换脚本时再读盘一次并缓存，避免每帧重复 read_content / read_meta
         if self.strata_meta_path.as_ref() != Some(&s.path) {
             self.strata_meta_path = Some(s.path.clone());
@@ -453,8 +485,10 @@ impl App {
             self.strata_api_key_saved = key;
         }
         // 轮询后台「查看调参计划」输出
-        if let Some(plan_out) = self.strata_plan_slot.lock().ok().and_then(|mut g| g.take()) {
-            self.strata_plan = Some(plan_out);
+        if let Some((plan_key, plan_out)) =
+            self.strata_plan_slot.lock().ok().and_then(|mut g| g.take())
+        {
+            self.strata_plan = Some((plan_key, plan_out));
             self.message = i18n::t("已生成调参计划").to_string();
         }
         let model = self.strata_model_cache.clone();
@@ -489,8 +523,8 @@ impl App {
         ui.add_space(4.0);
 
         // 启动参数：直接写回脚本，下次启动生效（自动调参之外的手动控制）
-        if self.strata_params_num.as_deref() != Some(s.num.as_str()) {
-            self.strata_params_num = Some(s.num.clone());
+        if self.strata_params_num.as_deref() != Some(skey.as_str()) {
+            self.strata_params_num = Some(skey.clone());
             self.strata_params = Some(script::StrataTuneParams::from_content(&s.read_content()));
         }
         let p = self.strata_params.get_or_insert_with(Default::default);
@@ -675,7 +709,19 @@ impl App {
                         || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if commit {
                         let trimmed = self.strata_api_key_buf.trim().to_string();
-                        if trimmed != self.strata_api_key_saved {
+                        let bad = trimmed.chars().any(|c| {
+                            c.is_whitespace()
+                                || matches!(
+                                    c,
+                                    '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '$' | '`' | '%'
+                                )
+                        });
+                        if bad {
+                            self.strata_api_key_buf = self.strata_api_key_saved.clone();
+                            self.message =
+                                i18n::t("API Key 不能包含空格、引号或特殊符号").to_string();
+                            self.message_err = true;
+                        } else if trimmed != self.strata_api_key_saved {
                             if script::set_meta(&s.path, "@api_key", &trimmed).is_ok() {
                                 self.strata_api_key_saved = trimmed.clone();
                                 self.strata_api_key_buf = trimmed;
@@ -708,6 +754,7 @@ impl App {
                     let pbusy = self.strata_plan_busy.clone();
                     let bin2 = bin.clone();
                     let model2 = model.clone();
+                    let skey2 = skey.clone();
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(pbusy);
@@ -721,7 +768,7 @@ impl App {
                             out
                         };
                         if let Ok(mut g) = slot.lock() {
-                            *g = Some(text);
+                            *g = Some((skey2, text));
                         }
                         ctx.request_repaint();
                     });
@@ -743,6 +790,9 @@ impl App {
                 } else if self.strata_tune_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     self.message = i18n::t("已有调参任务在跑").to_string();
                 } else {
+                    if let Ok(mut g) = self.strata_tune_key.lock() {
+                        *g = Some(skey.clone());
+                    }
                     if let Ok(mut g) = self.strata_tune_out.lock() {
                         g.clear();
                     }
@@ -767,6 +817,7 @@ impl App {
                     let busy_flag = self.strata_tune_busy.clone();
                     let ctx = ui.ctx().clone();
                     let bin2 = bin.clone();
+                    let skey2 = skey.clone();
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(busy_flag);
                         let started = std::time::Instant::now();
@@ -781,8 +832,7 @@ impl App {
                             .stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::piped())
                             .stderr(std::process::Stdio::piped());
-                        let summary;
-                        match cmd.spawn() {
+                        let (ok, summary) = match cmd.spawn() {
                             Ok(mut child) => {
                                 if let Some(err) = child.stderr.take() {
                                     let out2 = out.clone();
@@ -792,16 +842,25 @@ impl App {
                                     Self::pump_output(stdout, out.clone());
                                 }
                                 let code = child.wait().map(|st| st.code().unwrap_or(-1)).unwrap_or(-1);
-                                summary = if code == 0 {
-                                    crate::tf!("调参完成，已保存 preset（用时 {} 分）", started.elapsed().as_secs() / 60)
+                                if code == 0 {
+                                    (
+                                        true,
+                                        crate::tf!(
+                                            "调参完成，已保存 preset（用时 {} 分）",
+                                            started.elapsed().as_secs() / 60
+                                        ),
+                                    )
                                 } else {
-                                    crate::tf!("调参失败（退出码 {}），看下面的输出", code)
-                                };
+                                    (
+                                        false,
+                                        crate::tf!("调参失败（退出码 {}），看下面的输出", code),
+                                    )
+                                }
                             }
-                            Err(e) => summary = crate::tf!("启动失败：{}", e),
-                        }
+                            Err(e) => (false, crate::tf!("启动失败：{}", e)),
+                        };
                         if let Ok(mut g) = done.lock() {
-                            *g = Some(summary);
+                            *g = Some((skey2, ok, summary));
                         }
                         ctx.request_repaint();
                     });
@@ -814,36 +873,52 @@ impl App {
             }
         });
 
-        if let Some(plan) = &self.strata_plan {
-            ui.add_space(8.0);
-            theme::section(ui, i18n::t("计划"));
-            egui::ScrollArea::vertical()
-                .id_salt("strata_plan")
-                .max_height(200.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new(plan).monospace().size(12.0));
-                });
+        if let Some((plan_key, plan)) = &self.strata_plan {
+            if plan_key == &skey {
+                ui.add_space(8.0);
+                theme::section(ui, i18n::t("计划"));
+                egui::ScrollArea::vertical()
+                    .id_salt("strata_plan")
+                    .max_height(200.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(plan).monospace().size(12.0));
+                    });
+            }
         }
 
-        let out_text = self
-            .strata_tune_out
+        let tune_matches = self
+            .strata_tune_key
             .lock()
             .ok()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+            .and_then(|g| g.clone())
+            .as_deref()
+            == Some(skey.as_str());
+        let out_text = if tune_matches {
+            self.strata_tune_out
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let done = self
             .strata_tune_done
             .lock()
             .ok()
-            .and_then(|g| g.clone());
+            .and_then(|g| g.clone())
+            .filter(|(k, _, _)| k == &skey);
         if !out_text.trim().is_empty() || done.is_some() {
             ui.add_space(8.0);
             theme::section(ui, i18n::t("调参输出"));
-            if let Some(d) = done {
-                let ok = !d.contains("失败");
+            if let Some((_, ok, d)) = done {
                 ui.colored_label(
-                    if ok { egui::Color32::from_rgb(70, 200, 120) } else { egui::Color32::from_rgb(210, 140, 50) },
+                    if ok {
+                        egui::Color32::from_rgb(70, 200, 120)
+                    } else {
+                        egui::Color32::from_rgb(210, 140, 50)
+                    },
                     d,
                 );
             }
@@ -867,15 +942,15 @@ impl App {
 
     pub(crate) fn tune_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<ModelScript> {
         // 切换脚本时重新加载该脚本的当前参数与原值快照（避免每帧读盘）
-        let key = s.path.to_string_lossy().to_string();
+        let key = script::script_key(s);
         if self.tune_num.as_deref() != Some(key.as_str()) {
-            self.tune_num = Some(key);
+            self.tune_num = Some(key.clone());
             let content = s.read_content();
             let parsed = TuneParams::from_content(&content);
             self.tune_origin = Some(parsed.clone());
             self.tune_params = Some(parsed);
         }
-        let params = self.tune_params.as_mut().unwrap();
+        let params = self.tune_params.get_or_insert_with(TuneParams::default);
         let origin = self.tune_origin.clone().unwrap_or_default();
 
         ui.label(egui::RichText::new(i18n::t("只填想改的项，留空 = 用脚本原值；改动会标黄")).weak());
@@ -895,6 +970,7 @@ impl App {
                 fields.push((i18n::t("并行槽 parallel"), &mut params.parallel, &origin.parallel, false));
 
                 let none_lbl = i18n::t("无");
+                let normal_text = ui.visuals().text_color();
                 for (label, val, origin_val, _is_num) in fields {
                     ui.label(label);
                     // 判断是否改动（标黄）
@@ -902,7 +978,7 @@ impl App {
                     let text_color = if changed {
                         egui::Color32::from_rgb(230, 180, 60)
                     } else {
-                        egui::Color32::WHITE
+                        normal_text
                     };
                     ui.add(
                         egui::TextEdit::singleline(val)
@@ -987,39 +1063,47 @@ impl App {
             }
         }
 
-        // 结果展示
-        if let Some(results) = &self.bench_results {
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(i18n::t("实测结果（按生成速度降序）")).weak());
-            let mut apply_best: Option<(i32, String)> = None;
-            for (i, r) in results.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let mark = if i == 0 { "🏆" } else { "  " };
-                    let color = if i == 0 {
-                        egui::Color32::from_rgb(80, 200, 120)
-                    } else {
-                        egui::Color32::WHITE
-                    };
-                    ui.label(egui::RichText::new(format!(
-                        "{} {} : {:.1} t/s", mark, r.label, r.tps
-                    )).color(color));
-                });
+        // 结果展示（仅展示当前脚本的 bench 结果，防止切脚本后误应用到别的模型）
+        let mut clear_bench = false;
+        if let Some((res_key, results)) = &self.bench_results {
+            if res_key == &key {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(i18n::t("实测结果（按生成速度降序）")).weak());
+                let mut apply_best: Option<(i32, String)> = None;
+                let normal_text = ui.visuals().text_color();
+                for (i, r) in results.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let mark = if i == 0 { "🏆" } else { "  " };
+                        let color = if i == 0 {
+                            egui::Color32::from_rgb(80, 200, 120)
+                        } else {
+                            normal_text
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{} {} : {:.1} t/s", mark, r.label, r.tps))
+                                .color(color),
+                        );
+                    });
+                }
+                if !results.is_empty() {
+                    let best = &results[0];
+                    ui.horizontal(|ui| {
+                        if ui.button(crate::tf!("应用最优（{}）", best.label)).clicked() {
+                            apply_best = Some((best.ngl, best.fa.clone()));
+                        }
+                    });
+                }
+                if let Some((ngl, fa)) = apply_best {
+                    // 把最优 ngl/fa 写入调参表单，用户再点保存，或直接写脚本
+                    params.ngl = ngl.to_string();
+                    params.fa = fa.clone();
+                    self.message = crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa);
+                    clear_bench = true;
+                }
             }
-            if !results.is_empty() {
-                let best = &results[0];
-                ui.horizontal(|ui| {
-                    if ui.button(crate::tf!("应用最优（{}）", best.label)).clicked() {
-                        apply_best = Some((best.ngl, best.fa.clone()));
-                    }
-                });
-            }
-            if let Some((ngl, fa)) = apply_best {
-                // 把最优 ngl/fa 写入调参表单，用户再点保存，或直接写脚本
-                params.ngl = ngl.to_string();
-                params.fa = fa.clone();
-                self.message = crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa);
-                self.bench_results = None;
-            }
+        }
+        if clear_bench {
+            self.bench_results = None;
         }
 
         if do_bench {

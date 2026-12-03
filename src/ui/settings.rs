@@ -881,6 +881,9 @@ impl App {
 
         if strata_clear {
             self.config.strata_path.clear();
+            if let Ok(mut g) = self.strata_slot.lock() {
+                *g = None;
+            }
             let _ = self.config.save();
             self.message = i18n::t("已清除 Strata 路径，恢复自动识别").to_string();
         } else if strata_pick {
@@ -958,11 +961,10 @@ impl App {
         ui.add_space(8.0);
 
         let cur_strata = self.config.strata_path.clone();
-        // 两套检测要对齐：「已安装引擎」扫的是 components/engine/*/strata.exe，
-        // Strata 卡片以前只认 <strata_path>/control/bin/strata.cmd，于是出现
-        // 「上面能显示 0.1.70，下面却写未找到」。这里两种都认。
+        // 两套检测要对齐：既认 strata.cmd / components/engine/*/strata(.exe)，也认 probe 到的 strata_info.bin（覆盖 Linux/PATH）
         let strata_ok = engine::has_strata_cmd(&cur_strata)
-            || crate::system::strata_engine_exe().is_some();
+            || crate::system::strata_engine_exe().is_some()
+            || !strata_info.bin.is_empty();
         egui::Frame::none()
             .fill(card_fill)
             .stroke(egui::Stroke::new(1.0_f32, th.border))
@@ -976,7 +978,8 @@ impl App {
                         let shown = if cur_strata.trim().is_empty() {
                             crate::system::strata_engine_exe()
                                 .map(|p| p.display().to_string())
-                                .unwrap_or_default()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| strata_info.bin.clone())
                         } else {
                             cur_strata.clone()
                         };
@@ -1106,23 +1109,45 @@ impl App {
         );
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(i18n::t("对话端口")).weak());
-            let mut c = self.config.lan_port_chat.clone();
-            if ui
-                .add(egui::TextEdit::singleline(&mut c).desired_width(64.0))
-                .changed()
-            {
-                self.config.lan_port_chat = c;
-                let _ = self.config.save();
+            let r_chat = ui.add(
+                egui::TextEdit::singleline(&mut self.lan_port_chat_buf).desired_width(64.0),
+            );
+            let commit_chat = r_chat.lost_focus()
+                || (r_chat.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if commit_chat {
+                let p = self.lan_port_chat_buf.trim().to_string();
+                if p.parse::<u16>().is_ok_and(|n| n > 0) {
+                    if p != self.config.lan_port_chat {
+                        self.config.lan_port_chat = p.clone();
+                        let _ = self.config.save();
+                    }
+                    self.lan_port_chat_buf = p;
+                } else {
+                    self.lan_port_chat_buf = self.config.lan_port_chat.clone();
+                    self.message = i18n::t("端口号必须是 1~65535 的整数").to_string();
+                    self.message_err = true;
+                }
             }
             ui.add_space(14.0);
             ui.label(egui::RichText::new(i18n::t("绘图端口")).weak());
-            let mut d = self.config.lan_port_draw.clone();
-            if ui
-                .add(egui::TextEdit::singleline(&mut d).desired_width(64.0))
-                .changed()
-            {
-                self.config.lan_port_draw = d;
-                let _ = self.config.save();
+            let r_draw = ui.add(
+                egui::TextEdit::singleline(&mut self.lan_port_draw_buf).desired_width(64.0),
+            );
+            let commit_draw = r_draw.lost_focus()
+                || (r_draw.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if commit_draw {
+                let p = self.lan_port_draw_buf.trim().to_string();
+                if p.parse::<u16>().is_ok_and(|n| n > 0) {
+                    if p != self.config.lan_port_draw {
+                        self.config.lan_port_draw = p.clone();
+                        let _ = self.config.save();
+                    }
+                    self.lan_port_draw_buf = p;
+                } else {
+                    self.lan_port_draw_buf = self.config.lan_port_draw.clone();
+                    self.message = i18n::t("端口号必须是 1~65535 的整数").to_string();
+                    self.message_err = true;
+                }
             }
             ui.add_space(14.0);
             let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);

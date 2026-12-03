@@ -607,10 +607,36 @@ pub fn now_stamp() -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        String::new()
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(days);
+        let hh = rem / 3600;
+        let mm = (rem % 3600) / 60;
+        let ss = rem % 60;
+        format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, hh, mm, ss)
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+#[cfg(target_os = "windows")]
 fn days_in_month(y: i64, m: u32) -> u32 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -626,8 +652,8 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
-/// days 天前的本地日期（YYYY-MM-DD），用于按行过滤旧操作记录。
-fn cutoff_day(days: u32) -> String {
+/// days 天前的日期（YYYY-MM-DD），用于按行过滤旧操作记录。
+pub(super) fn cutoff_day(days: u32) -> String {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -651,7 +677,13 @@ fn cutoff_day(days: u32) -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        String::new()
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let cur_days = secs.div_euclid(86_400);
+        let (y, m, d) = civil_from_days(cur_days - days as i64);
+        format!("{:04}-{:02}-{:02}", y, m, d)
     }
 }
 
@@ -790,6 +822,7 @@ fn log_note_slot() -> &'static std::sync::Mutex<Option<String>> {
     SLOT.get_or_init(|| std::sync::Mutex::new(None))
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn script_log_note(msg: String) {
     if let Ok(mut g) = log_note_slot().lock() {
         *g = Some(msg);
@@ -839,26 +872,52 @@ pub struct StrataSnapshot {
     pub slots: Option<u64>,
 }
 
-/// 从 scripts/strata-path.bat 里取 strata.cmd 的真实路径（设置页可能填的是
-/// `<Strata 目录>/control`，`write_path_env_files` 已把它写对）。
+/// 解析 Strata CLI 可执行路径：先读 scripts/strata-path.bat，再回落到本机 probe。
 fn strata_cmd_from_env() -> Option<std::path::PathBuf> {
     let bat = scripts_dir().join("strata-path.bat");
-    let text = std::fs::read_to_string(bat).ok()?;
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(v) = t.strip_prefix("set \"STRATA=") {
-            let p = v.trim_end_matches('"').trim();
-            if !p.is_empty() {
-                return Some(std::path::PathBuf::from(p));
+    if let Ok(text) = std::fs::read_to_string(bat) {
+        for line in text.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("set \"STRATA=") {
+                let p = v.trim_end_matches('"').trim();
+                if !p.is_empty() {
+                    return Some(std::path::PathBuf::from(p));
+                }
             }
         }
+    }
+    let bin = crate::system::StrataInfo::probe_with_hint(None).bin;
+    if !bin.is_empty() {
+        return Some(std::path::PathBuf::from(bin));
     }
     None
 }
 
+/// 构造跨平台的 Strata CLI 调用命令：`.cmd`/`.bat` 走 `cmd /c`，其余直接执行。
+fn strata_cli_command(cmd: &std::path::Path) -> std::process::Command {
+    let is_batch = cmd
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        .unwrap_or(false);
+    if is_batch {
+        // 注意：不能把整条命令拼成一个带引号的字符串塞进 cmd /c——Windows 会对
+        // 含引号的参数做 MSVCRT 转义（\"），而 cmd 不认反斜杠转义，会把 \" 当命令名。
+        // 分开传参，让 Rust 只给真正含空格的 strata.cmd 路径加引号。
+        let mut c = crate::proc::hidden("cmd");
+        c.arg("/c").arg(cmd);
+        c
+    } else {
+        crate::proc::hidden(cmd)
+    }
+}
+
 fn strata_preset_from_script(s: &ModelScript) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r#"--save-preset\s+"?([A-Za-z0-9_.-]+)"#).expect("valid preset regex")
+    });
     let text = std::fs::read_to_string(&s.path).ok()?;
-    let re = regex::Regex::new("--save-preset\\s+\\\"?([A-Za-z0-9_.-]+)").ok()?;
     re.captures(&text)?.get(1).map(|m| m.as_str().to_string())
 }
 
@@ -866,12 +925,7 @@ fn strata_preset_from_script(s: &ModelScript) -> Option<String> {
 pub fn strata_api_key(s: &ModelScript) -> Option<String> {
     let cmd = strata_cmd_from_env()?;
     let preset = strata_preset_from_script(s)?;
-    // 注意：不能把整条命令拼成一个带引号的字符串塞进 cmd /c——Windows 会对
-    // 含引号的参数做 MSVCRT 转义（\"），而 cmd 不认反斜杠转义，会把 \" 当命令名。
-    // 分开传参，让 Rust 只给真正含空格的 strata.cmd 路径加引号。
-    let key_out = crate::proc::hidden("cmd")
-        .args(["/c"])
-        .arg(&cmd)
+    let key_out = strata_cli_command(&cmd)
         .args(["launch", "--show-key", "--preset"])
         .arg(&preset)
         .output()
@@ -887,11 +941,8 @@ pub fn strata_api_key(s: &ModelScript) -> Option<String> {
 /// 拉一次 strata 服务快照（`strata monitor --once --json`）。
 pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
     let cmd = strata_cmd_from_env()?;
-    let _preset = strata_preset_from_script(s)?;
-    let key = strata_api_key(s)?;
-    let out = crate::proc::hidden("cmd")
-        .args(["/c"])
-        .arg(&cmd)
+    let key = strata_api_key_cached(s, false)?;
+    let out = strata_cli_command(&cmd)
         .args([
             "monitor",
             "--once",

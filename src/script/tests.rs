@@ -728,4 +728,142 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn test_parse_port_rejects_empty_and_zero() {
+        // 空 @port 不应截断，应继续回退解析命令行 --port
+        let s1 = "# @port \nllama-server --port 8199\n";
+        assert_eq!(parse_port(s1).as_deref(), Some("8199"));
+        // 端口 0 无效，也应跳过
+        let s2 = "rem @port 0\nset \"PORT=8201\"\n";
+        assert_eq!(parse_port(s2).as_deref(), Some("8201"));
+    }
+
+    #[test]
+    fn test_meta_key_boundary_no_clobber() {
+        let tmp = std::env::temp_dir().join(format!("ai-launcher-meta-test-{}.sh", std::process::id()));
+        std::fs::write(&tmp, "#!/bin/bash\n# @name_en EnglishName\n# @name: 中文名\n").unwrap();
+        assert_eq!(read_meta(&tmp, "@name").as_deref(), Some("中文名"));
+        assert_eq!(read_meta(&tmp, "@name_en").as_deref(), Some("EnglishName"));
+        set_meta(&tmp, "@name", "新中文名").unwrap();
+        assert_eq!(read_meta(&tmp, "@name").as_deref(), Some("新中文名"));
+        assert_eq!(read_meta(&tmp, "@name_en").as_deref(), Some("EnglishName"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_strata_model_of_boundary_and_quotes() {
+        // 不应把 --model-path 误识别成 -path
+        let s1 = "# comment --model ignored\nstrata launch --model-path /tmp/a --model \"Qwen 3.5\"\n";
+        assert_eq!(strata_model_of(s1), "Qwen 3.5");
+        let s2 = "strata launch --model='org/model-a'\n";
+        assert_eq!(strata_model_of(s2), "org/model-a");
+        let s3 = "REM strata launch --model nope\nstrata launch --model-dir /x\n";
+        assert_eq!(strata_model_of(s3), "");
+    }
+
+    #[test]
+    fn test_inject_extra_args_continuations_and_comments() {
+        let bat = "@echo off\nREM python main.py\npython main.py --port 8188 ^\n  --listen\n";
+        let out = inject_extra_args(bat, "--lowvram");
+        assert!(out.contains("REM python main.py\n"), "REM 注释行不应被修改: {}", out);
+        assert!(
+            out.contains("python main.py --port 8188 --lowvram ^\n"),
+            "参数应插在续行符 ^ 之前: {}",
+            out
+        );
+
+        let sh = "#!/bin/bash\n# python main.py\n$STRATA launch --port 8092 >> out.log 2>&1 &\n";
+        let out2 = inject_extra_args(sh, "--extra 1");
+        assert!(out2.contains("# python main.py\n"));
+        assert!(
+            out2.contains("$STRATA launch --port 8092 --extra 1 >> out.log 2>&1 &"),
+            "参数应插在重定向之前: {}",
+            out2
+        );
+    }
+
+    #[test]
+    fn test_comfy_pure_args_quotes_spaces() {
+        let tmp = std::env::temp_dir().join(format!("ai-launcher-comfy-nodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let nodes = tmp.join("custom_nodes");
+        std::fs::create_dir_all(nodes.join("My Custom Node")).unwrap();
+        std::fs::create_dir_all(nodes.join("ComfyUI-Manager")).unwrap();
+        std::fs::create_dir_all(nodes.join("FreeVideo")).unwrap();
+
+        let args = comfy_pure_args(tmp.to_str().unwrap());
+        assert!(args.contains("ComfyUI-Manager"));
+        assert!(args.contains("\"My Custom Node\""), "含空格节点目录应加引号: {}", args);
+        assert!(!args.to_ascii_lowercase().contains("freevideo"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_apply_tune_skips_comments_and_handles_aliases() {
+        let script = "# --ctx-size 4096\nREM -ngl 10\nllama-server -c 8192 -ngl 32 -fa off -t 4\n";
+        let p = TuneParams {
+            ctx: "32768".to_string(),
+            ngl: "99".to_string(),
+            fa: "on".to_string(),
+            threads: "8".to_string(),
+            ..Default::default()
+        };
+        let out = apply_tune(script, &p);
+        assert!(out.contains("# --ctx-size 4096\n"), "# 注释不应被改动: {}", out);
+        assert!(out.contains("REM -ngl 10\n"), "REM 注释不应被改动: {}", out);
+        assert!(out.contains("-c 32768"), "应替换短参数 -c: {}", out);
+        assert!(out.contains("-ngl 99"), "应替换短参数 -ngl: {}", out);
+        assert!(out.contains("-fa on"), "应替换短参数 -fa: {}", out);
+        assert!(out.contains("-t 8"), "应替换短参数 -t: {}", out);
+    }
+
+    #[test]
+    fn test_fix_script_paths_preserves_exe_suffix() {
+        let tmp = std::env::temp_dir().join(format!("ai-launcher-fixpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let sp = tmp.join("01-test.bat");
+        let old_exe = r"D:\old\llama\llama-server.exe";
+        std::fs::write(&sp, format!("@echo off\n\"{}\" --port 8092\n", old_exe)).unwrap();
+        let s = ModelScript {
+            num: "01".to_string(),
+            name: "test".to_string(),
+            kind: ScriptKind::Llama,
+            port: "8092".to_string(),
+            path: sp.clone(),
+            running: false,
+            loading: false,
+            model_files: Vec::new(),
+        };
+        let issue = PathIssue {
+            file: "01-test.bat".to_string(),
+            script_path: sp.clone(),
+            path: old_exe.to_string(),
+            engine: "llama.cpp".to_string(),
+            fix_to: r"E:\new\llama".to_string(),
+        };
+        let fixed = fix_script_paths(&s, &[issue]).unwrap();
+        assert_eq!(fixed, 1);
+        let content = std::fs::read_to_string(&sp).unwrap();
+        assert!(
+            content.contains(r"E:\new\llama\llama-server.exe"),
+            "替换路径应保留 llama-server.exe 后缀: {}",
+            content
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_now_stamp_and_cutoff_day_valid_ymd() {
+        let stamp = metrics::now_stamp();
+        assert!(stamp.len() >= 19, "时间戳格式应为 YYYY-MM-DD HH:MM:SS: {}", stamp);
+        assert_eq!(&stamp[4..5], "-");
+        assert_eq!(&stamp[7..8], "-");
+        let cutoff = metrics::cutoff_day(7);
+        assert_eq!(cutoff.len(), 10, "cutoff_day 应为 YYYY-MM-DD: {}", cutoff);
+        assert_eq!(&cutoff[4..5], "-");
+        assert_eq!(&cutoff[7..8], "-");
+        assert!(&cutoff[..] <= &stamp[..10]);
+    }
+
 }

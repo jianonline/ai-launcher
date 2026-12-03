@@ -168,6 +168,8 @@ struct App {
     log_show_launch: bool,
     /// 用量页：后台线程拉取 /metrics 的缓存（端口 → 结果），绝不在 UI 线程同步阻塞
     usage_cache: std::sync::Arc<std::sync::Mutex<Option<(String, Option<script::TokenUsage>)>>>,
+    usage_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    usage_view: Option<(String, Option<script::TokenUsage>)>,
     usage_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     usage_at: Option<(String, std::time::Instant)>,
     /// 右侧当前 tab
@@ -177,23 +179,24 @@ struct App {
     tune_origin: Option<TuneParams>,
     /// 调参页：调参状态对应的脚本路径
     tune_num: Option<String>,
-    /// Strata 调参页：上一次「查看计划」的输出 + 后台拉取状态
-    strata_plan: Option<String>,
+    /// Strata 调参页：上一次「查看计划」的输出 + 后台拉取状态（绑定脚本 key）
+    strata_plan: Option<(String, String)>,
     strata_plan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    strata_plan_slot: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    strata_plan_slot: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
     /// Strata 调参页：缓存当前脚本的 model / @vision / @api_key（避免每帧读盘与逐字写盘）
     strata_meta_path: Option<std::path::PathBuf>,
     strata_model_cache: String,
     strata_vision_cache: String,
     strata_api_key_buf: String,
     strata_api_key_saved: String,
-    /// Strata 调参页：后台调参任务的输出（实时追加）
+    /// Strata 调参页：后台调参任务所属脚本 key 与输出（实时追加）
+    strata_tune_key: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     strata_tune_out: std::sync::Arc<std::sync::Mutex<String>>,
     /// Strata 调参页：是否有调参任务在跑
     strata_tune_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Strata 调参页：结束标记（Some(成功与否/耗时)）
-    strata_tune_done: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    /// Strata 启动参数：当前脚本的编辑状态与对应编号
+    /// Strata 调参页：结束标记（Some((脚本 key, 是否成功, 摘要文案))）
+    strata_tune_done: std::sync::Arc<std::sync::Mutex<Option<(String, bool, String)>>>,
+    /// Strata 启动参数：当前脚本的编辑状态与对应脚本 key
     strata_params: Option<script::StrataTuneParams>,
     strata_params_num: Option<String>,
     /// Strata 调参页：模式 quick / thorough
@@ -206,7 +209,7 @@ struct App {
     strata_model_edit_key: Option<String>,
     strata_model_ctx: String,
     strata_model_parallel: String,
-    /// ComfyUI 调参页状态
+    /// ComfyUI 调参页状态（按脚本 key 绑定）
     comfy_edit: script::ComfyParams,
     comfy_num: Option<String>,
     comfy_wf: Vec<script::ComfyWorkflow>,
@@ -220,12 +223,14 @@ struct App {
     picker_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ver_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     bg_ui_results: std::sync::Arc<std::sync::Mutex<Vec<BgUiResult>>>,
-    /// 设置页「日志保留天数 / 出图目录 / 代理」输入缓冲（跨帧持久、失焦/回车/按钮才落盘）
+    /// 设置页「日志保留天数 / 出图目录 / 代理 / 局域网端口」输入缓冲（跨帧持久、失焦/回车/按钮才落盘）
     log_days_buf: String,
     output_path_buf: String,
     output_path_synced: String,
     proxy_buf: String,
     proxy_synced: String,
+    lan_port_chat_buf: String,
+    lan_port_draw_buf: String,
     /// 环境检测结果 / 后台任务标志
     env_items: std::sync::Arc<std::sync::Mutex<Option<Vec<system::EnvItem>>>>,
     env_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -241,8 +246,8 @@ struct App {
     llama_stats_at: Option<(String, std::time::Instant)>,
     /// 已经下发给窗口的置顶状态（只在变化时发 ViewportCommand）
     applied_top: bool,
-    /// 一键优化：bench 结果
-    bench_results: Option<Vec<BenchPoint>>,
+    /// 一键优化：bench 结果（绑定脚本 key）
+    bench_results: Option<(String, Vec<BenchPoint>)>,
     /// 一键优化：是否正在跑
     bench_running: bool,
     /// 一键优化：进度消息
@@ -250,7 +255,7 @@ struct App {
     /// 一键优化：后台任务忙碌标志（配合 BusyGuard 防异常后卡死）
     bench_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 一键优化：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）
-    bench_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Option<Vec<BenchPoint>>>>>>,
+    bench_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, Vec<BenchPoint>)>>>>>,
     /// 应用配置（llama.cpp 路径等）
     config: Config,
     /// 本机局域网 IP 缓存（进设置页时不用每次跑 PowerShell）
@@ -277,6 +282,8 @@ struct App {
     procs: std::sync::Arc<std::sync::Mutex<String>>,
     /// 后台进程探测是否还在跑，避免重复 spawn
     procs_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 后台状态/进程探测完成后置 true，让下一帧立刻 refresh 同步最新结果
+    probe_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 本程序点过「启动」的脚本路径：只用来认领「加载中」，
     /// 同端口/同 gguf 的另一条不会被误标成黄圈。
     launching: std::collections::HashSet<String>,
@@ -384,7 +391,19 @@ impl App {
                 scripts = script::scan_scripts();
             }
         }
+        script::set_lan_share(cfg0.lan_share);
         let status = SystemStatus::probe();
+        // 如果上次退出前 engine-job.json 已经 done，启动时视为已处理，避免覆盖用户后来手动改过的路径
+        let engine_job = engine::read_job();
+        let engine_applied = engine_job.done;
+        let log_days_buf = cfg0.log_retention_days.to_string();
+        let output_path_buf = cfg0.output_path.clone();
+        let output_path_synced = cfg0.output_path.clone();
+        let proxy_buf = cfg0.proxy.clone();
+        let proxy_synced = cfg0.proxy.clone();
+        let lan_port_chat_buf = cfg0.lan_port_chat.clone();
+        let lan_port_draw_buf = cfg0.lan_port_draw.clone();
+        let launch_log = script::load_ops_log(cfg0.log_retention_days);
         Self {
             scripts,
             saya_logo,
@@ -400,9 +419,11 @@ impl App {
             message_since: None,
             message_seen: String::new(),
             was_running: std::collections::HashSet::new(),
-            launch_log: script::load_ops_log(cfg0.log_retention_days),
+            launch_log,
             log_show_launch: false,
             usage_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            usage_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            usage_view: None,
             usage_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             usage_at: None,
             tab: Tab::Detail,
@@ -414,6 +435,7 @@ impl App {
             strata_vision_cache: String::new(),
             strata_api_key_buf: String::new(),
             strata_api_key_saved: String::new(),
+            strata_tune_key: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_tune_out: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
             strata_tune_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_tune_done: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -439,11 +461,13 @@ impl App {
             picker_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ver_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bg_ui_results: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            log_days_buf: cfg0.log_retention_days.to_string(),
-            output_path_buf: cfg0.output_path.clone(),
-            output_path_synced: cfg0.output_path.clone(),
-            proxy_buf: cfg0.proxy.clone(),
-            proxy_synced: cfg0.proxy.clone(),
+            log_days_buf,
+            output_path_buf,
+            output_path_synced,
+            proxy_buf,
+            proxy_synced,
+            lan_port_chat_buf,
+            lan_port_draw_buf,
             env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
@@ -459,11 +483,7 @@ impl App {
             bench_msg: String::new(),
             bench_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bench_handle: None,
-            config: {
-                let c = Config::load();
-                script::set_lan_share(c.lan_share);
-                c
-            },
+            config: cfg0,
             lan_ips: system::lan_ips(),
             model_store: ModelStore::load(),
             tune_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -478,6 +498,7 @@ impl App {
             // 首次同步探测一次，避免第一帧全部显示「未运行」
             procs: std::sync::Arc::new(std::sync::Mutex::new(system::all_processes())),
             procs_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            probe_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             launching: std::collections::HashSet::new(),
             last_launch: None,
             settings_section: 0,
@@ -497,8 +518,8 @@ impl App {
             comfy_ver: None,
             strata_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            engine_job: engine::read_job(),
-            engine_applied: false,
+            engine_job,
+            engine_applied,
             engine_poll_at: std::time::Instant::now(),
         }
     }
@@ -512,6 +533,7 @@ impl App {
         }
         let cell = self.status_cache.clone();
         let busy = self.status_busy.clone();
+        let dirty = self.probe_dirty.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
@@ -519,6 +541,7 @@ impl App {
             if let Ok(mut g) = cell.lock() {
                 *g = s;
             }
+            dirty.store(true, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
@@ -655,6 +678,7 @@ impl App {
         }
         self.usage_at = Some((cache_key.clone(), std::time::Instant::now()));
         let cell = self.usage_cache.clone();
+        let dirty = self.usage_dirty.clone();
         let busy = self.usage_busy.clone();
         let ctx = ctx.clone();
         let port_owned = port.to_string();
@@ -668,6 +692,7 @@ impl App {
             if let Ok(mut g) = cell.lock() {
                 *g = Some((cache_key, u));
             }
+            dirty.store(true, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
@@ -851,20 +876,20 @@ impl App {
         // 界面还挂着一句「已启动 02 号…」，就是「显示已启动、实际没起来」的元凶之一。
         // 能读到报错日志就把原因带出来，读不到就只说已停止。
         {
-            let mut stopped: Option<String> = None;
+            let mut stopped: Option<(String, String)> = None;
             for s in &self.scripts {
                 let key = script::script_key(s);
                 if s.running {
                     self.was_running.insert(key);
                 } else if self.was_running.remove(&key) && stopped.is_none() {
-                    stopped = Some(s.num.clone());
+                    stopped = Some((key, s.num.clone()));
                 }
             }
-            if let Some(num) = stopped {
+            if let Some((skey, num)) = stopped {
                 let reason = self
                     .scripts
                     .iter()
-                    .find(|s| s.num == num)
+                    .find(|s| script::script_key(s) == skey)
                     .and_then(script::log_tail_reason);
                 match reason {
                     Some(r) => {
@@ -899,6 +924,7 @@ impl App {
         }
         let cell = self.procs.clone();
         let busy = self.procs_busy.clone();
+        let dirty = self.probe_dirty.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
@@ -906,6 +932,7 @@ impl App {
             if let Ok(mut g) = cell.lock() {
                 *g = procs;
             }
+            dirty.store(true, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
@@ -1018,6 +1045,7 @@ impl App {
         self.bench_msg = i18n::t("正在跑基准测试（先停模型释放显存，约需 1~3 分钟）…").to_string();
         self.bench_results = None;
 
+        let skey = script::script_key(&s);
         let all = self.scripts.clone();
         let handle = Arc::new(Mutex::new(None));
         let h2 = handle.clone();
@@ -1025,14 +1053,15 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
-            // 在后台线程停掉当前运行的模型（释放显存，避免 bench OOM 且不卡 UI）
+            // 在后台线程停掉当前运行的脚本和直启模型（释放显存，避免 bench OOM 且不卡 UI）
             for other in &all {
                 if other.running || other.loading {
                     let _ = script::stop_script(other);
                 }
             }
+            script::kill_owned_model_pids();
             std::thread::sleep(std::time::Duration::from_secs(3));
-            let res = script::bench_optimize(&s);
+            let res = script::bench_optimize(&s).map(|pts| (skey, pts));
             if let Ok(mut guard) = h2.lock() {
                 *guard = Some(res);
             }
@@ -1047,8 +1076,8 @@ impl App {
         if let Some(handle) = self.bench_handle.take() {
             let polled = handle.lock().map(|mut guard| guard.take()).map_err(|_| ());
             match polled {
-                Ok(Some(Some(res))) => {
-                    self.bench_results = Some(res);
+                Ok(Some(Some((skey, res)))) => {
+                    self.bench_results = Some((skey, res));
                     self.bench_running = false;
                     self.bench_msg = i18n::t("基准测试完成").to_string();
                 }
@@ -1155,7 +1184,7 @@ impl App {
             return;
         }
         let eng = script::resolve_engine(&m);
-        let sb = if eng == "strata" {
+        let mut sb = if eng == "strata" {
             self.strata_slot
                 .lock()
                 .ok()
@@ -1164,6 +1193,12 @@ impl App {
         } else {
             String::new()
         };
+        let strata_hint = if self.config.strata_path.trim().is_empty() {
+            None
+        } else {
+            Some(self.config.strata_path.clone())
+        };
+        let strata_slot = self.strata_slot.clone();
         let lan_port = self.lan_port_for(script::ScriptKind::Llama);
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
@@ -1173,6 +1208,14 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let msg = if eng == "strata" {
+                // 首次直启 Strata 时可能还没打开过设置/调参页，后台按需探测一次并回填缓存
+                if sb.is_empty() {
+                    let info = system::StrataInfo::probe_with_hint(strata_hint.as_deref());
+                    sb = info.bin.clone();
+                    if let Ok(mut g) = strata_slot.lock() {
+                        *g = Some(info);
+                    }
+                }
                 script::start_strata_direct(&sb, &m, lan_port.as_deref())
             } else {
                 script::start_llama_direct(&llama_dir, &m, lan_port.as_deref())
@@ -1182,7 +1225,9 @@ impl App {
                 || msg.contains("已被占用")
                 || msg.contains("找不到")
                 || msg.contains("未安装")
+                || msg.contains("未知")
                 || msg.contains("Failed")
+                || msg.contains("Unknown")
                 || msg.contains("not found")
                 || msg.contains("in use");
             if let Ok(mut g) = slot.lock() {

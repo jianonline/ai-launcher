@@ -468,6 +468,15 @@ fn migrate_legacy_data(portable: &std::path::Path) {
 #[cfg(not(target_os = "windows"))]
 fn migrate_legacy_data(_portable: &std::path::Path) {}
 
+fn strip_meta_key<'a>(rest: &'a str, key: &str) -> Option<&'a str> {
+    let v = rest.strip_prefix(key)?;
+    if v.is_empty() || v.starts_with(char::is_whitespace) || v.starts_with(':') {
+        Some(v.trim_start().trim_start_matches(':').trim())
+    } else {
+        None
+    }
+}
+
 fn parse_meta(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {
         let mut line = line.trim();
@@ -482,18 +491,23 @@ fn parse_meta(content: &str, key: &str) -> Option<String> {
             line = rest.trim();
         }
         let line = line.trim_start_matches('#').trim();
-        if let Some(rest) = line.strip_prefix(key) {
-            return Some(rest.trim().to_string());
+        if let Some(v) = strip_meta_key(line, key) {
+            return Some(v.to_string());
         }
     }
     None
 }
 
+fn is_valid_port_str(s: &str) -> bool {
+    !s.is_empty() && s.parse::<u16>().is_ok_and(|n| n > 0)
+}
+
 fn parse_port(content: &str) -> Option<String> {
     // 优先读 @port 元数据
     if let Some(p) = parse_meta(content, "@port") {
-        if p.chars().all(|c| c.is_ascii_digit()) {
-            return Some(p);
+        let p = p.trim();
+        if is_valid_port_str(p) {
+            return Some(p.to_string());
         }
     }
     // 找 PORT=xxx（兼容 .sh 的 PORT=8092 和 .bat 的 set "PORT=8292"）
@@ -501,13 +515,43 @@ fn parse_port(content: &str) -> Option<String> {
         // 处理 ${SAYA_PORT:-8081} 这种
         if v.contains(":-") {
             if let Some(start) = v.rfind(":-") {
-                let num = v[start + 2..].trim_matches('}');
-                if num.chars().all(|c| c.is_ascii_digit()) {
+                let num = v[start + 2..].trim_matches('}').trim();
+                if is_valid_port_str(num) {
                     return Some(num.to_string());
                 }
             }
-        } else if v.chars().all(|c| c.is_ascii_digit()) {
-            return Some(v.to_string());
+        } else if is_valid_port_str(v.trim()) {
+            return Some(v.trim().to_string());
+        }
+    }
+    // 兜底：非注释命令行里的 --port N / --port=N
+    for line in content.lines() {
+        let t = line.trim();
+        let tl = t.to_ascii_lowercase();
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with("::")
+            || tl == "rem"
+            || tl.starts_with("rem ")
+            || tl.starts_with("rem\t")
+        {
+            continue;
+        }
+        let tokens: Vec<&str> = t.split_whitespace().collect();
+        for (i, tok) in tokens.iter().enumerate() {
+            if let Some(v) = tok.strip_prefix("--port=") {
+                let v = v.trim_matches('"').trim_matches('\'');
+                if is_valid_port_str(v) {
+                    return Some(v.to_string());
+                }
+            } else if *tok == "--port" {
+                if let Some(next) = tokens.get(i + 1) {
+                    let v = next.trim_matches('"').trim_matches('\'');
+                    if is_valid_port_str(v) {
+                        return Some(v.to_string());
+                    }
+                }
+            }
         }
     }
     None
@@ -561,8 +605,10 @@ fn extract_model_files(content: &str) -> Vec<String> {
 /// 脚本里引用了已经不存在的引擎路径（把 llama.cpp / ComfyUI / strata 搬了家之后最常见）。
 #[derive(Clone, Debug)]
 pub struct PathIssue {
-    /// 脚本文件名
+    /// 脚本显示名
     pub file: String,
+    /// 脚本完整路径（防同名脚本互相串改）
+    pub script_path: PathBuf,
     /// 脚本里写的、现在已经不存在的路径
     pub path: String,
     /// 归到哪个引擎：llama / sd / comfy / strata
@@ -584,10 +630,16 @@ fn abs_paths(text: &str) -> Vec<String> {
         // 排除 `http://` 之类：前一个字符不能是字母（否则是协议名的一部分）
         let prev_ok = i == 0 || !cs[i - 1].is_alphanumeric();
         if is_drive && prev_ok {
+            let in_quotes = i > 0 && (cs[i - 1] == '"' || cs[i - 1] == '\'');
+            let quote_ch = if in_quotes { cs[i - 1] } else { '\0' };
             let mut j = i;
             while j < cs.len() {
                 let d = cs[j];
-                if matches!(
+                if in_quotes {
+                    if d == quote_ch || matches!(d, '\n' | '\r' | '<' | '>' | '|' | '*' | '?') {
+                        break;
+                    }
+                } else if matches!(
                     d,
                     '"' | '<' | '>' | '|' | '*' | '?' | '\n' | '\r' | '%' | ')' | '(' | ';' | ' '
                 ) {
@@ -596,7 +648,7 @@ fn abs_paths(text: &str) -> Vec<String> {
                 j += 1;
             }
             let p: String = cs[i..j].iter().collect();
-            let p = p.trim_end_matches(['\\', '/']).to_string();
+            let p = p.trim().trim_end_matches(['\\', '/']).to_string();
             if p.len() > 3 {
                 out.push(p);
             }
@@ -647,6 +699,7 @@ pub fn check_script_paths(
                 }
                 out.push(PathIssue {
                     file: s.name.clone(),
+                    script_path: s.path.clone(),
                     path: path.clone(),
                     engine: engine.to_string(),
                     fix_to: target.to_string(),
@@ -659,20 +712,30 @@ pub fn check_script_paths(
 }
 
 /// 按 check_script_paths 的结果改脚本：把失效路径换成设置里的新路径。
-/// 保留原来的换行风格（.bat 必须 CRLF），并先写一份 .bak。
+/// 保留原来的换行风格（.bat 必须 CRLF），并先写一份 .bak；若原路径指向可执行文件，保留其文件名后缀。
 pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Result<usize> {
     let content = std::fs::read_to_string(&s.path)?;
     let mut fixed = content.clone();
     let mut n = 0usize;
     for it in issues {
-        if it.file != s.name {
+        if it.script_path != s.path {
             continue;
         }
-        let to = if it.path.contains('/') {
+        let sep = if it.path.contains('/') { "/" } else { "\\" };
+        let mut to = if it.path.contains('/') {
             it.fix_to.replace('\\', "/")
         } else {
             it.fix_to.clone()
         };
+        let old_low = it.path.to_ascii_lowercase();
+        if old_low.ends_with(".exe") || old_low.ends_with(".cmd") || old_low.ends_with(".bat") {
+            let to_low = to.to_ascii_lowercase();
+            if !(to_low.ends_with(".exe") || to_low.ends_with(".cmd") || to_low.ends_with(".bat")) {
+                if let Some(fname) = it.path.rsplit(['\\', '/']).next() {
+                    to = format!("{}{}{}", to.trim_end_matches(['\\', '/']), sep, fname);
+                }
+            }
+        }
         if fixed.contains(&it.path) {
             fixed = fixed.replace(&it.path, &to);
             n += 1;
@@ -732,12 +795,9 @@ pub fn read_meta(path: &std::path::Path, key: &str) -> Option<String> {
                 rest = r.trim_start();
             }
         }
-        if let Some(v) = rest.strip_prefix(key) {
-            if v.is_empty() || v.starts_with(char::is_whitespace) || v.starts_with(':') {
-                let v = v.trim();
-                if !v.is_empty() {
-                    return Some(v.to_string());
-                }
+        if let Some(v) = strip_meta_key(rest, key) {
+            if !v.is_empty() {
+                return Some(v.to_string());
             }
         }
     }
@@ -766,7 +826,7 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
                 rest = r.trim_start();
             }
         }
-        if rest.starts_with(key) {
+        if strip_meta_key(rest, key).is_some() {
             *line = new_line.clone();
             replaced = true;
             break;
@@ -794,15 +854,28 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
 /// 修改脚本端口：改写 PORT= 变量和 @port 元数据（同时兼容 .sh 与 .bat，保留原引号与换行风格）。
 pub fn update_port(content: &str, new_port: &str) -> String {
     use regex::Regex;
+    use std::sync::OnceLock;
     let sep = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
 
+    static RE_META: OnceLock<Regex> = OnceLock::new();
+    static RE_BAT: OnceLock<Regex> = OnceLock::new();
+    static RE_SH: OnceLock<Regex> = OnceLock::new();
     // @port 元数据：支持 `# @port 8092` / `rem @port 8292` / `REM @port 8292` / `:: @port 8292`
-    let re_meta = Regex::new(r"^(?P<pfx>\s*(?:#|(?i:rem)\s+|::)\s*@port\s+)\d+(?P<sfx>\s*)$").unwrap();
+    let re_meta = RE_META.get_or_init(|| {
+        Regex::new(r"^(?P<pfx>\s*(?:#|(?i:rem)\s+|::)\s*@port\s+)\d+(?P<sfx>\s*)$")
+            .expect("valid meta port regex")
+    });
     // .bat: `set "PORT=8292"` / `set PORT=8292`
-    let re_bat = Regex::new(r#"^(?P<pfx>\s*(?i:set)\s+"?PORT=)\d+(?P<sfx>"?\s*)$"#).unwrap();
+    let re_bat = RE_BAT.get_or_init(|| {
+        Regex::new(r#"^(?P<pfx>\s*(?i:set)\s+"?PORT=)\d+(?P<sfx>"?\s*)$"#)
+            .expect("valid bat port regex")
+    });
     // .sh: `PORT=8092` / `export PORT=8092` / `PORT="8092"`
-    let re_sh = Regex::new(r#"^(?P<pfx>\s*(?:export\s+)?PORT="?'?)\d+(?P<sfx>"?'?\s*)$"#).unwrap();
+    let re_sh = RE_SH.get_or_init(|| {
+        Regex::new(r#"^(?P<pfx>\s*(?:export\s+)?PORT="?'?)\d+(?P<sfx>"?'?\s*)$"#)
+            .expect("valid sh port regex")
+    });
 
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
@@ -1068,32 +1141,53 @@ pub fn find_mmproj(model_path: &str) -> Option<String> {
 
 /// 从 strata 脚本内容里解析 `--model XXX`（`strata tune auto` 的 target）。
 ///
-/// 只认命令意义上的行（跳过 `rem` / `#` / `::` 注释），支持 `--model x` 与
-/// `--model=x` 两种写法；取不到返回空串，调用方据此禁用调参按钮。
+/// 只认命令意义上的行（跳过 `rem` / `#` / `::` 注释），支持 `--model x`、`--model=x`
+/// 以及带单/双引号的值，避免把 `--model-path` 误匹配成 `-path`；取不到返回空串。
 pub fn strata_model_of(content: &str) -> String {
     for raw in content.lines() {
         let t = raw.trim();
+        let tl = t.to_ascii_lowercase();
         if t.is_empty()
             || t.starts_with('#')
             || t.starts_with("::")
-            || t.to_lowercase().starts_with("rem ")
-            || t == "rem"
+            || tl.starts_with("rem ")
+            || tl.starts_with("rem\t")
+            || tl == "rem"
         {
             continue;
         }
-        if let Some(pos) = t.find("--model") {
-            let mut rest = &t[pos + "--model".len()..];
-            rest = rest.trim_start();
-            if let Some(r) = rest.strip_prefix('=') {
-                rest = r.trim_start();
+        let mut search = t;
+        while let Some(pos) = search.find("--model") {
+            let prev_ok = pos == 0
+                || search[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            let after = &search[pos + "--model".len()..];
+            if prev_ok {
+                let val_part = if let Some(r) = after.strip_prefix('=') {
+                    Some(r.trim_start())
+                } else if after.starts_with(char::is_whitespace) {
+                    Some(after.trim_start())
+                } else {
+                    None
+                };
+                if let Some(rest) = val_part {
+                    let v = if let Some(q) = rest.strip_prefix('"') {
+                        q.split('"').next().unwrap_or("").to_string()
+                    } else if let Some(q) = rest.strip_prefix('\'') {
+                        q.split('\'').next().unwrap_or("").to_string()
+                    } else {
+                        rest.chars()
+                            .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                            .collect()
+                    };
+                    if !v.is_empty() {
+                        return v;
+                    }
+                }
             }
-            let v: String = rest
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
-                .collect();
-            if !v.is_empty() {
-                return v;
-            }
+            search = after;
         }
     }
     String::new()

@@ -4,6 +4,7 @@
 //! 进度通过 `%LOCALAPPDATA%\ai-launcher\engine-job.json` 回传，界面轮询读它。
 
 use std::path::PathBuf;
+#[cfg(target_os = "windows")]
 use std::process::Command;
 
 #[cfg(windows)]
@@ -11,9 +12,6 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-pub const LLAMA_REPO: &str = "ggml-org/llama.cpp";
-pub const STRATA_REPO: &str = "Niko1221/Strata";
 
 /// 后台任务的状态，字段与 json 一一对应。
 #[derive(Clone, Debug, Default)]
@@ -30,8 +28,21 @@ pub struct Job {
 }
 
 pub fn appdata_dir() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(base).join("ai-launcher")
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(base).join("ai-launcher")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("ai-launcher");
+            }
+        }
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(".local").join("share").join("ai-launcher")
+    }
 }
 
 /// 程序自己所在的目录（引擎默认装到这里的子目录）。
@@ -118,6 +129,7 @@ fn proxy_store() -> &'static std::sync::Mutex<String> {
     STORE.get_or_init(|| std::sync::Mutex::new(String::new()))
 }
 
+#[cfg(target_os = "windows")]
 fn current_proxy() -> String {
     proxy_store()
         .lock()
@@ -127,26 +139,34 @@ fn current_proxy() -> String {
 }
 
 fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
-    let mut cmd = Command::new("powershell");
-    cmd.arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-ExecutionPolicy")
-        .arg("Bypass")
-        .arg("-File")
-        .arg(script);
-    let proxy = current_proxy();
-    if proxy.is_empty() {
-        cmd.env_remove("AI_LAUNCHER_PROXY");
-    } else {
-        cmd.env("AI_LAUNCHER_PROXY", proxy);
-    }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "windows"))]
     {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = script;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            crate::i18n::t("自动下载引擎目前仅支持 Windows，请手动指定目录"),
+        ));
     }
-    // 不 wait：让它在后台跑，Child 掉了进程也继续
-    let _ = cmd.spawn()?;
-    Ok(())
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("powershell");
+        cmd.arg("-NoProfile")
+            .arg("-NonInteractive")
+            .arg("-ExecutionPolicy")
+            .arg("Bypass")
+            .arg("-File")
+            .arg(script);
+        let proxy = current_proxy();
+        if proxy.is_empty() {
+            cmd.env_remove("AI_LAUNCHER_PROXY");
+        } else {
+            cmd.env("AI_LAUNCHER_PROXY", proxy);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        // 不 wait：让它在后台跑，Child 掉了进程也继续
+        let _ = cmd.spawn()?;
+        Ok(())
+    }
 }
 
 fn progress_fn(kind: &str) -> String {
@@ -185,27 +205,34 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
     $handler.UseProxy = $true
   }
   $client = New-Object System.Net.Http.HttpClient($handler)
-  $client.Timeout = [TimeSpan]::FromHours(3)
-  $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
-  $resp.EnsureSuccessStatusCode() | Out-Null
-  if ($size -le 0) { $size = [int64]$resp.Content.Headers.ContentLength }
-  $src = $resp.Content.ReadAsStreamAsync().Result
-  $fs = [IO.File]::Create($out)
-  $buf = New-Object byte[] (1048576)
-  $got = 0
-  $last = -10.0
-  while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
-    $fs.Write($buf, 0, $n)
-    $got += $n
-    $pct = 0.0
-    if ($size -gt 0) { $pct = [math]::Round($got * 100.0 / $size, 1) }
-    if (($pct - $last) -ge 1.0) {
-      $d = ('{0:N0} / {1:N0} MB' -f ($got / 1MB), ($size / 1MB))
-      SetProg $phase $pct $d $false $false $ver ''
-      $last = $pct
+  $src = $null
+  $fs = $null
+  try {
+    $client.Timeout = [TimeSpan]::FromHours(3)
+    $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).Result
+    $resp.EnsureSuccessStatusCode() | Out-Null
+    if ($size -le 0) { $size = [int64]$resp.Content.Headers.ContentLength }
+    $src = $resp.Content.ReadAsStreamAsync().Result
+    $fs = [IO.File]::Create($out)
+    $buf = New-Object byte[] (1048576)
+    $got = 0
+    $last = -10.0
+    while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
+      $fs.Write($buf, 0, $n)
+      $got += $n
+      $pct = 0.0
+      if ($size -gt 0) { $pct = [math]::Round($got * 100.0 / $size, 1) }
+      if (($pct - $last) -ge 1.0) {
+        $d = ('{0:N0} / {1:N0} MB' -f ($got / 1MB), ($size / 1MB))
+        SetProg $phase $pct $d $false $false $ver ''
+        $last = $pct
+      }
     }
+  } finally {
+    if ($fs) { $fs.Dispose() }
+    if ($src) { $src.Dispose() }
+    if ($client) { $client.Dispose() }
   }
-  $fs.Dispose(); $src.Dispose(); $client.Dispose()
 }
 "#
 }
@@ -320,11 +347,6 @@ try {{
     run_hidden(&script)
 }
 
-/// 路径里是否有 llama-server.exe。
-pub fn has_llama_server(dir: &str) -> bool {
-    !dir.is_empty() && std::path::Path::new(dir).join("llama-server.exe").is_file()
-}
-
 /// 路径里是否有 control\bin\strata.cmd。
 pub fn has_strata_cmd(dir: &str) -> bool {
     !dir.is_empty()
@@ -333,25 +355,4 @@ pub fn has_strata_cmd(dir: &str) -> bool {
             .join("bin")
             .join("strata.cmd")
             .is_file()
-}
-
-/// 挑一个「本机看着像装过 llama.cpp」的目录（找不到返回空）。
-pub fn guess_llama_dir() -> String {
-    let mut cands: Vec<String> = Vec::new();
-    if let Ok(v) = std::env::var("LLAMA_DIR") {
-        cands.push(v);
-    }
-    cands.push(r"D:\llama".to_string());
-    if let Ok(d) = std::fs::read_dir(r"D:\llama") {
-        for e in d.flatten() {
-            let p = e.path();
-            if p.is_dir() && p.join("llama-server.exe").is_file() {
-                cands.push(p.to_string_lossy().to_string());
-            }
-        }
-    }
-    cands
-        .into_iter()
-        .find(|c| has_llama_server(c))
-        .unwrap_or_default()
 }

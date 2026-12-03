@@ -72,7 +72,7 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from("config.json"))
     }
 
-    /// 从 config.json 加载。
+    /// 从 config.json 加载；若文件损坏则自动备份为 `.corrupt.<ts>` 再回落默认，避免下次保存永久覆盖丢失数据。
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(content) = std::fs::read_to_string(&path) {
@@ -111,9 +111,11 @@ impl Config {
                     log_retention_days: v
                         .get("log_retention_days")
                         .and_then(|x| x.as_u64())
-                        .map(|n| n as u32)
+                        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
                         .unwrap_or(3),
                 };
+            } else if !content.trim().is_empty() {
+                backup_corrupt_file(&path);
             }
         }
         Config::default()
@@ -122,7 +124,7 @@ impl Config {
     /// 保存到 config.json。
     pub fn save(&self) -> std::io::Result<()> {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::json!({
@@ -143,14 +145,30 @@ impl Config {
             "open_browser": self.open_browser,
             "log_retention_days": self.log_retention_days,
         });
-        atomic_write(&path, serde_json::to_string_pretty(&json).unwrap().as_bytes())
+        let text = serde_json::to_string_pretty(&json)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        atomic_write(&path, text.as_bytes())
     }
+}
+
+/// 损坏的 JSON 配置文件在回落默认值之前先保留一份 `.corrupt.<ts>` 备份，防止下次保存永久抹掉原内容。
+pub fn backup_corrupt_file(path: &std::path::Path) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    let bak = path.with_file_name(format!("{}.corrupt.{}", name, ts));
+    let _ = std::fs::copy(path, &bak);
 }
 
 /// 原子写文件：先写同目录临时文件再替换目标文件，防止写入中途崩溃把配置/模型库截断成空文件。
 pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let name = path

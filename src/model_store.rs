@@ -114,6 +114,8 @@ impl ModelStore {
                     }
                 }
                 return store;
+            } else if !content.trim().is_empty() {
+                crate::config::backup_corrupt_file(&path);
             }
         }
         ModelStore::default()
@@ -121,7 +123,7 @@ impl ModelStore {
 
     pub fn save(&self) -> std::io::Result<()> {
         let path = Self::store_path();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let models: Vec<serde_json::Value> = self
@@ -162,7 +164,9 @@ impl ModelStore {
             })
             .collect();
         let json = serde_json::json!({ "models": models });
-        crate::config::atomic_write(&path, serde_json::to_string_pretty(&json).unwrap().as_bytes())
+        let text = serde_json::to_string_pretty(&json)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        crate::config::atomic_write(&path, text.as_bytes())
     }
 
     /// 添加或更新一个模型（按 name 去重）。

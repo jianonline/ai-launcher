@@ -65,6 +65,7 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height(ui.available_height().max(120.0))
                 .auto_shrink([false, false])
+                .stick_to_bottom(true)
                 .show(ui, |ui| {
                     ui.monospace(log);
                 });
@@ -93,7 +94,7 @@ impl App {
     }
 
     /// 用量页：读 llama-server 或 Strata 的 metrics，把 token 累计按卡片铺开。
-    /// 数据层由后台线程拉取，UI 线程只读缓存，绝不阻塞拖动/渲染。
+    /// 数据层由后台线程拉取，仅在脏标志触发时同步到 UI 本地缓存，避免高帧率下每帧抢锁。
     pub(crate) fn usage_tab(
         &mut self,
         ui: &mut egui::Ui,
@@ -108,15 +109,18 @@ impl App {
         self.spawn_usage_probe(ui.ctx(), port, strata_script);
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(1000));
-        let (loaded, u) = self
-            .usage_cache
-            .lock()
-            .ok()
-            .map(|g| match g.as_ref() {
-                Some((k, val)) if k == &cache_key => (true, val.clone()),
-                _ => (false, None),
-            })
-            .unwrap_or((false, None));
+        if self
+            .usage_dirty
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Ok(g) = self.usage_cache.lock() {
+                self.usage_view = g.clone();
+            }
+        }
+        let (loaded, u) = match self.usage_view.as_ref() {
+            Some((k, val)) if k == &cache_key => (true, val.clone()),
+            _ => (false, None),
+        };
 
         ui.add_space(8.0);
         // 顶部：手动清空 + 语义说明
@@ -126,6 +130,7 @@ impl App {
                 if let Ok(mut g) = self.usage_cache.lock() {
                     *g = None;
                 }
+                self.usage_view = None;
                 self.usage_at = None;
                 self.message = i18n::t("已清空用量统计").to_string();
                 self.message_err = false;

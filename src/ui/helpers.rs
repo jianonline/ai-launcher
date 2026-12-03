@@ -307,8 +307,9 @@ pub(crate) fn comfy_url_with_workflow(s: &ModelScript) -> String {
 pub fn open_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
-        let _ = crate::proc::hidden("cmd")
-            .args(["/c", "start", "", url])
+        // 避免 `cmd /c start` 把 URL 中的 `&` / `|` / `^` 当作命令分隔符截断
+        let _ = crate::proc::hidden("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn();
     }
     #[cfg(not(target_os = "windows"))]

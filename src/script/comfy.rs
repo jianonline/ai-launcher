@@ -281,7 +281,7 @@ impl ComfyParams {
     }
 }
 
-/// 把额外参数塞进启动行（含 main.py 的那一行），其余行不动。
+/// 把额外参数塞进启动行（含 main.py 或 strata launch 的那一行），其余行不动。
 pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
     let extra = extra.trim();
     if extra.is_empty() {
@@ -293,19 +293,82 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
             out.push('\n');
         }
         let t = line.trim_start();
-        let is_call = !t.starts_with("rem")
-            && !t.starts_with("::")
-            && (line.contains("main.py")
-                || (line.contains("%STRATA%") && line.contains("launch")));
+        let tl = t.to_ascii_lowercase();
+        let is_comment = t.starts_with('#')
+            || t.starts_with("::")
+            || tl == "rem"
+            || tl.starts_with("rem ")
+            || tl.starts_with("rem\t");
+        let is_strata = (line.contains("%STRATA%")
+            || line.contains("$STRATA")
+            || line.contains("${STRATA}")
+            || tl.contains("strata ")
+            || tl.contains("strata.exe")
+            || tl.contains("strata.cmd"))
+            && line.contains("launch");
+        let is_call = !is_comment && (line.contains("main.py") || is_strata);
         if is_call {
-            out.push_str(line.trim_end());
+            let trimmed = line.trim_end();
+            // 保留行尾续行符（^ 或 \）和重定向/后台符（>> / > / 2>&1 / &），把参数插在它们前面
+            let (body, suffix) = split_cmd_trailing_suffix(trimmed);
+            out.push_str(body.trim_end());
             out.push(' ');
             out.push_str(extra);
+            if !suffix.is_empty() {
+                out.push(' ');
+                out.push_str(suffix);
+            }
         } else {
             out.push_str(line);
         }
     }
     out
+}
+
+/// 拆分命令行尾部可能存在的重定向（`>>` / `>` / `2>&1`）、后台符（`&`）或续行符（`^` / `\`）。
+fn split_cmd_trailing_suffix(line: &str) -> (&str, &str) {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = line.as_bytes();
+    let mut redir_pos: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if !in_single && !in_double {
+            // 识别 2>&1 / 1>&2 / >> / > / 单独的后台 &
+            let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            if prev_ws && (b == b'>' || (b == b'&' && i + 1 == bytes.len())) {
+                redir_pos = Some(i);
+                break;
+            }
+            if prev_ws
+                && (b == b'1' || b == b'2')
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'>'
+            {
+                redir_pos = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    if let Some(pos) = redir_pos {
+        return (&line[..pos], line[pos..].trim_start());
+    }
+    // 末尾单独的续行符 ^ 或 \（前面是空白）
+    if let Some(last) = bytes.last().copied() {
+        if (last == b'^' || last == b'\\')
+            && bytes.len() >= 2
+            && bytes[bytes.len() - 2].is_ascii_whitespace()
+        {
+            return (&line[..bytes.len() - 1], &line[bytes.len() - 1..]);
+        }
+    }
+    (line, "")
 }
 
 /// 生成「纯净 ComfyUI」的启动参数：只禁 FreeVideo，其他自定义节点照常加载。
@@ -342,7 +405,15 @@ pub fn comfy_pure_args(root: &str) -> String {
         if n.to_ascii_lowercase().contains("freevideo") {
             continue;
         }
-        names.push(n);
+        // 目录名含空格或 shell 元字符时加引号，避免被拆成多个参数或误解析
+        let needs_quote = n.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')' | '<' | '>' | '^' | '$')
+        });
+        if needs_quote {
+            names.push(format!("\"{}\"", n.replace('"', "\\\"")));
+        } else {
+            names.push(n);
+        }
     }
     if names.is_empty() {
         return "--disable-all-custom-nodes".to_string();
@@ -463,22 +534,23 @@ pub fn resolve_output_dir(comfy_path: &str, configured: &str) -> String {
     if root.is_empty() {
         return String::new();
     }
-    let direct = format!("{}\\output", root);
-    if std::path::Path::new(&direct).is_dir() {
-        return direct;
+    let base = std::path::Path::new(root);
+    let direct = base.join("output");
+    if direct.is_dir() {
+        return direct.to_string_lossy().to_string();
     }
-    let nested = format!("{}\\ComfyUI\\output", root);
-    if std::path::Path::new(&nested).is_dir() {
-        return nested;
+    let nested = base.join("ComfyUI").join("output");
+    if nested.is_dir() {
+        return nested.to_string_lossy().to_string();
     }
-    direct
+    direct.to_string_lossy().to_string()
 }
 
 /// 在文件管理器里打开一个目录（拿不到就退回打开它的父目录）
 pub fn open_folder(path: &str) -> String {
     let p = path.trim();
     if p.is_empty() {
-        return "还没设置出图目录".to_string();
+        return crate::i18n::t("还没设置出图目录").to_string();
     }
     let path_obj = std::path::Path::new(p);
     let target = if path_obj.is_dir() {
@@ -530,7 +602,7 @@ pub fn make_workflow_script(
     if num.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Other,
-            "编号 01-99 都占满了",
+            crate::i18n::t("编号 01-99 都占满了"),
         ));
     }
     let disp = wf_display_name(display);
@@ -543,16 +615,23 @@ pub fn make_workflow_script(
         .path
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or("bat");
+        .unwrap_or(if is_windows() { "bat" } else { "sh" });
     let path = dir.join(format!("{}-{}.{}", num, safe, ext));
 
+    let is_bat = ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd");
+    let eol = if is_bat { "\r\n" } else { "\n" };
     let content = std::fs::read_to_string(&base.path)?;
     let mut out = String::new();
     for line in content.lines() {
         out.push_str(line);
-        out.push_str("\r\n");
+        out.push_str(eol);
     }
     std::fs::write(&path, out)?;
+    #[cfg(unix)]
+    if !is_bat {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+    }
     set_meta(&path, "@num", &num)?;
     set_meta(&path, "@name", &safe)?;
     set_meta(&path, "@workflow", file)?;

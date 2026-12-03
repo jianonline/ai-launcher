@@ -5,6 +5,42 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.71] - 2026-12-02
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **消除跨引擎同编号/同名冲突**：同组互斥停机、崩溃日志定位、详情页备注、ComfyUI/Strata 调参缓存与「切换到此」统一改为按 `script_key` / `PathBuf` 精确匹配，并在切换前同时清理 `loading` 脚本与运行中的直启模型。
+- **全局「■ 一键停止」与精准端口匹配**：将底部运行状态与「一键停止」条提升至主面板全局显示（脚本、模型库、直启模型统一可用），停机时仅停止实际运行/加载中的条目；`port_proc` 在 Windows (`netstat`) 与 Linux (`ss`) 均改为按本地地址列精确比对端口，避免 `:80` 误匹配 `:8080`。
+- **修复配置/表单状态覆写与校验**：重启时将 `engine_applied` 初始化为 `engine_job.done` 防止旧安装记录覆写手动路径；模型详情页端口编辑框改从 `m.port` 预填（避免写入临时局域网共享端口）、补齐 `edit_key` 字段、增加端口 `1~65535` 校验并在修改模型路径后自动重算 `arch` 与 `mmproj`。
+- **完善 Strata 模型库直启**：后台启动 Strata 时若尚未探测则按需自动探测并回填缓存，补充 `"未知"` / `"Unknown"` 失败判定；无 `llama.cpp` 目录也可直启 Strata 模型，单模型导入识别为 Strata 时跳过 `llama-bench` 自动调优。
+- **修复交叉编译与跨平台缺口**：`build.rs` 改用 `CARGO_CFG_TARGET_OS` 判定目标平台并上报 `winres` 告警；Linux 脚本启动日志落盘到 `s.log_path()`；非 Windows 实现 `SystemTime` 版 `now_stamp` / `cutoff_day`；`strata_api_key` / `strata_snapshot` 跨平台化并复用 `@api_key` 缓存；`resolve_output_dir` 改用 `Path::join`、`make_workflow_script` 为 `.sh` 使用 `\n` 并设 `0o755` 权限；Linux 温度改为动态遍历 `hwmon*`；`engine::appdata_dir` 非 Windows 遵循 `XDG_DATA_HOME` / `$HOME/.local/share` 并在非 Windows 上优雅拒绝 PowerShell 下载。
+- **加固脚本与参数解析/写回边界**：`@name` / `@port` 统一按 key 边界解析避免误改 `@name_en`；`parse_port` 拒绝空值/0 并增加 `--port` 兜底；`strata_model_of` 严格界定 `--model` 边界（不误匹配 `--model-path`）并解引号；`fix_script_paths` 按 `script_path` 匹配并保留可执行文件名后缀；`apply_tune` / `apply_strata_tune` 跳过注释行、支持短参数别名并用 `regex::NoExpand` 防 `$` 展开；`inject_extra_args` 跳过注释、支持 `$STRATA` 并保留行尾续行符与重定向；`comfy_pure_args` 对含空格或特殊字符的节点目录自动加引号。
+- **消除状态刷新滞后与调优结果串扰**：后台状态/进程探测完成后经 `probe_dirty` 触发下一帧立即 `refresh()`；`bench_results`、`strata_plan` 与 `strata_tune_out/done` 按 `script_key` 隔离并以布尔值判定成败（修复英文模式下失败判定失效）；`auto_tune_model` 单组合失败继续尝试其余组合，全未测出正速率时返回 `None`。
+- **加固配置文件与系统工具健壮性**：损坏 JSON 回退默认前自动备份 `.corrupt`；`tasklist` 兜底转为 `PID|Name|` 格式；版本号比较改按数值元组排序（修复 `0.1.99 > 0.1.100`）；`git_head_short` 字符边界安全并兼容 `.git/packed-refs`；`lan_ips` 严格校验 `Ipv4Addr`；Windows `open_in_browser` 改用 `rundll32 url.dll,FileProtocolHandler` 防止 URL 含 `&`/`|` 被截断；`model_log_path` 过滤全部 Windows 非法文件名字符。
+
+#### 改进 (Changed)
+- **界面交互与浅色主题打磨**：`@api_key` 输入校验禁止空格与 shell 元字符；局域网对话/绘图端口改为缓冲输入与 `1~65535` 校验；调参页 `Color32::WHITE` 替换为 `ui.visuals().text_color()` 适配浅色主题；模型详情「打开网页」与「自动调优」按钮按运行/忙碌态禁用；运行日志自动滚底。
+- **性能与代码整洁**：`usage_tab` 引入 `usage_view` + `usage_dirty` 避免每帧抢锁；`update_port`、`strata_preset_from_script` 与 `--mmproj` 正则改用 `OnceLock` 缓存；消除生产代码 `.unwrap()` 与全部 6 个 `dead_code` 编译警告并移除含旧个人路径的废弃函数；PowerShell 下载流改用 `try/finally` 释放句柄；补全 ComfyUI 调参页与 Strata 直启等 26 条英文翻译（499 条全覆盖，0 缺失）。
+
+### English
+
+#### Fixed
+- **Eliminated cross-engine number/name collisions**: Switched group exclusivity, crash detection, script notes, ComfyUI/Strata tune caches, and "Switch to this" to match by `script_key` / `PathBuf`, stopping both `loading` scripts and active direct models before switching.
+- **Global "■ Stop all" bar & exact port matching**: Moved the bottom runbar to `CentralPanel` so active scripts and direct-launched models can always be stopped from any view, stopping only actually running/loading items; updated `port_proc` on Windows (`netstat`) and Linux (`ss`) to match the exact local port column.
+- **Fixed config/form overwrites & validation**: Initialized `engine_applied` from `engine_job.done` on startup to avoid overwriting manually changed paths; prefilled model detail port from `m.port` (instead of temporary LAN override), expanded `edit_key`, validated ports (`1..=65535`), and recomputed `arch` and `mmproj` when model path changes.
+- **Improved Strata direct launch in Model Library**: Auto-probed Strata in the background if not yet cached, added `"未知"` / `"Unknown"` failure detection, allowed launching Strata models without `llama.cpp`, and skipped `llama-bench` auto-tuning for imported Strata models.
+- **Fixed cross-compilation & cross-platform gaps**: Checked `CARGO_CFG_TARGET_OS` in `build.rs` with `cargo:warning` on `winres` failure; redirected Linux script stdout/stderr to `s.log_path()`; implemented `SystemTime`-based `now_stamp` / `cutoff_day` on non-Windows; made `strata_api_key` / `strata_snapshot` cross-platform and reused cached `@api_key`; used `Path::join` in `resolve_output_dir` and `\n` + `0o755` for `.sh` workflow scripts; scanned Linux `hwmon*` dynamically; used XDG paths in `engine::appdata_dir` and returned a clear error for Windows-only engine downloads on non-Windows.
+- **Hardened script & parameter parsing/writing**: Enforced metadata key boundaries (`@name` vs `@name_en`), rejected empty/0 ports with `--port` fallback, fixed `--model` boundary and quote unwrapping in `strata_model_of`, matched `fix_script_paths` by `script_path` preserving executable suffixes, skipped comments and supported short flag aliases with `regex::NoExpand` in `apply_tune`, preserved trailing continuations/redirections and `$STRATA` in `inject_extra_args`, and quoted node directories containing spaces or metacharacters in `comfy_pure_args`.
+- **Eliminated status lag & tune result crosstalk**: Added `probe_dirty` to trigger an immediate `refresh()` when background status/process probes finish; bound `bench_results`, `strata_plan`, and `strata_tune_out/done` to `script_key` with boolean status instead of Chinese substring matching; returned `None` from `auto_tune_model` when no positive speed is measured.
+- **Hardened config backups & system helpers**: Backed up corrupt JSON files to `.corrupt.*` before falling back to defaults; normalized Windows `tasklist` fallback to `PID|Name|`; sorted version directories numerically (`0.1.100 > 0.1.99`); made `git_head_short` UTF-8 safe with `.git/packed-refs` fallback; strictly validated `Ipv4Addr` in `lan_ips`; switched Windows `open_in_browser` to `rundll32 url.dll,FileProtocolHandler`; sanitized all Windows-illegal filename characters in `model_log_path`.
+
+#### Changed
+- **UI polish & light theme support**: Validated `@api_key` against whitespace/shell metacharacters, buffered and validated LAN port inputs (`1..=65535`), replaced hardcoded `Color32::WHITE` with `ui.visuals().text_color()`, gated Model Detail Open Web / Auto-tune buttons by running/busy state, and enabled auto-scroll on live logs.
+- **Performance & code cleanliness**: Added UI-local `usage_view` + `usage_dirty` in `usage_tab` to avoid per-frame mutex locks; cached regexes in `OnceLock`; removed production `.unwrap()` calls, all 6 `dead_code` compiler warnings, and obsolete `combo()`; wrapped PowerShell download cleanup in `try/finally`; added 26 missing English translations (100% i18n coverage).
+
+---
+
 ## [v1.0.70] - 2026-12-02
 
 ### 简体中文
