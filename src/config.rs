@@ -38,6 +38,8 @@ pub struct Config {
     pub open_browser: bool,
     /// 日志保留天数：启动时清理比这更旧的 .log（默认 3；0 = 不清理）
     pub log_retention_days: u32,
+    /// 启动时自动在后台检查 ai-launcher 新版本（默认开）
+    pub auto_check_update: bool,
 }
 
 impl Default for Config {
@@ -59,6 +61,7 @@ impl Default for Config {
             proxy: String::new(),
             open_browser: false,
             log_retention_days: 3,
+            auto_check_update: true,
         }
     }
 }
@@ -115,6 +118,10 @@ impl Config {
                             .and_then(|x| x.as_u64())
                             .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
                             .unwrap_or(3),
+                        auto_check_update: v
+                            .get("auto_check_update")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true),
                     };
                 } else if !clean.trim().is_empty() {
                     backup_corrupt_file(&path);
@@ -151,6 +158,7 @@ impl Config {
             "always_on_top": self.always_on_top,
             "open_browser": self.open_browser,
             "log_retention_days": self.log_retention_days,
+            "auto_check_update": self.auto_check_update,
         });
         let text = serde_json::to_string_pretty(&json)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

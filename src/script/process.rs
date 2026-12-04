@@ -584,15 +584,13 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
         })
     } else {
         match s.kind {
-            ScriptKind::Strata => {
-                has_proc(procs, &["strata.exe", "strata"])
-                    || procs.lines().any(|l| {
-                        let (n, cmd) = split_proc_line(l);
-                        let nl = n.to_ascii_lowercase();
-                        (nl.starts_with("python") || nl.starts_with("pythonw"))
-                            && (cmd.contains("strata") || cmd.contains("serve.server"))
-                    })
-            }
+            ScriptKind::Strata => procs.lines().any(|l| {
+                let (n, cmd) = split_proc_line(l);
+                let nl = n.to_ascii_lowercase();
+                nl.starts_with("strata")
+                    || ((nl.starts_with("python") || nl.starts_with("pythonw"))
+                        && (cmd.contains("strata") || cmd.contains("serve.server")))
+            }),
             ScriptKind::Sd => {
                 has_proc(procs, &["sd-server.exe", "sd-server", "_saya-proxy"])
                     || procs.lines().any(|l| {

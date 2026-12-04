@@ -1257,10 +1257,8 @@ fn check_strata_latest_feed(hint: Option<&str>) -> Option<StrataLatest> {
     })
 }
 
-/// 备用：GitHub releases/latest API。匿名调用有 60 次/小时的限流，
-/// 撞上了就什么都拿不到——这正是之前「检测最新版一直没动静」的原因。
-fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
-    let url = "https://api.github.com/repos/Niko1221/Strata/releases/latest";
+/// 通用 GitHub JSON GET 请求（自动带上可选 Token 与下载代理）。
+fn fetch_github_json(url: &str, token: Option<&str>) -> Option<String> {
     let tok = token
         .unwrap_or("")
         .trim()
@@ -1331,6 +1329,16 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
         }
     };
 
+    Some(body)
+}
+
+/// 备用：GitHub releases/latest API。匿名调用有 60 次/小时的限流，
+/// 撞上了就什么都拿不到——这正是之前「检测最新版一直没动静」的原因。
+fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
+    let body = fetch_github_json(
+        "https://api.github.com/repos/Niko1221/Strata/releases/latest",
+        token,
+    )?;
     let tag = extract_json_string(&body, "tag_name")?;
     let version = tag.trim_start_matches('v').to_string();
     Some(StrataLatest {
@@ -1338,6 +1346,49 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
         via: "github api".to_string(),
         ..Default::default()
     })
+}
+
+/// 本程序（ai-launcher）最新版本信息。
+#[derive(Clone, Debug)]
+pub struct AppUpdateInfo {
+    pub latest: String,
+    pub url: String,
+}
+
+/// 语义版本号比较：`latest` 严格大于 `current` 时返回 `true`。
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    let a = version_sort_key(latest);
+    let b = version_sort_key(current);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let va = *a.get(i).unwrap_or(&0);
+        let vb = *b.get(i).unwrap_or(&0);
+        if va != vb {
+            return va > vb;
+        }
+    }
+    false
+}
+
+const APP_REPO: &str = "jianonline/ai-launcher";
+
+/// 检测 ai-launcher 本身在 GitHub Releases 上的最新版本（后台线程调用）。
+pub fn check_app_latest(token: Option<&str>) -> Option<AppUpdateInfo> {
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", APP_REPO);
+    let body = fetch_github_json(&api_url, token)?;
+    let tag = extract_json_string(&body, "tag_name")?;
+    let latest = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    if latest.is_empty() {
+        return None;
+    }
+    let fallback_url = format!("https://github.com/{}/releases/latest", APP_REPO);
+    let url = extract_json_string(&body, "html_url")
+        .filter(|s| s.starts_with("https://github.com/"))
+        .unwrap_or(fallback_url);
+    Some(AppUpdateInfo { latest, url })
 }
 
 /// 从可能带杂项前后缀的文本中解析 JSON 对象（优先整段解析，失败时截取最外层 `{...}`）。
@@ -1468,6 +1519,10 @@ mod tests {
         assert!(version_sort_key("0.1.100-linux") > version_sort_key("0.1.99-linux"));
         assert!(version_sort_key("0.2.0") > version_sort_key("0.1.999"));
         assert!(version_sort_key("0.1.10") > version_sort_key("0.1.2"));
+        assert!(is_newer_version("1.0.92", "1.0.91"));
+        assert!(is_newer_version("v1.1.0", "1.0.99"));
+        assert!(!is_newer_version("1.0.91", "1.0.91"));
+        assert!(!is_newer_version("1.0.9", "1.0.10"));
     }
 
     #[test]

@@ -301,7 +301,7 @@ impl App {
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(i18n::t(
-                            "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持 v0.2.24 全部启动参数与加速开关。",
+                            "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持 v0.2.25 全部启动参数与加速开关。",
                         ))
                         .weak()
                         .size(12.0),
@@ -538,7 +538,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(i18n::t("新引擎加速与实验开关 (v0.2.23 / v0.2.24)")).strong());
+                    ui.label(egui::RichText::new(i18n::t("新引擎加速与实验开关 (v0.2.23–v0.2.25)")).strong());
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(i18n::t("专家剪枝加速")).weak());

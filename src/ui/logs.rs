@@ -258,11 +258,45 @@ impl App {
                 |ui| {
             let th = theme::Theme::from_ctx(ui.ctx());
             ui.label(egui::RichText::new(i18n::t("模型启动器")).size(22.0).strong());
-            ui.label(
-                egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .size(12.0)
-                    .weak(),
-            );
+            let upd_busy = self.app_update_busy.load(std::sync::atomic::Ordering::SeqCst);
+            let upd_snap = self.app_update.clone();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .size(12.0)
+                        .weak(),
+                );
+                if ui
+                    .add_enabled(!upd_busy, egui::Button::new(i18n::t("检查更新")).small())
+                    .clicked()
+                {
+                    if self.spawn_app_update_check(ui.ctx(), true) {
+                        self.set_msg(i18n::t("正在检查新版本…"), false);
+                    }
+                }
+                if upd_busy {
+                    ui.spinner();
+                } else if let Some(upd) = upd_snap {
+                    if ui
+                        .selectable_label(
+                            false,
+                            egui::RichText::new(crate::tf!("发现新版本 v{} · 前往下载", upd.latest))
+                                .color(egui::Color32::from_rgb(240, 185, 70))
+                                .size(12.0)
+                                .strong(),
+                        )
+                        .clicked()
+                    {
+                        open_in_browser(&upd.url);
+                    }
+                } else if self.app_update_checked {
+                    ui.label(
+                        egui::RichText::new(i18n::t("当前已是最新版本"))
+                            .color(egui::Color32::from_rgb(80, 200, 120))
+                            .size(11.5),
+                    );
+                }
+            });
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(i18n::t(

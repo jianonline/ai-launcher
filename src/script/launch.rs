@@ -772,7 +772,7 @@ pub fn strata_model_preset(m: &crate::model_store::LlamaModel) -> String {
     format!("{}-{}", m.name.replace(' ', "-"), ctx)
 }
 
-/// 组装模型库 Strata 直启参数（对齐 Strata v0.2.24 `strata launch` CLI）。
+/// 组装模型库 Strata 直启参数（对齐 Strata v0.2.25 `strata launch` CLI）。
 /// 留空的 `--kv` / `--parallel` 不强行传死值，交由引擎按模型（Qwen / Inkling）与显卡自动选优。
 pub(super) fn build_strata_direct_args(
     m: &crate::model_store::LlamaModel,

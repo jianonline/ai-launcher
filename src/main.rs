@@ -149,6 +149,7 @@ pub(crate) enum BgUiResult {
         path: Option<std::path::PathBuf>,
     },
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
+    AppUpdate { info: Option<system::AppUpdateInfo>, manual: bool },
 }
 
 /// 用量统计的 Strata 鉴权目标（脚本或模型库直启 preset）。
@@ -346,6 +347,10 @@ struct App {
     engine_applied: bool,
     /// 上次读进度文件的时间
     engine_poll_at: std::time::Instant,
+    /// ai-launcher 自身的新版本检测状态
+    app_update: Option<system::AppUpdateInfo>,
+    app_update_checked: bool,
+    app_update_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -542,6 +547,9 @@ impl App {
             engine_job,
             engine_applied,
             engine_poll_at: std::time::Instant::now(),
+            app_update: None,
+            app_update_checked: false,
+            app_update_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -678,6 +686,33 @@ impl App {
             }
             ctx.request_repaint();
         });
+    }
+
+    /// 后台检查 ai-launcher 自身是否有新版本（启动静默检测或关于页手动触发）。
+    pub(crate) fn spawn_app_update_check(&self, ctx: &egui::Context, manual: bool) -> bool {
+        if self
+            .app_update_busy
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        let busy = self.app_update_busy.clone();
+        let results = self.bg_ui_results.clone();
+        let token = if self.config.github_token.trim().is_empty() {
+            None
+        } else {
+            Some(self.config.github_token.clone())
+        };
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let info = system::check_app_latest(token.as_deref());
+            if let Ok(mut g) = results.lock() {
+                g.push(BgUiResult::AppUpdate { info, manual });
+            }
+            ctx.request_repaint();
+        });
+        true
     }
 
     /// 后台发起短耗时 UI 操作（代理测试 / 防火墙 / IP 刷新 / Strata Token 读取）。

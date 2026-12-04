@@ -57,6 +57,9 @@ impl eframe::App for App {
             self.startup_probed = true;
             self.spawn_proc_probe(ctx);
             self.spawn_status_probe(ctx);
+            if self.config.auto_check_update {
+                let _ = self.spawn_app_update_check(ctx, false);
+            }
             let results = self.bg_ui_results.clone();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
@@ -320,6 +323,30 @@ impl eframe::App for App {
                     }
                 }
                 BgUiResult::PickedDir { dir: None, .. } => {}
+                BgUiResult::AppUpdate { info, manual } => {
+                    match info {
+                        Some(u) if system::is_newer_version(&u.latest, env!("CARGO_PKG_VERSION")) => {
+                            self.app_update_checked = true;
+                            let ver = u.latest.clone();
+                            self.app_update = Some(u);
+                            if manual {
+                                self.set_msg(crate::tf!("发现新版本 v{}", ver), false);
+                            }
+                        }
+                        Some(_) => {
+                            self.app_update_checked = true;
+                            self.app_update = None;
+                            if manual {
+                                self.set_msg(i18n::t("当前已是最新版本"), false);
+                            }
+                        }
+                        None => {
+                            if manual {
+                                self.set_msg(i18n::t("检查更新失败，请稍后重试或配置代理"), true);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -447,6 +474,23 @@ impl eframe::App for App {
                     theme::chip(ui, &crate::tf!("显存 {}", self.status.vram), th.text_weak);
                     theme::chip(ui, &self.status.temp, th.text_weak);
                     theme::chip(ui, &format!("GPU {}", self.status.util), th.text_weak);
+                    if let Some(upd) = self.app_update.clone() {
+                        ui.add_space(6.0);
+                        let btn = egui::Button::new(
+                            egui::RichText::new(crate::tf!("⬆ 新版本 v{}", upd.latest))
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(240, 185, 70))
+                                .strong(),
+                        )
+                        .rounding(egui::Rounding::same(12.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(i18n::t("点击前往 GitHub Releases 下载新版本"))
+                            .clicked()
+                        {
+                            open_in_browser(&upd.url);
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.message.is_empty() {
                             ui.label(

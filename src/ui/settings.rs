@@ -149,6 +149,21 @@ impl App {
                     .size(11.0),
             );
         });
+        ui.horizontal(|ui| {
+            let mut acu = self.config.auto_check_update;
+            if ui
+                .checkbox(&mut acu, i18n::t("启动时自动检查新版本"))
+                .changed()
+            {
+                self.config.auto_check_update = acu;
+                let _ = self.save_config();
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("后台静默查询 GitHub Releases，有新版会在顶部栏提示"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
         // ---- 日志保留 ----
         ui.horizontal(|ui| {
             ui.label(i18n::t("日志保留（天）"));

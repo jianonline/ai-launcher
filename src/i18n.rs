@@ -670,8 +670,8 @@ static EN: &[(&str, &str)] = &[
         "Produce identical answers for the same prompt on every run for Qwen on NVIDIA/AMD (~2%-3% slower)",
     ),
     (
-        "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持 v0.2.24 全部启动参数与加速开关。",
-        "Strata manages VRAM and expert routing automatically (no ngl/fa/batch); supports all v0.2.24 launch options and switches.",
+        "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持 v0.2.25 全部启动参数与加速开关。",
+        "Strata manages VRAM and expert routing automatically (no ngl/fa/batch); supports all v0.2.25 launch options and switches.",
     ),
     (
         "上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认",
@@ -689,7 +689,7 @@ static EN: &[(&str, &str)] = &[
     ),
     ("多卡切分 (--split-engine)", "Multi-GPU split (--split-engine)"),
     ("强制开启", "Force on"),
-    ("新引擎加速与实验开关 (v0.2.23 / v0.2.24)", "Engine speed & new switches (v0.2.23 / v0.2.24)"),
+    ("新引擎加速与实验开关 (v0.2.23–v0.2.25)", "Engine speed & new switches (v0.2.23-v0.2.25)"),
     ("未指定 --model（仅可改启动参数）", "No --model flag (launch params only)"),
     (
         "留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8）；fp16 精度最高但 KV 占一倍",
@@ -741,4 +741,17 @@ static EN: &[(&str, &str)] = &[
     ("{} 调优完成，但保存失败：{}", "{} tuned, but failed to save: {}"),
     ("查看详情", "View detail"),
     ("模型未运行，暂无实时用量", "Model is not running - no live usage yet"),
+    ("启动时自动检查新版本", "Auto-check for updates on startup"),
+    (
+        "后台静默查询 GitHub Releases，有新版会在顶部栏提示",
+        "Checks GitHub Releases silently in the background and shows a top-bar badge when a newer version is available",
+    ),
+    ("检查更新", "Check for updates"),
+    ("正在检查新版本…", "Checking for updates..."),
+    ("发现新版本 v{}", "New version v{} available"),
+    ("⬆ 新版本 v{}", "⬆ Update v{}"),
+    ("发现新版本 v{} · 前往下载", "New version v{} · Download"),
+    ("点击前往 GitHub Releases 下载新版本", "Open GitHub Releases to download the new version"),
+    ("当前已是最新版本", "Already up to date"),
+    ("检查更新失败，请稍后重试或配置代理", "Update check failed; retry later or configure a proxy"),
 ];

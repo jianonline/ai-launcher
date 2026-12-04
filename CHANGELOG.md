@@ -5,6 +5,34 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.92] - 2026-12-04
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 Windows 可执行文件图标在 Linux 交叉编译后消失的问题**：`build.rs` 针对 `x86_64-pc-windows-gnu` 目标不再依赖会静默失败的 `winres` 裸名 `windres`/`ar`，改为直接调用 `x86_64-w64-mingw32-windres` 编译 `assets/icon.ico` 与版本信息为 COFF `.o` 并通过 `cargo:rustc-link-arg-bin=ai-launcher=...` 强制注入最终 `.exe`，彻底恢复桌面/资源管理器/任务栏图标。
+- **完善 Strata v0.2.25（引擎 0.1.73 / `Ling-3.2-Air` `strata-ling32`）进程状态识别**：`src/script/process.rs` 的 `run_state()` 将 Strata 进程名匹配由精确匹配扩展为 `strata*` 前缀匹配，正确识别 `strata-ling32`、`strata-inkling`、`strata-hy4` 等全部分架构引擎，并更新调参页版本说明至 `v0.2.25`。
+
+#### 新增 (Added)
+- **新增 `ai-launcher` 自动检测新版本功能**：
+  - 启动首帧在后台静默查询 GitHub Releases 最新版本（走已配置的下载代理与可选 GitHub Token，按语义化数值版本比较，不阻塞 UI）。
+  - 检测到更高版本时在顶部状态栏显示可点击的 `⬆ 新版本 vX.Y.Z` 徽标，一键直达下载页。
+  - 「关于」页与「设置 · 关于」新增「检查更新」手动检测按钮与状态展示；「设置 · 基本」新增「启动时自动检查新版本」开关（默认开启，持久化至 `config.json`），补齐全部中英文翻译。
+
+### English
+
+#### Fixed
+- **Fixed missing Windows `.exe` icon when cross-compiling from Linux**: Updated `build.rs` for GNU targets (`x86_64-pc-windows-gnu`) to compile `assets/icon.ico` and `VERSIONINFO` directly via `x86_64-w64-mingw32-windres` into a COFF `.o` object and link it with `cargo:rustc-link-arg-bin=ai-launcher=...`, restoring the executable icon in Windows Explorer and taskbar.
+- **Improved Strata v0.2.25 (engine 0.1.73 / `Ling-3.2-Air` `strata-ling32`) process detection**: Expanded Strata process matching in `src/script/process.rs` `run_state()` to match the `strata*` prefix so `strata-ling32`, `strata-inkling`, and `strata-hy4` are all recognized during loading, and updated Strata Tune version labels to `v0.2.25`.
+
+#### Added
+- **Added automatic update checking for `ai-launcher`**:
+  - Silently checks GitHub Releases on startup in a background thread (honoring configured proxy and optional GitHub token, using numeric semantic version comparison).
+  - Displays a clickable `⬆ Update vX.Y.Z` badge in the top bar when a newer release is available.
+  - Added a manual "Check for updates" button and status indicator on the About page, plus an "Auto-check for updates on startup" toggle in Settings -> General (enabled by default, persisted in `config.json`), with full English translations.
+
+---
+
 ## [v1.0.91] - 2026-12-03
 
 ### 简体中文
