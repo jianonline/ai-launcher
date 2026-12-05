@@ -167,10 +167,10 @@ fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = script;
-        return Err(std::io::Error::new(
+        Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             crate::i18n::t("自动下载引擎目前仅支持 Windows，请手动指定目录"),
-        ));
+        ))
     }
     #[cfg(target_os = "windows")]
     {

@@ -66,9 +66,7 @@ pub fn detect() -> Lang {
             .or_else(|_| std::env::var("LANG"))
             .unwrap_or_default();
         let env = env.to_ascii_lowercase();
-        if env.starts_with("zh") {
-            Lang::Zh
-        } else if env.is_empty() {
+        if env.starts_with("zh") || env.is_empty() {
             Lang::Zh
         } else {
             Lang::En
