@@ -29,7 +29,7 @@ use metrics::{
 #[cfg(test)]
 use process::listening_ports;
 #[cfg(test)]
-use tune::{estimate_ctx, parse_bench_tg, vram_mb};
+use tune::{estimate_ctx, parse_bench_tg};
 
 /// 脚本目录（相对可执行文件所在目录）
 pub const SCRIPTS_DIR: &str = "scripts";
@@ -327,8 +327,11 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // 记录本轮实际存在的脚本，循环后清掉已删除/改名的条目，避免缓存只增不减。
+    let mut live_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
     for path in paths {
+        live_paths.insert(path.clone());
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -378,6 +381,7 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         }
         out.push(item);
     }
+    cache.retain(|p, _| live_paths.contains(p));
     out
 }
 

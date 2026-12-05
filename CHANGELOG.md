@@ -5,6 +5,36 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.94] - 2026-12-05
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复空闲降频漏判模型库直启服务**：`src/ui/panels.rs` 的 `has_active` 只检查 `self.scripts`，模型库直启的模型不在其中，导致「只跑一个直启模型」被当成空闲、探测周期降到 10 秒（显存/温度卡片与崩溃检测同步变慢，而底部状态条仍显示运行中）。`src/main.rs` 新增 `active_models`（在 `refresh()` 里用 `model_running` / `model_loading` 统计），并纳入 `has_active` 判定。
+- **修复 `run_cmd_timeout` 超时泄漏读线程**：`src/system.rs` 原实现超时后直接返回、既不 join 也不释放管道，每超时一次永久留下 2 个线程（v1.0.93 新增的 5 个超时调用点放大了该问题）。现在读线程通过 channel 交付结果，调用方用 `recv_timeout` 有界收尾（先杀进程树再等一次 EOF），既不阻塞调用方也不再累积线程。
+- **修复进程快照按名过滤漏判**：`all_processes()` 的 WQL 过滤新增 `CommandLine LIKE '%.gguf%'` 与 `LIKE '%--wrap%'` 兜底条件——用户常把推理程序改名（`server.exe` 等），只按进程名过滤会匹配不上，出现「明明在跑却显示未运行」；同时去掉无命令行信息的 `conhost.exe` 噪声。
+
+#### 改进 (Changed)
+- **`nvidia-smi` 超时与负缓存更保守**：超时 2s → 5s（驱动繁忙或混合显卡 dGPU 刚唤醒时 2~4 秒很常见），无卡负缓存 60s → 20s，避免一次瞬时失败把界面锁成 `-` 一分钟。
+- **去掉每帧整段日志哈希**：`src/main.rs` 的运行时指标缓存改按日志代次 `log_gen`（仅在 `refresh_selected_log` 真正重读时递增）失效，取代每帧对最多 64 KB 日志做 FNV 哈希。
+- **脚本元数据缓存不再只增不减**：`scan_scripts()` 每轮按实际存在的脚本清理缓存条目。
+- **清理告警**：`AtomicU32::fetch_update`（已弃用）改 `fetch_add`；移除未用导入 `vram_mb`；`egui::Stroke::new(2.0, ..)` 显式写成 `2.0_f32`（该写法已被标记为将来硬错误）。
+
+### English
+
+#### Fixed
+- **Idle polling no longer misses library-launched models**: `has_active` only looked at `self.scripts`, so a directly launched library model was treated as idle and the probe interval dropped to 10 s (VRAM/temperature cards and crash detection lagged while the run bar still showed "running"). `App::active_models` is now computed in `refresh()` and included.
+- **`run_cmd_timeout` no longer leaks reader threads on timeout**: readers now deliver results over a channel and the caller drains them with a bounded `recv_timeout` after killing the process tree, instead of abandoning two blocked threads per timeout.
+- **Process snapshot filter no longer hides renamed engines**: the WQL filter also matches `CommandLine LIKE '%.gguf%'` / `'%--wrap%'`; noise-only `conhost.exe` dropped.
+
+#### Changed
+- `nvidia-smi` timeout 2 s → 5 s, negative cache 60 s → 20 s.
+- Runtime-stat cache is invalidated by a log generation counter instead of hashing the whole log tail every frame.
+- `scan_scripts()` prunes cache entries for scripts that no longer exist.
+- Warning cleanup: deprecated `fetch_update` → `fetch_add`, unused import removed, `Stroke::new(2.0_f32, ..)`.
+
+---
+
 ## [v1.0.93] - 2026-12-04
 
 ### 简体中文

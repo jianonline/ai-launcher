@@ -86,7 +86,8 @@ fn kill_timed_out_child(child: &mut std::process::Child) {
 }
 
 /// 执行自定义 `Command` 并施加超时与 16 MiB 输出上限；返回 `(退出码为 0, 输出文本)`。
-/// 超时时终止进程树并**不再 `join` 读线程**，避免存活孙进程继承管道句柄导致调用线程永久卡死。
+/// 读线程通过 channel 交付结果并用带超时的 `recv_timeout` 收尾：
+/// 超时后先杀进程树再短暂等一次 EOF，既不阻塞调用方，也不会每次超时都永久留下两个线程。
 pub(crate) fn run_cmd_timeout(
     cmd: std::process::Command,
     timeout: std::time::Duration,
@@ -123,20 +124,35 @@ fn run_cmd_timeout_stdin(
             let _ = sin.write_all(data);
         }
     }
-    let out_reader = child.stdout.take().map(|out| {
+    let out_rx = child.stdout.take().map(|out| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = out.take(MAX_BYTES).read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
-    let err_reader = child.stderr.take().map(|err| {
+    let err_rx = child.stderr.take().map(|err| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = err.take(MAX_BYTES).read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
+    // 读线程不能无限等：孙进程可能继承管道句柄让 read 永不 EOF。
+    // 用带超时的 recv 收尾，超时后线程自行被丢弃（不阻塞调用方），
+    // 避免「每次超时永久泄漏 2 个线程」。
+    const READ_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+    let read_all = |rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>| -> Option<String> {
+        rx.and_then(|r| {
+            r.recv_timeout(READ_GRACE)
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+        })
+    };
     let deadline = std::time::Instant::now() + timeout;
     let mut timed_out = false;
     let mut ok = false;
@@ -162,16 +178,13 @@ fn run_cmd_timeout_stdin(
         }
     }
     if timed_out {
+        // 仍然把读线程收一次（进程已被杀，通常立刻 EOF），不让线程白留。
+        let _ = read_all(out_rx);
+        let _ = read_all(err_rx);
         return (false, String::new());
     }
-    let mut text = out_reader
-        .and_then(|h| h.join().ok())
-        .map(|b| String::from_utf8_lossy(&b).to_string())
-        .unwrap_or_default();
-    if let Some(err_txt) = err_reader
-        .and_then(|h| h.join().ok())
-        .map(|b| String::from_utf8_lossy(&b).to_string())
-    {
+    let mut text = read_all(out_rx).unwrap_or_default();
+    if let Some(err_txt) = read_all(err_rx) {
         if !err_txt.is_empty() {
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
@@ -339,7 +352,9 @@ pub fn all_processes() -> String {
 // ============ Windows：NVIDIA nvidia-smi ============
 #[cfg(target_os = "windows")]
 fn probe_windows_gpu() -> SystemStatus {
-    // 无 NVIDIA 显卡时做 60 秒负缓存，避免周期性空跑 nvidia-smi
+    // 无 NVIDIA 显卡时做短期负缓存，避免周期性空跑 nvidia-smi。
+    // 超时给到 5 秒：驱动繁忙或混合显卡里 dGPU 刚唤醒时，nvidia-smi 常常要 2~4 秒才答；
+    // 负缓存只留 20 秒：真的没卡时省掉重复 spawn，但「这次没答上来」不会把界面锁成 "-" 一分钟。
     static NO_GPU_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
         std::sync::OnceLock::new();
     let neg = NO_GPU_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
@@ -354,11 +369,11 @@ fn probe_windows_gpu() -> SystemStatus {
             "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
             "--format=csv,noheader,nounits",
         ],
-        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(5),
     );
     if out.trim().is_empty() {
         *neg.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
         return SystemStatus::default();
     }
     let mut sum_used = 0.0_f64;
@@ -401,14 +416,16 @@ pub fn all_processes() -> String {
     // 必须拿到完整命令行：run_state 用 model_files 里的模型路径做指纹匹配，
     // 而 tasklist 只有进程名，model_files 非空时永远匹配不上 → 状态永远「未运行」。
     // wmic 在 Win11 24H2 起已移除，改用 Get-CimInstance，并强制 UTF-8 输出避免中文路径变乱码。
-    // 仅拉取与模型引擎/脚本相关的进程，将上百 KB 的全量进程表缩减至数 KB
+    // 仅拉取与模型引擎/脚本相关的进程，把上百 KB 的全量进程表缩减至数 KB。
+    // 除了按进程名，还按命令行兜底（`.gguf` / 启动器日志标记）：用户常把推理程序改名
+    // （server.exe、my-llama.exe…），只按名字过滤会漏匹配 → 明明在跑却显示「未运行」。
     let ps = run_stdout_timeout(
         &crate::proc::sys_tool("powershell"),
         &[
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name LIKE 'llama%' OR Name LIKE 'strata%' OR Name LIKE 'python%' OR Name LIKE 'sd%' OR Name='cmd.exe' OR Name='conhost.exe' OR Name='bash.exe' OR Name='sh.exe' OR Name LIKE 'ai-launcher%'\" | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.CommandLine }",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name LIKE 'llama%' OR Name LIKE 'strata%' OR Name LIKE 'python%' OR Name LIKE 'sd%' OR Name='cmd.exe' OR Name='bash.exe' OR Name='sh.exe' OR Name LIKE 'ai-launcher%' OR CommandLine LIKE '%.gguf%' OR CommandLine LIKE '%--wrap%'\" | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.CommandLine }",
         ],
         std::time::Duration::from_secs(6),
     );

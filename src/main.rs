@@ -258,7 +258,12 @@ struct App {
     /// 日志缓存 + 实际日志路径缓存 + 日志解析指标缓存（避免每帧 read_dir 和重复解析）
     log_cache: String,
     log_actual_path_cache: String,
-    log_stats_cache: (usize, u64, script::RuntimeStats),
+    /// 日志缓存的代次号：每次 `refresh_selected_log` 真正重读日志就 +1，
+    /// 用它判断是否需要重新解析，避免每帧对整段日志做哈希。
+    log_gen: u64,
+    log_stats_cache: (u64, script::RuntimeStats),
+    /// 模型库直启（非脚本）当前运行/加载中的模型数，用于空闲降频判定。
+    active_models: usize,
     /// 当前选中 strata 脚本的监控快照（带脚本 key 与指数退避冷却，防失败时高频起子进程）
     strata_cache: std::sync::Arc<std::sync::Mutex<Option<(String, script::StrataSnapshot)>>>,
     strata_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -501,7 +506,9 @@ impl App {
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
             log_actual_path_cache: String::new(),
-            log_stats_cache: (0, 0, script::RuntimeStats::default()),
+            log_gen: 0,
+            log_stats_cache: (0, script::RuntimeStats::default()),
+            active_models: 0,
             strata_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_probe_at: None,
@@ -617,7 +624,7 @@ impl App {
             if snap.is_some() {
                 fails.store(0, Ordering::Relaxed);
             } else {
-                let _ = fails.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(1).min(4)));
+                let _ = fails.fetch_add(1, Ordering::Relaxed);
             }
             *cell.lock().unwrap_or_else(|e| e.into_inner()) = snap.map(|v| (skey, v));
             ctx.request_repaint();
@@ -659,7 +666,7 @@ impl App {
             if snap.is_some() {
                 fails.store(0, Ordering::Relaxed);
             } else {
-                let _ = fails.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(1).min(4)));
+                let _ = fails.fetch_add(1, Ordering::Relaxed);
             }
             *cell.lock().unwrap_or_else(|e| e.into_inner()) = snap.map(|v| (mkey, v));
             ctx.request_repaint();
@@ -854,23 +861,18 @@ impl App {
     }
 
     /// 获取当前 llama 条目的运行时指标（预填速度 / 解码速度 / 草稿接受率 / KV 缓存）。
-    /// 按日志长度与快速哈希缓存解析结果，仅在日志变化时重算，运行中再用 `/metrics` + `/props` 补齐缺失项。
+    /// 按日志代次（`log_gen`，仅在日志重读时变化）缓存解析结果，避免每帧重复解析或哈希整段日志；
+    /// 运行中再用 `/metrics` + `/props` 补齐缺失项。
     pub(crate) fn llama_runtime_stats(
         &mut self,
         ctx: &egui::Context,
         port: &str,
         running: bool,
     ) -> script::RuntimeStats {
-        let len = self.log_cache.len();
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for &b in self.log_cache.as_bytes() {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
+        if self.log_stats_cache.0 != self.log_gen {
+            self.log_stats_cache = (self.log_gen, script::extract_stats(&self.log_cache));
         }
-        if self.log_stats_cache.0 != len || self.log_stats_cache.1 != hash {
-            self.log_stats_cache = (len, hash, script::extract_stats(&self.log_cache));
-        }
-        let mut stats = self.log_stats_cache.2.clone();
+        let mut stats = self.log_stats_cache.1.clone();
         if running && !port.trim().is_empty() {
             self.spawn_llama_stats_probe(ctx, port);
             let g = self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -895,6 +897,8 @@ impl App {
             self.log_cache.clear();
             self.log_actual_path_cache.clear();
         }
+        // 日志缓存变了：递增代次，让 llama_runtime_stats 的解析缓存失效
+        self.log_gen = self.log_gen.wrapping_add(1);
     }
 
     /// 局域网共享时该互斥组用的端口（对话 8090 / 绘图 8091），没开共享返回 None。
@@ -968,6 +972,15 @@ impl App {
             s.running = running;
             s.loading = loading;
         }
+        // 模型库直启的模型不在 self.scripts 里：单独统计运行/加载中的数量，供 update()
+        // 的空闲降频判定。否则「只跑直启模型」会被误判为空闲而降到 10 秒轮询，
+        // 显存/温度卡片与崩溃检测都会慢一个数量级（runbar 却仍显示运行中）。
+        self.active_models = self
+            .model_store
+            .models
+            .iter()
+            .filter(|m| script::model_running(m, &procs) || script::model_loading(m, &procs))
+            .count();
         // 同端口只让一个脚本算「运行中」或「加载中」：预计算排序键，避免比较器内反复查 PID 与克隆字符串
         {
             let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();

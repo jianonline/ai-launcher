@@ -71,8 +71,11 @@ impl eframe::App for App {
             });
         }
         // 有运行/加载中的服务时保持 3 秒轮询；完全空闲时放宽到 10 秒，降低后台唤醒与 PowerShell 频次。
+        // 注意必须同时计入模型库直启的模型（active_models）：它们不在 self.scripts 里，
+        // 漏掉会让「只跑一个直启模型」被当成空闲，状态卡片与退出检测慢到 10 秒。
         let has_active = !self.launching.is_empty()
             || self.scripts.iter().any(|s| s.running || s.loading)
+            || self.active_models > 0
             || self.switch_busy.load(std::sync::atomic::Ordering::Relaxed);
         let poll_interval = if has_active {
             std::time::Duration::from_secs(3)
@@ -2083,7 +2086,7 @@ impl eframe::App for App {
             painter.rect_stroke(
                 screen.shrink(28.0),
                 egui::Rounding::same(14.0),
-                egui::Stroke::new(2.0, theme::ACCENT),
+                egui::Stroke::new(2.0_f32, theme::ACCENT),
             );
             painter.text(
                 screen.center(),
