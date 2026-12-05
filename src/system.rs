@@ -23,7 +23,7 @@ impl SystemStatus {
     pub fn probe() -> Self {
         #[cfg(target_os = "windows")]
         {
-            return probe_windows_gpu();
+            probe_windows_gpu()
         }
         #[cfg(not(target_os = "windows"))]
         Self {
@@ -411,14 +411,501 @@ fn probe_windows_gpu() -> SystemStatus {
     }
 }
 
+// ============ Windows：原生进程枚举（Toolhelp 快照 + ntdll 读命令行） ============
+//
+// 取代 3 秒一次的 PowerShell Get-CimInstance 冷启动（每次几百 ms）：原生路径
+// 不开子进程，约 1ms。过滤行为对齐原 WQL：
+//   Name LIKE 'llama%'/'strata%'/'python%'/'sd%'/'ai-launcher%'
+//   OR Name='cmd.exe'/'bash.exe'/'sh.exe'
+//   OR CommandLine LIKE '%.gguf%'/'%--wrap%'
+// WQL 的 LIKE / = 一律不区分大小写，这里统一转小写比较；名字命中的直接收，
+// 名字未命中的读命令行做子串兜底，命中集合 = 两者并集（与 WQL 的 OR 等价）。
+//
+// 命令行读取用 ntdll 的 NtQueryInformationProcess(ProcessCommandLineInformation)，
+// 命令行读取走双机制，new() 用「读自身命令行」自检后在整次快照期间固定其中一条：
+// 1) NtQueryInformationProcess(ProcessCommandLineInformation=75)——Win8.1 起的主流
+//    内核侧读法：只需 PROCESS_QUERY_LIMITED_INFORMATION，内核代为钻目标 PEB，提权
+//    目标同样能读，WOW64 由内核按调用方位数回填，读写都在自家缓冲（sysinfo crate
+//    现行做法，PEB 直读曾只留给 Win8.0 兜底）；
+// 2) PEB 直读兜底——实测 Windows 11 26200（25H2）已把类 75 废掉（任何缓冲尺寸都
+//    返回 STATUS_INFO_LENGTH_MISMATCH 且 ReturnLength=0），此时改走
+//    OpenProcess(QUERY_INFORMATION|VM_READ) + ProcessBasicInformation 拿 PEB（经典
+//    布局，请求长度必须正好等于结构体大小：26200 上多给会拿到 PEB 在 +16 的另一种
+//    64 字节扩展布局或直接 mismatch）→ ReadProcessMemory 钻 ProcessParameters
+//    （x64 +0x20 / x86 +0x10）→ CommandLine UNICODE_STRING（x64 +0x70 / x86 +0x40；
+//    WOW64 目标经 ProcessWow64Information 取 PEB32 后走 32 位布局）→ 按 Length 读
+//    UTF-16 原始命令行。
+// 权限不足 / 目标已退出读不到命令行 → 该进程命令行留空（与 WQL 的 CommandLine 为
+// NULL 行为一致）。两条机制都读不出自身命令行（机制性失败）→ None，调用方退回
+// PowerShell 原实现。
+#[cfg(target_os = "windows")]
+mod native_proc_probe {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Threading::{
+        IsWow64Process, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_VM_READ,
+    };
+
+    /// NtQueryInformationProcess 签名（ntdll 导出，windows-sys 未声明，运行时解析）。
+    type NtQueryInformationProcessFn = unsafe extern "system" fn(
+        process_handle: HANDLE,
+        process_information_class: u32,
+        process_information: *mut c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32; // NTSTATUS
+
+    /// ProcessInformationClass::ProcessCommandLineInformation（机制一，主流 Win10/11）。
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 75;
+    /// ProcessInformationClass::ProcessBasicInformation（机制二，PEB 基址，经典布局）。
+    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
+    /// ProcessInformationClass::ProcessWow64Information（输出 = 32 位目标的 PEB32 地址，
+    /// 原生 64 位目标输出 NULL）。
+    const PROCESS_WOW64_INFORMATION_CLASS: u32 = 26;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+    const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    /// 命令行缓冲防御上限：CreateProcess 限 32767 字符，实际远用不到 1MB。
+    const MAX_CMDLINE_BYTES: u32 = 1 << 20;
+
+    /// 本机位宽的 PEB→ProcessParameters 偏移。
+    #[cfg(target_pointer_width = "64")]
+    const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x20;
+    #[cfg(target_pointer_width = "32")]
+    const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x10;
+    /// 本机位宽的 RTL_USER_PROCESS_PARAMETERS.CommandLine 偏移与 UNICODE_STRING 布局。
+    #[cfg(target_pointer_width = "64")]
+    const NATIVE_COMMAND_LINE_OFFSET: usize = 0x70;
+    #[cfg(target_pointer_width = "32")]
+    const NATIVE_COMMAND_LINE_OFFSET: usize = 0x40;
+    #[cfg(target_pointer_width = "64")]
+    const NATIVE_UNICODE_STRING_SIZE: usize = 16;
+    #[cfg(target_pointer_width = "32")]
+    const NATIVE_UNICODE_STRING_SIZE: usize = 8;
+    #[cfg(target_pointer_width = "64")]
+    const NATIVE_UNICODE_STRING_BUF_OFFSET: usize = 8;
+    #[cfg(target_pointer_width = "32")]
+    const NATIVE_UNICODE_STRING_BUF_OFFSET: usize = 4;
+    /// WOW64 目标的 32 位布局常量（与本机位宽无关）。
+    const PEB32_PROCESS_PARAMETERS_OFFSET: usize = 0x10;
+    const WOW64_COMMAND_LINE_OFFSET: usize = 0x40;
+    const WOW64_UNICODE_STRING_BUF_OFFSET: usize = 4;
+
+    /// PROCESS_BASIC_INFORMATION（x64 48 字节 / x86 24 字节经典布局，PEB 基址在
+    /// exit_status 之后第一个指针位）。请求长度必须正好是 size_of：26200 上传 64
+    /// 会拿到 PEB 在 +16 的扩展布局，上传 128 直接 mismatch。
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    /// WQL Name 前缀集合：Name LIKE 'xxx%'（不区分大小写）。
+    const NAME_PREFIXES: &[&str] = &["llama", "strata", "python", "sd", "ai-launcher"];
+    /// WQL Name 精确集合：Name='xxx'（不区分大小写）。
+    const NAME_EXACTS: &[&str] = &["cmd.exe", "bash.exe", "sh.exe"];
+
+    /// 枚举成功 → Some("pid|name|cmdline\n"…)；机制性失败（快照打不开 / ntdll
+    /// 缺失 / 类号不支持）→ None，调用方退回 PowerShell。结果为空 = 确实无匹配进程。
+    pub(super) fn snapshot_processes() -> Option<String> {
+        let query = CmdLineQuery::new()?;
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut out = String::new();
+        unsafe {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    collect_process(&query, &entry, &mut out);
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        Some(out)
+    }
+
+    /// 一条进程：名字命中的直接收；名字未命中的读命令行兜底。
+    /// 无论命中方式，第三列都带完整命令行（run_state 指纹匹配要用），与 WQL 输出一致。
+    fn collect_process(query: &CmdLineQuery, entry: &PROCESSENTRY32W, out: &mut String) {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        if name.is_empty() {
+            return;
+        }
+        let cmdline = query.cmdline_of(entry.th32ProcessID);
+        if name_matches(&name.to_ascii_lowercase()) || cmd_matches(&cmdline.to_ascii_lowercase()) {
+            out.push_str(&entry.th32ProcessID.to_string());
+            out.push('|');
+            out.push_str(&name);
+            out.push('|');
+            out.push_str(&cmdline);
+            out.push('\n');
+        }
+    }
+
+    /// WQL 的 Name 集合（LIKE 前缀 + 精确匹配），入参须已转小写。
+    fn name_matches(name_lower: &str) -> bool {
+        NAME_PREFIXES.iter().any(|p| name_lower.starts_with(p))
+            || NAME_EXACTS.contains(&name_lower)
+    }
+
+    /// WQL 的 CommandLine 兜底子串（'%.gguf%' / '%--wrap%'），入参须已转小写。
+    fn cmd_matches(cmd_lower: &str) -> bool {
+        cmd_lower.contains(".gguf") || cmd_lower.contains("--wrap")
+    }
+
+    /// ntdll 命令行查询器：GetModuleHandleW + GetProcAddress 解析一次，整个快照期间复用。
+    /// use_peb=false 走类 75 内核侧读法；true 走 PEB 直读兜底（见模块头注释）。
+    struct CmdLineQuery {
+        nt_query_information_process: NtQueryInformationProcessFn,
+        use_peb: bool,
+    }
+
+    /// ReadProcessMemory 薄封装：地址为 0 / 读不满都算失败。
+    unsafe fn read_remote(handle: HANDLE, address: usize, buffer: *mut c_void, size: usize) -> bool {
+        if address == 0 || size == 0 {
+            return false;
+        }
+        let mut got: usize = 0;
+        ReadProcessMemory(handle, address as *const c_void, buffer, size, &mut got) != 0
+            && got == size
+    }
+
+    impl CmdLineQuery {
+        /// 解析 ntdll 的 NtQueryInformationProcess（windows-sys 未声明，运行时取）。
+        fn resolve_nt_query() -> Option<NtQueryInformationProcessFn> {
+            unsafe {
+                let ntdll_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+                let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
+                if ntdll.is_null() {
+                    return None;
+                }
+                let fn_name = b"NtQueryInformationProcess\0";
+                let f: NtQueryInformationProcessFn =
+                    std::mem::transmute(GetProcAddress(ntdll, fn_name.as_ptr())?);
+                Some(f)
+            }
+        }
+
+        /// 解析失败，或两条机制都读不出自身命令行（机制性失败）→ None → 退回 PowerShell。
+        fn new() -> Option<Self> {
+            let f = Self::resolve_nt_query()?;
+            // 自检：读自身命令行。本程序启动必然带 argv，读出来为空说明该机制不可用。
+            // 类 75 优先（内核侧读、提权目标也能读、无跨进程指针运算），被废的机器
+            // （实测 Win11 26200）退到 PEB 直读。
+            let with_class75 = Self {
+                nt_query_information_process: f,
+                use_peb: false,
+            };
+            if !with_class75.cmdline_of(std::process::id()).is_empty() {
+                return Some(with_class75);
+            }
+            let with_peb = Self {
+                nt_query_information_process: f,
+                use_peb: true,
+            };
+            if !with_peb.cmdline_of(std::process::id()).is_empty() {
+                return Some(with_peb);
+            }
+            None
+        }
+
+        /// 读一个进程的完整命令行。读不到（权限不足/已退出/系统进程）返回空串，
+        /// 与 WQL 里 CommandLine 为 NULL 的行为一致（匹配不上、第三列输出为空）。
+        fn cmdline_of(&self, pid: u32) -> String {
+            let access = if self.use_peb {
+                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+            } else {
+                PROCESS_QUERY_LIMITED_INFORMATION
+            };
+            unsafe {
+                let handle = OpenProcess(access, 0, pid);
+                if handle.is_null() {
+                    return String::new();
+                }
+                let s = if self.use_peb {
+                    self.query_cmdline_via_peb(handle)
+                } else {
+                    self.query_cmdline_via_class75(handle)
+                };
+                CloseHandle(handle);
+                s
+            }
+        }
+
+        /// 机制一：类 75 两次调用协商缓冲——先空缓冲拿所需字节数（STATUS_INFO_LENGTH_
+        /// MISMATCH 且回填 ReturnLength），再按长度实取，内核把 UNICODE_STRING +
+        /// 字符串整体回填进我们的缓冲（sysinfo ph_query_process_variable_size 同款）。
+        unsafe fn query_cmdline_via_class75(&self, handle: HANDLE) -> String {
+            let mut need: u32 = 0;
+            let st = (self.nt_query_information_process)(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut need,
+            );
+            if st != STATUS_INFO_LENGTH_MISMATCH
+                && st != STATUS_BUFFER_OVERFLOW
+                && st != STATUS_BUFFER_TOO_SMALL
+            {
+                return String::new();
+            }
+            if need == 0 || need > MAX_CMDLINE_BYTES {
+                return String::new();
+            }
+            let mut buf = vec![0u8; need as usize];
+            let mut got: u32 = 0;
+            let st = (self.nt_query_information_process)(
+                handle,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                need,
+                &mut got,
+            );
+            if st != 0 {
+                return String::new();
+            }
+            parse_command_line(&buf)
+        }
+
+        /// 机制二：PEB 直读。ProcessBasicInformation（经典布局）拿 PEB 基址，再钻
+        /// ProcessParameters → CommandLine UNICODE_STRING → 按长度读出 UTF-16。
+        /// WOW64（32 位）目标经 ProcessWow64Information 拿 PEB32 后按 32 位布局读。
+        unsafe fn query_cmdline_via_peb(&self, handle: HANDLE) -> String {
+            let mut pbi = ProcessBasicInformation::default();
+            let mut ret: u32 = 0;
+            let st = (self.nt_query_information_process)(
+                handle,
+                PROCESS_BASIC_INFORMATION_CLASS,
+                &mut pbi as *mut _ as *mut c_void,
+                std::mem::size_of::<ProcessBasicInformation>() as u32,
+                &mut ret,
+            );
+            if st != 0 {
+                return String::new();
+            }
+            let peb = pbi.peb_base_address as usize;
+            if peb == 0 {
+                return String::new();
+            }
+            let mut wow64: i32 = 0;
+            if IsWow64Process(handle, &mut wow64) != 0 && wow64 != 0 {
+                // 输出缓冲收到的是 PEB32 地址（PVOID，64 位调用方写 8 字节）。
+                let mut peb32: usize = 0;
+                let st = (self.nt_query_information_process)(
+                    handle,
+                    PROCESS_WOW64_INFORMATION_CLASS,
+                    &mut peb32 as *mut usize as *mut c_void,
+                    std::mem::size_of::<usize>() as u32,
+                    &mut ret,
+                );
+                if st != 0 || peb32 == 0 {
+                    return String::new();
+                }
+                let mut params: u32 = 0;
+                if !read_remote(
+                    handle,
+                    peb32 + PEB32_PROCESS_PARAMETERS_OFFSET,
+                    &mut params as *mut u32 as *mut c_void,
+                    4,
+                ) {
+                    return String::new();
+                }
+                self.read_remote_command_line(handle, params as usize, true)
+            } else {
+                let mut params: usize = 0;
+                if !read_remote(
+                    handle,
+                    peb + PEB_PROCESS_PARAMETERS_OFFSET,
+                    &mut params as *mut usize as *mut c_void,
+                    std::mem::size_of::<usize>(),
+                ) {
+                    return String::new();
+                }
+                self.read_remote_command_line(handle, params, false)
+            }
+        }
+
+        /// 从 ProcessParameters 地址读 CommandLine（UNICODE_STRING）再读字符串。
+        /// remote_32bit：WOW64 目标走 32 位布局（UNICODE_STRING 8 字节、Buffer 是
+        /// 32 位地址、偏移 0x40）；否则按本机位宽布局（偏移 0x70/0x40）。
+        unsafe fn read_remote_command_line(
+            &self,
+            handle: HANDLE,
+            params: usize,
+            remote_32bit: bool,
+        ) -> String {
+            let (us_size, cmd_off, buf_off, buf_width) = if remote_32bit {
+                (
+                    8usize,
+                    WOW64_COMMAND_LINE_OFFSET,
+                    WOW64_UNICODE_STRING_BUF_OFFSET,
+                    4usize,
+                )
+            } else {
+                (
+                    NATIVE_UNICODE_STRING_SIZE,
+                    NATIVE_COMMAND_LINE_OFFSET,
+                    NATIVE_UNICODE_STRING_BUF_OFFSET,
+                    std::mem::size_of::<usize>(),
+                )
+            };
+            let mut us = [0u8; 16];
+            if !read_remote(handle, params + cmd_off, us.as_mut_ptr() as *mut c_void, us_size) {
+                return String::new();
+            }
+            let length = u16::from_le_bytes([us[0], us[1]]) as usize;
+            if length == 0 || !length.is_multiple_of(2) || length > MAX_CMDLINE_BYTES as usize {
+                return String::new();
+            }
+            let address = if buf_width == 4 {
+                u32::from_le_bytes([us[4], us[5], us[6], us[7]]) as usize
+            } else {
+                usize::from_le_bytes(us[buf_off..buf_off + 8].try_into().unwrap())
+            };
+            if address == 0 {
+                return String::new();
+            }
+            let mut units = vec![0u16; length / 2];
+            if !read_remote(handle, address, units.as_mut_ptr() as *mut c_void, length) {
+                return String::new();
+            }
+            utf16_lossy_trimmed(&units)
+        }
+    }
+
+    /// 返回缓冲头部是内核按调用方位数回填的 UNICODE_STRING：
+    /// { Length（字节，不含 NUL）, MaximumLength, pad, Buffer }，Buffer 指向同一
+    /// 分配内的字符串数据。按 Length 精确切出原始命令行（引号原样保留，不做
+    /// CommandLineToArgvW 重组——WQL 的 CommandLine 就是原始串）。
+    unsafe fn parse_command_line(buf: &[u8]) -> String {
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            #[allow(dead_code)]
+            maximum_length: u16,
+            buffer: *mut u16,
+        }
+        if buf.len() < std::mem::size_of::<UnicodeString>() {
+            return String::new();
+        }
+        let us = &*(buf.as_ptr() as *const UnicodeString);
+        let bytes = us.length as usize;
+        if bytes == 0 || !bytes.is_multiple_of(2) || us.buffer.is_null() {
+            return String::new();
+        }
+        // Buffer 必须落在本缓冲内（内核保证），越界视为布局异常直接放弃。
+        let base = buf.as_ptr() as usize;
+        let start = us.buffer as usize;
+        if start < base || start + bytes > base + buf.len() {
+            return String::new();
+        }
+        let units: Vec<u16> = std::slice::from_raw_parts(us.buffer, bytes / 2).to_vec();
+        utf16_lossy_trimmed(&units)
+    }
+
+    /// UTF-16 → String（有损），去掉个别路径计入 Length 的结尾 NUL 以免污染子串匹配。
+    fn utf16_lossy_trimmed(units: &[u16]) -> String {
+        let mut s = String::from_utf16_lossy(units);
+        while s.ends_with('\0') {
+            s.pop();
+        }
+        s
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// 原生枚举机制自检：ntdll 解析、类号支持、快照创建、全量遍历、
+        /// 每条读到的命令行解析都不得崩；行格式必须是 pid|name|cmdline。
+        #[test]
+        fn snapshot_machinery_works() {
+            let out = snapshot_processes().expect("原生枚举不应整体失败");
+            for line in out.lines() {
+                let parts: Vec<&str> = line.splitn(3, '|').collect();
+                assert_eq!(parts.len(), 3, "行格式必须是 pid|name|cmdline: {line}");
+                assert!(
+                    parts[0].chars().all(|c| c.is_ascii_digit()),
+                    "pid 应为纯数字: {line}"
+                );
+                assert!(!parts[1].is_empty(), "进程名不应为空: {line}");
+            }
+        }
+
+        /// 自身命令行必须读得到（new() 自检路径），且是原始串（含完整路径）。
+        #[test]
+        fn self_cmdline_is_read_verbatim() {
+            let q = CmdLineQuery::new().expect("ntdll 命令行路径应可用");
+            let own = q.cmdline_of(std::process::id());
+            assert!(!own.is_empty(), "自身命令行不应为空");
+            assert!(
+                own.to_ascii_lowercase().contains(".exe"),
+                "自身命令行应包含测试二进制路径: {own}"
+            );
+        }
+
+        /// PEB 直读路径单独验证：类 75 被废的机器（实测 Win11 26200）上它是唯一
+        /// 机制，必须能读出自身命令行，防止这条兜底悄悄烂掉。
+        #[test]
+        fn peb_route_reads_self_cmdline() {
+            let Some(f) = CmdLineQuery::resolve_nt_query() else {
+                panic!("ntdll 应可解析");
+            };
+            let q = CmdLineQuery {
+                nt_query_information_process: f,
+                use_peb: true,
+            };
+            let own = q.cmdline_of(std::process::id());
+            assert!(!own.is_empty(), "PEB 路径应能读出自身命令行");
+            assert!(
+                own.to_ascii_lowercase().contains(".exe"),
+                "自身命令行应包含测试二进制路径: {own}"
+            );
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn all_processes() -> String {
     // 必须拿到完整命令行：run_state 用 model_files 里的模型路径做指纹匹配，
     // 而 tasklist 只有进程名，model_files 非空时永远匹配不上 → 状态永远「未运行」。
-    // wmic 在 Win11 24H2 起已移除，改用 Get-CimInstance，并强制 UTF-8 输出避免中文路径变乱码。
     // 仅拉取与模型引擎/脚本相关的进程，把上百 KB 的全量进程表缩减至数 KB。
     // 除了按进程名，还按命令行兜底（`.gguf` / 启动器日志标记）：用户常把推理程序改名
     // （server.exe、my-llama.exe…），只按名字过滤会漏匹配 → 明明在跑却显示「未运行」。
+    //
+    // 优先原生枚举（Toolhelp + ntdll，约 1ms）；机制性失败才退回下面的 PowerShell。
+    // 原生成功但结果为空 = 真的没有匹配进程，直接返回——不能为空结果去吃一次
+    // PowerShell 冷启动，否则 3 秒一次的探活又慢回去。
+    if let Some(native) = native_proc_probe::snapshot_processes() {
+        return native;
+    }
+    // 兜底：wmic 在 Win11 24H2 起已移除，改用 Get-CimInstance，并强制 UTF-8 输出避免中文路径变乱码。
     let ps = run_stdout_timeout(
         &crate::proc::sys_tool("powershell"),
         &[
@@ -456,7 +943,9 @@ pub fn all_processes() -> String {
 pub struct StrataInfo {
     /// 安装根目录（如 ~/.local/share/strata）
     pub root: String,
-    /// 版本号（如 0.2.22 或 build 0.1.69）
+    /// 版本号（如 0.2.22 或 build 0.1.69）。探测时真的会跑 `--version` 填充，
+    /// 结果完整性保留（设置页后续展示），当前暂无读者。
+    #[allow(dead_code)]
     pub version: String,
     /// 可执行文件路径（strata.cmd / strata.exe）
     pub bin: String,
@@ -525,10 +1014,10 @@ fn strata_install_from_registry() -> Option<String> {
     None
 }
 
-fn strata_bin_cache() -> &'static std::sync::RwLock<Option<(Option<String>, Option<String>)>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::RwLock<Option<(Option<String>, Option<String>)>>,
-    > = std::sync::OnceLock::new();
+type StrataBinCache = std::sync::RwLock<Option<(Option<String>, Option<String>)>>;
+
+fn strata_bin_cache() -> &'static StrataBinCache {
+    static CACHE: std::sync::OnceLock<StrataBinCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::RwLock::new(None))
 }
 
@@ -1005,15 +1494,6 @@ pub(crate) fn strata_components_dir_with_hint(hint: Option<&str>) -> Option<std:
     None
 }
 
-/// Strata 引擎到底支持哪些 gguf 架构（`general.architecture` 的值）。
-///
-/// 没有官方机读清单，实测两条来源可用、一条不行：
-/// - **可用**：`components/shapes/<family>/` 是分架构引擎，目录名就是 gguf 架构名
-///   （本机装过 `inkling2`）。
-/// - **可用**：主引擎里编译进去的 `qwen4exp` / `qwen35moe`（`strata.exe` 二进制里
-///   能 grep 到；`qwen2` / `gemma4` / `hy_v3` / `hunyuan-dense` 一个都没有）。
-/// - **不可用**：`strata.exe --help` 只打印 `generate` 子命令的参数，不列模型架构；
-///   `engine-component.json` 里的 `archs` 是 GPU 的 `sm_XX`，不是模型架构。
 /// 测一下下载代理通不通：走代理（或直连）HEAD 一下 GitHub API。
 /// 应在后台线程调用；返回 `(是否成功, 展示文案)`。
 pub fn test_proxy(proxy: &str) -> (bool, String) {
@@ -1212,6 +1692,15 @@ pub fn strata_engine_exe() -> Option<std::path::PathBuf> {
     best.map(|(_, p)| p)
 }
 
+/// Strata 引擎到底支持哪些 gguf 架构（`general.architecture` 的值）。
+///
+/// 没有官方机读清单，实测两条来源可用、一条不行：
+/// - **可用**：`components/shapes/<family>/` 是分架构引擎，目录名就是 gguf 架构名
+///   （本机装过 `inkling2`）。
+/// - **可用**：主引擎里编译进去的 `qwen4exp` / `qwen35moe`（`strata.exe` 二进制里
+///   能 grep 到；`qwen2` / `gemma4` / `hy_v3` / `hunyuan-dense` 一个都没有）。
+/// - **不可用**：`strata.exe --help` 只打印 `generate` 子命令的参数，不列模型架构；
+///   `engine-component.json` 里的 `archs` 是 GPU 的 `sm_XX`，不是模型架构。
 fn compute_strata_supported_archs() -> Vec<String> {
     // 基线是引擎历史上认过的两类。引擎自报只做**增补**，不做删减：
     // strata 命令不在 PATH 时（首次启动、便携解压、只装了 components 没装 bin）
@@ -1948,7 +2437,7 @@ pub fn detect_amd_hip_version() -> Option<String> {
                     .map(|e| e.file_name().to_string_lossy().to_string())
                     .filter(|n| n.chars().next().is_some_and(|c| c.is_ascii_digit()))
                     .collect();
-                vers.sort_by(|a, b| version_sort_key(b).cmp(&version_sort_key(a)));
+                vers.sort_by_key(|a| std::cmp::Reverse(version_sort_key(a)));
                 if let Some(best) = vers.into_iter().next() {
                     let hc = rocm_root.join(&best).join("bin").join("hipconfig.exe");
                     if hc.is_file() {
@@ -1975,7 +2464,7 @@ pub fn detect_amd_hip_version() -> Option<String> {
                         low.starts_with("amdhip64") && low.ends_with(".dll")
                     })
                     .collect();
-                dlls.sort_by(|a, b| version_sort_key(a).cmp(&version_sort_key(b)));
+                dlls.sort_by_key(|a| version_sort_key(a));
                 if let Some(last) = dlls.pop() {
                     let low = last.to_ascii_lowercase();
                     let stem = low.strip_prefix("amdhip64").unwrap_or(&low);

@@ -269,11 +269,9 @@ impl App {
                 if ui
                     .add_enabled(!upd_busy, egui::Button::new(i18n::t("检查更新")).small())
                     .clicked()
-                {
-                    if self.spawn_app_update_check(ui.ctx(), true) {
+                    && self.spawn_app_update_check(ui.ctx(), true) {
                         self.set_msg(i18n::t("正在检查新版本…"), false);
                     }
-                }
                 if upd_busy {
                     ui.spinner();
                 } else if let Some(upd) = upd_snap {

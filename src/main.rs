@@ -30,9 +30,11 @@ fn acquire_instance_lock() -> Option<std::fs::File> {
     let dir = engine::appdata_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("instance.lock");
+    // 只当锁用、从不写内容，所以显式不截断（消除 clippy 对 create+write 语义的歧义）
     let Ok(f) = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .open(path)
     else {
         // 打开锁文件失败（权限/路径异常）时放行启动，避免永久无法打开应用
@@ -159,6 +161,13 @@ pub(crate) enum UsageStrata {
     ModelPreset { cache_id: String, preset: String },
 }
 
+/// 用量缓存：`(key, 最后一次用量)`，避免每帧重复拉取。
+type UsageCache = std::sync::Arc<std::sync::Mutex<Option<(String, Option<script::TokenUsage>)>>>;
+/// 一键优化：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）。
+type BenchHandle = Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, Vec<BenchPoint>)>>>>>;
+/// 模型库调优：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）。
+type TuneResultHandle = Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, model_store::ModelParams)>>>>>;
+
 struct App {
     /// 顶部条 logo（Saya 头像，64x64 RGBA 内嵌，零依赖）
     saya_logo: egui::TextureHandle,
@@ -190,7 +199,7 @@ struct App {
     /// 日志页是否切到「启动记录」（false = 运行日志）
     log_show_launch: bool,
     /// 用量页：后台线程拉取 /metrics 的缓存（端口 → 结果），绝不在 UI 线程同步阻塞
-    usage_cache: std::sync::Arc<std::sync::Mutex<Option<(String, Option<script::TokenUsage>)>>>,
+    usage_cache: UsageCache,
     usage_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     usage_view: Option<(String, Option<script::TokenUsage>)>,
     usage_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -287,7 +296,7 @@ struct App {
     /// 一键优化：后台任务忙碌标志（配合 BusyGuard 防异常后卡死）
     bench_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 一键优化：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）
-    bench_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, Vec<BenchPoint>)>>>>>,
+    bench_handle: BenchHandle,
     /// 应用配置（llama.cpp 路径等）
     config: Config,
     /// 本机局域网 IP 缓存（进设置页时不用每次跑 PowerShell）
@@ -297,7 +306,7 @@ struct App {
     /// 模型库调优忙碌标志（配合 BusyGuard 防重复触发或异常后永久空转）
     tune_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 模型库调优结果回传（外层 Option=是否完成，内层 Option=是否成功）
-    tune_result_handle: Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, model_store::ModelParams)>>>>>,
+    tune_result_handle: TuneResultHandle,
     /// Strata 最新版本查询结果（None=未查询，Some=已查询）
     strata_latest: std::sync::Arc<std::sync::Mutex<Option<system::StrataLatest>>>,
     /// 已安装的 Strata 引擎清单（主引擎 + 各架构专用引擎），后台算一次并带并发守卫

@@ -5,6 +5,32 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.96] - 2026-12-05
+
+### 简体中文
+
+#### 改进 (Changed)
+- **UI 排版结果缓存（galley cache）**：`src/theme.rs` 里 4 处 `layout_no_wrap` 与 3 处 `painter.text` 每帧对同一批文本（状态栏、表格、标签）重复排版，稳态下每帧约 150 次字形布局。现在全部经过 `thread_local` 的 `RefCell<GalleyCache>`（key = 文本 + 字体 + 颜色 + 换行宽度位模式），帧末由 `Context::on_end_pass` 清扫、只保留本帧命中的条目，另有 512 条上限兜底；稳态每帧排版降为 0 次。同时截断不再按字符数近似，改用 `truncate_to_width()` 逐字形扫描真实宽度，中英混排的列宽不再抖动。
+- **配置结构 serde 化**：`Config`（18 字段）、`ModelParams`（33 字段）、`LlamaModel`（9 字段）原先各维护手写 struct + Default + load 逐字段解析 + save 逐字段写出的四份实现，容易漏字段。统一收敛为 `serde::Serialize/Deserialize` derive，加载容错全部保留（BOM 剥离、损坏文件备份回落、`lan_port` 空串回落 8090/8091、数字与字符串互容），并新增 9 个单测锁定字段集合。
+- **进程枚举原生化**：`src/system.rs` 的 `all_processes()` 不再每次轮询都起 PowerShell 子进程跑 `Get-CimInstance`，改用 `CreateToolhelp32Snapshot` 枚举 + ntdll 读命令行（优先 `NtQueryInformationProcess(ProcessCommandLineInformation)`，不支持的系统回落 PEB 直读，含 WOW64 32 位目标布局）；原 PowerShell 路径保留为最终兜底。已用探针与本机 WMI 输出逐字节比对一致。
+- **clippy 警告清零**：61 → 0（`--fix` 自动修 + 手工等价重构），为后续 CI 开启 `-D warnings` 门槛铺路。
+
+#### 测试 (Testing)
+- `cargo check --all-targets` / `cargo clippy --all-targets`（0 警告）/ `cargo build --release --locked` 通过；`cargo test --locked` 64 passed / 0 failed（新增 12 个单测）。
+
+### English
+
+#### Changed
+- **Galley (text layout) cache**: 4 `layout_no_wrap` + 3 `painter.text` call sites in `src/theme.rs` re-laid-out the same texts (status bar, tables, labels) every frame — ~150 glyph layouts per frame steady state. They now go through a `thread_local RefCell<GalleyCache>` (key = text + font + color + wrap-width bits); `Context::on_end_pass` sweeps each frame keeping only entries hit that frame, with a 512-entry cap as fallback. Steady-state per-frame layout count drops to zero. Truncation also scans real glyph widths via `truncate_to_width()` instead of approximating by character count, so mixed CJK/Latin columns no longer jitter.
+- **serde-ized config structs**: `Config` (18 fields), `ModelParams` (33) and `LlamaModel` (9) each maintained four hand-written copies (struct + Default + per-field load + per-field save). Consolidated onto `serde::Serialize/Deserialize` derives while keeping all load-time tolerance (BOM stripping, corrupt-file backup fallback, empty `lan_port` → 8090/8091, number/string leniency); 9 new unit tests lock the field sets.
+- **Native process enumeration**: `all_processes()` in `src/system.rs` no longer spawns a PowerShell child per poll (`Get-CimInstance`); it now uses `CreateToolhelp32Snapshot` plus ntdll command-line reads (preferring `NtQueryInformationProcess(ProcessCommandLineInformation)`, falling back to a direct PEB read incl. WOW64 32-bit layout). The PowerShell path remains as the last-resort fallback. Verified byte-for-byte against local WMI output with a probe.
+- **clippy warnings zeroed**: 61 → 0 (`--fix` plus manual equivalent refactors), paving the way for a `-D warnings` CI gate.
+
+#### Testing
+- `cargo check --all-targets` / `cargo clippy --all-targets` (0 warnings) / `cargo build --release --locked` clean; `cargo test --locked` 64 passed / 0 failed (12 new unit tests).
+
+---
+
 ## [v1.0.95] - 2026-12-05
 
 ### 简体中文

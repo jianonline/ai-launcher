@@ -580,7 +580,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
         procs.lines().any(|l| {
             let (_, cmd) = split_proc_line(l);
             s.model_files.iter().all(|f| cmd.contains(f.as_str()))
-                && cmd_port(cmd).map_or(true, |p| p == actual.as_str())
+                && cmd_port(cmd).is_none_or(|p| p == actual.as_str())
         })
     } else {
         match s.kind {
@@ -599,7 +599,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
                             && cmd.contains("ComfyUI")
                             && cmd.contains("main.py")
                             // 端口对得上才算：本机可能同时有 8081 和 8188 两个 ComfyUI
-                            && cmd_port(cmd).map_or(true, |p| p == actual.as_str())
+                            && cmd_port(cmd).is_none_or(|p| p == actual.as_str())
                     })
             }
             ScriptKind::Diffusers => procs.lines().any(|l| {
@@ -622,13 +622,15 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     (false, loading)
 }
 
+type PortCache = std::sync::Mutex<(Option<std::time::Instant>, std::collections::HashMap<String, u32>)>;
+
 /// 本机正在监听的端口 → PID 映射（缓存 1.2 秒，后台线程采集）。
 ///
 /// 不能用 TcpStream::connect 探测：本机对未监听端口是丢包而不是 RST，
 /// 一次 `connect_timeout` 就要等满超时（实测 200ms），界面每帧查几个端口就卡死。
-fn port_cache() -> &'static std::sync::Mutex<(Option<std::time::Instant>, std::collections::HashMap<String, u32>)> {
+fn port_cache() -> &'static PortCache {
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<(Option<std::time::Instant>, std::collections::HashMap<String, u32>)>> = OnceLock::new();
+    static CACHE: OnceLock<PortCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new((None, std::collections::HashMap::new())))
 }
 
@@ -649,7 +651,7 @@ fn listening_port_pids() -> std::collections::HashMap<String, u32> {
     // 一次 netstat 就要 150–500ms，拖动窗口时每 3 秒卡一下就是这么来的。
     let (stale, snapshot) = match cell.lock() {
         Ok(g) => (
-            g.0.map_or(true, |t| t.elapsed() >= Duration::from_millis(1200)),
+            g.0.is_none_or(|t| t.elapsed() >= Duration::from_millis(1200)),
             g.1.clone(),
         ),
         Err(_) => (true, std::collections::HashMap::new()),
@@ -669,6 +671,8 @@ fn listening_port_pids() -> std::collections::HashMap<String, u32> {
 }
 
 /// 本机正在监听的端口集合（走后台 1.2 秒缓存）。
+/// 仅诊断测试用（tests.rs 手工打印），运行时请走 listening_port_pids。
+#[cfg(test)]
 pub(super) fn listening_ports() -> std::collections::HashSet<String> {
     listening_port_pids().into_keys().collect()
 }

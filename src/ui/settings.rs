@@ -1279,11 +1279,10 @@ impl App {
                     .password(true)
                     .hint_text(i18n::t("可选，留空则只用 Strata 自带 feed")),
             );
-            if ui.button(i18n::t("保存")).clicked() {
-                if self.save_config() {
+            if ui.button(i18n::t("保存")).clicked()
+                && self.save_config() {
                     self.set_msg(i18n::t("GitHub token 已保存"), false);
                 }
-            }
             if ui
                 .selectable_label(
                     false,

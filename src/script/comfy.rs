@@ -7,7 +7,7 @@ use super::*;
 /// 便携版是 `<root>\python_embeded\python.exe` + `<root>\ComfyUI\main.py`；
 /// 也有人直接选 ComfyUI 本体目录，那时 main.py 就在 root 下。
 pub fn comfy_entry(root: &str) -> (String, String) {
-    let r = root.trim().trim_end_matches(|c| c == '/' || c == '\\').to_string();
+    let r = root.trim().trim_end_matches(['/', '\\']).to_string();
     let sep = std::path::MAIN_SEPARATOR;
     let main_in_sub = format!("{}{}ComfyUI{}main.py", r, sep, sep);
     let main_in_root = format!("{}{}main.py", r, sep);
@@ -601,8 +601,7 @@ pub fn make_workflow_script(
         }
     }
     if num.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
+        return Err(std::io::Error::other(
             crate::i18n::t("编号 01-99 都占满了"),
         ));
     }

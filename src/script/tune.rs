@@ -749,9 +749,6 @@ pub fn bench_optimize(s: &ModelScript, configured_llama_dir: &str) -> Option<Vec
     Some(results)
 }
 
-/// 对任意 .gguf 模型自动调优：跑 llama-bench 测 ngl/fa 组合，返回最优参数集。
-/// `llama_bin_dir` 为含 llama-bench 的目录，`model_path` 为 .gguf 路径。
-/// 返回 None 表示 bench 失败（如找不到 llama-bench）。
 // ============ GGUF 头解析：算 KV cache 好定 ctx ============
 
 /// GGUF 头里挑出来的、算 KV cache 用得上的几个数。
@@ -781,11 +778,10 @@ impl GgufMeta {
         let k = if self.key_length > 0 { self.key_length } else { head_dim };
         let v = if self.value_length > 0 { self.value_length } else { head_dim };
         // 混合注意力：只有 1/full_attention_interval 的层真正存 KV（SSM 层没有）
-        let layers = if self.full_attention_interval > 0 {
-            self.block_count / self.full_attention_interval
-        } else {
-            self.block_count
-        };
+        let layers = self
+            .block_count
+            .checked_div(self.full_attention_interval)
+            .unwrap_or(self.block_count);
         if layers == 0 {
             return 0;
         }
@@ -832,8 +828,8 @@ impl<R: std::io::Read + std::io::Seek> GgufReader<R> {
         match ty {
             0 | 1 | 7 => Some(1),
             2 | 3 => Some(2),
-            4 | 5 | 6 => Some(4),
-            10 | 11 | 12 => Some(8),
+            4..=6 => Some(4),
+            10..=12 => Some(8),
             _ => None,
         }
     }
@@ -1055,7 +1051,7 @@ pub(super) fn vram_mb() -> Option<(u64, u64)> {
         let mut it = line.split(',');
         let used = it.next()?.trim().parse::<u64>().ok()?;
         let total = it.next()?.trim().parse::<u64>().ok()?;
-        return Some((used, total));
+        Some((used, total))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1128,7 +1124,7 @@ pub(super) fn estimate_ctx(model_path: &str, meta: &GgufMeta) -> String {
         return String::new();
     }
     // 当前占用里含桌面/浏览器，按调优时的实测占用留出来
-    let free = total.saturating_sub(used) as u64 * 1024 * 1024;
+    let free = total.saturating_sub(used) * 1024 * 1024;
     // 权重按 1.1 倍（激活/量化开销）；再留 3GB 给 CUDA context / compute buffer
     // （实测 9B Q4 + 262144 ctx 会把 20GB 卡吃到 19.5GB，必须留足余量）
     let usable = free
@@ -1145,10 +1141,13 @@ pub(super) fn estimate_ctx(model_path: &str, meta: &GgufMeta) -> String {
     while pow * 2 <= ctx && pow * 2 <= 262144 {
         pow *= 2;
     }
-    ctx = pow.max(2048).min(262144);
+    ctx = pow.clamp(2048, 262144);
     ctx.to_string()
 }
 
+/// 对任意 .gguf 模型自动调优：跑 llama-bench 测 ngl/fa 组合，返回最优参数集。
+/// `llama_bin_dir` 为含 llama-bench 的目录，`model_path` 为 .gguf 路径。
+/// 返回 None 表示 bench 失败（如找不到 llama-bench）。
 pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::model_store::ModelParams> {
     if is_strata_file(model_path) {
         return None;

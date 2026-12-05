@@ -34,11 +34,6 @@ use tune::{estimate_ctx, parse_bench_tg};
 /// 脚本目录（相对可执行文件所在目录）
 pub const SCRIPTS_DIR: &str = "scripts";
 
-/// 当前平台优先的脚本扩展名（日志文件名等只要单值的场景用）。
-pub fn script_ext() -> &'static str {
-    script_exts()[0]
-}
-
 /// 当前平台可识别的脚本扩展名，按优先级排列。
 /// Windows 只认 .bat：从 Linux 侧带过来的 .sh 已弃用，模型改用「模型库」直接管理。
 pub fn script_exts() -> &'static [&'static str] {
@@ -154,10 +149,10 @@ impl ScriptView {
 
 impl ModelScript {
     pub fn details(&self) -> Vec<(String, String)> {
-        let mut v = Vec::new();
-        v.push(("脚本".to_string(), self.path.display().to_string()));
-        v.push(("编号".to_string(), self.num.clone()));
-        v
+        vec![
+            ("脚本".to_string(), self.path.display().to_string()),
+            ("编号".to_string(), self.num.clone()),
+        ]
     }
     /// 读取脚本全文（供调参页展示/编辑）。
     pub fn read_content(&self) -> String {
@@ -634,18 +629,16 @@ fn extract_var(content: &str, var: &str) -> Option<String> {
             let rest = rest.trim_start_matches('"');
             if let Some(stripped) = rest.strip_prefix(var) {
                 let after = stripped.trim_start();
-                if after.starts_with('=') {
-                    let v = after[1..].trim();
-                    let v = v.trim_matches('"').trim_matches('\'');
+                if let Some(v) = after.strip_prefix('=') {
+                    let v = v.trim().trim_matches('"').trim_matches('\'');
                     return Some(v.to_string());
                 }
             }
         }
         // .sh: VAR=value
-        if line.starts_with(var) {
-            let rest = &line[var.len()..];
-            if rest.starts_with('=') {
-                let v = rest[1..].trim().trim_matches('"').trim_matches('\'');
+        if let Some(rest) = line.strip_prefix(var) {
+            if let Some(v) = rest.strip_prefix('=') {
+                let v = v.trim().trim_matches('"').trim_matches('\'');
                 return Some(v.to_string());
             }
         }
@@ -1104,9 +1097,8 @@ pub fn resolve_sd_dir(root: &str) -> String {
 /// llama.cpp 的「当前版本」指针：`current.txt` 里写构建目录名（如 llama-b12833-windows-cuda135-x64）。
 /// 升级 llama.cpp 只需改这一个文件，启动器不用重新配置。
 pub fn llama_current_pointer() -> Option<String> {
-    static PTR_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
-    > = std::sync::OnceLock::new();
+    type PtrCache = std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>;
+    static PTR_CACHE: std::sync::OnceLock<PtrCache> = std::sync::OnceLock::new();
     let cell = PTR_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());

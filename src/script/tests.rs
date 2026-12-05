@@ -56,8 +56,9 @@ mod engine_tests {
     }
 }
 
+// 本文件根模块已叫 `tests`（tests.rs），这里改名避免 module_inception
 #[cfg(test)]
-mod tests {
+mod unit_tests {
     #[test]
     fn test_read_gguf_meta_real() {
         // 本机有模型文件时才跑（CI / 别的机器上跳过）
@@ -200,7 +201,7 @@ strata:drafts_accepted_total 150
             loading: false,
             model_files: Vec::new(),
         };
-        let issues = check_script_paths(&[s.clone()], "D:\\llama\\llama-NEW-2", "", "", "");
+        let issues = check_script_paths(std::slice::from_ref(&s), "D:\\llama\\llama-NEW-2", "", "", "");
         assert_eq!(issues.len(), 1, "{:?}", issues);
         assert!(issues[0].path.contains("llama-OLD-1"), "{:?}", issues[0]);
         let n = fix_script_paths(&s, &issues).unwrap();
@@ -864,7 +865,7 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         assert_eq!(cutoff.len(), 10, "cutoff_day 应为 YYYY-MM-DD: {}", cutoff);
         assert_eq!(&cutoff[4..5], "-");
         assert_eq!(&cutoff[7..8], "-");
-        assert!(&cutoff[..] <= &stamp[..10]);
+        assert!(cutoff[..] <= stamp[..10]);
     }
 
     #[test]
@@ -911,9 +912,11 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
 
     #[test]
     fn test_build_strata_direct_args_v0224() {
-        let mut m = crate::model_store::LlamaModel::default();
-        m.name = "Inkling Mini".to_string();
-        m.path = "/models/inkling.gguf".to_string();
+        let mut m = crate::model_store::LlamaModel {
+            name: "Inkling Mini".to_string(),
+            path: "/models/inkling.gguf".to_string(),
+            ..Default::default()
+        };
         m.params.ctx = "128k".to_string();
         m.params.kv = "fp8".to_string();
         m.params.parallel = "32".to_string();
@@ -953,9 +956,11 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         assert!(joined.contains("--access lan"));
 
         // 默认留空的 kv 与 parallel 不强行写死，交由引擎自动选择
-        let mut m_def = crate::model_store::LlamaModel::default();
-        m_def.name = "Default".to_string();
-        m_def.path = "/models/a.gguf".to_string();
+        let m_def = crate::model_store::LlamaModel {
+            name: "Default".to_string(),
+            path: "/models/a.gguf".to_string(),
+            ..Default::default()
+        };
         let def_args = launch::build_strata_direct_args(&m_def, "8096", false);
         assert!(!def_args.iter().any(|a| a == "--kv"));
         assert!(!def_args.iter().any(|a| a == "--parallel"));

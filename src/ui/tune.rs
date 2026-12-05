@@ -5,7 +5,7 @@ use crate::*;
 impl App {
     /// 调参页：win11 式表单（开关 + 输入框），默认加载脚本原值，改动标黄。
     /// 返回 Some(脚本) 表示用户点了「一键优化」。
-
+    ///
     /// ComfyUI / SD 的调参页。这些参数由脚本启动时追加到 main.py 启动行，
     /// 原脚本不动（生成 scripts/.lan 下的副本），所以随时能改回来。
     pub(crate) fn comfy_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<String> {
@@ -1296,8 +1296,7 @@ impl App {
                     egui::Button::new(i18n::t("查看调参计划")),
                 )
                 .clicked()
-            {
-                if !self
+                && !self
                     .strata_plan_busy
                     .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
@@ -1325,7 +1324,6 @@ impl App {
                     });
                     self.set_msg(i18n::t("正在生成调参计划…"), false);
                 }
-            }
             if ui
                 .add_enabled(
                     !busy && !bin.is_empty() && !model.is_empty(),
@@ -1539,19 +1537,20 @@ impl App {
             .num_columns(3)
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
-                let mut fields: Vec<(&str, &mut String, &str, bool)> = Vec::new();
-                fields.push((i18n::t("上下文 ctx"), &mut params.ctx, &origin.ctx, true));
-                fields.push((i18n::t("KV 缓存 kv"), &mut params.kv, &origin.kv, false));
-                fields.push((i18n::t("GPU 层数 ngl"), &mut params.ngl, &origin.ngl, false));
-                fields.push((i18n::t("线程 threads"), &mut params.threads, &origin.threads, false));
-                fields.push((i18n::t("批大小 batch"), &mut params.batch, &origin.batch, false));
-                fields.push((i18n::t("物理批大小 (-ub)"), &mut params.ubatch, &origin.ubatch, false));
-                fields.push((i18n::t("并行槽 parallel"), &mut params.parallel, &origin.parallel, false));
-                fields.push((i18n::t("MoE CPU 卸载 (--n-cpu-moe)"), &mut params.n_cpu_moe, &origin.n_cpu_moe, false));
-                fields.push((i18n::t("Prompt 缓存 (--cache-ram)"), &mut params.cache_ram, &origin.cache_ram, false));
-                fields.push((i18n::t("多卡切分 (--split-mode)"), &mut params.split_mode, &origin.split_mode, false));
-                fields.push((i18n::t("主卡 (--main-gpu)"), &mut params.main_gpu, &origin.main_gpu, false));
-                fields.push(("API Key (--api-key)", &mut params.api_key, &origin.api_key, false));
+                let fields: Vec<(&str, &mut String, &str, bool)> = vec![
+                    (i18n::t("上下文 ctx"), &mut params.ctx, &origin.ctx, true),
+                    (i18n::t("KV 缓存 kv"), &mut params.kv, &origin.kv, false),
+                    (i18n::t("GPU 层数 ngl"), &mut params.ngl, &origin.ngl, false),
+                    (i18n::t("线程 threads"), &mut params.threads, &origin.threads, false),
+                    (i18n::t("批大小 batch"), &mut params.batch, &origin.batch, false),
+                    (i18n::t("物理批大小 (-ub)"), &mut params.ubatch, &origin.ubatch, false),
+                    (i18n::t("并行槽 parallel"), &mut params.parallel, &origin.parallel, false),
+                    (i18n::t("MoE CPU 卸载 (--n-cpu-moe)"), &mut params.n_cpu_moe, &origin.n_cpu_moe, false),
+                    (i18n::t("Prompt 缓存 (--cache-ram)"), &mut params.cache_ram, &origin.cache_ram, false),
+                    (i18n::t("多卡切分 (--split-mode)"), &mut params.split_mode, &origin.split_mode, false),
+                    (i18n::t("主卡 (--main-gpu)"), &mut params.main_gpu, &origin.main_gpu, false),
+                    ("API Key (--api-key)", &mut params.api_key, &origin.api_key, false),
+                ];
 
                 let normal_text = ui.visuals().text_color();
                 for (label, val, origin_val, _is_num) in fields {

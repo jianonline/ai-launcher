@@ -1,48 +1,122 @@
 //! 配置读写：llama.cpp 路径等设置，存 config.json（项目根目录）。
 
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
+// ---- 字段级宽松反序列化 helper ----
+// config.json 常被手改，旧版 load() 对单个字段类型对不上时只回落该字段默认值。
+// 下面的 helper 逐一保持这套语义，避免「一个字段笔误 → 整份配置解析失败、
+// 被当成损坏文件备份清空」。缺失字段由容器级 #[serde(default)] 按 Default 回落。
+
+/// 字符串字段：非字符串回落 ""（旧 as_str().unwrap_or("") 语义）。
+fn de_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_str()
+        .unwrap_or("")
+        .to_string())
+}
+
+/// bool 字段：非 bool 回落 false。
+fn de_bool_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(false))
+}
+
+/// bool 字段：非 bool 回落 true（comfy_pure / auto_check_update 的旧语义）。
+fn de_bool_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(true))
+}
+
+/// 对话端口：非字符串或空串回落 "8090"（旧 load 94-97 行语义）。
+fn de_lan_port_chat<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    de_lan_port(d, "8090")
+}
+
+/// 绘图端口：非字符串或空串回落 "8091"（旧 load 98-101 行语义）。
+fn de_lan_port_draw<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    de_lan_port(d, "8091")
+}
+
+fn de_lan_port<'de, D: serde::Deserializer<'de>>(
+    d: D,
+    fallback: &'static str,
+) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v.as_str() {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => fallback.to_string(),
+    })
+}
+
+/// 日志保留天数：数字按 u32 截断（溢出取 u32::MAX），非数字回落 3。
+fn de_log_retention_days<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_u64()
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .unwrap_or(3))
+}
+
+/// config.json 的结构。字段名即 JSON key（serde 默认按字段名序列化），
+/// save 直接 to_string_pretty，key 集合与旧版手写 json! 完全一致。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     /// 用户指定的 llama.cpp bin 目录（空 = 用脚本默认值）
+    #[serde(deserialize_with = "de_string")]
     pub llama_path: String,
     /// 用户指定的 sd.cpp 目录（空 = 用脚本默认值）
+    #[serde(deserialize_with = "de_string")]
     pub sd_path: String,
     /// 用户指定的 ComfyUI 工作目录（空 = 用脚本默认值）
+    #[serde(deserialize_with = "de_string")]
     pub comfy_path: String,
     /// 用户指定的 Strata 引擎安装根目录（空 = 自动探测）
+    #[serde(deserialize_with = "de_string")]
     pub strata_path: String,
     /// 局域网共享：开着的话服务监听 0.0.0.0，局域网内其他设备也能连
+    #[serde(deserialize_with = "de_bool_false")]
     pub lan_share: bool,
     /// 局域网共享时对话类服务用的端口（默认 8090，和本机 8092 岔开）
+    #[serde(deserialize_with = "de_lan_port_chat")]
     pub lan_port_chat: String,
     /// 局域网共享时绘图类服务用的端口（默认 8091，和本机 8292 岔开）
+    #[serde(deserialize_with = "de_lan_port_draw")]
     pub lan_port_draw: String,
     /// ComfyUI 纯净模式：不加载 FreeVideo 这类会接管整个网页界面的插件（默认开）
+    #[serde(deserialize_with = "de_bool_true")]
     pub comfy_pure: bool,
     /// 出图目录（空 = 自动用 ComfyUI 的 output 文件夹）
+    #[serde(deserialize_with = "de_string")]
     pub output_path: String,
     /// 界面语言："zh" / "en"（空 = 启动时按宿主机语言自动判定）
+    #[serde(deserialize_with = "de_string")]
     pub lang: String,
     /// 主题："light" / "dark"（空 = 跟随系统）
+    #[serde(deserialize_with = "de_string")]
     pub theme: String,
     /// 窗口是否置顶（一直浮在其他窗口上方）
+    #[serde(deserialize_with = "de_bool_false")]
     pub always_on_top: bool,
     /// GitHub API token（可选）。填了能提高匿名调用限流上限，
     /// 只在 strata 自带 feed 不可用、退回 GitHub API 时才用到。
+    #[serde(deserialize_with = "de_string")]
     pub github_token: String,
     /// 下载代理（http://127.0.0.1:7890 之类），空 = 直连
+    #[serde(deserialize_with = "de_string")]
     pub proxy: String,
     /// 模型启动后自动打开浏览器（默认关）。
     /// 想开的时候脚本里也能自己设 AI_OPEN_BROWSER=1，这里只是给界面一个统一开关。
+    #[serde(deserialize_with = "de_bool_false")]
     pub open_browser: bool,
     /// 日志保留天数：启动时清理比这更旧的 .log（默认 3；0 = 不清理）
+    #[serde(deserialize_with = "de_log_retention_days")]
     pub log_retention_days: u32,
     /// 启动时自动在后台检查 ai-launcher 新版本（默认开）
+    #[serde(deserialize_with = "de_bool_true")]
     pub auto_check_update: bool,
 }
 
 impl Default for Config {
+    /// 默认值的唯一来源：serde 反序列化遇到缺失字段时也按这里回落。
     fn default() -> Self {
         Self {
             llama_path: String::new(),
@@ -81,49 +155,10 @@ impl Config {
         match std::fs::read_to_string(&path) {
             Ok(content) => {
                 let clean = content.trim_start_matches('\u{FEFF}');
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(clean) {
-                    let get = |k: &str| -> String {
-                        v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
-                    };
-                    return Config {
-                        llama_path: get("llama_path"),
-                        sd_path: get("sd_path"),
-                        comfy_path: get("comfy_path"),
-                        strata_path: get("strata_path"),
-                        lan_share: v.get("lan_share").and_then(|x| x.as_bool()).unwrap_or(false),
-                        lan_port_chat: {
-                            let t = get("lan_port_chat");
-                            if t.is_empty() { "8090".to_string() } else { t }
-                        },
-                        lan_port_draw: {
-                            let t = get("lan_port_draw");
-                            if t.is_empty() { "8091".to_string() } else { t }
-                        },
-                        comfy_pure: v.get("comfy_pure").and_then(|x| x.as_bool()).unwrap_or(true),
-                        output_path: get("output_path"),
-                        lang: get("lang"),
-                        theme: get("theme"),
-                        github_token: get("github_token"),
-                        proxy: get("proxy"),
-                        always_on_top: v
-                            .get("always_on_top")
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or(false),
-                        open_browser: v
-                            .get("open_browser")
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or(false),
-                        log_retention_days: v
-                            .get("log_retention_days")
-                            .and_then(|x| x.as_u64())
-                            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-                            .unwrap_or(3),
-                        auto_check_update: v
-                            .get("auto_check_update")
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or(true),
-                    };
-                } else if !clean.trim().is_empty() {
+                if let Ok(cfg) = serde_json::from_str::<Config>(clean) {
+                    return cfg;
+                }
+                if !clean.trim().is_empty() {
                     backup_corrupt_file(&path);
                 }
             }
@@ -141,26 +176,7 @@ impl Config {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::json!({
-            "llama_path": self.llama_path,
-            "sd_path": self.sd_path,
-            "comfy_path": self.comfy_path,
-            "strata_path": self.strata_path,
-            "lan_share": self.lan_share,
-            "lan_port_chat": self.lan_port_chat,
-            "lan_port_draw": self.lan_port_draw,
-            "comfy_pure": self.comfy_pure,
-            "output_path": self.output_path,
-            "lang": self.lang,
-            "theme": self.theme,
-            "github_token": self.github_token,
-            "proxy": self.proxy,
-            "always_on_top": self.always_on_top,
-            "open_browser": self.open_browser,
-            "log_retention_days": self.log_retention_days,
-            "auto_check_update": self.auto_check_update,
-        });
-        let text = serde_json::to_string_pretty(&json)
+        let text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         atomic_write(&path, text.as_bytes())
     }
@@ -224,5 +240,92 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 旧版 save() 写出的 17 个 key，一个不多一个不少。
+    const SAVE_KEYS: [&str; 17] = [
+        "llama_path",
+        "sd_path",
+        "comfy_path",
+        "strata_path",
+        "lan_share",
+        "lan_port_chat",
+        "lan_port_draw",
+        "comfy_pure",
+        "output_path",
+        "lang",
+        "theme",
+        "always_on_top",
+        "github_token",
+        "proxy",
+        "open_browser",
+        "log_retention_days",
+        "auto_check_update",
+    ];
+
+    #[test]
+    fn test_save_keys_unchanged() {
+        let v = serde_json::to_value(Config::default()).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected = SAVE_KEYS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(keys, expected, "save 的 JSON key 必须与旧版完全一致");
+    }
+
+    #[test]
+    fn test_missing_fields_fall_back_to_default() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg, Config::default());
+    }
+
+    #[test]
+    fn test_empty_port_falls_back() {
+        let cfg: Config =
+            serde_json::from_str(r#"{"lan_port_chat":"","lan_port_draw":""}"#).unwrap();
+        assert_eq!(cfg.lan_port_chat, "8090");
+        assert_eq!(cfg.lan_port_draw, "8091");
+        let cfg: Config =
+            serde_json::from_str(r#"{"lan_port_chat":"8095","lan_port_draw":"8096"}"#).unwrap();
+        assert_eq!(cfg.lan_port_chat, "8095");
+        assert_eq!(cfg.lan_port_draw, "8096");
+    }
+
+    #[test]
+    fn test_wrong_type_falls_back_per_field() {
+        // 手改配置时的常见笔误：只回落该字段，不影响其他字段（旧版逐字段语义）
+        let cfg: Config = serde_json::from_str(
+            r#"{"lang":123,"lan_share":"yes","comfy_pure":0,"log_retention_days":-5}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.lang, "");
+        assert!(!cfg.lan_share);
+        assert!(cfg.comfy_pure, "comfy_pure 类型不对时旧语义回落 true");
+        assert_eq!(cfg.log_retention_days, 3);
+        assert_eq!(cfg.llama_path, "", "其他字段不受影响");
+    }
+
+    #[test]
+    fn test_log_retention_overflow_clamps() {
+        let cfg: Config = serde_json::from_str(r#"{"log_retention_days":99999999999}"#).unwrap();
+        assert_eq!(cfg.log_retention_days, u32::MAX);
+    }
+
+    #[test]
+    fn test_roundtrip_preserves_values() {
+        let cfg = Config {
+            llama_path: "D:/llama".into(),
+            log_retention_days: 7,
+            comfy_pure: false,
+            lan_share: true,
+            ..Default::default()
+        };
+        let text = serde_json::to_string_pretty(&cfg).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), cfg);
     }
 }

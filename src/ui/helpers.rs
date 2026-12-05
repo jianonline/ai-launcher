@@ -46,7 +46,7 @@ pub(crate) fn fmt_num(n: u64) -> String {
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     let len = s.len();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -143,7 +143,7 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         );
         let path = ps_pick(&ps)?;
         let p = std::path::PathBuf::from(path);
-        return if p.is_file() { Some(p) } else { None };
+        if p.is_file() { Some(p) } else { None }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -241,7 +241,7 @@ if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Enc
             .replace("@@PICK_TITLE@@", i18n::t("选择目录（可直接在地址栏或「文件夹」框粘贴路径）"));
         let path = ps_pick(&ps)?;
         let p = std::path::PathBuf::from(path);
-        return if p.is_dir() { Some(p) } else { None };
+        if p.is_dir() { Some(p) } else { None }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -283,7 +283,7 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         );
         let path = ps_pick(&ps)?;
         let p = std::path::PathBuf::from(path);
-        return if p.is_file() { Some(p) } else { None };
+        if p.is_file() { Some(p) } else { None }
     }
 
     #[cfg(not(target_os = "windows"))]

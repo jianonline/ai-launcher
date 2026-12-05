@@ -594,7 +594,7 @@ impl eframe::App for App {
                     if let Some(sel) = self.selected.clone() {
                         match sel {
                             SelectedItem::Script(path) => {
-                                if let Some(s) = self.scripts.iter().find(|x| &x.path == &path) {
+                                if let Some(s) = self.scripts.iter().find(|x| x.path == path) {
                                     if s.running || s.loading {
                                         self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
                                     } else if let Err(e) = std::fs::remove_file(&s.path) {
@@ -1041,8 +1041,7 @@ impl eframe::App for App {
                                             .min_size(egui::vec2(130.0, 30.0)),
                                         )
                                         .clicked()
-                                    {
-                                        if !self
+                                        && !self
                                             .switch_busy
                                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                                         {
@@ -1081,7 +1080,6 @@ impl eframe::App for App {
                                                 ctx2.request_repaint();
                                             });
                                         }
-                                    }
                                 },
                             );
                         });
@@ -1236,8 +1234,7 @@ impl eframe::App for App {
                         if ui
                             .add_enabled(!action_busy, egui::Button::new(i18n::t("停止")).min_size(egui::vec2(110.0, 40.0)))
                             .clicked()
-                        {
-                            if !self
+                            && !self
                                 .switch_busy
                                 .swap(true, std::sync::atomic::Ordering::SeqCst)
                             {
@@ -1260,7 +1257,6 @@ impl eframe::App for App {
                                     ctx2.request_repaint();
                                 });
                             }
-                        }
                         if s.running && ui.add_sized([110.0, 40.0], egui::Button::new(i18n::t("打开网页"))).clicked() {
                             // 直接开服务自己带的网页（ComfyUI 是它的前端，llama/strata 是内置页），
                             // 不再用程序内置的 chat.html
@@ -1269,8 +1265,7 @@ impl eframe::App for App {
                     } else if ui
                         .add_enabled(!action_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
                         .clicked()
-                    {
-                        if !self
+                        && !self
                             .switch_busy
                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                         {
@@ -1304,7 +1299,6 @@ impl eframe::App for App {
                                 ctx2.request_repaint();
                             });
                         }
-                    }
                     if ui
                         .add_enabled(!action_busy, egui::Button::new(i18n::t("切换到此")).min_size(egui::vec2(110.0, 40.0)))
                         .clicked()
@@ -1655,8 +1649,7 @@ impl eframe::App for App {
                         && ui
                             .add_enabled(!mactive && !tune_busy, egui::Button::new(i18n::t("自动调优")).min_size(egui::vec2(110.0, 40.0)))
                             .clicked()
-                    {
-                        if self.spawn_auto_tune(
+                        && self.spawn_auto_tune(
                             ui.ctx(),
                             llama_dir.clone(),
                             m.path.clone(),
@@ -1664,7 +1657,6 @@ impl eframe::App for App {
                         ) {
                             self.set_msg(crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name), false);
                         }
-                    }
                     if action_busy || tune_busy {
                         ui.spinner();
                     }

@@ -56,7 +56,7 @@ pub fn detect() -> Lang {
         // 主语言 ID 在低 10 位，0x04 = 中文（简繁都在内）
         let lcid = unsafe { GetUserDefaultUILanguage() };
         let primary = lcid & 0x3ff;
-        return if primary == 0x04 { Lang::Zh } else { Lang::En };
+        if primary == 0x04 { Lang::Zh } else { Lang::En }
     }
     #[cfg(not(target_os = "windows"))]
     {

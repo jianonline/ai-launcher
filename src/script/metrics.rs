@@ -827,7 +827,7 @@ pub fn append_ops_log(msg: &str) {
     let line = format!(
         "{} | {}\n",
         now_stamp(),
-        msg.replace('\r', " ").replace('\n', " ")
+        msg.replace(['\r', '\n'], " ")
     );
     let _ = std::fs::create_dir_all(log_dir());
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -1003,7 +1003,10 @@ pub struct StrataSnapshot {
     pub answer_tok_s: Option<f64>,
     pub context: Option<u64>,
     pub held_tokens: Option<u64>,
+    // 与 Strata /metrics 接口字段对齐保留（构造时照填），UI 暂未消费，先免 dead_code
+    #[allow(dead_code)]
     pub active: Option<u64>,
+    #[allow(dead_code)]
     pub slots: Option<u64>,
 }
 
@@ -1202,7 +1205,7 @@ fn extract_speed_num(text: &str) -> Option<String> {
 
 /// 把上下文 token 数格式化为易读字符串（整千字节显示如 `256K`）。
 fn format_ctx_tokens(v: u64) -> String {
-    if v % 1024 == 0 {
+    if v.is_multiple_of(1024) {
         format!("{}K", v / 1024)
     } else {
         format!("{}", v)
@@ -1334,7 +1337,7 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
         if let Some(idx) = line.find("draft acceptance") {
             let rest = &line[idx + "draft acceptance".len()..];
             if let Some(eq) = rest.find('=') {
-                let num = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
+                let num = rest[eq + 1..].split_whitespace().next().unwrap_or("");
                 if let Ok(v) = num.parse::<f64>() {
                     draft_accept = format!("{:.1}%", v * 100.0);
                 }
@@ -1352,7 +1355,7 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
         if let Some(idx) = line.find("n_ctx_slot") {
             let rest = &line[idx + "n_ctx_slot".len()..];
             if let Some(eq) = rest.find('=') {
-                let raw = rest[eq + 1..].trim().split_whitespace().next().unwrap_or("");
+                let raw = rest[eq + 1..].split_whitespace().next().unwrap_or("");
                 let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
                 if let Ok(v) = digits.parse::<u64>() {
                     if v > 0 {
@@ -1362,7 +1365,7 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
             }
         } else if let Some(idx) = line.find("n_ctx =") {
             let rest = &line[idx + "n_ctx =".len()..];
-            let raw = rest.trim().split_whitespace().next().unwrap_or("");
+            let raw = rest.split_whitespace().next().unwrap_or("");
             let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
             if let Ok(v) = digits.parse::<u64>() {
                 if v > 0 {
@@ -1371,7 +1374,7 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
             }
         } else if let Some(idx) = line.find("上下文 ") {
             let rest = &line[idx + "上下文 ".len()..];
-            let raw = rest.trim().split_whitespace().next().unwrap_or("");
+            let raw = rest.split_whitespace().next().unwrap_or("");
             let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
             if let Ok(v) = digits.parse::<u64>() {
                 if v >= 512 {

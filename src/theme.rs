@@ -1,6 +1,10 @@
 //! 界面主题：现代扁平风格的配色、圆角、间距，集中在这里改。
 
 use egui::{Color32, Rounding, Stroke, Vec2};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// 强调色（靛蓝），选中项、链接、主按钮都用它
 pub const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
@@ -173,14 +177,183 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+// ============================ galley 缓存 ============================
+//
+// egui 0.29 内部其实有 galley 缓存（epaint `Fonts` 里的 `GalleyCache`），但它每帧末
+// `flush_cache` 只保留「本帧用过的」条目——隔帧复用是零。列表 30 行时每帧照样全量
+// 重新排版约上百次（行高、行宽、省略号全靠它），所以在这里加一层跨帧缓存。
+
+/// 缓存上限：条目超过这个数先清掉上一帧遗留的，还超就整表清空（兜底防膨胀）。
+const GALLEY_CACHE_MAX: usize = 512;
+
+struct CachedGalley {
+    galley: Arc<egui::Galley>,
+    /// 最近一次命中所在的帧代号；每帧末把不等于当前代号的条目清掉。
+    generation: u32,
+}
+
+#[derive(Default)]
+struct GalleyCache {
+    map: HashMap<u64, CachedGalley>,
+    generation: u32,
+    /// egui 的 end_pass 清扫回调只注册一次。
+    hook_installed: bool,
+}
+
+thread_local! {
+    /// egui UI 绘制单线程：thread_local + RefCell，命中路径零锁、零原子操作。
+    static GALLEY_CACHE: RefCell<GalleyCache> = RefCell::new(GalleyCache::default());
+}
+
+/// 帧末清扫：只留下本帧命中过的 galley（与 epaint 自家缓存同一套策略），
+/// 换主题 / 换窗口尺寸产生的旧键不会拖到下一帧。
+fn ensure_end_pass_sweep(cache: &mut GalleyCache, ctx: &egui::Context) {
+    if cache.hook_installed {
+        return;
+    }
+    cache.hook_installed = true;
+    ctx.on_end_pass("theme::galley_cache", Arc::new(|_ctx: &egui::Context| {
+        GALLEY_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            let gen = cache.generation;
+            cache.map.retain(|_, entry| entry.generation == gen);
+            cache.generation = gen.wrapping_add(1);
+        });
+    }));
+}
+
+/// 缓存键：覆盖全部影响输出的输入——文本内容、FontId（自带 Hash：字号 OrderedFloat
+/// + 字体族）、颜色、换行宽度（f32 按位哈希，INFINITY 也稳定）。
+fn galley_key(text: &str, font: &egui::FontId, color: egui::Color32, wrap_width: f32) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    font.hash(&mut h);
+    color.hash(&mut h);
+    wrap_width.to_bits().hash(&mut h);
+    h.finish()
+}
+
+/// 按输入缓存排版结果：命中直接复用 `Arc<Galley>`，未命中才真正排版。
+/// 注意：真正的 egui 排版永远在 RefCell 借用块之外执行，帧末清扫回调不会撞借用。
+fn cached_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font: &egui::FontId,
+    color: egui::Color32,
+    wrap_width: f32,
+) -> Arc<egui::Galley> {
+    let key = galley_key(text, font, color, wrap_width);
+    // 命中路径：一次 with + get_mut + Arc clone，无锁。
+    if let Some(hit) = GALLEY_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        let generation = cache.generation;
+        cache
+            .map
+            .get_mut(&key)
+            .map(|entry| {
+                entry.generation = generation;
+                entry.galley.clone()
+            })
+    }) {
+        return hit;
+    }
+    let galley = painter.layout(text.to_owned(), font.clone(), color, wrap_width);
+    GALLEY_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        ensure_end_pass_sweep(&mut cache, painter.ctx());
+        if cache.map.len() >= GALLEY_CACHE_MAX {
+            // 先清上一帧遗留的；单帧就塞爆（极端情况）再整表清空重来。
+            let gen = cache.generation;
+            cache.map.retain(|_, entry| entry.generation == gen);
+            if cache.map.len() >= GALLEY_CACHE_MAX {
+                cache.map.clear();
+            }
+        }
+        let generation = cache.generation;
+        cache.map.insert(
+            key,
+            CachedGalley {
+                galley: galley.clone(),
+                generation,
+            },
+        );
+    });
+    galley
+}
+
+/// `Painter::layout_no_wrap` 的缓存版：同输入复用上次排版结果。
+fn layout_no_wrap_cached(
+    painter: &egui::Painter,
+    text: &str,
+    font: &egui::FontId,
+    color: egui::Color32,
+) -> Arc<egui::Galley> {
+    cached_galley(painter, text, font, color, f32::INFINITY)
+}
+
+/// `Painter::text` 的缓存版：排版走缓存，锚定逻辑与 egui 原版一致
+/// （见 egui 0.29 `Painter::text`：`anchor.anchor_size` 后从 `rect.min` 画）。
+fn text_cached(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    anchor: egui::Align2,
+    text: &str,
+    font: &egui::FontId,
+    color: egui::Color32,
+) -> egui::Rect {
+    let galley = layout_no_wrap_cached(painter, text, font, color);
+    let rect = anchor.anchor_size(pos, galley.size());
+    painter.galley(rect.min, galley, color);
+    rect
+}
+
+/// 把 `name` 按真实字形宽度截到 `max_w` 以内，超出补省略号。
+/// `full` 是 name 的完整 galley：直接扫它的 glyph 前沿位置找切割点，
+/// 不再按「平均字符宽」估算——旧算法假设每字符等宽，中英混排（宽窄字符）会估偏。
+/// glyph 与字符一一对应（epaint `Row::glyphs`：one for each `char`），
+/// 一次线扫即可，不需要循环重排版。
+fn truncate_to_width(
+    painter: &egui::Painter,
+    name: &str,
+    full: &egui::Galley,
+    font: &egui::FontId,
+    color: egui::Color32,
+    max_w: f32,
+) -> String {
+    let Some(row) = full.rows.first() else {
+        return name.to_string();
+    };
+    if row.glyphs.is_empty() {
+        return name.to_string();
+    }
+    let glyphs = &row.glyphs;
+    let origin_x = glyphs[0].pos.x;
+    let text_w = glyphs[glyphs.len() - 1].max_x() - origin_x;
+    if text_w <= max_w {
+        return name.to_string();
+    }
+    // 省略号本身也按真实排版量宽；目标宽度扣掉它。
+    let ell_w = layout_no_wrap_cached(painter, "…", font, color).size().x;
+    let target = (max_w - ell_w).max(0.0);
+    let mut keep = 0usize;
+    for (i, g) in glyphs.iter().enumerate() {
+        if g.max_x() - origin_x <= target {
+            keep = i + 1;
+        } else {
+            break;
+        }
+    }
+    let mut out: String = name.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
 /// 胶囊标签（过滤按钮用）：选中 = 实心强调色 + 白字
 pub fn pill(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
     let font = egui::FontId::proportional(13.0);
     let color = if selected { Color32::WHITE } else { t.text };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font, color);
+    let galley = layout_no_wrap_cached(ui.painter(), text, &font, color);
     let size = Vec2::new(galley.size().x + 22.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if selected {
@@ -266,59 +439,44 @@ pub fn list_row(
 
     if !num.is_empty() {
         let num_font = egui::FontId::monospace(11.0);
-        painter.text(
+        text_cached(
+            painter,
             egui::pos2(x, rect.center().y),
             egui::Align2::LEFT_CENTER,
             num,
-            num_font,
+            &num_font,
             weak_color,
         );
         x += 22.0;
     }
 
-    // 名字按可用宽度截断，给右侧端口留位置
+    // 名字按可用宽度截断，给右侧端口留位置（端口的排版结果下面直接复用）
     let port_font = egui::FontId::proportional(12.0);
-    let port_w = if port.is_empty() {
-        0.0
+    let port_galley = if port.is_empty() {
+        None
     } else {
-        painter
-            .layout_no_wrap(port.to_string(), port_font.clone(), weak_color)
-            .size()
-            .x
+        Some(layout_no_wrap_cached(painter, port, &port_font, weak_color))
     };
+    let port_w = port_galley.as_ref().map_or(0.0, |g| g.size().x);
     let name_max = (rect.right() - 12.0 - port_w - 20.0 - x).max(20.0);
     let name_font = egui::FontId::proportional(13.0);
-    let full_w = painter
-        .layout_no_wrap(name.to_string(), name_font.clone(), name_color)
-        .size()
-        .x;
-    let shown = if full_w <= name_max || name.is_empty() {
-        name.to_string()
-    } else {
-        // 按平均字符宽度估算能留下几个字，一次性截断（不要写循环，容易死循环）
-        let count = name.chars().count() as f32;
-        let per = (full_w / count.max(1.0)).max(1.0);
-        let keep = ((name_max / per).floor() as usize).saturating_sub(1).max(1);
-        let mut out: String = name.chars().take(keep).collect();
-        out.push('…');
-        out
-    };
-    painter.text(
+    let name_galley = layout_no_wrap_cached(painter, name, &name_font, name_color);
+    let shown = truncate_to_width(painter, name, &name_galley, &name_font, name_color, name_max);
+    text_cached(
+        painter,
         egui::pos2(x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         &shown,
-        name_font,
+        &name_font,
         name_color,
     );
 
-    if !port.is_empty() {
-        painter.text(
+    if let Some(g) = &port_galley {
+        let anchored = egui::Align2::RIGHT_CENTER.anchor_size(
             egui::pos2(rect.right() - 12.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            port,
-            port_font,
-            weak_color,
+            g.size(),
         );
+        painter.galley(anchored.min, g.clone(), weak_color);
     }
 
     if resp.hovered() {
@@ -331,9 +489,7 @@ pub fn list_row(
 pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
     let font = egui::FontId::proportional(12.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font, color);
+    let galley = layout_no_wrap_cached(ui.painter(), text, &font, color);
     let size = Vec2::new(galley.size().x + 18.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter();

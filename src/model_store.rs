@@ -1,188 +1,169 @@
 //! 模型库：直接管理的 llama 模型（不依赖脚本）。
 //! 存 models.json（项目根目录），模型文件本身不移动，只记录路径。
 
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+// ---- 字段级宽松反序列化 helper（旧版 models.json 兼容）----
+// 旧文件里字符串参数可能被写成数字（如 "port": 8092、"ctx": 4096），
+// 旧版 from_json/get 对此逐字段回落；下面 helper 保持同一语义，
+// 保证旧 models.json 不会因单个字段类型变化整份解析失败。
+
+/// 字符串字段：String 取原值、Number 转 to_string、其余回落 ""。
+fn string_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    })
+}
+
+/// bool 字段：非 bool 回落 false（旧 as_bool().unwrap_or(false) 语义）。
+fn bool_or_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(false))
+}
+
+/// params/tuned：对象则逐字段宽松解析，非对象整体回落默认（旧 from_json 遇 None/非对象 的语义）。
+fn params_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ModelParams, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
 /// 一个 llama 模型的完整信息。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LlamaModel {
+    #[serde(deserialize_with = "string_or_number")]
     pub name: String,
     /// 模型 .gguf 文件路径
+    #[serde(deserialize_with = "string_or_number")]
     pub path: String,
     /// 视觉 mmproj .gguf（可选）
+    #[serde(deserialize_with = "string_or_number")]
     pub mmproj: String,
     /// 端口
+    #[serde(deserialize_with = "string_or_number")]
     pub port: String,
     /// 调优后的参数（当前生效值）
+    #[serde(deserialize_with = "params_or_default")]
     pub params: ModelParams,
     /// 自动调优算出来的原始值：用来对比「你改过没有」，改过就在界面上标黄
+    #[serde(deserialize_with = "params_or_default")]
     pub tuned: ModelParams,
     /// 备注（详情页可编辑）
+    #[serde(deserialize_with = "string_or_number")]
     pub note: String,
     /// 引擎选择：auto / llama / strata（auto = 按 gguf 架构自动判断）
+    #[serde(deserialize_with = "string_or_number")]
     pub engine: String,
     /// 导入时从 gguf 头读到的 general.architecture（判定引擎用，缓存下来免得每次读文件）
+    #[serde(deserialize_with = "string_or_number")]
     pub arch: String,
 }
 
 /// llama.cpp 与 Strata 启动参数。
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelParams {
-    pub ctx: String,      // --ctx-size / --context
-    pub ngl: String,      // -ngl
-    pub fa: String,       // -fa auto/on/off
-    pub threads: String,  // -t
-    pub batch: String,    // -b
+    #[serde(deserialize_with = "string_or_number")]
+    pub ctx: String, // --ctx-size / --context
+    #[serde(deserialize_with = "string_or_number")]
+    pub ngl: String, // -ngl
+    #[serde(deserialize_with = "string_or_number")]
+    pub fa: String, // -fa auto/on/off
+    #[serde(deserialize_with = "string_or_number")]
+    pub threads: String, // -t
+    #[serde(deserialize_with = "string_or_number")]
+    pub batch: String, // -b
+    #[serde(deserialize_with = "string_or_number")]
     pub parallel: String, // -np / --parallel (Strata 最高 64)
     /// 用户自己追加的其它引擎参数（原样拼到命令行最后）
+    #[serde(deserialize_with = "string_or_number")]
     pub extra: String,
     /// KV 缓存类型：llama.cpp (-ctk/-ctv: f16/q8_0/q4_0)；Strata (--kv: int8/q4_0/k8v4/fp8/k8v8/fp16)；空=引擎默认
+    #[serde(deserialize_with = "string_or_number")]
     pub kv: String,
     /// llama.cpp 专用：物理批大小 (-ub / --ubatch-size)
+    #[serde(deserialize_with = "string_or_number")]
     pub ubatch: String,
     /// llama.cpp 专用：MoE 专家卸载到 CPU 的层数 (--n-cpu-moe)
+    #[serde(deserialize_with = "string_or_number")]
     pub n_cpu_moe: String,
     /// llama.cpp 专用：显存自适应 ""(默认) / on / off (--fit)
+    #[serde(deserialize_with = "string_or_number")]
     pub fit: String,
     /// llama.cpp 专用：思考开关 ""(默认) / on / off (--reasoning)
+    #[serde(deserialize_with = "string_or_number")]
     pub reasoning: String,
     /// llama.cpp 专用：Prompt KV 内存缓存上限 MiB (--cache-ram)
+    #[serde(deserialize_with = "string_or_number")]
     pub cache_ram: String,
     /// llama.cpp 专用：多卡切分模式 ""(默认) / none / layer / row / tensor (--split-mode)
+    #[serde(deserialize_with = "string_or_number")]
     pub split_mode: String,
     /// llama.cpp 专用：主卡序号 (--main-gpu)
+    #[serde(deserialize_with = "string_or_number")]
     pub main_gpu: String,
     /// llama.cpp 专用：服务访问 API Key (--api-key)
+    #[serde(deserialize_with = "string_or_number")]
     pub api_key: String,
     /// llama.cpp 专用：启用 GGUF 内置 Jinja 聊天模板 (--jinja)
+    #[serde(deserialize_with = "bool_or_false")]
     pub jinja: bool,
     /// llama.cpp 专用：禁用 mmap 一次性读入内存 (--no-mmap)
+    #[serde(deserialize_with = "bool_or_false")]
     pub no_mmap: bool,
     /// llama.cpp 专用：锁定模型权重在物理内存防换出 (--mlock)
+    #[serde(deserialize_with = "bool_or_false")]
     pub mlock: bool,
     /// llama.cpp 专用：跳过启动预热加快冷启动 (--no-warmup)
+    #[serde(deserialize_with = "bool_or_false")]
     pub no_warmup: bool,
     /// Strata 专用：启动时是否附带调参 skip / quick / thorough
+    #[serde(deserialize_with = "string_or_number")]
     pub tune: String,
     /// Strata 专用：视觉模式 ""(默认) / on / gpu / cpu / off
+    #[serde(deserialize_with = "string_or_number")]
     pub vision: String,
     /// Strata 专用：草稿策略 ""(默认) / auto / mtp / dflash2 / dfly / off
+    #[serde(deserialize_with = "string_or_number")]
     pub drafting: String,
     /// Strata 专用：Inkling-2-Mini DFlash 2 强制开关 ""(默认) / on / off
+    #[serde(deserialize_with = "string_or_number")]
     pub draft: String,
     /// Strata 专用：草稿词表 ""(默认) / cjk / en / cyrillic / fr / latin / arabic
+    #[serde(deserialize_with = "string_or_number")]
     pub draft_vocab: String,
     /// Strata 专用：MTP 层开关 ""(默认) / on / off
+    #[serde(deserialize_with = "string_or_number")]
     pub mtp: String,
     /// Strata 专用：多卡层切分引擎 ""(默认) / auto / on / off
+    #[serde(deserialize_with = "string_or_number")]
     pub split_engine: String,
     /// Strata 专用：Inkling 专家剪枝加速 ""(关闭) / turbo / turbo-max
+    #[serde(deserialize_with = "string_or_number")]
     pub turbo: String,
     /// Strata 专用：Inkling R9700 快速核 (--fast-kernels)
+    #[serde(deserialize_with = "bool_or_false")]
     pub fast_kernels: bool,
     /// Strata 专用：Qwen 确定性输出 (--deterministic)
+    #[serde(deserialize_with = "bool_or_false")]
     pub deterministic: bool,
     /// Strata 专用：启动时一次性映射全部 KV 显存 (--set STRATA_INK_KV_PREALLOC=1)
+    #[serde(deserialize_with = "bool_or_false")]
     pub kv_prealloc: bool,
     /// Strata 专用：KV 内存卸载策略 ""(默认) / auto / on / off (--set kv-offload=...)
+    #[serde(deserialize_with = "string_or_number")]
     pub kv_offload: String,
     /// Strata 专用：自动调参允许尝试轻微改变措辞的加速项 (--tune-allow-small)
+    #[serde(deserialize_with = "bool_or_false")]
     pub tune_allow_small: bool,
 }
 
-impl ModelParams {
-    fn from_json(obj: Option<&serde_json::Value>) -> Self {
-        let s = |k: &str| -> String {
-            match obj.and_then(|p| p.get(k)) {
-                Some(serde_json::Value::String(v)) => v.clone(),
-                Some(serde_json::Value::Number(n)) => n.to_string(),
-                _ => String::new(),
-            }
-        };
-        let b = |k: &str| -> bool {
-            obj.and_then(|p| p.get(k))
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false)
-        };
-        Self {
-            ctx: s("ctx"),
-            ngl: s("ngl"),
-            fa: s("fa"),
-            threads: s("threads"),
-            batch: s("batch"),
-            parallel: s("parallel"),
-            extra: s("extra"),
-            kv: s("kv"),
-            ubatch: s("ubatch"),
-            n_cpu_moe: s("n_cpu_moe"),
-            fit: s("fit"),
-            reasoning: s("reasoning"),
-            cache_ram: s("cache_ram"),
-            split_mode: s("split_mode"),
-            main_gpu: s("main_gpu"),
-            api_key: s("api_key"),
-            jinja: b("jinja"),
-            no_mmap: b("no_mmap"),
-            mlock: b("mlock"),
-            no_warmup: b("no_warmup"),
-            tune: s("tune"),
-            vision: s("vision"),
-            drafting: s("drafting"),
-            draft: s("draft"),
-            draft_vocab: s("draft_vocab"),
-            mtp: s("mtp"),
-            split_engine: s("split_engine"),
-            turbo: s("turbo"),
-            fast_kernels: b("fast_kernels"),
-            deterministic: b("deterministic"),
-            kv_prealloc: b("kv_prealloc"),
-            kv_offload: s("kv_offload"),
-            tune_allow_small: b("tune_allow_small"),
-        }
-    }
-
-    fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "ctx": self.ctx,
-            "ngl": self.ngl,
-            "fa": self.fa,
-            "threads": self.threads,
-            "batch": self.batch,
-            "parallel": self.parallel,
-            "extra": self.extra,
-            "kv": self.kv,
-            "ubatch": self.ubatch,
-            "n_cpu_moe": self.n_cpu_moe,
-            "fit": self.fit,
-            "reasoning": self.reasoning,
-            "cache_ram": self.cache_ram,
-            "split_mode": self.split_mode,
-            "main_gpu": self.main_gpu,
-            "api_key": self.api_key,
-            "jinja": self.jinja,
-            "no_mmap": self.no_mmap,
-            "mlock": self.mlock,
-            "no_warmup": self.no_warmup,
-            "tune": self.tune,
-            "vision": self.vision,
-            "drafting": self.drafting,
-            "draft": self.draft,
-            "draft_vocab": self.draft_vocab,
-            "mtp": self.mtp,
-            "split_engine": self.split_engine,
-            "turbo": self.turbo,
-            "fast_kernels": self.fast_kernels,
-            "deterministic": self.deterministic,
-            "kv_prealloc": self.kv_prealloc,
-            "kv_offload": self.kv_offload,
-            "tune_allow_small": self.tune_allow_small,
-        })
-    }
-}
-
 /// 模型库（多个 llama 模型）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelStore {
+    #[serde(default)]
     pub models: Vec<LlamaModel>,
 }
 
@@ -199,34 +180,17 @@ impl ModelStore {
         match std::fs::read_to_string(&path) {
             Ok(content) => {
                 let clean = content.trim_start_matches('\u{FEFF}');
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(clean) {
-                    if let Some(arr) = v.get("models").and_then(|x| x.as_array()) {
-                        let mut store = ModelStore::default();
-                        for item in arr {
-                            let get = |k: &str| -> String {
-                                match item.get(k) {
-                                    Some(serde_json::Value::String(v)) => v.clone(),
-                                    Some(serde_json::Value::Number(n)) => n.to_string(),
-                                    _ => String::new(),
-                                }
-                            };
-                            store.models.push(LlamaModel {
-                                name: get("name"),
-                                path: get("path"),
-                                mmproj: get("mmproj"),
-                                port: get("port"),
-                                note: get("note"),
-                                engine: get("engine"),
-                                arch: get("arch"),
-                                params: ModelParams::from_json(item.get("params")),
-                                tuned: ModelParams::from_json(item.get("tuned")),
-                            });
-                        }
+                // 顶层形状检查（与旧逻辑一致）：有 "models" 数组才交给 serde
+                // 解析（元素内部由宽松 helper 逐字段回落），否则按损坏文件备份。
+                let has_models_array = serde_json::from_str::<serde_json::Value>(clean)
+                    .map(|v| v.get("models").and_then(|x| x.as_array()).is_some())
+                    .unwrap_or(false);
+                if has_models_array {
+                    if let Ok(store) = serde_json::from_str::<ModelStore>(clean) {
                         return store;
-                    } else if !clean.trim().is_empty() {
-                        crate::config::backup_corrupt_file(&path);
                     }
-                } else if !clean.trim().is_empty() {
+                }
+                if !clean.trim().is_empty() {
                     crate::config::backup_corrupt_file(&path);
                 }
             }
@@ -243,25 +207,7 @@ impl ModelStore {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let models: Vec<serde_json::Value> = self
-            .models
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "name": m.name,
-                    "path": m.path,
-                    "mmproj": m.mmproj,
-                    "port": m.port,
-                    "engine": m.engine,
-                    "arch": m.arch,
-                    "params": m.params.to_json(),
-                    "tuned": m.tuned.to_json(),
-                    "note": m.note,
-                })
-            })
-            .collect();
-        let json = serde_json::json!({ "models": models });
-        let text = serde_json::to_string_pretty(&json)
+        let text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         crate::config::atomic_write(&path, text.as_bytes())
     }
@@ -301,5 +247,102 @@ impl ModelStore {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ModelParams 旧版 to_json 的 33 个 key，一个不多一个不少。
+    const PARAM_KEYS: [&str; 33] = [
+        "ctx",
+        "ngl",
+        "fa",
+        "threads",
+        "batch",
+        "parallel",
+        "extra",
+        "kv",
+        "ubatch",
+        "n_cpu_moe",
+        "fit",
+        "reasoning",
+        "cache_ram",
+        "split_mode",
+        "main_gpu",
+        "api_key",
+        "jinja",
+        "no_mmap",
+        "mlock",
+        "no_warmup",
+        "tune",
+        "vision",
+        "drafting",
+        "draft",
+        "draft_vocab",
+        "mtp",
+        "split_engine",
+        "turbo",
+        "fast_kernels",
+        "deterministic",
+        "kv_prealloc",
+        "kv_offload",
+        "tune_allow_small",
+    ];
+
+    #[test]
+    fn test_param_keys_unchanged() {
+        let v = serde_json::to_value(ModelParams::default()).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected = PARAM_KEYS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(keys, expected, "params 的 JSON key 必须与旧版完全一致");
+
+        let m = serde_json::to_value(LlamaModel::default()).unwrap();
+        for key in [
+            "name", "path", "mmproj", "port", "params", "tuned", "note", "engine", "arch",
+        ] {
+            assert!(m.get(key).is_some(), "LlamaModel 缺少 key: {}", key);
+        }
+        assert_eq!(m.as_object().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn test_old_json_with_numbers_still_parses() {
+        // 旧 models.json：字符串字段可能是数字，params/tuned 也可能不是对象
+        let src = r#"{"models":[
+            {"name":"demo","path":123,"port":8092,
+             "params":{"ctx":4096,"ngl":99,"jinja":"yes","extra":"--verbose"},
+             "tuned":"oops"}
+        ]}"#;
+        let store: ModelStore = serde_json::from_str(src).unwrap();
+        let m = &store.models[0];
+        assert_eq!(m.path, "123");
+        assert_eq!(m.port, "8092");
+        assert_eq!(m.params.ctx, "4096");
+        assert_eq!(m.params.ngl, "99");
+        assert!(!m.params.jinja, "bool 字段非 bool 回落 false");
+        assert_eq!(m.params.extra, "--verbose");
+        assert_eq!(m.tuned, ModelParams::default(), "非对象 params/tuned 回落默认");
+    }
+
+    #[test]
+    fn test_roundtrip_preserves_values() {
+        let mut store = ModelStore::default();
+        let mut m = LlamaModel {
+            name: "demo".into(),
+            path: "D:/models/demo.gguf".into(),
+            port: "8092".into(),
+            ..Default::default()
+        };
+        m.params.ctx = "4096".into();
+        m.params.jinja = true;
+        m.tuned.ngl = "99".into();
+        store.upsert(m);
+        let text = serde_json::to_string_pretty(&store).unwrap();
+        let back: ModelStore = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, store);
     }
 }
