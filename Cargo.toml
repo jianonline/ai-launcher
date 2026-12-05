@@ -1,9 +1,14 @@
 [package]
 name = "ai-launcher"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Local model launcher (Rust edition)"
+license = "MIT"
+repository = "https://github.com/jianonline/ai-launcher"
+keywords = ["llm", "launcher", "llama-cpp", "gui", "egui"]
+categories = ["gui", "command-line-utilities", "multimedia::video"]
+exclude = ["/dist", "/target", "*.exe", "/scripts", "/docs-*.png"]
 
 [build-dependencies]
 winres = "0.1"

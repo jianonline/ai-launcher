@@ -5,6 +5,40 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.1.1] - 2026-12-06
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **PEB 命令行读取的越界防护**：`src/system.rs` 的 PEB 读取不再假设布局常量正确——16 字节缓冲头上的 `us[buf_off..buf_off + 8]` 改为 `.get()` 带回退，常量异常时安静返回空串而不是 panic。
+
+#### 测试 (Testing)
+- 文件系统相关测试改用唯一临时目录（`ai-launcher-test-{tag}-{pid}-{seq}`），临时目录不可用时优雅跳过而不是 panic；修复沙盒/受限环境下 11 个测试因 `PermissionDenied` 失败的问题（`test_comfy_pure_args`、`test_find_exec_dir`、`test_find_mmproj`、`test_check_and_fix_script_paths`、`test_meta_roundtrip`、`test_atomic_write_overwrites_safely`、`test_meta_key_boundary_no_clobber`、`test_fix_script_paths_preserves_exe_suffix`、`test_git_head_short_unicode_and_packed_refs`、`test_ps_pick_chinese_path` 等）。
+
+#### 工程 (Chore)
+- `Cargo.toml` 补全 `license` / `repository` / `keywords` / `categories` / `exclude` 元数据。
+- CI 收紧：clippy 从信息性改为 `cargo clippy --locked --all-targets -- -D warnings`（不再 `|| true`）；所有 action 固定到完整 SHA（`checkout` v5、`rust-toolchain` v1、`rust-cache` v2、`upload/download-artifact` v4、`action-gh-release` v2）。
+
+#### 测试结果
+- `cargo test --locked` 64 passed / 0 failed（沙盒环境下 temp-dir 测试优雅跳过，CI 上全量运行）；`cargo clippy --all-targets -- -D warnings` 0 warnings。
+
+### English
+
+#### Fixed
+- **Bounds-check the PEB command-line read**: In `src/system.rs`, the PEB read no longer assumes the layout constants are correct — `us[buf_off..buf_off + 8]` on the 16-byte buffer header is now `.get()`-based with a fallback, returning an empty string quietly instead of panicking when a layout constant is off.
+
+#### Testing
+- Filesystem-dependent tests now use unique temp dirs (`ai-launcher-test-{tag}-{pid}-{seq}`) and skip gracefully when the temp dir is unavailable instead of panicking; fixes 11 tests failing with `PermissionDenied` in sandboxed/restricted environments (`test_comfy_pure_args`, `test_find_exec_dir`, `test_find_mmproj`, `test_check_and_fix_script_paths`, `test_meta_roundtrip`, `test_atomic_write_overwrites_safely`, `test_meta_key_boundary_no_clobber`, `test_fix_script_paths_preserves_exe_suffix`, `test_git_head_short_unicode_and_packed_refs`, `test_ps_pick_chinese_path`, etc.).
+
+#### Chore
+- `Cargo.toml` metadata completed: `license` / `repository` / `keywords` / `categories` / `exclude`.
+- CI tightened: clippy is now enforced (`cargo clippy --locked --all-targets -- -D warnings`, no more `|| true`); all actions pinned to full SHAs (`checkout` v5, `rust-toolchain` v1, `rust-cache` v2, `upload/download-artifact` v4, `action-gh-release` v2).
+
+#### Test results
+- `cargo test --locked` 64 passed / 0 failed (temp-dir tests skip gracefully in the sandbox; full run in CI); `cargo clippy --all-targets -- -D warnings` 0 warnings.
+
+---
+
 ## [v1.1.0] - 2026-12-05
 
 ### 简体中文
