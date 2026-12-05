@@ -163,6 +163,9 @@ struct App {
     /// 顶部条 logo（Saya 头像，64x64 RGBA 内嵌，零依赖）
     saya_logo: egui::TextureHandle,
     scripts: Vec<ModelScript>,
+    /// 左侧列表的轻量快照（`refresh()` 里算好）：避免每帧深拷贝整个 `scripts`
+    /// （含每条脚本的 `model_files` 完整路径列表）。
+    scripts_view: Vec<script::ScriptView>,
     /// 上一帧耗时（毫秒），设置页用来判断渲染是不是慢
     frame_ms: f32,
     /// 字体是否已预热（第一帧才做，App::new 时 egui 还没初始化字体系统）
@@ -307,8 +310,10 @@ struct App {
     /// 每 3 秒在主线程跑一次会让界面周期性卡顿。
     status_cache: std::sync::Arc<std::sync::Mutex<SystemStatus>>,
     status_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// 进程列表缓存：后台线程异步刷新（Windows 上 PowerShell 冷启动约 0.4s，同步会卡 UI）
-    procs: std::sync::Arc<std::sync::Mutex<String>>,
+    /// 进程列表缓存：后台线程异步刷新（Windows 上 PowerShell 冷启动约 0.4s，同步会卡 UI）。
+    /// 存 `Arc<str>` 而不是 `String`：UI 每帧都要取一份，克隆只是引用计数 +1，
+    /// 不再是几百 KB 的整串拷贝。
+    procs: std::sync::Arc<std::sync::Mutex<std::sync::Arc<str>>>,
     /// 后台进程探测是否还在跑，避免重复 spawn
     procs_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 后台状态/进程探测完成后置 true，让下一帧立刻 refresh 同步最新结果
@@ -437,6 +442,7 @@ impl App {
         let lan_port_draw_buf = cfg0.lan_port_draw.clone();
         let launch_log = script::load_ops_log(cfg0.log_retention_days);
         Self {
+            scripts_view: scripts.iter().map(script::ScriptView::of).collect(),
             scripts,
             saya_logo,
             frame_ms: 0.0,
@@ -535,7 +541,7 @@ impl App {
             status_cache: std::sync::Arc::new(std::sync::Mutex::new(status.clone())),
             status_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             // 启动首帧在后台异步探测，避免建窗前同步跑 PowerShell 拖慢冷启动
-            procs: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+            procs: std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::from(""))),
             procs_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             probe_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             launching: std::collections::HashSet::new(),
@@ -954,10 +960,19 @@ impl App {
         }
     }
 
+    /// 取当前进程快照：`Arc<str>` 克隆只是引用计数 +1。
+    /// UI 每帧都要用它判断运行状态，原来 `String` 克隆是几百 KB 的整串拷贝。
+    pub(crate) fn procs_now(&self) -> std::sync::Arc<str> {
+        self.procs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn refresh(&mut self) {
         self.scripts = script::scan_scripts();
-        // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 clone（不吞锁中毒）
-        let procs = self.procs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 Arc 克隆（不吞锁中毒）
+        let procs = self.procs_now();
         let launching = self.launching.clone();
         for s in self.scripts.iter_mut() {
             let skey = script::script_key(s);
@@ -1049,6 +1064,8 @@ impl App {
         }
         // GPU 状态由后台线程写入（不吞锁中毒）
         self.status = self.status_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // 左侧列表的轻量快照：一次算好，之后每帧只克隆这个（不含 model_files）
+        self.scripts_view = self.scripts.iter().map(script::ScriptView::of).collect();
         // 更新日志缓存
         self.refresh_selected_log();
     }
@@ -1065,7 +1082,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
-            let procs = system::all_processes();
+            let procs: std::sync::Arc<str> = system::all_processes().into();
             *cell.lock().unwrap_or_else(|e| e.into_inner()) = procs;
             dirty.store(true, Ordering::SeqCst);
             ctx.request_repaint();

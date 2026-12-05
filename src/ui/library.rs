@@ -270,7 +270,7 @@ impl App {
             return;
         }
 
-        let procs_now = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
+        let procs_now = self.procs_now();
 
         // 逐个展示模型
         let mut action_idx: Option<(usize, &'static str)> = None; // (索引, "start"/"stop"/"tune"/"delete")

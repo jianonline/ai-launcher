@@ -512,7 +512,7 @@ impl eframe::App for App {
             });
 
         // 进程快照：列表里判断模型是否在跑要拿它核对模型文件名
-        let procs_now = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
+        let procs_now = self.procs_now();
         egui::SidePanel::left("list")
             .resizable(true)
             .default_width(320.0)
@@ -644,7 +644,9 @@ impl eframe::App for App {
 
                     // 第一段：脚本条目
                     // 选了「全部」时用引擎分组标题代替大标题，避免「脚本 / llama」两级跳。
-                    let all_scripts = self.scripts.clone();
+                    // 用 refresh() 预先算好的轻量快照：不再每帧深拷贝 self.scripts
+                    // （那会连每条脚本的 model_files 完整路径一起复制）。
+                    let all_scripts: Vec<script::ScriptView> = self.scripts_view.clone();
                     // 按引擎分组（对应 scripts/ 下的 llama、strata、comfyui、sd 子目录）。
                     // 选了具体标签时就只剩一组，不再重复画分组标题。
                     let grouped = matches!(self.filter, Filter::All);
@@ -660,7 +662,7 @@ impl eframe::App for App {
                         vec![None]
                     };
                     for kind_opt in groups {
-                        let rows: Vec<&script::ModelScript> = all_scripts
+                        let rows: Vec<&script::ScriptView> = all_scripts
                             .iter()
                             .filter(|s| kind_opt.map(|k| s.kind == k).unwrap_or(true))
                             .filter(|s| match self.filter {

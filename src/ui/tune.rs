@@ -828,7 +828,7 @@ impl App {
 
                     ui.add_space(10.0);
                     let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-                    let procs_now = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
+                    let procs_now = self.procs_now();
                     let mrunning = script::model_running(m, &procs_now);
                     let tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
                     let mut save_clicked = false;
@@ -1333,7 +1333,7 @@ impl App {
                 )
                 .clicked()
             {
-                let procs_now = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
+                let procs_now = self.procs_now();
                 let any_other_running = self.scripts.iter().any(|x| x.running || x.loading)
                     || self
                         .model_store

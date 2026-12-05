@@ -124,6 +124,34 @@ pub struct ModelScript {
     pub model_files: Vec<String>,
 }
 
+/// 左侧列表用的轻量视图：只含列表要显示的那几个字段。
+/// 原来每帧 `self.scripts.clone()` 会连 `model_files`（每条脚本若干条完整模型路径）
+/// 一起深拷贝；这里把它省掉，且由 `refresh()` 预先算好，渲染时不再解析。
+#[derive(Clone)]
+pub struct ScriptView {
+    pub num: String,
+    pub name: String,
+    pub kind: ScriptKind,
+    pub port: String,
+    pub path: PathBuf,
+    pub running: bool,
+    pub loading: bool,
+}
+
+impl ScriptView {
+    pub fn of(s: &ModelScript) -> Self {
+        Self {
+            num: s.num.clone(),
+            name: s.name.clone(),
+            kind: s.kind,
+            port: s.port.clone(),
+            path: s.path.clone(),
+            running: s.running,
+            loading: s.loading,
+        }
+    }
+}
+
 impl ModelScript {
     pub fn details(&self) -> Vec<(String, String)> {
         let mut v = Vec::new();
