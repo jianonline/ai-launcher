@@ -37,7 +37,7 @@ jobs:
         run: cargo build --release
 
       - name: Upload Linux binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: ai-launcher-linux
           path: target/release/ai-launcher
@@ -79,7 +79,7 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-gnu
 
       - name: Upload Windows binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: ai-launcher-windows
           path: target/x86_64-pc-windows-gnu/release/ai-launcher.exe
@@ -94,9 +94,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
+          # v5 起必须显式给 pattern（不再隐式「下载全部」），
+          # 保持每个产物落在 artifacts/<name>/ 下，与下面 release 的文件路径一致。
+          pattern: '*'
           path: artifacts
+          merge-multiple: false
 
       - name: Extract release notes from CHANGELOG.md
         env:
