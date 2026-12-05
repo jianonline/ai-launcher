@@ -5,6 +5,30 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.95] - 2026-12-05
+
+### 简体中文
+
+#### 改进 (Changed)
+- **去掉渲染路径上的每帧深拷贝**（承接 v1.0.94 的缓存优化，这一版专攻每帧复制）：
+  - 进程快照缓存由 `Arc<Mutex<String>>` 改为 `Arc<Mutex<Arc<str>>>`：Windows 上那份 `Get-CimInstance` 快照有几百 KB，原来 `panels.rs` / `library.rs` / `tune.rs` 共 4 处**每帧各拷一份整串**，现在只是引用计数 +1。新增 `App::procs_now()` 统一取快照，同时不再吞锁中毒。
+  - 新增 `script::ScriptView` 轻量视图与 `App::scripts_view`（在 `refresh()` 里算一次）：左侧列表不再每帧 `self.scripts.clone()`——那会连每条脚本的 `model_files`（若干条完整模型路径）一起深拷贝，现在只克隆列表真正显示的 7 个字段。
+- **确认启动/停止已在后台线程**：本版核查了全部 7 处 `start_script` / `stop_script` / `stop_llama_direct` 调用点，均已通过 `switch_busy` + `thread::spawn` + `BgActionResult` 在后台执行，UI 线程不再等待 netstat 重试与停止进程。
+
+#### 测试 (Testing)
+- `cargo check --all-targets` 通过；`cargo test --locked` 52 passed / 0 failed；`cargo build --release --locked` 通过。
+
+### English
+
+#### Changed
+- **Removed per-frame deep copies from the render path**: the process snapshot is now `Arc<Mutex<Arc<str>>>`, so the four per-frame readers take a refcount bump instead of copying a several-hundred-KB string; a new `App::procs_now()` centralizes it (and no longer swallows mutex poisoning). Added `script::ScriptView` + `App::scripts_view`, computed once per `refresh()`, so the left-hand list no longer deep-clones `self.scripts` (including every script's `model_files` paths) each frame.
+- **Verified launch/stop already run off the UI thread**: all seven `start_script` / `stop_script` / `stop_llama_direct` call sites go through `switch_busy` + `thread::spawn` + `BgActionResult`.
+
+#### Testing
+- `cargo check --all-targets` clean; `cargo test --locked` 52 passed / 0 failed; `cargo build --release --locked` succeeded.
+
+---
+
 ## [v1.0.94] - 2026-12-05
 
 ### 简体中文
