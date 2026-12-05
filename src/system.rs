@@ -339,13 +339,28 @@ pub fn all_processes() -> String {
 // ============ Windows：NVIDIA nvidia-smi ============
 #[cfg(target_os = "windows")]
 fn probe_windows_gpu() -> SystemStatus {
-    let out = run_stdout(
+    // 无 NVIDIA 显卡时做 60 秒负缓存，避免周期性空跑 nvidia-smi
+    static NO_GPU_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let neg = NO_GPU_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some(until) = *neg.lock().unwrap_or_else(|e| e.into_inner()) {
+        if std::time::Instant::now() < until {
+            return SystemStatus::default();
+        }
+    }
+    let out = run_stdout_timeout(
         "nvidia-smi",
         &[
             "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
             "--format=csv,noheader,nounits",
         ],
+        std::time::Duration::from_secs(2),
     );
+    if out.trim().is_empty() {
+        *neg.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        return SystemStatus::default();
+    }
     let mut sum_used = 0.0_f64;
     let mut sum_total = 0.0_f64;
     let mut cards = 0usize;
@@ -386,14 +401,16 @@ pub fn all_processes() -> String {
     // 必须拿到完整命令行：run_state 用 model_files 里的模型路径做指纹匹配，
     // 而 tasklist 只有进程名，model_files 非空时永远匹配不上 → 状态永远「未运行」。
     // wmic 在 Win11 24H2 起已移除，改用 Get-CimInstance，并强制 UTF-8 输出避免中文路径变乱码。
-    let ps = run_stdout(
+    // 仅拉取与模型引擎/脚本相关的进程，将上百 KB 的全量进程表缩减至数 KB
+    let ps = run_stdout_timeout(
         &crate::proc::sys_tool("powershell"),
         &[
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.CommandLine }",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name LIKE 'llama%' OR Name LIKE 'strata%' OR Name LIKE 'python%' OR Name LIKE 'sd%' OR Name='cmd.exe' OR Name='conhost.exe' OR Name='bash.exe' OR Name='sh.exe' OR Name LIKE 'ai-launcher%'\" | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.CommandLine }",
         ],
+        std::time::Duration::from_secs(6),
     );
     if !ps.trim().is_empty() {
         return ps;
@@ -457,22 +474,6 @@ impl StrataInfo {
     }
 }
 
-/// 从 `reg query` 的一行里抠值：`    InstallLocation    REG_SZ    "C:\xxx"`
-#[allow(dead_code)]
-fn reg_value_line(line: &str, name: &str) -> Option<String> {
-    let t = line.trim();
-    let rest = t.strip_prefix(name)?;
-    let rest = rest.trim_start();
-    let rest = rest
-        .strip_prefix("REG_SZ")
-        .or_else(|| rest.strip_prefix("REG_EXPAND_SZ"))?;
-    let v = rest.trim().trim_matches('"').trim();
-    if v.is_empty() {
-        None
-    } else {
-        Some(v.to_string())
-    }
-}
 
 /// 从注册表的卸载信息里读 strata 的安装目录。
 /// 通过 UTF-8 PowerShell 读取，避免中文用户名在 `reg.exe` OEM/GBK 编码下变乱码。
@@ -507,8 +508,31 @@ fn strata_install_from_registry() -> Option<String> {
     None
 }
 
-/// 找 strata 可执行文件（PATH 优先，其次注册表与常见位置）。
+fn strata_bin_cache() -> &'static std::sync::RwLock<Option<(Option<String>, Option<String>)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<Option<(Option<String>, Option<String>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// 找 strata 可执行文件（带进程内缓存，修改 Strata 目录或安装后失效）。
 fn find_strata_bin(hint: Option<&str>) -> Option<String> {
+    let hint_key = hint.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Ok(g) = strata_bin_cache().read() {
+        if let Some((ref cached_hint, ref cached_bin)) = *g {
+            if cached_hint == &hint_key {
+                return cached_bin.clone();
+            }
+        }
+    }
+    let found = find_strata_bin_uncached(hint);
+    if let Ok(mut g) = strata_bin_cache().write() {
+        *g = Some((hint_key, found.clone()));
+    }
+    found
+}
+
+fn find_strata_bin_uncached(hint: Option<&str>) -> Option<String> {
     use std::path::{Path, PathBuf};
 
     // 新版 strata 的 CLI 是 control\bin\strata.cmd，引擎才是 strata.exe。
@@ -1091,9 +1115,12 @@ fn strata_archs_cell() -> &'static std::sync::RwLock<Option<Vec<String>>> {
     CACHE.get_or_init(|| std::sync::RwLock::new(None))
 }
 
-/// 清空 Strata 架构缓存（在安装 Strata 或修改 Strata 目录后调用，触发重新探测）。
+/// 清空 Strata 架构与可执行文件缓存（在安装 Strata 或修改 Strata 目录后调用，触发重新探测）。
 pub fn invalidate_strata_archs_cache() {
     if let Ok(mut g) = strata_archs_cell().write() {
+        *g = None;
+    }
+    if let Ok(mut g) = strata_bin_cache().write() {
         *g = None;
     }
 }
@@ -2028,8 +2055,13 @@ pub fn detect_llama_download_backend() -> LlamaDownloadBackend {
     LlamaDownloadBackend::Cpu
 }
 
-/// 系统是不是深色模式（Windows 读注册表 AppsUseLightTheme；其它平台按深色算）。
+/// 系统是不是深色模式（进程内 OnceLock 缓存，避免重复起 reg/gsettings/kreadconfig）。
 pub fn system_dark() -> bool {
+    static DARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DARK.get_or_init(system_dark_uncached)
+}
+
+fn system_dark_uncached() -> bool {
     #[cfg(target_os = "windows")]
     {
         let out = crate::proc::hidden(crate::proc::sys_tool("reg"))

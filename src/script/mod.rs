@@ -135,9 +135,9 @@ impl ModelScript {
     pub fn read_content(&self) -> String {
         std::fs::read_to_string(&self.path).unwrap_or_default()
     }
-    /// 写入脚本内容。
+    /// 原子写入脚本内容，避免写入中途崩溃或断电截断用户脚本。
     pub fn write_content(&self, content: &str) -> std::io::Result<()> {
-        std::fs::write(&self.path, content)
+        crate::config::atomic_write(&self.path, content.as_bytes())
     }
     /// 日志文件路径（llama/sd 组写入 ~/.cache/ai-launcher/，saya 组在 saya-launcher）。
     pub fn log_path(&self) -> PathBuf {
@@ -319,6 +319,15 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         seen.insert(key)
     });
 
+    type ScriptCacheEntry = (Option<std::time::SystemTime>, u64, ModelScript);
+    static SCRIPT_META_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, ScriptCacheEntry>>,
+    > = std::sync::OnceLock::new();
+    let mut cache = SCRIPT_META_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     for path in paths {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -327,6 +336,17 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         let num: String = name.chars().take(2).collect();
         if num.len() != 2 || !num.chars().all(|c| c.is_ascii_digit()) {
             continue;
+        }
+        let meta_sig = std::fs::metadata(&path)
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        if let Some((mtime, size)) = meta_sig {
+            if let Some((cm, cs, cached)) = cache.get(&path) {
+                if *cm == mtime && *cs == size {
+                    out.push(cached.clone());
+                    continue;
+                }
+            }
         }
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
@@ -343,16 +363,20 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         });
         let port = parse_port(&content).unwrap_or_else(|| default_port(kind).to_string());
         let model_files = extract_model_files(&content);
-        out.push(ModelScript {
+        let item = ModelScript {
             num,
             name: label,
             kind,
             port,
-            path,
+            path: path.clone(),
             running: false,
             loading: false,
             model_files,
-        });
+        };
+        if let Some((mtime, size)) = meta_sig {
+            cache.insert(path, (mtime, size, item.clone()));
+        }
+        out.push(item);
     }
     out
 }
@@ -766,7 +790,7 @@ pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Resul
         out.push_str(line);
         out.push_str(if crlf { "\r\n" } else { "\n" });
     }
-    std::fs::write(&s.path, out)?;
+    crate::config::atomic_write(&s.path, out.as_bytes())?;
     Ok(n)
 }
 
@@ -862,7 +886,8 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
     }
     // 保持原文件的换行风格：Windows 的 .bat 写成纯 LF 会被 cmd 按块撕行
     let sep = if content.contains("\r\n") { "\r\n" } else { "\n" };
-    std::fs::write(path, lines.join(sep) + sep)
+    let text = lines.join(sep) + sep;
+    crate::config::atomic_write(path, text.as_bytes())
 }
 
 /// 修改脚本端口：改写 PORT= 变量和 @port 元数据（同时兼容 .sh 与 .bat，保留原引号与换行风格）。
@@ -1047,6 +1072,19 @@ pub fn resolve_sd_dir(root: &str) -> String {
 /// llama.cpp 的「当前版本」指针：`current.txt` 里写构建目录名（如 llama-b12833-windows-cuda135-x64）。
 /// 升级 llama.cpp 只需改这一个文件，启动器不用重新配置。
 pub fn llama_current_pointer() -> Option<String> {
+    static PTR_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
+    > = std::sync::OnceLock::new();
+    let cell = PTR_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ref val)) = *g {
+            if at.elapsed() < std::time::Duration::from_secs(5) {
+                return val.clone();
+            }
+        }
+    }
+    let mut found: Option<String> = None;
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
@@ -1066,10 +1104,12 @@ pub fn llama_current_pointer() -> Option<String> {
         }
         let dir = root.join(name);
         if dir.exists() {
-            return Some(dir.display().to_string());
+            found = Some(dir.display().to_string());
+            break;
         }
     }
-    None
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), found.clone()));
+    found
 }
 
 /// 实际使用的 llama.cpp 目录：配置里填了就用手填的，留空则跟随 `current.txt`。
@@ -1104,7 +1144,7 @@ pub fn write_path_env_files(paths: &LaunchPaths) -> std::io::Result<()> {
             "rem 全启动器 {var} 的唯一来源：升级／搬家只改这一行，所有脚本自动跟随\r\n"
         ));
         body.push_str(&format!("set \"{var}={val}\"\r\n"));
-        std::fs::write(dir.join(name), body)?;
+        crate::config::atomic_write(&dir.join(name), body.as_bytes())?;
     }
 
     // Strata 特殊：路径是「安装根目录」，脚本要用 STRATA_ROOT + STRATA 两个变量；
@@ -1142,7 +1182,7 @@ pub fn write_path_env_files(paths: &LaunchPaths) -> std::io::Result<()> {
         body.push_str("rem 全启动器 STRATA_ROOT / STRATA 的唯一来源：设置页选 Strata 目录后自动重写\r\n");
         body.push_str(&format!("set \"STRATA_ROOT={root}\"\r\n"));
         body.push_str(&format!("set \"STRATA={}\"\r\n", cmd.display()));
-        std::fs::write(dir.join("strata-path.bat"), body)?;
+        crate::config::atomic_write(&dir.join("strata-path.bat"), body.as_bytes())?;
     }
     Ok(())
 }

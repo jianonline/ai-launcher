@@ -266,9 +266,13 @@ impl ModelStore {
         crate::config::atomic_write(&path, text.as_bytes())
     }
 
-    /// 添加或更新一个模型（按 name 去重）。
+    /// 添加或更新一个模型（按 name 忽略 ASCII 大小写去重，避免 Windows/macOS 大小写不敏感路径冲突）。
     pub fn upsert(&mut self, model: LlamaModel) {
-        if let Some(existing) = self.models.iter_mut().find(|m| m.name == model.name) {
+        if let Some(existing) = self
+            .models
+            .iter_mut()
+            .find(|m| m.name.eq_ignore_ascii_case(&model.name))
+        {
             *existing = model;
         } else {
             self.models.push(model);
@@ -277,16 +281,18 @@ impl ModelStore {
 
     /// 删除一个模型（按 name）。
     pub fn remove(&mut self, name: &str) {
-        self.models.retain(|m| m.name != name);
+        self.models.retain(|m| !m.name.eq_ignore_ascii_case(name));
     }
 
-    /// 重命名模型（name 是主键，重名则不生效）。
+    /// 重命名模型（name 是主键，重名则不生效；允许仅调整自身大小写）。
     pub fn rename(&mut self, old: &str, new: &str) -> bool {
         let new = new.trim();
         if old.is_empty() || new.is_empty() || old == new {
             return false;
         }
-        if self.models.iter().any(|m| m.name == new) {
+        if !old.eq_ignore_ascii_case(new)
+            && self.models.iter().any(|m| m.name.eq_ignore_ascii_case(new))
+        {
             return false;
         }
         if let Some(m) = self.models.iter_mut().find(|m| m.name == old) {

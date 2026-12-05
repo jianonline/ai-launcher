@@ -70,8 +70,11 @@ pub fn read_job() -> Job {
     read_job_checked(&Job::default())
 }
 
+static ENGINE_JOB_STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn read_job_checked(prev: &Job) -> Job {
-    let text = match std::fs::read_to_string(job_file()) {
+    let path = job_file();
+    let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Job::default(),
         Err(_) => return prev.clone(),
@@ -79,8 +82,21 @@ pub fn read_job_checked(prev: &Job) -> Job {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return prev.clone();
     };
+    let mut running = v["running"].as_bool().unwrap_or(false);
+    // 若 PowerShell 中途异常退出导致 running 永久卡在 true，超过 180 秒无进度更新即判定已失活
+    if running {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(age) = mtime.elapsed() {
+                    if age > std::time::Duration::from_secs(180) {
+                        running = false;
+                    }
+                }
+            }
+        }
+    }
     Job {
-        running: v["running"].as_bool().unwrap_or(false),
+        running,
         kind: v["kind"].as_str().unwrap_or("").to_string(),
         phase: v["phase"].as_str().unwrap_or("").to_string(),
         pct: v["pct"].as_f64().unwrap_or(0.0) as f32,
@@ -279,6 +295,13 @@ pub fn spawn_llama_update() -> std::io::Result<()> {
             crate::i18n::t("自动下载引擎目前仅支持 Windows，请手动指定目录"),
         ));
     }
+    if ENGINE_JOB_STARTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            crate::i18n::t("已有引擎下载或安装任务正在运行"),
+        ));
+    }
+    let _guard = crate::proc::StaticBusyGuard::new(&ENGINE_JOB_STARTING);
     if read_job().running {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -438,6 +461,13 @@ fn write_initial_job(kind: &str) {
 
 /// 启动 Strata 安装/更新（官方 setup.exe 静默装到程序子目录）。
 pub fn spawn_strata_install() -> std::io::Result<()> {
+    if ENGINE_JOB_STARTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            crate::i18n::t("已有引擎下载或安装任务正在运行"),
+        ));
+    }
+    let _guard = crate::proc::StaticBusyGuard::new(&ENGINE_JOB_STARTING);
     if read_job().running {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,

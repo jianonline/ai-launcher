@@ -70,13 +70,18 @@ impl eframe::App for App {
                 ctx2.request_repaint();
             });
         }
-        // egui 是按需重绘的：没有输入事件就不会调用 update 一次，
-        // 按距离下次 3 秒刷新的剩余时间排期唤醒，避免空转重绘。
-        ctx.request_repaint_after(
-            std::time::Duration::from_secs(3).saturating_sub(self.last_refresh.elapsed()),
-        );
+        // 有运行/加载中的服务时保持 3 秒轮询；完全空闲时放宽到 10 秒，降低后台唤醒与 PowerShell 频次。
+        let has_active = !self.launching.is_empty()
+            || self.scripts.iter().any(|s| s.running || s.loading)
+            || self.switch_busy.load(std::sync::atomic::Ordering::Relaxed);
+        let poll_interval = if has_active {
+            std::time::Duration::from_secs(3)
+        } else {
+            std::time::Duration::from_secs(10)
+        };
+        ctx.request_repaint_after(poll_interval.saturating_sub(self.last_refresh.elapsed()));
 
-        // 后台进程/GPU 探测完成后立刻同步到界面，避免多等一个 3 秒周期
+        // 后台进程/GPU 探测完成后立刻同步到界面，避免多等一个轮询周期
         if self
             .probe_dirty
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -84,8 +89,8 @@ impl eframe::App for App {
             self.refresh();
         }
 
-        // 每 3 秒触发一次后台探测（由 probe_dirty 驱动 refresh，避免同步重刷）
-        if self.last_refresh.elapsed().as_secs() >= 3 {
+        // 按活跃/空闲间隔触发后台探测（由 probe_dirty 驱动 refresh，避免同步重刷）
+        if self.last_refresh.elapsed() >= poll_interval {
             self.spawn_proc_probe(ctx);
             self.spawn_status_probe(ctx);
             self.last_refresh = std::time::Instant::now();
@@ -1700,10 +1705,10 @@ impl eframe::App for App {
                                 }
                             }
                         } else {
-                            let text = if self.log_cache.is_empty() {
-                                i18n::t("（暂无日志，启动模型后写入）").to_string()
+                            let text: &str = if self.log_cache.is_empty() {
+                                i18n::t("（暂无日志，启动模型后写入）")
                             } else {
-                                self.log_cache.clone()
+                                self.log_cache.as_str()
                             };
                             ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)));
                         }

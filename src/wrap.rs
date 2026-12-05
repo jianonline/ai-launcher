@@ -240,6 +240,18 @@ impl State {
 struct JobGuard(windows_sys::Win32::Foundation::HANDLE);
 
 #[cfg(windows)]
+impl JobGuard {
+    /// 主动终止 Job 内所有残留子/孙进程（在 join 管道读线程前调用，避免孙进程持有管道句柄导致死锁）。
+    fn terminate(&self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 impl Drop for JobGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -415,6 +427,16 @@ fn run_wrapped(cmd: &[String]) -> i32 {
                 ));
             }
         }
+    }
+
+    // 子进程已退出：在 join 读线程前先终止 Job 内可能残留的孙进程，
+    // 防止孙进程继承 stdout/stderr 管道句柄导致 read() 永不 EOF 而与 JobGuard Drop 形成自锁。
+    #[cfg(windows)]
+    {
+        if let Some(ref jg) = _job_guard {
+            jg.terminate();
+        }
+        drop(_job_guard);
     }
 
     for h in handles {

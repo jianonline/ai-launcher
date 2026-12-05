@@ -130,10 +130,21 @@ fn is_script_comment(line: &str) -> bool {
 }
 
 /// 在非注释行上替换指定参数及其取值（兼容别名、前导边界与 `$` 字面量 `NoExpand`）。
+/// 正则预先在循环外编译一次，避免对每行 × 每个别名重复编译。
 fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (String, bool) {
     use regex::Regex;
     let v = val.trim();
     if v.is_empty() {
+        return (content.to_string(), false);
+    }
+    let compiled: Vec<Regex> = aliases
+        .iter()
+        .filter_map(|flag| {
+            let pat = format!(r#"(^|[\s(])({})(\s+|=)("[^"]*"|'[^']*'|\S+)?"#, regex::escape(flag));
+            Regex::new(&pat).ok()
+        })
+        .collect();
+    if compiled.is_empty() {
         return (content.to_string(), false);
     }
     let crlf = content.contains("\r\n");
@@ -147,28 +158,25 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
             continue;
         }
         let mut cur = line.to_string();
-        for flag in aliases {
-            let pat = format!(r#"(^|[\s(])({})(\s+|=)("[^"]*"|'[^']*'|\S+)?"#, regex::escape(flag));
-            if let Ok(re) = Regex::new(&pat) {
-                if let Some(m) = re.captures(&cur) {
-                    if let (Some(full), Some(flag_m)) = (m.get(0), m.get(2)) {
-                        let lead = m.get(1).map(|x| x.as_str()).unwrap_or("");
-                        let matched_flag = flag_m.as_str();
-                        let sep = m.get(3).map(|x| x.as_str()).unwrap_or("");
-                        let next_val = m.get(4).map(|x| x.as_str()).unwrap_or("");
-                        let is_next_flag = !sep.contains('=')
-                            && next_val.starts_with('-')
-                            && !next_val
-                                .trim_start_matches('-')
-                                .chars()
-                                .next()
-                                .is_some_and(|c| c.is_ascii_digit());
-                        let end = if is_next_flag { flag_m.end() } else { full.end() };
-                        let rep = format!("{}{} {}", lead, matched_flag, v);
-                        cur.replace_range(full.start()..end, &rep);
-                        replaced = true;
-                        break;
-                    }
+        for re in &compiled {
+            if let Some(m) = re.captures(&cur) {
+                if let (Some(full), Some(flag_m)) = (m.get(0), m.get(2)) {
+                    let lead = m.get(1).map(|x| x.as_str()).unwrap_or("");
+                    let matched_flag = flag_m.as_str();
+                    let sep = m.get(3).map(|x| x.as_str()).unwrap_or("");
+                    let next_val = m.get(4).map(|x| x.as_str()).unwrap_or("");
+                    let is_next_flag = !sep.contains('=')
+                        && next_val.starts_with('-')
+                        && !next_val
+                            .trim_start_matches('-')
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit());
+                    let end = if is_next_flag { flag_m.end() } else { full.end() };
+                    let rep = format!("{}{} {}", lead, matched_flag, v);
+                    cur.replace_range(full.start()..end, &rep);
+                    replaced = true;
+                    break;
                 }
             }
         }
@@ -571,16 +579,17 @@ fn remove_set_key_non_comment(content: &str, key: &str) -> String {
 
 /// 把片段 `snippet` 插到第一个非注释 `launch` 关键字后面（兼容行尾与 Tab 分隔）。
 fn insert_after_launch(content: &str, snippet: &str) -> String {
+    static LAUNCH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = LAUNCH_RE.get_or_init(|| regex::Regex::new(r"(^|\s)launch(\s|$)").expect("valid launch regex"));
     let crlf = content.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
-    let re = regex::Regex::new(r"(^|\s)launch(\s|$)").ok();
     let mut inserted = false;
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
         if !inserted && !is_script_comment(line) {
-            if let Some(m) = re.as_ref().and_then(|r| r.captures(line)) {
+            if let Some(m) = re.captures(line) {
                 if let Some(full) = m.get(0) {
                     let pre = m.get(1).map(|x| x.as_str()).unwrap_or("");
                     let post = m.get(2).map(|x| x.as_str()).unwrap_or("");
@@ -718,9 +727,14 @@ pub fn bench_optimize(s: &ModelScript, configured_llama_dir: &str) -> Option<Vec
             .arg("-p").arg("256")
             .arg("-r").arg("1")
             .arg("--no-warmup");
-        let out = cmd.output().ok()?;
-
-        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let (ok, stdout) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(90),
+            false,
+        );
+        if !ok && stdout.is_empty() {
+            return None;
+        }
         let tps = parse_bench_tg(&stdout);
         results.push(BenchPoint {
             label,
@@ -1058,43 +1072,49 @@ pub(super) fn vram_mb() -> Option<(u64, u64)> {
     }
 }
 
-/// CPU 物理核数（不是超线程数，llama.cpp 用物理核最快）。
+/// CPU 物理核数（不是超线程数，llama.cpp 用物理核最快；进程内 OnceLock 缓存避免反复起 PowerShell）。
 pub fn physical_cores() -> usize {
-    #[cfg(target_os = "windows")]
-    {
-        let out = crate::proc::hidden(sys_tool("powershell"))
-            .args([
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = crate::proc::hidden(sys_tool("powershell"));
+            cmd.args([
                 "-NoProfile",
+                "-NonInteractive",
                 "-Command",
                 "(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum",
-            ])
-            .output();
-        if let Ok(o) = out {
-            if let Ok(n) = String::from_utf8_lossy(&o.stdout).trim().parse::<usize>() {
+            ]);
+            let (_, out) = crate::system::run_cmd_timeout(
+                cmd,
+                std::time::Duration::from_secs(5),
+                false,
+            );
+            if let Ok(n) = out.trim().parse::<usize>() {
                 if n > 0 {
                     return n;
                 }
             }
         }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Ok(t) = std::fs::read_to_string("/proc/cpuinfo") {
-            let n = t
-                .lines()
-                .filter(|l| l.starts_with("cpu cores"))
-                .filter_map(|l| l.split(':').nth(1))
-                .filter_map(|v| v.trim().parse::<usize>().ok())
-                .max()
-                .unwrap_or(0);
-            if n > 0 {
-                return n;
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Ok(t) = std::fs::read_to_string("/proc/cpuinfo") {
+                let n = t
+                    .lines()
+                    .filter(|l| l.starts_with("cpu cores"))
+                    .filter_map(|l| l.split(':').nth(1))
+                    .filter_map(|v| v.trim().parse::<usize>().ok())
+                    .max()
+                    .unwrap_or(0);
+                if n > 0 {
+                    return n;
+                }
             }
         }
-    }
-    std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).max(1))
-        .unwrap_or(4)
+        std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).max(1))
+            .unwrap_or(4)
+    })
 }
 
 /// 按显存余量估一个能塞下的 ctx（取 2 的幂，且不超过模型训练长度）。
@@ -1159,8 +1179,12 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
             .arg("-p").arg("256")
             .arg("-r").arg("1")
             .arg("--no-warmup");
-        if let Ok(out) = cmd.output() {
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let (_, stdout) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(90),
+            false,
+        );
+        if !stdout.is_empty() {
             let tps = parse_bench_tg(&stdout);
             if tps > best_tps {
                 best_tps = tps;

@@ -20,7 +20,7 @@ impl App {
             }
             ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
             ui.monospace(
-                egui::RichText::new(s.log_actual_path().display().to_string()).size(10.0),
+                egui::RichText::new(&self.log_actual_path_cache).size(10.0),
             );
         });
         ui.separator();
@@ -74,10 +74,10 @@ impl App {
                 });
                 ui.separator();
             }
-            let log = if self.log_cache.is_empty() {
-                i18n::t("（日志为空，模型可能还在初始化）").to_string()
+            let log_text: &str = if self.log_cache.is_empty() {
+                i18n::t("（日志为空，模型可能还在初始化）")
             } else {
-                self.log_cache.clone()
+                self.log_cache.as_str()
             };
             egui::ScrollArea::vertical()
                 .id_salt("log_live")
@@ -85,7 +85,7 @@ impl App {
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    ui.monospace(log);
+                    ui.monospace(log_text);
                 });
         } else {
             // 未运行：直接展示已缓存的日志尾部（切换条目与定时刷新时更新，避免每帧全量读盘）

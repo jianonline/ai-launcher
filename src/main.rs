@@ -255,12 +255,15 @@ struct App {
     /// 环境检测结果 / 后台任务标志
     env_items: std::sync::Arc<std::sync::Mutex<Option<Vec<system::EnvItem>>>>,
     env_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// 日志缓存
+    /// 日志缓存 + 实际日志路径缓存 + 日志解析指标缓存（避免每帧 read_dir 和重复解析）
     log_cache: String,
-    /// 当前选中 strata 脚本的监控快照（带脚本 key 与 2 秒冷却，防零间隔线程/重绘风暴）
+    log_actual_path_cache: String,
+    log_stats_cache: (usize, u64, script::RuntimeStats),
+    /// 当前选中 strata 脚本的监控快照（带脚本 key 与指数退避冷却，防失败时高频起子进程）
     strata_cache: std::sync::Arc<std::sync::Mutex<Option<(String, script::StrataSnapshot)>>>,
     strata_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     strata_probe_at: Option<(String, std::time::Instant)>,
+    strata_probe_fails: std::sync::Arc<std::sync::atomic::AtomicU32>,
     /// 当前运行中 llama 实例的 /metrics + /props 运行时统计缓存（后台线程拉取，不阻塞 UI）
     llama_stats_cache: std::sync::Arc<std::sync::Mutex<Option<(String, script::RuntimeStats)>>>,
     llama_stats_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -497,9 +500,12 @@ impl App {
             env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
+            log_actual_path_cache: String::new(),
+            log_stats_cache: (0, 0, script::RuntimeStats::default()),
             strata_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_probe_at: None,
+            strata_probe_fails: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             llama_stats_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llama_stats_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             llama_stats_at: None,
@@ -567,21 +573,28 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let s = SystemStatus::probe();
-            if let Ok(mut g) = cell.lock() {
-                *g = s;
-            }
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = s;
             dirty.store(true, Ordering::SeqCst);
             ctx.request_repaint();
         });
     }
 
+    fn strata_probe_cooldown(&self) -> std::time::Duration {
+        match self.strata_probe_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => std::time::Duration::from_millis(2500),
+            1 => std::time::Duration::from_secs(5),
+            _ => std::time::Duration::from_secs(15),
+        }
+    }
+
     /// strata 的指标（预填/解码/上下文/槽位）要从 `strata monitor --once --json` 拉，
-    /// 一次 1~3 秒，必须放后台并带 2.5 秒冷却，避免失败秒退时触发无限线程与重绘风暴。
+    /// 一次 1~3 秒，必须放后台并带指数退避冷却（2.5s → 5s → 15s），避免失败时高频起子进程。
     fn spawn_strata_probe(&mut self, ctx: &egui::Context, s: &script::ModelScript) {
         use std::sync::atomic::Ordering;
         let skey = script::script_key(s);
+        let cd = self.strata_probe_cooldown();
         let fresh = self.strata_probe_at.as_ref().is_some_and(|(k, t)| {
-            k == &skey && t.elapsed() < std::time::Duration::from_millis(2500)
+            k == &skey && t.elapsed() < cd
         });
         if fresh {
             return;
@@ -589,22 +602,29 @@ impl App {
         if self.strata_probe_busy.swap(true, Ordering::SeqCst) {
             return;
         }
+        if self.strata_probe_at.as_ref().is_some_and(|(k, _)| k != &skey) {
+            self.strata_probe_fails.store(0, Ordering::Relaxed);
+        }
         self.strata_probe_at = Some((skey.clone(), std::time::Instant::now()));
         let cell = self.strata_cache.clone();
         let busy = self.strata_probe_busy.clone();
+        let fails = self.strata_probe_fails.clone();
         let ctx = ctx.clone();
         let s = s.clone();
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let snap = script::strata_snapshot(&s);
-            if let Ok(mut g) = cell.lock() {
-                *g = snap.map(|v| (skey, v));
+            if snap.is_some() {
+                fails.store(0, Ordering::Relaxed);
+            } else {
+                let _ = fails.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(1).min(4)));
             }
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = snap.map(|v| (skey, v));
             ctx.request_repaint();
         });
     }
 
-    /// 模型库直启 Strata 模型的实时监控探活（复用 strata_cache，2.5 秒冷却）。
+    /// 模型库直启 Strata 模型的实时监控探活（复用 strata_cache，带指数退避冷却）。
     pub(crate) fn spawn_strata_model_probe(
         &mut self,
         ctx: &egui::Context,
@@ -613,8 +633,9 @@ impl App {
     ) {
         use std::sync::atomic::Ordering;
         let mkey = format!("m:{}", m.name);
+        let cd = self.strata_probe_cooldown();
         let fresh = self.strata_probe_at.as_ref().is_some_and(|(k, t)| {
-            k == &mkey && t.elapsed() < std::time::Duration::from_millis(2500)
+            k == &mkey && t.elapsed() < cd
         });
         if fresh {
             return;
@@ -622,18 +643,25 @@ impl App {
         if self.strata_probe_busy.swap(true, Ordering::SeqCst) {
             return;
         }
+        if self.strata_probe_at.as_ref().is_some_and(|(k, _)| k != &mkey) {
+            self.strata_probe_fails.store(0, Ordering::Relaxed);
+        }
         self.strata_probe_at = Some((mkey.clone(), std::time::Instant::now()));
         let cell = self.strata_cache.clone();
         let busy = self.strata_probe_busy.clone();
+        let fails = self.strata_probe_fails.clone();
         let ctx = ctx.clone();
         let port_owned = port.trim().to_string();
         let preset = script::strata_model_preset(m);
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let snap = script::strata_snapshot_by_preset(&port_owned, &mkey, &preset);
-            if let Ok(mut g) = cell.lock() {
-                *g = snap.map(|v| (mkey, v));
+            if snap.is_some() {
+                fails.store(0, Ordering::Relaxed);
+            } else {
+                let _ = fails.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_add(1).min(4)));
             }
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = snap.map(|v| (mkey, v));
             ctx.request_repaint();
         });
     }
@@ -826,35 +854,46 @@ impl App {
     }
 
     /// 获取当前 llama 条目的运行时指标（预填速度 / 解码速度 / 草稿接受率 / KV 缓存）。
-    /// 先解析日志（支持原始 llama.cpp 与 `--wrap` 中文格式），运行中再用 `/metrics` + `/props` 补齐缺失项。
+    /// 按日志长度与快速哈希缓存解析结果，仅在日志变化时重算，运行中再用 `/metrics` + `/props` 补齐缺失项。
     pub(crate) fn llama_runtime_stats(
         &mut self,
         ctx: &egui::Context,
         port: &str,
         running: bool,
     ) -> script::RuntimeStats {
-        let mut stats = script::extract_stats(&self.log_cache);
+        let len = self.log_cache.len();
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &b in self.log_cache.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        if self.log_stats_cache.0 != len || self.log_stats_cache.1 != hash {
+            self.log_stats_cache = (len, hash, script::extract_stats(&self.log_cache));
+        }
+        let mut stats = self.log_stats_cache.2.clone();
         if running && !port.trim().is_empty() {
             self.spawn_llama_stats_probe(ctx, port);
-            if let Ok(g) = self.llama_stats_cache.lock() {
-                if let Some((cached_port, live)) = g.as_ref() {
-                    if cached_port == port.trim() {
-                        stats.merge_fallback(live);
-                    }
+            let g = self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_port, live)) = g.as_ref() {
+                if cached_port == port.trim() {
+                    stats.merge_fallback(live);
                 }
             }
         }
         stats
     }
 
-    /// 立即刷新当前选中条目的日志尾部缓存（切换条目或定时刷新共用）。
+    /// 立即刷新当前选中条目的日志尾部与实际路径缓存（切换条目或定时刷新共用）。
     pub(crate) fn refresh_selected_log(&mut self) {
         if let Some(s) = self.selected_script() {
             self.log_cache = script::read_log_tail(&s, 200);
+            self.log_actual_path_cache = s.log_actual_path().display().to_string();
         } else if let Some(m) = self.selected_model() {
             self.log_cache = script::read_model_log_tail(&m, 200);
+            self.log_actual_path_cache = script::model_log_path_display(&m);
         } else {
             self.log_cache.clear();
+            self.log_actual_path_cache.clear();
         }
     }
 
@@ -913,52 +952,40 @@ impl App {
 
     fn refresh(&mut self) {
         self.scripts = script::scan_scripts();
-        // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 clone
-        let procs = self.procs.lock().map(|g| g.clone()).unwrap_or_default();
-        // 局域网共享：只看"这个条目自己启动时用的端口"，
-        // 不能拿共享端口去套同组的所有条目，否则没启动的也显示成运行中
-        // 应用重启后内存里的覆盖记录没了，但服务可能还在共享端口上跑着：
-        // 这种情况下按共享端口兜底认领一次（每轮每个共享端口只认领第一个条目，
-        // 避免同组里没启动的条目也显示成运行中）
+        // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 clone（不吞锁中毒）
+        let procs = self.procs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let launching = self.launching.clone();
         for s in self.scripts.iter_mut() {
-            if let Some(lp) = script::port_override_for(&script::script_key(s)) {
+            let skey = script::script_key(s);
+            if let Some(lp) = script::port_override_for(&skey) {
                 if script::port_listening(&lp) {
                     s.port = lp;
                 } else if script::port_listening(&s.port) {
-                    // 原端口在监听说明没走共享端口，清掉过期的覆盖记录。
-                    // 注意不能写成 !port_listening(&s.port)：启动中共享端口还没起来时
-                    // 两个端口都不在监听，那样会把刚设的覆盖值误删。
-                    script::clear_port_override(&script::script_key(s));
+                    script::clear_port_override(&skey);
                 }
             }
             let (running, loading) = script::run_state(s, &procs, &launching);
             s.running = running;
             s.loading = loading;
         }
-        // 同端口只让一个脚本算「运行中」或「加载中」（共享同一张 taken 集合，避免一个在跑另一个仍标黄圈）
+        // 同端口只让一个脚本算「运行中」或「加载中」：预计算排序键，避免比较器内反复查 PID 与克隆字符串
         {
             let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut idx: Vec<usize> = (0..self.scripts.len()).collect();
-            idx.sort_by_key(|&i| {
-                let k = script::script_key(&self.scripts[i]);
-                // 最近一次点过「启动」的脚本绝对优先：同端口多脚本时不能让编号小的抢
-                let is_last = self
-                    .last_launch
-                    .as_ref()
-                    .is_some_and(|(kk, _)| kk == &k);
-                let primary = launching.contains(&k)
-                    || script::launch_pid_alive(&k)
-                    || script::port_override_for(&k).as_deref()
-                        == Some(self.scripts[i].port.as_str());
-                (
-                    !is_last,
-                    !primary,
-                    self.scripts[i].model_files.is_empty(),
-                    self.scripts[i].num.clone(),
-                )
-            });
-            for &i in &idx {
+            let mut keyed: Vec<(usize, (bool, bool, bool, String))> = self
+                .scripts
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let k = script::script_key(s);
+                    let is_last = self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &k);
+                    let primary = launching.contains(&k)
+                        || script::launch_pid_alive(&k)
+                        || script::port_override_for(&k).as_deref() == Some(s.port.as_str());
+                    (i, (!is_last, !primary, s.model_files.is_empty(), s.num.clone()))
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.1.cmp(&b.1));
+            for &(i, _) in &keyed {
                 if !self.scripts[i].running {
                     continue;
                 }
@@ -970,7 +997,7 @@ impl App {
                     taken.insert(port.to_string());
                 }
             }
-            for &i in &idx {
+            for &(i, _) in &keyed {
                 if !self.scripts[i].loading {
                     continue;
                 }
@@ -980,15 +1007,15 @@ impl App {
                 }
             }
         }
-        // 运行中 → 已停止：把顶部那条「已启动」的绿字换掉。否则进程早就掉了，
-        // 界面还挂着一句「已启动 02 号…」，就是「显示已启动、实际没起来」的元凶之一。
-        // 能读到报错日志就把原因带出来，读不到就只说已停止。
+        // 运行中 → 已停止：把顶部那条「已启动」的绿字换掉
         {
             let mut stopped: Option<(String, String)> = None;
+            let mut running_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
             for s in &self.scripts {
                 let key = script::script_key(s);
                 if s.running {
-                    self.was_running.insert(key);
+                    self.was_running.insert(key.clone());
+                    running_keys.insert(key);
                 } else if self.was_running.remove(&key) && stopped.is_none() {
                     stopped = Some((key, s.num.clone()));
                 }
@@ -1004,25 +1031,20 @@ impl App {
                     None => self.set_msg(crate::tf!("{} 号已停止", num), false),
                 }
             }
+            // O(n) 清理已跑起来的 launching 记录
+            self.launching.retain(|k| !running_keys.contains(k));
         }
-        // 已经跑起来的条目不再需要「启动者」记录
-        self.launching
-            .retain(|k| !self.scripts.iter().any(|s| &script::script_key(s) == k && s.running));
-        // GPU 状态由后台线程写入（nvidia-smi 不能在主线程跑）
-        if let Ok(g) = self.status_cache.lock() {
-            self.status = g.clone();
-        }
+        // GPU 状态由后台线程写入（不吞锁中毒）
+        self.status = self.status_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // 更新日志缓存
         self.refresh_selected_log();
     }
 
     /// 在后台线程刷新进程列表。
-    /// Windows 上 `Get-CimInstance Win32_Process` 冷启动约 0.4 秒，放在 UI 线程里每 3 秒卡一次；
-    /// 改成后台 spawn，完成后写缓存并 request_repaint 让界面取到新值。
     fn spawn_proc_probe(&self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
         if self.procs_busy.swap(true, Ordering::SeqCst) {
-            return; // 上一轮还没跑完
+            return;
         }
         let cell = self.procs.clone();
         let busy = self.procs_busy.clone();
@@ -1031,9 +1053,7 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let procs = system::all_processes();
-            if let Ok(mut g) = cell.lock() {
-                *g = procs;
-            }
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = procs;
             dirty.store(true, Ordering::SeqCst);
             ctx.request_repaint();
         });
@@ -1397,13 +1417,26 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // 关窗口时只收掉由本启动器拉起的脚本与模型进程树，绝不按镜像名全局 taskkill 误杀外部进程。
-        for s in &self.scripts {
-            if s.running || s.loading {
-                let _ = script::stop_script(s);
-            }
+        // 关窗口时只收掉由本启动器拉起的脚本与模型进程树，并施加 ~2 秒总预算避免退出卡死。
+        let active: Vec<ModelScript> = self
+            .scripts
+            .iter()
+            .filter(|s| s.running || s.loading)
+            .cloned()
+            .collect();
+        if !active.is_empty() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for s in &active {
+                    let _ = script::stop_script(s);
+                }
+                script::kill_all_owned_pids();
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        } else {
+            script::kill_all_owned_pids();
         }
-        script::kill_all_owned_pids();
         script::flush_usage();
     }
 }

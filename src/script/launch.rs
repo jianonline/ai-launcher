@@ -71,12 +71,12 @@ fn make_port_override_script(
             crlf.push_str(line);
             crlf.push_str("\r\n");
         }
-        std::fs::write(&work, crlf)?;
+        crate::config::atomic_write(&work, crlf.as_bytes())?;
     }
     #[cfg(not(target_os = "windows"))]
     {
         // 反过来：Linux 的 bash 见到 CRLF 会报 bad interpreter，必须原样（LF）写。
-        std::fs::write(&work, &rewritten)?;
+        crate::config::atomic_write(&work, rewritten.as_bytes())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1101,7 +1101,11 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
             } else {
                 cmd.env("AI_STOP_SN", &script_name);
             }
-            let _ = cmd.output();
+            let _ = crate::system::run_cmd_timeout(
+                cmd,
+                std::time::Duration::from_secs(10),
+                false,
+            );
         }
         // 停止成功后清掉「上次跑在哪个端口」和「pid 记录」：留着它们，下次启动前
         // 若端口被别的东西占着，会误判成「我们起的」，状态又变成假的运行中。

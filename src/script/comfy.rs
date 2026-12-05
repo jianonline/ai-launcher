@@ -75,7 +75,7 @@ pub fn ensure_comfy_script(
         format!("{}-出图-ComfyUI.sh", num)
     };
     let path = dir.join(file);
-    std::fs::write(&path, render_comfy_script(root, &num))?;
+    crate::config::atomic_write(&path, render_comfy_script(root, &num).as_bytes())?;
     #[cfg(not(target_os = "windows"))]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -627,7 +627,7 @@ pub fn make_workflow_script(
         out.push_str(line);
         out.push_str(eol);
     }
-    std::fs::write(&path, out)?;
+    crate::config::atomic_write(&path, out.as_bytes())?;
     #[cfg(unix)]
     if !is_bat {
         use std::os::unix::fs::PermissionsExt;

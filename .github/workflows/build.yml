@@ -30,6 +30,9 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Clippy (informational)
+        run: cargo clippy --locked --all-targets || true
+
       - name: Build
         run: cargo build --release
 
@@ -38,6 +41,19 @@ jobs:
         with:
           name: ai-launcher-linux
           path: target/release/ai-launcher
+
+  test-windows-msvc:
+    name: Test Windows (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test (Windows MSVC)
+        run: cargo test --locked
 
   build-windows:
     name: Build Windows (x86_64)

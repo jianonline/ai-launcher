@@ -5,6 +5,43 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.0.93] - 2026-12-04
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `--wrap` 模式孙进程继承管道导致的退出自锁**：`src/wrap.rs` 在子进程退出后、调用 `handles.join()` 之前主动调用 `TerminateJobObject` 并释放 `JobGuard`，彻底避免孙进程持有 stdout/stderr 管道句柄时永久挂起。
+- **修复引擎更新任务的互斥竞态与崩溃锁死**：`src/engine.rs` 新增进程内 `ENGINE_JOB_STARTING` 原子锁拦截双击并发，并在 `read_job_checked()` 中增加 180 秒 `mtime` 超时判活，防止 PowerShell 异常退出后 `running: true` 永久锁死更新按钮。
+- **全部用户脚本写盘改用原子写入**：`src/script/mod.rs`、`src/script/launch.rs` 与 `src/script/comfy.rs` 中改写 `.bat`/`.sh` 的裸 `fs::write` 统一切换为 `config::atomic_write`，避免崩溃或断电截断脚本。
+- **为 `llama-bench` 与 Windows `stop_script` 补齐超时保护**：`src/script/tune.rs` 的 `bench_optimize` / `auto_tune_model` 改用 90 秒 `run_cmd_timeout`，`src/script/launch.rs` 的 Windows PowerShell 停止命令改用 10 秒超时；`App::drop` 退出清理限定 2 秒总预算，防止关窗卡死。
+- **修复锁中毒静默丢数据与大小写冲突**：`src/main.rs` 关键共享状态改用 `unwrap_or_else(|e| e.into_inner())`；`src/model_store.rs` 的增删改名改按忽略 ASCII 大小写去重，避免 Windows/macOS 大小写不敏感路径冲突。
+
+#### 改进 (Changed)
+- **显著降低渲染与空闲轮询开销**：
+  - `src/script/mod.rs`：`scan_scripts()` 按 `(path, mtime, size)` 缓存未变动脚本元数据；`llama_current_pointer()` 增加 5 秒 TTL 缓存消除每帧读盘。
+  - `src/system.rs`：Windows `all_processes()` 通过 WQL `-Filter` 仅拉取模型/脚本相关进程（大幅缩小 PowerShell 进程快照体积）；`probe_windows_gpu()` 超时缩至 2 秒并增加 60 秒无卡负缓存；缓存 `find_strata_bin()` 与 `system_dark()` 并移除死代码 `reg_value_line`。
+  - `src/ui/panels.rs` 与 `src/main.rs`：完全空闲时后台探测周期自动由 3 秒放宽至 10 秒；`Strata` 监控探活失败时按 `2.5s → 5s → 15s` 指数退避；按 `(len, hash)` 缓存日志解析 `RuntimeStats`、缓存 `log_actual_path` 消除日志页每帧 `read_dir` 和 `log_cache.clone()`；`refresh()` 预计算排序键并用 `HashSet` 将 `launching.retain` 降至 O(n)。
+  - `src/script/tune.rs`：将 `replace_flag_non_comment` 中的 `Regex::new` 移出每行循环、`insert_after_launch` 正则与 `physical_cores()` 改用 `OnceLock` 缓存。
+- **增强 CI 测试覆盖**：`.github/workflows/build.yml` 新增 `windows-latest` 上的 Windows MSVC `cargo test --locked` 任务，并在 Linux 构建中增加 `cargo clippy` 检查。
+
+### English
+
+#### Fixed
+- **Fixed `--wrap` exit deadlock when grandchildren inherit stdout/stderr pipes**: `src/wrap.rs` now calls `TerminateJobObject` and drops `JobGuard` immediately after child exit before joining reader threads.
+- **Fixed engine updater race & stale-lock hang**: Added an in-process `ENGINE_JOB_STARTING` atomic guard and a 180s `mtime` staleness check in `src/engine.rs` so crashed PowerShell jobs never leave update buttons permanently locked.
+- **Switched script writes to atomic writes**: Replaced raw `fs::write` calls on user/temp scripts in `src/script/mod.rs`, `src/script/launch.rs`, and `src/script/comfy.rs` with `config::atomic_write`.
+- **Added timeouts to `llama-bench`, Windows `stop_script`, and `App::drop`**: Routed `llama-bench` (90s) and Windows PowerShell stop (10s) through `run_cmd_timeout`, and bounded `App::drop` cleanup to a 2s budget.
+- **Hardened mutex recovery & case-insensitive model dedup**: Replaced silent `if let Ok` lock drops in critical `main.rs` paths with `unwrap_or_else(|e| e.into_inner())`, and made `ModelStore` deduplication ASCII case-insensitive.
+
+#### Changed
+- **Reduced per-frame and idle overhead**:
+  - Cached unchanged script metadata by `(path, mtime, size)` in `scan_scripts()` and added a 5s TTL cache to `llama_current_pointer()`.
+  - Filtered Windows `Get-CimInstance Win32_Process` via WQL `-Filter` to relevant processes only, lowered `nvidia-smi` timeout to 2s with a 60s negative cache, cached `find_strata_bin()` and `system_dark()`, and removed dead `reg_value_line`.
+  - Relaxed idle background polling from 3s to 10s, added exponential backoff (`2.5s -> 5s -> 15s`) to Strata monitor probes, cached parsed `RuntimeStats` and `log_actual_path`, removed per-frame `log_cache.clone()`, precomputed sort keys in `refresh()`, hoisted `Regex::new` out of loops in `script/tune.rs`, and cached `physical_cores()`.
+- **Expanded CI**: Added a `windows-latest` MSVC `cargo test --locked` job and informational `cargo clippy` check to `.github/workflows/build.yml`.
+
+---
+
 ## [v1.0.92] - 2026-12-04
 
 ### 简体中文
