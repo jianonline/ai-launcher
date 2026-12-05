@@ -1,5 +1,6 @@
 # 编译产物
 /target/
+/dist/
 
 # 编译好的二进制
 /ai-launcher
