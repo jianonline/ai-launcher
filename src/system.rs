@@ -557,6 +557,10 @@ mod native_proc_probe {
             return;
         }
         let cmdline = query.cmdline_of(entry.th32ProcessID);
+        // 命令行里可能带换行（如 pwsh -Command 的多行脚本、python -c 的多行代码）：
+        // 行协议一行一进程，必须先把 \r/\n 压成空格，否则本行在首个换行处被截断
+        // （指纹匹配丢内容），余下行还会以碎片形式污染下游 splitn(3,'|') 解析。
+        let cmdline = cmdline.replace(['\r', '\n'], " ");
         if name_matches(&name.to_ascii_lowercase()) || cmd_matches(&cmdline.to_ascii_lowercase()) {
             out.push_str(&entry.th32ProcessID.to_string());
             out.push('|');

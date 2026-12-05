@@ -5,6 +5,26 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.1.0] - 2026-12-05
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **原生进程枚举压平多行命令行**：`src/system.rs` 的 `collect_process` 不再把含换行的命令行原样写进 `pid|name|cmdline` 行协议。多行命令行（如 `pwsh -Command` 多行脚本、`python -c` 多行代码）会在首个换行处被截断——`.gguf` / `--wrap` 指纹写在换行后就匹配不上（进程明明在跑却显示「未运行」），余下行还会以碎片形式污染下游 `process.rs` 的 `splitn(3,'|')` 解析。现在拼行前先把 `\r`/`\n` 压成空格，且在指纹匹配之前压，匹配反而更准；同时修复 `snapshot_machinery_works` 在宿主存在此类进程时的随机失败。
+
+#### 测试 (Testing)
+- `cargo test --locked` 64 passed / 0 failed；`cargo clippy --all-targets` 0 warnings。
+
+### English
+
+#### Fixed
+- **Flatten multi-line command lines in native process enumeration**: `collect_process` in `src/system.rs` no longer writes a command line containing newlines verbatim into the `pid|name|cmdline` line protocol. A multi-line command line (e.g. `pwsh -Command` multi-line scripts, `python -c` multi-line code) truncated the record at the first newline — `.gguf` / `--wrap` fingerprints after it went unmatched ("running but shown as not running"), and leftover fragments polluted downstream `splitn(3,'|')` parsing in `process.rs`. `\r`/`\n` are now flattened to spaces before building the line — and before fingerprint matching, which makes matching more accurate. Also fixes the random failure of `snapshot_machinery_works` when such a process exists on the host.
+
+#### Testing
+- `cargo test --locked` 64 passed / 0 failed; `cargo clippy --all-targets` 0 warnings.
+
+---
+
 ## [v1.0.96] - 2026-12-05
 
 ### 简体中文
