@@ -232,6 +232,8 @@ struct App {
     /// Strata 启动参数：当前脚本的编辑状态与对应脚本 key
     strata_params: Option<script::StrataTuneParams>,
     strata_params_num: Option<String>,
+    /// Strata 启动参数：当前脚本若为导入的 server.py 包装器，参数存在 `--config` 指向的运行配置里
+    strata_cfg_path: Option<std::path::PathBuf>,
     /// Strata 调参页：模式 quick / thorough
     strata_mode: String,
     /// Strata 调参页：目标 speed / room / room:2048
@@ -490,6 +492,7 @@ impl App {
             strata_tune_done: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_params: None,
             strata_params_num: None,
+            strata_cfg_path: None,
             strata_mode: "quick".to_string(),
             strata_goal: "speed".to_string(),
             strata_use: "chat".to_string(),

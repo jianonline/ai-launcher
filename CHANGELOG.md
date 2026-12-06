@@ -5,6 +5,38 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.2.1] - 2026-12-06
+
+### 简体中文
+
+#### 新增 (Added)
+- **脚本分类**：详情页多了一排分类按钮（llama / strata / comfyui / sd），点一下写 `@kind` 并把脚本挪进对应子目录；运行中锁定。`@kind` 缺失时改为按内容特征（`--engine strata` 等，含逐参数加引号的写法）→ 所在子目录 → llama.cpp 兜底判定，导入的 Strata 脚本不会再被塞进 llama 组。
+- **导入的 Strata 脚本可改启动参数**：Strata 自己生成的 `run-*.bat` 是 `python serve\server.py --engine strata --config <run.json>` 包装器，参数不在脚本行里。启动参数页现在会读/写这个运行配置的 `user_args`（Strata 官方给手工修改留的覆盖层，启动时覆盖 `args`），上下文 / 并行槽 / KV / 草稿关闭 / `--turbo` / `--fast-kernels` / KV 预分配 / KV 卸载都能保存；该形态确实没有对应开关的项（`--drafting`、`--draft-vocab`、`--mtp`、`--split-engine` 等）会明确提示“不支持”，不再假装保存成功。
+
+#### 修复 (Fixed)
+- **逐参数加引号的端口写法**：`"--port" "8080"` 这种 Strata 生成的命令行以前解析不出端口，详情页回落到默认 8192——实际跑在 8080 上，状态永远不变绿，用户再点一次启动会拉起第二个实例抢 8080 直接失败（看起来就是“改完参数无法启动”）。端口解析、端口改写（含局域网共享副本）、进程端口匹配现在都认这种写法；改端口时同步运行配置的 `port`。
+- **`@vision` 不再塞给 `server.py`**：该形态的图片开关在运行配置里，server.py 不认 `--vision <值>`，硬塞会让它启动即退出；视觉一排按钮对这类脚本改为提示在 Strata 里改。`@api-key`（server.py 支持）仍会追加到启动行。
+- **参数保存不再静默失败**：既没有 `launch` 行也没有 `--config` 的脚本，保存时直接提示写不进去，而不是报“已保存”却什么都没变。
+
+#### 测试 (Testing)
+- 新增 `test_parse_port_quoted_strata_bat`、`test_update_port_quoted_strata_bat`、`test_rewrite_port_text_quoted_strata_bat`、`test_inject_extra_args_server_py`、`test_strata_run_config_params_roundtrip`；`cargo test` 73 passed / 0 failed，`cargo clippy --all-targets -- -D warnings` 0 warnings。
+
+### English
+
+#### Added
+- **Script categories**: a row of category buttons (llama / strata / comfyui / sd) in the detail panel writes `@kind` and moves the file into that sub-folder; locked while running. When `@kind` is missing, kind detection now falls back to content hints (including `"--engine" "strata"` with every argument quoted), then the sub-folder, then llama.cpp — imported Strata scripts no longer land in the llama group.
+- **Launch params for imported Strata scripts**: Strata's own `run-*.bat` is a `python serve\server.py --engine strata --config <run.json>` wrapper, so its params live in the run config, not on the script line. The params tab now reads/writes that config's `user_args` (Strata's official hand-edit overlay, applied over `args` at start): context, parallel slots, KV, draft off, `--turbo`, `--fast-kernels`, KV prealloc and KV offload. Items this script form genuinely cannot express (`--drafting`, `--draft-vocab`, `--mtp`, `--split-engine`, …) are reported as unsupported instead of silently “saved”.
+
+#### Fixed
+- **Per-argument quoted port**: `"--port" "8080"`, as Strata generates it, used to be unparseable, so the detail page fell back to the default 8192 while the server actually listened on 8080 — the entry never turned green, and clicking start again spawned a second instance that failed on 8080 (the reported “cannot start after changing params”). Port parsing, port rewriting (LAN-share copies) and process port matching now all accept that form; changing the port also syncs the run config's `port`.
+- **No `--vision` for `server.py`**: the picture reader of that form is configured in the run config and `server.py` rejects `--vision <value>`, which made it exit immediately; the vision row now shows a hint for such scripts. `@api-key` (supported by `server.py`) is still appended to the launch line.
+- **Param saves no longer fail silently**: scripts with neither a `launch` line nor a `--config` now report that params cannot be written instead of claiming success.
+
+#### Testing
+- New tests for quoted-port parsing/updating, port rewriting, `server.py` extra-arg injection and the run-config round trip; `cargo test` 73 passed / 0 failed, `cargo clippy --all-targets -- -D warnings` 0 warnings.
+
+---
+
 ## [v1.1.1] - 2026-12-06
 
 ### 简体中文

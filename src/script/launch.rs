@@ -17,7 +17,7 @@ pub struct LaunchPaths {
 
 /// 把脚本里的端口写法替换成新端口。
 /// 脚本自己 `set "PORT=8080"` 是硬编码的，环境变量盖不住，只能改文本。
-fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
+pub(crate) fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
     let old = old.trim();
     let new = new.trim();
     if old.is_empty() || old == new {
@@ -25,9 +25,13 @@ fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
     }
     let old_esc = regex::escape(old);
     // 使用词边界与非数字后缀校验，防止例如 80 误改 8080 或 MY_PORT=8080
+    // --port 也认 `"--port" "8080"` 这种逐参数加引号的写法（Strata 导入脚本）。
     let pats = [
         format!(r#"(?P<pfx>(?:^|[^A-Za-z0-9_])PORT=\"?){}(?P<sfx>\"?(?:[^0-9]|$))"#, old_esc),
-        format!(r#"(?P<pfx>(?:^|\s)--port(?:\s+|=)\"?){}(?P<sfx>\"?(?:[^0-9]|$))"#, old_esc),
+        format!(
+            r#"(?P<pfx>(?:^|[\s"'])--port(?:["']?\s*=\s*|["']?\s+["']?)){}(?P<sfx>["']?(?:[^0-9]|$))"#,
+            old_esc
+        ),
         format!(r#"(?P<pfx>(?:^|\s)-p\s+\"?){}(?P<sfx>\"?(?:[^0-9]|$))"#, old_esc),
         format!(r#"(?P<pfx>@port\s+){}(?P<sfx>[^0-9]|$)"#, old_esc),
     ];
@@ -197,17 +201,25 @@ pub fn start_script(
     // Strata 的视觉开关：@vision 非空且不是 auto 时追加 --vision <值>（off/on/gpu/cpu）。
     // 默认（不配置）交给 strata 自己判断：模型能读图、引擎有 picture reader 就自动开。
     if s.kind == ScriptKind::Strata {
-        if let Some(v) = read_meta(&s.path, "@vision") {
-            let v = v.trim().to_string();
-            if matches!(v.as_str(), "on" | "off" | "gpu" | "cpu") {
-                if !extra_args.trim().is_empty() {
-                    extra_args.push(' ');
+        // 导入的 Strata 脚本是 `serve\server.py --engine strata --config <run.json>` 包装器：
+        // 它的图片开关在运行配置里，server.py 不认 `--vision <值>`，硬塞会让它启动即退。
+        let content = s.read_content();
+        let script_dir = s.path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let config_based = strata_run_config_path(&content, script_dir).is_some();
+        if !config_based {
+            if let Some(v) = read_meta(&s.path, "@vision") {
+                let v = v.trim().to_string();
+                if matches!(v.as_str(), "on" | "off" | "gpu" | "cpu") {
+                    if !extra_args.trim().is_empty() {
+                        extra_args.push(' ');
+                    }
+                    extra_args.push_str("--vision ");
+                    extra_args.push_str(&v);
                 }
-                extra_args.push_str("--vision ");
-                extra_args.push_str(&v);
             }
         }
         // 固定 API Key：@api_key 非空且合法时追加 --api-key <值>，否则让 strata 随机生成。
+        // （server.py 也支持 --api-key，两种脚本形态都能用）
         if let Some(k) = read_meta(&s.path, "@api_key") {
             let k = k.trim().to_string();
             if !k.is_empty() && valid_api_key(&k) {

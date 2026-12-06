@@ -232,6 +232,27 @@ static EN: &[(&str, &str)] = &[
     ("已启动模型 {}（端口 {}，加载中）", "Started model {} (port {}, loading)"),
     ("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", "Filled best params ngl={} fa={}; click \"Save & apply\""),
     ("已复制 {}", "Copied {}"),
+    ("分类", "Category"),
+    (
+        "点击把脚本归到该分类（写 @kind 并移动文件）",
+        "Click to file this script under the category (writes @kind and moves the file)",
+    ),
+    ("运行中不能改分类", "Cannot change category while running"),
+    ("已把「{}」归到 {}", "Filed {} under {}"),
+    ("改分类失败：{}", "Failed to change category: {}"),
+    (
+        "已保存 {} 号启动参数到 {}，下次启动生效{}",
+        "Saved launch params for No. {} to {}, applies on next start{}",
+    ),
+    (
+        "；该脚本形态不支持：{}",
+        "; not supported by this script form: {}",
+    ),
+    (
+        "这个脚本里没有可写回的 launch 行，也没有 --config 运行配置，参数存不了",
+        "This script has no launch line and no --config run config, so params cannot be saved",
+    ),
+    ("参数没有变化，无需保存", "No changes to save"),
     ("已导入 {}（{}）", "Imported {} ({})"),
     ("已打开 {}", "Opened {}"),
     ("已改名为 {}", "Renamed to {}"),
@@ -485,6 +506,14 @@ static EN: &[(&str, &str)] = &[
     ("含 llama-server 的目录", "Directory containing llama-server"),
     ("含 sd-server 的目录", "Directory containing sd-server"),
     ("启动参数（保存后写回脚本，下次启动生效）", "Launch params (saved back to script, applies on next start)"),
+    (
+        "启动参数（保存后写回 Strata 运行配置，下次启动生效）",
+        "Launch params (saved back to the Strata run config, applies on next start)",
+    ),
+    (
+        "导入脚本的看图开关在 Strata 运行配置里，本页不改",
+        "Picture reader of an imported script lives in the Strata run config; not changed here",
+    ),
     ("启动后立刻退出（退出码 {}），脚本没跑起来", "Exited immediately after launch (exit code {})"),
     ("启动时自动清理超过该天数的日志；0 表示不清理", "Auto-delete logs older than this on startup; 0 = keep forever"),
     ("固定 key：填了就用它启动，留空则随机", "Fixed key: used when set; empty = random"),

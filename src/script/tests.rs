@@ -1015,3 +1015,294 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
     }
 
 }
+
+// ============ 脚本类别识别（无 @kind 时的启发式兜底）============
+
+#[test]
+fn test_detect_kind_from_content() {
+    // Strata 官方 run bat 的真实形态：参数逐个加引号
+    let strata_bat = concat!(
+        "@echo off\r\n",
+        "title Strata inkling-2-mini\r\n",
+        "cd /d \"C:\\Users\\HERMIT\\AppData\\Local\\Strata\\components\\control\\0.1.74.4\"\r\n",
+        "\"C:\\py\\python.exe\" \"C:\\app\\serve\\server.py\" \"--engine\" \"strata\" \"--config\" \"inkling.json\" \"--port\" \"8080\" \"--open\"\r\n",
+    );
+    assert_eq!(
+        detect_kind_from_content(strata_bat),
+        Some(ScriptKind::Strata),
+        "带引号分开写的 --engine strata 也要认出来"
+    );
+    // 环境变量特征
+    assert_eq!(
+        detect_kind_from_content("set STRATA_INK_KV_PREALLOC=1\r\nfoo.exe"),
+        Some(ScriptKind::Strata)
+    );
+    // llama.cpp
+    assert_eq!(
+        detect_kind_from_content("llama-server.exe -m model.gguf -c 8192"),
+        Some(ScriptKind::Llama)
+    );
+    // ComfyUI
+    assert_eq!(
+        detect_kind_from_content("python main.py --port 8292 rem ComfyUI"),
+        Some(ScriptKind::Sd)
+    );
+    // diffusers
+    assert_eq!(
+        detect_kind_from_content("python -m diffusers.scripts"),
+        Some(ScriptKind::Diffusers)
+    );
+    // 无特征：返回 None，让调用方按目录/默认值兜底
+    assert_eq!(detect_kind_from_content("@echo off\r\necho hello"), None);
+    assert_eq!(detect_kind_from_content(""), None);
+}
+
+#[test]
+fn test_detect_kind_from_path() {
+    use std::path::Path;
+    assert_eq!(
+        detect_kind_from_path(Path::new(
+            r"C:\Users\HERMIT\AppData\Local\Strata\install\run-inkling.bat"
+        )),
+        Some(ScriptKind::Strata)
+    );
+    assert_eq!(
+        detect_kind_from_path(Path::new(r"D:\ComfyUI_windows_portable\x.bat")),
+        Some(ScriptKind::Sd)
+    );
+    assert_eq!(
+        detect_kind_from_path(Path::new(r"D:\models\x.bat")),
+        None,
+        "无特征的路径不能乱猜"
+    );
+}
+
+#[test]
+fn test_detect_kind_from_dir() {
+    use std::path::Path;
+    let root = Path::new("/data/scripts");
+    assert_eq!(
+        detect_kind_from_dir(root, Path::new("/data/scripts/strata/01-a.bat")),
+        Some(ScriptKind::Strata)
+    );
+    assert_eq!(
+        detect_kind_from_dir(root, Path::new("/data/scripts/llama/02-b.bat")),
+        Some(ScriptKind::Llama)
+    );
+    assert_eq!(
+        detect_kind_from_dir(root, Path::new("/data/scripts/comfyui/03-c.bat")),
+        Some(ScriptKind::Sd)
+    );
+    // kind_dir(Diffusers) = "sd"，所以 sd/ 子目录归 Diffusers（comfyui/ 才是 Sd）
+    assert_eq!(
+        detect_kind_from_dir(root, Path::new("/data/scripts/sd/04-d.bat")),
+        Some(ScriptKind::Diffusers)
+    );
+    // 根目录平铺：无目录信号
+    assert_eq!(
+        detect_kind_from_dir(root, Path::new("/data/scripts/05-e.bat")),
+        None
+    );
+}
+
+#[test]
+fn test_move_script_kind_in() {
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!(
+        "ai-launcher-move-kind-{}-{}",
+        std::process::id(),
+        tag
+    ));
+    let _ = std::fs::remove_dir_all(&td);
+    let llama_dir = td.join("llama");
+    std::fs::create_dir_all(&llama_dir).unwrap();
+    let src = llama_dir.join("05-run-x.bat");
+    std::fs::write(&src, "@echo off\r\nrem @kind llama\r\nfoo.exe\r\n").unwrap();
+
+    // 挪进 strata 并写 @kind
+    let dst = move_script_kind_in(&td, &src, ScriptKind::Strata).unwrap();
+    assert_eq!(dst.parent(), Some(td.join("strata").as_path()));
+    assert!(!src.exists(), "原文件应已移动");
+    let content = std::fs::read_to_string(&dst).unwrap();
+    assert!(
+        content.contains("rem @kind strata"),
+        "@kind 应写进脚本：{}",
+        content
+    );
+    assert!(content.contains("@echo off"), "原有内容不能动：{}", content);
+
+    // 同名冲突：自动改名避让（再造一个同名的 05-run-x.bat）
+    let src2 = llama_dir.join("05-run-x.bat");
+    std::fs::write(&src2, "@echo off\r\n").unwrap();
+    let dst2 = move_script_kind_in(&td, &src2, ScriptKind::Strata).unwrap();
+    assert!(dst2.exists());
+    assert_ne!(
+        dst2,
+        td.join("strata").join("05-run-x.bat"),
+        "同名目标要避让"
+    );
+
+    // scripts/ 树外的路径：只写元数据，不动文件
+    let outside_dir = std::env::temp_dir().join(format!("ai-launcher-outside-{}", tag));
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside = outside_dir.join("external.bat");
+    std::fs::write(&outside, "@echo off\r\n").unwrap();
+    let dst3 = move_script_kind_in(&td, &outside, ScriptKind::Llama).unwrap();
+    assert_eq!(dst3, outside, "树外脚本不该被移动");
+    assert!(outside.exists());
+    assert!(std::fs::read_to_string(&outside)
+        .unwrap()
+        .contains("@kind llama"));
+
+    let _ = std::fs::remove_dir_all(&td);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+}
+
+// ============ 导入的 Strata 脚本（server.py + --config 运行配置）============
+
+/// Strata 生成的 run-*.bat 把每个参数单独加引号：`"--port" "8080"`。
+/// 以前只认裸 token，解析不出端口 → 详情页显示默认 8192，状态永远不变绿。
+#[test]
+fn test_parse_port_quoted_strata_bat() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "title Strata x\r\n",
+        "\"C:\\py\\python.exe\" \"C:\\app\\serve\\server.py\" \"--engine\" \"strata\" ",
+        "\"--config\" \"x.json\" \"--port\" \"8080\" \"--open\"\r\n",
+    );
+    assert_eq!(parse_port(bat).as_deref(), Some("8080"));
+    assert_eq!(parse_port("foo --port=8292"), Some("8292".to_string()));
+    assert_eq!(parse_port("foo --port 8192"), Some("8192".to_string()));
+    // @port 元数据优先于命令行
+    assert_eq!(parse_port("rem @port 9999\nfoo.exe --port 8080"), Some("9999".to_string()));
+}
+
+#[test]
+fn test_update_port_quoted_strata_bat() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--port\" \"8080\" \"--open\"\r\n",
+    );
+    let out = update_port(bat, "9000");
+    assert!(out.contains("\"--port\" \"9000\""), "端口没改到：{out}");
+    assert!(out.contains("\"--open\""), "其余参数不能丢：{out}");
+    assert!(out.contains("\r\n"), "CRLF 不能被打断");
+    // 原写法 `--port 8080` 也照旧支持
+    assert!(update_port("foo --port 8080", "9000").contains("--port 9000"));
+}
+
+#[test]
+fn test_rewrite_port_text_quoted_strata_bat() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "\"py.exe\" \"serve\\server.py\" \"--port\" \"8080\" \"--open\"\r\n",
+    );
+    let out = super::launch::rewrite_port_text(bat, "8080", "8091");
+    assert!(out.contains("\"--port\" \"8091\""), "端口没改到：{out}");
+    assert!(!out.contains("8080"), "旧端口不能残留：{out}");
+}
+
+#[test]
+fn test_inject_extra_args_server_py() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "\"py.exe\" \"C:\\x\\serve\\server.py\" \"--engine\" \"strata\" \"--port\" \"8080\" \"--open\"\r\n",
+        "if errorlevel 1 pause\r\n",
+    );
+    let out = super::comfy::inject_extra_args(bat, "--api-key abc");
+    assert!(
+        out.contains("\"--open\" --api-key abc"),
+        "额外参数应追加在启动行末尾：{out}"
+    );
+    // 注释行不能动
+    assert!(out.contains("@echo off"));
+}
+
+#[test]
+fn test_strata_run_config_params_roundtrip() {
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!(
+        "ai-launcher-strata-cfg-{}-{}",
+        std::process::id(),
+        tag
+    ));
+    let _ = std::fs::remove_dir_all(&td);
+    if std::fs::create_dir_all(&td).is_err() {
+        return;
+    }
+    let cfg = td.join("run-x.json");
+    let cfg_json = r#"{
+  "args": ["--native", "m.gguf", "--max-context", "32768", "--draft", "off"],
+  "args_written": ["--native", "m.gguf", "--max-context", "32768", "--draft", "off"],
+  "port": 8080,
+  "parallel": 1
+}"#;
+    std::fs::write(&cfg, cfg_json).unwrap();
+    let bat = td.join("run-x.bat");
+    let bat_text = format!(
+        "@echo off\r\n\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--config\" \"{}\" \"--port\" \"8080\"\r\n",
+        cfg.display()
+    );
+    std::fs::write(&bat, &bat_text).unwrap();
+
+    // --config 路径解析（绝对路径原样返回）
+    let content = std::fs::read_to_string(&bat).unwrap();
+    assert_eq!(
+        strata_run_config_path(&content, &td),
+        Some(cfg.clone()),
+        "应从导入脚本里找到运行配置"
+    );
+
+    // 读：UI 字段来自配置的实际引擎参数
+    let loaded = load_strata_params_from_config(&cfg).expect("应能读运行配置");
+    assert_eq!(loaded.context, "32k");
+    assert_eq!(loaded.draft, "off");
+
+    // 写：上下文 / 并行写进 user_args，KV 没有对应 flag → 明确报告不支持
+    let mut set = loaded.clone();
+    set.context = "128k".to_string();
+    set.parallel = "8".to_string();
+    set.kv = "int8".to_string();
+    let ignored = save_strata_params_to_config(&cfg, &set).expect("应能写运行配置");
+    assert!(
+        ignored.iter().any(|s| s.contains("KV")),
+        "配置里没有 --kv/--kv-dtype 时不能瞎猜：{ignored:?}"
+    );
+
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v["args"][2], "--max-context", "引擎原始参数不能被改坏");
+    assert_eq!(v["args"][3], "32768");
+    let user = v["user_args"].as_array().expect("user_args 必须是数组");
+    let flat: Vec<&str> = user.iter().filter_map(|x| x.as_str()).collect();
+    assert!(flat.contains(&"--max-context"), "user_args：{flat:?}");
+    assert!(flat.contains(&"131072"), "32k→128k 要换成 token 数：{flat:?}");
+    assert!(flat.contains(&"--parallel"), "user_args：{flat:?}");
+
+    // 再读：新值生效
+    let loaded2 = load_strata_params_from_config(&cfg).unwrap();
+    assert_eq!(loaded2.context, "128k");
+    assert_eq!(loaded2.parallel, "8");
+
+    // 清空上下文 → 撤掉覆盖，回落到配置里的引擎参数
+    let mut clear = loaded2.clone();
+    clear.context = String::new();
+    clear.draft = String::new();
+    let _ = save_strata_params_to_config(&cfg, &clear).unwrap();
+    let loaded3 = load_strata_params_from_config(&cfg).unwrap();
+    assert_eq!(loaded3.context, "32k", "清空应回落到 args 里的值");
+
+    // 端口同步
+    set_strata_config_port(&cfg, "9000").unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v2["port"], serde_json::Value::from(9000u64));
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+

@@ -1,6 +1,7 @@
 //! llama.cpp / Strata 调参、基准测试与 GGUF 头解析自动调优。
 
 use super::*;
+use std::path::{Path, PathBuf};
 
 /// 调参参数（对齐最新 llama-server 常用参数与加速开关）。只针对 llama.cpp 组。
 #[derive(Clone, Default)]
@@ -119,7 +120,7 @@ impl TuneParams {
     }
 }
 
-fn is_script_comment(line: &str) -> bool {
+pub(crate) fn is_script_comment(line: &str) -> bool {
     let t = line.trim_start();
     let low = t.to_ascii_lowercase();
     t.starts_with('#')
@@ -611,6 +612,18 @@ fn insert_after_launch(content: &str, snippet: &str) -> String {
     out
 }
 
+/// 脚本里有没有 `strata launch` 启动行（`apply_strata_tune` 的插入锚点）。
+/// 导入的 `server.py` 包装器没有这一行，参数只能写运行配置。
+pub fn has_launch_line(content: &str) -> bool {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(^|\s)launch(\s|$)").expect("valid launch regex"));
+    content
+        .lines()
+        .any(|l| !is_script_comment(l) && re.is_match(l))
+}
+
 /// 把 Strata 调参写回脚本：跳过注释行，已有参数就替换值，清空则移除旧参数，新增插在 `launch` 后。
 pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
     let mut out = content.to_string();
@@ -675,6 +688,319 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
     }
 
     out
+}
+
+// ============ 导入的 Strata 脚本：参数在运行配置 JSON 里 ============
+
+/// Strata 自己生成的 `run-*.bat` 不是 `strata launch`，而是
+/// `python …\serve\server.py --engine strata --config <run.json> --port …`：
+/// 引擎参数（上下文/KV/草稿…）在运行配置里，脚本行本身没有可写的开关。
+/// 返回 `--config` 指向的 JSON 路径；没有就返回 None。
+pub fn strata_run_config_path(content: &str, script_dir: &Path) -> Option<PathBuf> {
+    for line in content.lines() {
+        if is_script_comment(line) {
+            continue;
+        }
+        let toks: Vec<String> = line
+            .split_whitespace()
+            .map(|t| t.trim_matches(['"', '\'']).to_string())
+            .collect();
+        for (i, tok) in toks.iter().enumerate() {
+            let raw = if let Some(v) = tok.strip_prefix("--config=") {
+                v
+            } else if tok == "--config" {
+                toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+            } else {
+                continue;
+            };
+            if raw.is_empty() || raw.starts_with('-') {
+                continue;
+            }
+            if !raw.to_ascii_lowercase().ends_with(".json") {
+                continue;
+            }
+            let p = Path::new(raw);
+            return Some(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                script_dir.join(p)
+            });
+        }
+    }
+    None
+}
+
+/// 运行配置里能决定“上下文”的引擎 flag：按已有写法沿用，避免给同一引擎塞错别字。
+const STRATA_CTX_FLAGS: [&str; 4] = ["--max-context", "--max-ctx", "--context", "--ctx"];
+/// KV 格式的引擎 flag：Inkling 是 --kv-dtype，Qwen 类是 --kv。
+const STRATA_KV_FLAGS: [&str; 2] = ["--kv-dtype", "--kv"];
+
+fn json_arg_list(v: Option<&serde_json::Value>) -> Vec<String> {
+    v.and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 按「一个 flag + 它后面的值」分组（与 Strata 自身 user_args 的语义一致）。
+fn arg_groups(args: &[String]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for a in args {
+        if a.starts_with("--") || out.is_empty() {
+            out.push(vec![a.clone()]);
+        } else if let Some(last) = out.last_mut() {
+            last.push(a.clone());
+        }
+    }
+    out
+}
+
+fn group_flag(g: &[String]) -> Option<&str> {
+    g.first()
+        .map(|s| s.as_str())
+        .filter(|s| s.starts_with("--"))
+}
+
+fn flag_present(args: &[String], flag: &str) -> bool {
+    arg_groups(args).iter().any(|g| group_flag(g) == Some(flag))
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    arg_groups(args)
+        .iter()
+        .find(|g| group_flag(g) == Some(flag))
+        .and_then(|g| g.get(1).cloned())
+}
+
+/// user_args 覆盖 args（同 flag 整组替换）。
+fn effective_args(args: &[String], user: &[String]) -> Vec<String> {
+    let ug = arg_groups(user);
+    let mine: Vec<&str> = ug.iter().filter_map(|g| group_flag(g)).collect();
+    let mut out: Vec<String> = Vec::new();
+    for g in arg_groups(args) {
+        if let Some(f) = group_flag(&g) {
+            if mine.contains(&f) {
+                continue;
+            }
+        }
+        out.extend(g);
+    }
+    out.extend(user.iter().cloned());
+    out
+}
+
+fn set_group(groups: &mut Vec<Vec<String>>, flag: &str, value: Option<String>) {
+    groups.retain(|g| group_flag(g) != Some(flag));
+    if let Some(v) = value {
+        groups.push(vec![flag.to_string(), v]);
+    }
+}
+
+/// UI 下拉框的 8k/16k… → 引擎要的 token 数。
+fn ctx_label_tokens(v: &str) -> Option<String> {
+    let s = v.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let (num, mult) = if let Some(n) = s.strip_suffix('k') {
+        (n, 1024u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 1024 * 1024)
+    } else {
+        (s.as_str(), 1)
+    };
+    num.trim().parse::<u64>().ok().map(|n| (n * mult).to_string())
+}
+
+fn ctx_tokens_label(v: &str) -> String {
+    match v.trim().parse::<u64>() {
+        Ok(n) if n >= 1024 && n % 1024 == 0 => format!("{}k", n / 1024),
+        _ => v.trim().to_string(),
+    }
+}
+
+/// 读运行配置里的实际引擎参数（args + user_args），映射回启动器 UI 的字段。
+pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let args = json_arg_list(v.get("args"));
+    let user = json_arg_list(v.get("user_args"));
+    let eff = effective_args(&args, &user);
+
+    let mut p = StrataTuneParams::default();
+    for flag in STRATA_CTX_FLAGS {
+        if let Some(v) = flag_value(&eff, flag) {
+            p.context = ctx_tokens_label(&v);
+            break;
+        }
+    }
+    p.parallel = flag_value(&eff, "--parallel").unwrap_or_default();
+    for flag in STRATA_KV_FLAGS {
+        if let Some(v) = flag_value(&eff, flag) {
+            p.kv = v;
+            break;
+        }
+    }
+    if let Some(v) = flag_value(&eff, "--draft") {
+        p.draft = if v.eq_ignore_ascii_case("off") {
+            "off".to_string()
+        } else {
+            String::new()
+        };
+    }
+    if flag_present(&eff, "--turbo-max") {
+        p.turbo = "turbo-max".to_string();
+    } else if flag_present(&eff, "--turbo") {
+        p.turbo = "turbo".to_string();
+    }
+    p.fast_kernels = flag_present(&eff, "--fast-kernels");
+    p.kv_prealloc = flag_present(&eff, "--kv-prealloc");
+    p.kv_offload = flag_value(&eff, "--kv-offload").unwrap_or_default();
+    Some(p)
+}
+
+/// 把启动参数写进运行配置的 `user_args`（Strata 官方给手工修改留的覆盖层），
+/// 引擎下次启动按 user_args 覆盖 args 生效。
+/// 返回“这份脚本形态没有对应引擎开关、没能写入”的参数名。
+pub fn save_strata_params_to_config(
+    path: &Path,
+    p: &StrataTuneParams,
+) -> std::io::Result<Vec<String>> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut v: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let obj = v.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
+    })?;
+    let args = json_arg_list(obj.get("args"));
+    let user = json_arg_list(obj.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let mut groups = arg_groups(&user);
+    let mut ignored: Vec<String> = Vec::new();
+
+    // 上下文：沿用配置里已有的 flag 名（各引擎/注入器写法不同）
+    for flag in STRATA_CTX_FLAGS {
+        set_group(&mut groups, flag, None);
+    }
+    match ctx_label_tokens(&p.context) {
+        Some(num) => {
+            let flag = STRATA_CTX_FLAGS
+                .iter()
+                .find(|f| flag_present(&eff, f))
+                .copied()
+                .unwrap_or("--max-context");
+            set_group(&mut groups, flag, Some(num));
+        }
+        None if !p.context.trim().is_empty() => {
+            ignored.push("上下文".to_string());
+        }
+        None => {}
+    }
+
+    // 并行槽
+    set_group(&mut groups, "--parallel", None);
+    let par = p.parallel.trim();
+    if !par.is_empty() {
+        if par.parse::<u32>().is_ok_and(|n| n >= 1) {
+            set_group(&mut groups, "--parallel", Some(par.to_string()));
+        } else {
+            ignored.push("并行槽".to_string());
+        }
+    }
+
+    // KV 格式：配置里已有哪种写法就写哪种，都没有就不猜
+    for flag in STRATA_KV_FLAGS {
+        set_group(&mut groups, flag, None);
+    }
+    let kv = p.kv.trim();
+    if !kv.is_empty() {
+        match STRATA_KV_FLAGS.iter().find(|f| flag_present(&eff, f)) {
+            Some(flag) => set_group(&mut groups, flag, Some(kv.to_string())),
+            None => ignored.push("KV 缓存".to_string()),
+        }
+    }
+
+    // 草稿开关（引擎只认 --draft off；“强制开启”交给引擎默认/配置，不能硬写 on）
+    match p.draft.trim() {
+        "off" => set_group(&mut groups, "--draft", Some("off".to_string())),
+        "on" => ignored.push("Inkling 草稿（强制开启）".to_string()),
+        _ => set_group(&mut groups, "--draft", None),
+    }
+
+    // 加速模式：--turbo / --turbo-max 互斥
+    set_group(&mut groups, "--turbo", None);
+    set_group(&mut groups, "--turbo-max", None);
+    match p.turbo.trim() {
+        "turbo" => groups.push(vec!["--turbo".to_string()]),
+        "turbo-max" => groups.push(vec!["--turbo-max".to_string()]),
+        _ => {}
+    }
+
+    // 独立布尔开关
+    for (flag, on) in [
+        ("--fast-kernels", p.fast_kernels),
+        ("--kv-prealloc", p.kv_prealloc),
+    ] {
+        set_group(&mut groups, flag, None);
+        if on {
+            groups.push(vec![flag.to_string()]);
+        }
+    }
+
+    // KV 卸载策略
+    set_group(&mut groups, "--kv-offload", None);
+    let kvo = p.kv_offload.trim();
+    if !kvo.is_empty() {
+        set_group(&mut groups, "--kv-offload", Some(kvo.to_string()));
+    }
+
+    // 这些只有 `strata launch` 有，server.py + 运行配置的形态没有对应开关
+    for (v, label) in [
+        (&p.drafting, "预测草稿 (--drafting)"),
+        (&p.draft_vocab, "草稿词表 (--draft-vocab)"),
+        (&p.mtp, "MTP 层 (--mtp)"),
+        (&p.split_engine, "多卡切分 (--split-engine)"),
+    ] {
+        if !v.trim().is_empty() {
+            ignored.push(label.to_string());
+        }
+    }
+    if p.deterministic {
+        ignored.push("--deterministic".to_string());
+    }
+    if p.tune_allow_small {
+        ignored.push("--tune-allow-small".to_string());
+    }
+
+    let flat: Vec<serde_json::Value> = groups
+        .iter()
+        .flatten()
+        .map(|s| serde_json::Value::String(s.clone()))
+        .collect();
+    obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+
+    let out = serde_json::to_string_pretty(&v)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::config::atomic_write(path, format!("{}\n", out).as_bytes())?;
+    Ok(ignored)
+}
+
+/// 端口改动同步到运行配置的 `port` 字段（Strata 的实例记录/监控读它）。
+pub fn set_strata_config_port(path: &Path, port: &str) -> std::io::Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut v: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let n = port
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    v["port"] = serde_json::Value::from(n);
+    let out = serde_json::to_string_pretty(&v)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::config::atomic_write(path, format!("{}\n", out).as_bytes())
 }
 
 /// 基准测试单组结果。

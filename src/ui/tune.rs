@@ -897,6 +897,11 @@ impl App {
             let key = script::read_meta(&s.path, "@api_key").unwrap_or_default();
             self.strata_api_key_buf = key.clone();
             self.strata_api_key_saved = key;
+            // 导入的 Strata 脚本（run-*.bat）参数在 `--config` 指向的运行配置里
+            self.strata_cfg_path = s
+                .path
+                .parent()
+                .and_then(|d| script::strata_run_config_path(&content, d));
         }
         // 轮询后台「查看调参计划」输出
         if let Some((plan_key, plan_out)) =
@@ -938,13 +943,25 @@ impl App {
         // 启动参数：直接写回脚本，下次启动生效（自动调参之外的手动控制）
         if self.strata_params_num.as_deref() != Some(skey.as_str()) {
             self.strata_params_num = Some(skey.clone());
-            self.strata_params = Some(script::StrataTuneParams::from_content(&s.read_content()));
+            let from_cfg = self
+                .strata_cfg_path
+                .as_deref()
+                .and_then(script::load_strata_params_from_config);
+            self.strata_params = Some(match from_cfg {
+                Some(p) => p,
+                None => script::StrataTuneParams::from_content(&s.read_content()),
+            });
         }
         let p = self.strata_params.get_or_insert_with(Default::default);
         ui.add_space(4.0);
         ui.separator();
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(i18n::t("启动参数（保存后写回脚本，下次启动生效）")).strong());
+        let params_title = if self.strata_cfg_path.is_some() {
+            i18n::t("启动参数（保存后写回 Strata 运行配置，下次启动生效）")
+        } else {
+            i18n::t("启动参数（保存后写回脚本，下次启动生效）")
+        };
+        ui.label(egui::RichText::new(params_title).strong());
         ui.add_space(4.0);
         let ctx_label = if p.context.is_empty() {
             i18n::t("引擎默认").to_string()
@@ -1144,16 +1161,54 @@ impl App {
         let mut strata_reset = false;
         ui.horizontal(|ui| {
             if ui.button(i18n::t("保存启动参数")).clicked() {
-                let fresh = script::apply_strata_tune(&s.read_content(), p);
-                match s.write_content(&fresh) {
-                    Ok(_) => {
-                        strata_pending_msg = Some((
-                            crate::tf!("已保存 {} 号启动参数，下次启动生效", s.num),
-                            false,
-                        ));
-                        strata_reset = true;
+                if let Some(cfg) = self.strata_cfg_path.clone() {
+                    // 导入脚本：写进 Strata 运行配置的 user_args（引擎启动时覆盖 args）
+                    match script::save_strata_params_to_config(&cfg, p) {
+                        Ok(ignored) => {
+                            let note = if ignored.is_empty() {
+                                String::new()
+                            } else {
+                                crate::tf!("；该脚本形态不支持：{}", ignored.join("、"))
+                            };
+                            strata_pending_msg = Some((
+                                crate::tf!(
+                                    "已保存 {} 号启动参数到 {}，下次启动生效{}",
+                                    s.num,
+                                    cfg.display(),
+                                    note
+                                ),
+                                false,
+                            ));
+                            strata_reset = true;
+                        }
+                        Err(e) => strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true)),
                     }
-                    Err(e) => strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true)),
+                } else {
+                    let content = s.read_content();
+                    let fresh = script::apply_strata_tune(&content, p);
+                    if fresh == content {
+                        let has_launch = script::has_launch_line(&content);
+                        let msg = if has_launch {
+                            i18n::t("参数没有变化，无需保存").to_string()
+                        } else {
+                            i18n::t("这个脚本里没有可写回的 launch 行，也没有 --config 运行配置，参数存不了")
+                                .to_string()
+                        };
+                        strata_pending_msg = Some((msg, !has_launch));
+                    } else {
+                        match s.write_content(&fresh) {
+                            Ok(_) => {
+                                strata_pending_msg = Some((
+                                    crate::tf!("已保存 {} 号启动参数，下次启动生效", s.num),
+                                    false,
+                                ));
+                                strata_reset = true;
+                            }
+                            Err(e) => {
+                                strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true))
+                            }
+                        }
+                    }
                 }
             }
             if ui.button(i18n::t("还原")).clicked() {
@@ -1220,29 +1275,37 @@ impl App {
                 ui.end_row();
 
                 ui.label(i18n::t("视觉"));
-                ui.horizontal(|ui| {
-                    let cur = self.strata_vision_cache.clone();
-                    for (v, l) in [
-                        ("auto", i18n::t("自动（推荐）")),
-                        ("on", i18n::t("开启")),
-                        ("gpu", "GPU"),
-                        ("cpu", "CPU"),
-                        ("off", i18n::t("关闭")),
-                    ] {
-                        let selected = if v == "auto" {
-                            cur.trim().is_empty() || cur.trim() == "auto"
-                        } else {
-                            cur.trim() == v
-                        };
-                        if theme::pill(ui, l, selected).clicked() {
-                            let val = if v == "auto" { "" } else { v };
-                            match script::set_meta(&s.path, "@vision", val) {
-                                Ok(_) => self.strata_vision_cache = val.to_string(),
-                                Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                if self.strata_cfg_path.is_some() {
+                    // 导入脚本的看图开关是运行配置里的图像设置，不是 launch 的 --vision
+                    ui.label(
+                        egui::RichText::new(i18n::t("导入脚本的看图开关在 Strata 运行配置里，本页不改"))
+                            .weak(),
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        let cur = self.strata_vision_cache.clone();
+                        for (v, l) in [
+                            ("auto", i18n::t("自动（推荐）")),
+                            ("on", i18n::t("开启")),
+                            ("gpu", "GPU"),
+                            ("cpu", "CPU"),
+                            ("off", i18n::t("关闭")),
+                        ] {
+                            let selected = if v == "auto" {
+                                cur.trim().is_empty() || cur.trim() == "auto"
+                            } else {
+                                cur.trim() == v
+                            };
+                            if theme::pill(ui, l, selected).clicked() {
+                                let val = if v == "auto" { "" } else { v };
+                                match script::set_meta(&s.path, "@vision", val) {
+                                    Ok(_) => self.strata_vision_cache = val.to_string(),
+                                    Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                }
                 ui.end_row();
 
                 ui.label(i18n::t("API Key"));

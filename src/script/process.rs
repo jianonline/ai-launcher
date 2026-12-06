@@ -500,11 +500,15 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
 fn cmd_port(cmd: &str) -> Option<String> {
     let t: Vec<&str> = cmd.split_whitespace().collect();
     for (i, w) in t.iter().enumerate() {
-        if *w == "--port" || *w == "-p" {
-            return t.get(i + 1).map(|s| s.trim_matches('"').to_string());
+        // 逐参数加引号的写法（Strata 生成的 run-*.bat）：`"--port" "8080"`
+        let w = w.trim_matches('"').trim_matches('\'');
+        if w == "--port" || w == "-p" {
+            return t
+                .get(i + 1)
+                .map(|s| s.trim_matches('"').trim_matches('\'').to_string());
         }
         if let Some(rest) = w.strip_prefix("--port=") {
-            return Some(rest.trim_matches('"').to_string());
+            return Some(rest.trim_matches('"').trim_matches('\'').to_string());
         }
     }
     None

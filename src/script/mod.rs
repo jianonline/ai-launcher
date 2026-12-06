@@ -76,6 +76,62 @@ impl ScriptKind {
     }
 }
 
+/// 无 @kind 元数据时，从脚本内容猜测引擎类别。
+///
+/// 为什么需要它：Strata 自己生成的 run-*.bat 没有 @kind 注释，
+/// 只认 @kind 会把 `--engine strata` 的脚本全塞进 llama 组。
+/// 特征按特异性排序：strata → ComfyUI → diffusers → llama.cpp；
+/// 全不命中返回 None，调用方再按所在目录或 Llama 兜底。
+pub fn detect_kind_from_content(content: &str) -> Option<ScriptKind> {
+    let low = content.to_ascii_lowercase();
+    // 去掉引号，兼容 `"--engine" "strata"` 这种逐参数加引号的写法
+    let sq = low.replace(['"', '\''], "");
+    if sq.contains("--engine strata")
+        || sq.contains("strata.cmd")
+        || sq.contains("\\strata\\")
+        || sq.contains("/strata/")
+        || low.contains("strata_")
+        || sq.contains("strata run")
+        || sq.contains("strata monitor")
+        || sq.contains("strata tune")
+    {
+        return Some(ScriptKind::Strata);
+    }
+    if low.contains("comfyui") || low.contains("comfy_ui") || low.contains("comfy-ui") {
+        return Some(ScriptKind::Sd);
+    }
+    if low.contains("diffusers") {
+        return Some(ScriptKind::Diffusers);
+    }
+    if low.contains("llama-server")
+        || low.contains("llama-cli")
+        || low.contains("llama-bench")
+        || low.contains("llamacpp")
+    {
+        return Some(ScriptKind::Llama);
+    }
+    None
+}
+
+/// 从脚本来源路径猜类别（导入外部脚本、内容无特征时的辅助信号）。
+/// 例：`...\AppData\Local\Strata\install\run-xxx.bat` → Strata。
+pub fn detect_kind_from_path(path: &Path) -> Option<ScriptKind> {
+    let p = path.to_string_lossy().to_ascii_lowercase();
+    if p.contains("\\strata\\") || p.contains("/strata/") {
+        return Some(ScriptKind::Strata);
+    }
+    if p.contains("comfyui") || p.contains("comfy_ui") {
+        return Some(ScriptKind::Sd);
+    }
+    if p.contains("diffusers") {
+        return Some(ScriptKind::Diffusers);
+    }
+    if p.contains("llamacpp") || p.contains("llama.cpp") {
+        return Some(ScriptKind::Llama);
+    }
+    None
+}
+
 /// 各组默认端口：llama 8092，strata 8192，出图类（ComfyUI / SD）8292。
 /// 脚本里没写 @port 时用它兜底，用户仍可在详情页改。
 pub fn default_port(kind: ScriptKind) -> &'static str {
@@ -284,6 +340,7 @@ pub fn migrate_flat_scripts() -> usize {
         let kind = parse_meta(&content, "@kind")
             .as_deref()
             .map(ScriptKind::from_str)
+            .or_else(|| detect_kind_from_content(&content))
             .unwrap_or(ScriptKind::Llama);
         let sub = dir.join(kind_dir(kind));
         if std::fs::create_dir_all(&sub).is_err() {
@@ -378,10 +435,13 @@ pub fn scan_scripts() -> Vec<ModelScript> {
             Ok(c) => c,
             Err(_) => continue,
         };
-        // 解析元数据
+        // 解析元数据。判定优先级：@kind 注释 > 内容特征 > 所在分类子目录 > Llama 兜底
+        // （scripts/strata/ 下的脚本没有 @kind 也归 strata，手动挪目录也能归对组。）
         let kind = parse_meta(&content, "@kind")
             .as_deref()
             .map(ScriptKind::from_str)
+            .or_else(|| detect_kind_from_content(&content))
+            .or_else(|| detect_kind_from_dir(&dir, &path))
             .unwrap_or(ScriptKind::Llama);
         let label = parse_meta(&content, "@name").unwrap_or_else(|| {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
@@ -408,6 +468,66 @@ pub fn scan_scripts() -> Vec<ModelScript> {
     out
 }
 
+
+/// 脚本位于 scripts/<分类>/ 子目录时按目录推断类别。
+/// （scripts/strata/ 下的脚本没有 @kind 也归 strata，手动挪目录同样能归对组。）
+fn detect_kind_from_dir(root: &Path, path: &Path) -> Option<ScriptKind> {
+    let rel = path.strip_prefix(root).ok()?;
+    let first = rel
+        .components()
+        .next()?
+        .as_os_str()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    [
+        ScriptKind::Llama,
+        ScriptKind::Strata,
+        ScriptKind::Sd,
+        ScriptKind::Diffusers,
+    ]
+    .into_iter()
+    .find(|k| kind_dir(*k) == first)
+}
+
+/// 手动改脚本分类：写 `@kind` 元数据（判定第一优先级），并把文件挪进对应分类子目录。
+/// 返回移动后的路径；脚本不在 scripts/ 树内时只写元数据不动文件。
+pub fn move_script_kind(path: &Path, kind: ScriptKind) -> std::io::Result<PathBuf> {
+    move_script_kind_in(&scripts_dir(), path, kind)
+}
+
+pub fn move_script_kind_in(root: &Path, path: &Path, kind: ScriptKind) -> std::io::Result<PathBuf> {
+    // @kind 的值用 kind_dir 的形式（llama / strata / comfyui / sd），ScriptKind::from_str 认识
+    set_meta(path, "@kind", kind_dir(kind))?;
+    let target_dir = root.join(kind_dir(kind));
+    if !path.starts_with(root) || path.parent() == Some(target_dir.as_path()) {
+        return Ok(path.to_path_buf());
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(path.to_path_buf());
+    };
+    std::fs::create_dir_all(&target_dir)?;
+    let mut dst = target_dir.join(name);
+    // 目标目录已有同名脚本：追加序号避让，绝不静默覆盖
+    if dst.exists() {
+        let p = std::path::Path::new(name);
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("script");
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        for n in 2u32..=999 {
+            let cand = if ext.is_empty() {
+                format!("{}-{}", stem, n)
+            } else {
+                format!("{}-{}.{}", stem, n, ext)
+            };
+            let c = target_dir.join(cand);
+            if !c.exists() {
+                dst = c;
+                break;
+            }
+        }
+    }
+    std::fs::rename(path, &dst)?;
+    Ok(dst)
+}
 
 static SCRIPTS_DIR_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -574,37 +694,46 @@ fn parse_port(content: &str) -> Option<String> {
             return Some(v.trim().to_string());
         }
     }
-    // 兜底：非注释命令行里的 --port N / --port=N
+    // 兜底：非注释命令行里的 --port N / --port=N / "--port" "8080"
+    // （Strata 自己生成的 run-*.bat 把每个参数单独加引号，纯按 token 相等会漏掉。）
     for line in content.lines() {
-        let t = line.trim();
-        let tl = t.to_ascii_lowercase();
-        if t.is_empty()
-            || t.starts_with('#')
-            || t.starts_with("::")
-            || tl == "rem"
-            || tl.starts_with("rem ")
-            || tl.starts_with("rem\t")
-        {
+        if tune::is_script_comment(line) {
             continue;
         }
-        let tokens: Vec<&str> = t.split_whitespace().collect();
-        for (i, tok) in tokens.iter().enumerate() {
-            if let Some(v) = tok.strip_prefix("--port=") {
-                let v = v.trim_matches('"').trim_matches('\'');
-                if is_valid_port_str(v) {
-                    return Some(v.to_string());
-                }
-            } else if *tok == "--port" {
-                if let Some(next) = tokens.get(i + 1) {
-                    let v = next.trim_matches('"').trim_matches('\'');
-                    if is_valid_port_str(v) {
-                        return Some(v.to_string());
-                    }
-                }
+        if let Some(p) = cli_port_value(line) {
+            if is_valid_port_str(&p) {
+                return Some(p);
             }
         }
     }
     None
+}
+
+/// 匹配命令行里的 `--port`：`--port 8080` / `--port=8080` / `"--port" "8080"`。
+/// 第 2 个捕获组是端口数字本身（改写时只替换它，引号与分隔符原样保留）。
+fn cli_port_regex() -> &'static regex::Regex {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)((?:^|[\s"'])--port(?:["']?\s*=\s*|["']?\s+["']?))(\d+)([^0-9]|$)"#)
+            .expect("valid cli port regex")
+    })
+}
+
+fn cli_port_value(line: &str) -> Option<String> {
+    cli_port_regex().captures(line).map(|c| c[2].to_string())
+}
+
+/// 把一行里的 `--port` 值换成新端口，其余字符（引号/等号）不动。
+fn set_cli_port_in_line(line: &str, new_port: &str) -> Option<String> {
+    let caps = cli_port_regex().captures(line)?;
+    let num = caps.get(2)?;
+    Some(format!(
+        "{}{}{}",
+        &line[..num.start()],
+        new_port,
+        &line[num.end()..]
+    ))
 }
 
 /// 提取变量值，兼容两种格式：
@@ -941,12 +1070,6 @@ pub fn update_port(content: &str, new_port: &str) -> String {
             .expect("valid sh port regex")
     });
 
-    static RE_CLI_PORT: OnceLock<Regex> = OnceLock::new();
-    let re_cli_port = RE_CLI_PORT.get_or_init(|| {
-        Regex::new(r#"(?i)(?P<lead>^|\s)(?P<flag>--port(?:\s+|=))(?P<q>"?)\d+(?P<q2>"?)(?P<tail>\s|$)"#)
-            .expect("valid cli port regex")
-    });
-
     let mut updated_var = false;
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
@@ -966,29 +1089,14 @@ pub fn update_port(content: &str, new_port: &str) -> String {
     }
 
     // 未定义 PORT= 变量时，兜底改写非注释命令行里直接写死的 --port N / --port=N
+    // （也识别 Strata 导入脚本那类 `"--port" "8080"` 的写法）
     if !updated_var {
         for line in &mut lines {
-            let t = line.trim_start();
-            let low = t.to_ascii_lowercase();
-            let is_comment = t.starts_with('#')
-                || t.starts_with("::")
-                || low == "rem"
-                || low.starts_with("rem ")
-                || low.starts_with("rem\t");
-            if !is_comment && re_cli_port.is_match(line) {
-                *line = re_cli_port
-                    .replace(line.as_str(), |caps: &regex::Captures| {
-                        format!(
-                            "{}{}{}{}{}{}",
-                            &caps["lead"],
-                            &caps["flag"],
-                            &caps["q"],
-                            new_port,
-                            &caps["q2"],
-                            &caps["tail"]
-                        )
-                    })
-                    .into_owned();
+            if tune::is_script_comment(line) {
+                continue;
+            }
+            if let Some(next) = set_cli_port_in_line(line, new_port) {
+                *line = next;
                 break;
             }
         }

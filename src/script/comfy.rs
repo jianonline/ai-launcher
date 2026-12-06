@@ -307,7 +307,10 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
             || tl.contains("strata.exe")
             || tl.contains("strata.cmd"))
             && line.contains("launch");
-        let is_call = !is_comment && (line.contains("main.py") || is_strata);
+        // 导入的 Strata 脚本是 `serve\server.py --engine strata ...` 包装器，
+        // 启动器追加的额外参数（--api-key）应该落在这一行上。
+        let is_server_py = !is_comment && tl.contains("server.py");
+        let is_call = !is_comment && (line.contains("main.py") || is_strata || is_server_py);
         if is_call {
             let trimmed = line.trim_end();
             // 保留行尾续行符（^ 或 \）和重定向/后台符（>> / > / 2>&1 / &），把参数插在它们前面

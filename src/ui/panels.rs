@@ -140,9 +140,16 @@ impl eframe::App for App {
                 }
                 BgUiResult::PickedScript(Some(src)) => {
                     if let Some(orig_name) = src.file_name().and_then(|n| n.to_str()) {
+                        // 判定优先级：@kind 注释 > 内容特征（--engine strata 等）> 来源路径 > Llama 兜底
                         let kind = script::read_meta(&src, "@kind")
                             .as_deref()
                             .map(script::ScriptKind::from_str)
+                            .or_else(|| {
+                                std::fs::read_to_string(&src)
+                                    .ok()
+                                    .and_then(|c| script::detect_kind_from_content(&c))
+                            })
+                            .or_else(|| script::detect_kind_from_path(&src))
                             .unwrap_or(script::ScriptKind::Llama);
                         let root = script::scripts_dir();
                         let dir = root.join(script::kind_dir(kind));
@@ -1412,6 +1419,17 @@ impl eframe::App for App {
                                         let new_content = script::update_port(&content, &p);
                                         match s.write_content(&new_content) {
                                             Ok(_) => {
+                                                // 导入的 Strata 脚本：运行配置里的 port 一并同步，
+                                                // 否则 Strata 的实例记录/监控还盯着旧端口。
+                                                if s.kind == ScriptKind::Strata {
+                                                    if let Some(dir) = s.path.parent() {
+                                                        if let Some(cfg) =
+                                                            script::strata_run_config_path(&content, dir)
+                                                        {
+                                                            let _ = script::set_strata_config_port(&cfg, &p);
+                                                        }
+                                                    }
+                                                }
                                                 self.edit_script_port = p.clone();
                                                 self.edit_script_port_key =
                                                     Some(format!("{}|{}", script::script_key(&s), p));
@@ -1434,6 +1452,43 @@ impl eframe::App for App {
                                     ui.monospace(v);
                                 });
                             }
+                            // 分类：点一下即写 @kind 并把脚本挪进对应子目录（运行/加载中锁定）
+                            ui.separator();
+                            let kind_locked = s.running || s.loading;
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(i18n::t("分类")).weak());
+                                for k in [
+                                    script::ScriptKind::Llama,
+                                    script::ScriptKind::Strata,
+                                    script::ScriptKind::Sd,
+                                    script::ScriptKind::Diffusers,
+                                ] {
+                                    let mut resp = theme::pill(ui, k.label(), s.kind == k);
+                                    resp = if kind_locked {
+                                        resp.on_hover_text(i18n::t("运行中不能改分类"))
+                                    } else {
+                                        resp.on_hover_text(i18n::t(
+                                            "点击把脚本归到该分类（写 @kind 并移动文件）",
+                                        ))
+                                    };
+                                    if resp.clicked() && s.kind != k && !kind_locked {
+                                        match script::move_script_kind(&s.path, k) {
+                                            Ok(new_path) => {
+                                                self.selected =
+                                                    Some(SelectedItem::Script(new_path));
+                                                self.refresh();
+                                                self.set_msg(
+                                                    tf!("已把「{}」归到 {}", s.name, k.label()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.set_msg(tf!("改分类失败：{}", e), true);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
                             if !s.model_files.is_empty() {
                                 ui.separator();
                                 ui.label(egui::RichText::new(i18n::t("模型文件")).weak());
