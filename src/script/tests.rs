@@ -1544,7 +1544,7 @@ fn test_non_utf8_script_port_override_copy() {
         model_files: Vec::new(),
     };
 
-    let copy_path = super::launch::make_port_override_script(&s, "9090", "--api-key secret", true)
+    let copy_path = super::launch::make_port_override_script_in(&td.join(".lan"), &s, "9090", "--api-key secret", true)
         .expect("非 UTF-8 脚本生成 .lan 启动副本不应失败");
     let copy_text = std::fs::read_to_string(&copy_path).unwrap();
     assert!(copy_text.contains("9090"));

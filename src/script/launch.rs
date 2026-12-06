@@ -96,7 +96,17 @@ pub(crate) fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
 
 /// 局域网共享时用独立端口：复制一份脚本、把端口改掉，再启动这一份。
 /// 直接改原脚本会污染用户的文件，所以放 scripts/.lan/ 下。
-pub(super) fn make_port_override_script(
+fn make_port_override_script(
+    s: &ModelScript,
+    new_port: &str,
+    extra_args: &str,
+    strip_open: bool,
+) -> std::io::Result<std::path::PathBuf> {
+    make_port_override_script_in(&scripts_dir().join(".lan"), s, new_port, extra_args, strip_open)
+}
+
+pub(super) fn make_port_override_script_in(
+    dir: &std::path::Path,
     s: &ModelScript,
     new_port: &str,
     extra_args: &str,
@@ -114,8 +124,7 @@ pub(super) fn make_port_override_script(
     // 不要在 .lan/ 下再分分类子目录：启动器自带的脚本用 `%~dp0..\xxx-path.bat`
     // 定位路径文件，副本多一层就会找不到（不同分组的同名脚本只能接受这个
     // 历史限制，重名时后启动的覆盖前一个副本）。
-    let dir = scripts_dir().join(".lan");
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(dir)?;
     let name = s
         .path
         .file_name()
