@@ -5,7 +5,7 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
-## [Unreleased]
+## [v1.2.3] - 2026-12-06
 
 ### 简体中文
 
