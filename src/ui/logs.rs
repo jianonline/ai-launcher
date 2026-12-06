@@ -278,7 +278,7 @@ impl App {
             let upd_snap = self.app_update.clone();
             let update_ready_snap = self.update_ready.clone();
             let update_error_snap = self.update_error.clone();
-            let update_busy_snap = self.update_busy;
+            let update_busy_snap = self.update_busy.load(std::sync::atomic::Ordering::SeqCst);
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
@@ -333,10 +333,12 @@ impl App {
                             .strong(),
                     );
                     if ui.button(crate::tf!("重启安装更新（v{}）", ver)).clicked() {
-                        if let Some(exe) = crate::update::current_exe() {
-                            crate::update::install_and_restart(tmp, &exe);
-                        } else {
-                            self.set_msg(i18n::t("无法定位当前程序路径，无法安装更新"), true);
+                        match crate::update::current_exe() {
+                            Some(exe) => match crate::update::spawn_helper(tmp, &exe) {
+                                Ok(()) => std::process::exit(0),
+                                Err(e) => self.set_msg(crate::tf!("无法启动更新程序：{}", e), true),
+                            },
+                            None => self.set_msg(i18n::t("无法定位当前程序路径，无法安装更新"), true),
                         }
                     }
                 });

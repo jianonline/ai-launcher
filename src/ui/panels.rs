@@ -366,7 +366,7 @@ impl eframe::App for App {
                     }
                 }
                 BgUiResult::UpdateDownload { version, temp, error } => {
-                    self.update_busy = false;
+                    self.update_busy.store(false, std::sync::atomic::Ordering::SeqCst);
                     match (temp, error) {
                         (Some(tmp), None) => {
                             self.update_ready = Some((tmp, version));

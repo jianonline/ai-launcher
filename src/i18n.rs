@@ -781,6 +781,7 @@ static EN: &[(&str, &str)] = &[
     ("重试下载", "Retry download"),
     ("下载更新 v{}", "Download update v{}"),
     ("无法定位当前程序路径，无法安装更新", "Cannot locate current executable, cannot install update"),
+    ("无法启动更新程序：{}", "Failed to launch the update helper: {}"),
     ("检测到新版本时自动下载", "Auto-download when a new version is found"),
     ("后台下载新版本，下载完成后在「关于」页一键重启安装", "Background download; restart to install on the About page"),
     ("正在检查新版本…", "Checking for updates..."),

@@ -38,29 +38,16 @@ pub fn download_asset(
         let _ = std::fs::remove_file(dest);
     }
 
-    let mut cmd = {
-        #[cfg(target_os = "windows")]
-        {
-            let mut c = hidden(sys_tool("powershell"));
-            let ps = format!(
-                "$ProgressPreference = 'SilentlyContinue';                  Invoke-WebRequest -Uri '{url}' -OutFile '{dest}'",
-                url = url.replace('\'', "''"),
-                dest = dest.to_string_lossy().replace('\'', "''"),
-            );
-            c.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
-            c
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let mut c = hidden(sys_tool("curl"));
-            c.args([
-                "-sL", "--fail", "--retry", "2", "--retry-delay", "2",
-                "--max-time", "290", "-o",
-                &dest.to_string_lossy(), url,
-            ]);
-            c
-        }
-    };
+    // 两端都用 curl：Windows 10 1803+ 自带 System32\curl.exe，且 curl 会
+    // 正确读取 HTTPS_PROXY 环境变量（PowerShell 的 Invoke-WebRequest 在
+    // 部分系统上不认环境变量，会绕过代理）。
+    let mut cmd = hidden(sys_tool("curl"));
+    cmd.args([
+        "-sL", "--fail", "--retry", "2", "--retry-delay", "2",
+        "--max-time", "290", "-o",
+        &dest.to_string_lossy(),
+        url,
+    ]);
     if let Some(p) = proxy.filter(|s| !s.is_empty()) {
         cmd.env("HTTPS_PROXY", p).env("https_proxy", p);
     }
@@ -92,8 +79,8 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let ps = format!(
-            "$pid = {pid}; \
-             while (Get-Process -Id $pid -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 400 }}; \
+            "$targetPid = {pid}; \
+             while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 400 }}; \
              Copy-Item -Force -LiteralPath '{tmp}' -Destination '{exe}'; \
              Start-Process -FilePath '{exe}'",
             pid = pid,
@@ -111,7 +98,7 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
     {
         let sh = format!(
             "while kill -0 {pid} 2>/dev/null; do sleep 0.3; done; \
-             cp -f '{tmp}' '{exe}' && chmod +x '{exe}'; \
+             cp -f '{tmp}' '{exe}.new' && chmod +x '{exe}.new' && mv -f '{exe}.new' '{exe}'; \
              nohup '{exe}' >/dev/null 2>&1 &",
             pid = pid,
             tmp = tmp_s.replace('\'', "'\\''"),
@@ -127,14 +114,27 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Spawn helper，然后退出当前进程。调用后不会返回。
-pub fn install_and_restart(tmp_exe: &Path, current_exe: &Path) -> ! {
-    if let Err(e) = spawn_helper(tmp_exe, current_exe) {
-        eprintln!("无法启动更新辅助进程: {e}");
-        std::process::exit(1);
-    }
-    std::process::exit(0);
-}
-
 /// 下载最长时间（秒）。
 pub const DOWNLOAD_TIMEOUT_SECS: u64 = 300;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 真实下载 v1.2.3 的 Windows 资产（网络用例，默认跳过）。
+    /// 运行: cargo test -- --ignored real_download
+    #[test]
+    #[ignore]
+    fn real_download() {
+        let url = "https://github.com/jianonline/ai-launcher/releases/download/v1.2.3/ai-launcher.exe";
+        let dest = temp_update_exe("1.2.3");
+        let n = download_asset(url, &dest, None, None).expect("download failed");
+        assert!(n > 1_000_000, "downloaded suspiciously small: {n}");
+        let bytes = std::fs::read(&dest).unwrap();
+        assert!(bytes.len() > 1_000_000);
+        // MZ header sanity check for the Windows exe
+        assert_eq!(bytes[0], b'M');
+        assert_eq!(bytes[1], b'Z');
+        let _ = std::fs::remove_file(&dest);
+    }
+}

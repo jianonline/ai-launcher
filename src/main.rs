@@ -382,7 +382,7 @@ struct App {
     app_update_checked: bool,
     app_update_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 自动更新：后台下载进行中 / 已就绪 / 失败
-    update_busy: bool,
+    update_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     update_ready: Option<(std::path::PathBuf, String)>,
     update_error: Option<String>,
 }
@@ -591,7 +591,7 @@ impl App {
             app_update: None,
             app_update_checked: false,
             app_update_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            update_busy: false,
+            update_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             update_ready: None,
             update_error: None,
         }
@@ -784,7 +784,7 @@ impl App {
     /// 后台下载新版本资产到临时目录（自动或手动触发）。下载完成后
     /// `BgUiResult::UpdateDownload` 会回传，UI 由此开启「重启安装更新」。
     pub(crate) fn spawn_update_download(&mut self, ctx: &egui::Context, info: &system::AppUpdateInfo) -> bool {
-        if self.update_busy {
+        if self.update_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
         let Some(url) = info.asset_url.clone() else {
@@ -801,9 +801,10 @@ impl App {
         let tmp = update::temp_update_exe(&version);
         let ctx = ctx.clone();
         let results = self.bg_ui_results.clone();
-        self.update_busy = true;
+        let busy = self.update_busy.clone();
         self.update_error = None;
         std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
             let res = update::download_asset(&url, &tmp, token.as_deref(), proxy.as_deref());
             let (temp, error) = match res {
                 Ok(_) => (Some(tmp), None),
