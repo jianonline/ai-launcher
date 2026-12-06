@@ -174,6 +174,8 @@ type BenchHandle = Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String,
 /// 模型库调优：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）。
 type TuneResultHandle = Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, model_store::ModelParams)>>>>>;
 
+type ScanPending = std::sync::Arc<std::sync::Mutex<Option<(u64, Vec<script::ModelScript>)>>>;
+
 struct App {
     /// 顶部条 logo（Saya 头像，64x64 RGBA 内嵌，零依赖）
     saya_logo: egui::TextureHandle,
@@ -336,7 +338,7 @@ struct App {
     /// 后台状态/进程探测完成后置 true，让下一帧立刻 refresh 同步最新结果
     probe_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 后台 scripts 扫描：待消费的结果（含代次）/ 占用标记 / 完成标记
-    scan_pending: std::sync::Arc<std::sync::Mutex<Option<(u64, Vec<script::ModelScript>)>>>,
+    scan_pending: ScanPending,
     scan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     scan_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     scan_epoch: u64,
