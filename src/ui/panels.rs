@@ -145,8 +145,7 @@ impl eframe::App for App {
                             .as_deref()
                             .map(script::ScriptKind::from_str)
                             .or_else(|| {
-                                std::fs::read_to_string(&src)
-                                    .ok()
+                                script::read_script_text(&src)
                                     .and_then(|c| script::detect_kind_from_content(&c))
                             })
                             .or_else(|| script::detect_kind_from_path(&src))
@@ -1391,10 +1390,12 @@ impl eframe::App for App {
                             }
 
                             // 端口修改（跨帧持久缓冲，避免每帧 clone 覆盖用户输入）
-                            let pkey = format!("{}|{}", script::script_key(&s), s.port);
-                            if self.edit_script_port_key.as_deref() != Some(pkey.as_str()) {
-                                self.edit_script_port_key = Some(pkey);
-                                self.edit_script_port = s.port.clone();
+                            // 显示的是脚本里配置的端口，而不是局域网共享时实际监听的端口；
+                            // 否则用户点一下「保存端口」就会把共享端口（如 8090）永久写进脚本。
+                            let port_key = script::script_key(&s);
+                            if self.edit_script_port_key.as_deref() != Some(port_key.as_str()) {
+                                self.edit_script_port_key = Some(port_key);
+                                self.edit_script_port = script::configured_port(&s);
                             }
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(i18n::t("端口")).weak());
@@ -1432,7 +1433,7 @@ impl eframe::App for App {
                                                 }
                                                 self.edit_script_port = p.clone();
                                                 self.edit_script_port_key =
-                                                    Some(format!("{}|{}", script::script_key(&s), p));
+                                                    Some(script::script_key(&s));
                                                 self.set_msg(crate::tf!("端口已改为 {}，下次启动生效", p), false);
                                                 self.refresh();
                                             }
@@ -1472,8 +1473,14 @@ impl eframe::App for App {
                                         ))
                                     };
                                     if resp.clicked() && s.kind != k && !kind_locked {
+                                        let old_key = script::script_key(&s);
                                         match script::move_script_kind(&s.path, k) {
                                             Ok(new_path) => {
+                                                // pid 与端口覆盖都按路径 key 索引，换目录后要跟着搬
+                                                script::transfer_script_key(
+                                                    &old_key,
+                                                    &new_path.to_string_lossy(),
+                                                );
                                                 self.selected =
                                                     Some(SelectedItem::Script(new_path));
                                                 self.refresh();

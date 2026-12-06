@@ -5,6 +5,31 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [Unreleased]
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **分类元数据歧义**：归到「SD（Diffusers）」时会写 `@kind sd`，而 `@kind sd` 历来指 ComfyUI，下次扫描变回 ComfyUI。现在 `@kind` 用能原样读回的 token（Diffusers → `diffusers`），目录仍放 `sd/`。
+- **导入脚本路径带空格**：`--config "C:\Program Files\Strata\...json"` 这类写法以前按空白拆 token 会拆断，启动参数写不回去。改为引号感知的命令行拆分，`--engine=strata` 也能识别为 Strata。
+- **自动开浏览器设置对导入脚本无效**：Strata 的 `run-*.bat` 写死 `--open`，且 server.py 不读 `AI_OPEN_BROWSER`；关闭该设置时启动器现在会在启动副本里摘掉 `--open`。
+- **改分类后启停/端口记录错位**：`launch_pids` / `port_overrides` 以脚本路径为 key，移动文件后旧 key 停不掉进程、还可能被新脚本继承；现在移动时一并迁移。
+- **端口编辑框显示实际共享端口**：局域网共享时 `s.port` 是实际监听端口，点一下「保存端口」会把共享端口永久写回脚本；编辑框改用脚本里配置的端口。
+- **非 UTF-8 脚本直接消失**：GBK/ANSI 编码的旧脚本以前 `read_to_string` 失败就被扫描静默跳过（导入成功但列表没有）。现在有损读入可正常显示/启动；改写（改名/备注/端口）会被拒绝并提示先另存为 UTF-8，避免把中文注释焊成 `�`。
+- **上下文参数 flag 猜测**：配置里没有上下文 flag 时按架构选（Qwen4 `.strata` → `--max-ctx`、Ling → `--ctx`、hy4-flash → `--context`，其它 `--max-context`），不再一律写 `--max-context`（猜错引擎会拒启）。
+- **运行配置防误伤**：`--config` 指向的 JSON 不是 Strata 运行配置（无 `args` 数组）时拒绝改写；`server.py` 行只在带 strata/serve 特征时才追加额外参数。
+
+#### 测试 (Testing)
+- 新增 8 个回归测试（分类 token 回读、Diffusers 移动、带空格 config 路径、`--engine=strata`、`--open` 剥离、按架构选 ctx flag、非运行配置拒绝、非 UTF-8 只读保护）；`cargo test` 81 passed / 0 failed，`cargo clippy --all-targets -- -D warnings` 0 warnings。
+
+### English
+
+#### Fixed
+- Category metadata ambiguity for Diffusers (`@kind sd` used to mean ComfyUI), whitespace-splitting of quoted `--config` paths, ignored browser-open setting for imported Strata scripts (`--open`), pid/port records not following a moved script, the port editor writing the LAN-share port back into the script, non-UTF-8 scripts silently disappearing from the list, arch-aware context flag fallback, and guards so only real Strata run configs / `server.py` wrapper lines are modified.
+- 81 tests passing, clippy clean.
+
+---
+
 ## [v1.2.1] - 2026-12-06
 
 ### 简体中文

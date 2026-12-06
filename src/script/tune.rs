@@ -384,11 +384,7 @@ pub struct StrataTuneParams {
 
 impl StrataTuneParams {
     pub fn from_content(content: &str) -> Self {
-        let tokens_of = |line: &str| -> Vec<String> {
-            line.split_whitespace()
-                .map(|t| t.trim_matches('"').trim_matches('\'').to_string())
-                .collect()
-        };
+        let tokens_of = |line: &str| -> Vec<String> { split_cmd_tokens(line) };
         let get_val = |flag: &str| -> String {
             let eq_prefix = format!("{}=", flag);
             for line in content.lines() {
@@ -692,6 +688,33 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
 
 // ============ 导入的 Strata 脚本：参数在运行配置 JSON 里 ============
 
+/// 按 shell/cmd 习惯拆一行参数：引号内的空格属于同一个 token，引号本身去掉。
+///
+/// Strata 生成的 `run-*.bat` 会把每个参数单独加引号，安装路径里也可能带空格
+/// （`C:\Program Files\Strata\...`）；`split_whitespace` 会把这种路径撕成两半。
+pub(crate) fn split_cmd_tokens(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// Strata 自己生成的 `run-*.bat` 不是 `strata launch`，而是
 /// `python …\serve\server.py --engine strata --config <run.json> --port …`：
 /// 引擎参数（上下文/KV/草稿…）在运行配置里，脚本行本身没有可写的开关。
@@ -701,10 +724,7 @@ pub fn strata_run_config_path(content: &str, script_dir: &Path) -> Option<PathBu
         if is_script_comment(line) {
             continue;
         }
-        let toks: Vec<String> = line
-            .split_whitespace()
-            .map(|t| t.trim_matches(['"', '\'']).to_string())
-            .collect();
+        let toks: Vec<String> = split_cmd_tokens(line);
         for (i, tok) in toks.iter().enumerate() {
             let raw = if let Some(v) = tok.strip_prefix("--config=") {
                 v
@@ -822,6 +842,26 @@ fn ctx_tokens_label(v: &str) -> String {
     }
 }
 
+/// 配置里没有任何上下文 flag 时，按架构选引擎认的那个名字。
+/// 猜错会让引擎启动即退（Qwen4 的 .strata 构建只认 `--max-ctx`），所以按
+/// Strata 自己 `strata_cli/launch/runner.py` 的规则来。
+fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[String]) -> &'static str {
+    let arch = cfg
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match arch.as_str() {
+        "qwen4exp_q4_lite" => {
+            let gguf = args.iter().any(|a| a.to_ascii_lowercase().ends_with(".gguf"));
+            if gguf { "--max-context" } else { "--max-ctx" }
+        }
+        "ling32" => "--ctx",
+        "hy4-flash" => "--context",
+        _ => "--max-context",
+    }
+}
+
 /// 读运行配置里的实际引擎参数（args + user_args），映射回启动器 UI 的字段。
 pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
     let raw = std::fs::read_to_string(path).ok()?;
@@ -872,6 +912,14 @@ pub fn save_strata_params_to_config(
     let raw = std::fs::read_to_string(path)?;
     let mut v: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    // 只改真正的 Strata 运行配置：脚本里的 --config 可能指向任意 JSON，
+    // 没有 args 数组就不当配置文件改（避免误伤别人的 JSON）。
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "不是 Strata 运行配置（缺少 args 数组）",
+        ));
+    }
     let obj = v.as_object_mut().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
     })?;
@@ -891,7 +939,7 @@ pub fn save_strata_params_to_config(
                 .iter()
                 .find(|f| flag_present(&eff, f))
                 .copied()
-                .unwrap_or("--max-context");
+                .unwrap_or_else(|| default_ctx_flag(obj, &eff));
             set_group(&mut groups, flag, Some(num));
         }
         None if !p.context.trim().is_empty() => {
@@ -993,6 +1041,12 @@ pub fn set_strata_config_port(path: &Path, port: &str) -> std::io::Result<()> {
     let raw = std::fs::read_to_string(path)?;
     let mut v: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "不是 Strata 运行配置（缺少 args 数组）",
+        ));
+    }
     let n = port
         .trim()
         .parse::<u64>()

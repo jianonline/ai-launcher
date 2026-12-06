@@ -1306,3 +1306,214 @@ fn test_strata_run_config_params_roundtrip() {
     let _ = std::fs::remove_dir_all(&td);
 }
 
+
+
+// ============ 分类元数据 / 导入脚本的边界情况 ============
+
+#[test]
+fn test_kind_meta_token_roundtrip() {
+    for k in [
+        ScriptKind::Llama,
+        ScriptKind::Strata,
+        ScriptKind::Sd,
+        ScriptKind::Diffusers,
+    ] {
+        assert_eq!(
+            ScriptKind::from_str(k.meta_token()),
+            k,
+            "meta_token({:?}) 必须能被 from_str 读回来",
+            k
+        );
+    }
+    // Diffusers 的目录叫 sd，但 `@kind sd` 历来指 ComfyUI —— 元数据不能用目录名
+    assert_eq!(ScriptKind::Diffusers.meta_token(), "diffusers");
+    assert_eq!(ScriptKind::Sd.meta_token(), "sd");
+    assert_eq!(ScriptKind::from_str("sd"), ScriptKind::Sd, "历史语义不能变");
+}
+
+#[test]
+fn test_move_script_kind_diffusers_stays_diffusers() {
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!("ai-launcher-kind-rt-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&td);
+    let llama = td.join("llama");
+    std::fs::create_dir_all(&llama).unwrap();
+    let src = llama.join("07-a.bat");
+    std::fs::write(&src, "@echo off\r\necho hi\r\n").unwrap();
+
+    let dst = move_script_kind_in(&td, &src, ScriptKind::Diffusers).unwrap();
+    assert_eq!(dst.parent(), Some(td.join("sd").as_path()));
+    let content = std::fs::read_to_string(&dst).unwrap();
+    assert!(content.contains("rem @kind diffusers"), "{content}");
+    // 回读：@kind diffusers → Diffusers（不会被 sd 目录名带偏，也不会变回 ComfyUI）
+    assert_eq!(
+        parse_meta(&content, "@kind").as_deref().map(ScriptKind::from_str),
+        Some(ScriptKind::Diffusers)
+    );
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_strata_run_config_path_with_spaces() {
+    // 安装路径带空格（C:\Program Files\Strata）时，引号内的空格不能被拆开
+    let content = concat!(
+        "@echo off\r\n",
+        "\"C:\\Program Files\\Strata\\python.exe\" \"C:\\Program Files\\Strata\\serve\\server.py\" ",
+        "\"--engine\" \"strata\" \"--config\" \"C:\\Program Files\\Strata\\install\\run x.json\" \"--port\" \"8080\"\r\n",
+    );
+    let p = strata_run_config_path(content, Path::new("C:\\unused"));
+    assert_eq!(
+        p,
+        Some(PathBuf::from(
+            "C:\\Program Files\\Strata\\install\\run x.json"
+        ))
+    );
+    // 普通写法也认
+    let content2 = "\"--config=run.json\"\r\n";
+    assert_eq!(
+        strata_run_config_path(content2, Path::new("/tmp/x")),
+        Some(PathBuf::from("/tmp/x/run.json"))
+    );
+}
+
+#[test]
+fn test_detect_kind_engine_equals_form() {
+    assert_eq!(
+        detect_kind_from_content("python serve/server.py --engine=\"strata\" --config x.json"),
+        Some(ScriptKind::Strata)
+    );
+}
+
+#[test]
+fn test_strip_open_flag() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "rem --open 注释里不要动\r\n",
+        "\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--port\" \"8080\" \"--open\"\r\n",
+    );
+    let out = super::launch::strip_open_flag(bat);
+    assert!(out.contains("rem --open 注释里不要动"), "注释不能动：{out}");
+    assert!(!out.contains("--port\" \"8080\" \"--open\""), "{out}");
+    assert!(out.contains("\"--port\" \"8080\""), "其它参数要保留：{out}");
+    assert!(out.contains("\r\n"), "CRLF 不能被打断");
+    // 不写引号的 --open 也要去掉
+    let out2 = super::launch::strip_open_flag("python server.py --port 8080 --open --x 1\n");
+    assert!(!out2.contains("--open"), "{out2}");
+    assert!(out2.contains("--x 1"));
+}
+
+#[test]
+fn test_strata_config_ctx_flag_follows_arch() {
+    // Qwen4 的 .strata 构建只认 --max-ctx，GGUF 构建认 --max-context：
+    // 配置里本来没有上下文 flag 时不能一律写 --max-context（引擎会拒绝并起不来）。
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!("ai-launcher-ctxflag-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&td);
+    if std::fs::create_dir_all(&td).is_err() {
+        return;
+    }
+    for (model, want) in [
+        ("m.strata", "--max-ctx"),
+        ("m.gguf", "--max-context"),
+    ] {
+        let cfg = td.join(format!("{model}.json"));
+        std::fs::write(
+            &cfg,
+            format!(
+                r#"{{"arch":"qwen4exp_q4_lite","model_name":"qwen4-35b-a3b","args":["--native","{model}"],"port":8080}}"#
+            ),
+        )
+        .unwrap();
+        let p = StrataTuneParams {
+            context: "64k".to_string(),
+            ..Default::default()
+        };
+        save_strata_params_to_config(&cfg, &p).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let user: Vec<&str> = v["user_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert_eq!(user, vec![want, "65536"], "{model} 的上下文 flag 写错了");
+        assert_eq!(
+            load_strata_params_from_config(&cfg).unwrap().context,
+            "64k",
+            "{model} 读回上下文失败"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_strata_config_rejects_non_run_config() {
+    // --config 指向的 JSON 不一定是 Strata 运行配置：没有 args 数组就不许改
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!("ai-launcher-notcfg-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&td);
+    if std::fs::create_dir_all(&td).is_err() {
+        return;
+    }
+    let f = td.join("other.json");
+    std::fs::write(&f, r#"{"hello":"world"}"#).unwrap();
+    let p = StrataTuneParams {
+        context: "32k".to_string(),
+        ..Default::default()
+    };
+    assert!(save_strata_params_to_config(&f, &p).is_err(), "不该改非运行配置");
+    assert!(set_strata_config_port(&f, "9000").is_err());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"hello":"world"}"#);
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_non_utf8_script_readable_but_not_rewritable() {
+    // 老 ANSI/GBK 脚本：能扫描/启动（有损读），但不能被静默改写成 UTF-8（会把中文变 �）
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!("ai-launcher-gbk-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&td);
+    if std::fs::create_dir_all(&td).is_err() {
+        return;
+    }
+    let f = td.join("01-gbk.bat");
+    // 合法 ASCII 命令 + 非 UTF-8 字节（0xD6 0xD0 是 GBK「中」的前半）
+    std::fs::write(
+        &f,
+        b"@echo off\r\nrem \xd6\xd0\xce\xc4\r\npython server.py --port 8080\r\n",
+    )
+    .unwrap();
+
+    let s = ModelScript {
+        num: "01".to_string(),
+        name: "gbk".to_string(),
+        kind: ScriptKind::Strata,
+        port: "8080".to_string(),
+        path: f.clone(),
+        running: false,
+        loading: false,
+        model_files: Vec::new(),
+    };
+    assert!(!s.read_content().is_empty(), "有损读不能丢正文");
+    assert!(s.read_content().contains("server.py"));
+    assert!(read_meta(&f, "@kind").is_none());
+    assert!(s.write_content("@echo off\r\n").is_err(), "非 UTF-8 不能改写");
+    assert!(set_meta(&f, "@kind", "strata").is_err());
+    // 文件内容不能被我们改掉
+    let after = std::fs::read(&f).unwrap();
+    assert_eq!(after, b"@echo off\r\nrem \xd6\xd0\xce\xc4\r\npython server.py --port 8080\r\n");
+    let _ = std::fs::remove_dir_all(&td);
+}

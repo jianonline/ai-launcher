@@ -387,6 +387,37 @@ pub fn port_override_for(key: &str) -> Option<String> {
     overrides().lock().ok().and_then(|g| g.get(key).cloned())
 }
 
+/// 脚本文件被移动/改分类后，把按「脚本路径」记录的 pid 与端口覆盖迁到新 key。
+///
+/// 不迁的话：旧记录停不掉进程，还会被将来恰好占用旧路径的新脚本继承（端口覆盖会被
+/// refresh 当成这条脚本实际在跑的端口），状态与启停都会错位。
+pub fn transfer_script_key(old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    let pid_snap = launch_pids().lock().ok().and_then(|mut g| {
+        let pid = g.remove(old)?;
+        g.insert(new.to_string(), pid);
+        Some(g.clone())
+    });
+    if let Some(s) = pid_snap {
+        save_launch_pids(&s);
+    }
+    let port_snap = overrides().lock().ok().and_then(|mut g| {
+        let port = g.remove(old)?;
+        g.insert(new.to_string(), port);
+        Some(g.clone())
+    });
+    if let Some(s) = port_snap {
+        save_overrides(&s);
+    }
+    if let Ok(mut g) = launch_marks().lock() {
+        if let Some(t) = g.remove(old) {
+            g.insert(new.to_string(), t);
+        }
+    }
+}
+
 pub fn lan_host() -> &'static str {
     if lan_share() {
         "0.0.0.0"

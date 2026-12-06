@@ -74,6 +74,20 @@ impl ScriptKind {
             _ => ScriptKind::Llama,
         }
     }
+
+    /// 写进 `@kind` 的值：必须能被 [`ScriptKind::from_str`] 原样读回来。
+    ///
+    /// 不能直接用目录名：Diffusers 的目录是 `sd`，而 `@kind sd` 历来指 ComfyUI
+    /// （历史脚本里 `sd/` 放 diffusers、`comfyui/` 里也有写 `@kind sd` 的），
+    /// 拿目录名当元数据会让「归到 SD」的脚本下次扫描变成 ComfyUI。
+    pub fn meta_token(&self) -> &'static str {
+        match self {
+            ScriptKind::Llama => "llama",
+            ScriptKind::Strata => "strata",
+            ScriptKind::Sd => "sd",
+            ScriptKind::Diffusers => "diffusers",
+        }
+    }
 }
 
 /// 无 @kind 元数据时，从脚本内容猜测引擎类别。
@@ -87,6 +101,7 @@ pub fn detect_kind_from_content(content: &str) -> Option<ScriptKind> {
     // 去掉引号，兼容 `"--engine" "strata"` 这种逐参数加引号的写法
     let sq = low.replace(['"', '\''], "");
     if sq.contains("--engine strata")
+        || sq.contains("--engine=strata")
         || sq.contains("strata.cmd")
         || sq.contains("\\strata\\")
         || sq.contains("/strata/")
@@ -211,11 +226,15 @@ impl ModelScript {
         ]
     }
     /// 读取脚本全文（供调参页展示/编辑）。
+    /// 非 UTF-8（老 ANSI/GBK 脚本）用有损解码：至少能扫描、启动、看元数据，
+    /// 不会因为一处中文注释编码不对就从列表里消失。
     pub fn read_content(&self) -> String {
-        std::fs::read_to_string(&self.path).unwrap_or_default()
+        read_script_text(&self.path).unwrap_or_default()
     }
     /// 原子写入脚本内容，避免写入中途崩溃或断电截断用户脚本。
+    /// 非 UTF-8 脚本拒绝改写：有损解码后的文本写回会把中文注释永久变成 `�`。
     pub fn write_content(&self, content: &str) -> std::io::Result<()> {
+        ensure_utf8_script(&self.path)?;
         crate::config::atomic_write(&self.path, content.as_bytes())
     }
     /// 日志文件路径（llama/sd 组写入 ~/.cache/ai-launcher/，saya 组在 saya-launcher）。
@@ -333,9 +352,8 @@ pub fn migrate_flat_scripts() -> usize {
         if num.len() != 2 || !num.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let Some(content) = read_script_text(&path) else {
+            continue;
         };
         let kind = parse_meta(&content, "@kind")
             .as_deref()
@@ -431,9 +449,8 @@ pub fn scan_scripts() -> Vec<ModelScript> {
                 }
             }
         }
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let Some(content) = read_script_text(&path) else {
+            continue;
         };
         // 解析元数据。判定优先级：@kind 注释 > 内容特征 > 所在分类子目录 > Llama 兜底
         // （scripts/strata/ 下的脚本没有 @kind 也归 strata，手动挪目录也能归对组。）
@@ -496,8 +513,9 @@ pub fn move_script_kind(path: &Path, kind: ScriptKind) -> std::io::Result<PathBu
 }
 
 pub fn move_script_kind_in(root: &Path, path: &Path, kind: ScriptKind) -> std::io::Result<PathBuf> {
-    // @kind 的值用 kind_dir 的形式（llama / strata / comfyui / sd），ScriptKind::from_str 认识
-    set_meta(path, "@kind", kind_dir(kind))?;
+    // @kind 的值用 meta_token()：必须能被 from_str 读回同一种类。
+    // （Diffusers 的目录叫 sd，但 `@kind sd` 历史上指 ComfyUI，不能混用。）
+    set_meta(path, "@kind", kind.meta_token())?;
     let target_dir = root.join(kind_dir(kind));
     if !path.starts_with(root) || path.parent() == Some(target_dir.as_path()) {
         return Ok(path.to_path_buf());
@@ -670,6 +688,13 @@ fn parse_meta(content: &str, key: &str) -> Option<String> {
 
 fn is_valid_port_str(s: &str) -> bool {
     !s.is_empty() && s.parse::<u16>().is_ok_and(|n| n > 0)
+}
+
+/// 脚本里实际配置的端口（@port / PORT= / --port），解析不到时用该组的默认端口。
+/// 局域网共享时 `ModelScript::port` 会被刷成「正在监听的共享端口」，
+/// 端口编辑框要用这个函数取值，否则点一下保存就把共享端口写回脚本了。
+pub fn configured_port(s: &ModelScript) -> String {
+    parse_port(&s.read_content()).unwrap_or_else(|| default_port(s.kind).to_string())
 }
 
 fn parse_port(content: &str) -> Option<String> {
@@ -870,9 +895,8 @@ pub fn check_script_paths(
     ];
     let mut out: Vec<PathIssue> = Vec::new();
     for s in scripts {
-        let content = match std::fs::read_to_string(&s.path) {
-            Ok(c) => c,
-            Err(_) => continue,
+        let Some(content) = read_script_text(&s.path) else {
+            continue;
         };
         for path in abs_paths(&content) {
             if std::path::Path::new(&path).exists() {
@@ -906,7 +930,8 @@ pub fn check_script_paths(
 /// 按 check_script_paths 的结果改脚本：把失效路径换成设置里的新路径。
 /// 保留原来的换行风格（.bat 必须 CRLF），并先写一份 .bak；若原路径指向可执行文件，保留其文件名后缀。
 pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Result<usize> {
-    let content = std::fs::read_to_string(&s.path)?;
+    let content = read_script_text(&s.path)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "脚本读不到"))?;
     let mut fixed = content.clone();
     let mut n = 0usize;
     for it in issues {
@@ -944,6 +969,7 @@ pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Resul
         out.push_str(line);
         out.push_str(if crlf { "\r\n" } else { "\n" });
     }
+    ensure_utf8_script(&s.path)?;
     crate::config::atomic_write(&s.path, out.as_bytes())?;
     Ok(n)
 }
@@ -977,9 +1003,35 @@ pub fn find_bash() -> Option<String> {
     None
 }
 
+/// 读脚本正文：UTF-8 优先，非 UTF-8（老 ANSI/GBK 脚本）用有损解码。
+///
+/// 以前统一 `read_to_string`，一个 GBK 编码的中文注释就让整个脚本在扫描时被
+/// 静默丢弃（导入成功但列表里没有）。有损解码只用于读路径（识别/启动/看元数据），
+/// 真正要改写时会先过 `ensure_utf8_script`。
+pub(crate) fn read_script_text(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
+/// 改写守门：原文件不是 UTF-8 就拒绝写入。
+/// 有损解码后的文本写回，会把原文里的中文注释/名称永久变成 `�`。
+fn ensure_utf8_script(path: &Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(path)?;
+    if std::str::from_utf8(&bytes).is_err() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "脚本不是 UTF-8 编码，启动器不改写它（会破坏中文内容）；请先另存为 UTF-8",
+        ));
+    }
+    Ok(())
+}
+
 /// 读取脚本的元数据注释行值（`@name` / `@note` 等）。
 pub fn read_meta(path: &std::path::Path, key: &str) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = read_script_text(path)?;
     for line in content.lines() {
         let mut rest = line.trim();
         for pre in ["#", "rem ", "REM ", "Rem ", "::"] {
@@ -999,7 +1051,8 @@ pub fn read_meta(path: &std::path::Path, key: &str) -> Option<String> {
 /// 写入或替换脚本的元数据注释行（`@name` / `@note` 等）。
 /// .bat 用 `rem @key value` 前缀，其他用 `# @key value`；没有该行时插在文件开头（跳过 shebang / @echo off）。
 pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Result<()> {
-    let content = std::fs::read_to_string(path)?;
+    let content = read_script_text(path)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "脚本读不到"))?;
     let is_bat = path
         .extension()
         .and_then(|e| e.to_str())
@@ -1041,6 +1094,7 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
     // 保持原文件的换行风格：Windows 的 .bat 写成纯 LF 会被 cmd 按块撕行
     let sep = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let text = lines.join(sep) + sep;
+    ensure_utf8_script(path)?;
     crate::config::atomic_write(path, text.as_bytes())
 }
 

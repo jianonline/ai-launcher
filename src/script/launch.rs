@@ -15,7 +15,53 @@ pub struct LaunchPaths {
     pub open_browser: bool,
 }
 
-/// 把脚本里的端口写法替换成新端口。
+/// 去掉 Strata `run-*.bat` 里的 `--open`（用户在启动器里关了自动开浏览器）。
+/// Strata 的 server.py 不读 AI_OPEN_BROWSER，脚本里写死的 `--open` 会直接开网页。
+/// 注释行不动；保留其它参数与换行风格。
+pub(crate) fn strip_open_flag(content: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(?i)(^|\s)["']?--open["']?(\s|$)"#).expect("valid open regex")
+    });
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let mut out: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if is_script_comment_line(line) {
+            out.push(line.to_string());
+            continue;
+        }
+        out.push(
+            re.replace_all(line, |caps: &regex::Captures| {
+                let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let trail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                format!("{}{}", lead, trail)
+            })
+            .into_owned(),
+        );
+    }
+    let mut text = out.join(nl);
+    if trailing_nl {
+        text.push_str(nl);
+    }
+    text
+}
+
+fn is_script_comment_line(line: &str) -> bool {
+    let t = line.trim_start();
+    let low = t.to_ascii_lowercase();
+    t.starts_with('#')
+        || t.starts_with("::")
+        || low == "rem"
+        || low.starts_with("rem ")
+        || low.starts_with("rem\t")
+}
+
+/// 脚本里的端口写法替换成新端口。
 /// 脚本自己 `set "PORT=8080"` 是硬编码的，环境变量盖不住，只能改文本。
 pub(crate) fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
     let old = old.trim();
@@ -54,10 +100,19 @@ fn make_port_override_script(
     s: &ModelScript,
     new_port: &str,
     extra_args: &str,
+    strip_open: bool,
 ) -> std::io::Result<std::path::PathBuf> {
     let content = std::fs::read_to_string(&s.path)?;
+    let content = if strip_open {
+        strip_open_flag(&content)
+    } else {
+        content
+    };
     let rewritten = rewrite_port_text(&content, &s.port, new_port);
     let rewritten = inject_extra_args(&rewritten, extra_args);
+    // 不要在 .lan/ 下再分分类子目录：启动器自带的脚本用 `%~dp0..\xxx-path.bat`
+    // 定位路径文件，副本多一层就会找不到（不同分组的同名脚本只能接受这个
+    // 历史限制，重名时后启动的覆盖前一个副本）。
     let dir = scripts_dir().join(".lan");
     std::fs::create_dir_all(&dir)?;
     let name = s
@@ -198,6 +253,7 @@ pub fn start_script(
     // 局域网共享 / ComfyUI 调参都是「不碰原脚本，生成一份副本再跑」：
     // 共享时改端口，调参时把 @comfy_args 追加到启动行。
     let mut extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
+    let mut strata_cfg_based = false;
     // Strata 的视觉开关：@vision 非空且不是 auto 时追加 --vision <值>（off/on/gpu/cpu）。
     // 默认（不配置）交给 strata 自己判断：模型能读图、引擎有 picture reader 就自动开。
     if s.kind == ScriptKind::Strata {
@@ -206,6 +262,7 @@ pub fn start_script(
         let content = s.read_content();
         let script_dir = s.path.parent().unwrap_or_else(|| std::path::Path::new("."));
         let config_based = strata_run_config_path(&content, script_dir).is_some();
+        strata_cfg_based = config_based;
         if !config_based {
             if let Some(v) = read_meta(&s.path, "@vision") {
                 let v = v.trim().to_string();
@@ -249,9 +306,12 @@ pub fn start_script(
         .map(|np| np.trim().to_string())
         .filter(|np| !np.is_empty() && np != &s.port);
     let is_lan_override = override_port.is_some();
-    let launch_path = if is_lan_override || !extra_args.trim().is_empty() {
+    // 导入的 Strata 脚本会自己开浏览器（server.py 不认 AI_OPEN_BROWSER）；
+    // 启动器里关了「启动后自动打开浏览器」就在副本里摘掉 --open。
+    let strip_open = strata_cfg_based && !paths.open_browser;
+    let launch_path = if is_lan_override || !extra_args.trim().is_empty() || strip_open {
         let np = override_port.unwrap_or_else(|| s.port.clone());
-        match make_port_override_script(s, &np, &extra_args) {
+        match make_port_override_script(s, &np, &extra_args, strip_open) {
             Ok(p) => p,
             Err(e) => return Err(crate::tf!("生成启动副本失败：{}", e)),
         }
