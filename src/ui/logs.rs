@@ -29,6 +29,7 @@ impl App {
             if ui.button(i18n::t("清空日志")).clicked() {
                 if script::clear_log(s) {
                     self.log_cache.clear();
+                    self.log_gen = self.log_gen.wrapping_add(1);
                     self.set_msg(i18n::t("日志已清空"), false);
                 } else {
                     self.set_msg(i18n::t("日志被占用，等模型停稳再清"), true);
@@ -335,7 +336,10 @@ impl App {
                     if ui.button(crate::tf!("重启安装更新（v{}）", ver)).clicked() {
                         match crate::update::current_exe() {
                             Some(exe) => match crate::update::spawn_helper(tmp, &exe) {
-                                Ok(()) => std::process::exit(0),
+                                Ok(()) => {
+                                    script::flush_usage();
+                                    std::process::exit(0);
+                                }
                                 Err(e) => self.set_msg(crate::tf!("无法启动更新程序：{}", e), true),
                             },
                             None => self.set_msg(i18n::t("无法定位当前程序路径，无法安装更新"), true),
@@ -350,12 +354,12 @@ impl App {
                             .size(11.5),
                     );
                     if ui.button(i18n::t("重试下载")).clicked() {
-                        if let Some(upd) = upd_snap.as_ref() {
+                        if let Some(upd) = upd_snap.as_ref().filter(|u| u.asset_url.is_some()) {
                             let _ = self.spawn_update_download(ui.ctx(), upd);
                         }
                     }
                 });
-            } else if let Some(upd) = upd_snap.as_ref() {
+            } else if let Some(upd) = upd_snap.as_ref().filter(|u| u.asset_url.is_some()) {
                 let size_label = upd
                     .asset_size
                     .map(|s| format!(" · {}", fmt_bytes(s)))

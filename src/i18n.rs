@@ -787,6 +787,8 @@ static EN: &[(&str, &str)] = &[
     ("正在检查新版本…", "Checking for updates..."),
     ("发现新版本 v{}", "New version v{} available"),
     ("⬆ 新版本 v{}", "⬆ Update v{}"),
+    ("⬆ 重启更新 v{}", "⬆ Restart to update v{}"),
+    ("新版本已下载，点击前往「关于」页重启安装", "Update downloaded; click to open About and restart to install"),
     ("发现新版本 v{} · 前往下载", "New version v{} · Download"),
     ("点击前往 GitHub Releases 下载新版本", "Open GitHub Releases to download the new version"),
     ("当前已是最新版本", "Already up to date"),

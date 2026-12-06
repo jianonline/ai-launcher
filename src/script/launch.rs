@@ -112,8 +112,16 @@ pub(super) fn make_port_override_script_in(
     extra_args: &str,
     strip_open: bool,
 ) -> std::io::Result<std::path::PathBuf> {
-    let content = super::read_script_text(&s.path)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "脚本读不到"))?;
+    let raw = std::fs::read(&s.path)?;
+    // UTF-8 脚本按正常文本改写；非 UTF-8（如老 GBK/ANSI .bat）按单字节无损映射为 Latin-1 字符，
+    // 改写纯 ASCII 的端口/--open/额外参数后再原样还原字节，防止中文模型路径被有损解码破坏成 ``。
+    let (is_utf8, content) = match String::from_utf8(raw) {
+        Ok(text) => (true, text),
+        Err(e) => {
+            let losslessly_mapped: String = e.as_bytes().iter().map(|&b| b as char).collect();
+            (false, losslessly_mapped)
+        }
+    };
     let content = if strip_open {
         strip_open_flag(&content)
     } else {
@@ -131,6 +139,22 @@ pub(super) fn make_port_override_script_in(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("lan-{}.bat", s.num));
     let work = dir.join(&name);
+    let encode_out = |text: &str| -> Vec<u8> {
+        if is_utf8 {
+            text.as_bytes().to_vec()
+        } else {
+            let mut out = Vec::with_capacity(text.len());
+            let mut tmp = [0u8; 4];
+            for ch in text.chars() {
+                if (ch as u32) <= 0xFF {
+                    out.push(ch as u8);
+                } else {
+                    out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                }
+            }
+            out
+        }
+    };
     #[cfg(target_os = "windows")]
     {
         // Windows 的 cmd 对纯 LF 换行的 .bat 会按块乱读（set "PORT=..." 被拆成碎片），
@@ -140,12 +164,14 @@ pub(super) fn make_port_override_script_in(
             crlf.push_str(line);
             crlf.push_str("\r\n");
         }
-        crate::config::atomic_write(&work, crlf.as_bytes())?;
+        let bytes = encode_out(&crlf);
+        crate::config::atomic_write(&work, &bytes)?;
     }
     #[cfg(not(target_os = "windows"))]
     {
         // 反过来：Linux 的 bash 见到 CRLF 会报 bad interpreter，必须原样（LF）写。
-        crate::config::atomic_write(&work, rewritten.as_bytes())?;
+        let bytes = encode_out(&rewritten);
+        crate::config::atomic_write(&work, &bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

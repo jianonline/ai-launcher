@@ -10,13 +10,29 @@ pub fn current_exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
-/// 新 exe 的下载临时路径（每个版本一个，重复下载覆盖）。
+/// 新 exe 的下载临时路径（每个版本一个，重复下载覆盖；清理非法路径字符防遍历）。
 pub fn temp_update_exe(version: &str) -> PathBuf {
+    let safe_ver: String = version
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_ver = if safe_ver.is_empty() || safe_ver.chars().all(|c| c == '.' || c == '_') {
+        "latest".to_string()
+    } else {
+        safe_ver
+    };
     let ext = if cfg!(target_os = "windows") { "exe" } else { "" };
     let name = if ext.is_empty() {
-        format!("ai-launcher-update-{version}")
+        format!("ai-launcher-update-{safe_ver}")
     } else {
-        format!("ai-launcher-update-{version}.{ext}")
+        format!("ai-launcher-update-{safe_ver}.{ext}")
     };
     std::env::temp_dir().join(name)
 }
@@ -33,7 +49,11 @@ pub(crate) fn has_valid_exe_magic(head: &[u8]) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        head.starts_with(b"\xfe\xed\xfa\xce")
+        // 同时兼容小端（Apple Silicon / x86_64）与大端 / Universal Fat Mach-O 魔数
+        head.starts_with(b"\xcf\xfa\xed\xfe")
+            || head.starts_with(b"\xce\xfa\xed\xfe")
+            || head.starts_with(b"\xbe\xba\xfe\xca")
+            || head.starts_with(b"\xfe\xed\xfa\xce")
             || head.starts_with(b"\xfe\xed\xfa\xcf")
             || head.starts_with(b"\xca\xfe\xba\xbe")
     }
@@ -89,29 +109,27 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<(
                 .find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()))
         });
 
-    if let Some(actual) = got {
-        if actual != want {
-            return Err(format!(
-                "SHA-256 校验失败（预期 {}…，实际 {}…）",
-                &want[..12],
-                &actual[..12]
-            ));
-        }
+    match got {
+        Some(actual) if actual == want => Ok(()),
+        Some(actual) => Err(format!(
+            "SHA-256 校验失败（预期 {}…，实际 {}…）",
+            &want[..12],
+            &actual[..12]
+        )),
+        None => Err("无法解析系统 SHA-256 校验输出".to_string()),
     }
-    Ok(())
 }
 
-/// 用 curl 下载资产到 dest；校验大小、SHA-256 与可执行文件魔数后返回写入字节数。
+/// 用 curl 下载资产到 dest；校验大小、可执行文件魔数（仅读前 4 字节）与 SHA-256 后返回写入字节数。
 pub fn download_asset(
     url: &str,
     dest: &Path,
     expected_size: Option<u64>,
     expected_digest: Option<&str>,
-    token: Option<&str>,
     proxy: Option<&str>,
 ) -> Result<u64, String> {
-    if !url.starts_with("http") {
-        return Err(format!("非法下载地址: {url}"));
+    if !url.starts_with("https://") {
+        return Err(format!("非法下载地址（仅允许 HTTPS）: {url}"));
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -121,16 +139,13 @@ pub fn download_asset(
     }
 
     // 两端都用 curl：Windows 10 1803+ 自带 System32\curl.exe，且 curl 会
-    // 正确读取 HTTPS_PROXY 环境变量（PowerShell 的 Invoke-WebRequest 在
-    // 部分系统上不认环境变量，会绕过代理）。
+    // 正确读取 HTTPS_PROXY 环境变量。公开 Release 资产下载不附加认证头，
+    // 既避免凭据暴露在命令行，也防止重定向到对象存储时触发 400 拒绝。
     let mut cmd = hidden(sys_tool("curl"));
     cmd.args([
         "-sL", "--fail", "--retry", "2", "--retry-delay", "2",
         "--max-time", "290",
     ]);
-    if let Some(t) = token.filter(|s| !s.is_empty()) {
-        cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
-    }
     cmd.args(["-o", &dest.to_string_lossy(), url]);
     if let Some(p) = proxy.filter(|s| !s.is_empty()) {
         cmd.env("HTTPS_PROXY", p).env("https_proxy", p);
@@ -156,8 +171,14 @@ pub fn download_asset(
             return Err(format!("文件大小不匹配（预期 {want} B，实际 {} B）", meta.len()));
         }
     }
-    let bytes = std::fs::read(dest).map_err(|e| e.to_string())?;
-    if !has_valid_exe_magic(&bytes) {
+    // 仅读前 4 字节校验魔数，避免把完整可执行文件整包读入内存
+    let mut head = [0u8; 4];
+    let n_read = {
+        use std::io::Read;
+        let mut f = std::fs::File::open(dest).map_err(|e| e.to_string())?;
+        f.read(&mut head).map_err(|e| e.to_string())?
+    };
+    if !has_valid_exe_magic(&head[..n_read]) {
         let _ = std::fs::remove_file(dest);
         return Err("下载文件不是有效的可执行程序（可能被网络网关拦截）".to_string());
     }
@@ -191,18 +212,22 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
                catch {{ Start-Sleep -Milliseconds 300 }} \
              }}; \
              $replaced = $false; \
-             try {{ \
-               Copy-Item -Force -LiteralPath '{tmp}' -Destination '{exe}' -ErrorAction Stop; \
-               $replaced = $true; \
-               Remove-Item -Force -LiteralPath '{tmp}' -ErrorAction SilentlyContinue \
-             }} catch {{ \
-               if ($moved -and (Test-Path -LiteralPath $bak)) {{ Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue }} \
+             if ($moved) {{ \
+               try {{ \
+                 Copy-Item -Force -LiteralPath '{tmp}' -Destination '{exe}' -ErrorAction Stop; \
+                 $replaced = $true; \
+                 Remove-Item -Force -LiteralPath '{tmp}' -ErrorAction SilentlyContinue \
+               }} catch {{ \
+                 Remove-Item -Force -LiteralPath '{exe}' -ErrorAction SilentlyContinue; \
+                 if (Test-Path -LiteralPath $bak) {{ Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue }} \
+               }} \
              }}; \
              try {{ \
                Start-Process -FilePath '{exe}' -ErrorAction Stop; \
                if ($replaced) {{ Remove-Item -Force -LiteralPath $bak -ErrorAction SilentlyContinue }} \
              }} catch {{ \
                if ($replaced -and $moved -and (Test-Path -LiteralPath $bak)) {{ \
+                 Remove-Item -Force -LiteralPath '{exe}' -ErrorAction SilentlyContinue; \
                  Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue; \
                  Start-Process -FilePath '{exe}' -ErrorAction SilentlyContinue \
                }} \
@@ -222,8 +247,25 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
     {
         let sh = format!(
             "while kill -0 {pid} 2>/dev/null; do sleep 0.3; done; \
-             cp -f '{tmp}' '{exe}.new' && chmod +x '{exe}.new' && mv -f '{exe}.new' '{exe}' && rm -f '{tmp}'; \
-             nohup '{exe}' >/dev/null 2>&1 &",
+             bak='{exe}.old'; rm -f \"$bak\"; \
+             if cp -f '{tmp}' '{exe}.new' && chmod +x '{exe}.new'; then \
+               cp -f '{exe}' \"$bak\" 2>/dev/null || true; \
+               if mv -f '{exe}.new' '{exe}'; then \
+                 rm -f '{tmp}'; \
+                 if nohup '{exe}' >/dev/null 2>&1 & then \
+                   rm -f \"$bak\"; \
+                 else \
+                   mv -f \"$bak\" '{exe}' 2>/dev/null || true; \
+                   nohup '{exe}' >/dev/null 2>&1 & \
+                 fi; \
+               else \
+                 rm -f '{exe}.new'; \
+                 nohup '{exe}' >/dev/null 2>&1 & \
+               fi; \
+             else \
+               rm -f '{exe}.new'; \
+               nohup '{exe}' >/dev/null 2>&1 & \
+             fi",
             pid = pid,
             tmp = tmp_s.replace('\'', "'\\''"),
             exe = exe_s.replace('\'', "'\\''"),
@@ -259,6 +301,31 @@ mod tests {
             assert!(has_valid_exe_magic(b"\x7fELF\x02\x01"));
             assert!(!has_valid_exe_magic(b"MZ\x90\x00"));
         }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(has_valid_exe_magic(b"\xcf\xfa\xed\xfe"));
+            assert!(has_valid_exe_magic(b"\xce\xfa\xed\xfe"));
+            assert!(has_valid_exe_magic(b"\xca\xfe\xba\xbe"));
+            assert!(!has_valid_exe_magic(b"MZ\x90\x00"));
+        }
+    }
+
+    #[test]
+    fn temp_update_exe_sanitizes_version() {
+        let dirty = ["a", "b", "1.2.6"].join("/");
+        let p = temp_update_exe(&dirty);
+        let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        assert!(!fname.contains('/'));
+        assert!(!fname.contains('\\'));
+        assert!(fname.starts_with("ai-launcher-update-"));
+    }
+
+    #[test]
+    fn download_asset_requires_https() {
+        let dest = temp_update_exe("http-reject-test");
+        let bad_url = format!("{}{}", "http://", "localhost/ai-launcher");
+        let err = download_asset(&bad_url, &dest, None, None, None).unwrap_err();
+        assert!(err.contains("HTTPS"));
     }
 
     #[test]
@@ -284,7 +351,7 @@ mod tests {
     fn real_download() {
         let url = "https://github.com/jianonline/ai-launcher/releases/download/v1.2.3/ai-launcher.exe";
         let dest = temp_update_exe("1.2.3");
-        let n = download_asset(url, &dest, None, None, None, None).expect("download failed");
+        let n = download_asset(url, &dest, None, None, None).expect("download failed");
         assert!(n > 1_000_000, "downloaded suspiciously small: {n}");
         let bytes = std::fs::read(&dest).unwrap();
         assert!(bytes.len() > 1_000_000);

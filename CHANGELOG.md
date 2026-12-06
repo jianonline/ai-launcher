@@ -5,6 +5,42 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.2.6] - 2026-12-06
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复无匹配资产时自动更新状态永久锁死**：`spawn_update_download` 改为先确认存在平台资产 URL 再占用 `update_busy` 锁；「关于」页仅在存在当前平台产物时显示下载按钮，避免 macOS 或缺失资产版本陷入无限转圈。
+- **修复 Windows 自动更新回滚静默失败**：`spawn_helper` 在新版启动异常回滚前先删除已写入的新 `.exe` 再还原 `.old`（避免 PowerShell 5.1 下 `Move-Item -Force` 因目标已存在而失败），且仅在旧版成功移走为 `.old` 后才执行覆写；Linux/Unix 同步补齐 `.old` 备份与异常回滚。
+- **修复后台扫描与 `scan_epoch` 冲突导致 UI 线程重复扫盘**：拆分 `refresh()`（显式操作后同步重扫并递增 `scan_epoch`）与 `refresh_from_bg()`（后台探活/扫描完成后的轻量状态同步），并将 `cleanup_stale_lan_copies()` 移至后台扫描线程，彻底消除每 3 秒主线程同步读盘。
+- **修复自动更新下载 Token 命令行暴露与跨重定向 400 风险**：公开 Release 资产下载不再通过 `curl -H` 传递 `Authorization` 头；同步收紧下载地址仅允许 `https://`、清理临时文件名版本号字符、仅读取前 4 字节校验魔数并修复 macOS 小端 Mach-O 魔数判断；SHA-256 工具输出无法解析时明确报错。
+- **修复 GBK 脚本生成 `.lan/` 副本破坏中文路径**：`make_port_override_script_in` 对非 UTF-8 脚本改用单字节无损映射改写纯 ASCII 参数，完整保留原始 GBK 中文模型路径字节。
+- **修复重启安装更新丢用量与手动清/刷日志统计滞后**：点击「重启安装更新」退出前先调用 `script::flush_usage()` 落盘 Token 用量；日志页清空与手动刷新日志时同步递增 `log_gen` 刷新速度缓存。
+
+#### 改进 (Improved)
+- **顶部栏更新徽标直达安装**：新版本下载就绪后，顶部栏切换为绿色「⬆ 重启更新 vX.Y.Z」，点击直接跳转「关于」页安装，不再多余打开浏览器。
+
+#### 测试 (Testing)
+- 增强 GBK `.lan/` 启动副本测试断言原始中文路径字节无损保留；新增更新版本号路径清理、非 HTTPS 地址拦截及 macOS 小端 Mach-O 魔数单元测试。
+
+### English
+
+#### Fixed
+- **Fixed permanent `update_busy` lock when no platform asset exists**: Checked `asset_url` before setting `update_busy` in `spawn_update_download`, and hid the About-page download button when no matching platform binary is published.
+- **Fixed silent Windows updater rollback failure**: Removed the newly written `.exe` before restoring `.old` on launch failure (PowerShell 5.1 `Move-Item -Force` fails if destination exists), guarded overwrite on successful `.old` backup, and added symmetric `.old` backup & rollback for Linux/Unix.
+- **Fixed background scan / `scan_epoch` conflict causing repeated UI-thread disk scans**: Split explicit `refresh()` from lightweight `refresh_from_bg()` so background process/GPU probes no longer trigger synchronous `scan_scripts()` or bump `scan_epoch`, and moved `cleanup_stale_lan_copies()` off the 3-second UI tick into the background scan thread.
+- **Hardened self-update downloads**: Stopped passing `Authorization` headers via `curl -H` CLI args (preventing process-list leakage and object-storage 400 errors on redirect), enforced `https://` URLs, sanitized version strings in temp filenames, read only the first 4 bytes for magic verification, fixed little-endian macOS Mach-O magic detection, and errored when SHA-256 tool output cannot be parsed.
+- **Fixed GBK `.lan/` launch copies corrupting Chinese paths**: Preserved raw non-UTF-8 bytes losslessly when rewriting ASCII flags (`PORT=`, `--port`, `--open`, extra args) for non-UTF-8 scripts.
+- **Fixed lost usage on updater restart & stale speed cache after log clear/reload**: Flushed token usage via `script::flush_usage()` before exiting for self-update, and incremented `log_gen` when clearing or manually reloading logs.
+
+#### Improved
+- **Top-bar badge jumps straight to About when ready**: Switched the top-bar badge to a green `⬆ Restart to update vX.Y.Z` button once downloaded, navigating directly to the About tab instead of opening a browser.
+
+#### Testing
+- Strengthened GBK `.lan/` override test to assert lossless preservation of raw GBK Chinese model path bytes; added unit tests for version filename sanitization, non-HTTPS rejection, and little-endian macOS Mach-O magic bytes.
+
+---
+
 ## [v1.2.5] - 2026-12-06
 
 ### 简体中文

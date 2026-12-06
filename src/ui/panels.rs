@@ -85,15 +85,15 @@ impl eframe::App for App {
         };
         ctx.request_repaint_after(poll_interval.saturating_sub(self.last_refresh.elapsed()));
 
-        // 后台进程/GPU 探测、scripts 扫描完成后立刻同步到界面，避免多等一个轮询周期
-        if self
+        // 后台进程/GPU 探测、scripts 扫描完成后立刻同步到界面（不触发 UI 线程同步扫盘）
+        let probe_ready = self
             .probe_dirty
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-            || self
-                .scan_dirty
-                .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            self.refresh();
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        let scan_ready = self
+            .scan_dirty
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        if probe_ready || scan_ready {
+            self.refresh_from_bg(scan_ready);
         }
 
         // 按活跃/空闲间隔触发后台探测（由 probe_dirty 驱动 refresh，避免同步重刷）
@@ -511,7 +511,23 @@ impl eframe::App for App {
                     theme::chip(ui, &crate::tf!("显存 {}", self.status.vram), th.text_weak);
                     theme::chip(ui, &self.status.temp, th.text_weak);
                     theme::chip(ui, &format!("GPU {}", self.status.util), th.text_weak);
-                    if let Some(upd) = self.app_update.clone() {
+                    if let Some((_, ver)) = self.update_ready.clone() {
+                        ui.add_space(6.0);
+                        let btn = egui::Button::new(
+                            egui::RichText::new(crate::tf!("⬆ 重启更新 v{}", ver))
+                                .size(11.5)
+                                .color(egui::Color32::from_rgb(80, 200, 120))
+                                .strong(),
+                        )
+                        .rounding(egui::Rounding::same(12.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(i18n::t("新版本已下载，点击前往「关于」页重启安装"))
+                            .clicked()
+                        {
+                            self.tab = Tab::About;
+                        }
+                    } else if let Some(upd) = self.app_update.clone() {
                         ui.add_space(6.0);
                         let btn = egui::Button::new(
                             egui::RichText::new(crate::tf!("⬆ 新版本 v{}", upd.latest))
@@ -525,7 +541,11 @@ impl eframe::App for App {
                             .on_hover_text(i18n::t("点击前往 GitHub Releases 下载新版本"))
                             .clicked()
                         {
-                            open_in_browser(&upd.url);
+                            if upd.asset_url.is_some() {
+                                self.tab = Tab::About;
+                            } else {
+                                open_in_browser(&upd.url);
+                            }
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1765,10 +1785,12 @@ impl eframe::App for App {
                         ui.separator();
                         if ui.button(i18n::t("刷新日志")).clicked() {
                             self.log_cache = script::read_model_log_tail(&m, 200);
+                            self.log_gen = self.log_gen.wrapping_add(1);
                         }
                         if ui.button(i18n::t("清空日志")).clicked() {
                             if script::clear_model_log(&m) {
                                 self.log_cache.clear();
+                                self.log_gen = self.log_gen.wrapping_add(1);
                                 self.set_msg(i18n::t("日志已清空"), false);
                             } else {
                                 self.set_msg(i18n::t("日志被占用，等模型停稳再清"), true);

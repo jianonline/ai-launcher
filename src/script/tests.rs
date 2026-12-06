@@ -1530,7 +1530,9 @@ fn test_non_utf8_script_port_override_copy() {
         return;
     }
     let src = td.join("02-gbk-lan.bat");
-    let raw_bytes = b"@echo off\r\nrem \xd6\xd0\xce\xc4\xd7\xa2\xca\xcd\r\n\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--port\" \"8080\" \"--open\"\r\n";
+    // 含 GBK 中文注释与 GBK 中文模型路径（\xc4\xa3\xd0\xcd = GBK "模型"）
+    let gbk_path = b"D:\\\xc4\xa3\xd0\xcd\\qwen.gguf";
+    let raw_bytes = b"@echo off\r\nrem \xd6\xd0\xce\xc4\xd7\xa2\xca\xcd\r\nset \"MODEL=D:\\\xc4\xa3\xd0\xcd\\qwen.gguf\"\r\n\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--port\" \"8080\" \"--open\"\r\n";
     std::fs::write(&src, raw_bytes).unwrap();
 
     let s = ModelScript {
@@ -1546,7 +1548,12 @@ fn test_non_utf8_script_port_override_copy() {
 
     let copy_path = super::launch::make_port_override_script_in(&td.join(".lan"), &s, "9090", "--api-key secret", true)
         .expect("非 UTF-8 脚本生成 .lan 启动副本不应失败");
-    let copy_text = std::fs::read_to_string(&copy_path).unwrap();
+    let copy_bytes = std::fs::read(&copy_path).unwrap();
+    assert!(
+        copy_bytes.windows(gbk_path.len()).any(|w| w == gbk_path),
+        "GBK 中文模型路径字节必须原样保留，不得被替换为 U+FFFD"
+    );
+    let copy_text = String::from_utf8_lossy(&copy_bytes);
     assert!(copy_text.contains("9090"));
     assert!(!copy_text.contains("\"--open\""));
     assert!(copy_text.contains("--api-key secret"));

@@ -795,18 +795,13 @@ impl App {
     /// 后台下载新版本资产到临时目录（自动或手动触发）。下载完成后
     /// `BgUiResult::UpdateDownload` 会回传，UI 由此开启「重启安装更新」。
     pub(crate) fn spawn_update_download(&mut self, ctx: &egui::Context, info: &system::AppUpdateInfo) -> bool {
-        if self.update_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return false;
-        }
         let Some(url) = info.asset_url.clone() else {
             return false;
         };
+        if self.update_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
         let version = info.latest.clone();
-        let token = if self.config.github_token.trim().is_empty() {
-            None
-        } else {
-            Some(self.config.github_token.clone())
-        };
         let proxy = crate::engine::current_proxy();
         let proxy = if proxy.is_empty() { None } else { Some(proxy) };
         let tmp = update::temp_update_exe(&version);
@@ -823,7 +818,6 @@ impl App {
                 &tmp,
                 expected_size,
                 expected_digest.as_deref(),
-                token.as_deref(),
                 proxy.as_deref(),
             );
             let (temp, error) = match res {
@@ -1055,30 +1049,37 @@ impl App {
             .clone()
     }
 
+    /// 显式操作（导入/删除/改名/改分类等）后的即时同步刷新：递增 scan_epoch 废掉在途旧扫描，
+    /// 同步重扫 scripts/ 并清理 .lan/ 孤儿副本，再刷新运行状态。
     fn refresh(&mut self) {
-        // 采纳后台扫描的新结果（若有）；没有在途扫描时做一次同步扫描，
-        // 保证「操作后即刻刷新」（导入/移动/重命名等）仍有即时反馈。
-        let from_bg = self.scan_dirty.swap(false, std::sync::atomic::Ordering::SeqCst);
-        let pending = self
-            .scan_pending
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        match pending {
-            Some((epoch, fresh)) if epoch == self.scan_epoch => {
+        self.scan_epoch = self.scan_epoch.wrapping_add(1);
+        self.scan_dirty
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut g) = self.scan_pending.lock() {
+            *g = None;
+        }
+        self.scripts = script::scan_scripts();
+        script::cleanup_stale_lan_copies(&self.scripts);
+        self.refresh_state();
+    }
+
+    /// 后台探活/扫描完成后的轻量刷新：不触发 UI 线程同步扫盘，也不递增 scan_epoch；
+    /// 仅在后台扫描完成且 epoch 匹配时采纳新脚本列表。
+    pub(crate) fn refresh_from_bg(&mut self, accept_scan: bool) {
+        if accept_scan {
+            let pending = self
+                .scan_pending
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some((_, fresh)) = pending.filter(|(epoch, _)| *epoch == self.scan_epoch) {
                 self.scripts = fresh;
             }
-            Some(_) => {
-                self.scan_epoch = self.scan_epoch.wrapping_add(1);
-                self.scripts = script::scan_scripts();
-            }
-            None => {
-                if !from_bg {
-                    self.scan_epoch = self.scan_epoch.wrapping_add(1);
-                    self.scripts = script::scan_scripts();
-                }
-            }
         }
+        self.refresh_state();
+    }
+
+    fn refresh_state(&mut self) {
         // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 Arc 克隆（不吞锁中毒）
         let procs = self.procs_now();
         let launching = self.launching.clone();
@@ -1110,8 +1111,6 @@ impl App {
                 script::clear_port_override(&skey);
             }
         }
-        // 清掉 .lan/ 里因脚本被删/改名而成为孤儿的副本
-        script::cleanup_stale_lan_copies(&self.scripts);
         // 模型库直启的模型不在 self.scripts 里：单独统计运行/加载中的数量，供 update()
         // 的空闲降频判定。否则「只跑直启模型」会被误判为空闲而降到 10 秒轮询，
         // 显存/温度卡片与崩溃检测都会慢一个数量级（runbar 却仍显示运行中）。
@@ -1229,6 +1228,7 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let list = script::scan_scripts();
+            script::cleanup_stale_lan_copies(&list);
             if let Ok(mut g) = cell.lock() {
                 *g = Some((epoch, list));
             }
