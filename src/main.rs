@@ -335,10 +335,11 @@ struct App {
     procs_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 后台状态/进程探测完成后置 true，让下一帧立刻 refresh 同步最新结果
     probe_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// 后台 scripts 扫描：待消费的结果 / 占用标记 / 完成标记
-    scan_pending: std::sync::Arc<std::sync::Mutex<Option<Vec<script::ModelScript>>>>,
+    /// 后台 scripts 扫描：待消费的结果（含代次）/ 占用标记 / 完成标记
+    scan_pending: std::sync::Arc<std::sync::Mutex<Option<(u64, Vec<script::ModelScript>)>>>,
     scan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     scan_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    scan_epoch: u64,
     /// 本程序点过「启动」的脚本路径：只用来认领「加载中」，
     /// 同端口/同 gguf 的另一条不会被误标成黄圈。
     launching: std::collections::HashSet<String>,
@@ -573,6 +574,7 @@ impl App {
             scan_pending: std::sync::Arc::new(std::sync::Mutex::new(None)),
             scan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             scan_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scan_epoch: 0,
             launching: std::collections::HashSet::new(),
             last_launch: None,
             settings_section: 0,
@@ -806,13 +808,22 @@ impl App {
         let proxy = crate::engine::current_proxy();
         let proxy = if proxy.is_empty() { None } else { Some(proxy) };
         let tmp = update::temp_update_exe(&version);
+        let expected_size = info.asset_size;
+        let expected_digest = info.asset_digest.clone();
         let ctx = ctx.clone();
         let results = self.bg_ui_results.clone();
         let busy = self.update_busy.clone();
         self.update_error = None;
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
-            let res = update::download_asset(&url, &tmp, token.as_deref(), proxy.as_deref());
+            let res = update::download_asset(
+                &url,
+                &tmp,
+                expected_size,
+                expected_digest.as_deref(),
+                token.as_deref(),
+                proxy.as_deref(),
+            );
             let (temp, error) = match res {
                 Ok(_) => (Some(tmp), None),
                 Err(e) => (None, Some(e)),
@@ -1045,15 +1056,23 @@ impl App {
     fn refresh(&mut self) {
         // 采纳后台扫描的新结果（若有）；没有在途扫描时做一次同步扫描，
         // 保证「操作后即刻刷新」（导入/移动/重命名等）仍有即时反馈。
+        let from_bg = self.scan_dirty.swap(false, std::sync::atomic::Ordering::SeqCst);
         let pending = self
             .scan_pending
             .lock()
             .ok()
             .and_then(|mut g| g.take());
         match pending {
-            Some(fresh) => self.scripts = fresh,
+            Some((epoch, fresh)) if epoch == self.scan_epoch => {
+                self.scripts = fresh;
+            }
+            Some(_) => {
+                self.scan_epoch = self.scan_epoch.wrapping_add(1);
+                self.scripts = script::scan_scripts();
+            }
             None => {
-                if !self.scan_busy.load(std::sync::atomic::Ordering::Relaxed) {
+                if !from_bg {
+                    self.scan_epoch = self.scan_epoch.wrapping_add(1);
                     self.scripts = script::scan_scripts();
                 }
             }
@@ -1200,6 +1219,7 @@ impl App {
         if self.scan_busy.swap(true, Ordering::SeqCst) {
             return;
         }
+        let epoch = self.scan_epoch;
         let cell = self.scan_pending.clone();
         let busy = self.scan_busy.clone();
         let dirty = self.scan_dirty.clone();
@@ -1208,7 +1228,7 @@ impl App {
             let _guard = proc::BusyGuard::new(busy);
             let list = script::scan_scripts();
             if let Ok(mut g) = cell.lock() {
-                *g = Some(list);
+                *g = Some((epoch, list));
             }
             dirty.store(true, Ordering::SeqCst);
             ctx.request_repaint();

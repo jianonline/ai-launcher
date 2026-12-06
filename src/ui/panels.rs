@@ -91,7 +91,7 @@ impl eframe::App for App {
             .swap(false, std::sync::atomic::Ordering::SeqCst)
             || self
                 .scan_dirty
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                .load(std::sync::atomic::Ordering::SeqCst)
         {
             self.refresh();
         }

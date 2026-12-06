@@ -96,13 +96,14 @@ pub(crate) fn rewrite_port_text(content: &str, old: &str, new: &str) -> String {
 
 /// 局域网共享时用独立端口：复制一份脚本、把端口改掉，再启动这一份。
 /// 直接改原脚本会污染用户的文件，所以放 scripts/.lan/ 下。
-fn make_port_override_script(
+pub(super) fn make_port_override_script(
     s: &ModelScript,
     new_port: &str,
     extra_args: &str,
     strip_open: bool,
 ) -> std::io::Result<std::path::PathBuf> {
-    let content = std::fs::read_to_string(&s.path)?;
+    let content = super::read_script_text(&s.path)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "脚本读不到"))?;
     let content = if strip_open {
         strip_open_flag(&content)
     } else {

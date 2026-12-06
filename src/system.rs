@@ -1899,10 +1899,11 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
 pub struct AppUpdateInfo {
     pub latest: String,
     pub url: String,
-    /// 对应平台的下载资产（Windows: ai-launcher.exe；其他: ai-launcher），无匹配时为 None。
+    /// 对应平台的下载资产（Windows: ai-launcher.exe；Linux: ai-launcher），无匹配或未发布平台为 None。
     pub asset_name: Option<String>,
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
+    pub asset_digest: Option<String>,
 }
 
 /// 语义版本号比较：`latest` 严格大于 `current` 时返回 `true`。
@@ -1925,21 +1926,25 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
 
 const APP_REPO: &str = "jianonline/ai-launcher";
 
-/// 当前平台的发布资产名。
-pub fn platform_asset_name() -> &'static str {
+/// 当前平台的发布资产名（仅 CI 实际发布自更新二进制的平台返回 Some，其余平台返回 None 走浏览器兜底）。
+pub fn platform_asset_name() -> Option<&'static str> {
     if cfg!(target_os = "windows") {
-        "ai-launcher.exe"
+        Some("ai-launcher.exe")
+    } else if cfg!(target_os = "linux") {
+        Some("ai-launcher")
     } else {
-        "ai-launcher"
+        None
     }
 }
 
 /// 从 release JSON 里挑选当前平台的资产（不匹配时回落 None，让上层用浏览器兜底）。
-fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, Option<String>, Option<u64>) {
-    let want = platform_asset_name();
+fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, Option<String>, Option<u64>, Option<String>) {
+    let Some(want) = platform_asset_name() else {
+        return (None, None, None, None);
+    };
     let assets = match body.get("assets").and_then(|a| a.as_array()) {
         Some(a) => a,
-        None => return (None, None, None),
+        None => return (None, None, None, None),
     };
     for asset in assets {
         let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -1951,11 +1956,15 @@ fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, Option<Stri
             .and_then(|u| u.as_str())
             .map(str::to_string);
         let size = asset.get("size").and_then(|s| s.as_u64());
+        let digest = asset
+            .get("digest")
+            .and_then(|d| d.as_str())
+            .map(str::to_string);
         if url.is_some() {
-            return (Some(name.to_string()), url, size);
+            return (Some(name.to_string()), url, size, digest);
         }
     }
-    (None, None, None)
+    (None, None, None, None)
 }
 
 /// 检测 ai-launcher 本身在 GitHub Releases 上的最新版本（后台线程调用）。
@@ -1975,13 +1984,14 @@ pub fn check_app_latest(token: Option<&str>) -> Option<AppUpdateInfo> {
         .filter(|s| s.starts_with("https://github.com/"))
         .map(str::to_string)
         .unwrap_or(fallback_url);
-    let (asset_name, asset_url, asset_size) = pick_platform_asset(&root);
+    let (asset_name, asset_url, asset_size, asset_digest) = pick_platform_asset(&root);
     Some(AppUpdateInfo {
         latest,
         url,
         asset_name,
         asset_url,
         asset_size,
+        asset_digest,
     })
 }
 
@@ -2122,21 +2132,27 @@ mod tests {
     #[test]
     fn test_pick_platform_asset() {
         let json = r#"{"tag_name":"v1.2.3","html_url":"https://x","assets":[
-            {"name":"ai-launcher","browser_download_url":"https://x/ai-launcher","size":13404760},
-            {"name":"ai-launcher.exe","browser_download_url":"https://x/ai-launcher.exe","size":8020480}
+            {"name":"ai-launcher","browser_download_url":"https://x/ai-launcher","size":13404760,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"name":"ai-launcher.exe","browser_download_url":"https://x/ai-launcher.exe","size":8020480,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
         ]}"#;
         let root = serde_json::from_str(json).unwrap();
-        let (name, url, size) = pick_platform_asset(&root);
-        let expected = if cfg!(target_os = "windows") { "ai-launcher.exe" } else { "ai-launcher" };
-        assert_eq!(name.as_deref(), Some(expected));
-        assert!(url.unwrap().contains(expected));
-        assert!(size.unwrap() > 0);
+        let (name, url, size, digest) = pick_platform_asset(&root);
+        if let Some(expected) = platform_asset_name() {
+            assert_eq!(name.as_deref(), Some(expected));
+            assert!(url.unwrap().contains(expected));
+            assert!(size.unwrap() > 0);
+            assert!(digest.unwrap().starts_with("sha256:"));
+        } else {
+            assert_eq!(name, None);
+            assert_eq!(url, None);
+        }
         // 无匹配资产时返回 None，不 panic
         let empty = serde_json::from_str(r#"{"assets":[{"name":"other.bin"}]}"#).unwrap();
-        let (name, url, size) = pick_platform_asset(&empty);
+        let (name, url, size, digest) = pick_platform_asset(&empty);
         assert_eq!(name, None);
         assert_eq!(url, None);
         assert_eq!(size, None);
+        assert_eq!(digest, None);
     }
 
     #[test]

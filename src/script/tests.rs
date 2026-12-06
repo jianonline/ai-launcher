@@ -1517,3 +1517,41 @@ fn test_non_utf8_script_readable_but_not_rewritable() {
     assert_eq!(after, b"@echo off\r\nrem \xd6\xd0\xce\xc4\r\npython server.py --port 8080\r\n");
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[test]
+fn test_non_utf8_script_port_override_copy() {
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!("ai-launcher-gbk-lan-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&td);
+    if std::fs::create_dir_all(&td).is_err() {
+        return;
+    }
+    let src = td.join("02-gbk-lan.bat");
+    let raw_bytes = b"@echo off\r\nrem \xd6\xd0\xce\xc4\xd7\xa2\xca\xcd\r\n\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--port\" \"8080\" \"--open\"\r\n";
+    std::fs::write(&src, raw_bytes).unwrap();
+
+    let s = ModelScript {
+        num: "02".to_string(),
+        name: "gbk-lan".to_string(),
+        kind: ScriptKind::Strata,
+        port: "8080".to_string(),
+        path: src.clone(),
+        running: false,
+        loading: false,
+        model_files: Vec::new(),
+    };
+
+    let copy_path = super::launch::make_port_override_script(&s, "9090", "--api-key secret", true)
+        .expect("非 UTF-8 脚本生成 .lan 启动副本不应失败");
+    let copy_text = std::fs::read_to_string(&copy_path).unwrap();
+    assert!(copy_text.contains("9090"));
+    assert!(!copy_text.contains("\"--open\""));
+    assert!(copy_text.contains("--api-key secret"));
+    assert_eq!(std::fs::read(&src).unwrap(), raw_bytes);
+
+    let _ = std::fs::remove_file(&copy_path);
+    let _ = std::fs::remove_dir_all(&td);
+}

@@ -61,7 +61,13 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<(
         cmd.args(["-hashfile", &path.to_string_lossy(), "SHA256"]);
         crate::system::run_cmd_timeout(cmd, Duration::from_secs(30), false)
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    let (ok, out) = {
+        let mut cmd = hidden(sys_tool("shasum"));
+        cmd.args(["-a", "256"]).arg(path);
+        crate::system::run_cmd_timeout(cmd, Duration::from_secs(30), false)
+    };
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let (ok, out) = {
         let mut cmd = hidden(sys_tool("sha256sum"));
         cmd.arg(path);
