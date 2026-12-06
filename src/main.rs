@@ -335,6 +335,10 @@ struct App {
     procs_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 后台状态/进程探测完成后置 true，让下一帧立刻 refresh 同步最新结果
     probe_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 后台 scripts 扫描：待消费的结果 / 占用标记 / 完成标记
+    scan_pending: std::sync::Arc<std::sync::Mutex<Option<Vec<script::ModelScript>>>>,
+    scan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    scan_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// 本程序点过「启动」的脚本路径：只用来认领「加载中」，
     /// 同端口/同 gguf 的另一条不会被误标成黄圈。
     launching: std::collections::HashSet<String>,
@@ -566,6 +570,9 @@ impl App {
             procs: std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::from(""))),
             procs_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             probe_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scan_pending: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            scan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scan_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             launching: std::collections::HashSet::new(),
             last_launch: None,
             settings_section: 0,
@@ -1036,7 +1043,21 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        self.scripts = script::scan_scripts();
+        // 采纳后台扫描的新结果（若有）；没有在途扫描时做一次同步扫描，
+        // 保证「操作后即刻刷新」（导入/移动/重命名等）仍有即时反馈。
+        let pending = self
+            .scan_pending
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        match pending {
+            Some(fresh) => self.scripts = fresh,
+            None => {
+                if !self.scan_busy.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.scripts = script::scan_scripts();
+                }
+            }
+        }
         // 用后台线程写入的缓存（spawn_proc_probe），读锁只做一次 Arc 克隆（不吞锁中毒）
         let procs = self.procs_now();
         let launching = self.launching.clone();
@@ -1167,6 +1188,28 @@ impl App {
             let _guard = proc::BusyGuard::new(busy);
             let procs: std::sync::Arc<str> = system::all_processes().into();
             *cell.lock().unwrap_or_else(|e| e.into_inner()) = procs;
+            dirty.store(true, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+    }
+
+    /// 后台扫描 scripts 目录；完成后放入 scan_pending 并置 scan_dirty。
+    /// 同一时刻最多一轮：扫描进行中则直接返回。
+    fn spawn_scan(&self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        if self.scan_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let cell = self.scan_pending.clone();
+        let busy = self.scan_busy.clone();
+        let dirty = self.scan_dirty.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let list = script::scan_scripts();
+            if let Ok(mut g) = cell.lock() {
+                *g = Some(list);
+            }
             dirty.store(true, Ordering::SeqCst);
             ctx.request_repaint();
         });

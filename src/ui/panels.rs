@@ -57,6 +57,7 @@ impl eframe::App for App {
             self.startup_probed = true;
             self.spawn_proc_probe(ctx);
             self.spawn_status_probe(ctx);
+            self.spawn_scan(ctx);
             if self.config.auto_check_update {
                 let _ = self.spawn_app_update_check(ctx, false);
             }
@@ -84,10 +85,13 @@ impl eframe::App for App {
         };
         ctx.request_repaint_after(poll_interval.saturating_sub(self.last_refresh.elapsed()));
 
-        // 后台进程/GPU 探测完成后立刻同步到界面，避免多等一个轮询周期
+        // 后台进程/GPU 探测、scripts 扫描完成后立刻同步到界面，避免多等一个轮询周期
         if self
             .probe_dirty
             .swap(false, std::sync::atomic::Ordering::SeqCst)
+            || self
+                .scan_dirty
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             self.refresh();
         }
@@ -96,6 +100,7 @@ impl eframe::App for App {
         if self.last_refresh.elapsed() >= poll_interval {
             self.spawn_proc_probe(ctx);
             self.spawn_status_probe(ctx);
+            self.spawn_scan(ctx);
             self.last_refresh = std::time::Instant::now();
         }
 

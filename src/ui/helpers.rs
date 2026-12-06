@@ -2,6 +2,15 @@
 
 use crate::*;
 
+/// kdialog 是否可用：进程内只探测一次（每次弹对话框都 spawn 一个 --version 子进程太浪费）。
+#[cfg(not(target_os = "windows"))]
+fn kdialog_available() -> bool {
+    static KDDIALOG_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KDDIALOG_OK.get_or_init(|| {
+        crate::proc::hidden("kdialog").arg("--version").output().is_ok()
+    })
+}
+
 /// 一行「标签 + 输入框」，用在模型参数表里。
 pub(crate) fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, tuned: &str) {
     let t = tuned.trim();
@@ -149,7 +158,7 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
     #[cfg(not(target_os = "windows"))]
     {
         let zf = format!("--file-filter={}", i18n::t("Shell 脚本 | *.sh"));
-        let (prog, args): (&str, Vec<&str>) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
+        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
             ("kdialog", vec!["--getopenfilename", ".", "*.sh *.bash"])
         } else {
             ("zenity", vec!["--file-selection", zf.as_str()])
@@ -246,7 +255,7 @@ if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Enc
 
     #[cfg(not(target_os = "windows"))]
     {
-        let (prog, args): (&str, &[&str]) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
+        let (prog, args): (&str, &[&str]) = if kdialog_available() {
             ("kdialog", &["--getexistingdirectory", "."])
         } else {
             ("zenity", &["--file-selection", "--directory"])
@@ -289,7 +298,7 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
     #[cfg(not(target_os = "windows"))]
     {
         let zf = format!("--file-filter={}", i18n::t("模型文件 | *.gguf *.strata"));
-        let (prog, args): (&str, Vec<&str>) = if crate::proc::hidden("kdialog").arg("--version").output().is_ok() {
+        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
             ("kdialog", vec!["--getopenfilename", ".", "*.gguf *.strata"])
         } else {
             ("zenity", vec!["--file-selection", zf.as_str()])
