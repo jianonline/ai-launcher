@@ -1364,12 +1364,12 @@ fn test_strata_run_config_path_with_spaces() {
         "\"C:\\Program Files\\Strata\\python.exe\" \"C:\\Program Files\\Strata\\serve\\server.py\" ",
         "\"--engine\" \"strata\" \"--config\" \"C:\\Program Files\\Strata\\install\\run x.json\" \"--port\" \"8080\"\r\n",
     );
-    let p = strata_run_config_path(content, Path::new("C:\\unused"));
-    assert_eq!(
-        p,
-        Some(PathBuf::from(
-            "C:\\Program Files\\Strata\\install\\run x.json"
-        ))
+    // Windows 上它是绝对路径，Linux 上会按脚本目录拼接；两边都必须保住引号里的空格
+    let p = strata_run_config_path(content, Path::new("/unused")).expect("应识别 --config");
+    let flat = p.to_string_lossy().replace('\\', "/");
+    assert!(
+        flat.ends_with("Program Files/Strata/install/run x.json"),
+        "带空格的路径不能被拆断：{flat}"
     );
     // 普通写法也认
     let content2 = "\"--config=run.json\"\r\n";
