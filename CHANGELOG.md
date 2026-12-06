@@ -5,6 +5,22 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.2.4] - 2026-12-06
+
+### 简体中文
+
+#### 改进 (Improved)
+- **scripts 扫描后台化**：定时重扫 scripts 目录移到后台线程执行，UI 线程不再每 3 秒同步读盘解析（导入/移动后仍即时刷新）。
+- **kdialog 探测缓存**：Linux 下系统文件选择器的可用性只在进程内探测一次，不再每次弹对话框都 spawn 子进程。
+
+### English
+
+#### Improved
+- Script directory re-scan now runs on a background thread instead of synchronously on the UI thread every 3 seconds (post-action refresh still updates immediately).
+- kdialog availability is probed once per process instead of spawning a subprocess on every dialog open.
+
+---
+
 ## [v1.2.3] - 2026-12-06
 
 ### 简体中文
