@@ -5,6 +5,32 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.2.5] - 2026-12-06
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **自动更新校验与异常回滚**：下载更新资产后新增文件大小、可执行文件魔数（`MZ` / `ELF` / Mach-O）与 SHA-256 摘要校验（读取 GitHub Release API `digest`，调用系统原生 `certutil` / `sha256sum` / `shasum`），失败时自动清理临时文件；Windows 覆盖主程序前先重试备份为 `.old`，替换失败或新版启动异常时自动回滚并重启旧版；非 Windows/Linux 平台自动回退浏览器下载。
+- **后台脚本扫描防竞态**：为后台 `scripts/` 定时重扫引入 `scan_epoch` 校验，避免导入、改名或移动脚本后被旧的后台扫描结果覆盖。
+- **非 UTF-8（GBK）脚本启动副本兼容**：局域网共享与剥离 `--open` 生成 `.lan/` 启动副本时改用 `read_script_text`，修复 GBK/ANSI 编码脚本无法生成启动副本的问题。
+- **修复构建与依赖回归**：恢复被误覆写的 `Cargo.toml`、`Cargo.lock` 与 `src/proc.rs`（`BusyGuard` / `StaticBusyGuard` / `sys_tool`），并抽取 `ScanPending` 类型别名消除 `clippy::type_complexity` 告警，恢复全平台 `--locked` 测试与构建通过。
+
+#### 测试 (Testing)
+- 新增 SHA-256 摘要校验往返测试、可执行文件魔数校验、平台资产选择测试与隔离目录的 GBK `.lan` 启动副本测试。
+
+### English
+
+#### Fixed
+- **Self-update integrity verification & rollback**: Verified downloaded update binaries against expected file size, executable magic bytes (`MZ` / `ELF` / Mach-O), and SHA-256 digest from GitHub Releases (using native `certutil` / `sha256sum` / `shasum`), cleaning up invalid files automatically; Windows updater now backs up the current binary to `.old` with retries and rolls back / restarts the backup if replacement or launching the new binary fails; platforms without published binaries fall back to opening the release page in a browser.
+- **Prevented stale background scan overwrites**: Added `scan_epoch` tracking to background `scripts/` rescans so stale scan results can no longer overwrite fresh changes after importing, renaming, or moving scripts.
+- **GBK / non-UTF-8 launch copy compatibility**: Switched `.lan/` override copy creation to `read_script_text` so non-UTF-8 scripts launch cleanly under LAN sharing and `--open` stripping.
+- **Restored build & dependency integrity**: Restored `Cargo.toml`, `Cargo.lock`, and `src/proc.rs` (`BusyGuard`, `StaticBusyGuard`, `sys_tool`) after accidental overwrites and extracted `ScanPending` to satisfy `clippy::type_complexity` with zero warnings under `--locked`.
+
+#### Testing
+- Added unit tests for SHA-256 verification roundtrip, executable magic validation, platform asset selection, and isolated-directory GBK `.lan` override copies.
+
+---
+
 ## [v1.2.4] - 2026-12-06
 
 ### 简体中文

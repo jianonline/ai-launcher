@@ -4,34 +4,40 @@ version = "1.2.5"
 edition = "2021"
 rust-version = "1.89"
 description = "Local model launcher (Rust edition)"
-
-[dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
-egui = "0.31"
-# eframe 0.31 内置 egui-winit 默认带 x11+wayland，在无 libwayland-dev 的环境里也能编译
-# 默认开启 jpeg/png，用来解码内嵌的头像 PNG（saya.png）
-image = { version = "0.25", default-features = false, features = ["png"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-# 路径 / 参数在脚本里的匹配与改写（模型、上下文、并行、KV 等）
-regex = "1.11"
-# Windows 进程内存 / 父子关系 / 进程树，替代频繁 spawn tasklist / wmic / Get-CimInstance
-sysinfo = { version = "0.33", default-features = false, features = ["system"] }
-
-[target.'cfg(windows)'.dependencies]
-# Windows Job Object：把启动的子进程绑到启动器，启动器退出时子进程一并回收，不会留僵尸
-windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_System_JobObjects",
-    "Win32_System_Threading",
-] }
+license = "MIT"
+repository = "https://github.com/jianonline/ai-launcher"
+keywords = ["llm", "launcher", "llama-cpp", "gui", "egui"]
+categories = ["gui", "command-line-utilities", "multimedia::video"]
+exclude = ["/dist", "/target", "*.exe", "/scripts", "/docs-*.png"]
 
 [build-dependencies]
-# 把 assets/app.ico 嵌入 Windows 可执行文件资源，资源管理器 / 任务栏显示程序图标
-winresource = "0.1"
+winres = "0.1"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+egui_extras = { version = "0.29", features = ["image"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# `--wrap` 模式在 release（windows 子系统、无控制台）里接回父控制台，
+# 以及进程探活内核查询（OpenProcess），只在 Windows 上需要。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_Debug",
+] }
 
 [profile.release]
-opt-level = "z"
+opt-level = 2
 lto = true
-codegen-units = 1
 strip = true
