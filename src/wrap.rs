@@ -106,7 +106,15 @@ fn ts() -> String {
 
 #[cfg(not(windows))]
 fn ts() -> String {
-    "--:--:--".to_string()
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    format!("{:02}:{:02}:{:02}", hh, mm, ss)
 }
 
 fn write_stdout_line(s: &str) -> bool {

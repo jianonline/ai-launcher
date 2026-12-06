@@ -163,6 +163,29 @@ pub(crate) fn current_proxy() -> String {
         .unwrap_or_default()
 }
 
+fn github_token_store() -> &'static std::sync::Mutex<String> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(String::new()))
+}
+
+/// 设置 GitHub API Token：保存在进程内互斥锁中，启动下载子进程时经环境变量传入。
+pub fn set_github_token(t: &str) {
+    let v = t.trim();
+    if let Ok(mut g) = github_token_store().lock() {
+        g.clear();
+        g.push_str(v);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn current_github_token() -> String {
+    github_token_store()
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -186,6 +209,12 @@ fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
             cmd.env_remove("AI_LAUNCHER_PROXY");
         } else {
             cmd.env("AI_LAUNCHER_PROXY", proxy);
+        }
+        let gh_token = current_github_token();
+        if gh_token.is_empty() {
+            cmd.env_remove("AI_LAUNCHER_GH_TOKEN");
+        } else {
+            cmd.env("AI_LAUNCHER_GH_TOKEN", gh_token);
         }
         cmd.creation_flags(CREATE_NO_WINDOW);
         // 不 wait：让它在后台跑，Child 掉了进程也继续
@@ -361,7 +390,9 @@ try {{
     throw 'Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://'
   }}
   SetProg '检查更新' 0 {check_msg} $false $false '' ''
-  $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20' -Headers @{{ 'User-Agent' = 'ai-launcher' }} -TimeoutSec 40 @HT
+  $HDR = @{{ 'User-Agent' = 'ai-launcher' }}
+  if ($env:AI_LAUNCHER_GH_TOKEN) {{ $HDR['Authorization'] = 'Bearer ' + $env:AI_LAUNCHER_GH_TOKEN }}
+  $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20' -Headers $HDR -TimeoutSec 40 @HT
   $pats = {pats_ps}
   $pick = $null
   foreach ($r in $rels) {{
@@ -461,6 +492,12 @@ fn write_initial_job(kind: &str) {
 
 /// 启动 Strata 安装/更新（官方 setup.exe 静默装到程序子目录）。
 pub fn spawn_strata_install() -> std::io::Result<()> {
+    if !cfg!(target_os = "windows") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            crate::i18n::t("自动下载引擎目前仅支持 Windows，请手动指定目录"),
+        ));
+    }
     if ENGINE_JOB_STARTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,

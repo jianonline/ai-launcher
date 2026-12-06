@@ -475,13 +475,14 @@ impl StrataTuneParams {
     }
 }
 
-/// 从非注释行里删掉带值的 `--flag value` 或 `--flag=value`。
-fn remove_kv_flag_non_comment(content: &str, flag: &str) -> String {
+/// 从非注释行里删掉带值的 `--flag value` / `--flag=value`（支持含空格的引号值与负数，
+/// 不吞行尾续行符 `^`/`\` 或紧邻的下一开关；若存在无值裸开关也一并移除）。
+pub(super) fn remove_kv_flag_non_comment(content: &str, flag: &str) -> String {
     let crlf = content.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
     let pat = format!(
-        r#"(?i)(?:^|\s){}(?:=\S+|\s+\S+)"#,
+        r#"(?i)(?:^|\s){}(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|-\d\S*|[^\s^\\-]\S*))"#,
         regex::escape(flag)
     );
     let Ok(re) = regex::Regex::new(&pat) else {
@@ -500,7 +501,7 @@ fn remove_kv_flag_non_comment(content: &str, flag: &str) -> String {
     if trailing_nl {
         out.push_str(nl);
     }
-    out
+    remove_bool_flag_non_comment(&out, flag)
 }
 
 /// 从非注释行里删掉独立布尔参数 `--flag`（严格词边界，避免 `--turbo` 误删 `--turbo-max`）。
@@ -1419,14 +1420,19 @@ pub fn model_default_port(m: &crate::model_store::LlamaModel) -> &'static str {
 pub(super) fn vram_mb() -> Option<(u64, u64)> {
     #[cfg(target_os = "windows")]
     {
-        let out = crate::proc::hidden("nvidia-smi")
-            .args([
-                "--query-gpu=memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let mut cmd = crate::proc::hidden("nvidia-smi");
+        cmd.args([
+            "--query-gpu=memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ]);
+        let (ok, text) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            false,
+        );
+        if !ok && text.is_empty() {
+            return None;
+        }
         let line = text.lines().next()?;
         let mut it = line.split(',');
         let used = it.next()?.trim().parse::<u64>().ok()?;

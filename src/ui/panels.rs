@@ -560,8 +560,6 @@ impl eframe::App for App {
                 });
             });
 
-        // 进程快照：列表里判断模型是否在跑要拿它核对模型文件名
-        let procs_now = self.procs_now();
         egui::SidePanel::left("list")
             .resizable(true)
             .default_width(320.0)
@@ -662,8 +660,8 @@ impl eframe::App for App {
                                     .iter()
                                     .find(|x| x.name == name)
                                     .is_some_and(|m| {
-                                        script::model_running(m, &procs_now)
-                                            || script::model_loading(m, &procs_now)
+                                        let (r, l, _) = self.model_state(m);
+                                        r || l
                                     });
                                 let is_tuning = self
                                     .tune_busy
@@ -824,12 +822,9 @@ impl eframe::App for App {
                                     continue;
                                 }
                                 let is_sel = matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name);
-                                // 局域网共享时实际端口可能被换掉，优先用它
-                                let mport_owned = script::port_override_for(&format!("m:{}", m.name))
-                                    .unwrap_or_else(|| if m.port.is_empty() { script::model_default_port(m).to_string() } else { m.port.clone() });
+                                // 读取 refresh_state() 预计算的模型运行态与生效端口
+                                let (running, loading, mport_owned) = self.model_state(m);
                                 let mport = &mport_owned;
-                                let running = script::model_running(m, &procs_now);
-                                let loading = !running && script::model_loading(m, &procs_now);
                                 let (dot, dot_color) = if running {
                                     ("●", egui::Color32::from_rgb(150, 240, 190))
                                 } else if loading {
@@ -889,8 +884,8 @@ impl eframe::App for App {
                                     .iter()
                                     .find(|x| &x.name == old)
                                     .is_some_and(|m| {
-                                        script::model_running(m, &procs_now)
-                                            || script::model_loading(m, &procs_now)
+                                        let (r, l, _) = self.model_state(m);
+                                        r || l
                                     });
                                 let is_tuning = self
                                     .tune_busy
@@ -1024,7 +1019,8 @@ impl eframe::App for App {
                 .models
                 .iter()
                 .filter(|m| {
-                    script::model_running(m, &procs_now) || script::model_loading(m, &procs_now)
+                    let (r, l, _) = self.model_state(m);
+                    r || l
                 })
                 .cloned()
                 .collect();
@@ -1621,10 +1617,7 @@ impl eframe::App for App {
             } else if let Some(m) = self.selected_model() {
                 // 选中模型库模型：和脚本一样有状态卡 / 指标 / 调参
                 ui.label(egui::RichText::new(&m.name).size(20.0).strong());
-                let mport = script::port_override_for(&format!("m:{}", m.name))
-                    .unwrap_or_else(|| if m.port.is_empty() { script::model_default_port(&m).to_string() } else { m.port.clone() });
-                let mrunning = script::model_running(&m, &procs_now);
-                let mloading = !mrunning && script::model_loading(&m, &procs_now);
+                let (mrunning, mloading, mport) = self.model_state(&m);
                 let mactive = mrunning || mloading;
                 let is_strata = script::resolve_engine(&m) == "strata";
                 let eng_label = if is_strata { "strata" } else { "llama" };

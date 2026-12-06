@@ -270,15 +270,12 @@ impl App {
             return;
         }
 
-        let procs_now = self.procs_now();
-
         // 逐个展示模型
         let mut action_idx: Option<(usize, &'static str)> = None; // (索引, "start"/"stop"/"tune"/"delete")
         let mut idx = 0;
         while idx < self.model_store.models.len() {
             let m = &self.model_store.models[idx];
-            let mrunning = script::model_running(m, &procs_now);
-            let mloading = !mrunning && script::model_loading(m, &procs_now);
+            let (mrunning, mloading, _) = self.model_state(m);
             let mactive = mrunning || mloading;
             let is_strata = script::resolve_engine(m) == "strata";
             ui.group(|ui| {

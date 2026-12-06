@@ -1562,3 +1562,99 @@ fn test_non_utf8_script_port_override_copy() {
     let _ = std::fs::remove_file(&copy_path);
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[test]
+fn test_remove_kv_flag_preserves_continuation_and_handles_quotes() {
+    // 无值开关后紧跟续行符 ^ / \ 或下一个参数时，不能吞掉续行符或下一个参数
+    let bat = "@echo off\r\nREM -fa on\r\nllama-server.exe -fa ^\r\n  -ngl 99\r\n";
+    let out = super::tune::remove_kv_flag_non_comment(bat, "-fa");
+    assert!(out.contains("REM -fa on\r\n"), "注释行不能被改动: {out}");
+    assert!(
+        out.contains("llama-server.exe ^\r\n"),
+        "续行符 ^ 不能被吞掉: {out}"
+    );
+    assert!(out.contains("-ngl 99"), "后续参数不能丢失: {out}");
+
+    let sh = "llama-server -fa --ngl 99 --cache-ram -1 \\\n  --api-key \"hello world\" --x='a b'\n";
+    let out1 = super::tune::remove_kv_flag_non_comment(sh, "-fa");
+    assert!(!out1.contains("-fa"), "应移除裸 -fa: {out1}");
+    assert!(out1.contains("--ngl 99"), "不能吞掉紧邻的 --ngl: {out1}");
+
+    let out2 = super::tune::remove_kv_flag_non_comment(&out1, "--cache-ram");
+    assert!(!out2.contains("--cache-ram"), "应移除 --cache-ram: {out2}");
+    assert!(!out2.contains("-1"), "应一并移除负数值 -1: {out2}");
+    assert!(out2.contains("\\\n"), "行尾反斜杠续行符不能被吞掉: {out2}");
+
+    let out3 = super::tune::remove_kv_flag_non_comment(&out2, "--api-key");
+    assert!(
+        !out3.contains("hello") && !out3.contains("world"),
+        "带空格的双引号值应完整移除: {out3}"
+    );
+    let out4 = super::tune::remove_kv_flag_non_comment(&out3, "--x");
+    assert!(
+        !out4.contains("--x") && !out4.contains("a b"),
+        "带空格的单引号值应完整移除: {out4}"
+    );
+}
+
+#[test]
+fn test_chunked_body_complete() {
+    assert!(super::metrics::chunked_body_complete(b"0\r\n\r\n"));
+    assert!(super::metrics::chunked_body_complete(
+        b"5\r\nhello\r\n0\r\n\r\n"
+    ));
+    assert!(!super::metrics::chunked_body_complete(b"5\r\nhello\r\n"));
+    assert!(!super::metrics::chunked_body_complete(b""));
+}
+
+#[test]
+fn test_match_model_in_procs_empty_and_strata() {
+    let llama_m = crate::model_store::LlamaModel {
+        name: "Qwen".to_string(),
+        path: "/models/qwen-q4.gguf".to_string(),
+        engine: "llama".to_string(),
+        ..Default::default()
+    };
+    // 冷启动进程快照为空时不得误判为运行中
+    assert!(!super::process::match_model_in_procs(&llama_m, 100, "", true));
+    assert!(super::process::match_model_in_procs(
+        &llama_m,
+        100,
+        "100|llama-server|llama-server -m /models/qwen-q4.gguf --port 8092\n",
+        false
+    ));
+    assert!(!super::process::match_model_in_procs(
+        &llama_m,
+        100,
+        "100|llama-server|llama-server -m /models/other.gguf --port 8092\n",
+        false
+    ));
+
+    // Strata 直启：监听进程为 python serve.server，命令行不含模型文件名
+    let strata_m = crate::model_store::LlamaModel {
+        name: "Inkling".to_string(),
+        path: "/models/inkling.strata".to_string(),
+        engine: "strata".to_string(),
+        ..Default::default()
+    };
+    let strata_procs = "200|python.exe|python.exe -m serve.server --engine strata --port 8192\n";
+    assert!(super::process::match_model_in_procs(
+        &strata_m,
+        200,
+        strata_procs,
+        true
+    ));
+    assert!(!super::process::match_model_in_procs(
+        &strata_m,
+        200,
+        strata_procs,
+        false
+    ));
+    // 端口被无关进程占用时返回 false
+    assert!(!super::process::match_model_in_procs(
+        &strata_m,
+        300,
+        "300|node.exe|node.exe server.js\n",
+        true
+    ));
+}

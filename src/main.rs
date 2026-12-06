@@ -286,6 +286,9 @@ struct App {
     log_stats_cache: (u64, script::RuntimeStats),
     /// 模型库直启（非脚本）当前运行/加载中的模型数，用于空闲降频判定。
     active_models: usize,
+    /// 预计算的模型库条目运行态缓存（模型名 -> (running, loading, effective_port)），
+    /// 在 `refresh_state()` 中一次性计算，消除 UI 每帧遍历进程快照。
+    model_states: std::collections::HashMap<String, (bool, bool, String)>,
     /// 当前选中 strata 脚本的监控快照（带脚本 key 与指数退避冷却，防失败时高频起子进程）
     strata_cache: std::sync::Arc<std::sync::Mutex<Option<(String, script::StrataSnapshot)>>>,
     strata_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -407,8 +410,9 @@ enum Tab {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, cfg0: Config) -> Self {
-        // 代理要在任何下载发生之前进环境变量（引擎更新脚本读它）
+        // 代理与 GitHub Token 要在任何下载发生之前写入进程内状态（引擎更新脚本读它）
         engine::set_proxy(&cfg0.proxy);
+        engine::set_github_token(&cfg0.github_token);
         system::set_strata_hint(&cfg0.strata_path);
         i18n::set(match i18n::Lang::from_code(&cfg0.lang) {
             Some(l) => l,
@@ -544,6 +548,7 @@ impl App {
             log_gen: 0,
             log_stats_cache: (0, script::RuntimeStats::default()),
             active_models: 0,
+            model_states: std::collections::HashMap::new(),
             strata_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_probe_at: None,
@@ -1049,6 +1054,20 @@ impl App {
             .clone()
     }
 
+    /// 读取 `refresh_state()` 预计算的模型库条目状态 `(running, loading, effective_port)`，
+    /// 避免 UI 每帧遍历整份进程快照。
+    pub(crate) fn model_state(&self, m: &LlamaModel) -> (bool, bool, String) {
+        if let Some(st) = self.model_states.get(&m.name) {
+            return st.clone();
+        }
+        let port = if m.port.is_empty() {
+            script::model_default_port(m).to_string()
+        } else {
+            m.port.clone()
+        };
+        (false, false, port)
+    }
+
     /// 显式操作（导入/删除/改名/改分类等）后的即时同步刷新：递增 scan_epoch 废掉在途旧扫描，
     /// 同步重扫 scripts/ 并清理 .lan/ 孤儿副本，再刷新运行状态。
     fn refresh(&mut self) {
@@ -1114,12 +1133,25 @@ impl App {
         // 模型库直启的模型不在 self.scripts 里：单独统计运行/加载中的数量，供 update()
         // 的空闲降频判定。否则「只跑直启模型」会被误判为空闲而降到 10 秒轮询，
         // 显存/温度卡片与崩溃检测都会慢一个数量级（runbar 却仍显示运行中）。
-        self.active_models = self
-            .model_store
-            .models
-            .iter()
-            .filter(|m| script::model_running(m, &procs) || script::model_loading(m, &procs))
-            .count();
+        self.model_states.clear();
+        let mut active_models = 0usize;
+        for m in &self.model_store.models {
+            let running = script::model_running(m, &procs);
+            let loading = !running && script::model_loading(m, &procs);
+            let port = script::port_override_for(&format!("m:{}", m.name)).unwrap_or_else(|| {
+                if m.port.is_empty() {
+                    script::model_default_port(m).to_string()
+                } else {
+                    m.port.clone()
+                }
+            });
+            if running || loading {
+                active_models += 1;
+            }
+            self.model_states
+                .insert(m.name.clone(), (running, loading, port));
+        }
+        self.active_models = active_models;
         // 同端口只让一个脚本算「运行中」或「加载中」：预计算排序键，避免比较器内反复查 PID 与克隆字符串
         {
             let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();

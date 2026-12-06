@@ -616,11 +616,13 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
     stream.write_all(req.as_bytes()).ok()?;
 
     // 对端不一定按 Connection: close 收尾，读超时后 read_to_end 会返回 Err；
-    // 如果响应头带 Content-Length，读满后立刻返回，避免每次都傻等 800ms 读超时。
+    // 如果响应头带 Content-Length 或 Transfer-Encoding: chunked，读完后立刻返回，避免傻等 800ms 读超时。
     const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
     let mut expected_total: Option<usize> = None;
+    let mut is_chunked = false;
     loop {
         match stream.read(&mut tmp) {
             Ok(0) => break,
@@ -630,8 +632,9 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
                     break;
                 }
                 buf.extend_from_slice(&tmp[..n.min(remain)]);
-                if expected_total.is_none() {
+                if header_end.is_none() {
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
                         let header = String::from_utf8_lossy(&buf[..pos]);
                         for line in header.lines() {
                             if let Some((k, v)) = line.split_once(':') {
@@ -639,7 +642,10 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
                                     if let Ok(len) = v.trim().parse::<usize>() {
                                         expected_total = Some((pos + 4).saturating_add(len));
                                     }
-                                    break;
+                                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
                                 }
                             }
                         }
@@ -648,10 +654,11 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
                 if buf.len() >= MAX_RESP_BYTES {
                     break;
                 }
-                if let Some(total) = expected_total {
-                    if buf.len() >= total {
-                        break;
-                    }
+                if expected_total.is_some_and(|total| buf.len() >= total) {
+                    break;
+                }
+                if is_chunked && header_end.is_some_and(|hend| chunked_body_complete(&buf[hend..])) {
+                    break;
                 }
             }
             Err(_) => break,
@@ -663,15 +670,17 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
     if !(text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")) {
         return None;
     }
-    let (head, body) = text.split_once("\r\n\r\n")?;
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding") && l.to_ascii_lowercase().contains("chunked"));
+    let (_, body) = text.split_once("\r\n\r\n")?;
     if is_chunked {
         Some(decode_chunked_body(body))
     } else {
         Some(body.to_string())
     }
+}
+
+/// 判断 HTTP/1.1 chunked 响应体是否已收到结束块（`0\r\n\r\n`）。
+pub(super) fn chunked_body_complete(body: &[u8]) -> bool {
+    body == b"0\r\n\r\n" || body.ends_with(b"\r\n0\r\n\r\n")
 }
 
 /// 解析一行 Prometheus 指标，支持 `{label="带空格"}` 标签。
@@ -1056,7 +1065,7 @@ fn strata_preset_from_script(s: &ModelScript) -> Option<String> {
     let re = RE.get_or_init(|| {
         regex::Regex::new(r#"--save-preset\s+"?([A-Za-z0-9_.-]+)"#).expect("valid preset regex")
     });
-    let text = std::fs::read_to_string(&s.path).ok()?;
+    let text = super::read_script_text(&s.path)?;
     re.captures(&text)?.get(1).map(|m| m.as_str().to_string())
 }
 
@@ -1067,12 +1076,17 @@ pub fn strata_api_key_for_preset(preset: &str) -> Option<String> {
         return None;
     }
     let cmd = strata_cmd_from_env()?;
-    let key_out = strata_cli_command(&cmd)
-        .args(["launch", "--show-key", "--preset"])
-        .arg(preset)
-        .output()
-        .ok()?;
-    let key = String::from_utf8_lossy(&key_out.stdout).trim().to_string();
+    let mut c = strata_cli_command(&cmd);
+    c.args(["launch", "--show-key", "--preset"]).arg(preset);
+    let (ok, stdout) = crate::system::run_cmd_timeout(
+        c,
+        std::time::Duration::from_secs(10),
+        false,
+    );
+    if !ok && stdout.is_empty() {
+        return None;
+    }
+    let key = stdout.trim().to_string();
     if key.is_empty() {
         None
     } else {
@@ -1087,26 +1101,28 @@ pub fn strata_api_key(s: &ModelScript) -> Option<String> {
 }
 
 fn strata_snapshot_with_key(cmd: &std::path::Path, port: &str, key: &str) -> Option<StrataSnapshot> {
-    let out = strata_cli_command(cmd)
-        .args([
-            "monitor",
-            "--once",
-            "--output",
-            "json",
-            "--url",
-            &format!("http://127.0.0.1:{}", port),
-            "--credential-env",
-            "STRATA_API_KEY",
-            "--timeout",
-            "4",
-        ])
-        .env("STRATA_API_KEY", key)
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let mut c = strata_cli_command(cmd);
+    c.args([
+        "monitor",
+        "--once",
+        "--output",
+        "json",
+        "--url",
+        &format!("http://127.0.0.1:{}", port),
+        "--credential-env",
+        "STRATA_API_KEY",
+        "--timeout",
+        "4",
+    ])
+    .env("STRATA_API_KEY", key);
+    let (ok, text) = crate::system::run_cmd_timeout(
+        c,
+        std::time::Duration::from_secs(10),
+        false,
+    );
+    if !ok {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
     let start = text.find('{')?;
     let end = text.rfind('}')?;
     if end < start {

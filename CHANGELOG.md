@@ -5,6 +5,46 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.2.7] - 2026-12-06
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复模型库冷启动误亮与 Strata 直启模型无法标绿**：`model_running()` 在进程快照尚未返回（`procs` 为空）时不再误判端口上所有模型都在运行；针对 Strata 直启模型（监听进程为 `python -m serve.server`、命令行常不含模型文件名），改为校验端口属主确为 Strata 引擎并结合启动器归属判定。
+- **修复 `kill_owned_model_pids` / `kill_all_owned_pids` 持锁写盘**：将 `save_launch_pids()` 移至 `launch_pids()` 互斥锁作用域之外，消除与 `launch_pid_alive()` 的锁竞争。
+- **为端口探测、Strata 监控与显存查询补齐超时保护**：将 `process.rs`（`port_proc` / `collect_listening_ports` / `port_owner` / `port_pid`）、`metrics.rs`（`strata_api_key_for_preset` / `strata_snapshot_with_key`）及 `tune.rs`（Windows `vram_mb` `nvidia-smi`）中的无界 `.output()` 全部替换为 `run_cmd_timeout`（5s / 10s），防止系统工具或驱动异常挂死后台线程。
+- **修复 `http_get_auth` 读取 chunked 响应必等满 800ms 超时**：在读循环中识别 `Transfer-Encoding: chunked` 并在收到结束块（`0\r\n\r\n`）后立即返回。
+- **修复非 UTF-8（GBK）Strata 脚本无法读取预设名**：`strata_preset_from_script()` 改用 `read_script_text()`，恢复 GBK 编码 Strata 脚本的 API Key 与监控采集。
+- **修复 `remove_kv_flag_non_comment` 吞行尾续行符与截断带空格引号值**：升级正则支持含空格引号值与负数值，不吞行尾 `^` / `\` 或紧邻的下一开关，并同步清理无值裸开关。
+- **修复 llama.cpp 引擎更新未携带已配置 GitHub Token 及 Strata 安装非 Windows 未快速失败**：`engine.rs` 新增进程内 `set_github_token()` 并经 `AI_LAUNCHER_GH_TOKEN` 环境变量传入 PowerShell 请求头（降低 60 次/小时匿名限流风险）；`spawn_strata_install()` 在非 Windows 平台写盘前即快速返回错误。
+
+#### 改进 (Improved)
+- **消除 UI 每帧进程扫描与端口表深拷贝**：在 `App::refresh_state()` 预计算 `model_states` 缓存供侧边栏、运行栏、详情页、模型库与调参页直接读取；`port_cache` 升级为 `Arc<HashMap<String, u32>>` 实现 O(1) 零拷贝快照共享。
+- **补齐非 Windows `--wrap` 真实时间戳**：`wrap.rs` 非 Windows 平台改由 `SystemTime` 输出真实 `HH:MM:SS` 时间戳，替代固定占位符 `--:--:--`。
+
+#### 测试 (Testing)
+- 新增 `test_remove_kv_flag_preserves_continuation_and_handles_quotes`、`test_chunked_body_complete` 与 `test_match_model_in_procs_empty_and_strata` 单元测试。
+
+### English
+
+#### Fixed
+- **Fixed Model Library cold-start false positives & Strata direct-launch detection**: `model_running()` no longer marks models as running while the initial process snapshot is empty, and recognizes Strata direct-launched models (`python -m serve.server` without the model filename in cmdline) by verifying Strata port ownership plus launcher ownership.
+- **Removed disk I/O under mutex lock in `kill_owned_model_pids` / `kill_all_owned_pids`**: Cloned state inside `launch_pids().lock()` and called `save_launch_pids()` after dropping the lock.
+- **Added timeouts to all remaining unbounded `.output()` calls**: Routed `process.rs` (`port_proc`, `collect_listening_ports`, `port_owner`, `port_pid`), `metrics.rs` (`strata_api_key_for_preset`, `strata_snapshot_with_key`), and `tune.rs` (Windows `vram_mb` `nvidia-smi`) through `run_cmd_timeout` (5s / 10s).
+- **Fixed 800ms read-timeout stalls on HTTP chunked responses**: Detected `Transfer-Encoding: chunked` in `http_get_auth()` and exited immediately upon receiving the terminating `0\r\n\r\n` chunk.
+- **Fixed GBK/non-UTF-8 Strata preset extraction**: Switched `strata_preset_from_script()` to `read_script_text()` so non-UTF-8 Strata scripts resolve API keys and monitoring properly.
+- **Fixed `remove_kv_flag_non_comment` swallowing continuations & truncating quoted values**: Handled quoted values with spaces and negative numbers cleanly without eating trailing `^`/`\` continuations or adjacent flags, and stripped bare valueless flags.
+- **Forwarded configured GitHub token to llama.cpp updater & added non-Windows fast-fail for Strata install**: Added `engine::set_github_token()` passed via `AI_LAUNCHER_GH_TOKEN` env var (never hardcoded in `.ps1`), and returned `Unsupported` immediately in `spawn_strata_install()` on non-Windows.
+
+#### Improved
+- **Eliminated per-frame process scans & `PortCache` HashMap clones**: Precomputed `App::model_states` in `refresh_state()` for sidebar, runbar, detail, library, and tune views, and wrapped `PortCache` in `Arc<HashMap<String, u32>>` for O(1) refcount snapshots.
+- **Real `HH:MM:SS` timestamps in non-Windows `--wrap` mode**: Replaced the `--:--:--` placeholder in `src/wrap.rs` with `SystemTime`-based timestamps.
+
+#### Testing
+- Added unit tests for `remove_kv_flag_non_comment` (continuations, quotes, negatives), `chunked_body_complete`, and `match_model_in_procs` (empty procs and Strata direct launches).
+
+---
+
 ## [v1.2.6] - 2026-12-06
 
 ### 简体中文

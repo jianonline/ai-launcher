@@ -212,27 +212,29 @@ fn kill_recorded_port_owner(key: &str) {
 
 /// 仅停止本启动器「模型库直启」拉起的进程（key 以 `m:` 开头），不碰任何外部进程。
 pub fn kill_owned_model_pids() {
-    let pids: Vec<(String, u32)> = launch_pids()
-        .lock()
-        .ok()
-        .map(|mut g| {
-            let keys: Vec<String> = g
-                .keys()
-                .filter(|k| k.starts_with("m:"))
-                .cloned()
-                .collect();
-            let mut out = Vec::new();
-            for k in keys {
-                if let Some(p) = g.remove(&k) {
-                    out.push((k, p));
+    let (pids, snap): (Vec<(String, u32)>, Option<std::collections::HashMap<String, u32>>) =
+        launch_pids()
+            .lock()
+            .ok()
+            .map(|mut g| {
+                let keys: Vec<String> = g
+                    .keys()
+                    .filter(|k| k.starts_with("m:"))
+                    .cloned()
+                    .collect();
+                let mut out = Vec::new();
+                for k in keys {
+                    if let Some(p) = g.remove(&k) {
+                        out.push((k, p));
+                    }
                 }
-            }
-            if !out.is_empty() {
-                save_launch_pids(&g);
-            }
-            out
-        })
-        .unwrap_or_default();
+                let snap = if out.is_empty() { None } else { Some(g.clone()) };
+                (out, snap)
+            })
+            .unwrap_or_default();
+    if let Some(s) = snap {
+        save_launch_pids(&s);
+    }
     for (k, p) in pids {
         kill_pid_tree(p);
         kill_recorded_port_owner(&k);
@@ -244,17 +246,19 @@ pub fn kill_owned_model_pids() {
 
 /// 退出程序时收尾：只杀由本启动器记录拉起的全部进程树，绝不误杀外部同名进程。
 pub fn kill_all_owned_pids() {
-    let pids: Vec<(String, u32)> = launch_pids()
-        .lock()
-        .ok()
-        .map(|mut g| {
-            let out: Vec<(String, u32)> = g.drain().collect();
-            if !out.is_empty() {
-                save_launch_pids(&g);
-            }
-            out
-        })
-        .unwrap_or_default();
+    let (pids, snap): (Vec<(String, u32)>, Option<std::collections::HashMap<String, u32>>) =
+        launch_pids()
+            .lock()
+            .ok()
+            .map(|mut g| {
+                let out: Vec<(String, u32)> = g.drain().collect();
+                let snap = if out.is_empty() { None } else { Some(g.clone()) };
+                (out, snap)
+            })
+            .unwrap_or_default();
+    if let Some(s) = snap {
+        save_launch_pids(&s);
+    }
     for (k, p) in pids {
         kill_pid_tree(p);
         if !k.starts_with("tune:") {
@@ -462,11 +466,16 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
         return None;
     }
     if cfg!(windows) {
-        let out = crate::proc::hidden(sys_tool("netstat"))
-            .args(["-ano"])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let mut cmd = crate::proc::hidden(sys_tool("netstat"));
+        cmd.args(["-ano"]);
+        let (ok, text) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            false,
+        );
+        if !ok && text.is_empty() {
+            return None;
+        }
         let pid = text.lines().find_map(|line| {
             let mut it = line.split_whitespace();
             if it.next() != Some("TCP") {
@@ -482,11 +491,13 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
             }
             it.next()?.parse::<u32>().ok()
         })?;
-        let tl = crate::proc::hidden(sys_tool("tasklist"))
-            .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
-            .output()
-            .ok()?;
-        let t = String::from_utf8_lossy(&tl.stdout);
+        let mut tl_cmd = crate::proc::hidden(sys_tool("tasklist"));
+        tl_cmd.args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"]);
+        let (_, t) = crate::system::run_cmd_timeout(
+            tl_cmd,
+            std::time::Duration::from_secs(5),
+            false,
+        );
         let name = t
             .lines()
             .map(str::trim)
@@ -496,8 +507,16 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
             .to_string();
         Some((pid, name))
     } else {
-        let out = crate::proc::hidden("ss").args(["-ltnp"]).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let mut cmd = crate::proc::hidden("ss");
+        cmd.args(["-ltnp"]);
+        let (ok, text) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            false,
+        );
+        if !ok && text.is_empty() {
+            return None;
+        }
         let line = text.lines().find(|l| {
             let mut it = l.split_whitespace();
             let state = it.next().unwrap_or("");
@@ -657,16 +676,17 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     (false, loading)
 }
 
-type PortCache = std::sync::Mutex<(Option<std::time::Instant>, std::collections::HashMap<String, u32>)>;
+type PortMap = std::collections::HashMap<String, u32>;
+type PortCache = std::sync::Mutex<(Option<std::time::Instant>, std::sync::Arc<PortMap>)>;
 
 /// 本机正在监听的端口 → PID 映射（缓存 1.2 秒，后台线程采集）。
 ///
 /// 不能用 TcpStream::connect 探测：本机对未监听端口是丢包而不是 RST，
 /// 一次 `connect_timeout` 就要等满超时（实测 200ms），界面每帧查几个端口就卡死。
 fn port_cache() -> &'static PortCache {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     static CACHE: OnceLock<PortCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new((None, std::collections::HashMap::new())))
+    CACHE.get_or_init(|| Mutex::new((None, Arc::new(std::collections::HashMap::new()))))
 }
 
 /// 立即使端口缓存失效（停机/清场后调用，避免紧接着的启动检查命中 1.2s 旧快照误报端口冲突）。
@@ -676,20 +696,21 @@ pub fn invalidate_port_cache() {
     }
 }
 
-fn listening_port_pids() -> std::collections::HashMap<String, u32> {
+fn listening_port_pids() -> std::sync::Arc<PortMap> {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
     /// 后台采集进行中，防止多个线程同时 spawn netstat。
     static REFRESHING: AtomicBool = AtomicBool::new(false);
     let cell = port_cache();
-    // 只读缓存快照，绝不在这里 spawn 子进程：调用方是刷新主线程，
+    // 只读缓存快照（Arc 引用计数 +1，零 HashMap 克隆），绝不在这里 spawn 子进程：
     // 一次 netstat 就要 150–500ms，拖动窗口时每 3 秒卡一下就是这么来的。
     let (stale, snapshot) = match cell.lock() {
         Ok(g) => (
             g.0.is_none_or(|t| t.elapsed() >= Duration::from_millis(1200)),
-            g.1.clone(),
+            Arc::clone(&g.1),
         ),
-        Err(_) => (true, std::collections::HashMap::new()),
+        Err(_) => (true, Arc::new(std::collections::HashMap::new())),
     };
     if stale && !REFRESHING.swap(true, Ordering::SeqCst) {
         std::thread::spawn(move || {
@@ -697,7 +718,11 @@ fn listening_port_pids() -> std::collections::HashMap<String, u32> {
             let fresh = collect_listening_ports();
             if let Ok(mut g) = cell.lock() {
                 // 采集失败（偶尔被安全软件拦）时保留上一次的结果，避免状态全灭
-                let keep = if fresh.is_empty() { g.1.clone() } else { fresh.clone() };
+                let keep = if fresh.is_empty() {
+                    Arc::clone(&g.1)
+                } else {
+                    Arc::new(fresh)
+                };
                 *g = (Some(Instant::now()), keep);
             }
         });
@@ -709,98 +734,104 @@ fn listening_port_pids() -> std::collections::HashMap<String, u32> {
 /// 仅诊断测试用（tests.rs 手工打印），运行时请走 listening_port_pids。
 #[cfg(test)]
 pub(super) fn listening_ports() -> std::collections::HashSet<String> {
-    listening_port_pids().into_keys().collect()
+    listening_port_pids().keys().cloned().collect()
 }
 
 fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
     let mut map = std::collections::HashMap::new();
     #[cfg(target_os = "windows")]
     {
-        if let Ok(o) = crate::proc::hidden(sys_tool("netstat"))
-            .args(["-ano"])
-            .output()
-        {
-            let text = String::from_utf8_lossy(&o.stdout);
-            for line in text.lines() {
-                let mut it = line.split_whitespace();
-                if it.next() != Some("TCP") {
-                    continue;
-                }
-                let local = match it.next() {
-                    Some(v) => v,
-                    None => continue,
-                };
-                if it.next().is_none() {
-                    continue;
-                }
-                if it.next() != Some("LISTENING") {
-                    continue;
-                }
-                let pid = it
-                    .next()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(0);
-                if let Some(p) = local.rsplit(':').next() {
-                    // 同端口可能同时有 IPv4/IPv6 监听行，优先保留非 0 PID
-                    map.entry(p.to_string())
-                        .and_modify(|v| {
-                            if *v == 0 && pid != 0 {
-                                *v = pid;
-                            }
-                        })
-                        .or_insert(pid);
-                }
+        let mut cmd = crate::proc::hidden(sys_tool("netstat"));
+        cmd.args(["-ano"]);
+        let (_, text) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            false,
+        );
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            if it.next() != Some("TCP") {
+                continue;
+            }
+            let local = match it.next() {
+                Some(v) => v,
+                None => continue,
+            };
+            if it.next().is_none() {
+                continue;
+            }
+            if it.next() != Some("LISTENING") {
+                continue;
+            }
+            let pid = it
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            if let Some(p) = local.rsplit(':').next() {
+                // 同端口可能同时有 IPv4/IPv6 监听行，优先保留非 0 PID
+                map.entry(p.to_string())
+                    .and_modify(|v| {
+                        if *v == 0 && pid != 0 {
+                            *v = pid;
+                        }
+                    })
+                    .or_insert(pid);
             }
         }
         // netstat 不可用时的兜底：PowerShell 直接列监听端口与 OwningProcess
         if map.is_empty() {
-            if let Ok(o) = crate::proc::hidden(sys_tool("powershell"))
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "Get-NetTCPConnection -State Listen | ForEach-Object { \"$($_.LocalPort) $($_.OwningProcess)\" }",
-                ])
-                .output()
-            {
-                let text = String::from_utf8_lossy(&o.stdout);
-                for line in text.lines() {
-                    let mut it = line.split_whitespace();
-                    let Some(p) = it.next() else { continue };
-                    if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
-                        let pid = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-                        map.entry(p.to_string()).or_insert(pid);
-                    }
+            let mut ps = crate::proc::hidden(sys_tool("powershell"));
+            ps.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-NetTCPConnection -State Listen | ForEach-Object { \"$($_.LocalPort) $($_.OwningProcess)\" }",
+            ]);
+            let (_, text) = crate::system::run_cmd_timeout(
+                ps,
+                std::time::Duration::from_secs(5),
+                false,
+            );
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let Some(p) = it.next() else { continue };
+                if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                    let pid = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    map.entry(p.to_string()).or_insert(pid);
                 }
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(o) = crate::proc::hidden("ss").args(["-ltnp"]).output() {
-            let text = String::from_utf8_lossy(&o.stdout);
-            for line in text.lines().skip(1) {
-                let mut it = line.split_whitespace();
-                if it.next() != Some("LISTEN") {
-                    continue;
-                }
-                it.next();
-                it.next();
-                if let Some(local) = it.next() {
-                    let pid = line
-                        .split("pid=")
-                        .nth(1)
-                        .and_then(|r| {
-                            r.chars()
-                                .take_while(|c| c.is_ascii_digit())
-                                .collect::<String>()
-                                .parse::<u32>()
-                                .ok()
-                        })
-                        .unwrap_or(0);
-                    if let Some(p) = local.rsplit(':').next() {
-                        map.entry(p.to_string()).or_insert(pid);
-                    }
+        let mut cmd = crate::proc::hidden("ss");
+        cmd.args(["-ltnp"]);
+        let (_, text) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            false,
+        );
+        for line in text.lines().skip(1) {
+            let mut it = line.split_whitespace();
+            if it.next() != Some("LISTEN") {
+                continue;
+            }
+            it.next();
+            it.next();
+            if let Some(local) = it.next() {
+                let pid = line
+                    .split("pid=")
+                    .nth(1)
+                    .and_then(|r| {
+                        r.chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect::<String>()
+                            .parse::<u32>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                if let Some(p) = local.rsplit(':').next() {
+                    map.entry(p.to_string()).or_insert(pid);
                 }
             }
         }
@@ -823,9 +854,9 @@ pub fn port_listening_fresh(port: &str) -> bool {
     if p.is_empty() {
         return false;
     }
-    let fresh = collect_listening_ports();
+    let fresh = std::sync::Arc::new(collect_listening_ports());
     if let Ok(mut g) = port_cache().lock() {
-        *g = (Some(std::time::Instant::now()), fresh.clone());
+        *g = (Some(std::time::Instant::now()), std::sync::Arc::clone(&fresh));
     }
     fresh.contains_key(p)
 }
@@ -837,11 +868,13 @@ pub fn port_owner(port: &str) -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        let out = crate::proc::hidden(sys_tool("netstat"))
-            .args(["-ano"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
+        let mut cmd = crate::proc::hidden(sys_tool("netstat"));
+        cmd.args(["-ano"]);
+        let (_, out) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            false,
+        );
         let pid = out.lines().find_map(|l| {
             let cols: Vec<&str> = l.split_whitespace().collect();
             if cols.len() >= 5
@@ -855,11 +888,13 @@ pub fn port_owner(port: &str) -> String {
             }
         });
         if let Some(pid) = pid {
-            let tl = crate::proc::hidden(sys_tool("tasklist"))
-                .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-                .unwrap_or_default();
+            let mut tl_cmd = crate::proc::hidden(sys_tool("tasklist"));
+            tl_cmd.args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"]);
+            let (_, tl) = crate::system::run_cmd_timeout(
+                tl_cmd,
+                std::time::Duration::from_secs(5),
+                false,
+            );
             let name = tl
                 .lines()
                 .map(str::trim)
@@ -875,11 +910,13 @@ pub fn port_owner(port: &str) -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let out = crate::proc::hidden("ss")
-            .args(["-ltnp"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
+        let mut cmd = crate::proc::hidden("ss");
+        cmd.args(["-ltnp"]);
+        let (_, out) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            false,
+        );
         if let Some(line) = out.lines().find(|l| {
             let mut it = l.split_whitespace();
             if it.next() != Some("LISTEN") {
@@ -921,11 +958,13 @@ pub(super) fn port_pid(port: &str) -> Option<String> {
     if want.is_empty() {
         return None;
     }
-    let out = crate::proc::hidden("ss")
-        .args(["-ltnp"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+    let mut cmd = crate::proc::hidden("ss");
+    cmd.args(["-ltnp"]);
+    let (_, out) = crate::system::run_cmd_timeout(
+        cmd,
+        std::time::Duration::from_secs(5),
+        false,
+    );
     for line in out.lines() {
         let mut it = line.split_whitespace();
         if it.next() != Some("LISTEN") {
@@ -946,35 +985,76 @@ pub(super) fn port_pid(port: &str) -> Option<String> {
     None
 }
 
-/// 模型库里直接启动的模型是否在跑（按端口判断）。
-pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> bool {
-    let key = format!("m:{}", model.name);
-    let port = match port_override_for(&key) {
-        Some(p) => p,
-        None if model.port.is_empty() => model_default_port(model).to_string(),
-        None => model.port.clone(),
-    };
-    if !port_listening(&port) {
+/// 结合端口监听 PID 与进程快照判断模型库直启条目是否在跑（纯逻辑，便于单测）。
+pub(super) fn match_model_in_procs(
+    model: &crate::model_store::LlamaModel,
+    pid: u32,
+    procs: &str,
+    owned_by_launcher: bool,
+) -> bool {
+    if procs.is_empty() {
         return false;
     }
     let name = std::path::Path::new(&model.path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    if name.is_empty() || procs.is_empty() {
-        return true;
-    }
-    if let Some(pid) = listening_port_pids().get(port.trim()).copied().filter(|&p| p != 0) {
-        if let Some(line) = procs.lines().find(|l| {
+    let pid_line = if pid != 0 {
+        procs.lines().find(|l| {
             l.split('|')
                 .next()
                 .and_then(|p| p.trim().parse::<u32>().ok())
                 == Some(pid)
-        }) {
-            return line.contains(name);
+        })
+    } else {
+        None
+    };
+    // Strata 直启服务的监听进程通常是 `python.exe -m serve.server ...`，命令行里常不含模型文件名；
+    // 改为校验监听进程确属 Strata 引擎，并结合启动器归属或文件名命中判定。
+    if resolve_engine(model) == "strata" {
+        if pid == 0 {
+            return false;
         }
+        let is_strata_proc = match pid_line {
+            Some(line) => {
+                let (pname, cmd) = split_proc_line(line);
+                let low = pname.to_lowercase();
+                let is_py = low.starts_with("python") || low.starts_with("pythonw");
+                let c = cmd.to_lowercase();
+                low.starts_with("strata")
+                    || (is_py && (c.contains("strata") || c.contains("serve.server")))
+            }
+            None => true,
+        };
+        if !is_strata_proc {
+            return false;
+        }
+        return owned_by_launcher || (!name.is_empty() && procs.contains(name));
+    }
+    if name.is_empty() {
+        return false;
+    }
+    if let Some(line) = pid_line {
+        return line.contains(name);
     }
     procs.contains(name)
+}
+
+/// 模型库里直接启动的模型是否在跑（按端口与进程快照判断）。
+pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> bool {
+    let key = format!("m:{}", model.name);
+    let port_override = port_override_for(&key);
+    let port = match &port_override {
+        Some(p) => p.clone(),
+        None if model.port.is_empty() => model_default_port(model).to_string(),
+        None => model.port.clone(),
+    };
+    let pids = listening_port_pids();
+    let Some(&pid) = pids.get(port.trim()) else {
+        return false;
+    };
+    let owned = launch_pid_alive(&key) || port_override.as_deref() == Some(port.trim());
+    match_model_in_procs(model, pid, procs, owned)
 }
 
 /// 模型库里直接启动的模型是否正在加载（端口未监听，但刚点过启动或记录的启动 PID 仍存活）。

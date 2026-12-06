@@ -828,8 +828,8 @@ impl App {
 
                     ui.add_space(10.0);
                     let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-                    let procs_now = self.procs_now();
-                    let mrunning = script::model_running(m, &procs_now);
+                    let (mrunning, mloading, _) = self.model_state(m);
+                    let mactive = mrunning || mloading;
                     let tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
                     let mut save_clicked = false;
                     ui.horizontal(|ui| {
@@ -837,7 +837,7 @@ impl App {
                             save_clicked = true;
                         }
                         if ui
-                            .add_enabled(!mrunning && !tuning, egui::Button::new(i18n::t("重新自动调优")))
+                            .add_enabled(!mactive && !tuning, egui::Button::new(i18n::t("重新自动调优")))
                             .clicked()
                         {
                             if llama_dir.is_empty() {
@@ -1394,13 +1394,11 @@ impl App {
                 )
                 .clicked()
             {
-                let procs_now = self.procs_now();
                 let any_other_running = self.scripts.iter().any(|x| x.running || x.loading)
-                    || self
-                        .model_store
-                        .models
-                        .iter()
-                        .any(|m| script::model_running(m, &procs_now));
+                    || self.model_store.models.iter().any(|m| {
+                        let (r, l, _) = self.model_state(m);
+                        r || l
+                    });
                 if script::port_listening(&s.port) {
                     self.set_msg(
                         crate::tf!("端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉", s.port),
