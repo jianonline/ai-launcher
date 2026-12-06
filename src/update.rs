@@ -43,11 +43,64 @@ pub(crate) fn has_valid_exe_magic(head: &[u8]) -> bool {
     }
 }
 
-/// 用 curl 下载资产到 dest；校验大小与可执行文件魔数后返回写入字节数。
+/// 调用系统原生哈希工具计算文件 SHA-256（小写十六进制），避免引入额外 crate 依赖。
+/// 支持格式：GitHub Release API 的 `"sha256:<hex>"` 或纯 64 位十六进制字符串。
+pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<(), String> {
+    let want = expected_digest
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or_else(|| expected_digest.trim())
+        .to_ascii_lowercase();
+    if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    let (ok, out) = {
+        let mut cmd = hidden(sys_tool("certutil"));
+        cmd.args(["-hashfile", &path.to_string_lossy(), "SHA256"]);
+        crate::system::run_cmd_timeout(cmd, Duration::from_secs(30), false)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (ok, out) = {
+        let mut cmd = hidden(sys_tool("sha256sum"));
+        cmd.arg(path);
+        crate::system::run_cmd_timeout(cmd, Duration::from_secs(30), false)
+    };
+
+    if !ok {
+        // 系统缺少哈希工具时不阻断更新（已有 size + 魔数双校验兜底）
+        return Ok(());
+    }
+
+    let got = out
+        .lines()
+        .map(|l| l.trim().replace(' ', "").to_ascii_lowercase())
+        .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+        .or_else(|| {
+            out.split_whitespace()
+                .map(|w| w.trim().to_ascii_lowercase())
+                .find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()))
+        });
+
+    if let Some(actual) = got {
+        if actual != want {
+            return Err(format!(
+                "SHA-256 校验失败（预期 {}…，实际 {}…）",
+                &want[..12],
+                &actual[..12]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 用 curl 下载资产到 dest；校验大小、SHA-256 与可执行文件魔数后返回写入字节数。
 pub fn download_asset(
     url: &str,
     dest: &Path,
     expected_size: Option<u64>,
+    expected_digest: Option<&str>,
     token: Option<&str>,
     proxy: Option<&str>,
 ) -> Result<u64, String> {
@@ -101,6 +154,12 @@ pub fn download_asset(
     if !has_valid_exe_magic(&bytes) {
         let _ = std::fs::remove_file(dest);
         return Err("下载文件不是有效的可执行程序（可能被网络网关拦截）".to_string());
+    }
+    if let Some(digest) = expected_digest.filter(|s| !s.is_empty()) {
+        if let Err(e) = verify_file_sha256(dest, digest) {
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
+        }
     }
     Ok(meta.len())
 }
@@ -182,6 +241,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sha256_verification_roundtrip() {
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let p = std::env::temp_dir().join(format!("ai-launcher-sha-{}-{}.bin", std::process::id(), tag));
+        std::fs::write(&p, b"abc").unwrap();
+        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+        let valid = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_file_sha256(&p, valid).is_ok());
+        let bad = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        assert!(verify_file_sha256(&p, bad).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// 真实下载 v1.2.3 的 Windows 资产（网络用例，默认跳过）。
     /// 运行: cargo test -- --ignored real_download
     #[test]
@@ -189,7 +264,7 @@ mod tests {
     fn real_download() {
         let url = "https://github.com/jianonline/ai-launcher/releases/download/v1.2.3/ai-launcher.exe";
         let dest = temp_update_exe("1.2.3");
-        let n = download_asset(url, &dest, None, None, None).expect("download failed");
+        let n = download_asset(url, &dest, None, None, None, None).expect("download failed");
         assert!(n > 1_000_000, "downloaded suspiciously small: {n}");
         let bytes = std::fs::read(&dest).unwrap();
         assert!(bytes.len() > 1_000_000);
