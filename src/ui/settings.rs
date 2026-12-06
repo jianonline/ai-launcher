@@ -164,6 +164,21 @@ impl App {
                     .size(11.0),
             );
         });
+        ui.horizontal(|ui| {
+            let mut au = self.config.auto_update;
+            if ui
+                .checkbox(&mut au, i18n::t("检测到新版本时自动下载"))
+                .changed()
+            {
+                self.config.auto_update = au;
+                let _ = self.save_config();
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("后台下载新版本，下载完成后在「关于」页一键重启安装"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
         // ---- 日志保留 ----
         ui.horizontal(|ui| {
             ui.label(i18n::t("日志保留（天）"));

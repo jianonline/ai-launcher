@@ -1899,6 +1899,10 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
 pub struct AppUpdateInfo {
     pub latest: String,
     pub url: String,
+    /// 对应平台的下载资产（Windows: ai-launcher.exe；其他: ai-launcher），无匹配时为 None。
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_size: Option<u64>,
 }
 
 /// 语义版本号比较：`latest` 严格大于 `current` 时返回 `true`。
@@ -1921,20 +1925,64 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
 
 const APP_REPO: &str = "jianonline/ai-launcher";
 
+/// 当前平台的发布资产名。
+pub fn platform_asset_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "ai-launcher.exe"
+    } else {
+        "ai-launcher"
+    }
+}
+
+/// 从 release JSON 里挑选当前平台的资产（不匹配时回落 None，让上层用浏览器兜底）。
+fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, Option<String>, Option<u64>) {
+    let want = platform_asset_name();
+    let assets = match body.get("assets").and_then(|a| a.as_array()) {
+        Some(a) => a,
+        None => return (None, None, None),
+    };
+    for asset in assets {
+        let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        if name != want {
+            continue;
+        }
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|u| u.as_str())
+            .map(str::to_string);
+        let size = asset.get("size").and_then(|s| s.as_u64());
+        if url.is_some() {
+            return (Some(name.to_string()), url, size);
+        }
+    }
+    (None, None, None)
+}
+
 /// 检测 ai-launcher 本身在 GitHub Releases 上的最新版本（后台线程调用）。
 pub fn check_app_latest(token: Option<&str>) -> Option<AppUpdateInfo> {
     let api_url = format!("https://api.github.com/repos/{}/releases/latest", APP_REPO);
     let body = fetch_github_json(&api_url, token)?;
-    let tag = extract_json_string(&body, "tag_name")?;
+    let root = parse_json_value(&body)?;
+    let tag = root.get("tag_name").and_then(|t| t.as_str())?;
     let latest = tag.trim().trim_start_matches(['v', 'V']).to_string();
     if latest.is_empty() {
         return None;
     }
     let fallback_url = format!("https://github.com/{}/releases/latest", APP_REPO);
-    let url = extract_json_string(&body, "html_url")
+    let url = root
+        .get("html_url")
+        .and_then(|u| u.as_str())
         .filter(|s| s.starts_with("https://github.com/"))
+        .map(str::to_string)
         .unwrap_or(fallback_url);
-    Some(AppUpdateInfo { latest, url })
+    let (asset_name, asset_url, asset_size) = pick_platform_asset(&root);
+    Some(AppUpdateInfo {
+        latest,
+        url,
+        asset_name,
+        asset_url,
+        asset_size,
+    })
 }
 
 /// 从可能带杂项前后缀的文本中解析 JSON 对象（优先整段解析，失败时截取最外层 `{...}`）。
@@ -2069,6 +2117,26 @@ mod tests {
         assert!(is_newer_version("v1.1.0", "1.0.99"));
         assert!(!is_newer_version("1.0.91", "1.0.91"));
         assert!(!is_newer_version("1.0.9", "1.0.10"));
+    }
+
+    #[test]
+    fn test_pick_platform_asset() {
+        let json = r#"{"tag_name":"v1.2.3","html_url":"https://x","assets":[
+            {"name":"ai-launcher","browser_download_url":"https://x/ai-launcher","size":13404760},
+            {"name":"ai-launcher.exe","browser_download_url":"https://x/ai-launcher.exe","size":8020480}
+        ]}"#;
+        let root = serde_json::from_str(json).unwrap();
+        let (name, url, size) = pick_platform_asset(&root);
+        let expected = if cfg!(target_os = "windows") { "ai-launcher.exe" } else { "ai-launcher" };
+        assert_eq!(name.as_deref(), Some(expected));
+        assert!(url.unwrap().contains(expected));
+        assert!(size.unwrap() > 0);
+        // 无匹配资产时返回 None，不 panic
+        let empty = serde_json::from_str(r#"{"assets":[{"name":"other.bin"}]}"#).unwrap();
+        let (name, url, size) = pick_platform_asset(&empty);
+        assert_eq!(name, None);
+        assert_eq!(url, None);
+        assert_eq!(size, None);
     }
 
     #[test]

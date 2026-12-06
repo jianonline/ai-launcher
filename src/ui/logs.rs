@@ -2,6 +2,22 @@
 
 use crate::*;
 
+/// 人类可读的字节大小（B/KB/MB/GB）。
+fn fmt_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} B", n)
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
+}
+
 impl App {
     /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
     pub(crate) fn log_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
@@ -260,6 +276,9 @@ impl App {
             ui.label(egui::RichText::new(i18n::t("模型启动器")).size(22.0).strong());
             let upd_busy = self.app_update_busy.load(std::sync::atomic::Ordering::SeqCst);
             let upd_snap = self.app_update.clone();
+            let update_ready_snap = self.update_ready.clone();
+            let update_error_snap = self.update_error.clone();
+            let update_busy_snap = self.update_busy;
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
@@ -274,7 +293,7 @@ impl App {
                     }
                 if upd_busy {
                     ui.spinner();
-                } else if let Some(upd) = upd_snap {
+                } else if let Some(upd) = upd_snap.as_ref() {
                     if ui
                         .selectable_label(
                             false,
@@ -295,6 +314,58 @@ impl App {
                     );
                 }
             });
+            if update_busy_snap {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(i18n::t("正在下载更新…"));
+                });
+            } else if let Some((tmp, ver)) = &update_ready_snap {
+                let asset_hint = upd_snap
+                    .as_ref()
+                    .and_then(|u| u.asset_name.clone())
+                    .map(|a| format!("（{}）", a))
+                    .unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(crate::tf!("新版本 v{} 已下载{}", ver, asset_hint))
+                            .color(egui::Color32::from_rgb(80, 200, 120))
+                            .size(12.0)
+                            .strong(),
+                    );
+                    if ui.button(crate::tf!("重启安装更新（v{}）", ver)).clicked() {
+                        if let Some(exe) = crate::update::current_exe() {
+                            crate::update::install_and_restart(tmp, &exe);
+                        } else {
+                            self.set_msg(i18n::t("无法定位当前程序路径，无法安装更新"), true);
+                        }
+                    }
+                });
+            } else if let Some(err) = &update_error_snap {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(crate::tf!("更新下载失败：{}", err))
+                            .color(egui::Color32::from_rgb(240, 120, 120))
+                            .size(11.5),
+                    );
+                    if ui.button(i18n::t("重试下载")).clicked() {
+                        if let Some(upd) = upd_snap.as_ref() {
+                            let _ = self.spawn_update_download(ui.ctx(), upd);
+                        }
+                    }
+                });
+            } else if let Some(upd) = upd_snap.as_ref() {
+                let size_label = upd
+                    .asset_size
+                    .map(|s| format!(" · {}", fmt_bytes(s)))
+                    .unwrap_or_default();
+                if ui
+                    .button(crate::tf!("下载更新 v{}{}", upd.latest, size_label))
+                    .clicked()
+                {
+                    let upd2 = upd.clone();
+                    let _ = self.spawn_update_download(ui.ctx(), &upd2);
+                }
+            }
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(i18n::t(

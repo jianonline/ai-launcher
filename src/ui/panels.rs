@@ -342,9 +342,13 @@ impl eframe::App for App {
                         Some(u) if system::is_newer_version(&u.latest, env!("CARGO_PKG_VERSION")) => {
                             self.app_update_checked = true;
                             let ver = u.latest.clone();
+                            let u_clone = u.clone();
                             self.app_update = Some(u);
                             if manual {
                                 self.set_msg(crate::tf!("发现新版本 v{}", ver), false);
+                            }
+                            if self.config.auto_update {
+                                let _ = self.spawn_update_download(ctx, &u_clone);
                             }
                         }
                         Some(_) => {
@@ -359,6 +363,20 @@ impl eframe::App for App {
                                 self.set_msg(i18n::t("检查更新失败，请稍后重试或配置代理"), true);
                             }
                         }
+                    }
+                }
+                BgUiResult::UpdateDownload { version, temp, error } => {
+                    self.update_busy = false;
+                    match (temp, error) {
+                        (Some(tmp), None) => {
+                            self.update_ready = Some((tmp, version));
+                            self.update_error = None;
+                        }
+                        (_, Some(e)) => {
+                            self.update_ready = None;
+                            self.update_error = Some(e);
+                        }
+                        (None, None) => {}
                     }
                 }
             }

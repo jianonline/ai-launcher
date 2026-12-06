@@ -113,6 +113,9 @@ pub struct Config {
     /// 启动时自动在后台检查 ai-launcher 新版本（默认开）
     #[serde(deserialize_with = "de_bool_true")]
     pub auto_check_update: bool,
+    /// 检测到新版本时自动下载（默认开）。下载完毕后在「关于」页手动点重启安装。
+    #[serde(deserialize_with = "de_bool_true")]
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -136,6 +139,7 @@ impl Default for Config {
             open_browser: false,
             log_retention_days: 3,
             auto_check_update: true,
+            auto_update: true,
         }
     }
 }
@@ -247,8 +251,8 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
 mod tests {
     use super::*;
 
-    /// 旧版 save() 写出的 17 个 key，一个不多一个不少。
-    const SAVE_KEYS: [&str; 17] = [
+    /// 旧版 save() 写出的 17 个 key，加上 auto_update 后 18 个，一个不多一个不少。
+    const SAVE_KEYS: [&str; 18] = [
         "llama_path",
         "sd_path",
         "comfy_path",
@@ -266,6 +270,7 @@ mod tests {
         "open_browser",
         "log_retention_days",
         "auto_check_update",
+        "auto_update",
     ];
 
     #[test]

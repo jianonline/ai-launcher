@@ -14,6 +14,7 @@ mod proc;
 mod script;
 mod system;
 mod theme;
+mod update;
 mod ui;
 mod wrap;
 
@@ -152,6 +153,11 @@ pub(crate) enum BgUiResult {
     },
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
     AppUpdate { info: Option<system::AppUpdateInfo>, manual: bool },
+    UpdateDownload {
+        version: String,
+        temp: Option<std::path::PathBuf>,
+        error: Option<String>,
+    },
 }
 
 /// 用量统计的 Strata 鉴权目标（脚本或模型库直启 preset）。
@@ -375,6 +381,10 @@ struct App {
     app_update: Option<system::AppUpdateInfo>,
     app_update_checked: bool,
     app_update_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 自动更新：后台下载进行中 / 已就绪 / 失败
+    update_busy: bool,
+    update_ready: Option<(std::path::PathBuf, String)>,
+    update_error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -581,6 +591,9 @@ impl App {
             app_update: None,
             app_update_checked: false,
             app_update_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            update_busy: false,
+            update_ready: None,
+            update_error: None,
         }
     }
 
@@ -762,6 +775,46 @@ impl App {
             let info = system::check_app_latest(token.as_deref());
             if let Ok(mut g) = results.lock() {
                 g.push(BgUiResult::AppUpdate { info, manual });
+            }
+            ctx.request_repaint();
+        });
+        true
+    }
+
+    /// 后台下载新版本资产到临时目录（自动或手动触发）。下载完成后
+    /// `BgUiResult::UpdateDownload` 会回传，UI 由此开启「重启安装更新」。
+    pub(crate) fn spawn_update_download(&mut self, ctx: &egui::Context, info: &system::AppUpdateInfo) -> bool {
+        if self.update_busy {
+            return false;
+        }
+        let Some(url) = info.asset_url.clone() else {
+            return false;
+        };
+        let version = info.latest.clone();
+        let token = if self.config.github_token.trim().is_empty() {
+            None
+        } else {
+            Some(self.config.github_token.clone())
+        };
+        let proxy = crate::engine::current_proxy();
+        let proxy = if proxy.is_empty() { None } else { Some(proxy) };
+        let tmp = update::temp_update_exe(&version);
+        let ctx = ctx.clone();
+        let results = self.bg_ui_results.clone();
+        self.update_busy = true;
+        self.update_error = None;
+        std::thread::spawn(move || {
+            let res = update::download_asset(&url, &tmp, token.as_deref(), proxy.as_deref());
+            let (temp, error) = match res {
+                Ok(_) => (Some(tmp), None),
+                Err(e) => (None, Some(e)),
+            };
+            if let Ok(mut g) = results.lock() {
+                g.push(BgUiResult::UpdateDownload {
+                    version,
+                    temp,
+                    error,
+                });
             }
             ctx.request_repaint();
         });
