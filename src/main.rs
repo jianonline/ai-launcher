@@ -999,6 +999,23 @@ impl App {
             s.running = running;
             s.loading = loading;
         }
+        // 清理失效的端口覆盖：端口都没监听、也没在启动中，这条记录已无意义。
+        // 不清的话，过期端口会一直跟着脚本显示，且可能被后续占用该端口的脚本继承。
+        for s in self.scripts.iter_mut() {
+            let skey = script::script_key(s);
+            let Some(lp) = script::port_override_for(&skey) else {
+                continue;
+            };
+            if !script::port_listening(&lp)
+                && !script::port_listening(&s.port)
+                && !s.loading
+                && !launching.contains(&skey)
+            {
+                script::clear_port_override(&skey);
+            }
+        }
+        // 清掉 .lan/ 里因脚本被删/改名而成为孤儿的副本
+        script::cleanup_stale_lan_copies(&self.scripts);
         // 模型库直启的模型不在 self.scripts 里：单独统计运行/加载中的数量，供 update()
         // 的空闲降频判定。否则「只跑直启模型」会被误判为空闲而降到 10 秒轮询，
         // 显存/温度卡片与崩溃检测都会慢一个数量级（runbar 却仍显示运行中）。

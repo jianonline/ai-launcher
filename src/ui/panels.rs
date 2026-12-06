@@ -1422,19 +1422,25 @@ impl eframe::App for App {
                                             Ok(_) => {
                                                 // 导入的 Strata 脚本：运行配置里的 port 一并同步，
                                                 // 否则 Strata 的实例记录/监控还盯着旧端口。
+                                                let mut sync_warn: Option<String> = None;
                                                 if s.kind == ScriptKind::Strata {
                                                     if let Some(dir) = s.path.parent() {
                                                         if let Some(cfg) =
                                                             script::strata_run_config_path(&content, dir)
                                                         {
-                                                            let _ = script::set_strata_config_port(&cfg, &p);
+                                                            if let Err(e) = script::set_strata_config_port(&cfg, &p) {
+                                                                sync_warn = Some(crate::tf!("运行配置端口同步失败：{}", e));
+                                                            }
                                                         }
                                                     }
                                                 }
                                                 self.edit_script_port = p.clone();
                                                 self.edit_script_port_key =
                                                     Some(script::script_key(&s));
-                                                self.set_msg(crate::tf!("端口已改为 {}，下次启动生效", p), false);
+                                                match sync_warn {
+                                                    Some(w) => self.set_msg(crate::tf!("端口已改为 {}，{}", p, w), true),
+                                                    None => self.set_msg(crate::tf!("端口已改为 {}，下次启动生效", p), false),
+                                                }
                                                 self.refresh();
                                             }
                                             Err(e) => {

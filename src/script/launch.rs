@@ -148,6 +148,27 @@ fn make_port_override_script(
     Ok(work)
 }
 
+/// 清掉 .lan/ 里「不再对应任何当前脚本」的副本（脚本被删/改名后会留下孤儿）。
+/// 只删除文件名不在当前脚本集合里的副本，避免误删同名脚本的有效副本。
+pub fn cleanup_stale_lan_copies(scripts: &[ModelScript]) -> usize {
+    let dir = scripts_dir().join(".lan");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let live: std::collections::HashSet<String> = scripts
+        .iter()
+        .filter_map(|s| s.path.file_name().map(|n| n.to_string_lossy().to_string()))
+        .collect();
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if !live.contains(&fname) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 static LAUNCH_SERIAL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
 fn launch_serial_lock() -> &'static std::sync::Mutex<()> {

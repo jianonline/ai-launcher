@@ -5,6 +5,24 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [Unreleased]
+
+### 简体中文
+
+#### 改进 (Improved)
+- **失效端口覆盖快速回收**：端口都没监听、且脚本未在启动中的 `port_overrides` 现在会被自动清理，避免过期覆盖导致脚本状态/显示跟错端口。
+- **`.lan/` 孤儿副本自动清理**：脚本被删/改名后，`scripts/.lan/` 里对应的局域网共享副本现在会被清掉（只删文件名不在当前脚本集合里的副本，不误删同名有效副本）。
+- **端口保存失败提示更完整**：导入的 Strata 脚本改端口时，若运行配置的同步失败，现在会在提示里写出失败原因（脚本已改，配置没同步），而不是静默忽略。
+
+### English
+
+#### Improved
+- Stale `port_overrides` entries (ports not listening, script not launching) are now auto-cleared so they can't mis-drive display/state.
+- `.lan/` orphaned LAN-share copies (script renamed/deleted) are automatically removed; only files whose name no longer matches any live script are deleted.
+- Port saves now surface Strata run-config sync failures instead of silently swallowing them (script is saved; config sync is reported).
+
+---
+
 ## [v1.2.2] - 2026-12-06
 
 ### 简体中文
