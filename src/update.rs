@@ -173,7 +173,7 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         // 先循环重试把旧 exe 改名为 .old（避开 Defender/句柄释放短暂锁），
-        // 移入新文件失败时自动还原 .old，并清理临时文件。
+        // 移入新文件失败时自动还原 .old，并清理临时文件；若新 exe 启动失败同样尝试还原。
         let ps = format!(
             "$targetPid = {pid}; \
              while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 400 }}; \
@@ -184,9 +184,23 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
                try {{ Move-Item -Force -LiteralPath '{exe}' -Destination $bak -ErrorAction Stop; $moved = $true; break }} \
                catch {{ Start-Sleep -Milliseconds 300 }} \
              }}; \
-             try {{ Copy-Item -Force -LiteralPath '{tmp}' -Destination '{exe}' -ErrorAction Stop; Remove-Item -Force -LiteralPath '{tmp}', $bak -ErrorAction SilentlyContinue }} \
-             catch {{ if ($moved -and (Test-Path -LiteralPath $bak)) {{ Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue }} }}; \
-             Start-Process -FilePath '{exe}'",
+             $replaced = $false; \
+             try {{ \
+               Copy-Item -Force -LiteralPath '{tmp}' -Destination '{exe}' -ErrorAction Stop; \
+               $replaced = $true; \
+               Remove-Item -Force -LiteralPath '{tmp}' -ErrorAction SilentlyContinue \
+             }} catch {{ \
+               if ($moved -and (Test-Path -LiteralPath $bak)) {{ Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue }} \
+             }}; \
+             try {{ \
+               Start-Process -FilePath '{exe}' -ErrorAction Stop; \
+               if ($replaced) {{ Remove-Item -Force -LiteralPath $bak -ErrorAction SilentlyContinue }} \
+             }} catch {{ \
+               if ($replaced -and $moved -and (Test-Path -LiteralPath $bak)) {{ \
+                 Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue; \
+                 Start-Process -FilePath '{exe}' -ErrorAction SilentlyContinue \
+               }} \
+             }}",
             pid = pid,
             tmp = tmp_s.replace('\'', "''"),
             exe = exe_s.replace('\'', "''"),
