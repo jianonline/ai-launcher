@@ -564,6 +564,22 @@ fn compute_scripts_dir() -> PathBuf {
         }
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+
+    // 1.5 macOS `.app` 包：绝不把 scripts/、config.json 写进 `*.app/Contents/MacOS/`
+    //     （写入会破坏代码签名，且升级覆盖 `.app` 时会丢失全部脚本与配置）。
+    //     若 `.app` 同级已手动放置了便携 `scripts/` 则沿用，否则落到 `~/Library/Application Support/ai-launcher/scripts`。
+    if let Some(app_bundle) = crate::engine::macos_app_bundle_root(&exe) {
+        if let Some(parent) = app_bundle.parent() {
+            let sibling = parent.join(SCRIPTS_DIR);
+            if sibling.is_dir() {
+                return sibling;
+            }
+        }
+        let appdata_scripts = crate::engine::appdata_dir().join(SCRIPTS_DIR);
+        let _ = std::fs::create_dir_all(&appdata_scripts);
+        return appdata_scripts;
+    }
+
     let exe_dir = exe
         .parent()
         .map(|p| p.to_path_buf())
@@ -590,7 +606,7 @@ fn compute_scripts_dir() -> PathBuf {
         migrate_legacy_data(&portable);
         return portable;
     }
-    // 5. 兜底：exe 所在目录不可写（比如装在 Program Files）才退到 appdata
+    // 5. 兜底：exe 所在目录不可写（比如装在 Program Files 或系统目录）才退到 appdata
     #[cfg(target_os = "windows")]
     {
         for var in ["LOCALAPPDATA", "APPDATA"] {
@@ -600,6 +616,13 @@ fn compute_scripts_dir() -> PathBuf {
                     return p;
                 }
             }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let p = crate::engine::appdata_dir().join(SCRIPTS_DIR);
+        if p.is_dir() || std::fs::create_dir_all(&p).is_ok() {
+            return p;
         }
     }
     // 6. 兜底：当前工作目录 + 常见项目根
@@ -1273,12 +1296,8 @@ pub fn llama_current_pointer() -> Option<String> {
         }
     }
     let mut found: Option<String> = None;
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            roots.push(d.to_path_buf());
-        }
-    }
+    #[allow(unused_mut)]
+    let mut roots: Vec<std::path::PathBuf> = vec![crate::engine::exe_dir()];
     #[cfg(target_os = "windows")]
     {
         roots.push(std::path::PathBuf::from(r"D:\llama"));

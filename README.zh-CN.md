@@ -87,15 +87,15 @@ ai-launcher/
 
 ## macOS 支持
 
-- GitHub Releases 直接提供 **Apple Silicon (`ai-launcher-macos-arm64`)** 与 **Intel (`ai-launcher-macos-x64`)** 双架构预编译二进制
+- GitHub Releases 直接提供 **Apple Silicon (`ai-launcher-macos-arm64.zip`)** 与 **Intel (`ai-launcher-macos-x64.zip`)** 双架构 `.app` 安装包——解压即得带图标的 **`AI Launcher.app`**（含 `AppIcon.icns`、`Info.plist` 与 ad-hoc 签名），可直接拖入 `/Applications` 双击运行；配置与脚本默认保存在 `~/Library/Application Support/ai-launcher/`（若在 `.app` 同级手动放置了 `scripts/` 则自动走便携模式）
 - 完整的原生 macOS 适配：
   - **系统状态与环境检测**：通过 `vm_stat` + `sysctl hw.memsize` 探测统一内存占用、`sysctl hw.physicalcpu` 获取真实物理核心数、`system_profiler SPDisplaysDataType` 获取 Metal GPU 型号与核心数
   - **自动调优**：按统一内存的 75% 作为 Metal 显存预算，并按真实物理核心数设置 `threads`
   - **对话框与系统工具**：通过 `osascript` 调用原生 Finder 文件/文件夹选择器（不限制 UTI，确保 `.gguf` / `.strata` 始终可选）、`open` 打开目录与网页、`lsof` 探测端口属主、`ifconfig` 获取局域网 IP、`ps -axo pid=,ucomm=,args=` 枚举进程、`defaults read -g AppleInterfaceStyle` 跟随系统深色模式
   - **引擎自动发现**：自动扫描 Homebrew（`/opt/homebrew/bin`、`/usr/local/bin`）与 `~/Library/Application Support/Strata` 下的 `llama-server` 与 `strata`
-- 首次运行提示：预编译包未做 Apple 签名，若被 Gatekeeper 拦截，在终端执行一次：
+- 首次运行提示：预编译包仅含 ad-hoc 签名（未经 Apple 公证），若双击时被 Gatekeeper 拦截，在「系统设置 → 隐私与安全性」点「仍要打开」，或在终端执行一次：
   ```bash
-  chmod +x ai-launcher-macos-arm64 && xattr -dr com.apple.quarantine ai-launcher-macos-arm64
+  xattr -dr com.apple.quarantine "AI Launcher.app"
   ```
 
 ## 编译

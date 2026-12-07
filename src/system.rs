@@ -2082,9 +2082,9 @@ pub fn platform_asset_name() -> Option<&'static str> {
     } else if cfg!(target_os = "linux") {
         Some("ai-launcher")
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some("ai-launcher-macos-arm64")
+        Some("ai-launcher-macos-arm64.zip")
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Some("ai-launcher-macos-x64")
+        Some("ai-launcher-macos-x64.zip")
     } else {
         None
     }
@@ -2287,8 +2287,8 @@ mod tests {
         let json = r#"{"tag_name":"v1.2.3","html_url":"https://x","assets":[
             {"name":"ai-launcher","browser_download_url":"https://x/ai-launcher","size":13404760,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
             {"name":"ai-launcher.exe","browser_download_url":"https://x/ai-launcher.exe","size":8020480,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
-            {"name":"ai-launcher-macos-arm64","browser_download_url":"https://x/ai-launcher-macos-arm64","size":9123456,"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
-            {"name":"ai-launcher-macos-x64","browser_download_url":"https://x/ai-launcher-macos-x64","size":9234567,"digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+            {"name":"ai-launcher-macos-arm64.zip","browser_download_url":"https://x/ai-launcher-macos-arm64.zip","size":9123456,"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+            {"name":"ai-launcher-macos-x64.zip","browser_download_url":"https://x/ai-launcher-macos-x64.zip","size":9234567,"digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
         ]}"#;
         let root = serde_json::from_str(json).unwrap();
         let (name, url, size, digest) = pick_platform_asset(&root);

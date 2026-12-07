@@ -27,13 +27,40 @@ pub struct Job {
     pub new_path: String,
 }
 
+/// 如果 `exe` 位于 macOS `.app` 包内部（`<dir>/<Name>.app/Contents/MacOS/<bin>`），
+/// 返回 `.app` 包本身的路径（`<dir>/<Name>.app`）；否则返回 `None`。
+pub fn macos_app_bundle_root(exe: &std::path::Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension().and_then(|e| e.to_str()) == Some("app") {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
 pub fn appdata_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
         PathBuf::from(base).join("ai-launcher")
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("ai-launcher")
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.trim().is_empty() {
@@ -46,11 +73,22 @@ pub fn appdata_dir() -> PathBuf {
 }
 
 /// 程序自己所在的目录（引擎默认装到这里的子目录）。
+/// 若运行在 macOS `.app` 包内部，不向包内写入数据：旁边已有便携 `scripts/` 则用包所在目录，否则落到 Application Support。
 pub fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(app_bundle) = macos_app_bundle_root(&exe) {
+            if let Some(parent) = app_bundle.parent() {
+                if parent.join("scripts").is_dir() {
+                    return parent.to_path_buf();
+                }
+            }
+            return appdata_dir();
+        }
+        if let Some(d) = exe.parent() {
+            return d.to_path_buf();
+        }
+    }
+    PathBuf::from(".")
 }
 
 pub fn llama_root() -> PathBuf {

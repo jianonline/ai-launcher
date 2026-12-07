@@ -28,7 +28,13 @@ pub fn temp_update_exe(version: &str) -> PathBuf {
     } else {
         safe_ver
     };
-    let ext = if cfg!(target_os = "windows") { "exe" } else { "" };
+    let ext = if cfg!(target_os = "windows") {
+        "exe"
+    } else if cfg!(target_os = "macos") {
+        "zip"
+    } else {
+        ""
+    };
     let name = if ext.is_empty() {
         format!("ai-launcher-update-{safe_ver}")
     } else {
@@ -49,8 +55,9 @@ pub(crate) fn has_valid_exe_magic(head: &[u8]) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        // 同时兼容小端（Apple Silicon / x86_64）与大端 / Universal Fat Mach-O 魔数
-        head.starts_with(b"\xcf\xfa\xed\xfe")
+        // 支持 macOS .app .zip 安装包（PK\x03\x04）及裸 Mach-O / Universal Fat 二进制魔数
+        head.starts_with(b"PK\x03\x04")
+            || head.starts_with(b"\xcf\xfa\xed\xfe")
             || head.starts_with(b"\xce\xfa\xed\xfe")
             || head.starts_with(b"\xbe\xba\xfe\xca")
             || head.starts_with(b"\xfe\xed\xfa\xce")
@@ -238,9 +245,95 @@ pub(crate) fn build_windows_update_script(pid: u32, tmp_s: &str, exe_s: &str) ->
 }
 
 /// 构造 Unix (Linux/macOS) 更新辅助 sh 脚本（纯函数，便于单测）。
-/// 后台启动新二进制后记录 `$!` 并短等 0.5s 用 `kill -0` 验活，避免 `if cmd & then` 恒为真导致无法回滚。
+/// - 当 `tmp_s` 为 `.zip` 且当前进程运行在 macOS `.app` 包内时，解压并用新 `.app` 整体替换旧 `.app` 后通过 `open -n` 重启（失败自动回滚）。
+/// - 当 `tmp_s` 为 `.zip` 但当前是裸二进制时，从解压出的 `.app/Contents/MacOS/ai-launcher` 提取可执行文件替换。
+/// - 其他情况（Linux 裸二进制）直接替换并后台启动，短等 0.5s 用 `kill -0` 验活，失败自动回滚。
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> String {
+    let tmp_q = tmp_s.replace('\'', "'\\''");
+    let exe_q = exe_s.replace('\'', "'\\''");
+
+    if tmp_s.to_ascii_lowercase().ends_with(".zip") {
+        if let Some(app_bundle) = crate::engine::macos_app_bundle_root(Path::new(exe_s)) {
+            let app_q = app_bundle.to_string_lossy().replace('\'', "'\\''");
+            return format!(
+                "w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
+                 stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
+                 if ditto -x -k '{tmp}' \"$stage\" 2>/dev/null || unzip -qo '{tmp}' -d \"$stage\" 2>/dev/null; then \
+                   newapp=\"$(find \"$stage\" -maxdepth 2 -name '*.app' -type d | head -n 1)\"; \
+                   if [ -n \"$newapp\" ] && [ -d \"$newapp\" ]; then \
+                     xattr -dr com.apple.quarantine \"$newapp\" 2>/dev/null || true; \
+                     bak='{app}.old'; rm -rf \"$bak\"; \
+                     if mv -f '{app}' \"$bak\"; then \
+                       if mv -f \"$newapp\" '{app}'; then \
+                         rm -f '{tmp}'; rm -rf \"$stage\"; \
+                         if open -n '{app}' >/dev/null 2>&1; then \
+                           rm -rf \"$bak\"; \
+                         else \
+                           rm -rf '{app}'; mv -f \"$bak\" '{app}' 2>/dev/null || true; \
+                           open -n '{app}' >/dev/null 2>&1 || true; \
+                         fi; \
+                       else \
+                         mv -f \"$bak\" '{app}' 2>/dev/null || true; \
+                         rm -f '{tmp}'; rm -rf \"$stage\"; \
+                         open -n '{app}' >/dev/null 2>&1 || true; \
+                       fi; \
+                     else \
+                       rm -f '{tmp}'; rm -rf \"$stage\"; \
+                       open -n '{app}' >/dev/null 2>&1 || true; \
+                     fi; \
+                   else \
+                     rm -f '{tmp}'; rm -rf \"$stage\"; \
+                     open -n '{app}' >/dev/null 2>&1 || true; \
+                   fi; \
+                 else \
+                   rm -f '{tmp}'; rm -rf \"$stage\"; \
+                   open -n '{app}' >/dev/null 2>&1 || true; \
+                 fi",
+                pid = pid,
+                tmp = tmp_q,
+                app = app_q,
+            );
+        }
+
+        // 裸二进制从 macOS .zip 中提取内部可执行文件替换
+        return format!(
+            "w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
+             stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
+             bak='{exe}.old'; rm -f \"$bak\"; \
+             if ditto -x -k '{tmp}' \"$stage\" 2>/dev/null || unzip -qo '{tmp}' -d \"$stage\" 2>/dev/null; then \
+               newbin=\"$(find \"$stage\" -maxdepth 5 -path '*/Contents/MacOS/ai-launcher' -type f | head -n 1)\"; \
+               if [ -n \"$newbin\" ] && cp -f \"$newbin\" '{exe}.new' && chmod +x '{exe}.new'; then \
+                 xattr -d com.apple.quarantine '{exe}.new' 2>/dev/null || true; \
+                 cp -f '{exe}' \"$bak\" 2>/dev/null || true; \
+                 if mv -f '{exe}.new' '{exe}'; then \
+                   rm -f '{tmp}'; rm -rf \"$stage\"; \
+                   nohup '{exe}' >/dev/null 2>&1 & newpid=$!; \
+                   sleep 0.5; \
+                   if kill -0 \"$newpid\" 2>/dev/null; then \
+                     rm -f \"$bak\"; \
+                   else \
+                     mv -f \"$bak\" '{exe}' 2>/dev/null || true; \
+                     nohup '{exe}' >/dev/null 2>&1 & \
+                   fi; \
+                 else \
+                   rm -f '{exe}.new' '{tmp}'; rm -rf \"$stage\"; \
+                   nohup '{exe}' >/dev/null 2>&1 & \
+                 fi; \
+               else \
+                 rm -f '{exe}.new' '{tmp}'; rm -rf \"$stage\"; \
+                 nohup '{exe}' >/dev/null 2>&1 & \
+               fi; \
+             else \
+               rm -f '{tmp}'; rm -rf \"$stage\"; \
+               nohup '{exe}' >/dev/null 2>&1 & \
+             fi",
+            pid = pid,
+            tmp = tmp_q,
+            exe = exe_q,
+        );
+    }
+
     format!(
         "w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
          bak='{exe}.old'; rm -f \"$bak\"; \
@@ -266,8 +359,8 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
            nohup '{exe}' >/dev/null 2>&1 & \
          fi",
         pid = pid,
-        tmp = tmp_s.replace('\'', "'\\''"),
-        exe = exe_s.replace('\'', "'\\''"),
+        tmp = tmp_q,
+        exe = exe_q,
     )
 }
 
@@ -323,6 +416,7 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         {
+            assert!(has_valid_exe_magic(b"PK\x03\x04"));
             assert!(has_valid_exe_magic(b"\xcf\xfa\xed\xfe"));
             assert!(has_valid_exe_magic(b"\xce\xfa\xed\xfe"));
             assert!(has_valid_exe_magic(b"\xca\xfe\xba\xbe"));
@@ -383,6 +477,41 @@ mod tests {
             ps.contains("} else { Remove-Item -Force -LiteralPath 'C:\\Temp\\new.exe'"),
             "Windows 更新脚本在移动旧文件失败时也应清理临时文件: {ps}"
         );
+    }
+
+    #[test]
+    fn macos_app_bundle_detection_and_zip_update_scripts() {
+        let app_exe = Path::new("/Applications/AI Launcher.app/Contents/MacOS/ai-launcher");
+        assert_eq!(
+            crate::engine::macos_app_bundle_root(app_exe),
+            Some(PathBuf::from("/Applications/AI Launcher.app"))
+        );
+        assert_eq!(
+            crate::engine::macos_app_bundle_root(Path::new("/usr/local/bin/ai-launcher")),
+            None
+        );
+        assert_eq!(
+            crate::engine::macos_app_bundle_root(Path::new("/tmp/foo/Contents/MacOS/ai-launcher")),
+            None
+        );
+
+        let app_sh = build_unix_update_script(
+            99,
+            "/tmp/ai-launcher-update-1.3.2.zip",
+            "/Applications/AI Launcher.app/Contents/MacOS/ai-launcher",
+        );
+        assert!(app_sh.contains("ditto -x -k"), "应使用 ditto 解压 .app zip: {app_sh}");
+        assert!(app_sh.contains("xattr -dr com.apple.quarantine"), "应递归清除隔离属性: {app_sh}");
+        assert!(app_sh.contains("'/Applications/AI Launcher.app'"), "应替换整个 .app 包: {app_sh}");
+        assert!(app_sh.contains("open -n '/Applications/AI Launcher.app'"), "应使用 open -n 重启 .app: {app_sh}");
+
+        let cli_sh = build_unix_update_script(
+            99,
+            "/tmp/ai-launcher-update-1.3.2.zip",
+            "/usr/local/bin/ai-launcher",
+        );
+        assert!(cli_sh.contains("Contents/MacOS/ai-launcher"), "裸二进制应从 zip 中提取内部二进制: {cli_sh}");
+        assert!(cli_sh.contains("newpid=$!"), "裸二进制更新应验活回滚: {cli_sh}");
     }
 
     /// 真实下载 v1.2.3 的 Windows 资产（网络用例，默认跳过）。

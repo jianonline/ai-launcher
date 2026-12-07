@@ -87,13 +87,13 @@ Put `ai-launcher` (`ai-launcher.exe` on Windows) and your scripts in the same fo
 
 ## macOS support
 
-- Prebuilt binaries for **Apple Silicon (`ai-launcher-macos-arm64`)** and **Intel (`ai-launcher-macos-x64`)** are published on GitHub Releases
+- Prebuilt `.app` bundles for **Apple Silicon (`ai-launcher-macos-arm64.zip`)** and **Intel (`ai-launcher-macos-x64.zip`)** are published on GitHub Releases — unzip to get **`AI Launcher.app`** (with icon, `Info.plist`, and ad-hoc signature), drag to `/Applications` if desired, and double-click to launch; data/scripts are stored in `~/Library/Application Support/ai-launcher/` (or a sibling `scripts/` folder if placed next to `AI Launcher.app`)
 - Native macOS integrations:
   - **System status**: probes Unified Memory usage via `vm_stat` + `sysctl hw.memsize`, physical CPU cores via `sysctl hw.physicalcpu`, and Metal GPU info via `system_profiler SPDisplaysDataType`
   - **Auto-tune**: uses 75% of Unified Memory as the Metal VRAM budget and exact physical core count for `threads`
   - **Dialogs & shell**: native Finder dialogs via `osascript` (without UTI filtering so `.gguf` / `.strata` files are always selectable), `open` for folders/URLs, `lsof` for port inspection, `ifconfig` for LAN IP detection, `ps -axo pid=,ucomm=,args=` for process enumeration, and `defaults read -g AppleInterfaceStyle` for dark mode
   - **Engine discovery**: auto-detects `llama-server` and `strata` from Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`) and `~/Library/Application Support/Strata`
-- First launch on macOS: since release binaries are unsigned, run `chmod +x ai-launcher-macos-arm64 && xattr -dr com.apple.quarantine ai-launcher-macos-arm64` if Gatekeeper blocks execution.
+- First launch on macOS: since release bundles are ad-hoc signed (not Apple-notarized), if Gatekeeper blocks opening `AI Launcher.app`, run `xattr -dr com.apple.quarantine "AI Launcher.app"` once (or allow it in **System Settings → Privacy & Security → Open Anyway**).
 
 ## Building
 

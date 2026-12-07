@@ -5,6 +5,34 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.2] - 2026-12-06
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **macOS 改为标准 `AI Launcher.app` 应用包（`.zip`）发布**：解决之前裸二进制下载后无应用图标、丢失 `+x` 可执行权限导致双击被「文本编辑」按 UTF-8 打开报错的问题：
+  - 新增 `.github/scripts/package-macos-app.sh` 并接入 GitHub Actions，为 **Apple Silicon (`ai-launcher-macos-arm64.zip`)** 与 **Intel (`ai-launcher-macos-x64.zip`)** 自动生成多分辨率 `AppIcon.icns`、`Info.plist`、`chmod 755` 可执行权限、Apple Silicon 必需的 ad-hoc 签名（`codesign --force --deep --sign -` + 严格验签），并通过 `ditto -c -k --sequesterRsrc --keepParent` 打包保留全部权限与图标资源。
+- **macOS `.app` 包数据目录规范化**：新增 `engine::macos_app_bundle_root()`，macOS 应用数据目录改为标准 `~/Library/Application Support/ai-launcher/`；从 `AI Launcher.app` 运行时不再把 `scripts/`、`config.json` 或引擎目录写进 `*.app/Contents/MacOS/`（避免破坏代码签名或在升级替换 `.app` 时丢失数据），同时支持在 `.app` 同级放置便携 `scripts/` 目录。
+- **适配 macOS `.app.zip` 应用内自动更新**：`platform_asset_name()` 切换为 `ai-launcher-macos-arm64.zip` / `ai-launcher-macos-x64.zip`；`update.rs` 支持校验 ZIP 魔数、使用 `ditto -x -k` 解压、递归清除 `com.apple.quarantine`、整体替换旧 `.app` 并通过 `open -n` 重启（失败自动回滚 `.app.old`）。
+
+#### 文档与测试 (Docs & Testing)
+- 更新 `README.md` / `README.zh-CN.md` 的 macOS `.app.zip` 安装与首次运行说明。
+- 新增 `macos_app_bundle_detection_and_zip_update_scripts` 单元测试覆盖 `.app` 路径识别与 `.zip` 更新脚本生成。
+
+### English
+
+#### Fixed
+- **Packaged macOS releases as native `AI Launcher.app` bundles (`.zip`)**: Fixes the issue where downloading raw Mach-O binaries showed no app icon and lost `+x` permissions, causing Finder double-click to open them in TextEdit with a UTF-8 encoding error:
+  - Added `.github/scripts/package-macos-app.sh` in GitHub Actions for **Apple Silicon (`ai-launcher-macos-arm64.zip`)** and **Intel (`ai-launcher-macos-x64.zip`)** with multi-resolution `AppIcon.icns`, `Info.plist`, `chmod 755`, ad-hoc code signing (`codesign --force --deep --sign -` + strict verification), and `ditto -c -k --sequesterRsrc --keepParent` zipping.
+- **Proper macOS `.app` bundle data storage**: Added `engine::macos_app_bundle_root()` and switched macOS `appdata_dir()` to `~/Library/Application Support/ai-launcher/`; running from `AI Launcher.app` no longer writes `scripts/`, `config.json`, or engines inside `*.app/Contents/MacOS/` (preserving code signatures and user data across upgrades), while still honoring a sibling portable `scripts/` folder if present.
+- **macOS `.app.zip` self-update support**: Updated `platform_asset_name()` to `ai-launcher-macos-arm64.zip` / `ai-launcher-macos-x64.zip` and extended `update.rs` to validate ZIP headers, extract with `ditto -x -k`, strip `com.apple.quarantine` recursively, atomically replace the `.app` bundle, and relaunch via `open -n` with `.app.old` rollback on failure.
+
+#### Docs & Testing
+- Updated `README.md` and `README.zh-CN.md` with macOS `.app.zip` install and Gatekeeper instructions.
+- Added `macos_app_bundle_detection_and_zip_update_scripts` unit tests covering `.app` bundle detection and `.zip` updater script generation.
+
+---
+
 ## [v1.3.1] - 2026-12-06
 
 ### 简体中文
