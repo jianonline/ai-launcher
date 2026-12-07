@@ -436,6 +436,7 @@ pub fn lan_host() -> &'static str {
 /// Windows 上把裸命令名换成 System32 下的绝对路径。
 /// GUI 进程（尤其从资源管理器/其他启动器拉起时）的 PATH 未必含 System32，
 /// 裸名找不到会让端口检测静默失败——表现就是明明在跑却显示「已停止」。
+#[cfg(target_os = "windows")]
 pub(super) fn sys_tool(name: &str) -> String {
     crate::proc::sys_tool(name)
 }
