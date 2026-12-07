@@ -247,6 +247,53 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     }
 }
 
+/// 配置与模型库一键备份快照（包含 `config.json` 与 `models.json`，方便换机迁移）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppBackup {
+    #[serde(default = "default_backup_ver")]
+    pub version: u32,
+    #[serde(default)]
+    pub config: Config,
+    #[serde(default)]
+    pub models: crate::model_store::ModelStore,
+}
+
+fn default_backup_ver() -> u32 {
+    1
+}
+
+/// 导出 `config.json` 与 `models.json` 到单个 JSON 备份文件。
+pub fn export_backup(
+    path: &std::path::Path,
+    cfg: &Config,
+    models: &crate::model_store::ModelStore,
+) -> std::io::Result<()> {
+    let snap = AppBackup {
+        version: 1,
+        config: cfg.clone(),
+        models: models.clone(),
+    };
+    let text = serde_json::to_string_pretty(&snap)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    atomic_write(path, format!("{}\n", text).as_bytes())
+}
+
+/// 从备份 JSON 文件读取配置与模型库快照（兼容 UTF-8 BOM）。
+pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
+    let raw = std::fs::read_to_string(path)?;
+    let clean = raw.trim_start_matches('\u{FEFF}');
+    let v: serde_json::Value = serde_json::from_str(clean)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if v.get("config").is_none() && v.get("models").is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "不是有效的启动器备份文件（缺少 config 或 models 字段）",
+        ));
+    }
+    serde_json::from_value(v)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +379,38 @@ mod tests {
         };
         let text = serde_json::to_string_pretty(&cfg).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), cfg);
+    }
+
+    #[test]
+    fn test_backup_export_and_import_roundtrip() {
+        let td = std::env::temp_dir().join(format!("ai-launcher-bak-{}", std::process::id()));
+        if std::fs::create_dir_all(&td).is_err() {
+            return;
+        }
+        let bak = td.join("backup.json");
+        let cfg = Config {
+            llama_path: "D:/llama".into(),
+            lang: "en".into(),
+            ..Default::default()
+        };
+        let mut store = crate::model_store::ModelStore::default();
+        store.models.push(crate::model_store::LlamaModel {
+            name: "qwen-bak".into(),
+            path: "D:/models/qwen.gguf".into(),
+            ..Default::default()
+        });
+        export_backup(&bak, &cfg, &store).unwrap();
+        let loaded = import_backup(&bak).unwrap();
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.config.llama_path, "D:/llama");
+        assert_eq!(loaded.config.lang, "en");
+        assert_eq!(loaded.models.models.len(), 1);
+        assert_eq!(loaded.models.models[0].name, "qwen-bak");
+
+        let bad = td.join("bad.json");
+        std::fs::write(&bad, r#"{"hello":"world"}"#).unwrap();
+        assert!(import_backup(&bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

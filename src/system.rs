@@ -257,16 +257,55 @@ pub(crate) fn macos_memory_mb() -> Option<(u64, u64)> {
     parse_macos_vm_stat(&vm, total_bytes)
 }
 
+/// 从 macOS `ioreg -r -d 1 -w 0 -c IOAccelerator` 输出中解析 GPU 利用率(%)与温度(°C)。
+/// 无需 root 权限，兼容 Apple Silicon (M1~M4) 与 Intel/AMD Mac。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_gpu_stats(raw: &str) -> (Option<u64>, Option<u64>) {
+    let extract_num = |line: &str, key: &str| -> Option<u64> {
+        let pos = line.find(key)?;
+        let rest = line[pos + key.len()..].trim_start();
+        let rest = rest.strip_prefix('=')?.trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok()
+    };
+    let mut max_util: Option<u64> = None;
+    let mut max_temp: Option<u64> = None;
+    for line in raw.lines() {
+        if !line.contains("PerformanceStatistics") {
+            continue;
+        }
+        let util = extract_num(line, "\"Device Utilization %\"")
+            .or_else(|| extract_num(line, "\"Renderer Utilization %\""))
+            .or_else(|| extract_num(line, "\"GPU Activity(%)\""));
+        if let Some(u) = util {
+            let clamped = u.min(100);
+            max_util = Some(max_util.map_or(clamped, |prev| prev.max(clamped)));
+        }
+        if let Some(t) = extract_num(line, "\"Temperature(C)\"") {
+            if t > 0 && t < 150 {
+                max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
+            }
+        }
+    }
+    (max_util, max_temp)
+}
+
 #[cfg(target_os = "macos")]
 fn probe_macos_memory() -> SystemStatus {
     let vram = match macos_memory_mb() {
         Some((used, total)) => format!("{:.1} / {:.1} GB", used as f64 / 1024.0, total as f64 / 1024.0),
         None => "-".to_string(),
     };
+    let ioreg_out = run_stdout_timeout(
+        "ioreg",
+        &["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"],
+        std::time::Duration::from_secs(3),
+    );
+    let (util_opt, temp_opt) = parse_macos_gpu_stats(&ioreg_out);
     SystemStatus {
         vram,
-        temp: "-".to_string(),
-        util: "-".to_string(),
+        temp: temp_opt.map(|t| format!("{}°C", t)).unwrap_or_else(|| "-".to_string()),
+        util: util_opt.map(|u| format!("{}%", u)).unwrap_or_else(|| "-".to_string()),
     }
 }
 
@@ -2317,6 +2356,12 @@ mod tests {
 
         let ifc = "lo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863\n\tinet 192.168.1.68 netmask 0xffffff00\n\tinet 169.254.10.2 netmask 0xffff0000\n";
         assert_eq!(parse_ifconfig_ipv4(ifc), vec!["192.168.1.68".to_string()]);
+
+        // Apple Silicon M4 ioreg IOAccelerator 真实输出解析
+        let ioreg_m4 = r#"      "PerformanceStatistics" = {"Tiler Utilization %"=48,"Renderer Utilization %"=47,"Device Utilization %"=48,"In use system memory"=711294976}"#;
+        assert_eq!(parse_macos_gpu_stats(ioreg_m4), (Some(48), None));
+        let ioreg_dgpu = r#"      "PerformanceStatistics" = {"Renderer Utilization %"=62,"Temperature(C)"=58}"#;
+        assert_eq!(parse_macos_gpu_stats(ioreg_dgpu), (Some(62), Some(58)));
     }
 
     #[test]

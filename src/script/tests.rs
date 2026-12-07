@@ -2023,3 +2023,61 @@ fn test_win11_imported_bat_var_expansion_and_model_fallback() {
     let _ = std::fs::remove_dir_all(&td);
 }
 
+#[test]
+fn test_absolutize_imported_script_paths_and_convert_strata() {
+    let Some(td) = unit_tests::test_tmp_dir("abs_import") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let cfg = td.join("strata-iq3.json");
+    std::fs::write(
+        &cfg,
+        r#"{"args":["--max-context","65536"],"model_name":"qwen-iq3","port":8088}"#,
+    )
+    .unwrap();
+    let gguf = td.join("model.gguf");
+    std::fs::write(&gguf, b"GGUF").unwrap();
+    let mmproj = td.join("mmproj.gguf");
+    std::fs::write(&mmproj, b"GGUF").unwrap();
+
+    // 1. 相对路径 --config / -m / --mmproj 在导入时转为绝对路径
+    let bat = "@echo off\r\npython serve\\server.py --engine strata --config \"strata-iq3.json\" --port 8088\r\n";
+    let abs_bat = absolutize_imported_script_paths(bat, &td);
+    assert!(
+        abs_bat.contains(&td.file_name().unwrap().to_string_lossy().to_string()),
+        "相对 --config 应展开为绝对路径：{abs_bat}"
+    );
+    let llama_bat = "@echo off\r\nset \"MODEL=%~dp0model.gguf\"\r\nllama-server.exe -m \"%~dp0model.gguf\" --mmproj \"mmproj.gguf\"\r\n";
+    let abs_llama = absolutize_imported_script_paths(llama_bat, &td);
+    assert!(!abs_llama.contains("%~dp0"), "导入后应消除 %~dp0：{abs_llama}");
+    assert!(abs_llama.contains("model.gguf") && abs_llama.contains("mmproj.gguf"));
+
+    // 2. 无 --config 的 Strata 脚本原地转换为运行配置包装脚本并保留 @num / @name / @note
+    let sp = td.join("05-old-strata.bat");
+    std::fs::write(
+        &sp,
+        "@echo off\r\nrem @num 05\r\nrem @name 我的Strata\r\nrem @note 保留备注\r\nstrata launch --model foo\r\n",
+    )
+    .unwrap();
+    let sc = ModelScript {
+        num: "05".into(),
+        name: "我的Strata".into(),
+        kind: ScriptKind::Strata,
+        port: "8192".into(),
+        path: sp.clone(),
+        running: false,
+        loading: false,
+        model_files: Vec::new(),
+    };
+    let linked = convert_script_to_strata_config(&sc, &cfg, "").expect("原地关联应成功");
+    assert!(linked.ends_with("strata-iq3.json"));
+    let new_body = std::fs::read_to_string(&sp).unwrap();
+    assert!(new_body.contains("rem @num 05"));
+    assert!(new_body.contains("rem @name 我的Strata"));
+    assert!(new_body.contains("rem @note 保留备注"));
+    assert!(new_body.contains("--config"));
+    assert!(strata_run_config_path(&new_body, &td).is_some());
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+

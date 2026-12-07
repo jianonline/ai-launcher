@@ -12,10 +12,10 @@ fn param_label(ui: &mut egui::Ui, label: &str, tip: &str) {
     });
 }
 
-/// 非空自定义视觉文件路径不存在时显示红色告警。
+/// 非空自定义视觉文件路径不存在时显示红色告警（走 4 秒 TTL 缓存，避免每帧 stat 磁盘）。
 fn mmproj_missing_warn(ui: &mut egui::Ui, path: &str) {
     let p = path.trim();
-    if !p.is_empty() && !std::path::Path::new(p).is_file() {
+    if !p.is_empty() && !file_exists_cached(p) {
         ui.colored_label(
             theme::ERR,
             i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
@@ -2062,6 +2062,8 @@ impl App {
                         }
                     }
                 } else {
+                    let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    let mut pick_link_json = false;
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             let cur = self.strata_vision_cache.clone();
@@ -2086,14 +2088,29 @@ impl App {
                                 }
                             }
                         });
-                        ui.label(
-                            egui::RichText::new(i18n::t(
-                                "未检测到 --config 运行配置 JSON；如需指定自定义 mmproj 路径，可直接导入 Strata .json 配置",
-                            ))
-                            .weak()
-                            .size(11.0),
-                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!picking, egui::Button::new(i18n::t("关联 Strata 配置 (.json)")).small())
+                                .clicked()
+                            {
+                                pick_link_json = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(i18n::t(
+                                    "关联后可直接编辑自定义 mmproj、资源预留与投机参数",
+                                ))
+                                .weak()
+                                .size(11.0),
+                            );
+                        });
                     });
+                    if pick_link_json {
+                        let sp = s.path.clone();
+                        self.spawn_picker(ui.ctx(), move || BgUiResult::PickedStrataJsonForScript {
+                            script_path: sp,
+                            path: pick_json_file(),
+                        });
+                    }
                 }
                 ui.end_row();
 

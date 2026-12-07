@@ -167,6 +167,8 @@ pub(crate) enum BgUiResult {
         script_path: std::path::PathBuf,
         path: Option<std::path::PathBuf>,
     },
+    PickedBackupExport(Option<std::path::PathBuf>),
+    PickedBackupImport(Option<std::path::PathBuf>),
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
     AppUpdate { info: Option<system::AppUpdateInfo>, manual: bool },
     UpdateDownload {

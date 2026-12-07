@@ -5,6 +5,48 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.9] - 2026-12-07
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 macOS 上 GPU 占用率始终显示 `-` 的问题 (`src/system.rs`)**：
+  - 新增 `parse_macos_gpu_stats()`，在 `probe_macos_memory()` 中通过 `ioreg -r -d 1 -w 0 -c IOAccelerator` 免 root 实时读取 `PerformanceStatistics` 中的 `Device Utilization %`（兼容回退 `Renderer Utilization %` / `GPU Activity(%)`）以及可选 `Temperature(C)`，Apple Silicon（M1～M4）与 Intel/AMD Mac 顶部栏和状态卡片均可实时显示 GPU 占用率。
+- **修复外部导入 `.bat`/`.sh` 脚本相对路径断链 (`src/script/tune.rs`、`src/ui/panels.rs`)**：
+  - 新增 `absolutize_imported_script_paths()`，导入 UTF-8 脚本并复制到 `scripts/<kind>/` 前，自动将基于原目录的相对路径或 `%~dp0` 引用的 `--config`、`-m`/`--model`/`--model-path`、`--mmproj` 及 `MODEL=`/`MMPROJ=` 改写为规范绝对路径，彻底避免导入后找不到配置文件或模型文件（非 UTF-8/GBK 脚本保持原样拷贝不破坏编码）。
+
+#### 新增与改进 (Added & Improved)
+- **无 `--config` 的 Strata 脚本支持原地「关联 Strata 配置 (.json)」 (`src/script/tune.rs`、`src/ui/panels.rs`、`src/ui/tune.rs`)**：
+  - 新增 `convert_script_to_strata_config()`，在脚本详情页与 Strata 调参页为未关联 JSON 的 Strata 脚本提供「关联 Strata 配置 (.json)」按钮，一键原地转为运行配置包装脚本，完整保留原编号、名称与备注并即刻解锁自定义 `mmproj` 与高级参数编辑。
+- **`mmproj` 文件存在性检查增加 4 秒 TTL 缓存 (`src/ui/helpers.rs`、`src/ui/panels.rs`、`src/ui/tune.rs`)**：新增 `file_exists_cached()` 替代每帧同步 `Path::is_file()`，避免在休眠机械盘或 SMB 网络共享盘上频繁 `stat` 影响帧率。
+- **一键「备份与还原」配置与模型库 (`src/config.rs`、`src/ui/helpers.rs`、`src/ui/settings.rs`、`src/ui/panels.rs`)**：
+  - 新增 `AppBackup`、`export_backup()`、`import_backup()` 与跨平台保存对话框 `pick_save_backup_file()`，在「设置 → 基本」提供「导出配置备份 / 导入配置备份」，一键迁移 `config.json` 与 `models.json` 并即时刷新界面主题、语言、代理与路径。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 12 条新增译文（共 745 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 测试 (Testing)
+- 新增 `test_macos_parsers` 中的 `ioreg` Apple Silicon/dGPU 解析断言、`config::tests::test_backup_export_and_import_roundtrip` 与 `test_absolutize_imported_script_paths_and_convert_strata` 回归测试。
+
+### English
+
+#### Fixed
+- **Fixed macOS GPU utilization always showing `-` (`src/system.rs`)**:
+  - Added `parse_macos_gpu_stats()` and queried `ioreg -r -d 1 -w 0 -c IOAccelerator` (no root required) in `probe_macos_memory()` to read `Device Utilization %` (with fallback to `Renderer Utilization %` / `GPU Activity(%)`) and optional `Temperature(C)`, enabling live GPU utilization display on Apple Silicon (M1–M4) and Intel/AMD Macs.
+- **Fixed broken relative paths when importing external `.bat`/`.sh` scripts (`src/script/tune.rs`, `src/ui/panels.rs`)**:
+  - Added `absolutize_imported_script_paths()` so relative or `%~dp0` references in `--config`, `-m`/`--model`/`--model-path`, `--mmproj`, and `MODEL=`/`MMPROJ=` are rewritten to canonical absolute paths based on the source directory before copying into `scripts/<kind>/` (non-UTF-8/GBK scripts remain untouched via raw copy).
+
+#### Added & Improved
+- **In-place "Link Strata Config (.json)" for Strata scripts without `--config` (`src/script/tune.rs`, `src/ui/panels.rs`, `src/ui/tune.rs`)**:
+  - Added `convert_script_to_strata_config()` and exposed a "Link Strata Config (.json)" button in both Script Detail and Strata Tune, converting legacy Strata scripts in-place while preserving `@num`, `@name`, and `@note` and unlocking custom `mmproj` and advanced JSON settings.
+- **4-second TTL cache for `mmproj` existence checks (`src/ui/helpers.rs`, `src/ui/panels.rs`, `src/ui/tune.rs`)**: Replaced per-frame `Path::is_file()` checks with `file_exists_cached()` to avoid repeated `stat` stalls on sleeping HDDs or SMB shares.
+- **One-click Backup & Restore (`src/config.rs`, `src/ui/helpers.rs`, `src/ui/settings.rs`, `src/ui/panels.rs`)**:
+  - Added `AppBackup`, `export_backup()`, `import_backup()`, and cross-platform `pick_save_backup_file()` in Settings -> General to export/restore `config.json` and `models.json` in one click with live UI refresh.
+- **5-language i18n parity**: Added all 12 new strings across `en`, `zh_tw`, `ja`, and `ko` (745 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Testing
+- Expanded `test_macos_parsers` for `ioreg` GPU utilization/temperature parsing, and added `config::tests::test_backup_export_and_import_roundtrip` and `test_absolutize_imported_script_paths_and_convert_strata`.
+
+---
+
 ## [v1.3.8] - 2026-12-07
 
 ### 简体中文

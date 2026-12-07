@@ -1632,6 +1632,215 @@ pub fn update_strata_run_config_path(content: &str, new_json: &str) -> String {
     }
 }
 
+/// 将无 `--config` 的 Strata 脚本原地转换为 Strata 运行配置包装脚本（保留原编号、名称、端口与备注）。
+pub fn convert_script_to_strata_config(
+    sc: &ModelScript,
+    cfg_json: &Path,
+    strata_hint: &str,
+) -> Result<String, String> {
+    let raw = std::fs::read_to_string(cfg_json).map_err(|e| crate::tf!("读取配置失败：{}", e))?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))
+        .map_err(|e| crate::tf!("JSON 解析失败：{}", e))?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(crate::i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）").to_string());
+    }
+    let port = v
+        .get("port")
+        .and_then(|p| p.as_u64())
+        .filter(|&p| p > 0 && p <= 65535)
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| {
+            if sc.port.trim().is_empty() {
+                "8080".to_string()
+            } else {
+                sc.port.trim().to_string()
+            }
+        });
+    let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
+    let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
+    let abs_json = std::fs::canonicalize(cfg_json)
+        .unwrap_or_else(|_| cfg_json.to_path_buf())
+        .display()
+        .to_string();
+    let abs_json = abs_json
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&abs_json)
+        .to_string();
+    let existing_note = read_meta(&sc.path, "@note").unwrap_or_else(|| {
+        let fname = cfg_json
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("strata.json");
+        format!("关联 Strata 配置：{}", fname)
+    });
+    let num = &sc.num;
+    let name = &sc.name;
+    let is_bat = sc
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat"));
+    let content = if is_bat {
+        let cd_line = if work_dir.is_empty() {
+            String::new()
+        } else {
+            format!("cd /d \"{}\"\r\n", work_dir)
+        };
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {existing_note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host %LAN_HOST% --port %PORT%\r\n"
+        )
+    } else {
+        let cd_line = if work_dir.is_empty() {
+            String::new()
+        } else {
+            format!("cd \"{}\" || exit 1\n", work_dir)
+        };
+        format!(
+            "#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind strata\n# @port {port}\n# @note {existing_note}\n\nif [ \"${{1:-}}\" = \"--stop\" ]; then exit 0; fi\nPORT={port}\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
+        )
+    };
+    sc.write_content(&content)
+        .map_err(|e| crate::tf!("保存失败：{}", e))?;
+    Ok(abs_json)
+}
+
+/// 导入外部 `.bat`/`.sh` 脚本复制到 `scripts/<kind>/` 前，将相对路径或 `%~dp0` 引用的
+/// `--config`、`-m`/`--model`/`--model-path`、`--mmproj` 及 `MODEL=`/`MMPROJ=` 改写为基于原目录的规范绝对路径，
+/// 防止脚本挪进 `scripts/` 目录后找不到同目录下的 JSON 配置或模型文件。
+pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String {
+    let mut out = content.to_string();
+    let canonical_str = |p: &Path| -> String {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = abs.display().to_string();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let resolve_if_relative = |raw: &str, require_exists: bool| -> Option<String> {
+        let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let has_dp0 = trimmed.to_ascii_lowercase().contains("%~dp0");
+        let p_raw = Path::new(trimmed);
+        // 已经是绝对路径且不含 %~dp0 则不动
+        if !has_dp0 && (p_raw.is_absolute() || is_windows_abs_path(trimmed)) {
+            return None;
+        }
+        // 含未展开环境变量（非 %~dp0）且不在脚本内定义时保守不动
+        let expanded = expand_script_vars(trimmed, content, Some(src_dir));
+        if expanded.is_empty() || expanded.contains('%') || expanded.contains('$') {
+            return None;
+        }
+        let p_exp = Path::new(&expanded);
+        let cand = if p_exp.is_absolute() || is_windows_abs_path(&expanded) {
+            p_exp.to_path_buf()
+        } else {
+            src_dir.join(p_exp)
+        };
+        if require_exists && !cand.exists() {
+            return None;
+        }
+        Some(canonical_str(&cand))
+    };
+
+    // 1. 命令行开关：--config（.json 允许相对路径直接转绝对）、-m / --model / --model-path / --mmproj（仅目标存在时转绝对）
+    let mut flag_targets: Vec<(&[&str], bool)> = vec![
+        (&["--config"], false),
+        (&["--model-path", "--model", "-m"], true),
+        (&["--mmproj"], true),
+    ];
+    for (aliases, require_exists) in flag_targets.drain(..) {
+        let mut found_raw: Option<String> = None;
+        'scan: for line in out.lines() {
+            if is_script_comment(line) || is_var_assign_line(line) {
+                continue;
+            }
+            let toks = split_cmd_tokens(line);
+            for (i, tok) in toks.iter().enumerate() {
+                for f in aliases {
+                    let cand = if let Some(v) = tok.strip_prefix(&format!("{}=", f)) {
+                        v
+                    } else if tok == f {
+                        toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+                    } else {
+                        continue;
+                    };
+                    if !cand.is_empty() && !cand.starts_with('-') {
+                        found_raw = Some(cand.to_string());
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if let Some(raw_val) = found_raw {
+            if aliases[0] == "--config" && !raw_val.to_ascii_lowercase().ends_with(".json") {
+                continue;
+            }
+            if let Some(abs) = resolve_if_relative(&raw_val, require_exists) {
+                let formatted = if abs.contains(char::is_whitespace) || aliases[0] == "--config" {
+                    format!("\"{}\"", abs)
+                } else {
+                    abs
+                };
+                let (next, hit) = replace_flag_non_comment(&out, aliases, &formatted);
+                if hit {
+                    out = next;
+                }
+            }
+        }
+    }
+
+    // 2. 变量赋值行：set "MODEL=..." / MODEL=... / set "MMPROJ=..." / MMPROJ=...
+    let crlf = out.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = out.ends_with('\n');
+    let mut changed_var = false;
+    let mut new_lines: Vec<String> = Vec::new();
+    for raw_line in out.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let mut replaced_line: Option<String> = None;
+        if !is_script_comment(line) {
+            let trimmed = line.trim();
+            let low = trimmed.to_ascii_lowercase();
+            for key in ["MODEL", "MMPROJ"] {
+                let key_eq = format!("{}=", key);
+                if low.starts_with("set ") || low.starts_with("set\t") {
+                    let rest = trimmed[3..].trim();
+                    let quoted = rest.starts_with('"') && rest.ends_with('"');
+                    let inner = rest.trim_matches('"');
+                    if let Some(val) = inner.strip_prefix(&key_eq) {
+                        if let Some(abs) = resolve_if_relative(val, true) {
+                            replaced_line = Some(if quoted || abs.contains(char::is_whitespace) {
+                                format!("set \"{}={}\"", key, abs)
+                            } else {
+                                format!("set {}={}", key, abs)
+                            });
+                            break;
+                        }
+                    }
+                } else if let Some(val) = trimmed.strip_prefix(&key_eq) {
+                    if let Some(abs) = resolve_if_relative(val, true) {
+                        replaced_line = Some(format!("{}=\"{}\"", key, abs));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(rl) = replaced_line {
+            new_lines.push(rl);
+            changed_var = true;
+        } else {
+            new_lines.push(line.to_string());
+        }
+    }
+    if changed_var {
+        out = new_lines.join(nl);
+        if trailing_nl {
+            out.push_str(nl);
+        }
+    }
+    out
+}
+
 /// 判断文件是否为 Strata 生成的运行配置 JSON（如 `strata-iq3_xxs.json`）。
 pub fn is_strata_json_config(path: &Path) -> bool {
     if !path.is_file() {

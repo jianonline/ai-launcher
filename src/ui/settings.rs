@@ -275,6 +275,39 @@ impl App {
             }
         }
         ui.add_space(10.0);
+        ui.separator();
+        ui.label(egui::RichText::new(i18n::t("备份与还原")).strong());
+        let picking_bak = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let mut do_export_bak = false;
+        let mut do_import_bak = false;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!picking_bak, egui::Button::new(i18n::t("导出配置备份")))
+                .clicked()
+            {
+                do_export_bak = true;
+            }
+            if ui
+                .add_enabled(!picking_bak, egui::Button::new(i18n::t("导入配置备份")))
+                .clicked()
+            {
+                do_import_bak = true;
+            }
+        });
+        ui.label(
+            egui::RichText::new(i18n::t(
+                "一键导出或还原 config.json 与 models.json（含路径、模型库与调参配置），方便换机迁移",
+            ))
+            .weak()
+            .size(11.0),
+        );
+        if do_export_bak {
+            self.spawn_picker(ui.ctx(), || BgUiResult::PickedBackupExport(pick_save_backup_file()));
+        }
+        if do_import_bak {
+            self.spawn_picker(ui.ctx(), || BgUiResult::PickedBackupImport(pick_json_file()));
+        }
+        ui.add_space(10.0);
 
     }
 

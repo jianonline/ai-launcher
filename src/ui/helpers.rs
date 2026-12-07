@@ -473,6 +473,95 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
     }
 }
 
+/// 带 4 秒 TTL 的文件存在性检查缓存（避免每帧在休眠机械盘/SMB 共享盘上重复 stat mmproj 路径）。
+pub(crate) fn file_exists_cached(path: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = path.trim();
+    if key.is_empty() {
+        return false;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(g) = cell.lock() {
+        if let Some((at, exists)) = g.get(key) {
+            if now.duration_since(*at) < Duration::from_secs(4) {
+                return *exists;
+            }
+        }
+    }
+    let exists = std::path::Path::new(key).is_file();
+    if let Ok(mut g) = cell.lock() {
+        if g.len() >= 64 {
+            g.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(4));
+        }
+        g.insert(key.to_string(), (now, exists));
+    }
+    exists
+}
+
+/// 选择保存配置备份 JSON 文件的目标路径。
+pub(crate) fn pick_save_backup_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let filter = i18n::t("备份文件 (*.json)|*.json|所有文件|*.*");
+        let ps = format!(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.SaveFileDialog
+$d.Filter = "{}"
+$d.FileName = "ai-launcher-backup.json"
+if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
+"#,
+            filter
+        );
+        let path = ps_pick(&ps)?;
+        Some(std::path::PathBuf::from(path))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = i18n::t("导出配置备份").replace('"', "'");
+        let script = format!(
+            "POSIX path of (choose file name with prompt \"{}\" default name \"ai-launcher-backup.json\")",
+            prompt
+        );
+        let path = osascript_pick(&script)?;
+        Some(std::path::PathBuf::from(path))
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let zf = format!("--file-filter={}", i18n::t("备份文件 | *.json"));
+        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
+            ("kdialog", vec!["--getsavefilename", "ai-launcher-backup.json", "*.json"])
+        } else {
+            (
+                "zenity",
+                vec![
+                    "--file-selection",
+                    "--save",
+                    "--confirm-overwrite",
+                    "--filename=ai-launcher-backup.json",
+                    zf.as_str(),
+                ],
+            )
+        };
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(path))
+        }
+    }
+}
+
 /// 用系统默认浏览器打开 URL。
 /// 百分号编码（工作流名字里常有中文）
 /// ComfyUI 详情页的「打开网页」：脚本带了 @workflow 就直接进那个工作流

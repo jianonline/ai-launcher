@@ -233,8 +233,15 @@ impl eframe::App for App {
                                     }
                                 }
                             }
-                            let copied = std::fs::create_dir_all(&dir)
-                                .and_then(|_| std::fs::copy(&src, &dst));
+                            let copied = std::fs::create_dir_all(&dir).and_then(|_| {
+                                let raw_bytes = std::fs::read(&src)?;
+                                if let (Ok(text), Some(src_dir)) = (std::str::from_utf8(&raw_bytes), src.parent()) {
+                                    let fixed = script::absolutize_imported_script_paths(text, src_dir);
+                                    crate::config::atomic_write(&dst, fixed.as_bytes()).map(|_| fixed.len() as u64)
+                                } else {
+                                    std::fs::copy(&src, &dst)
+                                }
+                            });
                             if let Err(e) = copied {
                                 self.set_msg(crate::tf!("导入失败（目标目录 {}）：{}", dir.display(), e), true);
                             } else {
@@ -308,26 +315,97 @@ impl eframe::App for App {
                     if !script::is_strata_json_config(&new_json) {
                         self.set_msg(i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）"), true);
                     } else if let Some(sc) = self.scripts.iter().find(|x| x.path == script_path).cloned() {
-                        let abs = std::fs::canonicalize(&new_json)
-                            .unwrap_or(new_json)
-                            .display()
-                            .to_string();
-                        let clean = abs.strip_prefix(r"\\?\").unwrap_or(&abs);
                         let content = sc.read_content();
-                        let updated = script::update_strata_run_config_path(&content, clean);
-                        match sc.write_content(&updated) {
-                            Ok(_) => {
+                        let has_cfg = sc
+                            .path
+                            .parent()
+                            .and_then(|d| script::strata_run_config_path(&content, d))
+                            .is_some();
+                        let res: Result<String, String> = if has_cfg {
+                            let abs = std::fs::canonicalize(&new_json)
+                                .unwrap_or(new_json)
+                                .display()
+                                .to_string();
+                            let clean = abs.strip_prefix(r"\\?\").unwrap_or(&abs).to_string();
+                            let updated = script::update_strata_run_config_path(&content, &clean);
+                            sc.write_content(&updated)
+                                .map(|_| clean)
+                                .map_err(|e| crate::tf!("保存失败：{}", e))
+                        } else {
+                            script::convert_script_to_strata_config(&sc, &new_json, &self.config.strata_path)
+                        };
+                        match res {
+                            Ok(clean) => {
                                 self.strata_meta_path = None;
                                 self.strata_params_num = None;
                                 self.detail_strata_cfg_key = None;
                                 self.set_msg(crate::tf!("已重新指定 Strata 配置文件：{}", clean), false);
                                 self.refresh();
                             }
-                            Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                            Err(e) => self.set_msg(e, true),
                         }
                     }
                 }
                 BgUiResult::PickedStrataJsonForScript { path: None, .. } => {}
+                BgUiResult::PickedBackupExport(Some(dst)) => {
+                    match config::export_backup(&dst, &self.config, &self.model_store) {
+                        Ok(_) => self.set_msg(crate::tf!("已导出配置备份：{}", dst.display()), false),
+                        Err(e) => self.set_msg(crate::tf!("导出备份失败：{}", e), true),
+                    }
+                }
+                BgUiResult::PickedBackupExport(None) => {}
+                BgUiResult::PickedBackupImport(Some(src)) => {
+                    match config::import_backup(&src) {
+                        Ok(bak) => {
+                            self.config = bak.config;
+                            self.model_store = bak.models;
+                            engine::set_proxy(&self.config.proxy);
+                            engine::set_github_token(&self.config.github_token);
+                            system::set_strata_hint(&self.config.strata_path);
+                            script::set_lan_share(self.config.lan_share);
+                            super::settings::invalidate_strata_engine_exe_cache();
+                            i18n::set(match i18n::Lang::from_code(&self.config.lang) {
+                                Some(l) => l,
+                                None => i18n::detect(),
+                            });
+                            match self.config.theme.as_str() {
+                                "light" => ctx.set_theme(egui::ThemePreference::Light),
+                                "dark" => ctx.set_theme(egui::ThemePreference::Dark),
+                                _ => {
+                                    if system::system_dark() {
+                                        ctx.set_theme(egui::ThemePreference::Dark);
+                                    } else {
+                                        ctx.set_theme(egui::ThemePreference::Light);
+                                    }
+                                }
+                            }
+                            theme::apply(ctx);
+                            self.log_days_buf = self.config.log_retention_days.to_string();
+                            self.output_path_buf = self.config.output_path.clone();
+                            self.output_path_synced = self.config.output_path.clone();
+                            self.proxy_buf = self.config.proxy.clone();
+                            self.proxy_synced = self.config.proxy.clone();
+                            self.lan_port_chat_buf = self.config.lan_port_chat.clone();
+                            self.lan_port_draw_buf = self.config.lan_port_draw.clone();
+                            self.llama_ver = None;
+                            self.sd_ver = None;
+                            self.comfy_ver = None;
+                            self.edit_key = None;
+                            let ok1 = self.save_config();
+                            let ok2 = self.save_models();
+                            self.sync_path_env_files();
+                            self.refresh();
+                            if ok1 && ok2 {
+                                self.set_msg(
+                                    crate::tf!("已还原配置备份（共 {} 个模型）", self.model_store.models.len()),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(e) => self.set_msg(crate::tf!("导入备份失败：{}", e), true),
+                    }
+                }
+                BgUiResult::PickedBackupImport(None) => {}
                 BgUiResult::PickedDir { slot, dir: Some(dir) } => {
                     let raw = dir.display().to_string();
                     match slot {
@@ -1975,6 +2053,23 @@ impl eframe::App for App {
                                             });
                                         }
                                     });
+                                } else {
+                                    let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(i18n::t("Strata 配置文件")).weak());
+                                        if ui
+                                            .add_enabled(!picking, egui::Button::new(i18n::t("关联 Strata 配置 (.json)")).small())
+                                            .clicked()
+                                        {
+                                            let sp = s.path.clone();
+                                            self.spawn_picker(ui.ctx(), move || {
+                                                BgUiResult::PickedStrataJsonForScript {
+                                                    script_path: sp,
+                                                    path: pick_json_file(),
+                                                }
+                                            });
+                                        }
+                                    });
                                 }
                             }
                             // 分类：点一下即写 @kind 并把脚本挪进对应子目录（运行/加载中锁定）
@@ -2487,7 +2582,7 @@ impl eframe::App for App {
                             }
                         });
                         let mm_check = self.edit_mmproj.trim();
-                        if !mm_check.is_empty() && !std::path::Path::new(mm_check).is_file() {
+                        if !mm_check.is_empty() && !file_exists_cached(mm_check) {
                             ui.colored_label(
                                 theme::ERR,
                                 i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
