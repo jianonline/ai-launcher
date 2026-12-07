@@ -645,22 +645,30 @@ pub fn start_script(
 pub fn parse_extra_args(extra: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut in_quote = false;
+    let mut quote: Option<char> = None;
     let mut has = false;
     for ch in extra.chars() {
-        match ch {
-            '"' => {
-                in_quote = !in_quote;
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
                 has = true;
             }
-            c if c.is_whitespace() && !in_quote => {
+            Some(_) => {
+                cur.push(ch);
+                has = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                has = true;
+            }
+            None if ch.is_whitespace() => {
                 if has || !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                     has = false;
                 }
             }
-            c => {
-                cur.push(c);
+            None => {
+                cur.push(ch);
                 has = true;
             }
         }
@@ -750,13 +758,47 @@ pub fn start_llama_direct(
         args.push("--fit".into());
         args.push(p.fit.trim().to_string());
     }
+    if !p.fit_target.trim().is_empty() {
+        args.push("--fit-target".into());
+        args.push(p.fit_target.trim().to_string());
+    }
+    if !p.fit_ctx.trim().is_empty() {
+        args.push("--fit-ctx".into());
+        args.push(p.fit_ctx.trim().to_string());
+    }
     if !p.reasoning.trim().is_empty() {
         args.push("--reasoning".into());
         args.push(p.reasoning.trim().to_string());
     }
+    if !p.reasoning_format.trim().is_empty() {
+        args.push("--reasoning-format".into());
+        args.push(p.reasoning_format.trim().to_string());
+    }
+    if !p.reasoning_budget.trim().is_empty() {
+        args.push("--reasoning-budget".into());
+        args.push(p.reasoning_budget.trim().to_string());
+    }
+    if !p.reasoning_effort.trim().is_empty() {
+        args.push("--reasoning-effort".into());
+        args.push(p.reasoning_effort.trim().to_string());
+    }
     if !p.cache_ram.trim().is_empty() {
         args.push("--cache-ram".into());
         args.push(p.cache_ram.trim().to_string());
+    }
+    if !p.cache_reuse.trim().is_empty() {
+        args.push("--cache-reuse".into());
+        args.push(p.cache_reuse.trim().to_string());
+    }
+    match p.kv_unified.trim() {
+        "on" => args.push("--kv-unified".into()),
+        "off" => args.push("--no-kv-unified".into()),
+        _ => {}
+    }
+    match p.context_shift.trim() {
+        "on" => args.push("--context-shift".into()),
+        "off" => args.push("--no-context-shift".into()),
+        _ => {}
     }
     if !p.split_mode.trim().is_empty() {
         args.push("--split-mode".into());
@@ -770,7 +812,6 @@ pub fn start_llama_direct(
         args.push("--api-key".into());
         args.push(p.api_key.trim().to_string());
     }
-    metrics::set_port_api_key(&port, &p.api_key);
     if p.jinja {
         args.push("--jinja".into());
     }
@@ -877,6 +918,8 @@ pub fn start_llama_direct(
             record_launch_pid(&mkey, pid);
             mark_launch(&mkey);
             set_port_override(&mkey, &port);
+            // 仅在进程真正存活后再登记端口 API Key，避免冲突/早退覆盖仍在运行的旧服务鉴权信息
+            metrics::set_port_api_key(&port, &p.api_key);
             Ok(crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port))
         }
         Err(e) => Err(crate::tf!("启动失败：{}", e)),
@@ -976,6 +1019,17 @@ pub(super) fn build_strata_direct_args(
     push_opt(&mut args, "--draft-vocab", &m.params.draft_vocab);
     push_opt(&mut args, "--mtp", &m.params.mtp);
     push_opt(&mut args, "--split-engine", &m.params.split_engine);
+    push_opt(&mut args, "--gpu", &m.params.gpu);
+
+    if m.params.no_api_key {
+        args.push("--no-api-key".into());
+    } else {
+        let key = m.params.api_key.trim();
+        if !key.is_empty() && valid_api_key(key) {
+            args.push("--api-key".into());
+            args.push(key.to_string());
+        }
+    }
 
     match m.params.turbo.trim() {
         "turbo" => args.push("--turbo".into()),
@@ -992,10 +1046,24 @@ pub(super) fn build_strata_direct_args(
         args.push("--set".into());
         args.push("STRATA_INK_KV_PREALLOC=1".into());
     }
+    if m.params.lazy_load {
+        args.push("--set".into());
+        args.push("lazy-load=1".into());
+    }
     let kvo = m.params.kv_offload.trim();
     if !kvo.is_empty() {
         args.push("--set".into());
         args.push(format!("kv-offload={}", kvo));
+    }
+    let idle = m.params.idle_unload.trim();
+    if !idle.is_empty() {
+        args.push("--set".into());
+        args.push(format!("idle-unload={}", idle));
+    }
+    let kvr = m.params.kv_resident.trim();
+    if !kvr.is_empty() {
+        args.push("--set".into());
+        args.push(format!("kv-resident={}", kvr));
     }
     if m.params.tune_allow_small {
         args.push("--tune-allow-small".into());
@@ -1008,7 +1076,7 @@ pub(super) fn build_strata_direct_args(
 /// 用 Strata 引擎直启模型库里的模型。
 ///
 /// 和 llama.cpp 那套参数完全不同：Strata 自己管显存分配与专家路由，
-/// 支持 `--context / --kv / --parallel / --vision / --drafting / --draft / --turbo / --fast-kernels / --deterministic` 等参数。
+/// 支持 `--context / --kv / --parallel / --vision / --drafting / --draft / --gpu / --api-key / --no-api-key / --turbo / --fast-kernels / --deterministic` 等参数。
 pub fn start_strata_direct(
     strata_bin: &str,
     m: &crate::model_store::LlamaModel,
@@ -1042,9 +1110,14 @@ pub fn start_strata_direct(
     if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
         return Ok(crate::tf!("{} 正在启动或运行中，要重来请先点「停止」", m.name));
     }
-    // 同组互斥：先清理本启动器拉起的模型库进程，再做实时端口冲突检查
+    // 同组互斥：先清理本启动器拉起的模型库进程，再轮询等待端口释放后做冲突检查
     kill_owned_model_pids();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    for _ in 0..6 {
+        if !port_listening_fresh(&port) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     if port_listening_fresh(&port) {
         return Err(crate::tf!(
             "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
@@ -1115,6 +1188,11 @@ pub fn start_strata_direct(
             record_launch_pid(&mkey, pid);
             mark_launch(&mkey);
             set_port_override(&mkey, &port);
+            if m.params.no_api_key {
+                metrics::set_port_api_key(&port, "");
+            } else {
+                metrics::set_port_api_key(&port, &m.params.api_key);
+            }
             let url = format!("http://127.0.0.1:{}/v1", port);
             let lan_note = if lan_share() {
                 crate::i18n::t("，局域网可访问")

@@ -119,6 +119,30 @@ pub struct ModelParams {
     /// llama.cpp 专用：跳过启动预热加快冷启动 (--no-warmup)
     #[serde(deserialize_with = "bool_or_false")]
     pub no_warmup: bool,
+    /// llama.cpp 专用：思考输出格式 ""(默认) / auto / deepseek / deepseek-legacy / none (--reasoning-format)
+    #[serde(deserialize_with = "string_or_number")]
+    pub reasoning_format: String,
+    /// llama.cpp 专用：思考 Token 预算 (-1 不限 / 0 立即结束 / N>0 上限) (--reasoning-budget)
+    #[serde(deserialize_with = "string_or_number")]
+    pub reasoning_budget: String,
+    /// llama.cpp 专用：思考强度 ""(默认) / minimal / low / medium / high / xhigh / max (--reasoning-effort)
+    #[serde(deserialize_with = "string_or_number")]
+    pub reasoning_effort: String,
+    /// llama.cpp 专用：统一共享 KV 池 ""(默认) / on (--kv-unified) / off (--no-kv-unified)
+    #[serde(deserialize_with = "string_or_number")]
+    pub kv_unified: String,
+    /// llama.cpp 专用：--fit 每卡目标预留显存 MiB (--fit-target)
+    #[serde(deserialize_with = "string_or_number")]
+    pub fit_target: String,
+    /// llama.cpp 专用：--fit 允许缩减到的最小上下文 (--fit-ctx)
+    #[serde(deserialize_with = "string_or_number")]
+    pub fit_ctx: String,
+    /// llama.cpp 专用：KV 缓存位移复用最小块大小 (--cache-reuse)
+    #[serde(deserialize_with = "string_or_number")]
+    pub cache_reuse: String,
+    /// llama.cpp 专用：超长生成上下文滚动 ""(默认) / on (--context-shift) / off (--no-context-shift)
+    #[serde(deserialize_with = "string_or_number")]
+    pub context_shift: String,
     /// Strata 专用：启动时是否附带调参 skip / quick / thorough
     #[serde(deserialize_with = "string_or_number")]
     pub tune: String,
@@ -140,6 +164,21 @@ pub struct ModelParams {
     /// Strata 专用：多卡层切分引擎 ""(默认) / auto / on / off
     #[serde(deserialize_with = "string_or_number")]
     pub split_engine: String,
+    /// Strata 专用：指定使用的 GPU 编号，如 0 或 0,1 (--gpu)
+    #[serde(deserialize_with = "string_or_number")]
+    pub gpu: String,
+    /// Strata 专用：空闲自动卸载分钟数，如 30 / 60 (--set idle-unload=N)
+    #[serde(deserialize_with = "string_or_number")]
+    pub idle_unload: String,
+    /// Strata 专用：流式 KV 常驻显存 token 数，如 32768 (--set kv-resident=N)
+    #[serde(deserialize_with = "string_or_number")]
+    pub kv_resident: String,
+    /// Strata 专用：显式无鉴权启动 (--no-api-key)
+    #[serde(deserialize_with = "bool_or_false")]
+    pub no_api_key: bool,
+    /// Strata 专用：按需延迟加载权重 (--set lazy-load=1 / lazy_load)
+    #[serde(deserialize_with = "bool_or_false")]
+    pub lazy_load: bool,
     /// Strata 专用：Inkling 专家剪枝加速 ""(关闭) / turbo / turbo-max
     #[serde(deserialize_with = "string_or_number")]
     pub turbo: String,
@@ -254,8 +293,8 @@ impl ModelStore {
 mod tests {
     use super::*;
 
-    /// ModelParams 旧版 to_json 的 33 个 key，一个不多一个不少。
-    const PARAM_KEYS: [&str; 33] = [
+    /// ModelParams 全部 46 个 JSON key（旧 33 项 + 新版 llama.cpp / Strata 13 项）。
+    const PARAM_KEYS: [&str; 46] = [
         "ctx",
         "ngl",
         "fa",
@@ -276,6 +315,14 @@ mod tests {
         "no_mmap",
         "mlock",
         "no_warmup",
+        "reasoning_format",
+        "reasoning_budget",
+        "reasoning_effort",
+        "kv_unified",
+        "fit_target",
+        "fit_ctx",
+        "cache_reuse",
+        "context_shift",
         "tune",
         "vision",
         "drafting",
@@ -283,6 +330,11 @@ mod tests {
         "draft_vocab",
         "mtp",
         "split_engine",
+        "gpu",
+        "idle_unload",
+        "kv_resident",
+        "no_api_key",
+        "lazy_load",
         "turbo",
         "fast_kernels",
         "deterministic",

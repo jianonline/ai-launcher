@@ -6,26 +6,34 @@ use std::path::{Path, PathBuf};
 /// 调参参数（对齐最新 llama-server 常用参数与加速开关）。只针对 llama.cpp 组。
 #[derive(Clone, Default)]
 pub struct TuneParams {
-    pub ctx: String,        // -c / --ctx-size
-    pub kv: String,         // -ctk/-ctv
-    pub fa: String,         // -fa auto/on/off
-    pub ngl: String,        // -ngl
-    pub threads: String,    // -t
-    pub batch: String,      // -b
-    pub ubatch: String,     // -ub / --ubatch-size
-    pub parallel: String,   // -np
-    pub n_cpu_moe: String,  // --n-cpu-moe
-    pub fit: String,        // -fit / --fit on/off
-    pub cache_ram: String,  // -cram / --cache-ram
-    pub split_mode: String, // -sm / --split-mode
-    pub main_gpu: String,   // -mg / --main-gpu
-    pub api_key: String,    // --api-key
-    pub think: String,      // --reasoning on/off 或 -rea
-    pub vision: String,     // --mmproj 有无
-    pub jinja: bool,        // --jinja
-    pub no_mmap: bool,      // --no-mmap
-    pub mlock: bool,        // --mlock
-    pub no_warmup: bool,    // --no-warmup
+    pub ctx: String,              // -c / --ctx-size
+    pub kv: String,               // -ctk/-ctv
+    pub fa: String,               // -fa auto/on/off
+    pub ngl: String,              // -ngl
+    pub threads: String,          // -t
+    pub batch: String,            // -b
+    pub ubatch: String,           // -ub / --ubatch-size
+    pub parallel: String,         // -np
+    pub n_cpu_moe: String,        // --n-cpu-moe
+    pub fit: String,              // -fit / --fit on/off
+    pub fit_target: String,       // -fitt / --fit-target
+    pub fit_ctx: String,          // -fitc / --fit-ctx
+    pub cache_ram: String,        // -cram / --cache-ram
+    pub cache_reuse: String,      // --cache-reuse
+    pub kv_unified: String,       // "" | "on" (--kv-unified) | "off" (--no-kv-unified)
+    pub context_shift: String,    // "" | "on" (--context-shift) | "off" (--no-context-shift)
+    pub split_mode: String,       // -sm / --split-mode
+    pub main_gpu: String,         // -mg / --main-gpu
+    pub api_key: String,          // --api-key
+    pub think: String,            // --reasoning on/off/auto 或 -rea
+    pub reasoning_format: String, // --reasoning-format auto/deepseek/deepseek-legacy/none
+    pub reasoning_budget: String, // --reasoning-budget -1/0/N
+    pub reasoning_effort: String, // --reasoning-effort minimal/low/medium/high/xhigh/max
+    pub vision: String,           // --mmproj 有无
+    pub jinja: bool,              // --jinja
+    pub no_mmap: bool,            // --no-mmap
+    pub mlock: bool,              // --mlock
+    pub no_warmup: bool,          // --no-warmup
 }
 
 impl TuneParams {
@@ -34,11 +42,7 @@ impl TuneParams {
         let non_comment_lines: Vec<Vec<String>> = content
             .lines()
             .filter(|l| !is_script_comment(l))
-            .map(|l| {
-                l.split_whitespace()
-                    .map(|t| t.trim_matches('"').trim_matches('\'').to_string())
-                    .collect()
-            })
+            .map(split_cmd_tokens)
             .collect();
         let get_flag = |flags: &[&str]| -> String {
             for toks in &non_comment_lines {
@@ -46,7 +50,16 @@ impl TuneParams {
                     for f in flags {
                         if tok == f {
                             let next = toks.get(i + 1).map(|s| s.as_str()).unwrap_or("");
-                            if next.is_empty() || next == "^" || next == "\\" || next.starts_with('-') {
+                            // 负数值（如 `--cache-ram -1`、`--reasoning-budget -1`）是有效取值，不是下一个开关
+                            let is_neg_num = next
+                                .strip_prefix('-')
+                                .and_then(|r| r.chars().next())
+                                .is_some_and(|c| c.is_ascii_digit());
+                            if next.is_empty()
+                                || next == "^"
+                                || next == "\\"
+                                || (next.starts_with('-') && !is_neg_num)
+                            {
                                 return "on".to_string();
                             }
                             return next.to_string();
@@ -81,11 +94,31 @@ impl TuneParams {
         let parallel = get_num(&["-np", "--parallel"]);
         let n_cpu_moe = get_num(&["--n-cpu-moe"]);
         let fit = get_flag(&["--fit", "-fit"]);
+        let fit_target = get_flag(&["--fit-target", "-fitt"]);
+        let fit_ctx = get_num(&["--fit-ctx", "-fitc"]);
         let cache_ram = get_num(&["--cache-ram", "-cram"]);
+        let cache_reuse = get_num(&["--cache-reuse"]);
+        let kv_unified = if has_bool(&["--no-kv-unified", "-no-kvu"]) {
+            "off".to_string()
+        } else if has_bool(&["--kv-unified", "-kvu"]) {
+            "on".to_string()
+        } else {
+            String::new()
+        };
+        let context_shift = if has_bool(&["--no-context-shift"]) {
+            "off".to_string()
+        } else if has_bool(&["--context-shift"]) {
+            "on".to_string()
+        } else {
+            String::new()
+        };
         let split_mode = get_flag(&["--split-mode", "-sm"]);
         let main_gpu = get_num(&["--main-gpu", "-mg"]);
         let api_key = get_flag(&["--api-key"]);
         let think = get_flag(&["--reasoning", "-rea"]);
+        let reasoning_format = get_flag(&["--reasoning-format"]);
+        let reasoning_budget = get_num(&["--reasoning-budget"]);
+        let reasoning_effort = get_flag(&["--reasoning-effort"]);
         let has_mmproj = non_comment_lines
             .iter()
             .any(|toks| toks.iter().any(|t| t == "--mmproj" || t.starts_with("--mmproj=")));
@@ -106,11 +139,19 @@ impl TuneParams {
             parallel,
             n_cpu_moe,
             fit,
+            fit_target,
+            fit_ctx,
             cache_ram,
+            cache_reuse,
+            kv_unified,
+            context_shift,
             split_mode,
             main_gpu,
             api_key,
             think,
+            reasoning_format,
+            reasoning_budget,
+            reasoning_effort,
             vision,
             jinja,
             no_mmap,
@@ -273,11 +314,17 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         (&["-np", "--parallel"], &p.parallel, false),
         (&["--n-cpu-moe"], &p.n_cpu_moe, false),
         (&["--fit", "-fit"], &p.fit, true),
+        (&["--fit-target", "-fitt"], &p.fit_target, false),
+        (&["--fit-ctx", "-fitc"], &p.fit_ctx, false),
         (&["--cache-ram", "-cram"], &p.cache_ram, false),
+        (&["--cache-reuse"], &p.cache_reuse, false),
         (&["--split-mode", "-sm"], &p.split_mode, false),
         (&["--main-gpu", "-mg"], &p.main_gpu, false),
         (&["--api-key"], &p.api_key, false),
         (&["--reasoning", "-rea"], &p.think, true),
+        (&["--reasoning-format"], &p.reasoning_format, true),
+        (&["--reasoning-budget"], &p.reasoning_budget, false),
+        (&["--reasoning-effort"], &p.reasoning_effort, true),
     ];
 
     for (aliases, val, remove_when_empty) in specs {
@@ -295,6 +342,29 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
             out = next;
         } else {
             out = insert_llama_flag(&out, &format!("{} {}", aliases[0], v));
+        }
+    }
+
+    // 三态正/反布尔开关：留空清理旧开关，on/off 写入对应正反 flag
+    for (on_flags, off_flags, val) in [
+        (
+            &["--kv-unified", "-kvu"][..],
+            &["--no-kv-unified", "-no-kvu"][..],
+            p.kv_unified.trim(),
+        ),
+        (
+            &["--context-shift"][..],
+            &["--no-context-shift"][..],
+            p.context_shift.trim(),
+        ),
+    ] {
+        for f in on_flags.iter().chain(off_flags.iter()) {
+            out = remove_bool_flag_non_comment(&out, f);
+        }
+        match val {
+            "on" => out = insert_llama_flag(&out, on_flags[0]),
+            "off" => out = insert_llama_flag(&out, off_flags[0]),
+            _ => {}
         }
     }
 
@@ -363,7 +433,7 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     out
 }
 
-/// Strata 引擎启动前可改的参数（对齐 Strata v0.2.24 `strata launch` 的全部常用参数与开关）。
+/// Strata 引擎启动前可改的参数（对齐新版 Strata `strata launch` 与运行配置的全部常用参数与开关）。
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct StrataTuneParams {
     pub context: String,        // --context 8k..512k（空=引擎默认）
@@ -374,6 +444,11 @@ pub struct StrataTuneParams {
     pub draft_vocab: String,    // --draft-vocab cjk/en/cyrillic/fr/latin/arabic
     pub mtp: String,            // --mtp on/off
     pub split_engine: String,   // --split-engine auto/on/off
+    pub gpu: String,            // --gpu 0 / 0,1（指定 GPU 设备）
+    pub idle_unload: String,    // --set idle-unload=<分钟>（空闲自动卸载）
+    pub kv_resident: String,    // --set kv-resident=<tokens>（流式 KV 常驻显存）
+    pub no_api_key: bool,       // --no-api-key（显式无鉴权启动）
+    pub lazy_load: bool,        // --set lazy-load=1 / lazy_load（按需延迟加载）
     pub turbo: String,          // "" | "turbo" (--turbo) | "turbo-max" (--turbo-max)
     pub fast_kernels: bool,     // --fast-kernels（Inkling R9700 快速核）
     pub deterministic: bool,    // --deterministic（Qwen 确定性输出）
@@ -455,6 +530,17 @@ impl StrataTuneParams {
             let v = get_set("kv-offload");
             if !v.is_empty() { v } else { get_val("--kv-offload") }
         };
+        let idle_unload = {
+            let v = get_set("idle-unload");
+            if !v.is_empty() { v } else { get_val("--idle-unload") }
+        };
+        let kv_resident = {
+            let v = get_set("kv-resident");
+            if !v.is_empty() { v } else { get_val("--kv-resident") }
+        };
+        let lazy_load = has_flag("--lazy")
+            || get_set("lazy-load") == "1"
+            || get_set("lazy-load").eq_ignore_ascii_case("true");
 
         StrataTuneParams {
             context: get_val("--context"),
@@ -465,6 +551,11 @@ impl StrataTuneParams {
             draft_vocab: get_val("--draft-vocab"),
             mtp: get_val("--mtp"),
             split_engine: get_val("--split-engine"),
+            gpu: get_val("--gpu"),
+            idle_unload,
+            kv_resident,
+            no_api_key: has_flag("--no-api-key"),
+            lazy_load,
             turbo,
             fast_kernels: has_flag("--fast-kernels"),
             deterministic: has_flag("--deterministic"),
@@ -633,6 +724,7 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         ("--draft-vocab", &p.draft_vocab),
         ("--mtp", &p.mtp),
         ("--split-engine", &p.split_engine),
+        ("--gpu", &p.gpu),
     ] {
         let v = val.trim();
         if v.is_empty() {
@@ -661,6 +753,7 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         ("--fast-kernels", p.fast_kernels),
         ("--deterministic", p.deterministic),
         ("--tune-allow-small", p.tune_allow_small),
+        ("--no-api-key", p.no_api_key),
     ] {
         out = remove_bool_flag_non_comment(&out, flag);
         if enabled {
@@ -668,7 +761,7 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         }
     }
 
-    // KV 预分配（v0.2.24）：统一写为 --set STRATA_INK_KV_PREALLOC=1，先清旧格式
+    // KV 预分配（v0.2.24+）：统一写为 --set STRATA_INK_KV_PREALLOC=1，先清旧格式
     out = remove_bool_flag_non_comment(&out, "--kv-prealloc");
     out = remove_set_key_non_comment(&out, "STRATA_INK_KV_PREALLOC");
     out = remove_set_key_non_comment(&out, "kv-prealloc");
@@ -676,12 +769,25 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         out = insert_after_launch(&out, "--set STRATA_INK_KV_PREALLOC=1");
     }
 
-    // KV 内存卸载策略（v0.2.24）：统一写为 --set kv-offload=<val>
-    out = remove_kv_flag_non_comment(&out, "--kv-offload");
-    out = remove_set_key_non_comment(&out, "kv-offload");
-    let kvo = p.kv_offload.trim();
-    if !kvo.is_empty() {
-        out = insert_after_launch(&out, &format!("--set kv-offload={}", kvo));
+    // 按需延迟加载：统一写为 --set lazy-load=1，先清旧格式
+    out = remove_bool_flag_non_comment(&out, "--lazy");
+    out = remove_set_key_non_comment(&out, "lazy-load");
+    if p.lazy_load {
+        out = insert_after_launch(&out, "--set lazy-load=1");
+    }
+
+    // KV 卸载 / 空闲卸载 / 流式 KV 常驻：统一写为 --set <key>=<val>
+    for (cli_flag, set_key, raw) in [
+        ("--kv-offload", "kv-offload", &p.kv_offload),
+        ("--idle-unload", "idle-unload", &p.idle_unload),
+        ("--kv-resident", "kv-resident", &p.kv_resident),
+    ] {
+        out = remove_kv_flag_non_comment(&out, cli_flag);
+        out = remove_set_key_non_comment(&out, set_key);
+        let v = raw.trim();
+        if !v.is_empty() {
+            out = insert_after_launch(&out, &format!("--set {}={}", set_key, v));
+        }
     }
 
     out
@@ -863,7 +969,7 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
     }
 }
 
-/// 读运行配置里的实际引擎参数（args + user_args），映射回启动器 UI 的字段。
+/// 读运行配置里的实际引擎参数（args + user_args + 顶层字段），映射回启动器 UI 的字段。
 pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
     let raw = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -900,6 +1006,15 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
     p.fast_kernels = flag_present(&eff, "--fast-kernels");
     p.kv_prealloc = flag_present(&eff, "--kv-prealloc");
     p.kv_offload = flag_value(&eff, "--kv-offload").unwrap_or_default();
+    p.kv_resident = flag_value(&eff, "--kv-resident").unwrap_or_default();
+    p.idle_unload = flag_value(&eff, "--idle-unload")
+        .or_else(|| {
+            v.get("idle_unload_minutes")
+                .and_then(|x| x.as_u64())
+                .map(|n| n.to_string())
+        })
+        .unwrap_or_default();
+    p.lazy_load = v.get("lazy_load").and_then(|x| x.as_bool()).unwrap_or(false);
     Some(p)
 }
 
@@ -999,11 +1114,27 @@ pub fn save_strata_params_to_config(
         }
     }
 
-    // KV 卸载策略
+    // KV 卸载策略 & 流式 KV 常驻显存
     set_group(&mut groups, "--kv-offload", None);
     let kvo = p.kv_offload.trim();
     if !kvo.is_empty() {
         set_group(&mut groups, "--kv-offload", Some(kvo.to_string()));
+    }
+    set_group(&mut groups, "--kv-resident", None);
+    let kvr = p.kv_resident.trim();
+    if !kvr.is_empty() {
+        if let Some(tokens) = ctx_label_tokens(kvr) {
+            set_group(&mut groups, "--kv-resident", Some(tokens));
+        } else {
+            ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
+        }
+    }
+
+    // 按需延迟加载（server.py 顶层 lazy_load 布尔字段）
+    if p.lazy_load {
+        obj.insert("lazy_load".to_string(), serde_json::Value::Bool(true));
+    } else if obj.contains_key("lazy_load") {
+        obj.insert("lazy_load".to_string(), serde_json::Value::Bool(false));
     }
 
     // 这些只有 `strata launch` 有，server.py + 运行配置的形态没有对应开关
@@ -1012,6 +1143,8 @@ pub fn save_strata_params_to_config(
         (&p.draft_vocab, "草稿词表 (--draft-vocab)"),
         (&p.mtp, "MTP 层 (--mtp)"),
         (&p.split_engine, "多卡切分 (--split-engine)"),
+        (&p.gpu, "GPU 设备 (--gpu)"),
+        (&p.idle_unload, "空闲卸载 (idle-unload)"),
     ] {
         if !v.trim().is_empty() {
             ignored.push(label.to_string());
@@ -1022,6 +1155,9 @@ pub fn save_strata_params_to_config(
     }
     if p.tune_allow_small {
         ignored.push("--tune-allow-small".to_string());
+    }
+    if p.no_api_key {
+        ignored.push("--no-api-key".to_string());
     }
 
     let flat: Vec<serde_json::Value> = groups

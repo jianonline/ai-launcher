@@ -1687,3 +1687,106 @@ n*:8188
     assert_eq!(entries[1], ("8092".to_string(), 1234, "llama-server".to_string()));
     assert_eq!(entries[2], ("8188".to_string(), 5678, "Python".to_string()));
 }
+
+#[test]
+fn test_parse_extra_args_single_and_double_quotes() {
+    let args = parse_extra_args(
+        r#"--chat-template-kwargs '{"enable_thinking": false}' --reasoning-budget-message "Stop and answer now" --temp 0.6"#,
+    );
+    assert_eq!(
+        args,
+        vec![
+            "--chat-template-kwargs",
+            r#"{"enable_thinking": false}"#,
+            "--reasoning-budget-message",
+            "Stop and answer now",
+            "--temp",
+            "0.6",
+        ]
+    );
+}
+
+#[test]
+fn test_llama_modern_params_and_negative_values() {
+    let script = concat!(
+        "#!/bin/bash\n",
+        "llama-server -m model.gguf --cache-ram -1 --reasoning-budget -1 ",
+        "--reasoning-format deepseek --reasoning-effort high ",
+        "--fit on --fit-target 2048 --fit-ctx 16384 ",
+        "--cache-reuse 256 --no-kv-unified --context-shift\n",
+    );
+    let parsed = TuneParams::from_content(script);
+    assert_eq!(parsed.cache_ram, "-1");
+    assert_eq!(parsed.reasoning_budget, "-1");
+    assert_eq!(parsed.reasoning_format, "deepseek");
+    assert_eq!(parsed.reasoning_effort, "high");
+    assert_eq!(parsed.fit, "on");
+    assert_eq!(parsed.fit_target, "2048");
+    assert_eq!(parsed.fit_ctx, "16384");
+    assert_eq!(parsed.cache_reuse, "256");
+    assert_eq!(parsed.kv_unified, "off");
+    assert_eq!(parsed.context_shift, "on");
+
+    // 翻转三态开关并修改思考预算为 1024
+    let mut next = parsed.clone();
+    next.reasoning_budget = "1024".to_string();
+    next.reasoning_format = "auto".to_string();
+    next.reasoning_effort = "medium".to_string();
+    next.kv_unified = "on".to_string();
+    next.context_shift = "off".to_string();
+    let updated = apply_tune(script, &next);
+    assert!(updated.contains("--reasoning-budget 1024"), "{updated}");
+    assert!(updated.contains("--reasoning-format auto"), "{updated}");
+    assert!(updated.contains("--reasoning-effort medium"), "{updated}");
+    assert!(updated.contains("--kv-unified") && !updated.contains("--no-kv-unified"), "{updated}");
+    assert!(updated.contains("--no-context-shift"), "{updated}");
+    let reparsed = TuneParams::from_content(&updated);
+    assert_eq!(reparsed.reasoning_budget, "1024");
+    assert_eq!(reparsed.kv_unified, "on");
+    assert_eq!(reparsed.context_shift, "off");
+}
+
+#[test]
+fn test_strata_modern_params_launch_and_config() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4".to_string(),
+        path: "/models/qwen4.gguf".to_string(),
+        ..Default::default()
+    };
+    m.params.gpu = "0,1".to_string();
+    m.params.idle_unload = "60".to_string();
+    m.params.kv_resident = "32768".to_string();
+    m.params.lazy_load = true;
+    m.params.api_key = "sk-custom-123".to_string();
+
+    let args = launch::build_strata_direct_args(&m, "8192", false);
+    let joined = args.join(" ");
+    assert!(joined.contains("--gpu 0,1"), "{joined}");
+    assert!(joined.contains("--api-key sk-custom-123"), "{joined}");
+    assert!(!joined.contains("--no-api-key"), "{joined}");
+    assert!(joined.contains("--set lazy-load=1"), "{joined}");
+    assert!(joined.contains("--set idle-unload=60"), "{joined}");
+    assert!(joined.contains("--set kv-resident=32768"), "{joined}");
+
+    // no_api_key 优先于 api_key
+    m.params.no_api_key = true;
+    let args2 = launch::build_strata_direct_args(&m, "8192", false);
+    let joined2 = args2.join(" ");
+    assert!(joined2.contains("--no-api-key"), "{joined2}");
+    assert!(!joined2.contains("--api-key sk-custom-123"), "{joined2}");
+
+    // 脚本回写往返
+    let script = "@echo off\r\n\"%STRATA%\" launch --model qwen4 --context 128k\r\n";
+    let sp = StrataTuneParams {
+        context: "128k".to_string(),
+        gpu: "0,1".to_string(),
+        idle_unload: "45".to_string(),
+        kv_resident: "32768".to_string(),
+        no_api_key: true,
+        lazy_load: true,
+        ..Default::default()
+    };
+    let written = apply_strata_tune(script, &sp);
+    let reparsed = StrataTuneParams::from_content(&written);
+    assert_eq!(reparsed, sp);
+}

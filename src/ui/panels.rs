@@ -641,12 +641,30 @@ impl eframe::App for App {
                     if let Some(sel) = self.selected.clone() {
                         match sel {
                             SelectedItem::Script(path) => {
-                                if let Some(s) = self.scripts.iter().find(|x| x.path == path) {
+                                if let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() {
                                     if s.running || s.loading {
                                         self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
                                     } else if let Err(e) = std::fs::remove_file(&s.path) {
                                         self.set_msg(crate::tf!("删除失败：{}", e), true);
                                     } else {
+                                        let skey = script::script_key(&s);
+                                        script::clear_launch_pid(&skey);
+                                        script::clear_launch_mark(&skey);
+                                        script::clear_port_override(&skey);
+                                        self.launching.remove(&skey);
+                                        self.was_running.remove(&skey);
+                                        if self.edit_script_port_key.as_deref() == Some(skey.as_str()) {
+                                            self.edit_script_port_key = None;
+                                        }
+                                        if self.tune_num.as_deref() == Some(skey.as_str()) {
+                                            self.tune_num = None;
+                                        }
+                                        if self.strata_params_num.as_deref() == Some(skey.as_str()) {
+                                            self.strata_params_num = None;
+                                        }
+                                        if self.comfy_num.as_deref() == Some(skey.as_str()) {
+                                            self.comfy_num = None;
+                                        }
                                         self.set_msg(crate::tf!("已删除 {} 号脚本", s.num), false);
                                         self.selected = None;
                                         self.refresh();
@@ -669,6 +687,18 @@ impl eframe::App for App {
                                 if is_running || is_tuning {
                                     self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
                                 } else {
+                                    let mkey = format!("m:{}", name);
+                                    script::clear_launch_pid(&mkey);
+                                    script::clear_launch_mark(&mkey);
+                                    script::clear_port_override(&mkey);
+                                    self.model_states.remove(&name);
+                                    if self
+                                        .edit_key
+                                        .as_deref()
+                                        .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
+                                    {
+                                        self.edit_key = None;
+                                    }
                                     self.model_store.remove(&name);
                                     if self.save_models() {
                                         self.set_msg(crate::tf!("已删除模型 {}", name), false);
@@ -1686,21 +1716,29 @@ impl eframe::App for App {
                             .add_enabled(!bg_busy, egui::Button::new(i18n::t("复制 API Token")))
                             .clicked()
                         {
-                            let preset = script::strata_model_preset(&m);
-                            if self.spawn_bg_ui(ui.ctx(), move || {
-                                match script::strata_api_key_for_preset(&preset) {
-                                    Some(k) => BgUiResult::CopyText {
-                                        msg: crate::tf!("已复制 API Token：{}", k),
-                                        text: k,
-                                    },
-                                    None => BgUiResult::Toast {
-                                        msg: i18n::t("取不到 API Token：请先启动一次该 Strata 模型再复制")
-                                            .to_string(),
-                                        err: true,
-                                    },
+                            if m.params.no_api_key {
+                                self.set_msg(i18n::t("当前模型以 --no-api-key 启动，无需 API Token"), false);
+                            } else if !m.params.api_key.trim().is_empty() {
+                                let k = m.params.api_key.trim().to_string();
+                                ui.ctx().copy_text(k.clone());
+                                self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                            } else {
+                                let preset = script::strata_model_preset(&m);
+                                if self.spawn_bg_ui(ui.ctx(), move || {
+                                    match script::strata_api_key_for_preset(&preset) {
+                                        Some(k) => BgUiResult::CopyText {
+                                            msg: crate::tf!("已复制 API Token：{}", k),
+                                            text: k,
+                                        },
+                                        None => BgUiResult::Toast {
+                                            msg: i18n::t("取不到 API Token：请先启动一次该 Strata 模型再复制")
+                                                .to_string(),
+                                            err: true,
+                                        },
+                                    }
+                                }) {
+                                    self.set_msg(i18n::t("正在读取 API Token…"), false);
                                 }
-                            }) {
-                                self.set_msg(i18n::t("正在读取 API Token…"), false);
                             }
                         }
                     }

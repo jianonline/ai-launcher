@@ -248,10 +248,7 @@ struct App {
     strata_goal: String,
     /// Strata 调参页：用途 chat / coding
     strata_use: String,
-    /// 模型库 Strata 调参页输入缓冲（跨帧持久，避免每帧 clone 覆盖用户输入）
-    strata_model_edit_key: Option<String>,
-    strata_model_ctx: String,
-    strata_model_parallel: String,
+
     /// ComfyUI 调参页状态（按脚本 key 绑定）
     comfy_edit: script::ComfyParams,
     comfy_num: Option<String>,
@@ -517,9 +514,7 @@ impl App {
             strata_mode: "quick".to_string(),
             strata_goal: "speed".to_string(),
             strata_use: "chat".to_string(),
-            strata_model_edit_key: None,
-            strata_model_ctx: String::new(),
-            strata_model_parallel: String::new(),
+
             tune_params: None,
             tune_origin: None,
             tune_num: None,
@@ -1503,7 +1498,6 @@ impl App {
                         {
                             self.edit_key = None;
                         }
-                        self.strata_model_edit_key = None;
                         if let Err(e) = save_res {
                             self.set_msg(crate::tf!("{} 调优完成，但保存失败：{}", name, e), true);
                         } else {

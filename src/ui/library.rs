@@ -439,13 +439,6 @@ impl App {
                     {
                         self.edit_key = None;
                     }
-                    if self
-                        .strata_model_edit_key
-                        .as_deref()
-                        .is_some_and(|k| k.starts_with(&format!("{}|", m.name)))
-                    {
-                        self.strata_model_edit_key = None;
-                    }
                     self.model_store.remove(&m.name);
                     if self.save_models() {
                         self.set_msg(crate::tf!("已删除 {}", m.name), false);

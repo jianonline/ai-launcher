@@ -5,6 +5,48 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.2.9] - 2026-12-06
+
+### 简体中文
+
+#### 新增 (Added)
+- **完善新版 `llama.cpp` (`llama-server`) 参数支持**（同步覆盖模型库直启与脚本调参页，向后兼容旧 `models.json`）：
+  - **思考与推理控制**：新增 `--reasoning-format`（`auto` / `deepseek` / `deepseek-legacy` / `none`）、`--reasoning-budget`（`-1` 不限 / `0` 立即停止 / 正数 token 上限）、`--reasoning-effort`（`minimal` / `low` / `medium` / `high` / `xhigh` / `max`），并将 `--reasoning` 补齐 `auto` 选项。
+  - **显存自适应与 KV 缓存**：新增 `--fit-target`（每卡预留显存 MiB）、`--fit-ctx`（自适应最小上下文）、`--kv-unified` / `--no-kv-unified`（统一共享 KV 池三态开关）、`--cache-reuse`（KV 位移复用最小块大小）与 `--context-shift` / `--no-context-shift`；KV 量化快捷选项扩展至 `f16` / `bf16` / `q8_0` / `q5_0` / `q4_0`。
+- **完善新版 `Strata` (`strata launch` / `strata-*.json`) 参数支持**：
+  - 新增 `--gpu`（多卡设备选择，如 `0,1`）、`--set kv-resident=<tokens>`（超长上下文流式 KV 常驻显存）、`--set idle-unload=<分钟>`（空闲自动卸载释放显存）、`--set lazy-load=1`（按需延迟加载权重）及 `--api-key` / `--no-api-key` 鉴权控制（模型库直启与「复制 API Token」按钮同步生效）。
+  - 导入型 `run-*.bat` 运行配置（`strata-*.json`）同步支持读写 `--kv-resident` 与顶层 `lazy_load` 字段。
+
+#### 修复 (Fixed)
+- **修复 `TuneParams::from_content` 将负数值参数误判为无值开关**：`--cache-ram -1`、`--reasoning-budget -1` 等负数取值不再因 `-` 前缀被误判成 `"on"` 并清空。
+- **修复 `parse_extra_args` 不识别单引号**：补齐单引号 `'...'` 支持，修复传入 `--chat-template-kwargs '{"enable_thinking": false}'` 等含空格 JSON 参数时被拆断导致启动失败的问题。
+- **修复 `start_llama_direct` 端口冲突或早退时误覆盖运行中服务的 API Key**：将 `metrics::set_port_api_key()` 移至进程确认存活后登记；`start_strata_direct` 同步改用有界轮询等待端口释放并登记 API Key。
+- **修复侧边栏删除与模型库 Strata 调参页状态不同步**：侧边栏「删除选中」同步清理脚本/模型的 PID、端口覆盖、运行态与编辑缓存；模型库 Strata 调参页统一复用 `self.m_edit` 跨帧缓冲，消除切换回详情页保存时覆盖刚修改的 Strata 参数的问题。
+
+#### 测试 (Testing)
+- 更新 `model_store::tests::test_param_keys_unchanged`（46 个字段），新增 `test_parse_extra_args_single_and_double_quotes`、`test_llama_modern_params_and_negative_values` 与 `test_strata_modern_params_launch_and_config` 单元测试。
+
+### English
+
+#### Added
+- **Expanded modern `llama.cpp` (`llama-server`) parameter support** across both Model Library direct launches and script tuning (backwards-compatible with existing `models.json`):
+  - **Reasoning controls**: Added `--reasoning-format` (`auto` / `deepseek` / `deepseek-legacy` / `none`), `--reasoning-budget` (`-1` unlimited / `0` immediate end / positive token cap), `--reasoning-effort` (`minimal` / `low` / `medium` / `high` / `xhigh` / `max`), and `auto` for `--reasoning`.
+  - **Memory fit & KV cache**: Added `--fit-target`, `--fit-ctx`, tri-state `--kv-unified` / `--no-kv-unified`, `--cache-reuse`, and tri-state `--context-shift` / `--no-context-shift`; expanded KV quantization pills to `f16` / `bf16` / `q8_0` / `q5_0` / `q4_0`.
+- **Expanded modern `Strata` (`strata launch` / `strata-*.json`) parameter support**:
+  - Added `--gpu` (multi-GPU device list such as `0,1`), `--set kv-resident=<tokens>` (streamed KV cache), `--set idle-unload=<minutes>`, `--set lazy-load=1`, and `--api-key` / `--no-api-key` auth controls (also honored by Model Library direct launch and Copy API Token).
+  - Added `--kv-resident` and top-level `lazy_load` round-trip support for imported `strata-*.json` run configs.
+
+#### Fixed
+- **Fixed negative numeric values being misparsed in `TuneParams::from_content`**: Values such as `--cache-ram -1` and `--reasoning-budget -1` are no longer mistaken for adjacent flags and cleared.
+- **Fixed single-quote handling in `parse_extra_args`**: Added `'...'` quote support so JSON flags with spaces (e.g. `--chat-template-kwargs '{"enable_thinking": false}'`) are not split mid-argument.
+- **Fixed premature API key registration on failed direct launches**: Deferred `metrics::set_port_api_key()` in `start_llama_direct` until the spawned server passes its early-exit check; added bounded port-release polling and API key registration to `start_strata_direct`.
+- **Fixed sidebar deletion cleanup & Strata Tune/Detail state sync**: Cleaned up PID/port/edit caches when deleting items from the sidebar, and unified Model Library Strata Tune onto `self.m_edit` so switching back to Detail never overwrites saved Strata settings.
+
+#### Testing
+- Updated `model_store::tests::test_param_keys_unchanged` (46 keys) and added `test_parse_extra_args_single_and_double_quotes`, `test_llama_modern_params_and_negative_values`, and `test_strata_modern_params_launch_and_config`.
+
+---
+
 ## [v1.2.8] - 2026-12-06
 
 ### 简体中文
