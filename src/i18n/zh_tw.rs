@@ -597,4 +597,12 @@ pub(super) static ZH_TW: &[(&str, &str)] = &[
     ("未检测到，也没有 NVIDIA 显卡", "未偵測到，也沒有 NVIDIA 顯示卡"),
     ("⚠ 该目录下没找到 llama-server（会向下找两层）", "⚠ 該目錄下沒找到 llama-server（會向下找两層）"),
     ("Qwen 及其他模型", "Qwen 及其他模型"),
+    ("自动下载并安装", "自動下載並安裝"),
+    ("运行 Strata 官方 install.sh 安装到 ~/.local/bin 与用户数据目录（支持 Linux 与 macOS Apple Silicon）", "執行 Strata 官方 install.sh 安裝到 ~/.local/bin 與使用者資料目錄（支援 Linux 與 macOS Apple Silicon）"),
+    ("Strata 在 macOS 上目前仅支持 Apple Silicon (M 系列芯片)", "Strata 在 macOS 上目前僅支援 Apple Silicon (M 系列晶片)"),
+    ("{} 正在启动或运行中，要重来请先点「停止」", "{} 正在啟動或執行中，要重來請先點「停止」"),
+    ("下载更新 v{}{}", "下載更新 v{}{}"),
+    ("新版本 v{} 已下载{}", "新版本 v{} 已下載{}"),
+    ("端口已改为 {}，{}", "連接埠已改為 {}，{}"),
+    ("运行配置端口同步失败：{}", "執行組態連接埠同步失敗：{}"),
 ];

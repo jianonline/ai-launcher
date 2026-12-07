@@ -5,6 +5,44 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.3] - 2026-12-07
+
+### 简体中文
+
+#### 新增 (Added)
+- **macOS (Apple Silicon) 与 Linux 支持自动下载并安装 Strata 引擎**：
+  - `src/engine.rs` 新增 `build_unix_strata_install_script()`、`write_unix_script()` 与 `run_unix_script()`，在 macOS Apple Silicon 与 Linux 上通过 Strata 官方安装脚本（`https://github.com/Niko1221/Strata/releases/latest/download/install.sh`）免管理员权限自动安装至 `~/.local/bin/strata` 与用户数据目录（`~/Library/Application Support/Strata` / `~/.local/share/strata`），支持代理透传、后台心跳保活防超时、实时进度回传与自动识别版本和路径写回；Intel Mac 快速提示暂不支持。
+  - 设置页 Strata 引擎卡片按钮文案与悬浮提示改为跨平台自适应，并同步补齐 5 种语言翻译（`en` / `zh_tw` / `ja` / `ko`）。
+
+#### 改进 (Improved)
+- **重制符合 Apple macOS HIG 规范的应用图标 (`assets/icon-macos.png`)**：按 1024×1024 画布内嵌 824×824 主体（约 10% 透明留白）、连续超椭圆圆角（squircle）、柔和底部投影与细腻高光内描边生成 macOS 专属图标；`.github/scripts/package-macos-app.sh` 优先采用 `assets/icon-macos.png` 生成全分辨率 `AppIcon.icns`，Dock 与访达中尺寸比例与圆角视觉与原生应用一致。
+
+#### 修复 (Fixed)
+- **修复 `engine::has_strata_cmd()` 在 macOS/Linux 恒为 `false`**：补齐非 Windows 平台对 `control/bin/strata`、`bin/strata`、`strata` 与 `components/` 目录的检测。
+- **加固应用内自动更新与错误诊断 (`src/update.rs`)**：`download_asset()` 启用 `curl -sSL` 并捕获 stderr，下载失败时展示真实网络/HTTP 错误原因；macOS `.app` 更新脚本在移走旧 `.app` 之前先校验解压包内 `Contents/MacOS/ai-launcher` 存在并补齐 `chmod 755` 权限，防止损坏压缩包破坏现有应用。
+
+#### 测试 (Testing)
+- 新增 `engine::tests::unix_strata_install_script_contains_official_url_and_heartbeat` 与 `engine::tests::has_strata_cmd_rejects_empty_and_missing_dir` 单元测试。
+
+### English
+
+#### Added
+- **Automatic Strata engine download & install on macOS (Apple Silicon) and Linux**:
+  - Added `build_unix_strata_install_script()`, `write_unix_script()`, and `run_unix_script()` in `src/engine.rs` to run the official Strata installer (`https://github.com/Niko1221/Strata/releases/latest/download/install.sh`) without admin privileges into `~/.local/bin/strata` and the user data directory (`~/Library/Application Support/Strata` / `~/.local/share/strata`), with proxy forwarding, heartbeat progress updates, and automatic path/version detection; Intel Macs fail fast with a clear message.
+  - Made the Settings Strata install button label and tooltip platform-aware and added translations across all 5 languages (`en`, `zh_tw`, `ja`, `ko`).
+
+#### Improved
+- **Native Apple macOS HIG app icon (`assets/icon-macos.png`)**: Rendered a 1024×1024 macOS-styled icon with 824×824 centered artwork (~10% outer padding), continuous squircle rounding, soft drop shadow, and subtle inner rim; updated `.github/scripts/package-macos-app.sh` to build multi-resolution `AppIcon.icns` from `assets/icon-macos.png` so its Dock and Finder sizing matches native macOS apps.
+
+#### Fixed
+- **Fixed `engine::has_strata_cmd()` always returning `false` on macOS/Linux**: Added non-Windows checks for `control/bin/strata`, `bin/strata`, `strata`, and `components/`.
+- **Hardened in-app self-update & error reporting (`src/update.rs`)**: Switched `download_asset()` to `curl -sSL` with stderr capture so real download failures are surfaced; validated `Contents/MacOS/ai-launcher` and applied `chmod 755` inside extracted macOS `.app` bundles before moving the existing `.app` aside.
+
+#### Testing
+- Added `engine::tests::unix_strata_install_script_contains_official_url_and_heartbeat` and `engine::tests::has_strata_cmd_rejects_empty_and_missing_dir` unit tests.
+
+---
+
 ## [v1.3.2] - 2026-12-06
 
 ### 简体中文

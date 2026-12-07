@@ -1,10 +1,9 @@
 //! 引擎（llama.cpp / Strata）的检查更新、下载与安装。
 //!
-//! 下载与解压都交给 PowerShell 做（Windows 自带，不引第三方 crate），
-//! 进度通过 `%LOCALAPPDATA%\ai-launcher\engine-job.json` 回传，界面轮询读它。
+//! Windows 通过 PowerShell 下载安装；macOS/Linux 的 Strata 通过官方 `install.sh` 自动安装，
+//! 进度统一经 `appdata_dir()/engine-job.json` 回传，界面轮询读取。
 
 use std::path::PathBuf;
-#[cfg(target_os = "windows")]
 use std::process::Command;
 
 #[cfg(windows)]
@@ -538,12 +537,175 @@ fn write_initial_job(kind: &str) {
     }
 }
 
-/// 启动 Strata 安装/更新（官方 setup.exe 静默装到程序子目录）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn sh_quote(p: &str) -> String {
+    format!("'{}'", p.replace('\'', "'\\''"))
+}
+
+/// 构造 Linux / macOS (Apple Silicon) 的 Strata 官方安装脚本（纯函数，便于单测）。
+/// 调用 `https://github.com/Niko1221/Strata/releases/latest/download/install.sh` 无管理员权限安装到
+/// `~/.local/bin/strata` 与用户数据目录，并持续更新 `engine-job.json` 防止超过 180 秒失活。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn build_unix_strata_install_script(prog_path: &str) -> String {
+    let prog = sh_quote(prog_path);
+    format!(
+        r#"#!/bin/sh
+set -u
+prog={prog}
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH
+
+json_esc() {{
+  printf '%s' "$1" | tr '\r\n' '  ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}}
+
+set_prog() {{
+  _run="$1"
+  _phase="$(json_esc "$2")"
+  _pct="$3"
+  _detail="$(json_esc "$4")"
+  _done="$5"
+  _ok="$6"
+  _ver="$(json_esc "$7")"
+  _np="$(json_esc "$8")"
+  _tmp="${{prog}}.$$.tmp"
+  printf '{{"running":%s,"kind":"strata","phase":"%s","pct":%s,"detail":"%s","done":%s,"ok":%s,"version":"%s","new_path":"%s"}}\n' \
+    "$_run" "$_phase" "$_pct" "$_detail" "$_done" "$_ok" "$_ver" "$_np" >"$_tmp" 2>/dev/null \
+    && mv -f "$_tmp" "$prog" 2>/dev/null || true
+}}
+
+workdir="$(mktemp -d /tmp/ai-launcher-strata.XXXXXX)"
+installer="$workdir/install.sh"
+errf="$workdir/err.log"
+logf="$workdir/install.log"
+hb_pid=""
+
+cleanup() {{
+  if [ -n "$hb_pid" ]; then
+    kill "$hb_pid" 2>/dev/null || true
+    wait "$hb_pid" 2>/dev/null || true
+    hb_pid=""
+  fi
+  rm -rf "$workdir" 2>/dev/null || true
+}}
+
+fail() {{
+  cleanup
+  set_prog false "失败" 0 "$1" true false "" ""
+  exit 1
+}}
+
+if ! command -v curl >/dev/null 2>&1; then
+  fail "系统缺少 curl，无法下载 Strata 安装脚本"
+fi
+
+set_prog true "检查更新" 10 "正在下载 Strata 官方安装脚本 (install.sh)…" false false "" ""
+if ! curl -fsSL --connect-timeout 15 --max-time 120 \
+  "https://github.com/Niko1221/Strata/releases/latest/download/install.sh" \
+  -o "$installer" 2>"$errf"; then
+  msg="$(tail -n 3 "$errf" 2>/dev/null | tr '\r\n' '  ')"
+  [ -n "$msg" ] || msg="下载 Strata install.sh 失败，请检查网络或代理设置"
+  fail "$msg"
+fi
+chmod +x "$installer" 2>/dev/null || true
+
+set_prog true "安装" 35 "正在运行 Strata 官方安装程序（首次将下载运行环境，请耐心等待）…" false false "" ""
+(
+  pct=40
+  while true; do
+    sleep 8
+    if [ "$pct" -lt 90 ]; then pct=$((pct + 5)); fi
+    last="$(tail -n 1 "$logf" 2>/dev/null | tr '\r\n' '  ' | cut -c 1-120)"
+    [ -n "$last" ] || last="正在下载并安装 Strata 组件…"
+    set_prog true "安装" "$pct" "$last" false false "" ""
+  done
+) &
+hb_pid=$!
+
+if ! sh "$installer" >"$logf" 2>&1; then
+  rc=$?
+  msg="$(tail -n 4 "$logf" 2>/dev/null | tr '\r\n' '  ')"
+  [ -n "$msg" ] || msg="Strata 官方安装脚本返回退出码 $rc"
+  fail "$msg"
+fi
+
+if [ -n "$hb_pid" ]; then
+  kill "$hb_pid" 2>/dev/null || true
+  wait "$hb_pid" 2>/dev/null || true
+  hb_pid=""
+fi
+
+strata_bin=""
+if [ -x "$HOME/.local/bin/strata" ]; then
+  strata_bin="$HOME/.local/bin/strata"
+elif command -v strata >/dev/null 2>&1; then
+  strata_bin="$(command -v strata)"
+fi
+if [ -z "$strata_bin" ]; then
+  msg="$(tail -n 4 "$logf" 2>/dev/null | tr '\r\n' '  ')"
+  [ -n "$msg" ] || msg="安装完成但未找到 strata 可执行文件"
+  fail "$msg"
+fi
+
+ver="$("$strata_bin" --version 2>/dev/null | head -n 1 | tr -d '\r')"
+[ -n "$ver" ] || ver="latest"
+
+strata_dir=""
+if [ -d "$HOME/Library/Application Support/Strata" ]; then
+  strata_dir="$HOME/Library/Application Support/Strata"
+elif [ -d "$HOME/.local/share/strata" ]; then
+  strata_dir="$HOME/.local/share/strata"
+else
+  strata_dir="$(dirname "$strata_bin")"
+fi
+
+cleanup
+set_prog false "完成" 100 "已安装 Strata $ver" true true "$ver" "$strata_dir"
+"#,
+        prog = prog
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_unix_script(name: &str, body: &str) -> std::io::Result<PathBuf> {
+    let dir = appdata_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    // POSIX sh 不能带 UTF-8 BOM，直接写纯 UTF-8 并加可执行位
+    std::fs::write(&path, body.as_bytes())?;
+    let _ = std::fs::set_permissions(
+        &path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    );
+    Ok(path)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_unix_script(script: &PathBuf) -> std::io::Result<()> {
+    let mut cmd = Command::new(crate::proc::sys_tool("sh"));
+    cmd.arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let proxy = current_proxy();
+    if !proxy.is_empty() {
+        cmd.env("HTTPS_PROXY", &proxy)
+            .env("https_proxy", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env("http_proxy", &proxy);
+    }
+    let _ = cmd.spawn()?;
+    Ok(())
+}
+
+/// 启动 Strata 安装/更新：
+/// - Windows：下载官方 setup.exe 并校验 sha256，静默安装到程序子目录；
+/// - macOS (Apple Silicon) / Linux：下载并运行官方 `install.sh` 安装到 `~/.local/bin` 与用户数据目录。
 pub fn spawn_strata_install() -> std::io::Result<()> {
-    if !cfg!(target_os = "windows") {
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            crate::i18n::t("自动下载引擎目前仅支持 Windows，请手动指定目录"),
+            crate::i18n::t("Strata 在 macOS 上目前仅支持 Apple Silicon (M 系列芯片)"),
         ));
     }
     if ENGINE_JOB_STARTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -559,10 +721,12 @@ pub fn spawn_strata_install() -> std::io::Result<()> {
             crate::i18n::t("已有引擎下载或安装任务正在运行"),
         ));
     }
-    let prog = ps_quote(&job_file().to_string_lossy());
-    let root = ps_quote(&strata_root().to_string_lossy());
-    let body = format!(
-        r#"$ErrorActionPreference = 'Stop'
+    #[cfg(target_os = "windows")]
+    {
+        let prog = ps_quote(&job_file().to_string_lossy());
+        let root = ps_quote(&strata_root().to_string_lossy());
+        let body = format!(
+            r#"$ErrorActionPreference = 'Stop'
 $prog = {prog}
 $root = {root}
 New-Item -ItemType Directory -Force -Path $root | Out-Null
@@ -608,26 +772,70 @@ try {{
   SetProg '失败' 0 $_.Exception.Message $true $false '' ''
 }}
 "#,
-        prog = prog,
-        root = root,
-        progress = progress_fn("strata"),
-        download = download_fn()
-    );
-    let script = write_script("engine-strata.ps1", &body)?;
-    write_initial_job("strata");
-    if let Err(e) = run_hidden(&script) {
-        clear_job();
-        return Err(e);
+            prog = prog,
+            root = root,
+            progress = progress_fn("strata"),
+            download = download_fn()
+        );
+        let script = write_script("engine-strata.ps1", &body)?;
+        write_initial_job("strata");
+        if let Err(e) = run_hidden(&script) {
+            clear_job();
+            return Err(e);
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let body = build_unix_strata_install_script(&job_file().to_string_lossy());
+        let script = write_unix_script("engine-strata.sh", &body)?;
+        write_initial_job("strata");
+        if let Err(e) = run_unix_script(&script) {
+            clear_job();
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
-/// 路径里是否有 control\bin\strata.cmd。
+/// 路径里是否有 Strata 启动命令（Windows 认 `strata.cmd`，macOS/Linux 认 `strata` 或 `components/`）。
 pub fn has_strata_cmd(dir: &str) -> bool {
-    !dir.is_empty()
-        && std::path::Path::new(dir)
-            .join("control")
-            .join("bin")
-            .join("strata.cmd")
-            .is_file()
+    if dir.trim().is_empty() {
+        return false;
+    }
+    let base = std::path::Path::new(dir);
+    #[cfg(target_os = "windows")]
+    {
+        base.join("control").join("bin").join("strata.cmd").is_file()
+            || base.join("bin").join("strata.cmd").is_file()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        base.join("control").join("bin").join("strata").is_file()
+            || base.join("bin").join("strata").is_file()
+            || base.join("strata").is_file()
+            || base.join("components").is_dir()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_strata_install_script_contains_official_url_and_heartbeat() {
+        let sh = build_unix_strata_install_script("/tmp/ai launcher/engine-job.json");
+        assert!(sh.starts_with("#!/bin/sh\n"));
+        assert!(sh.contains("prog='/tmp/ai launcher/engine-job.json'"));
+        assert!(sh.contains("https://github.com/Niko1221/Strata/releases/latest/download/install.sh"));
+        assert!(sh.contains("hb_pid=$!"));
+        assert!(sh.contains("mv -f \"$_tmp\" \"$prog\""));
+    }
+
+    #[test]
+    fn has_strata_cmd_rejects_empty_and_missing_dir() {
+        assert!(!has_strata_cmd(""));
+        assert!(!has_strata_cmd("   "));
+        assert!(!has_strata_cmd("/nonexistent/strata/dir/123456"));
+    }
 }

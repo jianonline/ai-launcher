@@ -597,4 +597,12 @@ pub(super) static JA: &[(&str, &str)] = &[
     ("未检测到，也没有 NVIDIA 显卡", "未検出（NVIDIA GPU も見つかりません）"),
     ("⚠ 该目录下没找到 llama-server（会向下找两层）", "⚠ このフォルダに llama-server が見つかりません（2 階層下まで検索）"),
     ("Qwen 及其他模型", "Qwen およびその他モデル"),
+    ("自动下载并安装", "自動ダウンロードして導入"),
+    ("运行 Strata 官方 install.sh 安装到 ~/.local/bin 与用户数据目录（支持 Linux 与 macOS Apple Silicon）", "公式 Strata install.sh を実行し ~/.local/bin とデータフォルダへ導入（Linux・macOS Apple Silicon 対応）"),
+    ("Strata 在 macOS 上目前仅支持 Apple Silicon (M 系列芯片)", "macOS 版 Strata は現在 Apple Silicon（M シリーズ）のみ対応しています"),
+    ("{} 正在启动或运行中，要重来请先点「停止」", "{} は起動中または実行中です。やり直すには先に「停止」を押してください"),
+    ("下载更新 v{}{}", "アップデート v{} をダウンロード{}"),
+    ("新版本 v{} 已下载{}", "新バージョン v{} をダウンロード済み{}"),
+    ("端口已改为 {}，{}", "ポートを {} に変更しました（{}）"),
+    ("运行配置端口同步失败：{}", "実行設定のポート同期に失敗：{}"),
 ];

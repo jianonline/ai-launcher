@@ -16,7 +16,11 @@ if [ ! -f "$BIN_PATH" ]; then
 fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-ICON_SRC="$REPO_ROOT/assets/icon.png"
+if [ -f "$REPO_ROOT/assets/icon-macos.png" ]; then
+  ICON_SRC="$REPO_ROOT/assets/icon-macos.png"
+else
+  ICON_SRC="$REPO_ROOT/assets/icon.png"
+fi
 if [ ! -f "$ICON_SRC" ]; then
   echo "Icon PNG not found: $ICON_SRC" >&2
   exit 1
@@ -35,7 +39,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$ICONSET_DIR"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/ai-launcher"
 chmod 755 "$APP_DIR/Contents/MacOS/ai-launcher"
 
-# Generate multi-resolution macOS .icns from assets/icon.png (512x512)
+# Generate multi-resolution macOS .icns from assets/icon-macos.png (1024x1024 HIG squircle)
 sips -s format png -z 16 16     "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16.png"      >/dev/null
 sips -s format png -z 32 32     "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16@2x.png"   >/dev/null
 sips -s format png -z 32 32     "$ICON_SRC" --out "$ICONSET_DIR/icon_32x32.png"      >/dev/null
@@ -46,7 +50,31 @@ sips -s format png -z 256 256   "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256.png
 sips -s format png -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
 sips -s format png -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512.png"    >/dev/null
 sips -s format png -z 1024 1024 "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
-iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+if ! iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns" 2>/dev/null; then
+  python3 - "$ICONSET_DIR" "$APP_DIR/Contents/Resources/AppIcon.icns" <<'PY'
+import pathlib, struct, sys
+iconset = pathlib.Path(sys.argv[1])
+out = pathlib.Path(sys.argv[2])
+entries = [
+    (b"icp4", "icon_16x16.png"),
+    (b"ic11", "icon_16x16@2x.png"),
+    (b"icp5", "icon_32x32.png"),
+    (b"ic12", "icon_32x32@2x.png"),
+    (b"ic07", "icon_128x128.png"),
+    (b"ic13", "icon_128x128@2x.png"),
+    (b"ic08", "icon_256x256.png"),
+    (b"ic14", "icon_256x256@2x.png"),
+    (b"ic09", "icon_512x512.png"),
+    (b"ic10", "icon_512x512@2x.png"),
+]
+chunks = []
+for tag, name in entries:
+    data = (iconset / name).read_bytes()
+    chunks.append(tag + struct.pack(">I", len(data) + 8) + data)
+body = b"".join(chunks)
+out.write_bytes(b"icns" + struct.pack(">I", len(body) + 8) + body)
+PY
+fi
 
 # Write Info.plist
 cat > "$APP_DIR/Contents/Info.plist" <<EOF

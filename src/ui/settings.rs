@@ -1062,9 +1062,19 @@ impl App {
                 });
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
+                    let strata_btn_label = if cfg!(target_os = "windows") {
+                        i18n::t("下载并装到程序目录")
+                    } else {
+                        i18n::t("自动下载并安装")
+                    };
+                    let strata_btn_hover = if cfg!(target_os = "windows") {
+                        i18n::t("下官方 setup.exe 并静默安装到 strata\\，校验 sha256")
+                    } else {
+                        i18n::t("运行 Strata 官方 install.sh 安装到 ~/.local/bin 与用户数据目录（支持 Linux 与 macOS Apple Silicon）")
+                    };
                     if ui
-                        .add_enabled(!busy, egui::Button::new(i18n::t("下载并装到程序目录")))
-                        .on_hover_text(i18n::t("下官方 setup.exe 并静默安装到 strata\\，校验 sha256"))
+                        .add_enabled(!busy, egui::Button::new(strata_btn_label))
+                        .on_hover_text(strata_btn_hover)
                         .clicked()
                     {
                         act_strata = true;

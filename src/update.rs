@@ -150,14 +150,14 @@ pub fn download_asset(
     // 既避免凭据暴露在命令行，也防止重定向到对象存储时触发 400 拒绝。
     let mut cmd = hidden(sys_tool("curl"));
     cmd.args([
-        "-sL", "--fail", "--retry", "2", "--retry-delay", "2",
+        "-sSL", "--fail", "--retry", "2", "--retry-delay", "2",
         "--max-time", "290",
     ]);
     cmd.args(["-o", &dest.to_string_lossy(), url]);
     if let Some(p) = proxy.filter(|s| !s.is_empty()) {
         cmd.env("HTTPS_PROXY", p).env("https_proxy", p);
     }
-    let (ok, out) = crate::system::run_cmd_timeout(cmd, Duration::from_secs(DOWNLOAD_TIMEOUT_SECS), false);
+    let (ok, out) = crate::system::run_cmd_timeout(cmd, Duration::from_secs(DOWNLOAD_TIMEOUT_SECS), true);
     if !ok {
         let _ = std::fs::remove_file(dest);
         let detail = out.trim();
@@ -261,7 +261,8 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                  stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
                  if ditto -x -k '{tmp}' \"$stage\" 2>/dev/null || unzip -qo '{tmp}' -d \"$stage\" 2>/dev/null; then \
                    newapp=\"$(find \"$stage\" -maxdepth 2 -name '*.app' -type d | head -n 1)\"; \
-                   if [ -n \"$newapp\" ] && [ -d \"$newapp\" ]; then \
+                   if [ -n \"$newapp\" ] && [ -f \"$newapp/Contents/MacOS/ai-launcher\" ]; then \
+                     chmod 755 \"$newapp/Contents/MacOS/ai-launcher\" 2>/dev/null || true; \
                      xattr -dr com.apple.quarantine \"$newapp\" 2>/dev/null || true; \
                      bak='{app}.old'; rm -rf \"$bak\"; \
                      if mv -f '{app}' \"$bak\"; then \
