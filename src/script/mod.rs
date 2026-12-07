@@ -1536,15 +1536,17 @@ pub fn is_vision_projector_file(path: &Path) -> bool {
     !looks_main_model
 }
 
-/// 检测模型是否支持视觉：检查同目录是否有匹配的视觉投影文件（支持 `.gguf` 与 `.strata`）。
+/// 查找同目录全部匹配的视觉投影文件（支持 `.gguf` 与 `.strata`），按匹配度降序排列。
 ///
 /// - `.strata` 模型优先匹配同目录 `.strata` 视觉文件，其次回退 `.gguf` mmproj；
 /// - `.gguf` 模型仅自动匹配 `.gguf` mmproj（避免给 `llama-server` 传入不兼容的 `.strata` 视觉文件）。
 ///
-/// 同目录存在多个候选时，优先按文件名前缀/词元重合度匹配当前模型。
-pub fn find_mmproj(model_path: &str) -> Option<String> {
+/// 同目录存在多个候选时，优先按扩展名一致性和文件名前缀/词元重合度排序。
+pub fn find_all_mmproj(model_path: &str) -> Vec<String> {
     let model = std::path::Path::new(model_path);
-    let dir = model.parent()?;
+    let Some(dir) = model.parent() else {
+        return Vec::new();
+    };
     let model_name_low = model
         .file_name()
         .and_then(|n| n.to_str())
@@ -1561,7 +1563,9 @@ pub fn find_mmproj(model_path: &str) -> Option<String> {
         .collect();
     let strata_model = is_strata_file(model_path);
 
-    let entries = std::fs::read_dir(dir).ok()?;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut candidates: Vec<(u8, usize, String, String)> = Vec::new();
     for e in entries.flatten() {
         let p = e.path();
@@ -1598,7 +1602,14 @@ pub fn find_mmproj(model_path: &str) -> Option<String> {
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    candidates.into_iter().next().map(|(_, _, _, path)| path)
+    candidates.into_iter().map(|(_, _, _, path)| path).collect()
+}
+
+/// 检测模型是否支持视觉：检查同目录是否有匹配的视觉投影文件（支持 `.gguf` 与 `.strata`）。
+///
+/// 同目录存在多个候选时，优先按文件名前缀/词元重合度匹配当前模型。
+pub fn find_mmproj(model_path: &str) -> Option<String> {
+    find_all_mmproj(model_path).into_iter().next()
 }
 
 /// 从 strata 脚本内容里解析 `--model XXX`（`strata tune auto` 的 target）。

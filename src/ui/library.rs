@@ -150,7 +150,7 @@ fn collect_dropped_model_paths_counted(
 /// 在后台线程中为单条模型路径读取体积、GGUF 架构与同目录视觉文件。
 pub(crate) fn probe_scanned_model(path: std::path::PathBuf) -> ScannedModel {
     let path_str = path.display().to_string();
-    let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let file_size = total_model_file_size(&path);
     let is_strata_ext = script::is_strata_file(&path_str);
     let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
     let arch = if is_strata_ext {
@@ -1889,6 +1889,13 @@ impl App {
                             {
                                 action_idx = Some((idx, "add_vision"));
                             }
+                            if ui
+                                .button(i18n::t("导出为脚本"))
+                                .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
+                                .clicked()
+                            {
+                                action_idx = Some((idx, "export_script"));
+                            }
                             if ui.button(i18n::t("查看详情")).clicked() {
                                 action_idx = Some((idx, "detail"));
                             }
@@ -1960,6 +1967,9 @@ impl App {
                             false,
                         );
                     }
+                }
+                "export_script" => {
+                    self.export_model_script_action(&m);
                 }
                 "detail" => {
                     self.selected = Some(SelectedItem::Model(m.name.clone()));

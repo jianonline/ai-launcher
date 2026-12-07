@@ -879,4 +879,10 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("已批量更新 {} 个模型的引擎设置", "Updated engine setting for {} models"),
     ("已为 {} 个模型重排端口", "Reassigned ports for {} models"),
     ("已批量移除 {} 个模型（不删除磁盘文件）", "Removed {} models from library (files kept on disk)"),
+    ("导出为脚本", "Export as Script"),
+    ("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）", "Generate a standalone .bat/.sh launch script with full metadata and args"),
+    ("已导出为独立脚本：{}", "Exported as standalone script: {}"),
+    ("快速切换视觉", "Quick switch vision"),
+    ("已切换视觉文件：{}", "Switched vision file: {}"),
+    ("写入脚本失败：{}", "Failed to write script: {}"),
 ];

@@ -372,7 +372,7 @@ impl App {
         let pic_w = 236.0;
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2((avail - pic_w - 28.0).max(360.0), ui.available_height()),
+                egui::vec2((avail - pic_w - 28.0).max(240.0), ui.available_height()),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
             let th = theme::Theme::from_ctx(ui.ctx());

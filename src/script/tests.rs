@@ -2273,3 +2273,26 @@ fn test_strata_vision_projector_detection_and_find_mmproj() {
     let _ = std::fs::remove_dir_all(&td);
 }
 
+#[test]
+fn test_find_all_mmproj_returns_all_sorted_candidates() {
+    let td = std::env::temp_dir().join(format!("ai_launcher_all_mm_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+
+    let model = td.join("Qwen2.5-VL-7B.gguf");
+    let mm1 = td.join("mmproj-Qwen2.5-VL-7B-f16.gguf");
+    let mm2 = td.join("mmproj-other-q8_0.gguf");
+    let vis_strata = td.join("Qwen2.5-VL-vision.strata");
+    std::fs::write(&model, b"x").unwrap();
+    std::fs::write(&mm1, b"x").unwrap();
+    std::fs::write(&mm2, b"x").unwrap();
+    std::fs::write(&vis_strata, b"x").unwrap();
+
+    let all = find_all_mmproj(&model.display().to_string());
+    assert_eq!(all.len(), 2, "gguf 模型应只返回同目录 2 个 .gguf 视觉候选: {:?}", all);
+    assert!(all[0].ends_with("mmproj-Qwen2.5-VL-7B-f16.gguf"), "高重合度应排第一: {:?}", all);
+    assert!(all[1].ends_with("mmproj-other-q8_0.gguf"));
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+

@@ -311,7 +311,7 @@ impl eframe::App for App {
                 }
                 BgUiResult::PickedModelRelocate { model_name, path: Some(new_path) } => {
                     let npath = new_path.display().to_string();
-                    let fsz = std::fs::metadata(&new_path).map(|md| md.len()).unwrap_or(0);
+                    let fsz = total_model_file_size(&new_path);
                     let is_strata_ext = script::is_strata_file(&npath);
                     let arch = if is_strata_ext {
                         String::new()
@@ -962,6 +962,7 @@ impl eframe::App for App {
                 let mut copy_url_target: Option<String> = None;
                 let mut copy_cmd_script: Option<std::path::PathBuf> = None;
                 let mut copy_cmd_model: Option<String> = None;
+                let mut ctx_export_model: Option<String> = None;
                 let mut ctx_start_script: Option<std::path::PathBuf> = None;
                 let mut ctx_stop_script: Option<std::path::PathBuf> = None;
                 let mut ctx_start_model: Option<String> = None;
@@ -1373,6 +1374,10 @@ impl eframe::App for App {
                                         copy_cmd_model = Some(m.name.clone());
                                         ui.close_menu();
                                     }
+                                    if ui.button(i18n::t("导出为脚本")).clicked() {
+                                        ctx_export_model = Some(m.name.clone());
+                                        ui.close_menu();
+                                    }
                                     ui.separator();
                                     let locked = active || tune_busy;
                                     if ui
@@ -1450,6 +1455,11 @@ impl eframe::App for App {
                             );
                             ctx.copy_text(cmd);
                             self.set_msg(i18n::t("已复制完整启动命令"), false);
+                        }
+                    }
+                    if let Some(mname) = ctx_export_model {
+                        if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname).cloned() {
+                            self.export_model_script_action(&m);
                         }
                     }
                     if let Some(sp) = ctx_start_script {
@@ -2408,10 +2418,11 @@ impl eframe::App for App {
                             }
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(i18n::t("备注")).weak());
+                                let note_w = ui.available_width().clamp(200.0, 430.0);
                                 ui.add(
                                     egui::TextEdit::multiline(&mut self.edit_note)
                                         .desired_rows(2)
-                                        .desired_width(430.0),
+                                        .desired_width(note_w),
                                 );
                             });
                             if ui.button(i18n::t("保存备注")).clicked() {
@@ -2969,6 +2980,13 @@ impl eframe::App for App {
                                 ui.output_mut(|o| o.copied_text = cmd);
                                 self.set_msg(i18n::t("已复制完整启动命令"), false);
                             }
+                            if ui
+                                .button(i18n::t("导出为脚本"))
+                                .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
+                                .clicked()
+                            {
+                                self.export_model_script_action(&m);
+                            }
                         });
 
                         ui.separator();
@@ -3021,7 +3039,8 @@ impl eframe::App for App {
                         });
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(i18n::t("模型路径")).weak());
-                            ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(520.0));
+                            let path_w = ui.available_width().clamp(180.0, 520.0);
+                            ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(path_w));
                             let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                             if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
                                 let model_key = format!("m:{}", m.name);
@@ -3033,18 +3052,20 @@ impl eframe::App for App {
                         });
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(i18n::t("备注")).weak());
+                            let note_w = ui.available_width().clamp(200.0, 430.0);
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.edit_note)
                                     .desired_rows(2)
-                                    .desired_width(430.0),
+                                    .desired_width(note_w),
                             );
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new(i18n::t("视觉文件 (mmproj)")).weak())
                                 .on_hover_text(i18n::t("可指定任意目录下的 .gguf / .strata 视觉投影文件，同目录视觉文件会自动发现"));
+                            let mm_w = ui.available_width().clamp(180.0, 450.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.edit_mmproj)
-                                    .desired_width(450.0)
+                                    .desired_width(mm_w)
                                     .hint_text(i18n::t("可选，支持浏览任意目录下的 .gguf / .strata 视觉文件")),
                             );
                             let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
@@ -3058,6 +3079,43 @@ impl eframe::App for App {
                             if !self.edit_mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
                                 self.edit_mmproj.clear();
                             }
+                            let sibling_mms = sibling_mmproj_cached(ui.ctx(), &self.edit_path);
+                            if !sibling_mms.is_empty() {
+                                let mut pick_sibling_mm: Option<String> = None;
+                                ui.menu_button(i18n::t("快速切换视觉"), |ui| {
+                                    for smp in &sibling_mms {
+                                        let sname = std::path::Path::new(smp)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(smp.as_str());
+                                        let active = self.edit_mmproj.trim() == smp.as_str();
+                                        if ui.selectable_label(active, sname).clicked() {
+                                            pick_sibling_mm = Some(smp.clone());
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                if let Some(smp) = pick_sibling_mm {
+                                    self.edit_mmproj = smp.clone();
+                                    if let Some(entry) = self
+                                        .model_store
+                                        .models
+                                        .iter_mut()
+                                        .find(|x| x.name == m.name)
+                                    {
+                                        invalidate_file_exists_cache(&entry.mmproj);
+                                        invalidate_file_exists_cache(&smp);
+                                        entry.mmproj = smp.clone();
+                                    }
+                                    if self.save_models() {
+                                        let fname = std::path::Path::new(&smp)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(&smp);
+                                        self.set_msg(crate::tf!("已切换视觉文件：{}", fname), false);
+                                    }
+                                }
+                            }
                         });
                         let mm_check = self.edit_mmproj.trim();
                         if !mm_check.is_empty() && !file_exists_cached(mm_check) {
@@ -3069,9 +3127,10 @@ impl eframe::App for App {
 
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(i18n::t("自定义标签")).weak());
+                            let tags_w = ui.available_width().clamp(200.0, 430.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.edit_tags)
-                                    .desired_width(430.0)
+                                    .desired_width(tags_w)
                                     .hint_text(i18n::t("如 主力, 翻译, 工作（逗号或空格分隔）")),
                             );
                         });
@@ -3182,8 +3241,9 @@ impl eframe::App for App {
                                     if path_changed {
                                         invalidate_model_file_status_cache(&old_path);
                                         invalidate_model_file_status_cache(&npath);
-                                        if let Ok(md) = std::fs::metadata(&npath) {
-                                            entry.file_size = md.len();
+                                        let fsz = total_model_file_size(std::path::Path::new(&npath));
+                                        if fsz > 0 {
+                                            entry.file_size = fsz;
                                         }
                                         let is_strata_ext = script::is_strata_file(&npath);
                                         entry.arch = if is_strata_ext {
@@ -3383,6 +3443,31 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// 将模型库条目一键导出为独立可运行的 `.bat` / `.sh` 脚本（含完整 `@kind`/`@name`/`@port`/`@note` 元数据与参数）。
+    pub(crate) fn export_model_script_action(&mut self, m: &LlamaModel) {
+        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+        let strata_bin = self
+            .strata_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+            .unwrap_or_default();
+        match script::export_model_to_script(&llama_dir, &strata_bin, m) {
+            Ok(dst) => {
+                let fname = dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.selected = Some(SelectedItem::Script(dst));
+                self.tab = Tab::Detail;
+                self.refresh();
+                self.set_msg(crate::tf!("已导出为独立脚本：{}", fname), false);
+            }
+            Err(e) => self.set_msg(e, true),
+        }
+    }
+
     /// 当目标端口正被未纳入本启动器管理的外部进程占用时，在详情页展示告警横幅；
     /// 若该外部进程是带 `--config <path.json>` 的 Strata 实例且文件存在，提供一键导入按钮。
     fn external_port_banner(&mut self, ui: &mut egui::Ui, port: &str) {

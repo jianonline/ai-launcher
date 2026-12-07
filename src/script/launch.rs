@@ -890,6 +890,205 @@ pub fn format_script_launch_command(s: &ModelScript) -> String {
     }
 }
 
+/// 将模型库条目一键导出为 `scripts/<llama|strata>/NN-xxx.<bat|sh>` 独立脚本，保留完整元数据与启动参数。
+pub fn export_model_to_script(
+    llama_bin_dir: &str,
+    strata_bin: &str,
+    model: &crate::model_store::LlamaModel,
+) -> Result<PathBuf, String> {
+    export_model_to_script_in(&scripts_dir(), is_windows(), llama_bin_dir, strata_bin, model)
+}
+
+/// 可测试版本：把模型库条目导出到指定 scripts 根目录，支持按平台格式生成 `.bat`（CRLF）或 `.sh`（LF + 0755）。
+pub(crate) fn export_model_to_script_in(
+    root: &Path,
+    is_win: bool,
+    llama_bin_dir: &str,
+    strata_bin: &str,
+    model: &crate::model_store::LlamaModel,
+) -> Result<PathBuf, String> {
+    let is_strata = resolve_engine(model) == "strata";
+    let kind = if is_strata {
+        ScriptKind::Strata
+    } else {
+        ScriptKind::Llama
+    };
+    let dir = root.join(kind_dir(kind));
+    std::fs::create_dir_all(&dir).map_err(|e| crate::tf!("创建脚本目录失败：{}", e))?;
+
+    let mut used: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if let Some(fname) = e.file_name().to_str() {
+                if fname.len() >= 3 && fname.as_bytes()[2] == b'-' {
+                    if let Ok(n) = fname[..2].parse::<u32>() {
+                        used.insert(n);
+                    }
+                }
+            }
+        }
+    }
+    let next_num = (1u32..=99).find(|n| !used.contains(n)).unwrap_or(99);
+    let safe_raw: String = model
+        .name
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_whitespace() {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let safe_name = safe_raw.trim_matches('-');
+    let safe_name = if safe_name.is_empty() { "model" } else { safe_name };
+    let ext = if is_win { "bat" } else { "sh" };
+    let mut dst = dir.join(format!("{:02}-{}.{}", next_num, safe_name, ext));
+    if dst.exists() {
+        for n in 2usize..=999 {
+            let cand = dir.join(format!("{:02}-{}-{}.{}", next_num, safe_name, n, ext));
+            if !cand.exists() {
+                dst = cand;
+                break;
+            }
+        }
+    }
+
+    let port = if model.port.trim().is_empty() {
+        model_default_port(model).to_string()
+    } else {
+        model.port.trim().to_string()
+    };
+    let note_clean: String = model
+        .note
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    let note_clean = note_clean.trim().to_string();
+
+    let mut lines: Vec<String> = Vec::new();
+    if is_win {
+        lines.push("@echo off".to_string());
+        lines.push(format!("rem @kind {}", kind.meta_token()));
+        lines.push(format!("rem @name {}", model.name.trim()));
+        lines.push(format!("rem @port {}", port));
+        if !note_clean.is_empty() {
+            lines.push(format!("rem @note {}", note_clean));
+        }
+        lines.push(format!("set \"PORT={}\"", port));
+        lines.push("if \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"".to_string());
+    } else {
+        lines.push("#!/usr/bin/env bash".to_string());
+        lines.push(format!("# @kind {}", kind.meta_token()));
+        lines.push(format!("# @name {}", model.name.trim()));
+        lines.push(format!("# @port {}", port));
+        if !note_clean.is_empty() {
+            lines.push(format!("# @note {}", note_clean));
+        }
+        lines.push(format!("PORT=\"${{PORT:-{}}}\"", port));
+        lines.push("LAN_HOST=\"${LAN_HOST:-127.0.0.1}\"".to_string());
+    }
+
+    if is_strata {
+        let mut args = build_strata_direct_args(model, "__AI_PORT__", false);
+        for a in &mut args {
+            if a == "__AI_PORT__" {
+                *a = if is_win { "%PORT%".into() } else { "${PORT}".into() };
+            }
+        }
+        let joined_args: String = args
+            .iter()
+            .map(|a| {
+                if !is_win && a == "${PORT}" {
+                    "\"${PORT}\"".to_string()
+                } else {
+                    shell_quote_arg(a)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let fallback_bin = if strata_bin.trim().is_empty() {
+            "strata"
+        } else {
+            strata_bin.trim()
+        };
+        if is_win {
+            lines.push("if \"%STRATA%\"==\"\" if exist \"%~dp0..\\strata-path.bat\" call \"%~dp0..\\strata-path.bat\"".to_string());
+            lines.push(format!("if \"%STRATA%\"==\"\" set \"STRATA={}\"", fallback_bin));
+            let is_cmd = fallback_bin.to_ascii_lowercase().ends_with(".cmd")
+                || fallback_bin.to_ascii_lowercase().ends_with(".bat");
+            if is_cmd {
+                lines.push(format!("call \"%STRATA%\" {}", joined_args));
+            } else {
+                lines.push(format!("\"%STRATA%\" {}", joined_args));
+            }
+        } else {
+            lines.push(format!("STRATA_BIN=\"${{STRATA_BIN:-{}}}\"", fallback_bin));
+            lines.push(format!("exec \"$STRATA_BIN\" {}", joined_args));
+        }
+    } else {
+        let mut args = build_llama_direct_args(model, "__AI_PORT__");
+        let mut replace_next_host = false;
+        for a in &mut args {
+            if replace_next_host {
+                *a = if is_win {
+                    "%LAN_HOST%".into()
+                } else {
+                    "${LAN_HOST}".into()
+                };
+                replace_next_host = false;
+            } else if a == "--host" {
+                replace_next_host = true;
+            } else if a == "__AI_PORT__" {
+                *a = if is_win { "%PORT%".into() } else { "${PORT}".into() };
+            }
+        }
+        let joined_args: String = args
+            .iter()
+            .map(|a| {
+                if !is_win && (a == "${PORT}" || a == "${LAN_HOST}") {
+                    format!("\"{}\"", a)
+                } else {
+                    shell_quote_arg(a)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if is_win {
+            lines.push("if \"%LLAMA_DIR%\"==\"\" if exist \"%~dp0..\\llama-path.bat\" call \"%~dp0..\\llama-path.bat\"".to_string());
+            if !llama_bin_dir.trim().is_empty() {
+                lines.push(format!(
+                    "if \"%LLAMA_DIR%\"==\"\" set \"LLAMA_DIR={}\"",
+                    llama_bin_dir.trim()
+                ));
+            }
+            lines.push(format!("\"%LLAMA_DIR%\\llama-server.exe\" {}", joined_args));
+        } else {
+            let fallback_dir = llama_bin_dir.trim();
+            if fallback_dir.is_empty() {
+                lines.push("LLAMA_BIN=\"${LLAMA:+${LLAMA}/}llama-server\"".to_string());
+            } else {
+                lines.push(format!(
+                    "LLAMA_BIN=\"${{LLAMA:-{}}}/llama-server\"",
+                    fallback_dir
+                ));
+            }
+            lines.push(format!("exec \"$LLAMA_BIN\" {}", joined_args));
+        }
+    }
+
+    let sep = if is_win { "\r\n" } else { "\n" };
+    let body = lines.join(sep) + sep;
+    crate::config::atomic_write(&dst, body.as_bytes())
+        .map_err(|e| crate::tf!("写入脚本失败：{}", e))?;
+    #[cfg(unix)]
+    if !is_win {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(dst)
+}
+
 pub fn start_llama_direct(
     llama_bin_dir: &str,
     model: &crate::model_store::LlamaModel,
@@ -1486,6 +1685,61 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
         clear_launch_pid(&skey);
         invalidate_port_cache();
         crate::tf!("已停止 {} 号", s.num)
+    }
+}
+
+#[cfg(test)]
+mod launch_export_tests {
+    use super::export_model_to_script_in;
+    use crate::model_store::{LlamaModel, ModelParams};
+
+    #[test]
+    fn test_export_model_to_script_in_llama_and_strata() {
+        let base = std::env::temp_dir().join(format!("ai_launcher_export_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let llama_m = LlamaModel {
+            name: "Qwen3-8B:Q4".into(),
+            path: "/models/Qwen3-8B-Q4_K_M.gguf".into(),
+            port: "8095".into(),
+            note: "我的常用对话模型".into(),
+            params: ModelParams {
+                ctx: "8192".into(),
+                ngl: "99".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let sh_path = export_model_to_script_in(&base, false, "/opt/llama", "", &llama_m).unwrap();
+        assert!(sh_path.starts_with(base.join("llama")));
+        assert_eq!(sh_path.extension().and_then(|e| e.to_str()), Some("sh"));
+        let sh_text = std::fs::read_to_string(&sh_path).unwrap();
+        assert!(sh_text.contains("#!/usr/bin/env bash"));
+        assert!(sh_text.contains("# @kind llama"));
+        assert!(sh_text.contains("# @name Qwen3-8B:Q4"));
+        assert!(sh_text.contains("# @port 8095"));
+        assert!(sh_text.contains("# @note 我的常用对话模型"));
+        assert!(sh_text.contains("--ctx-size 8192"));
+
+        let strata_m = LlamaModel {
+            name: "Inkling-2".into(),
+            path: "/models/Inkling-2.strata".into(),
+            port: "8195".into(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+        let bat_path = export_model_to_script_in(&base, true, "", "strata", &strata_m).unwrap();
+        assert!(bat_path.starts_with(base.join("strata")));
+        assert_eq!(bat_path.extension().and_then(|e| e.to_str()), Some("bat"));
+        let bat_text = std::fs::read_to_string(&bat_path).unwrap();
+        assert!(bat_text.contains("\r\n"));
+        assert!(bat_text.contains("rem @kind strata"));
+        assert!(bat_text.contains("rem @name Inkling-2"));
+        assert!(bat_text.contains("rem @port 8195"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

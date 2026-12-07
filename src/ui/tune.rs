@@ -183,7 +183,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.comfy_edit.extra)
                         .hint_text(i18n::t("原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend"))
-                        .desired_width(430.0),
+                        .desired_width(ui.available_width().clamp(180.0, 430.0)),
                 );
                 ui.end_row();
             });
@@ -248,7 +248,7 @@ impl App {
                 });
             egui::ComboBox::from_id_salt("comfy_wf_sel")
                 .selected_text(cur)
-                .width(380.0)
+                .width((ui.available_width() - 180.0).clamp(160.0, 380.0))
                 .show_ui(ui, |ui| {
                     let n = self.comfy_wf.len();
                     for i in 0..n {
@@ -911,7 +911,7 @@ impl App {
                                 ui.horizontal(|ui| {
                                     let r = ui.add(
                                         egui::TextEdit::singleline(&mut self.edit_mmproj)
-                                            .desired_width(340.0)
+                                            .desired_width((ui.available_width() - 130.0).clamp(160.0, 340.0))
                                             .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf")),
                                     );
                                     if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
@@ -2031,7 +2031,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.strata_vision_cfg.mmproj)
-                                    .desired_width(340.0)
+                                    .desired_width((ui.available_width() - 210.0).clamp(160.0, 340.0))
                                     .hint_text(i18n::t("指定任意目录下的 .gguf / .strata 视觉文件路径")),
                             );
                             if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
@@ -2118,7 +2118,7 @@ impl App {
                 ui.horizontal(|ui| {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.strata_api_key_buf)
-                            .desired_width(280.0)
+                            .desired_width((ui.available_width() - 180.0).clamp(150.0, 280.0))
                             .hint_text(i18n::t("留空 = strata 自动生成")),
                     );
                     let commit = r.lost_focus()
@@ -2666,7 +2666,7 @@ impl App {
                         let mm_changed = params.mmproj.trim() != origin.mmproj.trim();
                         let mut te = egui::TextEdit::singleline(&mut params.mmproj)
                             .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf"))
-                            .desired_width(260.0);
+                            .desired_width((ui.available_width() - 140.0).clamp(140.0, 260.0));
                         if mm_changed {
                             te = te.text_color(egui::Color32::from_rgb(230, 180, 60));
                         }

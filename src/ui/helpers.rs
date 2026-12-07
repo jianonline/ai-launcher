@@ -43,8 +43,9 @@ pub(crate) fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint
     if changed {
         te = te.text_color(warn);
     }
-    // 在 Grid 里 desired_width 会被可用宽度压回去，用 add_sized 才能真的撑开
-    ui.add_sized([260.0, 22.0], te);
+    // 在 Grid 里 desired_width 会被可用宽度压回去，用 add_sized 才能真的撑开（窄窗下按可用宽度钳制）
+    let w = ui.available_width().clamp(140.0, 260.0);
+    ui.add_sized([w, 22.0], te);
 
     // 调优后的数值直接显示出来，方便对照
     if t.is_empty() {
@@ -561,7 +562,10 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
             std::thread::spawn(move || {
                 let p = std::path::Path::new(&p_owned);
                 let (exists, sz) = match std::fs::metadata(p) {
-                    Ok(m) if m.is_file() => (true, m.len()),
+                    Ok(m) if m.is_file() => {
+                        let total = total_model_file_size(p);
+                        (true, if total > 0 { total } else { m.len() })
+                    }
                     _ => (false, 0),
                 };
                 let ts = Instant::now();
@@ -590,6 +594,115 @@ pub(crate) fn invalidate_model_file_status_cache(path: &str) {
         g.remove(key);
     }
     invalidate_file_exists_cache(key);
+}
+
+/// 计算模型文件的总字节数：对于分片 GGUF（如 `model-00001-of-00004.gguf`），自动累加同目录全部 `00001..=NNNNN` 分片大小。
+pub(crate) fn total_model_file_size(p: &std::path::Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return 0;
+    };
+    if !meta.is_file() {
+        return 0;
+    }
+    let single = meta.len();
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return single;
+    };
+    let low = name.to_ascii_lowercase();
+    let Some(ext_idx) = low.rfind(".gguf") else {
+        return single;
+    };
+    if ext_idx + 5 != low.len() {
+        return single;
+    }
+    let stem = &name[..ext_idx];
+    let Some((before_of, total_str)) = stem.rsplit_once("-of-").or_else(|| stem.rsplit_once("-OF-")) else {
+        return single;
+    };
+    if total_str.is_empty() || !total_str.chars().all(|c| c.is_ascii_digit()) {
+        return single;
+    }
+    let Some((prefix, idx_str)) = before_of.rsplit_once('-') else {
+        return single;
+    };
+    if idx_str.is_empty() || !idx_str.chars().all(|c| c.is_ascii_digit()) {
+        return single;
+    }
+    let Ok(total) = total_str.parse::<u32>() else {
+        return single;
+    };
+    if total <= 1 || total > 1024 {
+        return single;
+    }
+    let Some(dir) = p.parent() else {
+        return single;
+    };
+    let width = idx_str.len().max(total_str.len());
+    let ext = &name[ext_idx..];
+    let mut sum = 0u64;
+    for i in 1..=total {
+        let shard_name = format!("{}-{:0width$}-of-{}{}", prefix, i, total_str, ext, width = width);
+        let shard_path = dir.join(shard_name);
+        if let Ok(sm) = std::fs::metadata(&shard_path) {
+            if sm.is_file() {
+                sum = sum.saturating_add(sm.len());
+            }
+        }
+    }
+    if sum > 0 { sum } else { single }
+}
+
+type SiblingMmprojMap = std::collections::HashMap<String, (std::time::Instant, Vec<String>)>;
+
+/// 异步后台缓存同目录可用视觉投影文件列表（10 秒 TTL），供详情页「快速切换视觉」菜单使用。
+pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = model_path.trim();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    static CACHE: OnceLock<Mutex<SiblingMmprojMap>> = OnceLock::new();
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let mut cached: Vec<String> = Vec::new();
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((at, list)) = g.get(key) {
+            cached = list.clone();
+            if now.duration_since(*at) < Duration::from_secs(10) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(key.to_string()))
+            .unwrap_or(false);
+        if start {
+            let p_owned = key.to_string();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let list = script::find_all_mmproj(&p_owned);
+                let ts = Instant::now();
+                if let Ok(mut g) = cell.lock() {
+                    if g.len() > 256 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                    }
+                    g.insert(p_owned.clone(), (ts, list));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&p_owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
 }
 
 type GgufMetaCacheMap = std::collections::HashMap<String, (std::time::Instant, Option<script::GgufMeta>)>;
@@ -1002,5 +1115,31 @@ mod ps_tests {
 "#;
         let got = ps_pick(ps);
         assert_eq!(got.as_deref(), Some(r"C:\Users\Test\传输\测试 01.bat"));
+    }
+}
+
+#[cfg(test)]
+mod helpers_tests {
+    use super::total_model_file_size;
+
+    #[test]
+    fn test_total_model_file_size_sharded_and_single() {
+        let base = std::env::temp_dir().join(format!("ai-launcher-shard-sz-{}", std::process::id()));
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let single = base.join("single.gguf");
+        let _ = std::fs::write(&single, b"123456");
+        assert_eq!(total_model_file_size(&single), 6);
+        assert_eq!(total_model_file_size(&base.join("missing.gguf")), 0);
+
+        let s1 = base.join("Big-00001-of-00003.gguf");
+        let s2 = base.join("Big-00002-of-00003.gguf");
+        let s3 = base.join("Big-00003-of-00003.gguf");
+        let _ = std::fs::write(&s1, vec![b'a'; 10]);
+        let _ = std::fs::write(&s2, vec![b'b'; 20]);
+        let _ = std::fs::write(&s3, vec![b'c'; 30]);
+        assert_eq!(total_model_file_size(&s1), 60);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

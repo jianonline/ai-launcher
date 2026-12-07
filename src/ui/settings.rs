@@ -551,7 +551,8 @@ impl App {
             let mut do_clear = false;
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("  自定义：")).weak());
-                let resp = ui.add_sized([520.0, 24.0], egui::TextEdit::singleline(&mut self.output_path_buf));
+                let w = (ui.available_width() - 160.0).clamp(180.0, 520.0);
+                let resp = ui.add_sized([w, 24.0], egui::TextEdit::singleline(&mut self.output_path_buf));
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     do_save = true;
                 }
@@ -1151,7 +1152,7 @@ impl App {
             ui.add(
                 egui::ProgressBar::new((job.pct / 100.0).clamp(0.0, 1.0))
                     .text(text)
-                    .desired_width(380.0),
+                    .desired_width(ui.available_width().clamp(180.0, 380.0)),
             );
             if !job.detail.is_empty() {
                 ui.label(egui::RichText::new(&job.detail).weak().size(11.0));
@@ -1355,8 +1356,9 @@ impl App {
         // GitHub token：只在自带 feed 不可用、退回 GitHub API 时才用得上
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(i18n::t("GitHub token：")).weak());
+            let gw = (ui.available_width() - 150.0).clamp(160.0, 320.0);
             ui.add_sized(
-                [300.0, 22.0],
+                [gw, 22.0],
                 egui::TextEdit::singleline(&mut self.config.github_token)
                     .password(true)
                     .hint_text(i18n::t("可选，留空则只用 Strata 自带 feed")),
@@ -1400,8 +1402,9 @@ impl App {
         let mut run_proxy_test = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(i18n::t("  代理：")).weak());
+            let pw = (ui.available_width() - 140.0).clamp(160.0, 320.0);
             let resp = ui.add_sized(
-                [320.0, 22.0],
+                [pw, 22.0],
                 egui::TextEdit::singleline(&mut self.proxy_buf).hint_text("http://127.0.0.1:7890"),
             );
             if resp.lost_focus() {

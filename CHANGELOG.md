@@ -5,6 +5,42 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.16] - 2026-12-07
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **全面自适应右侧输入控件与窄窗布局 (`src/ui/helpers.rs`、`src/ui/settings.rs`、`src/ui/tune.rs`、`src/ui/panels.rs`、`src/ui/logs.rs`)**：
+  - 将「详情 / 调参 / 设置 / 关于 / 模型参数表」中的固定大宽度控件（如 `param_row` 260px、`edit_path` 520px、`edit_mmproj` 450px、`edit_note` / `edit_tags` 430px、`github_token` / `output_path` 360px、进度条、以及 `about_body` 左栏 `360px` 下限）全部改为基于 `ui.available_width().clamp(...)` 的响应式宽度，确保在窄窗口或拖窄右侧面板时不再出现水平裁剪或溢出。
+- **分片 GGUF 完整体积累加 (`src/ui/helpers.rs`、`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - 新增 `total_model_file_size()`，自动识别 `*-00001-of-0000N.gguf` 分片并累加同目录全部分片字节数，接入 `model_file_status_cached()`、`probe_scanned_model()`、缺失重新定位与路径修改保存流程，使模型体积芯片与显存可运行性预判（全卡 / 部分卸载 / 显存紧张）对多片大模型完全准确。
+- **同目录多视觉候选「快速切换视觉」菜单 (`src/script/mod.rs`、`src/ui/helpers.rs`、`src/ui/panels.rs`)**：
+  - 拆分导出 `script::find_all_mmproj()`，并新增 10 秒 TTL 异步缓存 `sibling_mmproj_cached()`；在模型详情页「视觉文件 (mmproj)」旁提供 **「快速切换视觉」** 下拉菜单，支持一键切换同目录多个不同精度/版本的 `.gguf` 或 `.strata` 视觉文件。
+- **模型库一键「导出为脚本」(`src/script/launch.rs`、`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - 新增 `script::export_model_to_script()`，支持在模型库卡片、模型详情页与侧边栏右键菜单中一键生成包含完整 `@kind` / `@name` / `@port` / `@note` 元数据与启动参数的独立 `.bat` / `.sh` 脚本并写入 `scripts/<llama|strata>/`。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 7 条新增译文。
+
+#### 测试 (Testing)
+- 新增 `ui::helpers::helpers_tests::test_total_model_file_size_sharded_and_single`、`script::tests::test_find_all_mmproj_returns_all_sorted_candidates` 与 `script::launch::launch_export_tests::test_export_model_to_script_in_llama_and_strata` 单元测试。
+
+### English
+
+#### Fixed & Improved
+- **Responsive Right-Panel Controls & Narrow-Window Layout (`src/ui/helpers.rs`, `src/ui/settings.rs`, `src/ui/tune.rs`, `src/ui/panels.rs`, `src/ui/logs.rs`)**:
+  - Replaced oversized fixed widget widths across Detail, Tune, Settings, Helpers, and About (`param_row`, `edit_path`, `edit_mmproj`, `edit_note`, `edit_tags`, `output_path_buf`, `github_token`, progress bars, and `about_body` min width) with `ui.available_width().clamp(...)` so narrow windows never clip or overflow horizontally.
+- **Full Sharded GGUF Size Calculation (`src/ui/helpers.rs`, `src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - Added `total_model_file_size()` to sum all `00001..=NNNNN` shards for split GGUF files (`*-00001-of-0000N.gguf`) across async status probing, folder scanning, file relocation, and path edits, making model size chips and VRAM fit estimates accurate for multi-shard models.
+- **Quick Sibling Vision Switcher (`src/script/mod.rs`, `src/ui/helpers.rs`, `src/ui/panels.rs`)**:
+  - Added `script::find_all_mmproj()` and `sibling_mmproj_cached()`, plus a **"Quick switch vision"** menu in Model Detail to switch between multiple compatible `.gguf` / `.strata` vision files in the same folder with one click.
+- **One-Click "Export as Script" for Model Library (`src/script/launch.rs`, `src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - Added `script::export_model_to_script()` wired into Model Library cards, Model Detail, and the sidebar context menu to generate standalone `.bat` / `.sh` launch scripts with full `@kind` / `@name` / `@port` / `@note` metadata.
+- **5-Language i18n Sync**: Added all 7 new strings across `en`, `zh_tw`, `ja`, and `ko`.
+
+#### Testing
+- Added unit tests `test_total_model_file_size_sharded_and_single`, `test_find_all_mmproj_returns_all_sorted_candidates`, and `test_export_model_to_script_in_llama_and_strata`.
+
+---
+
 ## [v1.3.15] - 2026-12-07
 
 ### 简体中文
