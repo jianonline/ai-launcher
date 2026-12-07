@@ -12,7 +12,7 @@
 
 A GUI launcher for local LLMs and image models, written in Rust + egui and compiled to a **single self-contained binary** — no Python runtime required.
 
-**Cross-platform**: one codebase runs `.sh` scripts on Linux (AMD ROCm) and `.bat` scripts on Windows (NVIDIA CUDA).
+**Cross-platform**: one codebase runs on **Windows** (NVIDIA CUDA / AMD HIP / Vulkan / CPU, `.bat` scripts), **Linux** (AMD ROCm / NVIDIA CUDA / CPU, `.sh` scripts), and **macOS** (Apple Silicon Metal & Intel, `.sh` scripts).
 
 ## Portable by design: data lives next to the binary
 
@@ -20,75 +20,88 @@ Copy the whole folder to a USB stick or another machine and it just works:
 
 - **`scripts/` next to the executable is the data directory** — nothing is written into system folders
 - `models.json` (model library) and `config.json` (engine paths) also sit next to the executable
-- On first run, if `scripts/` is missing it is created and any legacy `%LOCALAPPDATA%\ai-launcher` data is **copied** over (nothing is deleted; a `.migrated-from-appdata` marker prevents repeats)
-- Only when the executable's directory is not writable (e.g. installed under `Program Files`) does it fall back to `%LOCALAPPDATA%\ai-launcher\scripts`
-- Set `AI_SCRIPTS_DIR` to force a location
+- On first run on Windows, if `scripts/` is missing it is created and any legacy `%LOCALAPPDATA%\ai-launcher` data is **copied** over (nothing is deleted; a `.migrated-from-appdata` marker prevents repeats)
+- Only when the executable's directory is not writable (e.g. installed under `Program Files` or `/Applications`) does it fall back to the user's app-data directory (`%LOCALAPPDATA%\ai-launcher\scripts` on Windows, `~/.local/share/ai-launcher/scripts` on Linux/macOS)
+- Set `AI_SCRIPTS_DIR` to force a custom location
 
 ## Layout
 
 ```
 ai-launcher/
-├── ai-launcher.exe        ← the launcher itself
+├── ai-launcher(.exe)      ← the launcher itself
 ├── scripts/               ← data directory: launch scripts
-│   ├── llama-path.bat     ← single source: LLAMA_DIR (rewritten from Settings)
-│   ├── strata-path.bat    ← single source: STRATA_ROOT / STRATA (rewritten when a dir is set)
-│   ├── comfy-path.bat     ← single source: WORK_DIR (rewritten automatically)
-│   ├── sd-path.bat        ← single source: SD_DIR (rewritten automatically)
-│   ├── llama/             ← llama.cpp scripts (call ..\llama-path.bat)
-│   ├── strata/            ← Strata scripts (call ..\strata-path.bat)
-│   ├── comfyui/           ← ComfyUI scripts (call ..\comfy-path.bat)
-│   ├── sd/                ← sd.cpp scripts
-│   └── .lan/              ← copies generated when LAN sharing is on — do not edit
+│   ├── llama-path.bat     ← single source on Windows: LLAMA_DIR (rewritten from Settings)
+│   ├── strata-path.bat    ← single source on Windows: STRATA_ROOT / STRATA
+│   ├── comfy-path.bat     ← single source on Windows: WORK_DIR
+│   ├── sd-path.bat        ← single source on Windows: SD_DIR
+│   ├── llama/             ← llama.cpp scripts
+│   ├── strata/            ← Strata scripts
+│   ├── comfyui/           ← ComfyUI scripts
+│   ├── sd/                ← sd.cpp / Diffusers scripts
+│   └── .lan/              ← temporary copies generated for LAN sharing / extra args — do not edit
 ├── models.json            ← model library (generated at runtime, not committed)
-├── config.json            ← llama / sd / ComfyUI / Strata paths (runtime, not committed)
+├── config.json            ← engine paths, language, theme & update settings (runtime, not committed)
 ├── src/
 │   ├── main.rs            entry point, App state, and background probes
 │   ├── ui/                UI submodules (panels / tune / logs / settings / library / helpers)
 │   ├── script/            script & engine logic (mod / launch / process / metrics / comfy / tune / tests)
-│   ├── model_store.rs     model library
+│   ├── i18n/              5-language localization (mod / en / zh_tw / ja / ko) & locale detection
+│   ├── model_store.rs     model library & GGUF/Strata metadata
 │   ├── engine.rs          engine update and installer
+│   ├── update.rs          in-app self-updater (GitHub Releases + SHA-256 verification + rollback)
 │   ├── wrap.rs            built-in --wrap log speed wrapper
-│   ├── system.rs          system status and version probing (nvidia-smi / sysfs / COM)
-│   ├── config.rs          engine path config
-│   ├── i18n.rs            zh/en strings and locale detection
-│   ├── theme.rs           colors, rounding, custom-drawn widgets
-│   └── proc.rs            hidden child-process consoles (CREATE_NO_WINDOW)
+│   ├── system.rs          cross-platform system status, GPU/Metal/unified RAM & process probing
+│   ├── config.rs          engine path & UI config
+│   ├── theme.rs           colors, rounding, galley cache & custom-drawn widgets
+│   └── proc.rs            hidden child-process consoles & System32 tool lookup
 ├── Cargo.toml
 └── .github/workflows/build.yml
 ```
 
 ## Usage
 
-Put `ai-launcher.exe` and your `.bat` scripts in the same folder (scripts go into `scripts/`) and double-click. Same on Linux with `.sh` scripts and the binary.
+Put `ai-launcher` (`ai-launcher.exe` on Windows) and your scripts in the same folder (scripts go into `scripts/`) and launch it. Or drop any `.gguf` / `.strata` model file (or folder) straight onto the window to start without writing a script.
 
 ## Features
 
-- Two groups on the left: **Scripts** and **Models**. Double-click an entry to rename it in place; the detail page has a free-form note
-- Detail page: status cards (status / port / VRAM / temperature / GPU) plus metric tiles (prefill, decode speed, draft acceptance, KV cache — shows `-/-` when idle)
-- **Group exclusivity**: `llama` and `strata` never run together; `ComfyUI` and `SD` never run together. The two groups are independent
-- **Direct model launch**: pick a `.gguf` → auto-tune parameters → save → one-click start, **no script needed**; the entry appears on the left automatically
-- Port, model path, note and six launch parameters (ctx, ngl, fa, threads, batch, parallel) are all editable, plus an "Extra args" box for any additional llama-server flag
-- Tuning page, log and speed page (only the last 64 KB of a log is read, so huge logs stay fast)
-- **Usage tab**: prompt / output / cache-hit token totals and draft acceptance for the running model, read from `llama-server`'s `/metrics` (enabled automatically for launcher-started models)
-- Import / delete scripts
-- Settings: directories for `llama.cpp`, `sd.cpp`, `ComfyUI`, `Strata` with **automatic version detection**; the folder dialog accepts a pasted path in its address bar
-- Default ports: `llama` → `8092`, `strata` → `8192`, `ComfyUI` / `SD` → `8292`
-- **Strata runtime metrics**: prefill / decode speed and context occupancy come from `strata monitor` (shows `-` when idle); a "Copy API token" button fetches the real key even when the log masks it
-- **Strata vision switch** (auto / on / off) and a fixed **API key** field on the tuning page — both written into the script as `@vision` / `@api_key`
+- **Two groups on the left**: **Scripts** and **Models**. Double-click an entry to rename it in place; the detail page has a free-form note and one-click script category switching (`llama` / `strata` / `comfyui` / `sd`)
+- **Detail page**: live status cards (status / port / VRAM or Unified RAM / temperature / GPU) plus metric tiles (prefill, decode speed, draft acceptance, KV cache — shows `-/-` when idle)
+- **Group exclusivity**: `llama` and `strata` never run together; `ComfyUI` and `SD` never run together. The two groups are independent, and a global bottom runbar offers one-click **Stop all**
+- **Direct model launch & global drag-and-drop**: drop `.gguf` or `.strata` files (or a whole folder — `mmproj` projectors and secondary split-GGUF shards are filtered automatically) anywhere onto the window → auto-tune parameters → one-click start, **no script needed**
+- **Modern `llama.cpp` (`llama-server`) parameter support**: full interactive tuning for both Model Library and scripts — `ctx`, `ngl`, `fa` (`auto`/`on`/`off`), `threads`, `batch`, `ubatch`, `parallel`, KV quantization (`f16`/`bf16`/`q8_0`/`q5_0`/`q4_0`), `--n-cpu-moe`, `--fit` / `--fit-target` / `--fit-ctx`, `--kv-unified`, `--cache-ram`, `--cache-reuse`, `--context-shift`, reasoning controls (`--reasoning`, `--reasoning-format`, `--reasoning-budget`, `--reasoning-effort`), `--split-mode`, `--main-gpu`, `--api-key`, boolean flags (`--jinja`, `--no-mmap`, `--mlock`, `--no-warmup`), plus an "Extra args" box
+- **Modern `Strata` (`strata launch` / `strata-*.json`) parameter support**: context, KV precision (`int8`/`fp8`/`k8v8`), parallel slots (up to 64), `--vision` (`auto`/`on`/`off`/`gpu`/`cpu`), `--gpu` multi-GPU device list, `--set kv-resident`, `--set idle-unload`, `--set lazy-load=1`, `--set kv-offload`, `--set STRATA_INK_KV_PREALLOC=1`, `--turbo` / `--turbo-max`, `--fast-kernels`, `--deterministic`, `--draft` / `--drafting` / `--draft-vocab` / `--mtp` / `--split-engine`, `--api-key` / `--no-api-key`, live `strata monitor` metrics, and a **Copy API token** button
+- **Logs & Usage tabs**: tail-only log reading (last 64 KB) keeps huge logs fast; **Usage tab** reads `/metrics` (or `/metrics/prometheus` for Strata with Bearer auth) to track prompt / output / cache-hit tokens and draft acceptance
+- **In-app self-update**: silent startup check against GitHub Releases (respects configured proxy & optional GitHub token), SHA-256 + executable header verification, and one-click download & restart with automatic rollback on Windows, Linux, and macOS
 - **Log retention**: logs older than N days (default 3) are pruned at startup; Settings has a "Clear logs" button
-- UI: **automatic zh/en switching based on the host locale** (also switchable manually), and **light / dark / follow-system** themes
+- **Settings**: engine directories for `llama.cpp`, `sd.cpp`, `ComfyUI`, `Strata` with automatic version detection, native file/folder dialogs on Windows, Linux (`zenity` / `kdialog`), and macOS (`osascript`), plus **5-language UI** and **light / dark / follow-system** themes
 
-## Language and theme
+## Languages and theme
 
-- The language is chosen at startup from the host UI locale (Windows reads `GetUserDefaultUILanguage`, Linux reads `LANG` / `LC_ALL`): Chinese locales get Chinese, everything else English
-- The "Interface" section in Settings switches "中文 / English" and "System / Light / Dark" manually; both choices are stored in `config.json` as `lang` and `theme`
-- Dark mode is a hand-tuned palette, not an inversion; leaving `theme` empty follows the system
+- **5 languages built in**: **简体中文**, **繁體中文**, **English**, **日本語**, and **한국어**
+- **Host locale auto-detection** at startup:
+  - Windows: `GetUserDefaultUILanguage` (distinguishes Simplified vs. Traditional Chinese, Japanese, Korean, and English)
+  - macOS: `LC_ALL` / `LC_MESSAGES` / `LANG` with `defaults read -g AppleLanguages` fallback
+  - Linux: `LC_ALL` / `LC_MESSAGES` / `LANG`
+- **CJK / JP / KR font fallback**: automatically loads platform CJK, Japanese, and Korean fonts so Traditional Chinese, Japanese, and Korean glyphs render cleanly without tofu boxes
+- Switch language or theme (**System / Light / Dark**) manually in Settings → Interface; choices are stored in `config.json` as `lang` (`zh`, `zh-TW`, `en`, `ja`, `ko`) and `theme`
+
+## macOS support
+
+- Prebuilt binaries for **Apple Silicon (`ai-launcher-macos-arm64`)** and **Intel (`ai-launcher-macos-x64`)** are published on GitHub Releases
+- Native macOS integrations:
+  - **System status**: probes Unified Memory usage via `vm_stat` + `sysctl hw.memsize`, physical CPU cores via `sysctl hw.physicalcpu`, and Metal GPU info via `system_profiler SPDisplaysDataType`
+  - **Auto-tune**: uses 75% of Unified Memory as the Metal VRAM budget and exact physical core count for `threads`
+  - **Dialogs & shell**: native Finder dialogs via `osascript` (without UTI filtering so `.gguf` / `.strata` files are always selectable), `open` for folders/URLs, `lsof` for port inspection, `ifconfig` for LAN IP detection, `ps -axo pid=,ucomm=,args=` for process enumeration, and `defaults read -g AppleInterfaceStyle` for dark mode
+  - **Engine discovery**: auto-detects `llama-server` and `strata` from Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`) and `~/Library/Application Support/Strata`
+- First launch on macOS: since release binaries are unsigned, run `chmod +x ai-launcher-macos-arm64 && xattr -dr com.apple.quarantine ai-launcher-macos-arm64` if Gatekeeper blocks execution.
 
 ## Building
 
+Requires [Rust](https://rustup.rs) 1.89+.
+
 ### Windows (native MSVC)
 
-Requires [Rust](https://rustup.rs) and Visual Studio Build Tools (C++ workload + Windows SDK). Cargo locates MSVC automatically:
+Requires Visual Studio Build Tools (C++ workload + Windows SDK). Cargo locates MSVC automatically:
 
 ```bash
 cargo build --release
@@ -100,6 +113,18 @@ cargo build --release
 ```bash
 cargo build --release
 # output: target/release/ai-launcher
+```
+
+### macOS (Apple Silicon & Intel)
+
+```bash
+# Native build (arm64 on Apple Silicon, x86_64 on Intel)
+cargo build --release
+# output: target/release/ai-launcher
+
+# Cross-compile Intel x86_64 binary on Apple Silicon
+rustup target add x86_64-apple-darwin
+cargo build --release --target x86_64-apple-darwin
 ```
 
 ### Cross-compiling the Windows build on Linux
@@ -114,21 +139,20 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 ## Script conventions
 
-- Windows `.bat` convention: `set "LLAMA_DIR=..."`, `set "MODEL=..."`, `set "PORT=..."`. Metadata headers are optional — the number and name are derived from the filename and the port falls back to parsing `set "PORT="`
-- Metadata headers: `@num` / `@name` / `@kind` / `@port` / `@note` / `@workflow` / `@comfy_args` — the full tables for "what you can import" and "what the launcher writes back" are below
-- `@kind` values: `llama`, `strata`, `sd` (alias `comfyui`), `diffusers`; anything else is treated as `llama`
+- Windows `.bat` convention: `set "LLAMA_DIR=..."`, `set "MODEL=..."`, `set "PORT=..."`. Metadata headers are optional — the number and name are derived from the filename and the port falls back to parsing `set "PORT="` or `--port`
+- Metadata headers: `@num` / `@name` / `@kind` / `@port` / `@note` / `@workflow` / `@comfy_args` / `@vision` / `@api_key`
+- `@kind` values: `llama`, `strata`, `comfyui` (alias `sd`), `diffusers`; anything else falls back to content detection / subdirectory / `llama`
 - Windows `.bat` files **must use CRLF** line endings; LF makes cmd split lines mid-token
 - Logs live in `$HOME/.cache/ai-launcher/<name>.log` (`%LOCALAPPDATA%` on Windows); models launched from the library log to `$HOME/ai-launcher/saya-launcher/`
 
 ### What can be imported
 
-- **File types**: `.bat` on Windows, `.sh` on Linux; the extension picks the shell
-- **Where**: `scripts/` root or the `scripts/llama/`, `scripts/strata/`, `scripts/comfyui/`, `scripts/sd/` subdirectories. The subdirectory name does **not** decide the group — only `@kind` does
-- **How**: "Import script" in the detail page is a single-file picker that copies the file into `scripts/` and **does not check for number collisions**. Import in batches only after assigning numbers yourself, or two scripts fighting over one number will show up as one entry
+- **File types**: `.bat` on Windows, `.sh` on Linux and macOS; the extension picks the shell
+- **Where**: `scripts/` root or the `scripts/llama/`, `scripts/strata/`, `scripts/comfyui/`, `scripts/sd/` subdirectories. `@kind` takes precedence over subdirectory name
 - **Number**: the **first two digits** of the filename (`41-chat-xxx.bat` → `41`), 0 if there are none; `@num` overrides it
 - **Name**: `@name`, else the filename minus the numeric prefix
-- **Port**: `@port`, else `set "PORT=..."` from the script; with LAN sharing on it is **always overridden** (chat 8090, image 8091)
-- **Model files**: any line containing a `.gguf` path is collected into the detail page's "Model files" list
+- **Port**: `@port`, else `set "PORT=..."` or `--port` from the script; with LAN sharing on it is **always overridden** (chat 8090, image 8091)
+- **Model files**: any line containing a `.gguf` or `.strata` path is collected into the detail page's "Model files" list
 
 ### Metadata headers
 
@@ -138,73 +162,65 @@ Written at the top of the file — `rem @...` in `.bat` (`REM ` and `::` accepte
 |---|---|---|
 | `@num` | Override the number | `rem @num 41` |
 | `@name` | Display name | `rem @name chat-Qwen35-9B-Defiant` |
-| `@kind` | Group and engine | `rem @kind llama` / `strata` / `comfyui` / `sd` |
+| `@kind` | Group and engine | `rem @kind llama` / `strata` / `comfyui` / `diffusers` |
 | `@port` | Port | `rem @port 8292` |
 | `@note` | Note | `rem @note local test entry` |
 | `@workflow` | Open this ComfyUI workflow on start | `rem @workflow 17-txt2img.json` |
 | `@comfy_args` | Extra ComfyUI / SD flags | `rem @comfy_args --lowvram --fp16-vae` |
-| `@vision` | Strata vision: `auto` / `on` / `off` | `rem @vision off` |
+| `@vision` | Strata vision: `auto` / `on` / `off` / `gpu` / `cpu` | `rem @vision off` |
 | `@api_key` | Fixed Strata API key (empty = random per start) | `rem @api_key sk-strata-...` |
 
 ### What the launcher writes back
 
-UI edits are saved into the script itself, so your own comments and commands survive — only the relevant line changes:
+UI edits are saved into the script itself (via atomic write), so your own comments and commands survive — only the relevant line changes:
 
 | You do this | Written into the script |
 |---|---|
 | Rename (double-click or detail page) | `@name` |
 | Edit the note | `@note` |
+| Change category | `@kind` + move to matching subdirectory |
 | Renumber | `@num` |
-| Save the ComfyUI / SD tuning page | `@comfy_args` (appended to the `main.py` line) |
+| Save the ComfyUI / SD tuning page | `@comfy_args` (appended to the `main.py` line at launch) |
 | "Create launcher" for a workflow | a copy of the script plus `@workflow` |
-| Toggle Strata vision off/on | `@vision` |
-| Fill the fixed Strata API key | `@api_key` |
-| "Save and apply" on the llama tuning page | **rewrites `-c` / `-ngl` / `-fa` / `-t` / `-b` / `-np` on the launch line**, no metadata |
+| Toggle Strata vision / API key | `@vision` / `@api_key` |
+| "Save and apply" on the llama tuning page | **rewrites/inserts flags directly on the `llama-server` launch line**, no metadata |
+| Save imported Strata `run-*.bat` tuning | updates `user_args` in the referenced `strata-*.json` run config |
 
 ### Where extra arguments live
 
-Three different places — do not look in the wrong one:
-
 | Target | Stored in | Takes effect |
 |---|---|---|
-| llama script | the `llama-server` command line inside the `.bat` | next start |
-| ComfyUI / SD script | `rem @comfy_args ...` in the script | appended to the `main.py` line at launch; the original is never modified — the copy under `scripts/.lan/` runs |
-| Library model | `params.extra` in `models.json` | spliced into the generated launch command |
+| llama script | the `llama-server` command line inside the `.bat` / `.sh` | next start |
+| ComfyUI / SD script | `rem @comfy_args ...` / `# @comfy_args ...` | appended to `main.py` on the `.lan/` launch copy; original untouched |
+| Library model | `params.extra` in `models.json` | spliced into the generated launch command (respects single & double quotes) |
 
-### Single source of truth for paths: `scripts\*-path.bat`
+### Single source of truth for paths: `scripts\*-path.bat` (Windows)
 
-Scripts used to hardcode `set "LLAMA_DIR=D:\llama\llama-b12833-..."`, so upgrading llama.cpp meant editing dozens of files. Now they just do:
+Scripts can reference engine directories centrally:
 
 ```bat
 call "%~dp0..\llama-path.bat"
 ```
 
-The program maintains these path files under `scripts\` — **change one line and every script follows**:
-
 | File | Provides | Maintained by |
 |---|---|---|
-| `llama-path.bat` | `LLAMA_DIR` | the program (rewritten on every start from the configured path) |
+| `llama-path.bat` | `LLAMA_DIR` | the program (rewritten on start & launch from Settings) |
 | `comfy-path.bat` | `WORK_DIR` | the program |
 | `sd-path.bat` | `SD_DIR` | the program |
-| `strata-path.bat` | `STRATA_ROOT`, `STRATA` | the program (rewritten as soon as you pick a Strata directory in Settings; left alone if that field is empty) |
-
-- The program refreshes these files **before every script launch** and **at program start**, so changing a path in Settings needs no manual sync
-- **Strata works the same way**: pick its install directory under Settings → engine paths and save, and `strata-path.bat` is immediately rewritten with the standard `STRATA_ROOT` + `STRATA` lines; clear the field and the program stops touching it, leaving your hand-written version
-- In a script, `call` the path file and then use `%LLAMA_DIR%\llama-server.exe` — do not `set` it yourself
-- A wrong path fails loudly with "The system cannot find the path specified" instead of silently using an old build
+| `strata-path.bat` | `STRATA_ROOT`, `STRATA` | the program (rewritten when a Strata directory is set in Settings; untouched if empty) |
 
 ## LAN sharing
 
-Tick "LAN sharing" in Settings and services stop listening on 127.0.0.1 only — they bind `0.0.0.0`, so other devices on your network can connect directly.
+Tick "LAN sharing" in Settings and services bind `0.0.0.0` instead of `127.0.0.1`, so other devices on your network can connect directly.
 
-- **Separate ports**: while sharing, chat engines use 8090 and image engines use 8091 (configurable), so local 8092 / 8192 / 8292 stay free. The UI shows the shared port
-- **Allow it through the firewall**: click "Allow through firewall" once to add an inbound rule for 8090-8299, otherwise other machines cannot connect (private/domain profiles only)
-- **Addresses are ready to use**: Settings and the script detail page show `http://<local IP>:<port>`; click to copy. Multiple NICs are listed (ignore Docker's 172.x)
-- **Port conflicts**: every start checks the target port first and refuses with "port X is already in use (held by python.exe PID 1234)"
+- **Separate ports**: while sharing, chat engines use 8090 and image engines use 8091 (configurable), keeping local 8092 / 8192 / 8292 free
+- **Firewall**: on Windows, click "Allow through firewall" once to add an inbound rule for 8090-8299 (private/domain profiles); on macOS, allow incoming connections in System Settings → Network → Firewall
+- **Ready-to-copy addresses**: Settings and Detail views display `http://<local IP>:<port>`; click to copy
+- **Port conflicts**: every start checks the target port live first and refuses with the owning process name and PID
 
 ## Tuned-value markers
 
-After auto-tuning, each of the six launch parameters gets a small marker on the detail page:
+After auto-tuning, each of the six core launch parameters gets a small marker on the detail page:
 
 | State | Shown |
 |---|---|
@@ -212,57 +228,44 @@ After auto-tuning, each of the six launch parameters gets a small marker on the 
 | Manually edited | amber "tuned 8192" (shows the original tuned value for comparison) |
 | Never tuned | nothing |
 
-Tuned values live in `models.json` under `tuned`, separate from the active `params`, so hand-tuning never destroys the baseline — only re-running auto-tune refreshes it.
+Tuned values live in `models.json` under `tuned`, separate from the active `params`, so hand-tuning or re-auto-tuning never destroys your advanced flags.
 
-Auto-tune reads the GGUF header (`general.architecture` determines the key prefix, e.g. `qwen35.*` for Qwen3.5) to estimate KV cache per token, derives ctx from currently free VRAM (3 GB reserved for the CUDA context, then 85% of the rest), sets `threads` to the physical core count, and benchmarks `ngl` / `fa` for the optimum.
+Auto-tune reads the GGUF header (`general.architecture` determines the key prefix) to estimate KV cache per token, derives `ctx` from free VRAM (or 75% of Unified Memory on macOS), sets `threads` to the physical core count, and benchmarks `ngl` / `fa` for the optimum.
 
 ## Clean ComfyUI mode
 
-Plugins that take over the web UI (FreeVideo and friends) install an aiohttp middleware plus a frontend extension, so **no matter who starts it** ComfyUI shows their chat shell instead of the node graph.
+Plugins that take over the web UI (FreeVideo and friends) install an aiohttp middleware plus a frontend extension. Settings → "ComfyUI UI → Clean mode" (on by default) excludes only UI-hijacking plugins via `--disable-all-custom-nodes --whitelist-custom-nodes ...` while keeping ComfyUI-Manager, kjnodes, WanVideo, and other nodes active.
 
-Settings → "ComfyUI UI → Clean mode" (on by default) fixes this by adding at launch time:
-
-```
---disable-all-custom-nodes --whitelist-custom-nodes <every custom node dir except the UI hijackers>
-```
-
-Only the hijacking plugin is excluded; ComfyUI-Manager, kjnodes, WanVideo and the rest still load. Starting ComfyUI through that plugin's own launcher is unaffected.
-
-> Your old browser tab may still show the chat page after switching — that is the plugin's registered Service Worker cache. Press `Ctrl+Shift+R` once.
+> If an old browser tab still shows the hijacked page, press `Ctrl+Shift+R` (`Cmd+Shift+R` on macOS) once to clear its Service Worker cache.
 
 ## ComfyUI parameters
 
-ComfyUI's flags are completely different from llama-server's (they belong to `main.py`), so ComfyUI / SD get their own tuning page listing only options that actually exist in `--help`:
-
-| Item | Flag |
-|---|---|
-| VRAM mode | `--highvram` / `--lowvram` / `--novram` / `--gpu-only` / `--cpu` |
-| Reserved VRAM | `--reserve-vram N` |
-| Attention | `--use-[pytorch/sage/flash/split/quad/ck]-attention` |
-| RAM cache | `--cache-ram` / `--high-ram` / `--cache-none` / `--cache-classic` |
-| VAE precision | `--fp16-vae` / `--bf16-vae` / `--fp32-vae` / `--cpu-vae` |
-| Preview method | `--preview-method none/auto/latent2rgb/taesd` |
-| CUDA malloc | `--cuda-malloc` / `--disable-cuda-malloc` |
-| Toggles | `--fast` / `--disable-smart-memory` / `--async-offload` / `--disable-auto-launch` |
-| Extra args | appended verbatim (`--fp8_e4m3fn-unet`, `--enable-triton-backend`, ...) |
-
-Saving writes `rem @comfy_args ...` into the script; at launch that fragment is appended to the `main.py` line. **The original script is never modified** — a copy under `scripts/.lan/` is what actually runs, shared with LAN mode.
-
-### Workflows as separate launcher entries
-
-The "Workflow" section at the bottom of the tuning page scans `ComfyUI/user/default/workflows/*.json`. Pick one and click "Create launcher" to clone the current ComfyUI script into a new entry (with the first free number) carrying `@workflow <filename>`. Starting from that entry and clicking "Open in browser" opens that workflow directly via `?workflow=<filename>`.
+ComfyUI / SD have a dedicated tuning tab matching `main.py --help`: VRAM mode, `--reserve-vram`, Attention backend, RAM cache, VAE precision, `--preview-method`, `--cuda-malloc`, toggles (`--fast`, `--disable-smart-memory`, `--async-offload`, `--disable-auto-launch`), and verbatim extra args. The bottom **Workflow** section scans `ComfyUI/user/default/workflows/*.json` and can clone the script into a dedicated `@workflow` launcher entry.
 
 ## Local environment check
 
-"Check environment" at the top of Settings reports only **what actually matters for running large models** (on a background thread, so the UI never stalls):
+"Check environment" at the top of Settings runs on a background thread and reports what matters for local inference:
 
-| Item | Content |
+| Platform | Items checked |
 |---|---|
-| GPU | Model / VRAM / driver version (count shown when there are several) |
-| CUDA | CUDA version supported by the driver (new drivers say `CUDA UMD Version`, old ones `CUDA Version` — both handled); Toolkit version shown only when nvcc is installed |
-| HIP / ROCm | `hipconfig` version on AMD; on NVIDIA a missing entry is expected and shown as a grey note, not an error |
+| Windows | GPU model / VRAM / driver, CUDA (driver UMD + optional `nvcc` Toolkit), AMD HIP / ROCm, auto-detected `llama.cpp` backend |
+| Linux | GPU model / VRAM / driver, CUDA, AMD HIP / ROCm |
+| macOS | CPU model & physical core count, Unified Memory total, Metal GPU & core count (`system_profiler SPDisplaysDataType`) |
 
 ✅ OK / ⚠ problem / · informational. "Copy report" puts the result on the clipboard.
+
+## Engine selection
+
+When you import a `.gguf` or `.strata` model, the launcher picks the engine automatically:
+
+| Input / Architecture | Engine |
+| --- | --- |
+| `.strata` file | Strata |
+| `qwen4exp` / `qwen35moe` / installed Strata shape archs (e.g. `inkling2`) | Strata |
+| anything else (`qwen35` / `qwen2` / `gemma4` / `hy_v3` / …) | llama.cpp |
+| unreadable | llama.cpp (conservative) |
+
+The **Engine** row on the detail page lets you pin `llama.cpp` or `Strata` manually; your choice wins.
 
 ## Environment variables
 
@@ -279,17 +282,3 @@ The "Workflow" section at the bottom of the tuning page scans `ComfyUI/user/defa
 - **Assistance** — interface design, cross-platform support and most of the implementation were done together with the AI assistant **Saya**.
 
 Built with Rust and [eframe / egui 0.29](https://github.com/emilk/egui). Licensed under MIT.
-
-## Engine selection
-
-When you import a `.gguf`, the launcher reads `general.architecture` from its header and picks the engine:
-
-| Architecture | Engine |
-| --- | --- |
-| `qwen4exp` / `qwen35moe` / `inkling2` | Strata |
-| anything else (`qwen35` / `qwen2` / `gemma4` / `hy_v3` / …) | llama.cpp |
-| unreadable | llama.cpp (conservative) |
-
-The **Engine** row on the detail page lets you pin `llama.cpp` or `Strata` manually; your choice wins. The row also states which engine will actually be used and why.
-
-The tuning tab follows the engine too: llama.cpp gets ctx / ngl / fa / threads / batch / parallel plus auto-tune; Strata only gets context / KV type / parallel / tune-on-launch (`--tune quick`), because Strata manages VRAM and KV quantisation itself.

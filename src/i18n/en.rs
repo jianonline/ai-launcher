@@ -1,125 +1,10 @@
-//! 极简 i18n：中文原文当 key，查英文表；没收录的英文版会回落成中文。
-//!
-//! 用法：
-//! - 静态文案：`i18n::t("详情")`
-//! - 带占位符：`tf!("已导入 {}（{}）", src, dst)` —— `{}` 按顺序填。
-//!
-//! 语言在启动时按宿主机判定（Windows 读 `GetUserDefaultUILanguage`），
-//! 也能在设置页手动覆盖（存 config.json 的 `lang`）。
+//! 英文翻译表：(简体中文原文, English)。
 
-use std::sync::atomic::{AtomicU8, Ordering};
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Lang {
-    Zh,
-    En,
-}
-
-impl Lang {
-    pub fn code(self) -> &'static str {
-        match self {
-            Lang::Zh => "zh",
-            Lang::En => "en",
-        }
-    }
-    pub fn from_code(s: &str) -> Option<Lang> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "zh" | "zh-cn" | "zh_cn" | "chinese" => Some(Lang::Zh),
-            "en" | "en-us" | "en_us" | "english" => Some(Lang::En),
-            _ => None,
-        }
-    }
-}
-
-static LANG: AtomicU8 = AtomicU8::new(0); // 0 = 中文, 1 = English
-
-pub fn set(l: Lang) {
-    LANG.store(if l == Lang::En { 1 } else { 0 }, Ordering::Relaxed);
-}
-
-pub fn lang() -> Lang {
-    if LANG.load(Ordering::Relaxed) == 1 {
-        Lang::En
-    } else {
-        Lang::Zh
-    }
-}
-
-/// 按宿主机语言判定默认值。中文系统 → 中文，其它一律英文。
-pub fn detect() -> Lang {
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetUserDefaultUILanguage() -> u16;
-        }
-        // 主语言 ID 在低 10 位，0x04 = 中文（简繁都在内）
-        let lcid = unsafe { GetUserDefaultUILanguage() };
-        let primary = lcid & 0x3ff;
-        if primary == 0x04 { Lang::Zh } else { Lang::En }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        // 公告：LANG/LC_ALL 形如 zh_CN.UTF-8 / en_US.UTF-8
-        let env = std::env::var("LC_ALL")
-            .or_else(|_| std::env::var("LC_MESSAGES"))
-            .or_else(|_| std::env::var("LANG"))
-            .unwrap_or_default();
-        let env = env.to_ascii_lowercase();
-        if env.starts_with("zh") || env.is_empty() {
-            Lang::Zh
-        } else {
-            Lang::En
-        }
-    }
-}
-
-/// 翻译一条静态文案。中文版原样返回，英文版通过哈希表 O(1) 查找，查不到回落中文。
-pub fn t(zh: &'static str) -> &'static str {
-    if lang() == Lang::Zh {
-        return zh;
-    }
-    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> =
-        std::sync::OnceLock::new();
-    let map = MAP.get_or_init(|| EN.iter().copied().collect());
-    map.get(zh).copied().unwrap_or(zh)
-}
-
-/// 把模板里的 `{}` 按顺序替换成参数。
-pub fn fill(tpl: &str, args: &[&dyn std::fmt::Display]) -> String {
-    let mut out = String::with_capacity(tpl.len() + 16);
-    let mut rest = tpl;
-    for a in args {
-        match rest.find("{}") {
-            Some(i) => {
-                out.push_str(&rest[..i]);
-                out.push_str(&a.to_string());
-                rest = &rest[i + 2..];
-            }
-            None => break,
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// 带占位符的文案：`tf!("已导入 {}（{}）", src, dst)`
-#[macro_export]
-macro_rules! tf {
-    ($tpl:literal $(, $arg:expr)* $(,)?) => {{
-        $crate::i18n::fill($crate::i18n::t($tpl), &[$(&$arg as &dyn ::std::fmt::Display),*])
-    }};
-}
-
-/// 英文表：(中文原文, 英文译文)。中文原文必须与实际调用处一字不差。
-static EN: &[(&str, &str)] = &[
+pub(super) static EN: &[(&str, &str)] = &[
     ("窗口置顶", "Always on top"),
     ("保持窗口一直在最前面", "Keep this window above all others"),
     ("启动后自动打开浏览器", "Open the browser automatically after launch"),
-    (
-        "默认关；开着时模型起来后会自己开一次网页",
-        "Off by default; when on, the page opens once the model is up",
-    ),
+    ("默认关；开着时模型起来后会自己开一次网页", "Off by default; when on, the page opens once the model is up"),
     ("路径已保存，并自动生成启动项：{}", "Path saved, launcher created: {}"),
     ("自动生成 ComfyUI 启动项失败：{}", "Failed to create the ComfyUI launcher: {}"),
     ("状态", "Status"),
@@ -139,16 +24,10 @@ static EN: &[(&str, &str)] = &[
     ("输出 Token", "Output tokens"),
     ("缓存命中", "Cache hits"),
     ("草稿 Tokens", "Draft tokens"),
-    (
-        "读不到 /metrics：这个模型可能没开启 metrics 采集（用启动器启动的模型会自动开启）",
-        "Cannot read /metrics: metrics may be disabled (launcher-started models enable it)",
-    ),
+    ("读不到 /metrics：这个模型可能没开启 metrics 采集（用启动器启动的模型会自动开启）", "Cannot read /metrics: metrics may be disabled (launcher-started models enable it)"),
     ("清空用量", "Clear usage"),
     ("已清空用量统计", "Usage statistics cleared"),
-    (
-        "累计保存，重启启动器不丢；模型重启只累加新增部分",
-        "Saved across restarts; model restarts only add the new part",
-    ),
+    ("累计保存，重启启动器不丢；模型重启只累加新增部分", "Saved across restarts; model restarts only add the new part"),
     ("设置", "Settings"),
     ("运行中", "Running"),
     ("已停止", "Stopped"),
@@ -233,25 +112,13 @@ static EN: &[(&str, &str)] = &[
     ("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", "Filled best params ngl={} fa={}; click \"Save & apply\""),
     ("已复制 {}", "Copied {}"),
     ("分类", "Category"),
-    (
-        "点击把脚本归到该分类（写 @kind 并移动文件）",
-        "Click to file this script under the category (writes @kind and moves the file)",
-    ),
+    ("点击把脚本归到该分类（写 @kind 并移动文件）", "Click to file this script under the category (writes @kind and moves the file)"),
     ("运行中不能改分类", "Cannot change category while running"),
     ("已把「{}」归到 {}", "Filed {} under {}"),
     ("改分类失败：{}", "Failed to change category: {}"),
-    (
-        "已保存 {} 号启动参数到 {}，下次启动生效{}",
-        "Saved launch params for No. {} to {}, applies on next start{}",
-    ),
-    (
-        "；该脚本形态不支持：{}",
-        "; not supported by this script form: {}",
-    ),
-    (
-        "这个脚本里没有可写回的 launch 行，也没有 --config 运行配置，参数存不了",
-        "This script has no launch line and no --config run config, so params cannot be saved",
-    ),
+    ("已保存 {} 号启动参数到 {}，下次启动生效{}", "Saved launch params for No. {} to {}, applies on next start{}"),
+    ("；该脚本形态不支持：{}", "; not supported by this script form: {}"),
+    ("这个脚本里没有可写回的 launch 行，也没有 --config 运行配置，参数存不了", "This script has no launch line and no --config run config, so params cannot be saved"),
     ("参数没有变化，无需保存", "No changes to save"),
     ("已导入 {}（{}）", "Imported {} ({})"),
     ("已打开 {}", "Opened {}"),
@@ -358,11 +225,7 @@ static EN: &[(&str, &str)] = &[
     ("网络", "Network"),
     ("下载代理", "Download proxy"),
     ("测试", "Test"),
-    (
-        "留空 = 直连；填 http://127.0.0.1:7890 这类地址，llama.cpp / Strata 的下载会走它",
-        "Empty = direct; fill in something like http://127.0.0.1:7890 and llama.cpp / Strata downloads go through it",
-    ),
-
+    ("留空 = 直连；填 http://127.0.0.1:7890 这类地址，llama.cpp / Strata 的下载会走它", "Empty = direct; fill in something like http://127.0.0.1:7890 and llama.cpp / Strata downloads go through it"),
     ("自动", "Auto"),
     ("实际用 {}（架构未知）", "Using {} (architecture unknown)"),
     ("实际用 {}（架构 {}）", "Using {} (architecture {})"),
@@ -431,30 +294,18 @@ static EN: &[(&str, &str)] = &[
     ("调参期间会独占显卡并反复起停引擎，别同时开别的模型；结果存成 preset 后，下次启动会自动带上", "Tuning takes over the GPU and restarts the engine repeatedly - do not run another model meanwhile; the result is saved as a preset and applied on every launch"),
     ("调参输出", "Tuner output"),
     ("（引擎：{}）", " (engine: {})"),
-    (
-        "本机没有、或想升级时，直接下到程序目录的 llamacpp\\ / strata\\，装完自动改指向。",
-        "When an engine is missing or outdated, download it into llamacpp\\ / strata\\ next to the app - the path is repointed automatically.",
-    ),
+    ("本机没有、或想升级时，直接下到程序目录的 llamacpp\\ / strata\\，装完自动改指向。", "When an engine is missing or outdated, download it into llamacpp\\ / strata\\ next to the app - the path is repointed automatically."),
     ("检查并更新", "Check & update"),
-    (
-        "拉取最新带 Windows CUDA 二进制的 pre-release，下到 llamacpp\\",
-        "Fetch the newest pre-release that ships Windows CUDA binaries into llamacpp\\",
-    ),
+    ("拉取最新带 Windows CUDA 二进制的 pre-release，下到 llamacpp\\", "Fetch the newest pre-release that ships Windows CUDA binaries into llamacpp\\"),
     ("指定目录", "Choose folder"),
     ("打开目录", "Open folder"),
     ("下载并装到程序目录", "Download into app folder"),
-    (
-        "下官方 setup.exe 并静默安装到 strata\\，校验 sha256",
-        "Download the official setup.exe and install it silently into strata\\, verifying sha256",
-    ),
+    ("下官方 setup.exe 并静默安装到 strata\\，校验 sha256", "Download the official setup.exe and install it silently into strata\\, verifying sha256"),
     ("完成：{}", "Done: {}"),
     ("失败", "Failed"),
     ("未找到", "Not found"),
     ("依赖的开源项目", "Open-source projects used"),
-    (
-        "没有这几个项目，这个启动器没有任何东西可启动；引擎与格式都归它们所有，本项目只负责起停与参数。",
-        "Without these projects this launcher would have nothing to start; the engines and formats belong to them - this app only handles start, stop and arguments.",
-    ),
+    ("没有这几个项目，这个启动器没有任何东西可启动；引擎与格式都归它们所有，本项目只负责起停与参数。", "Without these projects this launcher would have nothing to start; the engines and formats belong to them - this app only handles start, stop and arguments."),
     ("已开始下载 llama.cpp，进度见下方", "llama.cpp download started - progress below"),
     ("已开始下载 Strata 安装包，进度见下方", "Strata installer download started - progress below"),
     ("  代理：", "  Proxy: "),
@@ -462,10 +313,7 @@ static EN: &[(&str, &str)] = &[
     ("ComfyUI 工作目录", "ComfyUI working directory"),
     ("DFlash2", "DFlash2"),
     ("GPU 层数 ngl", "GPU layers (ngl)"),
-    (
-        "GitHub → Settings → Developer settings → Personal access tokens → Generate new token，只需 public_repo 即可",
-        "GitHub -> Settings -> Developer settings -> Personal access tokens -> Generate new token (only public_repo needed)",
-    ),
+    ("GitHub → Settings → Developer settings → Personal access tokens → Generate new token，只需 public_repo 即可", "GitHub -> Settings -> Developer settings -> Personal access tokens -> Generate new token (only public_repo needed)"),
     ("FlashAttn fa", "FlashAttn (fa)"),
     ("KV 缓存 kv", "KV cache (kv)"),
     ("MTP", "MTP"),
@@ -482,10 +330,7 @@ static EN: &[(&str, &str)] = &[
     ("{} 号正在启动中，请稍候…", "No. {} is starting, please wait..."),
     ("API Key 不能包含空格、引号或特殊符号", "API Key cannot contain spaces, quotes, or special characters"),
     ("■ 一键停止", "■ Stop all"),
-    (
-        "⚠ 找不到 llama.cpp：请在「设置」页指定路径，或建好 D:\\llama\\current.txt",
-        "⚠ llama.cpp not found: set its path in Settings or create D:\\llama\\current.txt",
-    ),
+    ("⚠ 找不到 llama.cpp：请在「设置」页指定路径，或建好 D:\\llama\\current.txt", "⚠ llama.cpp not found: set its path in Settings or create D:\\llama\\current.txt"),
     ("⚠ 该目录下没找到 comfyui_version.py", "⚠ comfyui_version.py not found in this directory"),
     ("⚠ 该目录下没找到 llama-server.exe（会向下找两层）", "⚠ llama-server.exe not found (searched 2 levels deep)"),
     ("⚠ 该目录下没找到 sd-server / sd", "⚠ sd-server / sd not found in this directory"),
@@ -494,26 +339,14 @@ static EN: &[(&str, &str)] = &[
     ("先在设置里填 ComfyUI 目录，或指定出图目录", "Set ComfyUI directory or output folder in Settings first"),
     ("关闭", "Off"),
     ("加载中…", "Loading..."),
-    (
-        "取不到 API Token：该模型还没启动过（或脚本里没有 --save-preset），先启动模型再复制",
-        "API token unavailable: start the model once first (with --save-preset) then copy",
-    ),
-    (
-        "可指定各推理程序的目录，选根目录会自动识别 bin 子目录；llama.cpp 留空则跟随 D:\\llama\\current.txt 里的版本",
-        "Set engine directories (picking a root dir auto-detects bin subfolders); empty llama.cpp follows D:\\llama\\current.txt",
-    ),
+    ("取不到 API Token：该模型还没启动过（或脚本里没有 --save-preset），先启动模型再复制", "API token unavailable: start the model once first (with --save-preset) then copy"),
+    ("可指定各推理程序的目录，选根目录会自动识别 bin 子目录；llama.cpp 留空则跟随 D:\\llama\\current.txt 里的版本", "Set engine directories (picking a root dir auto-detects bin subfolders); empty llama.cpp follows D:\\llama\\current.txt"),
     ("名字不能为空", "Name cannot be empty"),
     ("含 llama-server 的目录", "Directory containing llama-server"),
     ("含 sd-server 的目录", "Directory containing sd-server"),
     ("启动参数（保存后写回脚本，下次启动生效）", "Launch params (saved back to script, applies on next start)"),
-    (
-        "启动参数（保存后写回 Strata 运行配置，下次启动生效）",
-        "Launch params (saved back to the Strata run config, applies on next start)",
-    ),
-    (
-        "导入脚本的看图开关在 Strata 运行配置里，本页不改",
-        "Picture reader of an imported script lives in the Strata run config; not changed here",
-    ),
+    ("启动参数（保存后写回 Strata 运行配置，下次启动生效）", "Launch params (saved back to the Strata run config, applies on next start)"),
+    ("导入脚本的看图开关在 Strata 运行配置里，本页不改", "Picture reader of an imported script lives in the Strata run config; not changed here"),
     ("启动后立刻退出（退出码 {}），脚本没跑起来", "Exited immediately after launch (exit code {})"),
     ("启动时自动清理超过该天数的日志；0 表示不清理", "Auto-delete logs older than this on startup; 0 = keep forever"),
     ("固定 key：填了就用它启动，留空则随机", "Fixed key: used when set; empty = random"),
@@ -523,10 +356,7 @@ static EN: &[(&str, &str)] = &[
     ("基准测试异常中断", "Benchmark aborted unexpectedly"),
     ("备注已保存", "Note saved"),
     ("复制 API Token", "Copy API Token"),
-    (
-        "如 --jinja --temp 0.7 --no-mmap\n可以换行写，也可以一次填很多个",
-        "e.g. --jinja --temp 0.7 --no-mmap\nMulti-line allowed; you can add multiple flags",
-    ),
+    ("如 --jinja --temp 0.7 --no-mmap\n可以换行写，也可以一次填很多个", "e.g. --jinja --temp 0.7 --no-mmap\nMulti-line allowed; you can add multiple flags"),
     ("如 1", "e.g. 1"),
     ("如 12", "e.g. 12"),
     ("如 2048", "e.g. 2048"),
@@ -536,19 +366,13 @@ static EN: &[(&str, &str)] = &[
     ("已保存 {} 号启动参数，下次启动生效", "Saved launch params for No. {}, applies on next start"),
     ("已停止 {} 个运行中的模型", "Stopped {} running model(s)"),
     ("已关闭局域网共享：服务只监听 127.0.0.1", "LAN sharing off: services listen on 127.0.0.1 only"),
-    (
-        "已关闭纯净模式：ComfyUI 会加载全部插件，装过网页接管类插件的话首页会被它接管",
-        "Clean mode off: ComfyUI loads all plugins (including UI-takeover plugins)",
-    ),
+    ("已关闭纯净模式：ComfyUI 会加载全部插件，装过网页接管类插件的话首页会被它接管", "Clean mode off: ComfyUI loads all plugins (including UI-takeover plugins)"),
     ("已发出启动 {} 号{}（加载中，起来后列表会变绿）{}", "Launching No. {}{} (loading; turns green when ready){}"),
     ("已发出启动 {} 号（停掉 {}，加载中）{}", "Launching No. {} (stopped {}, loading){}"),
     ("已复制 API Token：{}", "Copied API Token: {}"),
     ("已复制模型名", "Copied model name"),
     ("已开启局域网共享：启动后局域网设备可用下面的地址访问", "LAN sharing on: devices on your LAN can use the addresses below"),
-    (
-        "已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）",
-        "Clean mode on: ComfyUI uses its stock UI (other custom nodes still load)",
-    ),
+    ("已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）", "Clean mode on: ComfyUI uses its stock UI (other custom nodes still load)"),
     ("已有调优任务在运行，请稍候", "An auto-tune task is already running, please wait"),
     ("已清空 ComfyUI 参数", "Cleared ComfyUI parameters"),
     ("已清空 {} 个日志文件", "Cleared {} log file(s)"),
@@ -560,21 +384,12 @@ static EN: &[(&str, &str)] = &[
     ("开", "On"),
     ("开启", "On"),
     ("开（已改）", "On (edited)"),
-    (
-        "引擎搬家后，脚本里写死的旧路径会在这里列出来，可以一键改成设置里的新路径",
-        "Broken hardcoded engine paths in your scripts will appear here for one-click repair",
-    ),
+    ("引擎搬家后，脚本里写死的旧路径会在这里列出来，可以一键改成设置里的新路径", "Broken hardcoded engine paths in your scripts will appear here for one-click repair"),
     ("引擎默认", "Engine default"),
     ("批大小 batch", "Batch size"),
     ("改名失败：名字为空或重名", "Rename failed: empty or duplicate name"),
-    (
-        "整段原样追加到 llama-server 命令行最后；换行当空格处理，后面的参数覆盖前面的",
-        "Appended verbatim to llama-server args; newlines become spaces and later flags override earlier ones",
-    ),
-    (
-        "新引擎装进 components/engine 或 components/shapes/<架构>/engine 后，点 ↻ 即可识别",
-        "After installing engines under components/engine or components/shapes/<arch>/engine, click ↻ to refresh",
-    ),
+    ("整段原样追加到 llama-server 命令行最后；换行当空格处理，后面的参数覆盖前面的", "Appended verbatim to llama-server args; newlines become spaces and later flags override earlier ones"),
+    ("新引擎装进 components/engine 或 components/shapes/<架构>/engine 后，点 ↻ 即可识别", "After installing engines under components/engine or components/shapes/<arch>/engine, click ↻ to refresh"),
     ("无", "none"),
     ("日志保留（天）", "Log retention (days)"),
     ("未找到 mmproj 文件", "No mmproj file found"),
@@ -599,10 +414,7 @@ static EN: &[(&str, &str)] = &[
     ("留空 = strata 自动生成", "Empty = auto-generated by Strata"),
     ("留空=原值", "Empty = original"),
     ("端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉", "An engine is running on port {}; stop it first since tuning needs exclusive GPU access"),
-    (
-        "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
-        "Port {} is already in use{}; stop the occupying process or change the port in Detail",
-    ),
+    ("端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口", "Port {} is already in use{}; stop the occupying process or change the port in Detail"),
     ("线程 threads", "Threads"),
     ("线程数 threads", "Threads"),
     ("自动（MTP/DFlash2）", "Auto (MTP/DFlash2)"),
@@ -630,10 +442,7 @@ static EN: &[(&str, &str)] = &[
     ("直连失败：{}", "Direct connection failed: {}"),
     ("端口号必须是 1~65535 的整数", "Port must be an integer between 1 and 65535"),
     ("该脚本已在脚本目录中，无需重复导入", "This script is already in the scripts folder"),
-    (
-        "非 Windows 平台无需此操作，请自行检查 ufw/firewalld 规则",
-        "Not needed on non-Windows platforms; configure ufw/firewalld manually if required",
-    ),
+    ("非 Windows 平台无需此操作，请自行检查 ufw/firewalld 规则", "Not needed on non-Windows platforms; configure ufw/firewalld manually if required"),
     ("--cache-none（最省内存）", "--cache-none (lowest RAM)"),
     ("--cpu 纯 CPU", "--cpu (CPU only)"),
     ("--fp16-vae（省显存）", "--fp16-vae (save VRAM)"),
@@ -643,34 +452,16 @@ static EN: &[(&str, &str)] = &[
     ("--lowvram 省显存", "--lowvram (save VRAM)"),
     ("--novram 几乎全放内存", "--novram (offload almost all to RAM)"),
     ("--use-sage-attention（快）", "--use-sage-attention (fast)"),
-    (
-        "ComfyUI 自己的启动优化参数（切到 --help 里实际存在的那些）。留「默认」= 不加参数；保存后下次启动生效，原脚本不会被改动。",
-        "ComfyUI launch flags (matching --help). Leave Default to omit; saved settings apply on next start without modifying the original script.",
-    ),
-    (
-        "Strata 引擎路径未知，请到设置页点「检测最新版」",
-        "Strata binary path unknown; open Settings and click Check latest",
-    ),
-    (
-        "原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend",
-        "Appended verbatim, e.g. --fp8_e4m3fn-unet --enable-triton-backend",
-    ),
-    (
-        "已用 Strata 启动 {}（端口 {}{}，PID {}），接口 {}；Strata 加载要两三分钟",
-        "Started {} via Strata (port {}{}, PID {}), API {}; Strata loading takes 2-3 minutes",
-    ),
+    ("ComfyUI 自己的启动优化参数（切到 --help 里实际存在的那些）。留「默认」= 不加参数；保存后下次启动生效，原脚本不会被改动。", "ComfyUI launch flags (matching --help). Leave Default to omit; saved settings apply on next start without modifying the original script."),
+    ("Strata 引擎路径未知，请到设置页点「检测最新版」", "Strata binary path unknown; open Settings and click Check latest"),
+    ("原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend", "Appended verbatim, e.g. --fp8_e4m3fn-unet --enable-triton-backend"),
+    ("已用 Strata 启动 {}（端口 {}{}，PID {}），接口 {}；Strata 加载要两三分钟", "Started {} via Strata (port {}{}, PID {}), API {}; Strata loading takes 2-3 minutes"),
     ("找不到 Strata 可执行文件：{}", "Strata executable not found: {}"),
     ("空=默认，例如 1.5", "Empty = default, e.g. 1.5"),
     ("编号 01-99 都占满了", "All script numbers 01-99 are taken"),
-    (
-        "自动下载引擎目前仅支持 Windows，请手动指定目录",
-        "Automatic engine download is currently Windows-only; please select the directory manually",
-    ),
+    ("自动下载引擎目前仅支持 Windows，请手动指定目录", "Automatic engine download is currently Windows-only; please select the directory manually"),
     ("还没设置出图目录", "Output directory is not set yet"),
-    (
-        "选一个工作流生成独立条目：启动它就是启动 ComfyUI，并在浏览器里直接打开这个工作流。",
-        "Pick a workflow to create a dedicated launcher entry that starts ComfyUI and opens that workflow in the browser.",
-    ),
+    ("选一个工作流生成独立条目：启动它就是启动 ComfyUI，并在浏览器里直接打开这个工作流。", "Pick a workflow to create a dedicated launcher entry that starts ComfyUI and opens that workflow in the browser."),
     ("默认", "Default"),
     ("默认（自动）", "Default (auto)"),
     ("（先在设置里填 ComfyUI 目录）", "(Set ComfyUI directory in Settings first)"),
@@ -681,47 +472,26 @@ static EN: &[(&str, &str)] = &[
     ("--fast-kernels（R9700 快速核）", "--fast-kernels (R9700 fast kernels)"),
     ("--tune-allow-small（调参含微变项）", "--tune-allow-small (allow minor wording changes)"),
     ("Inkling 草稿 (--draft)", "Inkling drafter (--draft)"),
-    (
-        "Inkling-2-Mini 在 Radeon AI PRO R9700 上启用整套快速核（解码提速 23%~55%，回答措辞略有差异）",
-        "Enable the full fast kernel set for Inkling-2-Mini on Radeon AI PRO R9700 (+23%-55% decode speed; wording may differ slightly)",
-    ),
+    ("Inkling-2-Mini 在 Radeon AI PRO R9700 上启用整套快速核（解码提速 23%~55%，回答措辞略有差异）", "Enable the full fast kernel set for Inkling-2-Mini on Radeon AI PRO R9700 (+23%-55% decode speed; wording may differ slightly)"),
     ("KV 卸载 (--set kv-offload)", "KV offload (--set kv-offload)"),
     ("KV 预分配 (STRATA_INK_KV_PREALLOC)", "Prealloc KV (STRATA_INK_KV_PREALLOC)"),
     ("MTP 层 (--mtp)", "MTP layer (--mtp)"),
-    (
-        "NVIDIA 单槽启动时一次性映射全部上下文 KV 显存，避免推理途中虚拟内存动态扩容",
-        "Map the full context KV cache in VRAM at startup on single-slot NVIDIA runs instead of growing dynamically",
-    ),
-    (
-        "Qwen 在 NVIDIA/AMD 上同提示词每次给出完全一致的回答（略降速约 2%~3%）",
-        "Produce identical answers for the same prompt on every run for Qwen on NVIDIA/AMD (~2%-3% slower)",
-    ),
-    (
-        "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持 v0.2.25 全部启动参数与加速开关。",
-        "Strata manages VRAM and expert routing automatically (no ngl/fa/batch); supports all v0.2.25 launch options and switches.",
-    ),
-    (
-        "上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认",
-        "Context 8K-512K; parallel up to 64 (Inkling-2-Mini); clear any option to restore engine default",
-    ),
+    ("NVIDIA 单槽启动时一次性映射全部上下文 KV 显存，避免推理途中虚拟内存动态扩容", "Map the full context KV cache in VRAM at startup on single-slot NVIDIA runs instead of growing dynamically"),
+    ("Qwen 在 NVIDIA/AMD 上同提示词每次给出完全一致的回答（略降速约 2%~3%）", "Produce identical answers for the same prompt on every run for Qwen on NVIDIA/AMD (~2%-3% slower)"),
+    ("Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持 v0.2.25 全部启动参数与加速开关。", "Strata manages VRAM and expert routing automatically (no ngl/fa/batch); supports all v0.2.25 launch options and switches."),
+    ("上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认", "Context 8K-512K; parallel up to 64 (Inkling-2-Mini); clear any option to restore engine default"),
     ("专家剪枝加速", "Expert-skip turbo"),
     ("关闭（省显存）", "Off (save VRAM)"),
     ("关闭（精确）", "Off (exact)"),
     ("关闭（纯显存）", "Off (VRAM only)"),
     ("cjk（中日韩+英文）", "cjk (CJK + English)"),
     ("en（英文/代码）", "en (English / code)"),
-    (
-        "启用启动调参时允许尝试可能轻微改变措辞的加速参数",
-        "Allow the tuner to try speed settings that may slightly change output wording",
-    ),
+    ("启用启动调参时允许尝试可能轻微改变措辞的加速参数", "Allow the tuner to try speed settings that may slightly change output wording"),
     ("多卡切分 (--split-engine)", "Multi-GPU split (--split-engine)"),
     ("强制开启", "Force on"),
     ("新引擎加速与实验开关 (v0.2.23–v0.2.25)", "Engine speed & new switches (v0.2.23-v0.2.25)"),
     ("未指定 --model（仅可改启动参数）", "No --model flag (launch params only)"),
-    (
-        "留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8）；fp16 精度最高但 KV 占一倍",
-        "Empty = engine default (Qwen: int8, Inkling NVIDIA: fp8); fp16 has highest precision at 2x KV size",
-    ),
+    ("留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8）；fp16 精度最高但 KV 占一倍", "Empty = engine default (Qwen: int8, Inkling NVIDIA: fp8); fp16 has highest precision at 2x KV size"),
     ("草稿与多卡 / KV 策略", "Drafting, multi-GPU & KV policies"),
     ("草稿词表 (--draft-vocab)", "Draft vocab (--draft-vocab)"),
     ("预测草稿 (--drafting)", "Speculative draft (--drafting)"),
@@ -769,10 +539,7 @@ static EN: &[(&str, &str)] = &[
     ("查看详情", "View detail"),
     ("模型未运行，暂无实时用量", "Model is not running - no live usage yet"),
     ("启动时自动检查新版本", "Auto-check for updates on startup"),
-    (
-        "后台静默查询 GitHub Releases，有新版会在顶部栏提示",
-        "Checks GitHub Releases silently in the background and shows a top-bar badge when a newer version is available",
-    ),
+    ("后台静默查询 GitHub Releases，有新版会在顶部栏提示", "Checks GitHub Releases silently in the background and shows a top-bar badge when a newer version is available"),
     ("检查更新", "Check for updates"),
     ("正在下载更新…", "Downloading update…"),
     ("重启安装更新（v{}）", "Restart to install update (v{})"),
@@ -793,10 +560,7 @@ static EN: &[(&str, &str)] = &[
     ("点击前往 GitHub Releases 下载新版本", "Open GitHub Releases to download the new version"),
     ("当前已是最新版本", "Already up to date"),
     ("检查更新失败，请稍后重试或配置代理", "Update check failed; retry later or configure a proxy"),
-    (
-        "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持新版 Strata 全部启动参数与加速开关。",
-        "Strata manages VRAM and expert routing automatically (no ngl/fa/batch); supports all latest Strata launch options and switches.",
-    ),
+    ("Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持新版 Strata 全部启动参数与加速开关。", "Strata manages VRAM and expert routing automatically (no ngl/fa/batch); supports all latest Strata launch options and switches."),
     ("新引擎加速与实验开关", "Engine speed & experimental switches"),
     ("GPU 设备 (--gpu)", "GPU devices (--gpu)"),
     ("如 0 或 0,1", "e.g. 0 or 0,1"),
@@ -822,4 +586,15 @@ static EN: &[(&str, &str)] = &[
     ("如 256", "e.g. 256"),
     ("切换系统提示词时按最小块复用 KV", "Minimum chunk size to reuse KV cache via shifting"),
     ("上下文滚动 (--context-shift)", "Context shift (--context-shift)"),
+    ("macOS 请在「系统设置 → 网络 → 防火墙」中放行应用", "On macOS, allow the app in System Settings -> Network -> Firewall"),
+    ("统一内存", "Unified RAM"),
+    ("显卡", "GPU"),
+    ("驱动可用，但读不出支持的 CUDA 版本", "Driver available, but supported CUDA version could not be read"),
+    ("；未装 nvcc（跑预编译 llama.cpp 不需要，自己编译才要）", "; nvcc not installed (not needed for prebuilt llama.cpp)"),
+    ("没检测到 NVIDIA 驱动（nvidia-smi 不可用）", "No NVIDIA driver detected (nvidia-smi unavailable)"),
+    ("找到 C:\\Program Files\\AMD\\ROCm（hipconfig 不在 PATH，重开终端试试）", "Found C:\\Program Files\\AMD\\ROCm (hipconfig not in PATH; reopen terminal)"),
+    ("未检测到（N 卡走 CUDA，正常）", "Not detected (NVIDIA uses CUDA, normal)"),
+    ("未检测到，也没有 NVIDIA 显卡", "Not detected, and no NVIDIA GPU found"),
+    ("⚠ 该目录下没找到 llama-server（会向下找两层）", "⚠ llama-server not found in this directory (searched 2 levels deep)"),
+    ("Qwen 及其他模型", "Qwen & other models"),
 ];

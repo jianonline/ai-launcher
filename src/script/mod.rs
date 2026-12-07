@@ -1279,8 +1279,11 @@ pub fn llama_current_pointer() -> Option<String> {
             roots.push(d.to_path_buf());
         }
     }
-    roots.push(std::path::PathBuf::from(r"D:\llama"));
-    roots.push(std::path::PathBuf::from(r"C:\llama"));
+    #[cfg(target_os = "windows")]
+    {
+        roots.push(std::path::PathBuf::from(r"D:\llama"));
+        roots.push(std::path::PathBuf::from(r"C:\llama"));
+    }
     for root in roots {
         let ptr = root.join("current.txt");
         let Ok(text) = std::fs::read_to_string(&ptr) else {
@@ -1294,6 +1297,17 @@ pub fn llama_current_pointer() -> Option<String> {
         if dir.exists() {
             found = Some(dir.display().to_string());
             break;
+        }
+    }
+    // macOS / Linux：若未配置路径且无 current.txt，自动探测 Homebrew / 系统 PATH 中的 llama-server
+    #[cfg(not(target_os = "windows"))]
+    if found.is_none() {
+        for cand in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+            let dir = std::path::Path::new(cand);
+            if dir.join("llama-server").is_file() {
+                found = Some(cand.to_string());
+                break;
+            }
         }
     }
     *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), found.clone()));

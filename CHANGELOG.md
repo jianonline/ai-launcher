@@ -5,6 +5,52 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.0] - 2026-12-06
+
+### 简体中文
+
+#### 新增 (Added)
+- **5 语言国际化支持 (`src/i18n/`)**：
+  - 将原先单文件 `src/i18n.rs` 重构为模块化 `src/i18n/`（`mod.rs`、`en.rs`、`zh_tw.rs`、`ja.rs`、`ko.rs`），完整覆盖全部 596 条界面文案，支持 **简体中文**、**繁體中文**、**English**、**日本語**、**한국어** 五种语言。
+  - 宿主机语言自动探测：Windows `GetUserDefaultUILanguage` 精准区分简/繁中文（`0x0404` / `0x0c04` / `0x1404`）、日语（`0x11`）与韩语（`0x12`）；macOS 支持环境变量与 `defaults read -g AppleLanguages` 回退；Linux 读取 `LC_ALL` / `LC_MESSAGES` / `LANG`。
+  - 设置页「界面」语言切换栏升级为自适应换行展示全部 5 种语言；`setup_fonts()` 与 `warm_up_fonts()` 新增日文（`cjk_jp`）与韩文（`cjk_kr`）系统字体回退链，消除多语言切换缺字方框。
+- **全量 macOS 支持（Apple Silicon Metal & Intel）**：
+  - 原生文件/文件夹选择器：通过 `osascript` 实现 macOS 原生 Finder 对话框（主动省略 `of type` 过滤，避免未注册 UTI 的 `.gguf` / `.strata` 文件灰显无法选择）。
+  - 系统监控与环境检测：新增 macOS 统一内存探测（`vm_stat` + `sysctl hw.memsize`）、物理核心数（`sysctl hw.physicalcpu`）、Metal GPU 探测（`system_profiler SPDisplaysDataType`）、深色模式跟随（`defaults read -g AppleInterfaceStyle`）、局域网 IP 探测（`ifconfig`）与进程枚举（`ps -axo pid=,ucomm=,args=`）。
+  - 引擎发现与自动调优：macOS 自动识别 Homebrew（`/opt/homebrew/bin`、`/usr/local/bin`）及 `~/Library/Application Support/Strata` 下的 `llama-server` / `strata`；自动调优按统一内存 75% 作为 Metal 显存预算，并按真实物理核心数设置 `threads`。
+  - 自动更新与 CI/Release：内置自动更新支持匹配 `ai-launcher-macos-arm64` 与 `ai-launcher-macos-x64` 产物；`.github/workflows/build.yml` 新增 `build-macos-arm64` 与 `build-macos-x64` 构建、测试、Clippy 与自动发布任务。
+- **完善中英文文档 (`README.md` / `README.zh-CN.md`)**：同步更新 3 平台支持、5 语言 UI、macOS 安装与编译指南、内置自动更新、全局拖拽导入及新版 `llama.cpp` / `Strata` 参数说明。
+
+#### 修复 (Fixed)
+- **修复 `open_firewall` 多语言下错误误判**：改为返回结构化 `(bool, String)` 元组，替代对 `"失败"` / `"failed"` 子串的脆弱匹配，并补充 macOS 防火墙设置指引。
+- **修复多处平台与文案硬编码**：本地化 `env_report()` 全部标签和设置页 Strata 主引擎族名称；按操作系统区分缺失 `llama-server`（Linux/macOS）与 `llama-server.exe`（Windows）提示；将 Linux sysfs 探测与 `kdialog_available()` 严格限定在非 Windows / 非 macOS 平台，避免 macOS 编出死代码或无效探测。
+
+#### 测试 (Testing)
+- 新增 `i18n::tests::all_translation_tables_are_consistent`、`i18n::tests::lang_codes_and_locale_detection`、`system::tests::test_macos_parsers` 单元测试，并扩展 `test_pick_platform_asset` 覆盖 macOS ARM64 / x64 资产匹配。
+
+### English
+
+#### Added
+- **5-language i18n support (`src/i18n/`)**:
+  - Modularized `src/i18n.rs` into `src/i18n/` (`mod.rs`, `en.rs`, `zh_tw.rs`, `ja.rs`, `ko.rs`) covering all 596 UI strings across **Simplified Chinese**, **Traditional Chinese**, **English**, **Japanese**, and **Korean**.
+  - Host locale auto-detection: Windows `GetUserDefaultUILanguage` distinguishes Simplified vs. Traditional Chinese (`0x0404` / `0x0c04` / `0x1404`), Japanese (`0x11`), and Korean (`0x12`); macOS reads env vars with `defaults read -g AppleLanguages` fallback; Linux reads `LC_ALL` / `LC_MESSAGES` / `LANG`.
+  - Updated the Settings language switcher to wrap all 5 languages cleanly and added Japanese (`cjk_jp`) and Korean (`cjk_kr`) fallback font chains in `setup_fonts()` / `warm_up_fonts()`.
+- **Full macOS support (Apple Silicon Metal & Intel)**:
+  - Native Finder file/folder dialogs via `osascript` (omitting `of type` so unregistered `.gguf` / `.strata` UTIs are never greyed out).
+  - System status & environment diagnostics: Unified Memory probing (`vm_stat` + `sysctl hw.memsize`), physical core count (`sysctl hw.physicalcpu`), Metal GPU report (`system_profiler SPDisplaysDataType`), dark-mode detection (`defaults read -g AppleInterfaceStyle`), LAN IP parsing (`ifconfig`), and process enumeration (`ps -axo pid=,ucomm=,args=`).
+  - Engine discovery & auto-tune: auto-detects `llama-server` and `strata` in Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`) and `~/Library/Application Support/Strata`; auto-tune uses 75% of Unified Memory as the Metal VRAM budget and exact physical core count.
+  - Self-update & CI/Release: added `ai-launcher-macos-arm64` and `ai-launcher-macos-x64` asset matching in `platform_asset_name()` and added `build-macos-arm64` / `build-macos-x64` jobs (test, clippy, release) to `.github/workflows/build.yml`.
+- **Updated bilingual documentation (`README.md` / `README.zh-CN.md`)**: Documented 3-platform support, 5-language UI, macOS setup & build steps, in-app self-update, global drag-and-drop, and modern `llama.cpp` / `Strata` parameters.
+
+#### Fixed
+- **Fixed fragile localized substring check on `open_firewall` results**: Changed `open_firewall()` to return `(bool, String)` instead of checking for `"失败"` / `"failed"`, and added macOS Firewall guidance.
+- **Fixed platform-specific & hardcoded UI strings**: Localized all `env_report()` labels and the primary Strata family label; made the missing `llama-server` warning platform-aware (`llama-server.exe` on Windows vs `llama-server` on macOS/Linux); gated Linux sysfs probes and `kdialog_available()` cleanly so macOS builds stay warning-free.
+
+#### Testing
+- Added `i18n::tests::all_translation_tables_are_consistent`, `i18n::tests::lang_codes_and_locale_detection`, and `system::tests::test_macos_parsers`, and extended `test_pick_platform_asset` for macOS ARM64 / x64 assets.
+
+---
+
 ## [v1.2.9] - 2026-12-06
 
 ### 简体中文

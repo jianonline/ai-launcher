@@ -1575,7 +1575,14 @@ pub(super) fn vram_mb() -> Option<(u64, u64)> {
         let total = it.next()?.trim().parse::<u64>().ok()?;
         Some((used, total))
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Apple Silicon / macOS 统一内存：按物理内存的 75% 作为 Metal 推荐工作集上限估算
+        let (used_mb, total_mb) = crate::system::macos_memory_mb()?;
+        let gpu_budget = (total_mb * 3 / 4).max(1);
+        Some((used_mb.min(gpu_budget), gpu_budget))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         for card in 0..8 {
             let u = format!("/sys/class/drm/card{}/device/mem_info_vram_used", card);
@@ -1614,7 +1621,22 @@ pub fn physical_cores() -> usize {
                 }
             }
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = crate::proc::hidden("sysctl");
+            cmd.args(["-n", "hw.physicalcpu"]);
+            let (_, out) = crate::system::run_cmd_timeout(
+                cmd,
+                std::time::Duration::from_secs(3),
+                false,
+            );
+            if let Ok(n) = out.trim().parse::<usize>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             if let Ok(t) = std::fs::read_to_string("/proc/cpuinfo") {
                 let n = t

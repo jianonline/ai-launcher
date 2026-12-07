@@ -25,7 +25,11 @@ impl SystemStatus {
         {
             probe_windows_gpu()
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            probe_macos_memory()
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         Self {
             vram: read_vram(),
             temp: read_temp(),
@@ -195,8 +199,121 @@ fn run_cmd_timeout_stdin(
     (ok, text)
 }
 
+// ============ macOS：统一内存探测与进程解析 ============
+/// 解析 macOS `vm_stat` 输出与总物理内存字节数，返回 `(已用 MB, 总计 MB)`。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_vm_stat(vm_stat: &str, total_bytes: u64) -> Option<(u64, u64)> {
+    if total_bytes == 0 {
+        return None;
+    }
+    let mut page_size: u64 = 16384;
+    let mut active: u64 = 0;
+    let mut wired: u64 = 0;
+    let mut compressed: u64 = 0;
+    for line in vm_stat.lines() {
+        if let Some(pos) = line.find("page size of ") {
+            let rest = &line[pos + 13..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(ps) = digits.parse::<u64>() {
+                if ps > 0 {
+                    page_size = ps;
+                }
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let pages = v
+            .trim()
+            .trim_end_matches('.')
+            .parse::<u64>()
+            .unwrap_or(0);
+        match k.trim() {
+            "Pages active" => active = pages,
+            "Pages wired down" => wired = pages,
+            "Pages occupied by compressor" => compressed = pages,
+            _ => {}
+        }
+    }
+    let used_bytes = (active + wired + compressed).saturating_mul(page_size);
+    let total_mb = total_bytes / (1024 * 1024);
+    let used_mb = (used_bytes / (1024 * 1024)).min(total_mb);
+    Some((used_mb, total_mb))
+}
+
+/// macOS 统一内存占用：返回 `(已用 MB, 总计 MB)`。
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_memory_mb() -> Option<(u64, u64)> {
+    let total_bytes = run_stdout_timeout(
+        "sysctl",
+        &["-n", "hw.memsize"],
+        std::time::Duration::from_secs(3),
+    )
+    .trim()
+    .parse::<u64>()
+    .ok()?;
+    let vm = run_stdout_timeout("vm_stat", &[], std::time::Duration::from_secs(3));
+    parse_macos_vm_stat(&vm, total_bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_memory() -> SystemStatus {
+    let vram = match macos_memory_mb() {
+        Some((used, total)) => format!("{:.1} / {:.1} GB", used as f64 / 1024.0, total as f64 / 1024.0),
+        None => "-".to_string(),
+    };
+    SystemStatus {
+        vram,
+        temp: "-".to_string(),
+        util: "-".to_string(),
+    }
+}
+
+/// 解析 macOS `ps -axo pid=,ucomm=,args=` 为统一的 `PID|Name|Args` 行协议。
+/// macOS 的 `comm=` 会输出带空格的完整路径，改用 `ucomm=` 只取短进程名避免错位。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_ps(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let line = line.trim_start();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((pid, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let pid = pid.trim();
+        if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        let (name, args) = match rest.split_once(char::is_whitespace) {
+            Some((n, a)) => (n.trim(), a.trim_start()),
+            None => (rest.trim(), ""),
+        };
+        out.push_str(pid);
+        out.push('|');
+        out.push_str(name);
+        out.push('|');
+        out.push_str(args);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+pub fn all_processes() -> String {
+    let raw = run_stdout_timeout(
+        "ps",
+        &["-axo", "pid=,ucomm=,args="],
+        std::time::Duration::from_secs(5),
+    );
+    parse_macos_ps(&raw)
+}
+
 // ============ Linux：AMD ROCm sysfs ============
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn read_vram() -> String {
     let mut sum_used = 0.0_f64;
     let mut sum_total = 0.0_f64;
@@ -232,7 +349,7 @@ fn read_vram() -> String {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn read_temp() -> String {
     let mut max_t: Option<f64> = None;
     for card in 0..8 {
@@ -256,7 +373,7 @@ fn read_temp() -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn read_gpu_util() -> String {
     let mut max_u: Option<i64> = None;
     for card in 0..8 {
@@ -272,9 +389,9 @@ fn read_gpu_util() -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn all_processes() -> String {
-    // Linux 上直接遍历 /proc/<pid>，避免每 3 秒 spawn `ps` 子进程；macOS 等无 /proc 平台回退 `ps`。
+    // Linux 上直接遍历 /proc/<pid>，避免每 3 秒 spawn `ps` 子进程；无 /proc 时回退 `ps`。
     if let Ok(rd) = std::fs::read_dir("/proc") {
         let mut out = String::new();
         for entry in rd.flatten() {
@@ -1121,12 +1238,33 @@ fn find_strata_bin_uncached(hint: Option<&str>) -> Option<String> {
         }
     }
 
-    // 2. ~/.local/bin（Linux 常见安装位置）
+    // 2. ~/.local/bin（Linux / macOS 常见安装位置）及 macOS Homebrew / Application Support
     if let Some(home) = std::env::var_os("HOME") {
         for n in names {
             let path = PathBuf::from(&home).join(".local").join("bin").join(n);
             if path.is_file() {
                 return Some(path.display().to_string());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let app_sup = PathBuf::from(&home)
+                .join("Library")
+                .join("Application Support")
+                .join("Strata");
+            if let Some(p) = look_in_dir(&app_sup, names) {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            for n in names {
+                let path = Path::new(dir).join(n);
+                if path.is_file() {
+                    return Some(path.display().to_string());
+                }
             }
         }
     }
@@ -1932,6 +2070,10 @@ pub fn platform_asset_name() -> Option<&'static str> {
         Some("ai-launcher.exe")
     } else if cfg!(target_os = "linux") {
         Some("ai-launcher")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("ai-launcher-macos-arm64")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("ai-launcher-macos-x64")
     } else {
         None
     }
@@ -2133,7 +2275,9 @@ mod tests {
     fn test_pick_platform_asset() {
         let json = r#"{"tag_name":"v1.2.3","html_url":"https://x","assets":[
             {"name":"ai-launcher","browser_download_url":"https://x/ai-launcher","size":13404760,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-            {"name":"ai-launcher.exe","browser_download_url":"https://x/ai-launcher.exe","size":8020480,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+            {"name":"ai-launcher.exe","browser_download_url":"https://x/ai-launcher.exe","size":8020480,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+            {"name":"ai-launcher-macos-arm64","browser_download_url":"https://x/ai-launcher-macos-arm64","size":9123456,"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+            {"name":"ai-launcher-macos-x64","browser_download_url":"https://x/ai-launcher-macos-x64","size":9234567,"digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
         ]}"#;
         let root = serde_json::from_str(json).unwrap();
         let (name, url, size, digest) = pick_platform_asset(&root);
@@ -2146,6 +2290,26 @@ mod tests {
             assert_eq!(name, None);
             assert_eq!(url, None);
         }
+    }
+
+    #[test]
+    fn test_macos_parsers() {
+        let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages active: 200000.\nPages wired down: 100000.\nPages occupied by compressor: 50000.\n";
+        let (used, total) = parse_macos_vm_stat(vm, 16 * 1024 * 1024 * 1024).unwrap();
+        assert_eq!(total, 16384);
+        assert!(used > 5000 && used < 6000);
+
+        let ps = "  123 llama-server /opt/homebrew/bin/llama-server --port 8092 -m /tmp/a b.gguf\n  456 python3 python3 -m serve.server\n";
+        let parsed = parse_macos_ps(ps);
+        assert!(parsed.contains("123|llama-server|/opt/homebrew/bin/llama-server --port 8092 -m /tmp/a b.gguf\n"));
+        assert!(parsed.contains("456|python3|python3 -m serve.server\n"));
+
+        let ifc = "lo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863\n\tinet 192.168.1.68 netmask 0xffffff00\n\tinet 169.254.10.2 netmask 0xffff0000\n";
+        assert_eq!(parse_ifconfig_ipv4(ifc), vec!["192.168.1.68".to_string()]);
+    }
+
+    #[test]
+    fn test_pick_platform_asset_empty_only() {
         // 无匹配资产时返回 None，不 panic
         let empty = serde_json::from_str(r#"{"assets":[{"name":"other.bin"}]}"#).unwrap();
         let (name, url, size, digest) = pick_platform_asset(&empty);
@@ -2331,22 +2495,19 @@ fn pick_version_line(text: &str) -> Option<String> {
     first
 }
 
-/// 本机局域网 IPv4 地址（去掉回环和 169.254 自动地址）。
-pub fn lan_ips() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    let raw = run_stdout(
-        &crate::proc::sys_tool("powershell"),
-        &[
-            "-NoProfile",
-            "-Command",
-            "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { $_.IPAddress }",
-        ],
-    );
-    #[cfg(not(target_os = "windows"))]
-    let raw = run_stdout("hostname", &["-I"]);
-    let mut out: Vec<String> = Vec::new();
-    for s in raw.split_whitespace() {
-        if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+/// 解析 macOS `ifconfig` 输出中的非回环、非 169.254 IPv4 地址。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_ifconfig_ipv4(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix("inet ") else {
+            continue;
+        };
+        let Some(tok) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if let Ok(ip) = tok.parse::<std::net::Ipv4Addr>() {
             let oct = ip.octets();
             if oct[0] == 127 || (oct[0] == 169 && oct[1] == 254) {
                 continue;
@@ -2360,8 +2521,45 @@ pub fn lan_ips() -> Vec<String> {
     out
 }
 
-/// 让 Windows 防火墙放行一段端口（局域网共享用）。返回给用户看的提示。
-pub fn open_firewall(port_range: &str) -> String {
+/// 本机局域网 IPv4 地址（去掉回环和 169.254 自动地址）。
+pub fn lan_ips() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let raw = run_stdout("ifconfig", &[]);
+        parse_ifconfig_ipv4(&raw)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(target_os = "windows")]
+        let raw = run_stdout(
+            &crate::proc::sys_tool("powershell"),
+            &[
+                "-NoProfile",
+                "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { $_.IPAddress }",
+            ],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let raw = run_stdout("hostname", &["-I"]);
+        let mut out: Vec<String> = Vec::new();
+        for s in raw.split_whitespace() {
+            if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+                let oct = ip.octets();
+                if oct[0] == 127 || (oct[0] == 169 && oct[1] == 254) {
+                    continue;
+                }
+                let ip_s = ip.to_string();
+                if !out.contains(&ip_s) {
+                    out.push(ip_s);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 让 Windows 防火墙放行一段端口（局域网共享用）。返回 `(是否成功, 提示文案)`。
+pub fn open_firewall(port_range: &str) -> (bool, String) {
     #[cfg(target_os = "windows")]
     {
         // 先删同名旧规则，避免反复点击堆积多条重复的 ai-launcher-lan 规则
@@ -2382,21 +2580,21 @@ pub fn open_firewall(port_range: &str) -> String {
         // 直接以退出码判定成败，避免中文 Windows GBK 编码「确定」按 UTF-8 解码成乱码导致恒报失败
         let (ok, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(15), true);
         if ok {
-            crate::tf!("已放行 TCP {}（规则名 ai-launcher-lan）", port_range)
+            (true, crate::tf!("已放行 TCP {}（规则名 ai-launcher-lan）", port_range))
         } else {
-            crate::tf!("放行防火墙失败（可能需要在管理员权限下运行）：{}", out.trim())
+            (false, crate::tf!("放行防火墙失败（可能需要在管理员权限下运行）：{}", out.trim()))
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = port_range;
-        i18n_non_win_fw()
+        (true, crate::i18n::t("macOS 请在「系统设置 → 网络 → 防火墙」中放行应用").to_string())
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn i18n_non_win_fw() -> String {
-    crate::i18n::t("非 Windows 平台无需此操作，请自行检查 ufw/firewalld 规则").to_string()
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = port_range;
+        (true, crate::i18n::t("非 Windows 平台无需此操作，请自行检查 ufw/firewalld 规则").to_string())
+    }
 }
 
 /// 一条环境检测结果：标签 / 值 / 是否正常（None = 纯信息，不判好坏）。
@@ -2408,98 +2606,154 @@ pub struct EnvItem {
 }
 
 impl EnvItem {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn info(label: &str, value: impl Into<String>) -> Self {
         EnvItem { label: label.to_string(), value: value.into(), ok: None }
     }
     fn good(label: &str, value: impl Into<String>) -> Self {
         EnvItem { label: label.to_string(), value: value.into(), ok: Some(true) }
     }
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     fn warn(label: &str, value: impl Into<String>) -> Self {
         EnvItem { label: label.to_string(), value: value.into(), ok: Some(false) }
     }
 }
 
-/// 只体检「跑大模型必需的硬件环境」：显卡 / CUDA / HIP(ROCm)。
+/// 只体检「跑大模型必需的硬件环境」：显卡 / CUDA / HIP(ROCm) / macOS Metal。
 /// 会起子进程，必须在后台线程调用。
 pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
     let mut items: Vec<EnvItem> = Vec::new();
 
-    // ── 显卡 ───────────────────────────────────────────────────
-    let gpu = run_stdout(
-        "nvidia-smi",
-        &[
-            "--query-gpu=name,memory.total,driver_version",
-            "--format=csv,noheader,nounits",
-        ],
-    );
-    let gpu = gpu.trim();
-    let has_nv = !gpu.is_empty();
-    if has_nv {
-        let count = gpu.lines().count();
-        let first = gpu.lines().next().unwrap_or("");
-        let parts: Vec<&str> = first.split(',').map(|x| x.trim()).collect();
-        if parts.len() >= 3 {
-            let mb: f64 = parts[1].parse().unwrap_or(0.0);
-            let vram_gb = format!("{:.1}", mb / 1024.0);
-            let mut v = crate::tf!("{} / {} GB 显存 / 驱动 {}", parts[0], vram_gb, parts[2]);
-            if count > 1 {
-                v.push_str(&crate::tf!("（共 {} 张）", count));
+    #[cfg(target_os = "macos")]
+    {
+        let cpu = run_stdout_timeout(
+            "sysctl",
+            &["-n", "machdep.cpu.brand_string"],
+            std::time::Duration::from_secs(3),
+        );
+        let cpu = cpu.trim();
+        let cores = crate::script::physical_cores();
+        if !cpu.is_empty() {
+            items.push(EnvItem::good("CPU", format!("{} ({} cores)", cpu, cores)));
+        }
+        if let Some((used_mb, total_mb)) = macos_memory_mb() {
+            items.push(EnvItem::good(
+                crate::i18n::t("统一内存"),
+                format!("{:.1} / {:.1} GB", used_mb as f64 / 1024.0, total_mb as f64 / 1024.0),
+            ));
+        }
+        let sp = run_stdout_timeout(
+            "system_profiler",
+            &["SPDisplaysDataType"],
+            std::time::Duration::from_secs(6),
+        );
+        let mut chip = String::new();
+        let mut metal = String::new();
+        for line in sp.lines() {
+            let t = line.trim();
+            if chip.is_empty() {
+                if let Some(v) = t.strip_prefix("Chipset Model:") {
+                    chip = v.trim().to_string();
+                }
             }
-            items.push(EnvItem::good("显卡", v));
-        } else {
-            items.push(EnvItem::good("显卡", first));
+            if metal.is_empty() {
+                if let Some(v) = t.strip_prefix("Metal Support:").or_else(|| t.strip_prefix("Metal:")) {
+                    metal = v.trim().to_string();
+                }
+            }
         }
-    }
-
-    // ── CUDA ───────────────────────────────────────────────────
-    if has_nv {
-        // nvidia-smi 头部那行写着驱动支持的最高 CUDA 版本
-        let head = run_stdout("nvidia-smi", &[]);
-        // 新驱动（621.x 起）把表头改叫 "CUDA UMD Version:"，老驱动是 "CUDA Version:"，两种都认
-        let cuda = head
-            .split("CUDA UMD Version:")
-            .nth(1)
-            .or_else(|| head.split("CUDA Version:").nth(1))
-            .map(|r| r.split('|').next().unwrap_or("").trim().to_string())
-            .unwrap_or_default();
-        // nvcc 只有装了 CUDA Toolkit 才有；llama.cpp 用官方预编译版不需要它
-        let nvcc = run_stdout("nvcc", &["--version"]);
-        let nvcc_ver = nvcc
-            .lines()
-            .find(|l| l.to_lowercase().contains("release"))
-            .and_then(|l| l.split("release").nth(1))
-            .map(|r| r.split(',').next().unwrap_or("").trim().to_string())
-            .unwrap_or_default();
-        let mut val = if cuda.is_empty() {
-            "驱动可用，但读不出支持的 CUDA 版本".to_string()
+        if !chip.is_empty() {
+            let desc = if metal.is_empty() {
+                chip
+            } else {
+                format!("{} / {}", chip, metal)
+            };
+            items.push(EnvItem::good("GPU / Metal", desc));
         } else {
-            crate::tf!("驱动支持 CUDA {}", cuda)
-        };
-        if nvcc_ver.is_empty() {
-            val.push_str("；未装 nvcc（跑预编译 llama.cpp 不需要，自己编译才要）");
-        } else {
-            val.push_str(&format!("；nvcc {}", nvcc_ver));
+            items.push(EnvItem::info("GPU / Metal", crate::i18n::t("未检测到")));
         }
-        items.push(EnvItem::good("CUDA", val));
-    } else {
-        items.push(EnvItem::warn("CUDA", "没检测到 NVIDIA 驱动（nvidia-smi 不可用）"));
+        return items;
     }
 
-    // ── HIP / ROCm（A 卡）───────────────────────────────────────
-    if let Some(hip_ver) = detect_amd_hip_version() {
-        items.push(EnvItem::good("HIP / ROCm", hip_ver));
-    } else if cfg!(windows) && std::path::Path::new("C:/Program Files/AMD/ROCm").is_dir() {
-        items.push(EnvItem::info(
-            "HIP / ROCm",
-            "找到 C:\\Program Files\\AMD\\ROCm（hipconfig 不在 PATH，重开终端试试）",
-        ));
-    } else if has_nv {
-        items.push(EnvItem::info("HIP / ROCm", "未检测到（N 卡走 CUDA，正常）"));
-    } else {
-        items.push(EnvItem::warn("HIP / ROCm", "未检测到，也没有 NVIDIA 显卡"));
-    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // ── 显卡 ───────────────────────────────────────────────────
+        let gpu = run_stdout(
+            "nvidia-smi",
+            &[
+                "--query-gpu=name,memory.total,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+        );
+        let gpu = gpu.trim();
+        let has_nv = !gpu.is_empty();
+        if has_nv {
+            let count = gpu.lines().count();
+            let first = gpu.lines().next().unwrap_or("");
+            let parts: Vec<&str> = first.split(',').map(|x| x.trim()).collect();
+            if parts.len() >= 3 {
+                let mb: f64 = parts[1].parse().unwrap_or(0.0);
+                let vram_gb = format!("{:.1}", mb / 1024.0);
+                let mut v = crate::tf!("{} / {} GB 显存 / 驱动 {}", parts[0], vram_gb, parts[2]);
+                if count > 1 {
+                    v.push_str(&crate::tf!("（共 {} 张）", count));
+                }
+                items.push(EnvItem::good(crate::i18n::t("显卡"), v));
+            } else {
+                items.push(EnvItem::good(crate::i18n::t("显卡"), first));
+            }
+        }
 
-    items
+        // ── CUDA ───────────────────────────────────────────────────
+        if has_nv {
+            // nvidia-smi 头部那行写着驱动支持的最高 CUDA 版本
+            let head = run_stdout("nvidia-smi", &[]);
+            // 新驱动（621.x 起）把表头改叫 "CUDA UMD Version:"，老驱动是 "CUDA Version:"，两种都认
+            let cuda = head
+                .split("CUDA UMD Version:")
+                .nth(1)
+                .or_else(|| head.split("CUDA Version:").nth(1))
+                .map(|r| r.split('|').next().unwrap_or("").trim().to_string())
+                .unwrap_or_default();
+            // nvcc 只有装了 CUDA Toolkit 才有；llama.cpp 用官方预编译版不需要它
+            let nvcc = run_stdout("nvcc", &["--version"]);
+            let nvcc_ver = nvcc
+                .lines()
+                .find(|l| l.to_lowercase().contains("release"))
+                .and_then(|l| l.split("release").nth(1))
+                .map(|r| r.split(',').next().unwrap_or("").trim().to_string())
+                .unwrap_or_default();
+            let mut val = if cuda.is_empty() {
+                crate::i18n::t("驱动可用，但读不出支持的 CUDA 版本").to_string()
+            } else {
+                crate::tf!("驱动支持 CUDA {}", cuda)
+            };
+            if nvcc_ver.is_empty() {
+                val.push_str(crate::i18n::t("；未装 nvcc（跑预编译 llama.cpp 不需要，自己编译才要）"));
+            } else {
+                val.push_str(&format!(" ; nvcc {}", nvcc_ver));
+            }
+            items.push(EnvItem::good("CUDA", val));
+        } else {
+            items.push(EnvItem::warn("CUDA", crate::i18n::t("没检测到 NVIDIA 驱动（nvidia-smi 不可用）")));
+        }
+
+        // ── HIP / ROCm（A 卡）───────────────────────────────────────
+        if let Some(hip_ver) = detect_amd_hip_version() {
+            items.push(EnvItem::good("HIP / ROCm", hip_ver));
+        } else if cfg!(windows) && std::path::Path::new("C:/Program Files/AMD/ROCm").is_dir() {
+            items.push(EnvItem::info(
+                "HIP / ROCm",
+                crate::i18n::t("找到 C:\\Program Files\\AMD\\ROCm（hipconfig 不在 PATH，重开终端试试）"),
+            ));
+        } else if has_nv {
+            items.push(EnvItem::info("HIP / ROCm", crate::i18n::t("未检测到（N 卡走 CUDA，正常）")));
+        } else {
+            items.push(EnvItem::warn("HIP / ROCm", crate::i18n::t("未检测到，也没有 NVIDIA 显卡")));
+        }
+
+        items
+    }
 }
 
 /// llama.cpp 自动下载的目标后端。
@@ -2704,7 +2958,22 @@ fn system_dark_uncached() -> bool {
         }
         false
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 深色模式时 AppleInterfaceStyle 为 "Dark"；浅色模式该键不存在（返回非 0）
+        if let Ok(o) = crate::proc::hidden("defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+        {
+            if o.status.success() {
+                return String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains("dark");
+            }
+        }
+        false
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         // KDE Plasma：kdeglobals 里的配色方案名一般以 Dark/BreezeDark 结尾
         for exe in ["kreadconfig6", "kreadconfig5"] {

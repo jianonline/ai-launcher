@@ -3,12 +3,30 @@
 use crate::*;
 
 /// kdialog 是否可用：进程内只探测一次（每次弹对话框都 spawn 一个 --version 子进程太浪费）。
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn kdialog_available() -> bool {
     static KDDIALOG_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KDDIALOG_OK.get_or_init(|| {
         crate::proc::hidden("kdialog").arg("--version").output().is_ok()
     })
+}
+
+/// macOS 原生文件/文件夹选择器（通过 osascript 调用 Finder 对话框）。
+#[cfg(target_os = "macos")]
+fn osascript_pick(script: &str) -> Option<String> {
+    let out = crate::proc::hidden("osascript")
+        .args(["-e", script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
 }
 
 /// 一行「标签 + 输入框」，用在模型参数表里。
@@ -155,7 +173,16 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         if p.is_file() { Some(p) } else { None }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = i18n::t("导入脚本").replace('"', "'");
+        let script = format!("POSIX path of (choose file with prompt \"{}\")", prompt);
+        let path = osascript_pick(&script)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let zf = format!("--file-filter={}", i18n::t("Shell 脚本 | *.sh"));
         let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
@@ -253,7 +280,16 @@ if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Enc
         if p.is_dir() { Some(p) } else { None }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = i18n::t("选择文件夹").replace('"', "'");
+        let script = format!("POSIX path of (choose folder with prompt \"{}\")", prompt);
+        let path = osascript_pick(&script)?;
+        let p = std::path::PathBuf::from(path.trim_end_matches('/'));
+        if p.is_dir() { Some(p) } else { None }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let (prog, args): (&str, &[&str]) = if kdialog_available() {
             ("kdialog", &["--getexistingdirectory", "."])
@@ -295,7 +331,17 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         if p.is_file() { Some(p) } else { None }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        // macOS Finder 对未注册 UTI 的 .gguf/.strata 用 of type 过滤会变灰不可选，因此不加 of type
+        let prompt = i18n::t("添加模型").replace('"', "'");
+        let script = format!("POSIX path of (choose file with prompt \"{}\")", prompt);
+        let path = osascript_pick(&script)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let zf = format!("--file-filter={}", i18n::t("模型文件 | *.gguf *.strata"));
         let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
@@ -360,7 +406,8 @@ pub(crate) fn warm_up_fonts(ctx: &egui::Context, extra: &[String]) {
 插件第三方启动器时不受这里影响仍走自己局域网共享允许内其他设备访问服务监听对话绘图口放行防火\
 墙刷新程序路径可指定各推理序的录根识别子包含留空则用默认值版本未选定后说明配置保存在项目文\
 件号已停止运行中加载中显存温度端口状态调优额外上下文线程批并接受率草稿缓存预填解码速度\
-共扫到个工作流生成为启动项扫描正在读取失败成功请先设置磁盘显存占用被进程需要重启才能生效",
+共扫到个工作流生成为启动项扫描正在读取失败成功请先设置磁盘显存占用被进程需要重启才能生效\
+詳情調參日誌設定啟動網路關於繁體中文日本語起動停止設定詳細調整ログモデル一覧韓国語실행중지설정상세로그",
     );
     for e in extra {
         sample.push_str(e);
@@ -430,22 +477,34 @@ pub(crate) fn dbg_slow(label: &str, t0: std::time::Instant) {
 pub(crate) fn setup_fonts(ctx: &egui::Context) {
     use egui::{FontDefinitions, FontFamily};
     let mut fonts = FontDefinitions::default();
-    // 尝试加载系统 CJK 字体
-    let candidates = cjk_font_candidates();
-    for path in &candidates {
-        if std::path::Path::new(path.as_str()).exists() {
-            if let Ok(bytes) = std::fs::read(path) {
-                fonts.font_data.insert(
-                    "cjk".to_owned(),
-                    egui::FontData::from_owned(bytes),
-                );
-                for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                    fonts.families.entry(family).or_default().push("cjk".to_owned());
+    let mut loaded_paths: Vec<String> = Vec::new();
+    let mut load_first = |name: &str, candidates: &[String]| {
+        for path in candidates {
+            if loaded_paths.iter().any(|p| p == path) {
+                return;
+            }
+            if std::path::Path::new(path.as_str()).exists() {
+                if let Ok(bytes) = std::fs::read(path) {
+                    fonts
+                        .font_data
+                        .insert(name.to_owned(), egui::FontData::from_owned(bytes));
+                    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                        fonts
+                            .families
+                            .entry(family)
+                            .or_default()
+                            .push(name.to_owned());
+                    }
+                    loaded_paths.push(path.clone());
+                    return;
                 }
-                break;
             }
         }
-    }
+    };
+    // 主 CJK 字体（覆盖简繁中文）+ 日文/韩文回退字体，避免切换多语言时出现方块字
+    load_first("cjk", &cjk_font_candidates());
+    load_first("cjk_jp", &jp_font_candidates());
+    load_first("cjk_kr", &kr_font_candidates());
     ctx.set_fonts(fonts);
 }
 
@@ -456,6 +515,7 @@ fn cjk_font_candidates() -> Vec<String> {
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
         [
             "msyh.ttc",   // 微软雅黑
+            "msjh.ttc",   // 微软正黑体
             "msyhbd.ttc", // 微软雅黑 Bold
             "simhei.ttf", // 黑体
             "Deng.ttf",   // 等线
@@ -490,6 +550,70 @@ fn cjk_font_candidates() -> Vec<String> {
             "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+}
+
+/// 日文回退字体候选。
+fn jp_font_candidates() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        ["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]
+            .iter()
+            .map(|f| format!("{}\\Fonts\\{}", windir, f))
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        [
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/Hiragino Sans W3.ttc",
+            "/System/Library/Fonts/AquaKana.ttc",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        [
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+}
+
+/// 韩文回退字体候选。
+fn kr_font_candidates() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        ["malgun.ttf", "gulim.ttc"]
+            .iter()
+            .map(|f| format!("{}\\Fonts\\{}", windir, f))
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ["/System/Library/Fonts/AppleSDGothicNeo.ttc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        [
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
         ]
         .iter()
         .map(|s| s.to_string())

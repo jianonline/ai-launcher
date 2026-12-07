@@ -64,10 +64,10 @@ impl App {
             Some(l) => l,
             None => i18n::lang(),
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("{}：", i18n::t("语言")));
-            for (l, label) in [(i18n::Lang::Zh, "中文"), (i18n::Lang::En, "English")] {
-                if theme::pill(ui, label, cur_lang == l).clicked() {
+            for &l in i18n::Lang::ALL {
+                if theme::pill(ui, l.label(), cur_lang == l).clicked() {
                     lang_change = Some(l);
                 }
             }
@@ -97,13 +97,7 @@ impl App {
             self.config.lang = l.code().to_string();
             i18n::set(l);
             if self.save_config() {
-                self.set_msg(
-                    match l {
-                        i18n::Lang::Zh => "已切换到中文",
-                        i18n::Lang::En => "Switched to English",
-                    },
-                    false,
-                );
+                self.set_msg(l.switched_msg(), false);
             }
         }
         if let Some(key) = theme_change {
@@ -447,7 +441,13 @@ impl App {
                     ui.label(egui::RichText::new(i18n::t("检测中…")).weak());
                 } else {
                     let hint = match i {
-                        0 => i18n::t("⚠ 该目录下没找到 llama-server.exe（会向下找两层）"),
+                        0 => {
+                            if cfg!(target_os = "windows") {
+                                i18n::t("⚠ 该目录下没找到 llama-server.exe（会向下找两层）")
+                            } else {
+                                i18n::t("⚠ 该目录下没找到 llama-server（会向下找两层）")
+                            }
+                        }
                         1 => i18n::t("⚠ 该目录下没找到 sd-server / sd"),
                         _ => i18n::t("⚠ 该目录下没找到 comfyui_version.py"),
                     };
@@ -694,8 +694,13 @@ impl App {
                 // 中文 fallback 字形比拉丁数字显得更大的视觉错位。
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
+                    let fam_display = if e.is_primary() {
+                        i18n::t("Qwen 及其他模型")
+                    } else {
+                        &e.family
+                    };
                     ui.label(
-                        egui::RichText::new(&e.family)
+                        egui::RichText::new(fam_display)
                             .color(fam_color)
                             .strong()
                             .size(FONT_TITLE_S),
@@ -1251,9 +1256,8 @@ impl App {
                 }
                 let port_spec = ports.join(",");
                 if self.spawn_bg_ui(ui.ctx(), move || {
-                    let msg = system::open_firewall(&port_spec);
-                    let err = msg.contains("失败") || msg.contains("failed");
-                    BgUiResult::Toast { msg, err }
+                    let (ok, msg) = system::open_firewall(&port_spec);
+                    BgUiResult::Toast { msg, err: !ok }
                 }) {
                     self.set_msg(i18n::t("正在放行防火墙…"), false);
                 }
