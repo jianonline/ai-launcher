@@ -679,6 +679,36 @@ pub fn parse_extra_args(extra: &str) -> Vec<String> {
     out
 }
 
+/// 跨引擎切换时把 KV cache 类型规范化为 llama-server 认识的值（不兼容项直接跳过）。
+fn sanitize_llama_kv(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    match s.as_str() {
+        "f32" | "f16" | "bf16" | "q8_0" | "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1" => Some(s),
+        "fp16" => Some("f16".to_string()),
+        "int8" | "fp8" => Some("q8_0".to_string()),
+        "k8v4" | "k8v8" => None,
+        _ => Some(s),
+    }
+}
+
+/// 跨引擎切换时把 KV cache 类型规范化为 Strata 认识的值（不兼容项直接跳过）。
+fn sanitize_strata_kv(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    match s.as_str() {
+        "int8" | "q4_0" | "k8v4" | "fp8" | "k8v8" | "fp16" => Some(s),
+        "f16" => Some("fp16".to_string()),
+        "q8_0" => Some("int8".to_string()),
+        "bf16" | "q5_0" | "q5_1" | "q4_1" | "iq4_nl" | "f32" => None,
+        _ => Some(s),
+    }
+}
+
 /// 组装模型库 llama.cpp 直启参数（供启动与「复制完整启动命令」共用）。
 pub(super) fn build_llama_direct_args(
     model: &crate::model_store::LlamaModel,
@@ -698,7 +728,10 @@ pub(super) fn build_llama_direct_args(
     args.push("--metrics".into());
 
     let p = &model.params;
-    if !p.ctx.trim().is_empty() {
+    if let Some(ctx_toks) = super::tune::ctx_label_tokens(&p.ctx) {
+        args.push("--ctx-size".into());
+        args.push(ctx_toks);
+    } else if !p.ctx.trim().is_empty() {
         args.push("--ctx-size".into());
         args.push(p.ctx.trim().to_string());
     }
@@ -710,11 +743,11 @@ pub(super) fn build_llama_direct_args(
         args.push("-fa".into());
         args.push(p.fa.trim().to_string());
     }
-    if !p.kv.trim().is_empty() {
+    if let Some(kv) = sanitize_llama_kv(&p.kv) {
         args.push("-ctk".into());
-        args.push(p.kv.trim().to_string());
+        args.push(kv.clone());
         args.push("-ctv".into());
-        args.push(p.kv.trim().to_string());
+        args.push(kv);
     }
     if !p.threads.trim().is_empty() {
         args.push("-t".into());
@@ -1298,7 +1331,10 @@ pub(super) fn build_strata_direct_args(
             args.push(v.to_string());
         }
     };
-    push_opt(&mut args, "--kv", &m.params.kv);
+    if let Some(kv) = sanitize_strata_kv(&m.params.kv) {
+        args.push("--kv".into());
+        args.push(kv);
+    }
     push_opt(&mut args, "--parallel", &m.params.parallel);
     let vis = m.params.vision.trim();
     if !vis.is_empty() && vis != "auto" {

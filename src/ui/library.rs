@@ -251,6 +251,7 @@ fn extract_quant_tag(text: &str) -> String {
     for pat in [
         "UD-Q8_K_XL", "UD-Q6_K_XL", "UD-Q5_K_XL", "UD-Q4_K_XL", "UD-Q3_K_XL", "UD-Q2_K_XL",
         "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_XXS", "UD-IQ1_S", "UD-IQ1_M",
+        "Q8_K_XL", "Q6_K_XL", "Q5_K_XL", "Q4_K_XL", "Q3_K_XL", "Q2_K_XL",
         "SQ-128", "SQ-96", "SQ-64", "SQ-20", "SQ-15", "SQ-10",
         "SQ128", "SQ96", "SQ64", "SQ20", "SQ15", "SQ10",
         "IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M",
@@ -258,7 +259,7 @@ fn extract_quant_tag(text: &str) -> String {
         "Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q5_K_L", "Q5_0", "Q5_1",
         "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q4_0", "Q4_1",
         "Q3_K_M", "Q3_K_S", "Q3_K_L", "Q2_K",
-        "TQ2_0", "TQ1_0", "MXFP4", "BF16", "F16", "FP16", "FP8", "INT8", "INT4",
+        "TQ2_0", "TQ1_0", "MXFP4_MOE", "MXFP4", "BF16", "F16", "FP16", "FP8", "INT8", "INT4",
     ] {
         if up.contains(pat) {
             return pat.to_string();
@@ -970,6 +971,7 @@ impl App {
         let mut do_sync_dirs = false;
         let mut do_add_root_dir = false;
         let mut do_rescan_vision = false;
+        let mut do_refresh_meta = false;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -1044,6 +1046,18 @@ impl App {
             {
                 self.library_batch_mode = !self.library_batch_mode;
                 self.confirm_batch_remove = None;
+            }
+            let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+            if !self.model_store.models.is_empty()
+                && ui
+                    .add_enabled(
+                        !picking && !scanning && !bg_busy,
+                        egui::Button::new(i18n::t("刷新元数据")),
+                    )
+                    .on_hover_text(i18n::t("后台重新扫描模型库条目的文件大小与 GGUF 架构信息"))
+                    .clicked()
+            {
+                do_refresh_meta = true;
             }
             if scanning {
                 ui.spinner();
@@ -1491,6 +1505,31 @@ impl App {
                 self.set_msg(i18n::t("未发现新的同目录视觉文件"), false);
             }
         }
+        if do_refresh_meta {
+            let pairs: Vec<(String, String)> = self
+                .model_store
+                .models
+                .iter()
+                .map(|m| (m.name.clone(), m.path.clone()))
+                .collect();
+            if self.spawn_bg_ui(ui.ctx(), move || {
+                let mut out = Vec::with_capacity(pairs.len());
+                for (name, path) in pairs {
+                    let sz = total_model_file_size(std::path::Path::new(&path));
+                    let arch = if script::is_strata_file(&path) {
+                        String::new()
+                    } else {
+                        script::read_gguf_meta(&path)
+                            .map(|g| g.arch)
+                            .unwrap_or_default()
+                    };
+                    out.push((name, sz, arch));
+                }
+                BgUiResult::RefreshedModelsMeta(out)
+            }) {
+                self.set_msg(i18n::t("正在后台刷新模型元数据…"), false);
+            }
+        }
         ui.add_space(6.0);
 
         if self.model_store.models.is_empty() {
@@ -1520,6 +1559,22 @@ impl App {
         let reason_n = tags_all.iter().filter(|t| t.is_reasoning).count();
         let pinned_n = self.model_store.models.iter().filter(|m| m.pinned).count();
         let missing_n = status_all.iter().filter(|(exists, _)| !*exists).count();
+        let total_bytes: u64 = status_all
+            .iter()
+            .filter(|(exists, _)| *exists)
+            .map(|(_, sz)| *sz)
+            .sum();
+        if total_bytes > 0 {
+            ui.label(
+                egui::RichText::new(crate::tf!(
+                    "共 {} 个模型 · 占用 {}",
+                    total_n,
+                    fmt_bytes(total_bytes)
+                ))
+                .weak()
+                .size(11.5),
+            );
+        }
 
         // 自动分类筛选栏 + 搜索框
         ui.horizontal_wrapped(|ui| {
@@ -1787,6 +1842,7 @@ impl App {
             let mut do_sel_all = false;
             let mut do_clear_sel = false;
             let mut do_batch_tag = false;
+            let mut do_batch_clear_tags = false;
             let mut batch_engine: Option<&'static str> = None;
             let mut do_batch_repack_ports = false;
             let mut do_batch_remove = false;
@@ -1817,6 +1873,13 @@ impl App {
                         .clicked()
                     {
                         do_batch_tag = true;
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("批量清标签")).small())
+                        .on_hover_text(i18n::t("清空所选模型的全部自定义标签"))
+                        .clicked()
+                    {
+                        do_batch_clear_tags = true;
                     }
                     ui.separator();
                     if ui
@@ -1897,6 +1960,21 @@ impl App {
                         self.batch_tag_buf.clear();
                         self.set_msg(crate::tf!("已为 {} 个模型添加标签", updated), false);
                     }
+                }
+            }
+            if do_batch_clear_tags {
+                let mut updated = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if self.library_selected.contains(&m.name) && !m.tags.is_empty() {
+                        m.tags.clear();
+                        updated += 1;
+                    }
+                }
+                if updated > 0 && self.save_models() {
+                    self.edit_key = None;
+                    self.set_msg(crate::tf!("已清空 {} 个模型的自定义标签", updated), false);
+                } else if updated == 0 {
+                    self.set_msg(i18n::t("所选模型没有自定义标签"), false);
                 }
             }
             if let Some(eng) = batch_engine {
@@ -2038,7 +2116,16 @@ impl App {
                             {
                                 action_idx = Some((idx, "pin"));
                             }
-                            ui.label(egui::RichText::new(&m.name).strong());
+                            if ui
+                                .add(
+                                    egui::Label::new(egui::RichText::new(&m.name).strong())
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(i18n::t("点击查看详情"))
+                                .clicked()
+                            {
+                                action_idx = Some((idx, "detail"));
+                            }
                             ui.label(egui::RichText::new(format!(":{}", m.port)).weak());
                             // 自动分类徽标
                             let eng_color = if is_strata {

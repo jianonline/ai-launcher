@@ -855,7 +855,7 @@ impl App {
                     let mut dirty = false;
                     let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
                         if ui
                             .small_button(i18n::t("超长上下文省显存"))
@@ -874,6 +874,23 @@ impl App {
                             .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256"))
                             .clicked()
                         {
+                            self.m_edit.kv = "q8_0".to_string();
+                            self.m_edit.fa = "on".to_string();
+                            self.m_edit.reasoning = "on".to_string();
+                            self.m_edit.reasoning_format = "deepseek".to_string();
+                            self.m_edit.jinja = true;
+                            self.m_edit.cache_reuse = "256".to_string();
+                            self.m_edit.parallel = "1".to_string();
+                            dirty = true;
+                        }
+                        if ui
+                            .small_button(i18n::t("Qwen4 / 3.5 推荐"))
+                            .on_hover_text(i18n::t("64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发"))
+                            .clicked()
+                        {
+                            if self.m_edit.ctx.trim().is_empty() {
+                                self.m_edit.ctx = "65536".to_string();
+                            }
                             self.m_edit.kv = "q8_0".to_string();
                             self.m_edit.fa = "on".to_string();
                             self.m_edit.reasoning = "on".to_string();
@@ -930,6 +947,122 @@ impl App {
                                     }
                                 });
                                 mmproj_missing_warn(ui, &self.edit_mmproj);
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("上下文 ctx"),
+                                i18n::t("单次对话最大上下文长度（token 数），支持直接填数字或 64k/128k"),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for (lbl, toks) in [
+                                    ("8k", "8192"),
+                                    ("16k", "16384"),
+                                    ("32k", "32768"),
+                                    ("64k", "65536"),
+                                    ("128k", "131072"),
+                                    ("256k", "262144"),
+                                ] {
+                                    let sel = self.m_edit.ctx.trim().eq_ignore_ascii_case(lbl)
+                                        || self.m_edit.ctx.trim() == toks;
+                                    if theme::pill(ui, lbl, sel).clicked() {
+                                        self.m_edit.ctx = toks.to_string();
+                                        dirty = true;
+                                    }
+                                }
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.ctx)
+                                        .desired_width(90.0)
+                                        .hint_text("32768"),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("GPU 层数 ngl"),
+                                i18n::t("卸载到 GPU 显存的模型层数；99 表示全放 GPU，0 表示纯 CPU"),
+                            );
+                            ui.horizontal(|ui| {
+                                for (v, l) in [("99", "99"), ("0", "0")] {
+                                    if theme::pill(ui, l, self.m_edit.ngl.trim() == v).clicked() {
+                                        self.m_edit.ngl = v.to_string();
+                                        dirty = true;
+                                    }
+                                }
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.ngl)
+                                        .desired_width(80.0)
+                                        .hint_text("99"),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("线程 threads"),
+                                i18n::t("CPU 推理线程数，建议设为 CPU 物理核心数"),
+                            );
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.threads)
+                                    .desired_width(90.0)
+                                    .hint_text(i18n::t("留空=自动")),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("批大小 batch"),
+                                i18n::t("逻辑批处理大小，影响长提示词预填吞吐，常用 2048"),
+                            );
+                            ui.horizontal(|ui| {
+                                for v in ["512", "1024", "2048"] {
+                                    if theme::pill(ui, v, self.m_edit.batch.trim() == v).clicked() {
+                                        self.m_edit.batch = v.to_string();
+                                        dirty = true;
+                                    }
+                                }
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.batch)
+                                        .desired_width(80.0)
+                                        .hint_text("2048"),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("并行槽 parallel"),
+                                i18n::t("同时处理的并发请求槽位数，单人使用建议 1"),
+                            );
+                            ui.horizontal(|ui| {
+                                for v in ["1", "2", "4"] {
+                                    if theme::pill(ui, v, self.m_edit.parallel.trim() == v).clicked() {
+                                        self.m_edit.parallel = v.to_string();
+                                        dirty = true;
+                                    }
+                                }
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.parallel)
+                                        .desired_width(70.0)
+                                        .hint_text("1"),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
                             });
                             ui.end_row();
 
@@ -2495,7 +2628,7 @@ impl App {
 
         ui.label(egui::RichText::new(i18n::t("只填想改的项，留空 = 用脚本原值；改动会标黄，脚本里没有的项会自动追加")).weak());
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
             if ui
                 .small_button(i18n::t("超长上下文省显存"))
@@ -2513,6 +2646,22 @@ impl App {
                 .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256"))
                 .clicked()
             {
+                params.kv = "q8_0".to_string();
+                params.fa = "on".to_string();
+                params.think = "on".to_string();
+                params.reasoning_format = "deepseek".to_string();
+                params.jinja = true;
+                params.cache_reuse = "256".to_string();
+                params.parallel = "1".to_string();
+            }
+            if ui
+                .small_button(i18n::t("Qwen4 / 3.5 推荐"))
+                .on_hover_text(i18n::t("64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发"))
+                .clicked()
+            {
+                if params.ctx.trim().is_empty() {
+                    params.ctx = "65536".to_string();
+                }
                 params.kv = "q8_0".to_string();
                 params.fa = "on".to_string();
                 params.think = "on".to_string();

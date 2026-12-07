@@ -1117,7 +1117,7 @@ fn set_group(groups: &mut Vec<Vec<String>>, flag: &str, value: Option<String>) {
 }
 
 /// UI 下拉框的 8k/16k… → 引擎要的 token 数。
-fn ctx_label_tokens(v: &str) -> Option<String> {
+pub(super) fn ctx_label_tokens(v: &str) -> Option<String> {
     let s = v.trim().to_ascii_lowercase();
     if s.is_empty() {
         return None;
@@ -2376,6 +2376,9 @@ pub struct GgufMeta {
     pub value_length: u64,
     /// 混合注意力模型（Qwen3.5 这类）：每隔 N 层才有一层全注意力，只有这些层占 KV
     pub full_attention_interval: u64,
+    /// MoE 模型总专家数与每 token 激活专家数（如 Qwen4 128 专家 / 8 激活）
+    pub expert_count: u64,
+    pub expert_used_count: u64,
     /// GGUF 张量总数与是否内置聊天模板
     pub tensor_count: u64,
     pub has_chat_template: bool,
@@ -2583,6 +2586,8 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
             "attention.key_length" => meta.key_length = n,
             "attention.value_length" => meta.value_length = n,
             "full_attention_interval" => meta.full_attention_interval = n,
+            "expert_count" => meta.expert_count = n,
+            "expert_used_count" => meta.expert_used_count = n,
             _ => {}
         }
     }
@@ -2844,10 +2849,16 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
     }
 
     // ctx 按 gguf 头 + 当前显存余量估；读不出头就留空（= 用 llama.cpp 默认）
-    let ctx = match read_gguf_meta(model_path) {
-        Some(meta) => estimate_ctx(model_path, &meta),
+    // 若内置 chat_template 或为 Qwen4 / Qwen3.5 架构，自动开启 --jinja
+    let meta = read_gguf_meta(model_path);
+    let ctx = match meta.as_ref() {
+        Some(m) => estimate_ctx(model_path, m),
         None => String::new(),
     };
+    let jinja = meta.as_ref().is_some_and(|m| {
+        let arch = m.arch.to_ascii_lowercase();
+        m.has_chat_template || arch.contains("qwen4") || arch.contains("qwen35")
+    });
     Some(crate::model_store::ModelParams {
         ctx,
         ngl: best_ngl.to_string(),
@@ -2857,6 +2868,7 @@ pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::m
         // 显存宽松给 2048，紧就退到 512
         batch: "2048".to_string(),
         parallel: "1".to_string(),
+        jinja,
         extra: String::new(),
         // llama.cpp 的自动调优不碰 Strata 专用项，留空即用默认
         ..Default::default()

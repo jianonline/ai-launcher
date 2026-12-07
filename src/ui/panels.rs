@@ -362,6 +362,32 @@ impl eframe::App for App {
                         self.add_scanned_models(ctx, new_items, &llama_dir);
                     }
                 }
+                BgUiResult::RefreshedModelsMeta(items) => {
+                    let mut updated = 0usize;
+                    for (name, fsz, arch) in items {
+                        if let Some(m) = self.model_store.models.iter_mut().find(|x| x.name == name) {
+                            let mut changed = false;
+                            if fsz > 0 && m.file_size != fsz {
+                                m.file_size = fsz;
+                                changed = true;
+                            }
+                            if !arch.is_empty() && m.arch != arch {
+                                m.arch = arch;
+                                changed = true;
+                            }
+                            if changed {
+                                updated += 1;
+                            }
+                        }
+                    }
+                    if updated > 0 {
+                        if self.save_models() {
+                            self.set_msg(crate::tf!("已刷新 {} 个模型的元数据", updated), false);
+                        }
+                    } else {
+                        self.set_msg(i18n::t("模型库元数据均已是最新"), false);
+                    }
+                }
                 BgUiResult::PickedModelRelocate { model_name, path: Some(new_path) } => {
                     let npath = new_path.display().to_string();
                     let fsz = total_model_file_size(&new_path);
@@ -2740,6 +2766,14 @@ impl eframe::App for App {
                             if meta.tensor_count > 0 {
                                 theme::chip(ui, &crate::tf!("{} 张量", meta.tensor_count), th.text_weak);
                             }
+                            if meta.expert_count > 0 {
+                                let moe_lbl = if meta.expert_used_count > 0 {
+                                    crate::tf!("MoE {}/{} 专家", meta.expert_used_count, meta.expert_count)
+                                } else {
+                                    crate::tf!("MoE {} 专家", meta.expert_count)
+                                };
+                                theme::chip(ui, &moe_lbl, th.text_weak);
+                            }
                             let tpl_lbl = if meta.has_chat_template {
                                 i18n::t("内置聊天模板 ✓")
                             } else {
@@ -3317,6 +3351,7 @@ impl eframe::App for App {
                                     let path_changed = entry.path != npath;
                                     let mmproj_edited = entry.mmproj != nmmproj;
                                     let old_path = entry.path.clone();
+                                    let old_mmproj = entry.mmproj.clone();
                                     entry.port = np.clone();
                                     entry.path = npath.clone();
                                     entry.mmproj = nmmproj.clone();
@@ -3324,6 +3359,10 @@ impl eframe::App for App {
                                     entry.tags = super::library::parse_tags_input(&self.edit_tags);
                                     // m_edit 完整承载当前参数（含调参页开关与「复制参数自…」导入的值）
                                     entry.params = nparams;
+                                    if mmproj_edited {
+                                        invalidate_file_exists_cache(&old_mmproj);
+                                        invalidate_file_exists_cache(&nmmproj);
+                                    }
                                     if path_changed {
                                         invalidate_model_file_status_cache(&old_path);
                                         invalidate_model_file_status_cache(&npath);

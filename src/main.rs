@@ -170,6 +170,7 @@ pub(crate) enum BgUiResult {
         from_folder: bool,
     },
     StartupSyncModels(Vec<ScannedModel>),
+    RefreshedModelsMeta(Vec<(String, u64, String)>),
     KilledExternalPid { pid: u32, port: String },
     PickedGgufForEdit {
         model_key: String,
@@ -1631,6 +1632,9 @@ impl App {
                         m.params.threads = params.threads;
                         m.params.batch = params.batch;
                         m.params.parallel = params.parallel;
+                        if params.jinja {
+                            m.params.jinja = true;
+                        }
                         self.m_edit = m.params.clone();
                         let save_res = self.model_store.save();
                         // 清空详情/调参页编辑缓冲，防止停在当前页时旧值反覆写

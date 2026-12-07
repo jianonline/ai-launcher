@@ -2411,3 +2411,98 @@ fn test_qwen4_strata_config_vision_drafting_and_extra_roundtrip() {
     let _ = std::fs::remove_dir_all(&td);
 }
 
+#[test]
+fn test_build_llama_direct_args_ctx_and_kv_sanitization() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4-35B-A3B".to_string(),
+        path: "/models/Qwen4-35B-A3B-Q4_K_M.gguf".to_string(),
+        engine: "llama".to_string(),
+        ..Default::default()
+    };
+    m.params.ctx = "64k".to_string();
+    m.params.kv = "int8".to_string();
+    m.params.jinja = true;
+    m.params.reasoning = "on".to_string();
+    m.params.reasoning_format = "deepseek".to_string();
+
+    let args = launch::build_llama_direct_args(&m, "8092", false);
+    let joined = args.join(" ");
+    assert!(joined.contains("-c 65536"), "64k 应转为 65536: {joined}");
+    assert!(joined.contains("-ctk q8_0 -ctv q8_0"), "int8 应映射为 q8_0: {joined}");
+    assert!(joined.contains("--jinja"), "{joined}");
+    assert!(joined.contains("--reasoning on"), "{joined}");
+    assert!(joined.contains("--reasoning-format deepseek"), "{joined}");
+
+    m.params.kv = "k8v4".to_string();
+    let args2 = launch::build_llama_direct_args(&m, "8092", false);
+    let joined2 = args2.join(" ");
+    assert!(!joined2.contains("-ctk"), "不兼容的 k8v4 不应传给 llama-server: {joined2}");
+
+    // Strata 侧也应清理不兼容的 llama kv
+    let mut ms = crate::model_store::LlamaModel {
+        name: "Strata-Qwen4".to_string(),
+        path: "/models/qwen4.strata".to_string(),
+        engine: "strata".to_string(),
+        ..Default::default()
+    };
+    ms.params.kv = "q8_0".to_string();
+    let s_args = launch::build_strata_direct_args(&ms, "8192", false);
+    assert!(s_args.join(" ").contains("--kv int8"), "{s_args:?}");
+    ms.params.kv = "bf16".to_string();
+    let s_args2 = launch::build_strata_direct_args(&ms, "8192", false);
+    assert!(!s_args2.iter().any(|a| a == "--kv"), "{s_args2:?}");
+}
+
+#[test]
+fn test_read_gguf_meta_moe_and_chat_template() {
+    let Some(td) = unit_tests::test_tmp_dir("gguf_moe") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let p = td.join("qwen4-moe.gguf");
+    let mut buf = Vec::new();
+    let push_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    buf.extend_from_slice(&0u64.to_le_bytes()); // n_tensors = 0
+    buf.extend_from_slice(&5u64.to_le_bytes()); // n_kv = 5
+
+    // 1. general.architecture = "qwen4moe"
+    push_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+    push_str(&mut buf, "qwen4moe");
+
+    // 2. qwen4moe.block_count = 48
+    push_str(&mut buf, "qwen4moe.block_count");
+    buf.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+    buf.extend_from_slice(&48u32.to_le_bytes());
+
+    // 3. qwen4moe.expert_count = 128
+    push_str(&mut buf, "qwen4moe.expert_count");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&128u32.to_le_bytes());
+
+    // 4. qwen4moe.expert_used_count = 8
+    push_str(&mut buf, "qwen4moe.expert_used_count");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+
+    // 5. tokenizer.chat_template
+    push_str(&mut buf, "tokenizer.chat_template");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, "{% for m in messages %}{% endfor %}");
+
+    std::fs::write(&p, &buf).unwrap();
+    let meta = read_gguf_meta(&p.display().to_string()).expect("应解析出 GGUF MoE 元数据");
+    assert_eq!(meta.arch, "qwen4moe");
+    assert_eq!(meta.block_count, 48);
+    assert_eq!(meta.expert_count, 128);
+    assert_eq!(meta.expert_used_count, 8);
+    assert!(meta.has_chat_template);
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+

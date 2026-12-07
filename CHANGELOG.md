@@ -5,6 +5,48 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.19] - 2026-12-07
+
+### 简体中文
+
+#### 新增与改进 (Added & Improved)
+- **完善 `llama.cpp` 对 Qwen4（含 MoE）与 Qwen3.5 的原生支持 (`src/script/tune.rs`、`src/script/launch.rs`、`src/main.rs`、`src/ui/panels.rs`、`src/ui/tune.rs`)**：
+  - **GGUF MoE 元数据解析与展示**：扩展 `GgufMeta` 与 `read_gguf_meta()` 单遍提取 `expert_count` 与 `expert_used_count`（兼容 `*.expert_count` / `*.expert_used_count` 架构前缀），并在模型详情页「GGUF 规格」行展示 `MoE {used}/{total} 专家`（或 `MoE {total} 专家`）芯片。
+  - **自动调优 `--jinja` 自动启用**：`auto_tune_model()` 与 `poll_tune_result()` 在检测到 `has_chat_template` 或 `arch` 包含 `qwen4` / `qwen35` 时自动开启 `--jinja`，避免工具调用与思考模板失效。
+  - **补齐核心调参项与「Qwen4 / 3.5 推荐」预设**：在模型库 `llama.cpp` 调参页补齐 `ctx`（`8k`~`256k` 快捷按钮与输入框）、`ngl`、`threads`、`batch`、`parallel` 核心参数，并在模型库与脚本调参页新增 **「Qwen4 / 3.5 推荐」** 预设（`64k` 上下文 + `q8_0` KV + FlashAttn + Jinja + `deepseek` 思考格式 + 缓存复用 `256` + 单并发）。
+  - **扩展量化标签识别 (`src/ui/library.rs`)**：`extract_quant_tag()` 新增识别 `MXFP4_MOE` 与 `Q8_K_XL` / `Q6_K_XL` / `Q5_K_XL` / `Q4_K_XL` / `Q3_K_XL` / `Q2_K_XL`。
+- **模型库全面增强 (`src/ui/library.rs`、`src/main.rs`、`src/ui/panels.rs`)**：
+  - 新增后台 **「刷新元数据」**（`BgUiResult::RefreshedModelsMeta`）重新扫描已有模型的文件体积与 GGUF 架构、顶部 **「共 N 个模型 · 占用 X GB」** 磁盘占用汇总、批量操作 **「批量清标签」** 以及 **可点击模型卡片标题** 一键跳转详情页。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 16 条新增译文（共 968 条）。
+
+#### 修复 (Fixed)
+- **修复 `llama.cpp` 直启 `ctx` 单位与跨引擎 KV 冲突 (`src/script/launch.rs`)**：`build_llama_direct_args()` 通过 `ctx_label_tokens()` 自动将 `64k` / `128k` 等标签转换为 `65536` / `131072` 传给 `llama-server -c`；新增 `sanitize_llama_kv()` 与 `sanitize_strata_kv()` 在跨引擎切换时自动映射或过滤不兼容的 KV 值（如 `int8` ↔ `q8_0`、`fp16` ↔ `f16`、过滤 `k8v4`/`bf16` 跨引擎误传）。
+- **修复模型详情保存视觉路径后存在性缓存未失效 (`src/ui/panels.rs`)**：保存修改且 `mmproj_edited` 时同步失效新旧 `mmproj` 路径的 `file_exists_cached` 缓存。
+
+#### 测试 (Testing)
+- 新增 `script::tests::test_build_llama_direct_args_ctx_and_kv_sanitization` 与 `script::tests::test_read_gguf_meta_moe_and_chat_template`。
+
+### English
+
+#### Added & Improved
+- **Expanded `llama.cpp` Support for Qwen4 (incl. MoE) & Qwen3.5 (`src/script/tune.rs`, `src/script/launch.rs`, `src/main.rs`, `src/ui/panels.rs`, `src/ui/tune.rs`)**:
+  - **GGUF MoE Metadata**: Extended `GgufMeta` and `read_gguf_meta()` to extract `expert_count` and `expert_used_count`, displaying `MoE {used}/{total} experts` chips in Model Detail's GGUF Specs row.
+  - **Auto-Enable `--jinja` in Auto-Tune**: `auto_tune_model()` and `poll_tune_result()` now automatically enable `--jinja` when `has_chat_template` is true or `arch` contains `qwen4` / `qwen35`.
+  - **Core Tune Params & "Qwen4 / 3.5 Recommended" Preset**: Added `ctx` (`8k`–`256k` pills + input), `ngl`, `threads`, `batch`, and `parallel` to Model Library `llama.cpp` Tune, plus a **"Qwen4 / 3.5 Recommended"** preset in both Model Library and Script Tune (`64k` + `q8_0` KV + FlashAttn + Jinja + `deepseek` reasoning + cache reuse `256` + 1 slot).
+  - **Quant Tag Coverage (`src/ui/library.rs`)**: Added `MXFP4_MOE` and `Q8_K_XL`–`Q2_K_XL` to `extract_quant_tag()`.
+- **Model Library Enhancements (`src/ui/library.rs`, `src/main.rs`, `src/ui/panels.rs`)**:
+  - Added background **"Refresh Metadata"** (`BgUiResult::RefreshedModelsMeta`), total library disk-usage summary, batch **"Clear Tags"**, and clickable card titles jumping directly to Model Detail.
+- **5-Language i18n Sync**: Added all 16 new strings across `en`, `zh_tw`, `ja`, and `ko` (968 entries total).
+
+#### Fixed
+- **Fixed `llama.cpp` Direct-Launch `ctx` Suffixes & Cross-Engine KV Sanitization (`src/script/launch.rs`)**: `build_llama_direct_args()` now converts `64k`/`128k` via `ctx_label_tokens()`, and `sanitize_llama_kv()` / `sanitize_strata_kv()` map or filter incompatible KV values (`int8` ↔ `q8_0`, `fp16` ↔ `f16`) when switching engines.
+- **Invalidated `file_exists_cached` on Model Detail `mmproj` Save (`src/ui/panels.rs`)**: Cleared cached existence state for both old and new `mmproj` paths when `mmproj_edited` is true.
+
+#### Testing
+- Added `test_build_llama_direct_args_ctx_and_kv_sanitization` and `test_read_gguf_meta_moe_and_chat_template`.
+
+---
+
 ## [v1.3.18] - 2026-12-07
 
 ### 简体中文
