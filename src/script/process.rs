@@ -212,26 +212,25 @@ fn kill_recorded_port_owner(key: &str) {
 
 /// 仅停止本启动器「模型库直启」拉起的进程（key 以 `m:` 开头），不碰任何外部进程。
 pub fn kill_owned_model_pids() {
-    let (pids, snap): (Vec<(String, u32)>, Option<std::collections::HashMap<String, u32>>) =
-        launch_pids()
-            .lock()
-            .ok()
-            .map(|mut g| {
-                let keys: Vec<String> = g
-                    .keys()
-                    .filter(|k| k.starts_with("m:"))
-                    .cloned()
-                    .collect();
-                let mut out = Vec::new();
-                for k in keys {
-                    if let Some(p) = g.remove(&k) {
-                        out.push((k, p));
-                    }
+    let (pids, snap) = launch_pids()
+        .lock()
+        .ok()
+        .map(|mut g| {
+            let keys: Vec<String> = g
+                .keys()
+                .filter(|k| k.starts_with("m:"))
+                .cloned()
+                .collect();
+            let mut out = Vec::new();
+            for k in keys {
+                if let Some(p) = g.remove(&k) {
+                    out.push((k, p));
                 }
-                let snap = if out.is_empty() { None } else { Some(g.clone()) };
-                (out, snap)
-            })
-            .unwrap_or_default();
+            }
+            let snap = if out.is_empty() { None } else { Some(g.clone()) };
+            (out, snap)
+        })
+        .unwrap_or_default();
     if let Some(s) = snap {
         save_launch_pids(&s);
     }
@@ -246,16 +245,15 @@ pub fn kill_owned_model_pids() {
 
 /// 退出程序时收尾：只杀由本启动器记录拉起的全部进程树，绝不误杀外部同名进程。
 pub fn kill_all_owned_pids() {
-    let (pids, snap): (Vec<(String, u32)>, Option<std::collections::HashMap<String, u32>>) =
-        launch_pids()
-            .lock()
-            .ok()
-            .map(|mut g| {
-                let out: Vec<(String, u32)> = g.drain().collect();
-                let snap = if out.is_empty() { None } else { Some(g.clone()) };
-                (out, snap)
-            })
-            .unwrap_or_default();
+    let (pids, snap) = launch_pids()
+        .lock()
+        .ok()
+        .map(|mut g| {
+            let out: Vec<(String, u32)> = g.drain().collect();
+            let snap = if out.is_empty() { None } else { Some(g.clone()) };
+            (out, snap)
+        })
+        .unwrap_or_default();
     if let Some(s) = snap {
         save_launch_pids(&s);
     }
