@@ -1537,8 +1537,10 @@ pub fn is_vision_projector_file(path: &Path) -> bool {
 }
 
 /// 检测模型是否支持视觉：检查同目录是否有匹配的视觉投影文件（支持 `.gguf` 与 `.strata`）。
+///
 /// - `.strata` 模型优先匹配同目录 `.strata` 视觉文件，其次回退 `.gguf` mmproj；
 /// - `.gguf` 模型仅自动匹配 `.gguf` mmproj（避免给 `llama-server` 传入不兼容的 `.strata` 视觉文件）。
+///
 /// 同目录存在多个候选时，优先按文件名前缀/词元重合度匹配当前模型。
 pub fn find_mmproj(model_path: &str) -> Option<String> {
     let model = std::path::Path::new(model_path);

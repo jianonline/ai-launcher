@@ -474,16 +474,21 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 }
 
 /// 带 4 秒 TTL 的文件存在性检查缓存（避免每帧在休眠机械盘/SMB 共享盘上重复 stat mmproj 路径）。
-pub(crate) fn file_exists_cached(path: &str) -> bool {
+fn file_exists_cache_cell(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn file_exists_cached(path: &str) -> bool {
     use std::time::{Duration, Instant};
     let key = path.trim();
     if key.is_empty() {
         return false;
     }
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
-    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cell = file_exists_cache_cell();
     let now = Instant::now();
     if let Ok(g) = cell.lock() {
         if let Some((at, exists)) = g.get(key) {
@@ -494,12 +499,117 @@ pub(crate) fn file_exists_cached(path: &str) -> bool {
     }
     let exists = std::path::Path::new(key).is_file();
     if let Ok(mut g) = cell.lock() {
-        if g.len() >= 64 {
+        if g.len() >= 512 {
             g.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(4));
         }
         g.insert(key.to_string(), (now, exists));
     }
     exists
+}
+
+pub(crate) fn invalidate_file_exists_cache(path: &str) {
+    let key = path.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = file_exists_cache_cell().lock() {
+        g.remove(key);
+    }
+}
+
+/// 异步后台缓存模型文件的存在性与字节大小（10 秒 TTL），避免侧边栏/模型库在 NAS 或机械盘上每帧同步 stat。
+/// 首次尚未探测完时返回 `None`（UI 视作正常不误报红标），探测完成后返回 `Some((exists, file_size))`。
+fn model_file_status_cell(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool, u64)>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, bool, u64)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Option<(bool, u64)> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = path.trim();
+    if key.is_empty() {
+        return Some((false, 0));
+    }
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = model_file_status_cell();
+    let now = Instant::now();
+    let mut cached: Option<(bool, u64)> = None;
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((at, exists, sz)) = g.get(key) {
+            cached = Some((*exists, *sz));
+            if now.duration_since(*at) < Duration::from_secs(10) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(key.to_string()))
+            .unwrap_or(false);
+        if start {
+            let p_owned = key.to_string();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let p = std::path::Path::new(&p_owned);
+                let (exists, sz) = match std::fs::metadata(p) {
+                    Ok(m) if m.is_file() => (true, m.len()),
+                    _ => (false, 0),
+                };
+                let ts = Instant::now();
+                if let Ok(mut g) = model_file_status_cell().lock() {
+                    if g.len() > 512 {
+                        g.retain(|_, (t, _, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                    }
+                    g.insert(p_owned.clone(), (ts, exists, sz));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&p_owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
+}
+
+pub(crate) fn invalidate_model_file_status_cache(path: &str) {
+    let key = path.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = model_file_status_cell().lock() {
+        g.remove(key);
+    }
+    invalidate_file_exists_cache(key);
+}
+
+/// 格式化文件大小：如 `4.7 GB`、`640 MB`、`12 KB`。
+pub(crate) fn fmt_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.0} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
 }
 
 /// 选择保存配置备份 JSON 文件的目标路径。

@@ -23,6 +23,15 @@ fn bool_or_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Erro
     Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(false))
 }
 
+/// u64 字段：兼容整数与数字字符串，其余回落 0。
+fn u64_or_zero<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+        serde_json::Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
 /// params/tuned：对象则逐字段宽松解析，非对象整体回落默认（旧 from_json 遇 None/非对象 的语义）。
 fn params_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ModelParams, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
@@ -38,7 +47,7 @@ pub struct LlamaModel {
     /// 模型 .gguf 文件路径
     #[serde(deserialize_with = "string_or_number")]
     pub path: String,
-    /// 视觉 mmproj .gguf（可选）
+    /// 视觉 mmproj .gguf / .strata（可选）
     #[serde(deserialize_with = "string_or_number")]
     pub mmproj: String,
     /// 端口
@@ -59,6 +68,15 @@ pub struct LlamaModel {
     /// 导入时从 gguf 头读到的 general.architecture（判定引擎用，缓存下来免得每次读文件）
     #[serde(deserialize_with = "string_or_number")]
     pub arch: String,
+    /// 是否星标置顶（侧边栏与模型库优先排前）
+    #[serde(deserialize_with = "bool_or_false")]
+    pub pinned: bool,
+    /// 最近一次启动时间戳（Unix 秒，用于按「最近使用」排序）
+    #[serde(deserialize_with = "u64_or_zero")]
+    pub last_used: u64,
+    /// 缓存的模型文件大小（字节，用于展示体积与按大小排序）
+    #[serde(deserialize_with = "u64_or_zero")]
+    pub file_size: u64,
 }
 
 /// llama.cpp 与 Strata 启动参数。
@@ -354,16 +372,27 @@ mod tests {
 
         let m = serde_json::to_value(LlamaModel::default()).unwrap();
         for key in [
-            "name", "path", "mmproj", "port", "params", "tuned", "note", "engine", "arch",
+            "name",
+            "path",
+            "mmproj",
+            "port",
+            "params",
+            "tuned",
+            "note",
+            "engine",
+            "arch",
+            "pinned",
+            "last_used",
+            "file_size",
         ] {
             assert!(m.get(key).is_some(), "LlamaModel 缺少 key: {}", key);
         }
-        assert_eq!(m.as_object().unwrap().len(), 9);
+        assert_eq!(m.as_object().unwrap().len(), 12);
     }
 
     #[test]
     fn test_old_json_with_numbers_still_parses() {
-        // 旧 models.json：字符串字段可能是数字，params/tuned 也可能不是对象
+        // 旧 models.json：字符串字段可能是数字，params/tuned 也可能不是对象，且不含新字段
         let src = r#"{"models":[
             {"name":"demo","path":123,"port":8092,
              "params":{"ctx":4096,"ngl":99,"jinja":"yes","extra":"--verbose"},
@@ -378,6 +407,9 @@ mod tests {
         assert!(!m.params.jinja, "bool 字段非 bool 回落 false");
         assert_eq!(m.params.extra, "--verbose");
         assert_eq!(m.tuned, ModelParams::default(), "非对象 params/tuned 回落默认");
+        assert!(!m.pinned);
+        assert_eq!(m.last_used, 0);
+        assert_eq!(m.file_size, 0);
     }
 
     #[test]

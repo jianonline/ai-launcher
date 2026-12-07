@@ -1,6 +1,15 @@
-//! 模型库标签页：直接导入（单文件 / 文件夹 / 拖拽）、自动分类与快捷操作。
+//! 模型库标签页：直接导入（单文件 / 文件夹后台递归扫描 / 拖拽）、自动分类、收藏排序与缺失定位。
 
 use crate::*;
+
+/// 后台目录/拖拽扫描产出的单条模型元数据（避免 UI 线程同步读盘与解析 GGUF 头）。
+#[derive(Clone, Debug)]
+pub(crate) struct ScannedModel {
+    pub path: std::path::PathBuf,
+    pub arch: String,
+    pub mmproj: String,
+    pub file_size: u64,
+}
 
 /// 判断路径是否是模型库支持的模型文件（`.gguf` 或 `.strata`）。
 pub(crate) fn is_supported_model_file(p: &std::path::Path) -> bool {
@@ -69,6 +78,7 @@ fn walk_model_dir(
     depth: usize,
     out: &mut Vec<std::path::PathBuf>,
     seen: &mut std::collections::HashSet<String>,
+    counter: Option<&std::sync::atomic::AtomicUsize>,
 ) {
     if depth > 3 {
         return;
@@ -80,10 +90,7 @@ fn walk_model_dir(
     entries.sort();
     for child in entries {
         if child.is_dir() {
-            let name = child
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("");
+            let name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with('.')
                 || name.eq_ignore_ascii_case("node_modules")
                 || name.eq_ignore_ascii_case("__pycache__")
@@ -91,7 +98,7 @@ fn walk_model_dir(
             {
                 continue;
             }
-            walk_model_dir(&child, depth + 1, out, seen);
+            walk_model_dir(&child, depth + 1, out, seen, counter);
         } else if is_supported_model_file(&child)
             && !is_mmproj_file(&child)
             && !is_secondary_gguf_shard(&child)
@@ -99,6 +106,9 @@ fn walk_model_dir(
             let key = normalized_path_key(&child.display().to_string());
             if seen.insert(key) {
                 out.push(child);
+                if let Some(c) = counter {
+                    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     }
@@ -106,12 +116,20 @@ fn walk_model_dir(
 
 /// 从拖入或选择的文件/文件夹路径中提取全部可入库的模型文件（支持 `.gguf` / `.strata`、最多 3 层目录扫描，
 /// 自动过滤 `.gguf`/`.strata` 视觉文件、分片 GGUF 后续分片与重复路径）。
+#[cfg(test)]
 pub(crate) fn collect_dropped_model_paths(raw_paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    collect_dropped_model_paths_counted(raw_paths, None)
+}
+
+fn collect_dropped_model_paths_counted(
+    raw_paths: Vec<std::path::PathBuf>,
+    counter: Option<&std::sync::atomic::AtomicUsize>,
+) -> Vec<std::path::PathBuf> {
     let mut out: Vec<std::path::PathBuf> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for p in raw_paths {
         if p.is_dir() {
-            walk_model_dir(&p, 0, &mut out, &mut seen);
+            walk_model_dir(&p, 0, &mut out, &mut seen, counter);
         } else if is_supported_model_file(&p)
             && !is_mmproj_file(&p)
             && !is_secondary_gguf_shard(&p)
@@ -119,10 +137,34 @@ pub(crate) fn collect_dropped_model_paths(raw_paths: Vec<std::path::PathBuf>) ->
             let key = normalized_path_key(&p.display().to_string());
             if seen.insert(key) {
                 out.push(p);
+                if let Some(c) = counter {
+                    c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
     }
     out
+}
+
+/// 在后台线程中为单条模型路径读取体积、GGUF 架构与同目录视觉文件。
+pub(crate) fn probe_scanned_model(path: std::path::PathBuf) -> ScannedModel {
+    let path_str = path.display().to_string();
+    let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let is_strata_ext = script::is_strata_file(&path_str);
+    let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
+    let arch = if is_strata_ext {
+        String::new()
+    } else {
+        script::read_gguf_meta(&path_str)
+            .map(|g| g.arch)
+            .unwrap_or_default()
+    };
+    ScannedModel {
+        path,
+        arch,
+        mmproj,
+        file_size,
+    }
 }
 
 /// 模型自动分类标签。
@@ -141,6 +183,15 @@ impl ModelCategory {
             ModelCategory::Code => i18n::t("代码"),
             ModelCategory::Reasoning => i18n::t("推理"),
             ModelCategory::Chat => i18n::t("对话"),
+        }
+    }
+
+    pub(crate) fn short_code(self) -> &'static str {
+        match self {
+            ModelCategory::Vision => "VL",
+            ModelCategory::Code => "Code",
+            ModelCategory::Reasoning => "R1",
+            ModelCategory::Chat => "",
         }
     }
 
@@ -165,6 +216,31 @@ pub(crate) struct ModelTags {
     pub(crate) is_vision: bool,
     pub(crate) is_code: bool,
     pub(crate) is_reasoning: bool,
+}
+
+impl ModelTags {
+    /// 生成用于左侧边栏的紧凑微标文案与配色（如 `VL` / `Code` / `R1` / `SQ-20` / `Q4_K_M`）。
+    pub(crate) fn sidebar_badge(&self) -> (String, egui::Color32) {
+        let cat = self.category.short_code();
+        if !cat.is_empty() {
+            return (cat.to_string(), self.category.color());
+        }
+        if !self.quant.is_empty() {
+            let color = if self.engine == "Strata" {
+                egui::Color32::from_rgb(190, 145, 255)
+            } else {
+                egui::Color32::from_rgb(148, 155, 168)
+            };
+            return (self.quant.clone(), color);
+        }
+        if !self.size_tag.is_empty() {
+            return (self.size_tag.clone(), egui::Color32::from_rgb(148, 155, 168));
+        }
+        if self.engine == "Strata" {
+            return ("Strata".to_string(), egui::Color32::from_rgb(190, 145, 255));
+        }
+        (String::new(), egui::Color32::from_rgb(148, 155, 168))
+    }
 }
 
 /// 从模型名/文件名中提取量化规格标签（如 `SQ-20`、`UD-Q4_K_XL`、`IQ3_XXS`、`Q4_K_M`、`Q8_0`、`FP8`、`BF16`）。
@@ -235,7 +311,11 @@ pub(crate) fn classify_model(m: &LlamaModel) -> ModelTags {
         "Gemma".to_string()
     } else if low.contains("llama") {
         "Llama".to_string()
-    } else if low.contains("mistral") || low.contains("mixtral") || low.contains("codestral") || low.contains("devstral") {
+    } else if low.contains("mistral")
+        || low.contains("mixtral")
+        || low.contains("codestral")
+        || low.contains("devstral")
+    {
         "Mistral".to_string()
     } else if low.contains("hunyuan") || low.contains("hy_v3") || low.contains("hy4") {
         "Hunyuan".to_string()
@@ -298,17 +378,61 @@ pub(crate) fn classify_model(m: &LlamaModel) -> ModelTags {
 }
 
 impl App {
-    /// 模型库：直接添加/调优/启动本地模型（llama.cpp / Strata 自动分流，不依赖脚本）。
-    /// 把一个或多个 `.gguf` / `.strata` 加进模型库（「添加模型」「导入文件夹」和全局拖拽共用）。
-    /// 多个一起导入时只入库、不自动调优——调优一次要 1~3 分钟，串着跑界面会像卡死。
+    /// 后台扫描文件夹或拖入路径，收集模型、解析 GGUF 架构、体积与同目录视觉文件，绝不阻塞 UI 主线程。
+    pub(crate) fn spawn_import_scan(
+        &mut self,
+        ctx: &egui::Context,
+        raw_paths: Vec<std::path::PathBuf>,
+        from_folder: bool,
+    ) {
+        use std::sync::atomic::Ordering;
+        if self.import_scan_busy.swap(true, Ordering::SeqCst) {
+            self.set_msg(i18n::t("正在扫描模型目录，请稍候…"), false);
+            return;
+        }
+        self.import_scan_found.store(0, Ordering::Relaxed);
+        let busy = self.import_scan_busy.clone();
+        let found = self.import_scan_found.clone();
+        let results = self.bg_ui_results.clone();
+        let ctx2 = ctx.clone();
+        self.set_msg(i18n::t("正在后台扫描模型目录…"), false);
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let paths = collect_dropped_model_paths_counted(raw_paths, Some(&found));
+            ctx2.request_repaint();
+            let mut items: Vec<ScannedModel> = Vec::with_capacity(paths.len());
+            for p in paths {
+                items.push(probe_scanned_model(p));
+            }
+            if let Ok(mut g) = results.lock() {
+                g.push(BgUiResult::ScannedImportModels { items, from_folder });
+            }
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 把一个或多个 `.gguf` / `.strata` 加进模型库（单文件选择快捷入口）。
     pub(crate) fn add_models_from_paths(
         &mut self,
         ctx: &egui::Context,
         paths: Vec<std::path::PathBuf>,
         llama_dir: &str,
     ) {
-        let mut added: Vec<(String, String, String, bool, bool)> = Vec::new(); // (name, path, port, is_strata, has_mmproj)
-        for model_path in paths {
+        let items: Vec<ScannedModel> = paths.into_iter().map(probe_scanned_model).collect();
+        self.add_scanned_models(ctx, items, llama_dir);
+    }
+
+    /// 把后台扫描好的模型列表批量入库（「添加模型」「导入文件夹」和全局拖拽共用）。
+    /// 多个一起导入时只入库、不自动调优——调优一次要 1~3 分钟，串着跑界面会像卡死。
+    pub(crate) fn add_scanned_models(
+        &mut self,
+        ctx: &egui::Context,
+        items: Vec<ScannedModel>,
+        llama_dir: &str,
+    ) {
+        let mut added: Vec<(String, String, String, bool, bool)> = Vec::new();
+        for item in items {
+            let model_path = item.path;
             let raw_name = model_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -360,19 +484,9 @@ impl App {
                 }
             }
             let is_strata_ext = script::is_strata_file(&path_str);
-            // 自动检测同目录的视觉投影文件（支持 .strata 视觉分片与 .gguf mmproj）
-            let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
-            let has_mmproj = !mmproj.is_empty();
-            // 流式读 gguf 头的架构（.strata 格式跳过 GGUF 头解析，直接走 Strata 引擎）
-            let arch = if is_strata_ext {
-                String::new()
-            } else {
-                script::read_gguf_meta(&path_str)
-                    .map(|g| g.arch)
-                    .unwrap_or_default()
-            };
+            let has_mmproj = !item.mmproj.is_empty();
             let is_strata = is_strata_ext
-                || (!arch.is_empty() && script::engine_for_arch(&arch) == "strata");
+                || (!item.arch.is_empty() && script::engine_for_arch(&item.arch) == "strata");
             // 端口自动避开已占用的（Strata 从 8192 起，llama.cpp 从 8092 起，同时避开脚本与局域网端口）
             let mut port = if is_strata { 8192u16 } else { 8092u16 };
             while self
@@ -389,13 +503,16 @@ impl App {
             let model = LlamaModel {
                 name: name.clone(),
                 path: path_str.clone(),
-                mmproj,
+                mmproj: item.mmproj,
                 port: port.to_string(),
                 params: Default::default(),
                 tuned: Default::default(),
                 note: String::new(),
                 engine: String::new(),
-                arch,
+                arch: item.arch,
+                pinned: false,
+                last_used: 0,
+                file_size: item.file_size,
             };
             self.model_store.upsert(model);
             added.push((name, path_str, port.to_string(), is_strata, has_mmproj));
@@ -493,15 +610,18 @@ impl App {
             }
         };
 
-        // 导入操作栏（单文件 / 文件夹递归扫描 / 重扫同目录视觉）
+        // 导入操作栏（单文件 / 文件夹后台递归扫描 / 重扫同目录视觉 / 后台进度）
         let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let scanning = self
+            .import_scan_busy
+            .load(std::sync::atomic::Ordering::SeqCst);
         let mut do_add = false;
         let mut do_add_folder = false;
         let mut do_rescan_vision = false;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !picking,
+                    !picking && !scanning,
                     egui::Button::new(i18n::t("添加模型")).min_size(egui::vec2(120.0, 32.0)),
                 )
                 .on_hover_text(i18n::t("选择单个 .gguf / .strata 模型文件"))
@@ -511,10 +631,12 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    !picking,
+                    !picking && !scanning,
                     egui::Button::new(i18n::t("导入文件夹")).min_size(egui::vec2(120.0, 32.0)),
                 )
-                .on_hover_text(i18n::t("递归扫描文件夹（最多 3 层）批量导入 .gguf / .strata 模型，自动跳过视觉分片与后续分片"))
+                .on_hover_text(i18n::t(
+                    "后台递归扫描文件夹（最多 3 层）批量导入 .gguf / .strata 模型，自动跳过视觉分片与后续分片",
+                ))
                 .clicked()
             {
                 do_add_folder = true;
@@ -522,10 +644,25 @@ impl App {
             if !self.model_store.models.is_empty()
                 && ui
                     .button(i18n::t("重扫同目录视觉"))
-                    .on_hover_text(i18n::t("为已有模型自动扫描并关联同目录下的 .strata / .gguf 视觉文件"))
+                    .on_hover_text(i18n::t(
+                        "为未关联或视觉文件已失效的模型自动扫描并关联同目录下的 .strata / .gguf 视觉文件",
+                    ))
                     .clicked()
             {
                 do_rescan_vision = true;
+            }
+            if scanning {
+                ui.spinner();
+                let found_n = self
+                    .import_scan_found
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                ui.label(
+                    egui::RichText::new(crate::tf!("正在扫描目录… 已发现 {} 个模型", found_n))
+                        .color(theme::ACCENT)
+                        .size(12.0),
+                );
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
             }
         });
         ui.label(
@@ -543,8 +680,12 @@ impl App {
         if do_rescan_vision {
             let mut linked = 0usize;
             for entry in self.model_store.models.iter_mut() {
-                if entry.mmproj.trim().is_empty() {
+                let mm_missing =
+                    !entry.mmproj.trim().is_empty() && !file_exists_cached(&entry.mmproj);
+                if entry.mmproj.trim().is_empty() || mm_missing {
                     if let Some(found) = script::find_mmproj(&entry.path) {
+                        invalidate_file_exists_cache(&entry.mmproj);
+                        invalidate_file_exists_cache(&found);
                         entry.mmproj = found;
                         linked += 1;
                     }
@@ -563,47 +704,47 @@ impl App {
 
         if self.model_store.models.is_empty() {
             ui.separator();
-            ui.label(egui::RichText::new(i18n::t("（模型库为空，点「添加模型」或「导入文件夹」）")).weak());
+            ui.label(
+                egui::RichText::new(i18n::t("（模型库为空，点「添加模型」或「导入文件夹」）")).weak(),
+            );
             return;
         }
 
-        // 预计算每个模型的自动分类标签，统计各分类数量
-        let tags_all: Vec<ModelTags> = self
-            .model_store
-            .models
-            .iter()
-            .map(classify_model)
-            .collect();
+        // 预计算每个模型的自动分类标签、异步文件存在性与体积
+        let mut tags_all: Vec<ModelTags> = Vec::with_capacity(self.model_store.models.len());
+        let mut status_all: Vec<(bool, u64)> = Vec::with_capacity(self.model_store.models.len());
+        for m in &self.model_store.models {
+            tags_all.push(classify_model(m));
+            let (exists, live_sz) =
+                model_file_status_cached(ui.ctx(), &m.path).unwrap_or((true, m.file_size));
+            let eff_sz = if live_sz > 0 { live_sz } else { m.file_size };
+            status_all.push((exists, eff_sz));
+        }
+
         let total_n = tags_all.len();
         let llama_n = tags_all.iter().filter(|t| t.engine != "Strata").count();
         let strata_n = tags_all.iter().filter(|t| t.engine == "Strata").count();
         let vision_n = tags_all.iter().filter(|t| t.is_vision).count();
         let code_n = tags_all.iter().filter(|t| t.is_code).count();
         let reason_n = tags_all.iter().filter(|t| t.is_reasoning).count();
+        let pinned_n = self.model_store.models.iter().filter(|m| m.pinned).count();
+        let missing_n = status_all.iter().filter(|(exists, _)| !*exists).count();
 
         // 自动分类筛选栏 + 搜索框
         ui.horizontal_wrapped(|ui| {
-            let pills: [(u8, String); 6] = [
-                (0, format!("{} ({})", i18n::t("全部"), total_n)),
-                (1, format!("llama.cpp ({})", llama_n)),
-                (2, format!("Strata ({})", strata_n)),
-                (3, format!("{} ({})", i18n::t("视觉"), vision_n)),
-                (4, format!("{} ({})", i18n::t("代码"), code_n)),
-                (5, format!("{} ({})", i18n::t("推理"), reason_n)),
+            let pills: [(u8, String, usize); 8] = [
+                (0, format!("{} ({})", i18n::t("全部"), total_n), total_n),
+                (6, format!("★ {} ({})", i18n::t("收藏"), pinned_n), pinned_n),
+                (1, format!("llama.cpp ({})", llama_n), llama_n),
+                (2, format!("Strata ({})", strata_n), strata_n),
+                (3, format!("{} ({})", i18n::t("视觉"), vision_n), vision_n),
+                (4, format!("{} ({})", i18n::t("代码"), code_n), code_n),
+                (5, format!("{} ({})", i18n::t("推理"), reason_n), reason_n),
+                (7, format!("⚠ {} ({})", i18n::t("文件缺失"), missing_n), missing_n),
             ];
-            for (fid, label) in pills {
-                if fid != 0 {
-                    let count = match fid {
-                        1 => llama_n,
-                        2 => strata_n,
-                        3 => vision_n,
-                        4 => code_n,
-                        5 => reason_n,
-                        _ => total_n,
-                    };
-                    if count == 0 && self.library_filter != fid {
-                        continue;
-                    }
+            for (fid, label, count) in pills {
+                if fid != 0 && count == 0 && self.library_filter != fid {
+                    continue;
                 }
                 if theme::pill(ui, &label, self.library_filter == fid).clicked() {
                     self.library_filter = fid;
@@ -624,8 +765,130 @@ impl App {
                 self.library_search.clear();
             }
         });
+
+        // 排序栏 + 缺失模型二次确认清理
+        if self
+            .confirm_prune_missing
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(6))
+        {
+            self.confirm_prune_missing = None;
+        }
+        let mut do_prune_missing = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(i18n::t("排序")).weak().size(11.5));
+            for (sid, label) in [
+                (0u8, i18n::t("默认")),
+                (1u8, i18n::t("名称")),
+                (2u8, i18n::t("最近使用")),
+                (3u8, i18n::t("文件大小")),
+                (4u8, i18n::t("引擎")),
+            ] {
+                if theme::pill(ui, label, self.library_sort == sid).clicked() {
+                    self.library_sort = sid;
+                }
+            }
+            if missing_n > 0 {
+                ui.add_space(8.0);
+                let confirming = self.confirm_prune_missing.is_some();
+                let btn = if confirming {
+                    egui::Button::new(
+                        egui::RichText::new(crate::tf!("确认移除 {} 个缺失模型？", missing_n))
+                            .color(theme::ERR)
+                            .strong(),
+                    )
+                    .small()
+                } else {
+                    egui::Button::new(
+                        egui::RichText::new(crate::tf!("清理缺失 ({})", missing_n))
+                            .color(theme::ERR),
+                    )
+                    .small()
+                };
+                if ui
+                    .add(btn)
+                    .on_hover_text(i18n::t("连续点击两次，从模型库中移除磁盘上已不存在的条目（不会删除任何文件）"))
+                    .clicked()
+                {
+                    if confirming {
+                        do_prune_missing = true;
+                        self.confirm_prune_missing = None;
+                    } else {
+                        self.confirm_prune_missing = Some(std::time::Instant::now());
+                    }
+                }
+            }
+        });
+
+        if do_prune_missing {
+            let mut removed = 0usize;
+            let mut keep: Vec<LlamaModel> = Vec::with_capacity(self.model_store.models.len());
+            for (idx, m) in self.model_store.models.iter().enumerate() {
+                let (exists, _) = status_all[idx];
+                let (mrunning, mloading, _) = self.model_state(m);
+                if !exists && !mrunning && !mloading {
+                    let mkey = format!("m:{}", m.name);
+                    script::clear_launch_pid(&mkey);
+                    script::clear_launch_mark(&mkey);
+                    script::clear_port_override(&mkey);
+                    self.model_states.remove(&m.name);
+                    if self.selected == Some(SelectedItem::Model(m.name.clone())) {
+                        self.selected = None;
+                    }
+                    if self
+                        .edit_key
+                        .as_deref()
+                        .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
+                    {
+                        self.edit_key = None;
+                    }
+                    removed += 1;
+                } else {
+                    keep.push(m.clone());
+                }
+            }
+            if removed > 0 {
+                self.model_store.models = keep;
+                if self.save_models() {
+                    self.set_msg(crate::tf!("已清理 {} 个文件缺失的模型条目", removed), false);
+                }
+                return;
+            }
+        }
+
         ui.add_space(4.0);
         ui.separator();
+
+        // 计算展示顺序：收藏置顶始终排在前面，再按选定排序规则排
+        let mut order: Vec<usize> = (0..self.model_store.models.len()).collect();
+        order.sort_by(|&a, &b| {
+            let ma = &self.model_store.models[a];
+            let mb = &self.model_store.models[b];
+            mb.pinned
+                .cmp(&ma.pinned)
+                .then_with(|| match self.library_sort {
+                    1 => ma
+                        .name
+                        .to_ascii_lowercase()
+                        .cmp(&mb.name.to_ascii_lowercase()),
+                    2 => mb
+                        .last_used
+                        .cmp(&ma.last_used)
+                        .then_with(|| a.cmp(&b)),
+                    3 => status_all[b]
+                        .1
+                        .cmp(&status_all[a].1)
+                        .then_with(|| a.cmp(&b)),
+                    4 => tags_all[a]
+                        .engine
+                        .cmp(tags_all[b].engine)
+                        .then_with(|| {
+                            ma.name
+                                .to_ascii_lowercase()
+                                .cmp(&mb.name.to_ascii_lowercase())
+                        }),
+                    _ => a.cmp(&b),
+                })
+        });
 
         let q = self.library_search.trim().to_ascii_lowercase();
         let mut action_idx: Option<(usize, &'static str)> = None;
@@ -635,15 +898,18 @@ impl App {
             .id_salt("library_models_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for idx in 0..self.model_store.models.len() {
+                for idx in order {
                     let m = &self.model_store.models[idx];
                     let tags = &tags_all[idx];
+                    let (file_exists, eff_size) = status_all[idx];
                     let filter_ok = match self.library_filter {
                         1 => tags.engine != "Strata",
                         2 => tags.engine == "Strata",
                         3 => tags.is_vision,
                         4 => tags.is_code,
                         5 => tags.is_reasoning,
+                        6 => m.pinned,
+                        7 => !file_exists,
                         _ => true,
                     };
                     if !filter_ok {
@@ -653,10 +919,12 @@ impl App {
                         let hit = m.name.to_ascii_lowercase().contains(&q)
                             || m.path.to_ascii_lowercase().contains(&q)
                             || m.port.to_ascii_lowercase().contains(&q)
+                            || m.note.to_ascii_lowercase().contains(&q)
                             || tags.family.to_ascii_lowercase().contains(&q)
                             || tags.quant.to_ascii_lowercase().contains(&q)
                             || tags.size_tag.to_ascii_lowercase().contains(&q)
-                            || tags.engine.to_ascii_lowercase().contains(&q);
+                            || tags.engine.to_ascii_lowercase().contains(&q)
+                            || tags.category.label().to_ascii_lowercase().contains(&q);
                         if !hit {
                             continue;
                         }
@@ -668,6 +936,24 @@ impl App {
                     let is_strata = tags.engine == "Strata";
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
+                            let star_lbl = if m.pinned { "★" } else { "☆" };
+                            let star_color = if m.pinned { theme::WARN } else { th.text_weak };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(star_lbl).color(star_color).size(13.0),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(if m.pinned {
+                                    i18n::t("取消收藏置顶")
+                                } else {
+                                    i18n::t("星标收藏置顶")
+                                })
+                                .clicked()
+                            {
+                                action_idx = Some((idx, "pin"));
+                            }
                             ui.label(egui::RichText::new(&m.name).strong());
                             ui.label(egui::RichText::new(format!(":{}", m.port)).weak());
                             // 自动分类徽标
@@ -687,6 +973,12 @@ impl App {
                             if !tags.quant.is_empty() {
                                 theme::chip(ui, &tags.quant, th.text_weak);
                             }
+                            if eff_size > 0 {
+                                theme::chip(ui, &fmt_bytes(eff_size), th.text_weak);
+                            }
+                            if !file_exists {
+                                theme::chip(ui, i18n::t("⚠ 文件缺失"), theme::ERR);
+                            }
                             if mrunning {
                                 ui.label(
                                     egui::RichText::new(i18n::t("运行中"))
@@ -701,18 +993,27 @@ impl App {
                                 );
                             }
                         });
-                        ui.label(egui::RichText::new(&m.path).weak().size(11.0));
+                        ui.label(
+                            egui::RichText::new(&m.path)
+                                .color(if file_exists { th.text_weak } else { theme::ERR })
+                                .size(11.0),
+                        );
 
-                        // 视觉状态（同时支持 llama.cpp .gguf 与 Strata .strata/.gguf 同目录自动识别与手动指定）
+                        // 视觉状态（同时支持 llama.cpp .gguf 与 Strata .strata/.gguf 同目录自动识别、手动指定与缺失告警）
                         let vision_supported =
-                            !m.mmproj.is_empty() || has_mmproj_cached(ui.ctx(), &m.path);
+                            !m.mmproj.is_empty() || (file_exists && has_mmproj_cached(ui.ctx(), &m.path));
                         let vision_text = if !m.mmproj.is_empty() {
                             let vname = std::path::Path::new(&m.mmproj)
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("");
-                            egui::RichText::new(crate::tf!("视觉 ✓ ({})", vname))
-                                .color(egui::Color32::from_rgb(80, 200, 120))
+                            if file_exists_cached(&m.mmproj) {
+                                egui::RichText::new(crate::tf!("视觉 ✓ ({})", vname))
+                                    .color(egui::Color32::from_rgb(80, 200, 120))
+                            } else {
+                                egui::RichText::new(crate::tf!("⚠ 视觉文件缺失 ({})", vname))
+                                    .color(theme::ERR)
+                            }
                         } else if vision_supported {
                             egui::RichText::new(i18n::t("视觉（检测到同目录文件，可一键关联）"))
                                 .color(egui::Color32::from_rgb(120, 170, 255))
@@ -747,11 +1048,28 @@ impl App {
 
                         let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
                         let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
-                        let can_start = is_strata || !llama_dir.is_empty();
-                        ui.horizontal(|ui| {
+                        let can_start = file_exists && (is_strata || !llama_dir.is_empty());
+                        ui.horizontal_wrapped(|ui| {
+                            if !file_exists
+                                && ui
+                                    .add_enabled(
+                                        !picking && !mactive,
+                                        egui::Button::new(
+                                            egui::RichText::new(i18n::t("重新定位"))
+                                                .color(theme::WARN),
+                                        ),
+                                    )
+                                    .on_hover_text(i18n::t("原文件已移动或删除，点击重新指定模型文件并保留原有调参"))
+                                    .clicked()
+                            {
+                                action_idx = Some((idx, "relocate"));
+                            }
                             if can_start
                                 && ui
-                                    .add_enabled(!mactive && !action_busy, egui::Button::new(i18n::t("▶ 启动")))
+                                    .add_enabled(
+                                        !mactive && !action_busy,
+                                        egui::Button::new(i18n::t("▶ 启动")),
+                                    )
                                     .clicked()
                             {
                                 action_idx = Some((idx, "start"));
@@ -762,10 +1080,14 @@ impl App {
                             {
                                 action_idx = Some((idx, "stop"));
                             }
-                            if !llama_dir.is_empty()
+                            if file_exists
+                                && !llama_dir.is_empty()
                                 && !is_strata
                                 && ui
-                                    .add_enabled(!mactive && !tune_busy, egui::Button::new(i18n::t("自动调优")))
+                                    .add_enabled(
+                                        !mactive && !tune_busy,
+                                        egui::Button::new(i18n::t("自动调优")),
+                                    )
                                     .clicked()
                             {
                                 action_idx = Some((idx, "tune"));
@@ -781,7 +1103,8 @@ impl App {
                             } else if vision_supported {
                                 i18n::t("检测到同目录视觉文件，点击立即关联").to_string()
                             } else {
-                                i18n::t("点击浏览任意目录下的 .gguf / .strata 视觉投影文件").to_string()
+                                i18n::t("点击浏览任意目录下的 .gguf / .strata 视觉投影文件")
+                                    .to_string()
                             };
                             if ui
                                 .add_enabled(!picking, egui::Button::new(vbtn_lbl))
@@ -794,7 +1117,10 @@ impl App {
                                 action_idx = Some((idx, "detail"));
                             }
                             if ui
-                                .add_enabled(!mactive && !tune_busy && !action_busy, egui::Button::new(i18n::t("删除")))
+                                .add_enabled(
+                                    !mactive && !tune_busy && !action_busy,
+                                    egui::Button::new(i18n::t("删除")),
+                                )
                                 .clicked()
                             {
                                 action_idx = Some((idx, "delete"));
@@ -818,6 +1144,28 @@ impl App {
         if let Some((i, act)) = action_idx {
             let m = self.model_store.models[i].clone();
             match act {
+                "pin" => {
+                    if let Some(entry) = self.model_store.models.get_mut(i) {
+                        entry.pinned = !entry.pinned;
+                        let now_pinned = entry.pinned;
+                        let name = entry.name.clone();
+                        if self.save_models() {
+                            let msg = if now_pinned {
+                                crate::tf!("已收藏置顶 {}", name)
+                            } else {
+                                crate::tf!("已取消收藏 {}", name)
+                            };
+                            self.set_msg(msg, false);
+                        }
+                    }
+                }
+                "relocate" => {
+                    let model_name = m.name.clone();
+                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedModelRelocate {
+                        model_name,
+                        path: pick_gguf_file(),
+                    });
+                }
                 "start" => {
                     self.spawn_model_start(ui.ctx(), llama_dir.clone(), m);
                 }
@@ -864,12 +1212,15 @@ impl App {
                     }
                 }
                 "add_vision" => {
-                    // 未关联且同目录有视觉文件时一键关联；否则弹出文件选择器允许指定任意目录下的 .gguf/.strata 视觉文件
-                    if m.mmproj.is_empty() {
+                    // 未关联或旧视觉已缺失且同目录有视觉文件时一键关联；否则弹出文件选择器允许指定任意目录下的 .gguf/.strata 视觉文件
+                    let mm_missing = !m.mmproj.is_empty() && !file_exists_cached(&m.mmproj);
+                    if m.mmproj.is_empty() || mm_missing {
                         if let Some(mmproj) = script::find_mmproj(&m.path) {
                             if let Some(existing) =
                                 self.model_store.models.iter_mut().find(|x| x.name == m.name)
                             {
+                                invalidate_file_exists_cache(&existing.mmproj);
+                                invalidate_file_exists_cache(&mmproj);
                                 existing.mmproj = mmproj.clone();
                                 if self.save_models() {
                                     self.edit_key = None;
@@ -964,6 +1315,7 @@ mod library_tests {
         assert_eq!(t.category, ModelCategory::Vision);
         assert_eq!(t.family, "Inkling");
         assert_eq!(t.quant, "SQ-20");
+        assert_eq!(t.sidebar_badge().0, "VL");
 
         m = LlamaModel {
             name: "Qwen2.5-Coder-32B-Instruct-Q4_K_M".into(),
@@ -977,6 +1329,7 @@ mod library_tests {
         assert_eq!(t2.family, "Qwen");
         assert_eq!(t2.size_tag, "32B");
         assert_eq!(t2.quant, "Q4_K_M");
+        assert_eq!(t2.sidebar_badge().0, "Code");
 
         m = LlamaModel {
             name: "DeepSeek-R1-Distill-Qwen-14B-IQ3_XXS".into(),
@@ -987,10 +1340,26 @@ mod library_tests {
         assert_eq!(t3.category, ModelCategory::Reasoning);
         assert_eq!(t3.size_tag, "14B");
         assert_eq!(t3.quant, "IQ3_XXS");
+        assert_eq!(t3.sidebar_badge().0, "R1");
+
+        m = LlamaModel {
+            name: "Qwen3-8B-Q4_K_M".into(),
+            path: "/models/Qwen3-8B-Q4_K_M.gguf".into(),
+            ..Default::default()
+        };
+        let t4 = classify_model(&m);
+        assert_eq!(t4.category, ModelCategory::Chat);
+        assert_eq!(t4.sidebar_badge().0, "Q4_K_M");
     }
 
     #[test]
-    fn test_collect_dropped_model_paths_recursive_and_skips_strata_vision() {
+    fn test_fmt_bytes_and_collect_dropped_model_paths() {
+        assert_eq!(fmt_bytes(0), "");
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(2048), "2 KB");
+        assert_eq!(fmt_bytes(640 * 1024 * 1024), "640 MB");
+        assert_eq!(fmt_bytes(5 * 1024 * 1024 * 1024), "5.0 GB");
+
         let base = std::env::temp_dir().join(format!(
             "ai-launcher-lib-test-{}",
             std::process::id()

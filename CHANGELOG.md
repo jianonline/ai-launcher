@@ -5,6 +5,58 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.13] - 2026-12-07
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 Rust 1.100 Clippy `doc_lazy_continuation` 编译错误 (`src/script/mod.rs`)**：为 `find_mmproj()` 文档注释列表前后补齐空行，通过 `cargo clippy --locked --all-targets -- -D warnings`。
+- **修复启动缺失模型文件时误停当前正在运行的模型 (`src/main.rs`)**：`spawn_model_start()` 在停止同组运行中脚本/模型前先快速校验目标模型文件仍在磁盘上，缺失时直接报错提示「重新定位」，不再打断当前运行中的模型。
+- **修复模型库视觉文件缺失时仍显示绿色 `视觉 ✓` (`src/ui/library.rs`)**：模型库卡片同步校验已绑定 `mmproj` 文件是否存在，缺失时标红提醒 `⚠ 视觉文件缺失`；「重扫同目录视觉」同步覆盖已失效的视觉绑定。
+- **修复模型改名后残留旧运行态缓存键 (`src/ui/panels.rs`)**：模型库改名成功时同步清理 `model_states` 中的旧名称键。
+
+#### 新增与改进 (Added & Improved)
+- **模型文件缺失检测、一键「重新定位」与安全「清理缺失」 (`src/ui/helpers.rs`、`src/ui/library.rs`、`src/ui/panels.rs`、`src/main.rs`)**：
+  - 新增异步后台缓存 `model_file_status_cached()`（10s TTL，返回存在性与文件体积字节，避免机械盘/NAS 卡顿 UI）并将 `file_exists_cached()` 容量提升至 512。
+  - 模型文件被移动、删除或位于未挂载外接盘时，模型库卡片、模型详情页与左侧边栏均显示红色缺失提醒，自动禁用启动并支持一键 **「重新定位」**（更新路径、体积、重新读取 GGUF 架构并自动重新关联同目录视觉，完整保留原有调参）；模型库新增 6 秒二次确认的 **「清理缺失」** 按钮（仅移除非运行中的库条目，不删除任何磁盘文件）。
+- **大目录与全局拖拽导入完全后台化 + 实时扫描进度 (`src/ui/library.rs`、`src/ui/panels.rs`、`src/main.rs`)**：
+  - 新增 `ScannedModel`、`App::spawn_import_scan()` 与 `BgUiResult::ScannedImportModels`，将「导入文件夹」与全局拖拽的 3 层目录扫描、GGUF 头解析、文件体积读取与同目录视觉匹配全部移至后台线程执行，模型库实时展示扫描旋转指示与已发现模型数。
+- **模型库排序、星标收藏置顶与文件体积展示 (`src/model_store.rs`、`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - `LlamaModel` 向后兼容地新增 `pinned`、`last_used`（启动时自动记录）与 `file_size` 字段（旧 9 字段 `models.json` 无缝加载）。
+  - 模型库卡片、模型详情页标题与侧边栏右键菜单均支持一键星标收藏置顶（`★` / `☆`）；模型库新增 `★ 收藏` / `⚠ 文件缺失` 筛选胶囊、体积徽标（如 `4.7 GB`）以及 **「默认 / 名称 / 最近使用 / 文件大小 / 引擎」** 排序栏。
+- **左侧边栏模型微标与标签检索 (`src/theme.rs`、`src/ui/panels.rs`、`src/ui/library.rs`)**：
+  - 新增 `theme::model_list_row()`，在侧边栏模型行展示收藏星标 `★`、能力/量化微标（`VL` / `Code` / `R1` / `SQ-20` / `Q4_K_M`）或红色 `缺失` 标识，并按收藏置顶排序；侧边栏搜索同步支持按模型家族、量化、规模、类别、引擎与备注过滤。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 31 条新增译文（共 828 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 测试 (Testing)
+- 更新 `model_store::tests::test_param_keys_unchanged` 与 `test_old_json_with_numbers_still_parses`（验证 12 字段与旧 JSON 向后兼容），扩展 `ui::library::library_tests` 覆盖 `sidebar_badge()` 与 `fmt_bytes()`。
+
+### English
+
+#### Fixed
+- **Fixed Rust 1.100 Clippy `doc_lazy_continuation` error (`src/script/mod.rs`)**: Added blank doc lines around the list in `find_mmproj()` so `cargo clippy --locked --all-targets -- -D warnings` passes cleanly.
+- **Prevented stopping active models when launching a missing model file (`src/main.rs`)**: `spawn_model_start()` now verifies the target model file exists on disk before stopping currently running scripts/models.
+- **Fixed missing `mmproj` files showing green `Vision ✓` on Model Library cards (`src/ui/library.rs`)**: Verified `file_exists_cached(&m.mmproj)` on cards (displaying red `⚠ Missing vision file` when broken) and included broken `mmproj` links in "Rescan sibling vision".
+- **Cleared stale `model_states` entry on model rename (`src/ui/panels.rs`)**.
+
+#### Added & Improved
+- **Model missing-file detection, one-click "Relocate" & two-click "Prune missing" (`src/ui/helpers.rs`, `src/ui/library.rs`, `src/ui/panels.rs`, `src/main.rs`)**:
+  - Added async `model_file_status_cached()` (10s TTL, returning `(exists, file_size)` off the UI thread) and raised `file_exists_cached()` capacity to 512.
+  - Missing model files show red warnings across Model Library, Model Detail, and Sidebar with Start disabled and a one-click **"Relocate"** button (updating path, size, GGUF arch, and sibling vision while preserving tuned params), plus a two-click **"Prune missing"** button in Model Library.
+- **Background folder & drag-and-drop import scanning with live progress (`src/ui/library.rs`, `src/ui/panels.rs`, `src/main.rs`)**:
+  - Added `ScannedModel`, `App::spawn_import_scan()`, and `BgUiResult::ScannedImportModels` to run recursive folder scanning, GGUF header reads, file sizing, and sibling vision lookup on a background thread with a live found-count spinner.
+- **Model Library sorting, star pinning & file size badges (`src/model_store.rs`, `src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - Added backwards-compatible `pinned`, `last_used`, and `file_size` fields to `LlamaModel` (old 9-key `models.json` files load seamlessly).
+  - Added `★`/`☆` pinning in Model Library cards, Model Detail header, and Sidebar context menu; added `★ Pinned` / `⚠ Missing` filter pills, file-size chips, and **"Default / Name / Recent / File size / Engine"** sorting.
+- **Sidebar model micro-badges & richer search (`src/theme.rs`, `src/ui/panels.rs`, `src/ui/library.rs`)**:
+  - Added `theme::model_list_row()` showing pin stars, compact capability/quant badges (`VL`, `Code`, `R1`, `SQ-20`, `Q4_K_M`) or red `Missing` badges with pinned-first ordering; expanded sidebar search to match family, quant, size, category, engine, and notes.
+- **5-language i18n parity**: Added all 31 new strings across `en`, `zh_tw`, `ja`, and `ko` (828 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Testing
+- Updated `model_store::tests::test_param_keys_unchanged` and `test_old_json_with_numbers_still_parses` (12 fields + legacy JSON compatibility), and expanded `ui::library::library_tests` for `sidebar_badge()` and `fmt_bytes()`.
+
+---
+
 ## [v1.3.12] - 2026-12-07
 
 ### 简体中文

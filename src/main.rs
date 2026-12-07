@@ -148,6 +148,14 @@ pub(crate) enum BgUiResult {
     PickedScript(Option<std::path::PathBuf>),
     PickedGgufForAdd(Option<std::path::PathBuf>),
     PickedModelFolder(Option<std::path::PathBuf>),
+    PickedModelRelocate {
+        model_name: String,
+        path: Option<std::path::PathBuf>,
+    },
+    ScannedImportModels {
+        items: Vec<ScannedModel>,
+        from_folder: bool,
+    },
     KilledExternalPid { pid: u32, port: String },
     PickedGgufForEdit {
         model_key: String,
@@ -400,9 +408,15 @@ struct App {
     sidebar_running_only: bool,
     /// 外部占用端口一键结束进程的二次确认状态（6 秒内再点确认）
     confirm_kill_pid: Option<(u32, std::time::Instant)>,
-    /// 模型库页搜索词与分类筛选（0=全部 / 1=llama.cpp / 2=Strata / 3=视觉 / 4=代码 / 5=推理）
+    /// 模型库页搜索词、分类筛选（0=全部 / 1=llama.cpp / 2=Strata / 3=视觉 / 4=代码 / 5=推理 / 6=收藏 / 7=文件缺失）与排序（0=默认置顶 / 1=名称 / 2=最近使用 / 3=文件大小 / 4=引擎）
     library_search: String,
     library_filter: u8,
+    library_sort: u8,
+    /// 模型库「清理缺失」二次确认时间戳（6 秒窗口）
+    confirm_prune_missing: Option<std::time::Instant>,
+    /// 后台模型目录扫描状态与已发现模型数
+    import_scan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    import_scan_found: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// 脚本详情页「端口」独立输入缓冲（跨帧持久，解决每帧重置无法输入）
     edit_script_port_key: Option<String>,
     edit_script_port: String,
@@ -642,6 +656,10 @@ impl App {
             confirm_kill_pid: None,
             library_search: String::new(),
             library_filter: 0,
+            library_sort: 0,
+            confirm_prune_missing: None,
+            import_scan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            import_scan_found: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             edit_script_port_key: None,
             edit_script_port: String::new(),
             editing: None,
@@ -1595,8 +1613,30 @@ impl App {
         m: model_store::LlamaModel,
     ) {
         use std::sync::atomic::Ordering;
+        // 启动前先快速校验模型文件仍在磁盘上，避免文件已移动/删除时先停掉正在运行的其它模型
+        if !std::path::Path::new(&m.path).is_file() {
+            invalidate_model_file_status_cache(&m.path);
+            self.set_msg(
+                crate::tf!("启动失败：模型文件不存在（{}），请点击「重新定位」更新路径", m.path),
+                true,
+            );
+            return;
+        }
         if self.switch_busy.swap(true, Ordering::SeqCst) {
             return;
+        }
+        // 记录最近使用时间与最新文件体积，供「最近使用 / 文件大小」排序
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let fsz = std::fs::metadata(&m.path).map(|md| md.len()).unwrap_or(m.file_size);
+        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+            entry.last_used = now_ts;
+            if fsz > 0 {
+                entry.file_size = fsz;
+            }
+            let _ = self.model_store.save();
         }
         let eng = script::resolve_engine(&m);
         let mut sb = if eng == "strata" {

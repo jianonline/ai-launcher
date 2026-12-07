@@ -485,6 +485,144 @@ pub fn list_row(
     resp
 }
 
+/// 侧边栏模型库条目行：圆点 + 可选星标 + 名字 + 右侧微标（如 `VL` / `Q4_K_M`）+ 端口。
+#[allow(clippy::too_many_arguments)]
+pub fn model_list_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    badge: &str,
+    badge_color: Color32,
+    port: &str,
+    dot: Color32,
+    selected: bool,
+    running: bool,
+    pinned: bool,
+    missing: bool,
+) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+
+    let fill = if selected {
+        t.accent_soft
+    } else if running {
+        Color32::from_rgba_unmultiplied(70, 200, 120, 22)
+    } else if resp.hovered() {
+        if t.dark {
+            Color32::from_rgb(44, 48, 58)
+        } else {
+            Color32::from_rgb(243, 245, 250)
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, Rounding::same(8.0), fill);
+    }
+    if selected {
+        let bar = egui::Rect::from_min_size(
+            rect.left_top() + Vec2::new(0.0, 8.0),
+            Vec2::new(3.0, rect.height() - 16.0),
+        );
+        painter.rect_filled(bar, Rounding::same(2.0), ACCENT);
+    }
+
+    painter.circle_filled(rect.left_center() + Vec2::new(15.0, 0.0), 4.0, dot);
+
+    let run_green = if t.dark {
+        Color32::from_rgb(74, 214, 132)
+    } else {
+        Color32::from_rgb(20, 138, 72)
+    };
+    let name_color = if missing {
+        ERR
+    } else if selected {
+        ACCENT
+    } else if running {
+        run_green
+    } else {
+        t.text
+    };
+    let weak_color = if running && !selected { run_green } else { t.text_weak };
+    let mut x = rect.left() + 26.0;
+
+    if pinned {
+        let star_font = egui::FontId::proportional(11.5);
+        text_cached(
+            painter,
+            egui::pos2(x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "★",
+            &star_font,
+            WARN,
+        );
+        x += 13.0;
+    }
+
+    let port_font = egui::FontId::proportional(11.5);
+    let port_galley = if port.is_empty() {
+        None
+    } else {
+        Some(layout_no_wrap_cached(painter, port, &port_font, weak_color))
+    };
+    let port_w = port_galley.as_ref().map_or(0.0, |g| g.size().x);
+
+    let badge_font = egui::FontId::proportional(10.0);
+    let badge_galley = if badge.is_empty() {
+        None
+    } else {
+        Some(layout_no_wrap_cached(painter, badge, &badge_font, badge_color))
+    };
+    let badge_box_w = badge_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+    let right_reserved = port_w + if badge_box_w > 0.0 { badge_box_w + 6.0 } else { 0.0 };
+
+    let name_max = (rect.right() - 12.0 - right_reserved - 8.0 - x).max(20.0);
+    let name_font = egui::FontId::proportional(13.0);
+    let name_galley = layout_no_wrap_cached(painter, name, &name_font, name_color);
+    let shown = truncate_to_width(painter, name, &name_galley, &name_font, name_color, name_max);
+    text_cached(
+        painter,
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &shown,
+        &name_font,
+        name_color,
+    );
+
+    if let Some(g) = &port_galley {
+        let anchored = egui::Align2::RIGHT_CENTER.anchor_size(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            g.size(),
+        );
+        painter.galley(anchored.min, g.clone(), weak_color);
+    }
+
+    if let Some(bg) = &badge_galley {
+        let badge_right = rect.right() - 10.0 - port_w - 6.0;
+        let badge_rect = egui::Rect::from_min_size(
+            egui::pos2(badge_right - badge_box_w, rect.center().y - 8.5),
+            Vec2::new(badge_box_w, 17.0),
+        );
+        let pill_bg = if t.dark {
+            Color32::from_rgb(42, 46, 56)
+        } else {
+            Color32::from_rgb(238, 241, 247)
+        };
+        painter.rect_filled(badge_rect, Rounding::same(6.0), pill_bg);
+        let pos = egui::pos2(
+            badge_rect.center().x - bg.size().x * 0.5,
+            badge_rect.center().y - bg.size().y * 0.5,
+        );
+        painter.galley(pos, bg.clone(), badge_color);
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 /// 小圆角标签（顶部状态用）
 pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());

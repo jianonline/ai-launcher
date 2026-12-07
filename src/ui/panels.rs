@@ -263,18 +263,69 @@ impl eframe::App for App {
                 }
                 BgUiResult::PickedGgufForAdd(None) => {}
                 BgUiResult::PickedModelFolder(Some(folder)) => {
-                    let models = super::library::collect_dropped_model_paths(vec![folder]);
-                    if models.is_empty() {
-                        self.set_msg(
-                            i18n::t("该目录（含 3 层子目录）下未找到可导入的 .gguf / .strata 模型文件"),
-                            true,
-                        );
-                    } else {
-                        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-                        self.add_models_from_paths(ctx, models, &llama_dir);
-                    }
+                    self.spawn_import_scan(ctx, vec![folder], true);
                 }
                 BgUiResult::PickedModelFolder(None) => {}
+                BgUiResult::ScannedImportModels { items, from_folder } => {
+                    if items.is_empty() {
+                        let msg = if from_folder {
+                            i18n::t("该目录（含 3 层子目录）下未找到可导入的 .gguf / .strata 模型文件")
+                        } else {
+                            i18n::t("仅支持拖入 .gguf / .strata 模型文件（或文件夹）及 Strata 配置文件 (.json)")
+                        };
+                        self.set_msg(msg, true);
+                    } else {
+                        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                        self.add_scanned_models(ctx, items, &llama_dir);
+                    }
+                }
+                BgUiResult::PickedModelRelocate { model_name, path: Some(new_path) } => {
+                    let npath = new_path.display().to_string();
+                    let fsz = std::fs::metadata(&new_path).map(|md| md.len()).unwrap_or(0);
+                    let is_strata_ext = script::is_strata_file(&npath);
+                    let arch = if is_strata_ext {
+                        String::new()
+                    } else {
+                        script::read_gguf_meta(&npath)
+                            .map(|g| g.arch)
+                            .unwrap_or_default()
+                    };
+                    let mut linked_mm = false;
+                    if let Some(entry) = self
+                        .model_store
+                        .models
+                        .iter_mut()
+                        .find(|x| x.name == model_name)
+                    {
+                        invalidate_model_file_status_cache(&entry.path);
+                        invalidate_model_file_status_cache(&npath);
+                        entry.path = npath.clone();
+                        entry.arch = arch;
+                        if fsz > 0 {
+                            entry.file_size = fsz;
+                        }
+                        let mm_missing = !entry.mmproj.trim().is_empty()
+                            && !file_exists_cached(&entry.mmproj);
+                        if entry.mmproj.trim().is_empty() || mm_missing {
+                            if let Some(mm) = script::find_mmproj(&npath) {
+                                invalidate_file_exists_cache(&entry.mmproj);
+                                invalidate_file_exists_cache(&mm);
+                                entry.mmproj = mm;
+                                linked_mm = true;
+                            }
+                        }
+                    }
+                    if self.save_models() {
+                        self.edit_key = None;
+                        let msg = if linked_mm {
+                            crate::tf!("已重新定位 {}（并自动关联同目录视觉文件）", model_name)
+                        } else {
+                            crate::tf!("已重新定位 {}：{}", model_name, npath)
+                        };
+                        self.set_msg(msg, false);
+                    }
+                }
+                BgUiResult::PickedModelRelocate { path: None, .. } => {}
                 BgUiResult::KilledExternalPid { pid, port } => {
                     self.confirm_kill_pid = None;
                     self.set_msg(crate::tf!("已结束占用端口 {} 的外部进程（PID {}）", port, pid), false);
@@ -871,6 +922,8 @@ impl eframe::App for App {
                 let mut ctx_stop_script: Option<std::path::PathBuf> = None;
                 let mut ctx_start_model: Option<String> = None;
                 let mut ctx_stop_model: Option<String> = None;
+                let mut ctx_pin_model: Option<String> = None;
+                let mut ctx_relocate_model: Option<String> = None;
                 let mut do_import_model = false;
                 let mut do_import = false;
                 let side_action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
@@ -1085,9 +1138,9 @@ impl eframe::App for App {
                         }
                     }
 
-                    // 第二段：模型库模型（按解析出的实际引擎匹配「全部」「llama」「strata」筛选）
+                    // 第二段：模型库模型（按解析出的实际引擎匹配「全部」「llama」「strata」筛选，收藏置顶排前并透出微标）
                     if !self.model_store.models.is_empty() {
-                        let models: Vec<LlamaModel> = self
+                        let mut models: Vec<(LlamaModel, super::library::ModelTags)> = self
                             .model_store
                             .models
                             .iter()
@@ -1104,19 +1157,31 @@ impl eframe::App for App {
                                 let (r, l, _) = self.model_state(m);
                                 r || l
                             })
-                            .filter(|m| {
-                                search_q.is_empty()
+                            .filter_map(|m| {
+                                let tags = super::library::classify_model(m);
+                                let hit = search_q.is_empty()
                                     || m.name.to_ascii_lowercase().contains(&search_q)
                                     || m.port.to_ascii_lowercase().contains(&search_q)
+                                    || m.note.to_ascii_lowercase().contains(&search_q)
+                                    || tags.family.to_ascii_lowercase().contains(&search_q)
+                                    || tags.quant.to_ascii_lowercase().contains(&search_q)
+                                    || tags.size_tag.to_ascii_lowercase().contains(&search_q)
+                                    || tags.engine.to_ascii_lowercase().contains(&search_q)
+                                    || tags.category.label().to_ascii_lowercase().contains(&search_q);
+                                if hit {
+                                    Some((m.clone(), tags))
+                                } else {
+                                    None
+                                }
                             })
-                            .cloned()
                             .collect();
+                        models.sort_by(|a, b| b.0.pinned.cmp(&a.0.pinned));
                         if !models.is_empty() {
                             shown_any = true;
                             ui.add_space(6.0);
                             theme::section(ui, i18n::t("模型库"));
                             let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
-                            for m in models.iter() {
+                            for (m, tags) in models.iter() {
                                 let item = SelectedItem::Model(m.name.clone());
                                 if self.editing.as_ref() == Some(&item) {
                                     let resp = ui.add(
@@ -1139,22 +1204,34 @@ impl eframe::App for App {
                                 // 读取 refresh_state() 预计算的模型运行态与生效端口
                                 let (running, loading, mport_owned) = self.model_state(m);
                                 let mport = &mport_owned;
-                                let (dot, dot_color) = if running {
-                                    ("●", egui::Color32::from_rgb(150, 240, 190))
+                                let file_exists = model_file_status_cached(ui.ctx(), &m.path)
+                                    .map(|(e, _)| e)
+                                    .unwrap_or(true);
+                                let dot_color = if running {
+                                    egui::Color32::from_rgb(150, 240, 190)
                                 } else if loading {
-                                    ("◐", egui::Color32::from_rgb(230, 180, 60))
+                                    egui::Color32::from_rgb(230, 180, 60)
+                                } else if !file_exists {
+                                    theme::ERR
                                 } else {
-                                    ("○", egui::Color32::from_rgb(200, 180, 255))
+                                    egui::Color32::from_rgb(200, 180, 255)
                                 };
-                                let _ = dot;
-                                let resp = theme::list_row(
+                                let (badge, badge_color) = if !file_exists {
+                                    (i18n::t("缺失").to_string(), theme::ERR)
+                                } else {
+                                    tags.sidebar_badge()
+                                };
+                                let resp = theme::model_list_row(
                                     ui,
-                                    "",
                                     &m.name,
+                                    &badge,
+                                    badge_color,
                                     &format!(":{}", mport),
                                     dot_color,
                                     is_sel,
                                     running,
+                                    m.pinned,
+                                    !file_exists,
                                 );
                                 if resp.clicked() {
                                     to_select = Some(SelectedItem::Model(m.name.clone()));
@@ -1174,7 +1251,7 @@ impl eframe::App for App {
                                     }
                                 }
                                 let is_strata_m = script::resolve_engine(m) == "strata";
-                                let can_start_m = is_strata_m || !side_llama_dir.is_empty();
+                                let can_start_m = file_exists && (is_strata_m || !side_llama_dir.is_empty());
                                 resp.context_menu(|ui| {
                                     let active = running || loading;
                                     if active {
@@ -1193,6 +1270,23 @@ impl eframe::App for App {
                                         .clicked()
                                     {
                                         ctx_start_model = Some(m.name.clone());
+                                        ui.close_menu();
+                                    }
+                                    let pin_lbl = if m.pinned {
+                                        i18n::t("取消收藏")
+                                    } else {
+                                        i18n::t("置顶收藏")
+                                    };
+                                    if ui.button(pin_lbl).clicked() {
+                                        ctx_pin_model = Some(m.name.clone());
+                                        ui.close_menu();
+                                    }
+                                    if !file_exists
+                                        && ui
+                                            .add_enabled(!side_picking && !active, egui::Button::new(i18n::t("重新定位")))
+                                            .clicked()
+                                    {
+                                        ctx_relocate_model = Some(m.name.clone());
                                         ui.close_menu();
                                     }
                                     ui.separator();
@@ -1363,6 +1457,26 @@ impl eframe::App for App {
                             self.spawn_model_stop(ctx, m);
                         }
                     }
+                    if let Some(mname) = ctx_pin_model {
+                        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == mname) {
+                            entry.pinned = !entry.pinned;
+                            let now_pinned = entry.pinned;
+                            if self.save_models() {
+                                let msg = if now_pinned {
+                                    crate::tf!("已收藏置顶 {}", mname)
+                                } else {
+                                    crate::tf!("已取消收藏 {}", mname)
+                                };
+                                self.set_msg(msg, false);
+                            }
+                        }
+                    }
+                    if let Some(mname) = ctx_relocate_model {
+                        self.spawn_picker(ctx, move || BgUiResult::PickedModelRelocate {
+                            model_name: mname,
+                            path: pick_gguf_file(),
+                        });
+                    }
                     if let Some(sel) = delete_target {
                         match sel.clone() {
                             SelectedItem::Script(path) => {
@@ -1471,6 +1585,7 @@ impl eframe::App for App {
                                 if is_running || is_tuning {
                                     self.set_msg(i18n::t("模型正在运行或调优，请先停止再改名"), true);
                                 } else if self.model_store.rename(old, &new) {
+                                    self.model_states.remove(old);
                                     if self.save_models() {
                                         if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == old) {
                                             self.selected = Some(SelectedItem::Model(new.clone()));
@@ -2275,7 +2390,44 @@ impl eframe::App for App {
                 }
             } else if let Some(m) = self.selected_model() {
                 // 选中模型库模型：和脚本一样有状态卡 / 指标 / 调参
-                ui.label(egui::RichText::new(&m.name).size(20.0).strong());
+                let (model_file_exists, live_sz) =
+                    model_file_status_cached(ui.ctx(), &m.path).unwrap_or((true, m.file_size));
+                let eff_sz = if live_sz > 0 { live_sz } else { m.file_size };
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&m.name).size(20.0).strong());
+                    let star_lbl = if m.pinned { "★" } else { "☆" };
+                    let star_color = if m.pinned { theme::WARN } else { th.text_weak };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(star_lbl).color(star_color).size(16.0),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(if m.pinned {
+                            i18n::t("取消收藏置顶")
+                        } else {
+                            i18n::t("星标收藏置顶")
+                        })
+                        .clicked()
+                    {
+                        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                            entry.pinned = !entry.pinned;
+                            let now_pinned = entry.pinned;
+                            if self.save_models() {
+                                let msg = if now_pinned {
+                                    crate::tf!("已收藏置顶 {}", m.name)
+                                } else {
+                                    crate::tf!("已取消收藏 {}", m.name)
+                                };
+                                self.set_msg(msg, false);
+                            }
+                        }
+                    }
+                    if eff_sz > 0 {
+                        theme::chip(ui, &fmt_bytes(eff_sz), th.text_weak);
+                    }
+                });
                 let (mrunning, mloading, mport) = self.model_state(&m);
                 let mactive = mrunning || mloading;
                 let is_strata = script::resolve_engine(&m) == "strata";
@@ -2397,7 +2549,7 @@ impl eframe::App for App {
                 let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
-                let can_start = is_strata || !llama_dir.is_empty();
+                let can_start = model_file_exists && (is_strata || !llama_dir.is_empty());
                 ui.horizontal(|ui| {
                     if can_start
                         && !mactive
@@ -2420,7 +2572,8 @@ impl eframe::App for App {
                     {
                         open_in_browser(&format!("http://127.0.0.1:{}/", mport));
                     }
-                    if !llama_dir.is_empty()
+                    if model_file_exists
+                        && !llama_dir.is_empty()
                         && !is_strata
                         && ui
                             .add_enabled(!mactive && !tune_busy, egui::Button::new(i18n::t("自动调优")).min_size(egui::vec2(110.0, 40.0)))
@@ -2437,6 +2590,46 @@ impl eframe::App for App {
                         ui.spinner();
                     }
                 });
+
+                if !model_file_exists && !mactive {
+                    let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(if th.dark {
+                            egui::Color32::from_rgb(58, 24, 24)
+                        } else {
+                            egui::Color32::from_rgb(254, 226, 226)
+                        })
+                        .stroke(egui::Stroke::new(1.0_f32, theme::ERR))
+                        .rounding(8.0)
+                        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(i18n::t(
+                                        "⚠ 模型文件不存在（可能已被移动、删除或外接盘未挂载）",
+                                    ))
+                                    .size(12.0)
+                                    .color(theme::ERR),
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !picking,
+                                        egui::Button::new(i18n::t("重新定位文件")).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    let model_name = m.name.clone();
+                                    self.spawn_picker(ui.ctx(), move || {
+                                        BgUiResult::PickedModelRelocate {
+                                            model_name,
+                                            path: pick_gguf_file(),
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                }
 
                 if !mactive {
                     self.external_port_banner(ui, &mport);
@@ -2803,6 +2996,7 @@ impl eframe::App for App {
                                 {
                                     let path_changed = entry.path != npath;
                                     let mmproj_edited = entry.mmproj != nmmproj;
+                                    let old_path = entry.path.clone();
                                     entry.port = np.clone();
                                     entry.path = npath.clone();
                                     entry.mmproj = nmmproj.clone();
@@ -2816,6 +3010,11 @@ impl eframe::App for App {
                                     entry.params.parallel = nparams.parallel;
                                     entry.params.extra = nparams.extra;
                                     if path_changed {
+                                        invalidate_model_file_status_cache(&old_path);
+                                        invalidate_model_file_status_cache(&npath);
+                                        if let Ok(md) = std::fs::metadata(&npath) {
+                                            entry.file_size = md.len();
+                                        }
                                         let is_strata_ext = script::is_strata_file(&npath);
                                         entry.arch = if is_strata_ext {
                                             String::new()
@@ -2824,8 +3023,12 @@ impl eframe::App for App {
                                                 .map(|g| g.arch)
                                                 .unwrap_or_default()
                                         };
-                                        if !mmproj_edited && entry.mmproj.is_empty() {
-                                            entry.mmproj = script::find_mmproj(&npath).unwrap_or_default();
+                                        let mm_missing = !entry.mmproj.is_empty()
+                                            && !file_exists_cached(&entry.mmproj);
+                                        if !mmproj_edited && (entry.mmproj.is_empty() || mm_missing) {
+                                            if let Some(mm) = script::find_mmproj(&npath) {
+                                                entry.mmproj = mm;
+                                            }
                                         }
                                     }
                                 }
@@ -2969,10 +3172,8 @@ impl eframe::App for App {
                 self.strata_params_num = None;
                 self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
             }
-            let models = super::library::collect_dropped_model_paths(other_paths);
-            if !models.is_empty() {
-                let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-                self.add_models_from_paths(ctx, models, &llama_dir);
+            if !other_paths.is_empty() {
+                self.spawn_import_scan(ctx, other_paths, false);
             } else if imported_strata.is_empty() {
                 if let Some(e) = strata_err {
                     self.set_msg(e, true);
