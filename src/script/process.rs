@@ -139,6 +139,37 @@ pub fn clear_launch_pid(key: &str) {
     }
 }
 
+/// 从 `ps -axo pid=,ppid=` 输出中递归收集 `root_pid` 的全部后代 PID（不含自身，纯函数便于单测）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn collect_descendant_pids(root_pid: u32, ps_pid_ppid: &str) -> Vec<u32> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for line in ps_pid_ppid.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(p), Some(pp)) = (it.next(), it.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid)) = (p.parse::<u32>(), pp.parse::<u32>()) {
+            if pid != 0 && pid != ppid {
+                children.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root_pid];
+    let mut seen = std::collections::HashSet::from([root_pid]);
+    while let Some(cur) = stack.pop() {
+        if let Some(kids) = children.get(&cur) {
+            for &k in kids {
+                if seen.insert(k) {
+                    out.push(k);
+                    stack.push(k);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 按 PID 精准结束进程（及其子进程树），避免按镜像名 `taskkill /IM` 误杀外部同名进程。
 pub fn kill_pid_tree(pid: u32) {
     if pid == 0 {
@@ -146,18 +177,48 @@ pub fn kill_pid_tree(pid: u32) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = crate::proc::hidden(sys_tool("taskkill"))
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .output();
+        let mut cmd = crate::proc::hidden(sys_tool("taskkill"));
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+        let _ = crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(5), false);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 无 setsid，bash 脚本派生多层子进程时 `pkill -P` 只杀 1 层；
+        // 通过 `ps -axo pid=,ppid=` 递归收集整棵子树后再统一 SIGTERM -> SIGKILL。
+        let mut ps_cmd = crate::proc::hidden("ps");
+        ps_cmd.args(["-axo", "pid=,ppid="]);
+        let (_, ps_out) = crate::system::run_cmd_timeout(ps_cmd, std::time::Duration::from_secs(3), false);
+        let mut targets = collect_descendant_pids(pid, &ps_out);
+        targets.push(pid);
+        let pid_args: Vec<String> = targets.iter().map(|p| p.to_string()).collect();
+        let mut term = crate::proc::hidden("kill");
+        term.arg("-TERM").args(&pid_args);
+        let _ = crate::system::run_cmd_timeout(term, std::time::Duration::from_secs(3), false);
+        for _ in 0..5 {
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        if targets.iter().any(|&p| pid_alive(p)) {
+            let mut kill = crate::proc::hidden("kill");
+            kill.arg("-KILL").args(&pid_args);
+            let _ = crate::system::run_cmd_timeout(kill, std::time::Duration::from_secs(3), false);
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let s = pid.to_string();
         let pg = format!("-{}", pid);
-        // 引擎用 setsid 启动时 pid 即进程组长：先向进程组和直接子进程发 SIGTERM，再兜底 SIGKILL
-        let _ = crate::proc::hidden("kill").args(["-TERM", "--", &pg]).output();
-        let _ = crate::proc::hidden("pkill").args(["-TERM", "-P", &s]).output();
-        let _ = crate::proc::hidden("kill").args(["-TERM", &s]).output();
+        let run_quick = |prog: &str, args: &[&str]| {
+            let mut c = crate::proc::hidden(prog);
+            c.args(args);
+            let _ = crate::system::run_cmd_timeout(c, std::time::Duration::from_secs(3), false);
+        };
+        // Linux 引擎用 setsid 启动时 pid 即进程组长：先向进程组和直接子进程发 SIGTERM，再兜底 SIGKILL
+        run_quick("kill", &["-TERM", "--", &pg]);
+        run_quick("pkill", &["-TERM", "-P", &s]);
+        run_quick("kill", &["-TERM", &s]);
         for _ in 0..5 {
             if !pid_alive(pid) {
                 break;
@@ -165,9 +226,9 @@ pub fn kill_pid_tree(pid: u32) {
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
         if pid_alive(pid) {
-            let _ = crate::proc::hidden("kill").args(["-KILL", "--", &pg]).output();
-            let _ = crate::proc::hidden("pkill").args(["-KILL", "-P", &s]).output();
-            let _ = crate::proc::hidden("kill").args(["-KILL", &s]).output();
+            run_quick("kill", &["-KILL", "--", &pg]);
+            run_quick("pkill", &["-KILL", "-P", &s]);
+            run_quick("kill", &["-KILL", &s]);
         }
     }
     invalidate_port_cache();
@@ -304,6 +365,16 @@ fn pid_alive_cached(pid: u32) -> bool {
     alive
 }
 
+/// 解析 `ps -o stat= -p <pid>` 输出，排除空输出与僵尸/已退出状态（Z/X）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(super) fn parse_unix_ps_stat_alive(stat: &str) -> bool {
+    let s = stat.trim();
+    if s.is_empty() {
+        return false;
+    }
+    !matches!(s.chars().next(), Some('Z') | Some('X') | Some('x'))
+}
+
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -341,11 +412,11 @@ fn pid_alive(pid: u32) -> bool {
             let state = stat[rp + 1..].trim_start().chars().next();
             !matches!(state, Some('Z') | Some('X') | Some('x') | None)
         } else {
-            // macOS 等无 /proc 平台回退：kill -0 检测存活
-            crate::proc::hidden("kill")
-                .args(["-0", &pid.to_string()])
-                .output()
-                .is_ok_and(|o| o.status.success())
+            // macOS 等无 /proc 平台：`kill -0` 对僵尸进程仍返回 0，改用 `ps -o stat= -p <pid>` 排除 Z/X
+            let mut cmd = crate::proc::hidden("ps");
+            cmd.args(["-o", "stat=", "-p", &pid.to_string()]);
+            let (ok, out) = crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(3), false);
+            ok && parse_unix_ps_stat_alive(&out)
         }
     }
 }

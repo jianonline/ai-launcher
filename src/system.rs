@@ -1633,13 +1633,24 @@ pub(crate) fn strata_components_dir_with_hint(hint: Option<&str>) -> Option<std:
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        let p = std::path::PathBuf::from(home)
+        let p = std::path::PathBuf::from(&home)
             .join(".local")
             .join("share")
             .join("strata")
             .join("components");
         if p.is_dir() {
             return Some(p);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mac_p = std::path::PathBuf::from(&home)
+                .join("Library")
+                .join("Application Support")
+                .join("Strata")
+                .join("components");
+            if mac_p.is_dir() {
+                return Some(mac_p);
+            }
         }
     }
     None

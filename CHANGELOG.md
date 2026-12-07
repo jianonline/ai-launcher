@@ -5,6 +5,34 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.1] - 2026-12-06
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 macOS GitHub Actions 构建失败 (`macos-14` 已退役)**：`.github/workflows/build.yml` 将 `build-macos-arm64` 与 `build-macos-x64` 从已退役的 `macos-14` 升级为 `macos-15`（Apple Silicon ARM64），解决 `The configuration 'macos-14-arm64-us-default' is not supported` 报错。
+- **修复 macOS `kill_pid_tree` 漏杀多层孙进程且无超时保护**：`src/script/process.rs` 新增 `collect_descendant_pids()`，在 macOS 上通过 `ps -axo pid=,ppid=` 递归收集整棵进程子树并统一 `SIGTERM → SIGKILL` 清理，解决无 `setsid` 时 `bash` 派生的多层 `llama-server` / `python` 孙进程残留问题；同步为全平台 `kill_pid_tree` 与 `launch.rs` 非 Windows `pkill` 兜底调用补齐 3~5 秒超时保护。
+- **修复 macOS `pid_alive` 将僵尸进程误判为存活**：无 `/proc` 平台不再使用对僵尸进程 (`Z`) 仍返回 0 的 `kill -0`，改为 `ps -o stat= -p <pid>` 并通过 `parse_unix_ps_stat_alive()` 排除 `Z`/`X` 状态。
+- **修复 macOS Strata 组件目录与根目录选择/字体边界**：`strata_components_dir_with_hint()` 补齐 `~/Library/Application Support/Strata/components` 探测；`pick_directory()` 选中 `/` 根目录时不再因剥离末尾 `/` 变为空串；`cjk_font_candidates()` / `jp_font_candidates()` 适配 macOS 15+ 实际系统字体（补入 `STHeiti Medium.ttc` 与 `Hiragino Sans GB.ttc`）。
+- **增强 macOS 自动更新兼容性**：`update.rs` 的 Unix 更新脚本在 `chmod +x` 后自动尝试 `xattr -d com.apple.quarantine` 移除隔离属性，避免新版二进制被 Gatekeeper 拦截。
+
+#### 测试 (Testing)
+- 新增 `test_collect_descendant_pids_and_unix_ps_stat` 单元测试覆盖递归进程子树收集与 Unix `ps stat` 僵尸状态过滤。
+
+### English
+
+#### Fixed
+- **Fixed macOS GitHub Actions failure (retired `macos-14` runner)**: Migrated `build-macos-arm64` and `build-macos-x64` in `.github/workflows/build.yml` from retired `macos-14` to `macos-15` (resolving `The configuration 'macos-14-arm64-us-default' is not supported`).
+- **Fixed incomplete grandchild cleanup & missing timeouts in `kill_pid_tree` on macOS**: Added `collect_descendant_pids()` in `src/script/process.rs` to recursively collect all descendant PIDs via `ps -axo pid=,ppid=` on macOS before `SIGTERM -> SIGKILL`, and routed `kill_pid_tree` plus non-Windows `pkill` fallbacks in `launch.rs` through `run_cmd_timeout`.
+- **Fixed zombie processes reported as alive in macOS `pid_alive`**: Replaced `kill -0` (which succeeds on zombie processes) with `ps -o stat= -p <pid>` and `parse_unix_ps_stat_alive()` to exclude `Z`/`X` states.
+- **Fixed macOS Strata components lookup, root-folder picker & macOS 15+ font fallbacks**: Added `~/Library/Application Support/Strata/components` to `strata_components_dir_with_hint()`, preserved `"/"` in macOS `pick_directory()`, and added `STHeiti Medium.ttc` and `Hiragino Sans GB.ttc` to macOS font fallbacks.
+- **Hardened macOS self-update**: Added best-effort `xattr -d com.apple.quarantine` in `build_unix_update_script()` after `chmod +x` so updated binaries are not blocked by Gatekeeper.
+
+#### Testing
+- Added `test_collect_descendant_pids_and_unix_ps_stat` covering recursive descendant PID collection and Unix `ps stat` zombie filtering.
+
+---
+
 ## [v1.3.0] - 2026-12-06
 
 ### 简体中文

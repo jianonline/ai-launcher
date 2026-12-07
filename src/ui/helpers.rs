@@ -285,7 +285,8 @@ if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Enc
         let prompt = i18n::t("选择文件夹").replace('"', "'");
         let script = format!("POSIX path of (choose folder with prompt \"{}\")", prompt);
         let path = osascript_pick(&script)?;
-        let p = std::path::PathBuf::from(path.trim_end_matches('/'));
+        let trimmed = path.trim_end_matches('/');
+        let p = std::path::PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed });
         if p.is_dir() { Some(p) } else { None }
     }
 
@@ -530,6 +531,7 @@ fn cjk_font_candidates() -> Vec<String> {
     {
         [
             "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
             "/System/Library/Fonts/STHeiti Light.ttc",
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
         ]
@@ -572,6 +574,7 @@ fn jp_font_candidates() -> Vec<String> {
         [
             "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
             "/System/Library/Fonts/Hiragino Sans W3.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
             "/System/Library/Fonts/AquaKana.ttc",
         ]
         .iter()

@@ -1790,3 +1790,25 @@ fn test_strata_modern_params_launch_and_config() {
     let reparsed = StrataTuneParams::from_content(&written);
     assert_eq!(reparsed, sp);
 }
+
+#[test]
+fn test_collect_descendant_pids_and_unix_ps_stat() {
+    let ps = "\
+  100   1
+  200 100
+  300 200
+  400 100
+  500   1
+  600 500
+";
+    let mut kids = super::process::collect_descendant_pids(100, ps);
+    kids.sort();
+    assert_eq!(kids, vec![200, 300, 400]);
+    assert!(super::process::collect_descendant_pids(999, ps).is_empty());
+
+    assert!(super::process::parse_unix_ps_stat_alive("S+"));
+    assert!(super::process::parse_unix_ps_stat_alive("  R  "));
+    assert!(!super::process::parse_unix_ps_stat_alive("Z+"));
+    assert!(!super::process::parse_unix_ps_stat_alive("X"));
+    assert!(!super::process::parse_unix_ps_stat_alive(""));
+}

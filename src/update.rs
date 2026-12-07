@@ -245,6 +245,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
         "w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
          bak='{exe}.old'; rm -f \"$bak\"; \
          if cp -f '{tmp}' '{exe}.new' && chmod +x '{exe}.new'; then \
+           xattr -d com.apple.quarantine '{exe}.new' 2>/dev/null || true; \
            cp -f '{exe}' \"$bak\" 2>/dev/null || true; \
            if mv -f '{exe}.new' '{exe}'; then \
              rm -f '{tmp}'; \

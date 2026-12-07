@@ -1244,12 +1244,12 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
                 kill_pid_tree(pid);
             }
         } else {
-            let _ = crate::proc::hidden("pkill")
-                .args([
-                    "-f",
-                    &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", port),
-                ])
-                .output();
+            let mut pk = crate::proc::hidden("pkill");
+            pk.args([
+                "-f",
+                &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", port),
+            ]);
+            let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
         }
         invalidate_port_cache();
         crate::tf!("已停止 {}", model.name)
@@ -1375,19 +1375,19 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
         if !killed && port_ok {
             let p_str = port.trim();
             if s.kind == ScriptKind::Llama {
-                let _ = crate::proc::hidden("pkill")
-                    .args([
-                        "-f",
-                        &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
-                    ])
-                    .output();
+                let mut pk = crate::proc::hidden("pkill");
+                pk.args([
+                    "-f",
+                    &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                ]);
+                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
             } else if matches!(s.kind, ScriptKind::Sd | ScriptKind::Diffusers) {
-                let _ = crate::proc::hidden("pkill")
-                    .args([
-                        "-f",
-                        &format!(r"main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
-                    ])
-                    .output();
+                let mut pk = crate::proc::hidden("pkill");
+                pk.args([
+                    "-f",
+                    &format!(r"main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                ]);
+                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
             }
         }
         clear_port_override(&skey);
