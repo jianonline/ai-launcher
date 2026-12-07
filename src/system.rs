@@ -2683,7 +2683,7 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
         } else {
             items.push(EnvItem::info("GPU / Metal", crate::i18n::t("未检测到")));
         }
-        return items;
+        items
     }
 
     #[cfg(not(target_os = "macos"))]

@@ -1100,10 +1100,10 @@ pub(super) fn port_pid(port: &str) -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        return lsof_listening_entries()
+        lsof_listening_entries()
             .into_iter()
             .find(|(p, pid, _)| p == want && *pid != 0)
-            .map(|(_, pid, _)| pid.to_string());
+            .map(|(_, pid, _)| pid.to_string())
     }
     #[cfg(not(target_os = "macos"))]
     {
