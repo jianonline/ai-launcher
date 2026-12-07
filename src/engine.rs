@@ -426,7 +426,7 @@ try {{
     if ($r.draft) {{ continue }}
     foreach ($pat in $pats) {{
       $a = $r.assets | Where-Object {{ $_.name -like $pat }} | Select-Object -First 1
-      if ($a) {{ $pick = [ordered]@{{ tag = $r.tag_name; name = $a.name; url = $a.browser_download_url; size = [int64]$a.size }}; break }}
+      if ($a) {{ $pick = [ordered]@{{ tag = $r.tag_name; name = $a.name; url = $a.browser_download_url; size = [int64]$a.size; digest = [string]$a.digest }}; break }}
     }}
     if ($pick) {{ break }}
   }}
@@ -440,6 +440,15 @@ try {{
   if (-not $ok) {{
     SetProg '下载' 0 $pick.name $false $false $pick.tag ''
     Get-File $pick.url $zip $pick.size '下载' $pick.tag
+  }}
+  if ($pick.digest -match '^sha256:([0-9a-fA-F]{{64}})$') {{
+    SetProg '校验' 100 '正在校验 sha256' $false $false $pick.tag ''
+    $wantHash = $Matches[1].ToLower()
+    $gotHash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+    if ($gotHash -ne $wantHash) {{
+      Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+      throw ('sha256 不匹配：' + $gotHash)
+    }}
   }}
   SetProg '解压' 100 '正在展开压缩包' $false $false $pick.tag ''
   $tmp = Join-Path $root ('_tmp-' + $pick.tag)
@@ -666,7 +675,7 @@ for r in rels:
         for a in assets:
             name = a.get('name') or ''
             if fnmatch.fnmatch(name, pat):
-                print(f"{{r.get('tag_name','')}}\t{{name}}\t{{a.get('browser_download_url','')}}\t{{int(a.get('size') or 0)}}")
+                print(f"{{r.get('tag_name','')}}\t{{name}}\t{{a.get('browser_download_url','')}}\t{{int(a.get('size') or 0)}}\t{{a.get('digest') or ''}}")
                 sys.exit(0)
 PY
 )"
@@ -677,6 +686,7 @@ tag="$(printf '%s' "$pick" | cut -f 1)"
 name="$(printf '%s' "$pick" | cut -f 2)"
 url="$(printf '%s' "$pick" | cut -f 3)"
 size="$(printf '%s' "$pick" | cut -f 4)"
+digest="$(printf '%s' "$pick" | cut -f 5)"
 archive="$root/downloads/$name"
 
 need_dl=1
@@ -727,6 +737,21 @@ if [ "$need_dl" = "1" ]; then
       rm -f "$archive"
       fail "下载不完整：收到 $got / $size 字节"
     fi
+  fi
+fi
+
+want_hash="$(printf '%s' "$digest" | sed 's/^sha256://' | tr 'A-F' 'a-f')"
+if [ "${{#want_hash}}" = "64" ]; then
+  set_prog true "校验" 100 "正在校验 sha256" false false "$tag" ""
+  got_hash=""
+  if command -v shasum >/dev/null 2>&1; then
+    got_hash="$(shasum -a 256 "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    got_hash="$(sha256sum "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
+  fi
+  if [ -n "$got_hash" ] && [ "$got_hash" != "$want_hash" ]; then
+    rm -f "$archive"
+    fail "sha256 不匹配：$got_hash"
   fi
 fi
 

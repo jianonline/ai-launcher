@@ -595,6 +595,36 @@ pub fn open_folder(path: &str) -> Result<String, String> {
     Ok(crate::tf!("已打开 {}", t))
 }
 
+/// 在系统文件管理器中定位并高亮文件（Windows: `explorer /select,`；macOS: `open -R`；Linux 回退打开所在目录）。
+pub fn reveal_file(path: &std::path::Path) -> Result<String, String> {
+    if path.as_os_str().is_empty() {
+        return Err(crate::i18n::t("文件路径为空").to_string());
+    }
+    if path.is_file() {
+        let p = path.to_string_lossy().to_string();
+        #[cfg(target_os = "windows")]
+        {
+            let _ = crate::proc::hidden("explorer")
+                .arg(format!("/select,{}", p))
+                .spawn();
+            return Ok(crate::tf!("已打开 {}", p));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = crate::proc::hidden("open").args(["-R", &p]).spawn();
+            return Ok(crate::tf!("已打开 {}", p));
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            if let Some(parent) = path.parent() {
+                return open_folder(&parent.to_string_lossy());
+            }
+            return Err(crate::tf!("目录不存在：{}", p));
+        }
+    }
+    open_folder(&path.to_string_lossy())
+}
+
 pub fn make_workflow_script(
     base: &ModelScript,
     file: &str,

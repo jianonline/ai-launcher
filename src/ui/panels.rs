@@ -616,8 +616,10 @@ impl eframe::App for App {
                 }
                 ui.separator();
 
-                // 删除/导入按钮
-                let mut do_delete = false;
+                // 删除/导入按钮（右键菜单与顶部「删除选中」共用 delete_target）
+                let mut delete_target: Option<SelectedItem> = None;
+                let mut reveal_target: Option<std::path::PathBuf> = None;
+                let mut copy_url_target: Option<String> = None;
                 let mut do_import = false;
                 ui.horizontal(|ui| {
                     if ui
@@ -627,7 +629,7 @@ impl eframe::App for App {
                         )
                         .clicked()
                     {
-                        do_delete = true;
+                        delete_target = self.selected.clone();
                     }
                     if ui
                         .add(egui::Button::new(egui::RichText::new(i18n::t("导入脚本")).size(12.0)))
@@ -636,79 +638,6 @@ impl eframe::App for App {
                         do_import = true;
                     }
                 });
-
-                if do_delete {
-                    if let Some(sel) = self.selected.clone() {
-                        match sel {
-                            SelectedItem::Script(path) => {
-                                if let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() {
-                                    if s.running || s.loading {
-                                        self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
-                                    } else if let Err(e) = std::fs::remove_file(&s.path) {
-                                        self.set_msg(crate::tf!("删除失败：{}", e), true);
-                                    } else {
-                                        let skey = script::script_key(&s);
-                                        script::clear_launch_pid(&skey);
-                                        script::clear_launch_mark(&skey);
-                                        script::clear_port_override(&skey);
-                                        self.launching.remove(&skey);
-                                        self.was_running.remove(&skey);
-                                        if self.edit_script_port_key.as_deref() == Some(skey.as_str()) {
-                                            self.edit_script_port_key = None;
-                                        }
-                                        if self.tune_num.as_deref() == Some(skey.as_str()) {
-                                            self.tune_num = None;
-                                        }
-                                        if self.strata_params_num.as_deref() == Some(skey.as_str()) {
-                                            self.strata_params_num = None;
-                                        }
-                                        if self.comfy_num.as_deref() == Some(skey.as_str()) {
-                                            self.comfy_num = None;
-                                        }
-                                        self.set_msg(crate::tf!("已删除 {} 号脚本", s.num), false);
-                                        self.selected = None;
-                                        self.refresh();
-                                    }
-                                }
-                            }
-                            SelectedItem::Model(name) => {
-                                let is_running = self
-                                    .model_store
-                                    .models
-                                    .iter()
-                                    .find(|x| x.name == name)
-                                    .is_some_and(|m| {
-                                        let (r, l, _) = self.model_state(m);
-                                        r || l
-                                    });
-                                let is_tuning = self
-                                    .tune_busy
-                                    .load(std::sync::atomic::Ordering::SeqCst);
-                                if is_running || is_tuning {
-                                    self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
-                                } else {
-                                    let mkey = format!("m:{}", name);
-                                    script::clear_launch_pid(&mkey);
-                                    script::clear_launch_mark(&mkey);
-                                    script::clear_port_override(&mkey);
-                                    self.model_states.remove(&name);
-                                    if self
-                                        .edit_key
-                                        .as_deref()
-                                        .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
-                                    {
-                                        self.edit_key = None;
-                                    }
-                                    self.model_store.remove(&name);
-                                    if self.save_models() {
-                                        self.set_msg(crate::tf!("已删除模型 {}", name), false);
-                                    }
-                                    self.selected = None;
-                                }
-                            }
-                        }
-                    }
-                }
 
                 if do_import {
                     // 选脚本文件放后台线程（Windows 是 .bat，Linux 是 .sh），弹窗期间窗口保持响应
@@ -756,63 +685,98 @@ impl eframe::App for App {
                             }
                         }
                         for s in rows {
-                        let item = SelectedItem::Script(s.path.clone());
-                        // 正在原地改名：用输入框顶掉这一行
-                        if self.editing.as_ref() == Some(&item) {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.editing_buf)
-                                    .desired_width(ui.available_width() - 12.0),
-                            );
-                            if self.edit_focus {
-                                resp.request_focus();
-                                self.edit_focus = false;
+                            let item = SelectedItem::Script(s.path.clone());
+                            // 正在原地改名：用输入框顶掉这一行
+                            if self.editing.as_ref() == Some(&item) {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.editing_buf)
+                                        .desired_width(ui.available_width() - 12.0),
+                                );
+                                if self.edit_focus {
+                                    resp.request_focus();
+                                    self.edit_focus = false;
+                                    continue;
+                                }
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    self.editing = None;
+                                } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) || resp.lost_focus() {
+                                    commit_edit = Some(item.clone());
+                                }
                                 continue;
                             }
-                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                self.editing = None;
-                            } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) || resp.lost_focus() {
-                                commit_edit = Some(item.clone());
-                            }
-                            continue;
-                        }
-                        let is_sel = matches!(&self.selected, Some(SelectedItem::Script(p)) if p == &s.path);
-                        let (dot, color) = if s.running {
-                            ("●", egui::Color32::from_rgb(70, 200, 120))
-                        } else if s.loading {
-                            ("◐", egui::Color32::from_rgb(230, 180, 60))
-                        } else {
-                            ("○", egui::Color32::from_rgb(150, 150, 150))
-                        };
-                        let _ = dot;
-                        let no = format!("{}{}", script::no_prefix(s.kind), s.num);
-                        let resp = theme::list_row(
-                            ui,
-                            &no,
-                            &s.name,
-                            &format!(":{}", s.port),
-                            color,
-                            is_sel,
-                            s.running,
-                        );
-                        if resp.clicked() {
-                            to_select = Some(SelectedItem::Script(s.path.clone()));
-                            let now = std::time::Instant::now();
-                            let dbl = matches!(
-                                &self.last_click,
-                                Some((prev, t)) if prev == &item
-                                    && now.duration_since(*t) < std::time::Duration::from_millis(500)
-                            );
-                            if dbl {
-                                self.editing = Some(item.clone());
-                                self.editing_buf = s.name.clone();
-                                self.edit_focus = true;
-                                self.last_click = None;
+                            let is_sel = matches!(&self.selected, Some(SelectedItem::Script(p)) if p == &s.path);
+                            let (dot, color) = if s.running {
+                                ("●", egui::Color32::from_rgb(70, 200, 120))
+                            } else if s.loading {
+                                ("◐", egui::Color32::from_rgb(230, 180, 60))
                             } else {
-                                self.last_click = Some((item.clone(), now));
+                                ("○", egui::Color32::from_rgb(150, 150, 150))
+                            };
+                            let _ = dot;
+                            let no = format!("{}{}", script::no_prefix(s.kind), s.num);
+                            let resp = theme::list_row(
+                                ui,
+                                &no,
+                                &s.name,
+                                &format!(":{}", s.port),
+                                color,
+                                is_sel,
+                                s.running,
+                            );
+                            if resp.clicked() {
+                                to_select = Some(SelectedItem::Script(s.path.clone()));
+                                let now = std::time::Instant::now();
+                                let dbl = matches!(
+                                    &self.last_click,
+                                    Some((prev, t)) if prev == &item
+                                        && now.duration_since(*t) < std::time::Duration::from_millis(500)
+                                );
+                                if dbl {
+                                    self.editing = Some(item.clone());
+                                    self.editing_buf = s.name.clone();
+                                    self.edit_focus = true;
+                                    self.last_click = None;
+                                } else {
+                                    self.last_click = Some((item.clone(), now));
+                                }
                             }
+                            resp.context_menu(|ui| {
+                                if ui.button(i18n::t("打开所在位置")).clicked() {
+                                    reveal_target = Some(s.path.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button(i18n::t("改名")).clicked() {
+                                    self.editing = Some(item.clone());
+                                    self.editing_buf = s.name.clone();
+                                    self.edit_focus = true;
+                                    ui.close_menu();
+                                }
+                                let api_suffix = if s.kind == ScriptKind::Sd { "/" } else { "/v1" };
+                                let api_url = format!("http://127.0.0.1:{}{}", s.port, api_suffix);
+                                if ui.button(i18n::t("复制接口地址")).clicked() {
+                                    copy_url_target = Some(api_url);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                let locked = s.running || s.loading;
+                                if ui
+                                    .add_enabled(
+                                        !locked,
+                                        egui::Button::new(
+                                            egui::RichText::new(i18n::t("删除")).color(if locked {
+                                                th.text_weak
+                                            } else {
+                                                theme::ERR
+                                            }),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    delete_target = Some(SelectedItem::Script(s.path.clone()));
+                                    ui.close_menu();
+                                }
+                            });
                         }
-                    }
-
                     }
 
                     // 第二段：模型库模型（按解析出的实际引擎匹配「全部」「llama」「strata」筛选）
@@ -832,6 +796,7 @@ impl eframe::App for App {
                         if !models.is_empty() {
                             ui.add_space(6.0);
                             theme::section(ui, i18n::t("模型库"));
+                            let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
                             for m in models.iter() {
                                 let item = SelectedItem::Model(m.name.clone());
                                 if self.editing.as_ref() == Some(&item) {
@@ -887,6 +852,126 @@ impl eframe::App for App {
                                         self.last_click = None;
                                     } else {
                                         self.last_click = Some((item.clone(), now));
+                                    }
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button(i18n::t("打开所在位置")).clicked() {
+                                        reveal_target = Some(std::path::PathBuf::from(&m.path));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(i18n::t("改名")).clicked() {
+                                        self.editing = Some(item.clone());
+                                        self.editing_buf = m.name.clone();
+                                        self.edit_focus = true;
+                                        ui.close_menu();
+                                    }
+                                    let api_url = format!("http://127.0.0.1:{}/v1", mport);
+                                    if ui.button(i18n::t("复制接口地址")).clicked() {
+                                        copy_url_target = Some(api_url);
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    let locked = running || loading || tune_busy;
+                                    if ui
+                                        .add_enabled(
+                                            !locked,
+                                            egui::Button::new(
+                                                egui::RichText::new(i18n::t("删除")).color(if locked {
+                                                    th.text_weak
+                                                } else {
+                                                    theme::ERR
+                                                }),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        delete_target = Some(SelectedItem::Model(m.name.clone()));
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(p) = reveal_target {
+                        match script::reveal_file(&p) {
+                            Ok(m) => self.set_msg(m, false),
+                            Err(e) => self.set_msg(e, true),
+                        }
+                    }
+                    if let Some(url) = copy_url_target {
+                        ctx.copy_text(url.clone());
+                        self.set_msg(crate::tf!("已复制 {}", url), false);
+                    }
+                    if let Some(sel) = delete_target {
+                        match sel.clone() {
+                            SelectedItem::Script(path) => {
+                                if let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() {
+                                    if s.running || s.loading {
+                                        self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
+                                    } else if let Err(e) = std::fs::remove_file(&s.path) {
+                                        self.set_msg(crate::tf!("删除失败：{}", e), true);
+                                    } else {
+                                        let skey = script::script_key(&s);
+                                        script::clear_launch_pid(&skey);
+                                        script::clear_launch_mark(&skey);
+                                        script::clear_port_override(&skey);
+                                        self.launching.remove(&skey);
+                                        self.was_running.remove(&skey);
+                                        if self.edit_script_port_key.as_deref() == Some(skey.as_str()) {
+                                            self.edit_script_port_key = None;
+                                        }
+                                        if self.tune_num.as_deref() == Some(skey.as_str()) {
+                                            self.tune_num = None;
+                                        }
+                                        if self.strata_params_num.as_deref() == Some(skey.as_str()) {
+                                            self.strata_params_num = None;
+                                        }
+                                        if self.comfy_num.as_deref() == Some(skey.as_str()) {
+                                            self.comfy_num = None;
+                                        }
+                                        self.set_msg(crate::tf!("已删除 {} 号脚本", s.num), false);
+                                        if self.selected.as_ref() == Some(&sel) {
+                                            self.selected = None;
+                                        }
+                                        self.refresh();
+                                    }
+                                }
+                            }
+                            SelectedItem::Model(name) => {
+                                let is_running = self
+                                    .model_store
+                                    .models
+                                    .iter()
+                                    .find(|x| x.name == name)
+                                    .is_some_and(|m| {
+                                        let (r, l, _) = self.model_state(m);
+                                        r || l
+                                    });
+                                let is_tuning = self
+                                    .tune_busy
+                                    .load(std::sync::atomic::Ordering::SeqCst);
+                                if is_running || is_tuning {
+                                    self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
+                                } else {
+                                    let mkey = format!("m:{}", name);
+                                    script::clear_launch_pid(&mkey);
+                                    script::clear_launch_mark(&mkey);
+                                    script::clear_port_override(&mkey);
+                                    self.model_states.remove(&name);
+                                    if self
+                                        .edit_key
+                                        .as_deref()
+                                        .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
+                                    {
+                                        self.edit_key = None;
+                                    }
+                                    self.model_store.remove(&name);
+                                    if self.save_models() {
+                                        self.set_msg(crate::tf!("已删除模型 {}", name), false);
+                                    }
+                                    if self.selected.as_ref() == Some(&sel) {
+                                        self.selected = None;
                                     }
                                 }
                             }

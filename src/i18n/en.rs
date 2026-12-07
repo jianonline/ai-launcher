@@ -607,4 +607,8 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("运行配置端口同步失败：{}", "failed to sync run-config port: {}"),
     ("当前应用正运行在 macOS 隔离只读路径，请先将 AI Launcher.app 拖入「应用程序」文件夹后再更新", "App is running from a read-only macOS App Translocation path; drag AI Launcher.app into Applications first"),
     ("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），拉取最新 llama.cpp 发行版", "Auto-detects OS/arch & GPU (Metal / CUDA / ROCm / Vulkan / CPU) and downloads the latest llama.cpp release"),
+    ("打开所在位置", "Reveal in file manager"),
+    ("复制接口地址", "Copy endpoint URL"),
+    ("文件路径为空", "File path is empty"),
+    ("查看更新日志", "View update log"),
 ];

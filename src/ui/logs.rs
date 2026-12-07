@@ -292,6 +292,13 @@ impl App {
                     && self.spawn_app_update_check(ui.ctx(), true) {
                         self.set_msg(i18n::t("正在检查新版本…"), false);
                     }
+                let upd_log = engine::appdata_dir().join("update.log");
+                if upd_log.is_file() && ui.small_button(i18n::t("查看更新日志")).clicked() {
+                    match script::reveal_file(&upd_log) {
+                        Ok(m) => self.set_msg(m, false),
+                        Err(e) => self.set_msg(e, true),
+                    }
+                }
                 if upd_busy {
                     ui.spinner();
                 } else if let Some(upd) = upd_snap.as_ref() {

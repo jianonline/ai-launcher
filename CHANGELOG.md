@@ -5,6 +5,32 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.5] - 2026-12-07
+
+### 简体中文
+
+#### 新增 (Added)
+- **左侧脚本与模型列表支持右键快捷菜单 (`src/ui/panels.rs`、`src/script/comfy.rs`)**：
+  - 右键点击左侧任意脚本或模型库条目，弹出快捷菜单，支持 **打开所在位置**（新增 `script::reveal_file()`：Windows 通过 `explorer /select,`、macOS 通过 `open -R` 直接高亮定位到具体脚本或模型文件，Linux 打开所在目录）、**改名**（原地进入重命名）、**复制接口地址** 以及 **删除**（运行/加载/调优中自动禁用保护，且删除非当前选中项时不丢失原有选中状态）。
+- **`llama.cpp` 自动下载全平台接入 SHA-256 摘要校验 (`src/engine.rs`)**：
+  - Windows (`engine-llama.ps1`) 与 macOS/Linux (`engine-llama.sh`) 读取 GitHub Releases 资产 `digest` 字段并在解压前执行原生 SHA-256 校验（`Get-FileHash` / `shasum -a 256` / `sha256sum`），摘要不匹配时自动删除损坏包并报错，与 `Strata` 和应用自更新安全标准一致。
+- **「关于」页新增「查看更新日志」快捷入口 (`src/ui/logs.rs`)**：
+  - 当数据目录存在 `update.log` 时自动展示「查看更新日志」按钮，一键定位日志文件方便排查自动更新问题。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐全部 610 条键（0 重复、0 缺失）。
+
+### English
+
+#### Added
+- **Right-click context menu for sidebar scripts & Model Library entries (`src/ui/panels.rs`, `src/script/comfy.rs`)**:
+  - Right-clicking any script or Model Library row opens a context menu with **Reveal in file manager** (new `script::reveal_file()`: highlights the exact file via `explorer /select,` on Windows and `open -R` on macOS, or opens the parent folder on Linux), **Rename** (in-place), **Copy endpoint URL**, and **Delete** (automatically disabled while running/loading/tuning, and preserves current selection when deleting another row).
+- **SHA-256 digest verification for `llama.cpp` auto-downloads across all platforms (`src/engine.rs`)**:
+  - Both Windows (`engine-llama.ps1`) and macOS/Linux (`engine-llama.sh`) read the GitHub Releases `digest` field and verify the archive via native SHA-256 (`Get-FileHash` / `shasum -a 256` / `sha256sum`) before extraction, deleting corrupt archives on mismatch.
+- **Quick "View update log" button on the About page (`src/ui/logs.rs`)**:
+  - Automatically displays a "View update log" button whenever `update.log` exists in the app data directory to reveal it in one click.
+- **5-language i18n parity**: Added all new strings across `en`, `zh_tw`, `ja`, and `ko` (610 entries, 0 duplicates, 0 missing).
+
+---
+
 ## [v1.3.4] - 2026-12-07
 
 ### 简体中文
