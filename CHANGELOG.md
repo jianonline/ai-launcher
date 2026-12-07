@@ -5,6 +5,52 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.14] - 2026-12-07
+
+### 简体中文
+
+#### 新增与改进 (Added & Improved)
+- **模型库「常用模型目录」与一键「同步新增」 (`src/config.rs`、`src/ui/library.rs`、`src/ui/panels.rs`、`src/main.rs`)**：
+  - `Config` 向后兼容新增 `model_dirs`（旧版 `config.json` 无缝加载）；每次使用「导入文件夹」时自动记住该目录。
+  - 模型库顶部新增 **「一键同步新增」** 与 **「模型目录 (N)」** 折叠管理栏：支持手动添加/移除目录、自动发现本机常见目录（`~/Models`、`~/.lmstudio/models`、Windows `D:\Models` 等）一键添加，以及后台一键增量同步全部已登记目录中的新模型。
+- **显存 / 统一内存估算与可运行性预判 (`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - 新增 `parse_total_vram_gb()`、`VramFit` 与 `estimate_model_fit()`，结合模型文件体积（权重 + ~18% KV/激活余量）与本机显存/macOS 统一内存预算（75% / 92%），在模型库卡片与模型详情页直观标注 **「全卡」**（绿）/ **「部分卸载」**（黄）/ **「显存紧张」**（红）徽标并附悬停明细（`预计显存占用约 X.X GB / 本机 Y.Y GB`）。
+- **自定义分组标签（Tag）与一键「复制参数自…」 (`src/model_store.rs`、`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - `LlamaModel` 向后兼容新增 `tags: Vec<String>` 字段；模型详情页新增「自定义标签」输入（支持逗号/空格分隔自动去重）并展示在模型卡片上，模型库顶部自动聚合所有自定义标签为 `#标签 (N)` 筛选胶囊，侧边栏与模型库搜索同步支持按标签检索。
+  - 模型详情页启动参数栏新增 **「复制参数自…」** 菜单，按同引擎筛选其它已有模型，一键复制整套调优参数到编辑区免去重复填写。
+- **侧边栏模型右键菜单补齐「查看日志」与「自动调优」 (`src/ui/panels.rs`)**：右键任意模型库条目即可直达日志页或对 `llama.cpp` 模型发起后台自动调优。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 23 条新增译文（共 851 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 修复 (Fixed)
+- **加固直启前模型与视觉文件存在性校验 (`src/script/launch.rs`)**：`start_llama_direct()` 与 `start_strata_direct()` 将 `exists()` 收紧为 `is_file()`，并在 `start_llama_direct()` 清理运行中模型前先校验非空 `mmproj` 文件仍在磁盘上，避免因失效视觉路径先误停当前运行中的模型。
+- **防护模型库自动分配端口 `u16` 溢出 (`src/ui/library.rs`)**：`add_scanned_models()` 端口自增循环增加 `port < u16::MAX` 边界守卫。
+
+#### 测试 (Testing)
+- 更新 `config::tests::test_save_keys_unchanged`（19 键）与 `model_store::tests`（13 键 + 旧 JSON 兼容），新增 `ui::library::library_tests::test_vram_fit_and_custom_tags_parser` 单元测试。
+
+### English
+
+#### Added & Improved
+- **Saved model root folders & one-click "Sync new models" (`src/config.rs`, `src/ui/library.rs`, `src/ui/panels.rs`, `src/main.rs`)**:
+  - Added backwards-compatible `model_dirs` to `Config` (auto-remembering folders chosen via "Import folder").
+  - Added **"Sync new models"** and a collapsible **"Folders (N)"** panel in Model Library with manual add/remove, auto-detected common local folders (`~/Models`, `~/.lmstudio/models`, `D:\Models`, etc.), and background incremental sync across all saved folders.
+- **VRAM / Unified Memory fit estimation (`src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - Added `parse_total_vram_gb()`, `VramFit`, and `estimate_model_fit()` comparing estimated runtime memory (~1.18× file size) against system VRAM or macOS Unified Memory budget, showing **"Full GPU"** / **"Partial offload"** / **"Tight VRAM"** chips with hover details on Model Library cards and Model Detail.
+- **Custom tags & "Copy params from..." (`src/model_store.rs`, `src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - Added backwards-compatible `tags: Vec<String>` to `LlamaModel`, editable in Model Detail, displayed as `#tag` chips on cards, aggregated into `#tag (N)` filter pills in Model Library, and searchable from both Library and Sidebar.
+  - Added a **"Copy params from..."** menu in Model Detail to copy tuned parameters from any same-engine peer model.
+- **Sidebar model context menu "View logs" & "Auto-tune" (`src/ui/panels.rs`)**: Jump straight to logs or start background auto-tuning for `llama.cpp` models from the sidebar right-click menu.
+- **5-language i18n parity**: Added all 23 new strings across `en`, `zh_tw`, `ja`, and `ko` (851 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Fixed
+- **Hardened pre-launch model & vision file checks (`src/script/launch.rs`)**: Tightened `exists()` to `is_file()` in `start_llama_direct()` / `start_strata_direct()`, and verified non-empty `mmproj` paths exist before stopping currently running models.
+- **Guarded `u16` port auto-allocation against overflow (`src/ui/library.rs`)**: Added `port < u16::MAX` guard in `add_scanned_models()`.
+
+#### Testing
+- Updated `config::tests::test_save_keys_unchanged` (19 keys) and `model_store::tests` (13 keys + legacy compatibility), and added `ui::library::library_tests::test_vram_fit_and_custom_tags_parser`.
+
+---
+
 ## [v1.3.13] - 2026-12-07
 
 ### 简体中文

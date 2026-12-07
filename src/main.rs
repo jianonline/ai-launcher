@@ -148,6 +148,7 @@ pub(crate) enum BgUiResult {
     PickedScript(Option<std::path::PathBuf>),
     PickedGgufForAdd(Option<std::path::PathBuf>),
     PickedModelFolder(Option<std::path::PathBuf>),
+    PickedModelRootDir(Option<std::path::PathBuf>),
     PickedModelRelocate {
         model_name: String,
         path: Option<std::path::PathBuf>,
@@ -402,16 +403,20 @@ struct App {
     edit_path: String,
     edit_mmproj: String,
     edit_note: String,
+    edit_tags: String,
     /// 左侧边栏快速搜索词、聚焦触发（Cmd/Ctrl+F）与「仅看运行中」开关
     sidebar_search: String,
     sidebar_search_focus: bool,
     sidebar_running_only: bool,
     /// 外部占用端口一键结束进程的二次确认状态（6 秒内再点确认）
     confirm_kill_pid: Option<(u32, std::time::Instant)>,
-    /// 模型库页搜索词、分类筛选（0=全部 / 1=llama.cpp / 2=Strata / 3=视觉 / 4=代码 / 5=推理 / 6=收藏 / 7=文件缺失）与排序（0=默认置顶 / 1=名称 / 2=最近使用 / 3=文件大小 / 4=引擎）
+    /// 模型库页搜索词、分类筛选（0=全部 / 1=llama.cpp / 2=Strata / 3=视觉 / 4=代码 / 5=推理 / 6=收藏 / 7=文件缺失）、自定义标签筛选与排序（0=默认置顶 / 1=名称 / 2=最近使用 / 3=文件大小 / 4=引擎）
     library_search: String,
     library_filter: u8,
+    library_tag_filter: String,
     library_sort: u8,
+    /// 模型库页是否展开常用模型目录管理区
+    show_model_dirs: bool,
     /// 模型库「清理缺失」二次确认时间戳（6 秒窗口）
     confirm_prune_missing: Option<std::time::Instant>,
     /// 后台模型目录扫描状态与已发现模型数
@@ -650,13 +655,16 @@ impl App {
             edit_path: String::new(),
             edit_mmproj: String::new(),
             edit_note: String::new(),
+            edit_tags: String::new(),
             sidebar_search: String::new(),
             sidebar_search_focus: false,
             sidebar_running_only: false,
             confirm_kill_pid: None,
             library_search: String::new(),
             library_filter: 0,
+            library_tag_filter: String::new(),
             library_sort: 0,
+            show_model_dirs: false,
             confirm_prune_missing: None,
             import_scan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             import_scan_found: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),

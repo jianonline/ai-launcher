@@ -377,7 +377,142 @@ pub(crate) fn classify_model(m: &LlamaModel) -> ModelTags {
     }
 }
 
+/// 显存 / 统一内存可运行性预判等级。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VramFit {
+    FullGpu,
+    PartialOffload,
+    TightOom,
+}
+
+impl VramFit {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            VramFit::FullGpu => i18n::t("全卡"),
+            VramFit::PartialOffload => i18n::t("部分卸载"),
+            VramFit::TightOom => i18n::t("显存紧张"),
+        }
+    }
+
+    pub(crate) fn color(self) -> egui::Color32 {
+        match self {
+            VramFit::FullGpu => egui::Color32::from_rgb(70, 200, 120),
+            VramFit::PartialOffload => egui::Color32::from_rgb(230, 180, 60),
+            VramFit::TightOom => theme::ERR,
+        }
+    }
+}
+
+/// 从 `SystemStatus::vram`（如 `12.3/24.0G`、`18.2/64.0G (Metal 4.2G)`、`4.1/16G (2x)`）解析本机总显存/统一内存（GB）。
+pub(crate) fn parse_total_vram_gb(vram: &str) -> Option<f64> {
+    let (_, right) = vram.split_once('/')?;
+    let mut num = String::new();
+    for ch in right.trim().chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            num.push(ch);
+        } else {
+            break;
+        }
+    }
+    let val = num.parse::<f64>().ok()?;
+    if val > 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// 根据模型文件体积估算运行显存需求（权重 + ~18% KV/激活余量），并与本机显存/统一内存预算对比。
+/// 返回 `(VramFit, estimated_gb)`。
+pub(crate) fn estimate_model_fit(
+    file_size: u64,
+    total_vram_gb: f64,
+    is_macos: bool,
+) -> Option<(VramFit, f64)> {
+    if file_size == 0 || total_vram_gb <= 0.0 {
+        return None;
+    }
+    let weight_gb = file_size as f64 / (1024.0 * 1024.0 * 1024.0);
+    let est_gb = (weight_gb * 1.18).max(0.1);
+    let budget = total_vram_gb * if is_macos { 0.75 } else { 0.92 };
+    let fit = if est_gb <= budget * 0.90 {
+        VramFit::FullGpu
+    } else if est_gb <= budget * 1.35 {
+        VramFit::PartialOffload
+    } else {
+        VramFit::TightOom
+    };
+    Some((fit, est_gb))
+}
+
+/// 解析用户输入的自定义标签（支持中英文逗号、分号或空格分隔，自动去重并限制最多 10 个）。
+pub(crate) fn parse_tags_input(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(|c: char| matches!(c, ',' | '，' | ';' | '；') || c.is_whitespace()) {
+        let t = part.trim().trim_start_matches('#').trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+            if out.len() >= 10 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 探测本机存在但尚未加入常用目录列表的常见模型目录（零阻塞、少量 stat）。
+fn discover_common_model_dirs(existing: &[String]) -> Vec<String> {
+    let mut cands: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let h = std::path::PathBuf::from(home);
+        cands.push(h.join("Models"));
+        cands.push(h.join("models"));
+        cands.push(h.join(".lmstudio").join("models"));
+        cands.push(h.join(".cache").join("lm-studio").join("models"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for d in ["D:\\Models", "E:\\Models", "C:\\Models"] {
+            cands.push(std::path::PathBuf::from(d));
+        }
+    }
+    let mut out = Vec::new();
+    for p in cands {
+        if !p.is_dir() {
+            continue;
+        }
+        let s = p.display().to_string();
+        if existing.iter().any(|e| same_model_path(e, &s)) {
+            continue;
+        }
+        if !out.iter().any(|e: &String| same_model_path(e, &s)) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 impl App {
+    /// 记录一个常用模型根目录到 `config.model_dirs`（自动去重并持久化）。
+    pub(crate) fn register_model_dir(&mut self, dir: &std::path::Path) -> bool {
+        let s = dir.display().to_string();
+        if s.trim().is_empty()
+            || self
+                .config
+                .model_dirs
+                .iter()
+                .any(|d| same_model_path(d, &s))
+        {
+            return false;
+        }
+        self.config.model_dirs.push(s);
+        let _ = self.save_config();
+        true
+    }
+
     /// 后台扫描文件夹或拖入路径，收集模型、解析 GGUF 架构、体积与同目录视觉文件，绝不阻塞 UI 主线程。
     pub(crate) fn spawn_import_scan(
         &mut self,
@@ -489,14 +624,15 @@ impl App {
                 || (!item.arch.is_empty() && script::engine_for_arch(&item.arch) == "strata");
             // 端口自动避开已占用的（Strata 从 8192 起，llama.cpp 从 8092 起，同时避开脚本与局域网端口）
             let mut port = if is_strata { 8192u16 } else { 8092u16 };
-            while self
-                .model_store
-                .models
-                .iter()
-                .any(|m| m.port == port.to_string())
-                || self.scripts.iter().any(|s| s.port == port.to_string())
-                || self.config.lan_port_chat.trim() == port.to_string()
-                || self.config.lan_port_draw.trim() == port.to_string()
+            while port < u16::MAX
+                && (self
+                    .model_store
+                    .models
+                    .iter()
+                    .any(|m| m.port == port.to_string())
+                    || self.scripts.iter().any(|s| s.port == port.to_string())
+                    || self.config.lan_port_chat.trim() == port.to_string()
+                    || self.config.lan_port_draw.trim() == port.to_string())
             {
                 port += 1;
             }
@@ -513,6 +649,7 @@ impl App {
                 pinned: false,
                 last_used: 0,
                 file_size: item.file_size,
+                tags: Vec::new(),
             };
             self.model_store.upsert(model);
             added.push((name, path_str, port.to_string(), is_strata, has_mmproj));
@@ -610,19 +747,21 @@ impl App {
             }
         };
 
-        // 导入操作栏（单文件 / 文件夹后台递归扫描 / 重扫同目录视觉 / 后台进度）
+        // 导入操作栏（单文件 / 文件夹后台递归扫描 / 一键同步常用目录 / 模型目录管理 / 重扫同目录视觉）
         let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
         let scanning = self
             .import_scan_busy
             .load(std::sync::atomic::Ordering::SeqCst);
         let mut do_add = false;
         let mut do_add_folder = false;
+        let mut do_sync_dirs = false;
+        let mut do_add_root_dir = false;
         let mut do_rescan_vision = false;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
                     !picking && !scanning,
-                    egui::Button::new(i18n::t("添加模型")).min_size(egui::vec2(120.0, 32.0)),
+                    egui::Button::new(i18n::t("添加模型")).min_size(egui::vec2(110.0, 32.0)),
                 )
                 .on_hover_text(i18n::t("选择单个 .gguf / .strata 模型文件"))
                 .clicked()
@@ -632,7 +771,7 @@ impl App {
             if ui
                 .add_enabled(
                     !picking && !scanning,
-                    egui::Button::new(i18n::t("导入文件夹")).min_size(egui::vec2(120.0, 32.0)),
+                    egui::Button::new(i18n::t("导入文件夹")).min_size(egui::vec2(110.0, 32.0)),
                 )
                 .on_hover_text(i18n::t(
                     "后台递归扫描文件夹（最多 3 层）批量导入 .gguf / .strata 模型，自动跳过视觉分片与后续分片",
@@ -640,6 +779,24 @@ impl App {
                 .clicked()
             {
                 do_add_folder = true;
+            }
+            if !self.config.model_dirs.is_empty()
+                && ui
+                    .add_enabled(
+                        !picking && !scanning,
+                        egui::Button::new(i18n::t("一键同步新增")).min_size(egui::vec2(110.0, 32.0)),
+                    )
+                    .on_hover_text(i18n::t("扫描全部已登记的常用模型目录，自动增量导入新增模型"))
+                    .clicked()
+            {
+                do_sync_dirs = true;
+            }
+            let dir_btn = format!("{} ({})", i18n::t("模型目录"), self.config.model_dirs.len());
+            if theme::pill(ui, &dir_btn, self.show_model_dirs)
+                .on_hover_text(i18n::t("管理常用模型根目录，方便日后一键同步新增模型"))
+                .clicked()
+            {
+                self.show_model_dirs = !self.show_model_dirs;
             }
             if !self.model_store.models.is_empty()
                 && ui
@@ -671,11 +828,85 @@ impl App {
                 .size(11.0),
         );
 
+        if self.show_model_dirs {
+            ui.add_space(4.0);
+            let mut remove_dir_idx: Option<usize> = None;
+            let mut add_suggested: Option<String> = None;
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("常用模型目录")).strong().size(12.0));
+                    if ui
+                        .add_enabled(!picking, egui::Button::new(i18n::t("添加目录")).small())
+                        .clicked()
+                    {
+                        do_add_root_dir = true;
+                    }
+                });
+                if self.config.model_dirs.is_empty() {
+                    ui.label(
+                        egui::RichText::new(i18n::t("尚未添加常用目录；每次「导入文件夹」也会自动记住目录"))
+                            .weak()
+                            .size(11.0),
+                    );
+                } else {
+                    for (i, d) in self.config.model_dirs.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let ok = std::path::Path::new(d).is_dir();
+                            ui.label(
+                                egui::RichText::new(d)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(if ok { th.text } else { theme::ERR }),
+                            );
+                            if ui.small_button("×").on_hover_text(i18n::t("移除该目录")).clicked() {
+                                remove_dir_idx = Some(i);
+                            }
+                        });
+                    }
+                }
+                let suggested = discover_common_model_dirs(&self.config.model_dirs);
+                if !suggested.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("发现本机目录：")).weak().size(11.0));
+                        for s in suggested {
+                            if ui.small_button(format!("+ {}", s)).clicked() {
+                                add_suggested = Some(s);
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(i) = remove_dir_idx {
+                self.config.model_dirs.remove(i);
+                let _ = self.save_config();
+            }
+            if let Some(s) = add_suggested {
+                self.register_model_dir(std::path::Path::new(&s));
+            }
+        }
+
         if do_add {
             self.spawn_picker(ui.ctx(), || BgUiResult::PickedGgufForAdd(pick_gguf_file()));
         }
         if do_add_folder {
             self.spawn_picker(ui.ctx(), || BgUiResult::PickedModelFolder(pick_directory()));
+        }
+        if do_add_root_dir {
+            self.spawn_picker(ui.ctx(), || BgUiResult::PickedModelRootDir(pick_directory()));
+        }
+        if do_sync_dirs {
+            let dirs: Vec<std::path::PathBuf> = self
+                .config
+                .model_dirs
+                .iter()
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_dir())
+                .collect();
+            if dirs.is_empty() {
+                self.set_msg(i18n::t("已登记的模型目录均不可访问，请检查路径或外接盘"), true);
+            } else {
+                self.spawn_import_scan(ui.ctx(), dirs, true);
+            }
         }
         if do_rescan_vision {
             let mut linked = 0usize;
@@ -765,6 +996,45 @@ impl App {
                 self.library_search.clear();
             }
         });
+
+        // 自定义标签筛选行（仅在模型库存在自定义标签时展示）
+        let mut custom_tags: Vec<(String, usize)> = Vec::new();
+        for m in &self.model_store.models {
+            for tag in &m.tags {
+                if let Some(entry) = custom_tags
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(tag))
+                {
+                    entry.1 += 1;
+                } else {
+                    custom_tags.push((tag.clone(), 1));
+                }
+            }
+        }
+        custom_tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if !self.library_tag_filter.is_empty()
+            && !custom_tags
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(&self.library_tag_filter))
+        {
+            self.library_tag_filter.clear();
+        }
+        if !custom_tags.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(i18n::t("标签")).weak().size(11.5));
+                for (tag, cnt) in &custom_tags {
+                    let active = self.library_tag_filter.eq_ignore_ascii_case(tag);
+                    let lbl = format!("#{} ({})", tag, cnt);
+                    if theme::pill(ui, &lbl, active).clicked() {
+                        if active {
+                            self.library_tag_filter.clear();
+                        } else {
+                            self.library_tag_filter = tag.clone();
+                        }
+                    }
+                }
+            });
+        }
 
         // 排序栏 + 缺失模型二次确认清理
         if self
@@ -891,6 +1161,7 @@ impl App {
         });
 
         let q = self.library_search.trim().to_ascii_lowercase();
+        let total_vram_gb = parse_total_vram_gb(&self.status.vram);
         let mut action_idx: Option<(usize, &'static str)> = None;
         let mut shown = 0usize;
 
@@ -915,11 +1186,20 @@ impl App {
                     if !filter_ok {
                         continue;
                     }
+                    if !self.library_tag_filter.is_empty()
+                        && !m
+                            .tags
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(&self.library_tag_filter))
+                    {
+                        continue;
+                    }
                     if !q.is_empty() {
                         let hit = m.name.to_ascii_lowercase().contains(&q)
                             || m.path.to_ascii_lowercase().contains(&q)
                             || m.port.to_ascii_lowercase().contains(&q)
                             || m.note.to_ascii_lowercase().contains(&q)
+                            || m.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
                             || tags.family.to_ascii_lowercase().contains(&q)
                             || tags.quant.to_ascii_lowercase().contains(&q)
                             || tags.size_tag.to_ascii_lowercase().contains(&q)
@@ -975,6 +1255,24 @@ impl App {
                             }
                             if eff_size > 0 {
                                 theme::chip(ui, &fmt_bytes(eff_size), th.text_weak);
+                                if let Some(total_gb) = total_vram_gb {
+                                    if let Some((fit, est_gb)) = estimate_model_fit(
+                                        eff_size,
+                                        total_gb,
+                                        cfg!(target_os = "macos"),
+                                    ) {
+                                        theme::chip(ui, fit.label(), fit.color()).on_hover_text(
+                                            crate::tf!(
+                                                "预计显存占用约 {} GB / 本机 {} GB",
+                                                format!("{:.1}", est_gb),
+                                                format!("{:.1}", total_gb)
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            for utag in &m.tags {
+                                theme::chip(ui, &format!("#{}", utag), theme::ACCENT);
                             }
                             if !file_exists {
                                 theme::chip(ui, i18n::t("⚠ 文件缺失"), theme::ERR);
@@ -1350,6 +1648,24 @@ mod library_tests {
         let t4 = classify_model(&m);
         assert_eq!(t4.category, ModelCategory::Chat);
         assert_eq!(t4.sidebar_badge().0, "Q4_K_M");
+    }
+
+    #[test]
+    fn test_vram_fit_and_custom_tags_parser() {
+        assert_eq!(parse_total_vram_gb("12.3/24.0G"), Some(24.0));
+        assert_eq!(parse_total_vram_gb("18.2/64.0G (Metal 4.2G)"), Some(64.0));
+        assert_eq!(parse_total_vram_gb("4.1/16G (2x)"), Some(16.0));
+        assert_eq!(parse_total_vram_gb("-"), None);
+
+        let gb = 1024u64 * 1024 * 1024;
+        assert_eq!(estimate_model_fit(5 * gb, 24.0, false).map(|x| x.0), Some(VramFit::FullGpu));
+        assert_eq!(estimate_model_fit(20 * gb, 24.0, false).map(|x| x.0), Some(VramFit::PartialOffload));
+        assert_eq!(estimate_model_fit(32 * gb, 24.0, false).map(|x| x.0), Some(VramFit::TightOom));
+
+        assert_eq!(
+            parse_tags_input("主力, #翻译，工作 主力"),
+            vec!["主力".to_string(), "翻译".to_string(), "工作".to_string()]
+        );
     }
 
     #[test]

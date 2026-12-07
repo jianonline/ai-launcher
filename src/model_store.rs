@@ -32,6 +32,19 @@ fn u64_or_zero<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> 
     })
 }
 
+/// 字符串数组字段：非数组回落空，自动去除空白项。
+fn string_vec_or_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// params/tuned：对象则逐字段宽松解析，非对象整体回落默认（旧 from_json 遇 None/非对象 的语义）。
 fn params_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ModelParams, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
@@ -77,6 +90,9 @@ pub struct LlamaModel {
     /// 缓存的模型文件大小（字节，用于展示体积与按大小排序）
     #[serde(deserialize_with = "u64_or_zero")]
     pub file_size: u64,
+    /// 用户自定义分组标签（如「主力」「翻译」「工作」）
+    #[serde(deserialize_with = "string_vec_or_empty")]
+    pub tags: Vec<String>,
 }
 
 /// llama.cpp 与 Strata 启动参数。
@@ -384,10 +400,11 @@ mod tests {
             "pinned",
             "last_used",
             "file_size",
+            "tags",
         ] {
             assert!(m.get(key).is_some(), "LlamaModel 缺少 key: {}", key);
         }
-        assert_eq!(m.as_object().unwrap().len(), 12);
+        assert_eq!(m.as_object().unwrap().len(), 13);
     }
 
     #[test]
@@ -410,6 +427,7 @@ mod tests {
         assert!(!m.pinned);
         assert_eq!(m.last_used, 0);
         assert_eq!(m.file_size, 0);
+        assert!(m.tags.is_empty());
     }
 
     #[test]

@@ -902,8 +902,12 @@ pub fn start_llama_direct(
     if !server.exists() {
         return Err(crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display()));
     }
-    if !std::path::Path::new(&model.path).exists() {
+    if !std::path::Path::new(&model.path).is_file() {
         return Err(crate::tf!("模型文件不存在：{}", model.path));
+    }
+    let mm = model.mmproj.trim();
+    if !mm.is_empty() && !std::path::Path::new(mm).is_file() {
+        return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
     }
 
     // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
@@ -1177,7 +1181,7 @@ pub fn start_strata_direct(
     if !std::path::Path::new(strata_bin).exists() {
         return Err(crate::tf!("找不到 Strata 可执行文件：{}", strata_bin));
     }
-    if !std::path::Path::new(&m.path).exists() {
+    if !std::path::Path::new(&m.path).is_file() {
         return Err(crate::tf!("模型文件不存在：{}", m.path));
     }
 

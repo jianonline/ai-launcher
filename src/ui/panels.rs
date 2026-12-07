@@ -263,9 +263,19 @@ impl eframe::App for App {
                 }
                 BgUiResult::PickedGgufForAdd(None) => {}
                 BgUiResult::PickedModelFolder(Some(folder)) => {
+                    self.register_model_dir(&folder);
                     self.spawn_import_scan(ctx, vec![folder], true);
                 }
                 BgUiResult::PickedModelFolder(None) => {}
+                BgUiResult::PickedModelRootDir(Some(dir)) => {
+                    let s = dir.display().to_string();
+                    if self.register_model_dir(&dir) {
+                        self.set_msg(crate::tf!("已添加常用模型目录：{}", s), false);
+                    } else {
+                        self.set_msg(i18n::t("该目录已在常用模型目录列表中"), false);
+                    }
+                }
+                BgUiResult::PickedModelRootDir(None) => {}
                 BgUiResult::ScannedImportModels { items, from_folder } => {
                     if items.is_empty() {
                         let msg = if from_folder {
@@ -924,6 +934,8 @@ impl eframe::App for App {
                 let mut ctx_stop_model: Option<String> = None;
                 let mut ctx_pin_model: Option<String> = None;
                 let mut ctx_relocate_model: Option<String> = None;
+                let mut ctx_tune_model: Option<String> = None;
+                let mut ctx_log_model: Option<String> = None;
                 let mut do_import_model = false;
                 let mut do_import = false;
                 let side_action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
@@ -1163,6 +1175,7 @@ impl eframe::App for App {
                                     || m.name.to_ascii_lowercase().contains(&search_q)
                                     || m.port.to_ascii_lowercase().contains(&search_q)
                                     || m.note.to_ascii_lowercase().contains(&search_q)
+                                    || m.tags.iter().any(|t| t.to_ascii_lowercase().contains(&search_q))
                                     || tags.family.to_ascii_lowercase().contains(&search_q)
                                     || tags.quant.to_ascii_lowercase().contains(&search_q)
                                     || tags.size_tag.to_ascii_lowercase().contains(&search_q)
@@ -1287,6 +1300,20 @@ impl eframe::App for App {
                                             .clicked()
                                     {
                                         ctx_relocate_model = Some(m.name.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button(i18n::t("查看日志")).clicked() {
+                                        ctx_log_model = Some(m.name.clone());
+                                        ui.close_menu();
+                                    }
+                                    if file_exists
+                                        && !is_strata_m
+                                        && !side_llama_dir.is_empty()
+                                        && ui
+                                            .add_enabled(!active && !tune_busy, egui::Button::new(i18n::t("自动调优")))
+                                            .clicked()
+                                    {
+                                        ctx_tune_model = Some(m.name.clone());
                                         ui.close_menu();
                                     }
                                     ui.separator();
@@ -1476,6 +1503,18 @@ impl eframe::App for App {
                             model_name: mname,
                             path: pick_gguf_file(),
                         });
+                    }
+                    if let Some(mname) = ctx_log_model {
+                        self.selected = Some(SelectedItem::Model(mname));
+                        self.tab = Tab::Log;
+                        self.refresh_selected_log();
+                    }
+                    if let Some(mname) = ctx_tune_model {
+                        if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname).cloned() {
+                            if self.spawn_auto_tune(ctx, side_llama_dir.clone(), m.path.clone(), m.name.clone()) {
+                                self.set_msg(crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name), false);
+                            }
+                        }
                     }
                     if let Some(sel) = delete_target {
                         match sel.clone() {
@@ -2426,6 +2465,21 @@ impl eframe::App for App {
                     }
                     if eff_sz > 0 {
                         theme::chip(ui, &fmt_bytes(eff_sz), th.text_weak);
+                        if let Some(total_gb) = super::library::parse_total_vram_gb(&self.status.vram) {
+                            if let Some((fit, est_gb)) = super::library::estimate_model_fit(
+                                eff_sz,
+                                total_gb,
+                                cfg!(target_os = "macos"),
+                            ) {
+                                theme::chip(ui, fit.label(), fit.color()).on_hover_text(
+                                    crate::tf!(
+                                        "预计显存占用约 {} GB / 本机 {} GB",
+                                        format!("{:.1}", est_gb),
+                                        format!("{:.1}", total_gb)
+                                    ),
+                                );
+                            }
+                        }
                     }
                 });
                 let (mrunning, mloading, mport) = self.model_state(&m);
@@ -2770,6 +2824,7 @@ impl eframe::App for App {
                                 m.port.clone()
                             };
                             self.edit_note = m.note.clone();
+                            self.edit_tags = m.tags.join(", ");
                             self.m_edit = m.params.clone();
                         }
 
@@ -2935,8 +2990,51 @@ impl eframe::App for App {
                             );
                         }
 
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(i18n::t("自定义标签")).weak());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.edit_tags)
+                                    .desired_width(430.0)
+                                    .hint_text(i18n::t("如 主力, 翻译, 工作（逗号或空格分隔）")),
+                            );
+                        });
+
                         ui.separator();
-                        ui.label(egui::RichText::new(i18n::t("启动参数（改完点保存，下次启动生效）")).weak());
+                        let mut copy_from_peer: Option<(String, model_store::ModelParams)> = None;
+                        let peers: Vec<(String, model_store::ModelParams)> = self
+                            .model_store
+                            .models
+                            .iter()
+                            .filter(|x| {
+                                x.name != m.name
+                                    && (script::resolve_engine(x) == "strata") == is_strata
+                            })
+                            .map(|x| (x.name.clone(), x.params.clone()))
+                            .collect();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(i18n::t("启动参数（改完点保存，下次启动生效）")).weak());
+                            if !peers.is_empty() {
+                                ui.menu_button(i18n::t("复制参数自…"), |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .max_height(240.0)
+                                        .show(ui, |ui| {
+                                            for (pname, pparams) in &peers {
+                                                if ui.button(pname).clicked() {
+                                                    copy_from_peer = Some((pname.clone(), pparams.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                });
+                            }
+                        });
+                        if let Some((pname, pparams)) = copy_from_peer {
+                            self.m_edit = pparams;
+                            self.set_msg(
+                                crate::tf!("已从 {} 复制参数到编辑区（点「保存修改」生效）", pname),
+                                false,
+                            );
+                        }
                         egui::Grid::new("model_param_grid")
                             .num_columns(3)
                             .spacing([12.0, 8.0])
@@ -3001,14 +3099,9 @@ impl eframe::App for App {
                                     entry.path = npath.clone();
                                     entry.mmproj = nmmproj.clone();
                                     entry.note = nnote.clone();
-                                    // 只覆盖详情页表单编辑的通用字段，保留「调参」页里的 Strata 专用开关
-                                    entry.params.ctx = nparams.ctx;
-                                    entry.params.ngl = nparams.ngl;
-                                    entry.params.fa = nparams.fa;
-                                    entry.params.threads = nparams.threads;
-                                    entry.params.batch = nparams.batch;
-                                    entry.params.parallel = nparams.parallel;
-                                    entry.params.extra = nparams.extra;
+                                    entry.tags = super::library::parse_tags_input(&self.edit_tags);
+                                    // m_edit 完整承载当前参数（含调参页开关与「复制参数自…」导入的值）
+                                    entry.params = nparams;
                                     if path_changed {
                                         invalidate_model_file_status_cache(&old_path);
                                         invalidate_model_file_status_cache(&npath);

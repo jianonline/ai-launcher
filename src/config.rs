@@ -55,6 +55,19 @@ fn de_log_retention_days<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, 
         .unwrap_or(3))
 }
 
+/// 字符串数组：非数组回落空，跳过非字符串或空白项。
+fn de_string_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// config.json 的结构。字段名即 JSON key（serde 默认按字段名序列化），
 /// save 直接 to_string_pretty，key 集合与旧版手写 json! 完全一致。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -116,6 +129,9 @@ pub struct Config {
     /// 检测到新版本时自动下载（默认开）。下载完毕后在「关于」页手动点重启安装。
     #[serde(deserialize_with = "de_bool_true")]
     pub auto_update: bool,
+    /// 常用模型根目录列表（支持模型库一键同步新增模型）
+    #[serde(deserialize_with = "de_string_vec")]
+    pub model_dirs: Vec<String>,
 }
 
 impl Default for Config {
@@ -140,6 +156,7 @@ impl Default for Config {
             log_retention_days: 3,
             auto_check_update: true,
             auto_update: true,
+            model_dirs: Vec::new(),
         }
     }
 }
@@ -356,8 +373,8 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
 mod tests {
     use super::*;
 
-    /// 旧版 save() 写出的 17 个 key，加上 auto_update 后 18 个，一个不多一个不少。
-    const SAVE_KEYS: [&str; 18] = [
+    /// Config 全部 19 个 JSON key（旧 18 项 + model_dirs）。
+    const SAVE_KEYS: [&str; 19] = [
         "llama_path",
         "sd_path",
         "comfy_path",
@@ -376,6 +393,7 @@ mod tests {
         "log_retention_days",
         "auto_check_update",
         "auto_update",
+        "model_dirs",
     ];
 
     #[test]
