@@ -61,7 +61,7 @@ mod engine_tests {
 mod unit_tests {
     /// 创建一个唯一的临时目录用于文件系统相关测试。
     /// 沙盒/权限受限环境下创建或写入探测可能失败——返回 None，测试跳过而不是 panic。
-    fn test_tmp_dir(tag: &str) -> Option<std::path::PathBuf> {
+    pub(super) fn test_tmp_dir(tag: &str) -> Option<std::path::PathBuf> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1815,7 +1815,7 @@ fn test_collect_descendant_pids_and_unix_ps_stat() {
 
 #[test]
 fn test_strata_json_config_vision_and_gpu_roundtrip() {
-    let Some(td) = test_tmp_dir("strata_json_cfg") else {
+    let Some(td) = unit_tests::test_tmp_dir("strata_json_cfg") else {
         eprintln!("skip: 临时目录不可用");
         return;
     };

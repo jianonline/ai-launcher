@@ -2327,13 +2327,6 @@ impl App {
                 ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.mmproj.is_empty() { none_lbl } else { &origin.mmproj })).weak());
                 ui.end_row();
             });
-        if pick_script_mmproj {
-            let sk = key.clone();
-            self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForScript {
-                script_key: sk,
-                path: pick_mmproj_file(),
-            });
-        }
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -2440,6 +2433,13 @@ impl App {
                 crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa),
                 false,
             ));
+        }
+        if pick_script_mmproj {
+            let sk = key.clone();
+            self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForScript {
+                script_key: sk,
+                path: pick_mmproj_file(),
+            });
         }
         if tune_reset {
             self.tune_num = None;
