@@ -5,6 +5,40 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.17] - 2026-12-07
+
+### 简体中文
+
+#### 新增与改进 (Added & Improved)
+- **HuggingFace / ModelScope 模型仓库解析与断点续传下载 (`src/model_hub.rs`、`src/main.rs`、`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - 模型库新增 **「下载模型 (HF / MS)」** 面板，支持直接输入 `owner/repo`、`hf:owner/repo`、`ms:owner/repo`、HuggingFace / HF-Mirror / ModelScope 仓库链接或 `.gguf` / `.strata` 直链。
+  - 后台调用系统 `curl`（继承应用代理设置）解析仓库文件列表，自动识别分片 GGUF 完整大小与同仓库视觉文件（`mmproj` / `.strata`），支持 `curl -C -` 后台断点续传、实时进度条、取消保留 `.part` 断点文件，下载完成后自动入库并触发调优。
+- **分片 GGUF 完整性校验与启动前拦截 (`src/ui/helpers.rs`、`src/main.rs`、`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - 新增 `parse_gguf_shard_parts()`、`check_gguf_shards()` 与 10 秒 TTL 异步缓存 `model_shard_status_cached()`：在模型库卡片与详情页展示 `⚠ 缺分片 (present/total)` 提示及缺失编号列表，并在 `spawn_model_start()` 启动前主动拦截缺片模型，避免 `llama-server` 加载到一半才报错；同时修复 `spawn_model_start()` 中按单分片更新 `file_size` 的遗漏，统一使用 `total_model_file_size()`。
+- **失效视觉文件引用联动清理 (`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - 点击模型库 **「重扫同目录视觉」** 时，若旧视觉文件已缺失且同目录无可用替换，自动清理失效 `mmproj` 引用并汇总提示；模型详情页 `⚠ 视觉文件不存在` 警告旁新增 **「清理失效视觉」** 快捷按钮。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 45 条新增译文（共 929 条）。
+
+#### 测试 (Testing)
+- 新增 `model_hub::hub_tests::test_parse_hub_input_variants`、`model_hub::hub_tests::test_parse_hf_and_ms_json_and_shard_expand` 与 `ui::helpers::helpers_tests` 缺片校验断言。
+
+### English
+
+#### Added & Improved
+- **HuggingFace / ModelScope Repo Browser & Resumable Downloader (`src/model_hub.rs`, `src/main.rs`, `src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - Added **"Download Model (HF / MS)"** in Model Library supporting `owner/repo`, `hf:`/`ms:` prefixes, HuggingFace / HF-Mirror / ModelScope URLs, and direct `.gguf`/`.strata` links.
+  - Resolves repo file trees via system `curl` (respecting configured proxy), groups split GGUF shards, lists optional sibling vision files, and downloads in background with `curl -C -` resume support, live progress bar, `.part` cancellation preservation, and automatic library import.
+- **Sharded GGUF Integrity Check & Pre-Launch Guard (`src/ui/helpers.rs`, `src/main.rs`, `src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - Added `check_gguf_shards()` and `model_shard_status_cached()` to flag incomplete sharded GGUF sets (`⚠ Missing shards (present/total)`) in Model Library cards and Model Detail, and block launching incomplete sharded models before `llama-server` fails mid-load; also updated `spawn_model_start()` to record `total_model_file_size()`.
+- **Dead Vision Reference Cleanup (`src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - **"Rescan sibling vision"** now clears dead `mmproj` references when no replacement exists on disk, and Model Detail offers a **"Clear missing vision"** quick button next to missing-vision warnings.
+- **5-Language i18n Sync**: Added all 45 new strings across `en`, `zh_tw`, `ja`, and `ko` (929 entries total).
+
+#### Testing
+- Added `test_parse_hub_input_variants`, `test_parse_hf_and_ms_json_and_shard_expand`, and `check_gguf_shards` unit tests.
+
+---
+
 ## [v1.3.16] - 2026-12-07
 
 ### 简体中文

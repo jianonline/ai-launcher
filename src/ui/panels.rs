@@ -279,6 +279,59 @@ impl eframe::App for App {
                     }
                 }
                 BgUiResult::PickedModelRootDir(None) => {}
+                BgUiResult::PickedHubDownloadDir(Some(dir)) => {
+                    self.hub_download_dir = dir.display().to_string();
+                }
+                BgUiResult::PickedHubDownloadDir(None) => {}
+                BgUiResult::HubRepoFiles {
+                    label,
+                    files,
+                    preselect_file,
+                } => match files {
+                    Ok(list) => {
+                        let count = crate::model_hub::visible_model_files(&list).len();
+                        self.hub_repo_label = label;
+                        let pre = preselect_file.filter(|pf| list.iter().any(|f| &f.path == pf));
+                        let first_model = pre.or_else(|| {
+                            crate::model_hub::visible_model_files(&list)
+                                .first()
+                                .map(|f| f.path.clone())
+                        });
+                        self.hub_selected_model = first_model.unwrap_or_default();
+                        self.hub_selected_vision = crate::model_hub::visible_vision_files(&list)
+                            .first()
+                            .map(|f| f.path.clone())
+                            .unwrap_or_default();
+                        self.hub_repo_files = list;
+                        self.set_msg(crate::tf!("已加载仓库文件列表（{} 个可选模型）", count), false);
+                    }
+                    Err(e) => {
+                        self.hub_repo_files.clear();
+                        self.hub_selected_model.clear();
+                        self.hub_selected_vision.clear();
+                        self.set_msg(e, true);
+                    }
+                },
+                BgUiResult::HubDownloadDone {
+                    model_paths,
+                    mmproj_path,
+                    error,
+                } => {
+                    if let Some(e) = error {
+                        self.set_msg(e, true);
+                    } else if let Some(primary) = model_paths.first().cloned() {
+                        if let Some(parent) = primary.parent() {
+                            self.register_model_dir(parent);
+                        }
+                        let mut sm = probe_scanned_model(primary.clone());
+                        if let Some(ref vp) = mmproj_path {
+                            sm.mmproj = vp.display().to_string();
+                        }
+                        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                        self.add_scanned_models(ctx, vec![sm], &llama_dir);
+                        invalidate_model_file_status_cache(&primary.display().to_string());
+                    }
+                }
                 BgUiResult::ScannedImportModels { items, from_folder } => {
                     if items.is_empty() {
                         let msg = if from_folder {
@@ -2646,6 +2699,22 @@ impl eframe::App for App {
                     });
                 }
 
+                if model_file_exists {
+                    if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
+                        if !st.missing.is_empty() {
+                            ui.add_space(4.0);
+                            ui.colored_label(
+                                theme::ERR,
+                                crate::tf!(
+                                    "⚠ 分片模型不完整（{}/{}），缺少分片：{}",
+                                    st.present,
+                                    st.total,
+                                    format_missing_shards(&st.missing)
+                                ),
+                            );
+                        }
+                    }
+                }
                 if model_file_exists && !script::is_strata_file(&m.path) {
                     if let Some(meta) = gguf_meta_cached(ui.ctx(), &m.path) {
                         ui.add_space(4.0);
@@ -3117,12 +3186,29 @@ impl eframe::App for App {
                                 }
                             }
                         });
-                        let mm_check = self.edit_mmproj.trim();
-                        if !mm_check.is_empty() && !file_exists_cached(mm_check) {
-                            ui.colored_label(
-                                theme::ERR,
-                                i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
-                            );
+                        let mm_check = self.edit_mmproj.trim().to_string();
+                        if !mm_check.is_empty() && !file_exists_cached(&mm_check) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    theme::ERR,
+                                    i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
+                                );
+                                if ui.small_button(i18n::t("清理失效视觉")).clicked() {
+                                    invalidate_file_exists_cache(&mm_check);
+                                    self.edit_mmproj.clear();
+                                    if let Some(entry) = self
+                                        .model_store
+                                        .models
+                                        .iter_mut()
+                                        .find(|x| x.name == m.name)
+                                    {
+                                        entry.mmproj.clear();
+                                    }
+                                    if self.save_models() {
+                                        self.set_msg(i18n::t("已清理失效视觉文件引用"), false);
+                                    }
+                                }
+                            });
                         }
 
                         ui.horizontal(|ui| {

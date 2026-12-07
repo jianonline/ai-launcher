@@ -1021,11 +1021,17 @@ impl App {
             {
                 self.show_model_dirs = !self.show_model_dirs;
             }
+            if theme::pill(ui, i18n::t("下载模型 (HF / MS)"), self.show_hub_download)
+                .on_hover_text(i18n::t("从 HuggingFace / ModelScope 或直链断点续传下载 .gguf / .strata 模型并自动入库"))
+                .clicked()
+            {
+                self.show_hub_download = !self.show_hub_download;
+            }
             if !self.model_store.models.is_empty()
                 && ui
                     .button(i18n::t("重扫同目录视觉"))
                     .on_hover_text(i18n::t(
-                        "为未关联或视觉文件已失效的模型自动扫描并关联同目录下的 .strata / .gguf 视觉文件",
+                        "为未关联或视觉文件已失效的模型自动扫描并关联同目录下的 .strata / .gguf 视觉文件（无可用替换时自动清理失效引用）",
                     ))
                     .clicked()
             {
@@ -1116,6 +1122,278 @@ impl App {
             }
         }
 
+        let hub_fetching = self.hub_fetch_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let hub_downloading = self.hub_dl_busy.load(std::sync::atomic::Ordering::SeqCst);
+        if self.show_hub_download || hub_downloading {
+            ui.add_space(4.0);
+            let mut do_hub_fetch = false;
+            let mut do_hub_pick_dir = false;
+            let mut do_hub_start_dl = false;
+            let mut do_hub_cancel_dl = false;
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("在线下载模型")).strong().size(12.5));
+                    for (src, lbl) in [
+                        (crate::model_hub::HubSource::HuggingFace, "HuggingFace"),
+                        (crate::model_hub::HubSource::ModelScope, "ModelScope"),
+                    ] {
+                        if theme::pill(ui, lbl, self.hub_source == src).clicked() {
+                            self.hub_source = src;
+                        }
+                    }
+                    ui.checkbox(&mut self.hub_hf_mirror, "HF-Mirror");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let in_w = ui.available_width().clamp(200.0, 420.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.hub_input)
+                            .desired_width(in_w)
+                            .hint_text(i18n::t("输入 owner/repo、HuggingFace / ModelScope 链接或 .gguf 直链…")),
+                    );
+                    if ui
+                        .add_enabled(!hub_fetching && !hub_downloading, egui::Button::new(i18n::t("解析文件列表")))
+                        .clicked()
+                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !hub_fetching && !hub_downloading)
+                    {
+                        do_hub_fetch = true;
+                    }
+                    if hub_fetching {
+                        ui.spinner();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("保存目录")).weak().size(11.5));
+                    let dir_w = ui.available_width().clamp(180.0, 380.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.hub_download_dir).desired_width(dir_w));
+                    if ui
+                        .add_enabled(!picking && !hub_downloading, egui::Button::new(i18n::t("浏览…")).small())
+                        .clicked()
+                    {
+                        do_hub_pick_dir = true;
+                    }
+                });
+                if !self.hub_repo_files.is_empty() {
+                    ui.separator();
+                    if !self.hub_repo_label.is_empty() {
+                        ui.label(egui::RichText::new(&self.hub_repo_label).weak().size(11.5));
+                    }
+                    let visible_models = crate::model_hub::visible_model_files(&self.hub_repo_files);
+                    egui::ScrollArea::vertical()
+                        .id_salt("hub_files_scroll")
+                        .max_height(190.0)
+                        .show(ui, |ui| {
+                            for mf in &visible_models {
+                                let total_sz = crate::model_hub::grouped_model_size(&self.hub_repo_files, mf);
+                                let sz_str = if total_sz > 0 { fmt_bytes(total_sz) } else { String::new() };
+                                let shard_note = mf
+                                    .shard_group
+                                    .as_ref()
+                                    .map(|(_, _, t)| format!(" · {} shards", t))
+                                    .unwrap_or_default();
+                                let label = if sz_str.is_empty() {
+                                    format!("{}{}", mf.path, shard_note)
+                                } else {
+                                    format!("{}  ({}{})", mf.path, sz_str, shard_note)
+                                };
+                                let selected = self.hub_selected_model == mf.path;
+                                if ui.selectable_label(selected, label).clicked() {
+                                    self.hub_selected_model = mf.path.clone();
+                                }
+                            }
+                        });
+                    let vis_files = crate::model_hub::visible_vision_files(&self.hub_repo_files);
+                    if !vis_files.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(i18n::t("附带视觉文件")).weak().size(11.5));
+                            if theme::pill(ui, i18n::t("不下载"), self.hub_selected_vision.is_empty()).clicked() {
+                                self.hub_selected_vision.clear();
+                            }
+                            for vf in &vis_files {
+                                let lbl = if vf.size > 0 {
+                                    format!("{} ({})", vf.name, fmt_bytes(vf.size))
+                                } else {
+                                    vf.name.clone()
+                                };
+                                if theme::pill(ui, &lbl, self.hub_selected_vision == vf.path).clicked() {
+                                    self.hub_selected_vision = vf.path.clone();
+                                }
+                            }
+                        });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.hub_selected_model.is_empty() && !hub_downloading,
+                                egui::Button::new(i18n::t("开始下载并入库")),
+                            )
+                            .clicked()
+                        {
+                            do_hub_start_dl = true;
+                        }
+                    });
+                }
+                if hub_downloading {
+                    let prog = self
+                        .hub_dl_progress
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let frac = if prog.current_total > 0 {
+                        (prog.current_done as f32 / prog.current_total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        let done_s = fmt_bytes(prog.current_done);
+                        let tot_s = if prog.current_total > 0 { fmt_bytes(prog.current_total) } else { "?".into() };
+                        ui.label(
+                            egui::RichText::new(crate::tf!(
+                                "正在下载 ({}/{}) {} — {} / {}",
+                                prog.file_idx.max(1).to_string(),
+                                prog.total_files.max(1).to_string(),
+                                prog.current_name,
+                                done_s,
+                                tot_s
+                            ))
+                            .color(theme::ACCENT)
+                            .size(12.0),
+                        );
+                        if ui.small_button(i18n::t("取消下载")).clicked() {
+                            do_hub_cancel_dl = true;
+                        }
+                    });
+                    if prog.current_total > 0 {
+                        let pb_w = ui.available_width().clamp(160.0, 360.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(pb_w)
+                                .show_percentage(),
+                        );
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
+            });
+            if do_hub_pick_dir {
+                self.spawn_picker(ui.ctx(), || BgUiResult::PickedHubDownloadDir(pick_directory()));
+            }
+            if do_hub_cancel_dl {
+                self.hub_dl_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if do_hub_fetch {
+                match crate::model_hub::parse_hub_input(&self.hub_input, self.hub_hf_mirror, self.hub_source) {
+                    Ok(target) => {
+                        if !self.hub_fetch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            let label = match &target {
+                                crate::model_hub::HubTarget::Repo { source, repo_id, .. } => {
+                                    format!("{} · {}", source.label(), repo_id)
+                                }
+                                crate::model_hub::HubTarget::DirectFile { filename, .. } => filename.clone(),
+                            };
+                            let preselect = match &target {
+                                crate::model_hub::HubTarget::Repo { preselect_file, .. } => preselect_file.clone(),
+                                crate::model_hub::HubTarget::DirectFile { filename, .. } => Some(filename.clone()),
+                            };
+                            let proxy = self.config.proxy.clone();
+                            let busy = self.hub_fetch_busy.clone();
+                            let results = self.bg_ui_results.clone();
+                            let ctx2 = ui.ctx().clone();
+                            self.set_msg(i18n::t("正在获取仓库文件列表…"), false);
+                            std::thread::spawn(move || {
+                                let _guard = proc::BusyGuard::new(busy);
+                                let files = crate::model_hub::fetch_repo_files(&target, &proxy);
+                                if let Ok(mut g) = results.lock() {
+                                    g.push(BgUiResult::HubRepoFiles {
+                                        label,
+                                        files,
+                                        preselect_file: preselect,
+                                    });
+                                }
+                                ctx2.request_repaint();
+                            });
+                        }
+                    }
+                    Err(e) => self.set_msg(e, true),
+                }
+            }
+            if do_hub_start_dl {
+                let vis_opt = if self.hub_selected_vision.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.hub_selected_vision.as_str())
+                };
+                let queue = crate::model_hub::expand_download_queue(
+                    &self.hub_repo_files,
+                    &self.hub_selected_model,
+                    vis_opt,
+                );
+                if queue.is_empty() {
+                    self.set_msg(i18n::t("请先选择要下载的模型文件"), true);
+                } else if !self.hub_dl_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.hub_dl_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                    let dest_root = std::path::PathBuf::from(self.hub_download_dir.trim());
+                    let proxy = self.config.proxy.clone();
+                    let busy = self.hub_dl_busy.clone();
+                    let cancel = self.hub_dl_cancel.clone();
+                    let prog = self.hub_dl_progress.clone();
+                    let results = self.bg_ui_results.clone();
+                    let vis_selected = vis_opt.map(str::to_string);
+                    let ctx2 = ui.ctx().clone();
+                    self.set_msg(i18n::t("已开始后台断点续传下载…"), false);
+                    std::thread::spawn(move || {
+                        let _guard = proc::BusyGuard::new(busy);
+                        if let Ok(mut g) = prog.lock() {
+                            g.active = true;
+                            g.total_files = queue.len();
+                        }
+                        let mut model_paths: Vec<std::path::PathBuf> = Vec::new();
+                        let mut mmproj_path: Option<std::path::PathBuf> = None;
+                        let mut err_out: Option<String> = None;
+                        for (idx, item) in queue.iter().enumerate() {
+                            if let Ok(mut g) = prog.lock() {
+                                g.file_idx = idx + 1;
+                                g.current_name = item.name.clone();
+                                g.current_done = 0;
+                                g.current_total = item.size;
+                            }
+                            let dest = dest_root.join(&item.name);
+                            match crate::model_hub::download_file_resumable(
+                                &item.url,
+                                &dest,
+                                item.size,
+                                &proxy,
+                                &cancel,
+                                &prog,
+                                Some(&ctx2),
+                            ) {
+                                Ok(p) => {
+                                    if vis_selected.as_deref() == Some(item.path.as_str()) || item.is_vision {
+                                        mmproj_path = Some(p);
+                                    } else {
+                                        model_paths.push(p);
+                                    }
+                                }
+                                Err(e) => {
+                                    err_out = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Ok(mut g) = prog.lock() {
+                            g.active = false;
+                        }
+                        if let Ok(mut g) = results.lock() {
+                            g.push(BgUiResult::HubDownloadDone {
+                                model_paths,
+                                mmproj_path,
+                                error: err_out,
+                            });
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
+            }
+        }
         if do_add {
             self.spawn_picker(ui.ctx(), || BgUiResult::PickedGgufForAdd(pick_gguf_file()));
         }
@@ -1144,6 +1422,7 @@ impl App {
         }
         if do_rescan_vision {
             let mut linked = 0usize;
+            let mut cleared = 0usize;
             for entry in self.model_store.models.iter_mut() {
                 let mm_missing =
                     !entry.mmproj.trim().is_empty() && !file_exists_cached(&entry.mmproj);
@@ -1153,15 +1432,24 @@ impl App {
                         invalidate_file_exists_cache(&found);
                         entry.mmproj = found;
                         linked += 1;
+                    } else if mm_missing {
+                        invalidate_file_exists_cache(&entry.mmproj);
+                        entry.mmproj.clear();
+                        cleared += 1;
                     }
                 }
             }
-            if linked > 0 {
-                if self.save_models() {
-                    self.edit_key = None;
-                    self.set_msg(crate::tf!("已为 {} 个模型自动关联同目录视觉文件", linked), false);
-                }
-            } else {
+            if (linked > 0 || cleared > 0) && self.save_models() {
+                self.edit_key = None;
+                let msg = match (linked, cleared) {
+                    (l, c) if l > 0 && c > 0 => {
+                        crate::tf!("已为 {} 个模型关联同目录视觉文件，并清理 {} 条失效视觉引用", l, c)
+                    }
+                    (l, _) if l > 0 => crate::tf!("已为 {} 个模型自动关联同目录视觉文件", l),
+                    (_, c) => crate::tf!("已清理 {} 条失效视觉文件引用", c),
+                };
+                self.set_msg(msg, false);
+            } else if linked == 0 && cleared == 0 {
                 self.set_msg(i18n::t("未发现新的同目录视觉文件"), false);
             }
         }
@@ -1754,6 +2042,18 @@ impl App {
                             }
                             if !file_exists {
                                 theme::chip(ui, i18n::t("⚠ 文件缺失"), theme::ERR);
+                            } else if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
+                                if !st.missing.is_empty() {
+                                    theme::chip(
+                                        ui,
+                                        &crate::tf!("⚠ 缺分片 ({}/{})", st.present, st.total),
+                                        theme::ERR,
+                                    )
+                                    .on_hover_text(crate::tf!(
+                                        "缺少分片：{}",
+                                        format_missing_shards(&st.missing)
+                                    ));
+                                }
                             }
                             if mrunning {
                                 ui.label(

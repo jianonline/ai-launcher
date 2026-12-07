@@ -585,6 +585,15 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
     cached
 }
 
+type ModelShardCacheMap = std::collections::HashMap<String, (std::time::Instant, Option<GgufShardStatus>)>;
+
+fn model_shard_status_cell() -> &'static std::sync::Mutex<ModelShardCacheMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<ModelShardCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) fn invalidate_model_file_status_cache(path: &str) {
     let key = path.trim();
     if key.is_empty() {
@@ -593,7 +602,128 @@ pub(crate) fn invalidate_model_file_status_cache(path: &str) {
     if let Ok(mut g) = model_file_status_cell().lock() {
         g.remove(key);
     }
+    if let Ok(mut g) = model_shard_status_cell().lock() {
+        g.remove(key);
+    }
     invalidate_file_exists_cache(key);
+}
+
+/// 解析分片 GGUF 文件名：`*-<idx>-of-<total>.gguf`，返回 `(prefix, idx, total, width, ext)`。
+pub(crate) fn parse_gguf_shard_parts(name: &str) -> Option<(String, u32, u32, usize, String)> {
+    let low = name.to_ascii_lowercase();
+    let ext_idx = low.rfind(".gguf")?;
+    if ext_idx + 5 != low.len() {
+        return None;
+    }
+    let stem = &name[..ext_idx];
+    let (before_of, total_str) = stem
+        .rsplit_once("-of-")
+        .or_else(|| stem.rsplit_once("-OF-"))?;
+    if total_str.is_empty() || !total_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (prefix, idx_str) = before_of.rsplit_once('-')?;
+    if idx_str.is_empty() || !idx_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let idx = idx_str.parse::<u32>().ok()?;
+    let total = total_str.parse::<u32>().ok()?;
+    if total <= 1 || total > 1024 {
+        return None;
+    }
+    let width = idx_str.len().max(total_str.len());
+    let ext = name[ext_idx..].to_string();
+    Some((prefix.to_string(), idx, total, width, ext))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GgufShardStatus {
+    pub(crate) total: u32,
+    pub(crate) present: u32,
+    pub(crate) missing: Vec<u32>,
+}
+
+/// 检查分片 GGUF（`*-00001-of-0000N.gguf`）同目录下 1..=N 全部分片是否完整。
+pub(crate) fn check_gguf_shards(p: &std::path::Path) -> Option<GgufShardStatus> {
+    let name = p.file_name().and_then(|n| n.to_str())?;
+    let (prefix, _, total, width, ext) = parse_gguf_shard_parts(name)?;
+    let dir = p.parent()?;
+    let mut present = 0u32;
+    let mut missing = Vec::new();
+    for i in 1..=total {
+        let shard_name = format!("{}-{:0width$}-of-{:0width$}{}", prefix, i, total, ext, width = width);
+        if dir.join(shard_name).is_file() {
+            present += 1;
+        } else {
+            missing.push(i);
+        }
+    }
+    Some(GgufShardStatus {
+        total,
+        present,
+        missing,
+    })
+}
+
+/// 格式化缺失分片编号列表（如 `00002, 00004`），超过 4 个时折叠显示。
+pub(crate) fn format_missing_shards(missing: &[u32]) -> String {
+    let mut parts: Vec<String> = missing.iter().take(4).map(|n| format!("{:05}", n)).collect();
+    if missing.len() > 4 {
+        parts.push(format!("+{}…", missing.len() - 4));
+    }
+    parts.join(", ")
+}
+
+/// 异步后台缓存分片 GGUF 完整性检查（10 秒 TTL；非分片模型零开销直接返回 `None`）。
+pub(crate) fn model_shard_status_cached(ctx: &egui::Context, path: &str) -> Option<GgufShardStatus> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = path.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let name = std::path::Path::new(key).file_name().and_then(|n| n.to_str())?;
+    parse_gguf_shard_parts(name)?;
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = model_shard_status_cell();
+    let now = Instant::now();
+    let mut cached: Option<GgufShardStatus> = None;
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((at, st)) = g.get(key) {
+            cached = st.clone();
+            if now.duration_since(*at) < Duration::from_secs(10) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(key.to_string()))
+            .unwrap_or(false);
+        if start {
+            let p_owned = key.to_string();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let st = check_gguf_shards(std::path::Path::new(&p_owned));
+                let ts = Instant::now();
+                if let Ok(mut g) = model_shard_status_cell().lock() {
+                    if g.len() > 256 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                    }
+                    g.insert(p_owned.clone(), (ts, st));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&p_owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
 }
 
 /// 计算模型文件的总字节数：对于分片 GGUF（如 `model-00001-of-00004.gguf`），自动累加同目录全部 `00001..=NNNNN` 分片大小。
@@ -608,40 +738,15 @@ pub(crate) fn total_model_file_size(p: &std::path::Path) -> u64 {
     let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
         return single;
     };
-    let low = name.to_ascii_lowercase();
-    let Some(ext_idx) = low.rfind(".gguf") else {
+    let Some((prefix, _, total, width, ext)) = parse_gguf_shard_parts(name) else {
         return single;
     };
-    if ext_idx + 5 != low.len() {
-        return single;
-    }
-    let stem = &name[..ext_idx];
-    let Some((before_of, total_str)) = stem.rsplit_once("-of-").or_else(|| stem.rsplit_once("-OF-")) else {
-        return single;
-    };
-    if total_str.is_empty() || !total_str.chars().all(|c| c.is_ascii_digit()) {
-        return single;
-    }
-    let Some((prefix, idx_str)) = before_of.rsplit_once('-') else {
-        return single;
-    };
-    if idx_str.is_empty() || !idx_str.chars().all(|c| c.is_ascii_digit()) {
-        return single;
-    }
-    let Ok(total) = total_str.parse::<u32>() else {
-        return single;
-    };
-    if total <= 1 || total > 1024 {
-        return single;
-    }
     let Some(dir) = p.parent() else {
         return single;
     };
-    let width = idx_str.len().max(total_str.len());
-    let ext = &name[ext_idx..];
     let mut sum = 0u64;
     for i in 1..=total {
-        let shard_name = format!("{}-{:0width$}-of-{}{}", prefix, i, total_str, ext, width = width);
+        let shard_name = format!("{}-{:0width$}-of-{:0width$}{}", prefix, i, total, ext, width = width);
         let shard_path = dir.join(shard_name);
         if let Ok(sm) = std::fs::metadata(&shard_path) {
             if sm.is_file() {
@@ -1120,7 +1225,7 @@ mod ps_tests {
 
 #[cfg(test)]
 mod helpers_tests {
-    use super::total_model_file_size;
+    use super::{check_gguf_shards, format_missing_shards, total_model_file_size};
 
     #[test]
     fn test_total_model_file_size_sharded_and_single() {
@@ -1132,14 +1237,23 @@ mod helpers_tests {
         let _ = std::fs::write(&single, b"123456");
         assert_eq!(total_model_file_size(&single), 6);
         assert_eq!(total_model_file_size(&base.join("missing.gguf")), 0);
+        assert!(check_gguf_shards(&single).is_none());
 
         let s1 = base.join("Big-00001-of-00003.gguf");
         let s2 = base.join("Big-00002-of-00003.gguf");
         let s3 = base.join("Big-00003-of-00003.gguf");
         let _ = std::fs::write(&s1, vec![b'a'; 10]);
-        let _ = std::fs::write(&s2, vec![b'b'; 20]);
         let _ = std::fs::write(&s3, vec![b'c'; 30]);
+        let st_missing = check_gguf_shards(&s1).unwrap();
+        assert_eq!(st_missing.total, 3);
+        assert_eq!(st_missing.present, 2);
+        assert_eq!(st_missing.missing, vec![2]);
+        assert_eq!(format_missing_shards(&st_missing.missing), "00002");
+
+        let _ = std::fs::write(&s2, vec![b'b'; 20]);
         assert_eq!(total_model_file_size(&s1), 60);
+        let st_ok = check_gguf_shards(&s1).unwrap();
+        assert!(st_ok.missing.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

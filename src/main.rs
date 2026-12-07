@@ -9,6 +9,7 @@
 mod config;
 mod engine;
 mod i18n;
+mod model_hub;
 mod model_store;
 mod proc;
 mod script;
@@ -149,6 +150,17 @@ pub(crate) enum BgUiResult {
     PickedGgufForAdd(Option<std::path::PathBuf>),
     PickedModelFolder(Option<std::path::PathBuf>),
     PickedModelRootDir(Option<std::path::PathBuf>),
+    PickedHubDownloadDir(Option<std::path::PathBuf>),
+    HubRepoFiles {
+        label: String,
+        files: Result<Vec<model_hub::HubFileEntry>, String>,
+        preselect_file: Option<String>,
+    },
+    HubDownloadDone {
+        model_paths: Vec<std::path::PathBuf>,
+        mmproj_path: Option<std::path::PathBuf>,
+        error: Option<String>,
+    },
     PickedModelRelocate {
         model_name: String,
         path: Option<std::path::PathBuf>,
@@ -428,6 +440,20 @@ struct App {
     /// 后台模型目录扫描状态与已发现模型数
     import_scan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     import_scan_found: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// 模型库远程下载（HuggingFace / ModelScope）弹窗状态与进度
+    show_hub_download: bool,
+    hub_input: String,
+    hub_source: model_hub::HubSource,
+    hub_hf_mirror: bool,
+    hub_fetch_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hub_repo_label: String,
+    hub_repo_files: Vec<model_hub::HubFileEntry>,
+    hub_selected_model: String,
+    hub_selected_vision: String,
+    hub_download_dir: String,
+    hub_dl_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hub_dl_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hub_dl_progress: std::sync::Arc<std::sync::Mutex<model_hub::HubDownloadProgress>>,
     /// 脚本详情页「端口」独立输入缓冲（跨帧持久，解决每帧重置无法输入）
     edit_script_port_key: Option<String>,
     edit_script_port: String,
@@ -678,6 +704,24 @@ impl App {
             confirm_prune_missing: None,
             import_scan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             import_scan_found: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            show_hub_download: false,
+            hub_input: String::new(),
+            hub_source: model_hub::HubSource::HuggingFace,
+            hub_hf_mirror: false,
+            hub_fetch_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hub_repo_label: String::new(),
+            hub_repo_files: Vec::new(),
+            hub_selected_model: String::new(),
+            hub_selected_vision: String::new(),
+            hub_download_dir: script::scripts_dir()
+                .parent()
+                .map(|p| p.join("models").display().to_string())
+                .unwrap_or_default(),
+            hub_dl_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hub_dl_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hub_dl_progress: std::sync::Arc::new(std::sync::Mutex::new(
+                model_hub::HubDownloadProgress::default(),
+            )),
             edit_script_port_key: None,
             edit_script_port: String::new(),
             editing: None,
@@ -1631,14 +1675,30 @@ impl App {
         m: model_store::LlamaModel,
     ) {
         use std::sync::atomic::Ordering;
-        // 启动前先快速校验模型文件仍在磁盘上，避免文件已移动/删除时先停掉正在运行的其它模型
-        if !std::path::Path::new(&m.path).is_file() {
+        // 启动前先快速校验模型文件与全部分片仍在磁盘上，避免文件已移动/缺片时先停掉正在运行的其它模型
+        let mpath = std::path::Path::new(&m.path);
+        if !mpath.is_file() {
             invalidate_model_file_status_cache(&m.path);
             self.set_msg(
                 crate::tf!("启动失败：模型文件不存在（{}），请点击「重新定位」更新路径", m.path),
                 true,
             );
             return;
+        }
+        if let Some(st) = check_gguf_shards(mpath) {
+            if !st.missing.is_empty() {
+                invalidate_model_file_status_cache(&m.path);
+                self.set_msg(
+                    crate::tf!(
+                        "启动失败：分片模型不完整（{}/{}），缺少分片：{}",
+                        st.present,
+                        st.total,
+                        format_missing_shards(&st.missing)
+                    ),
+                    true,
+                );
+                return;
+            }
         }
         if self.switch_busy.swap(true, Ordering::SeqCst) {
             return;
@@ -1648,7 +1708,8 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let fsz = std::fs::metadata(&m.path).map(|md| md.len()).unwrap_or(m.file_size);
+        let total_sz = total_model_file_size(mpath);
+        let fsz = if total_sz > 0 { total_sz } else { m.file_size };
         if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
             entry.last_used = now_ts;
             if fsz > 0 {
