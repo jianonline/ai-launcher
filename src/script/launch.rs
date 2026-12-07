@@ -679,23 +679,11 @@ pub fn parse_extra_args(extra: &str) -> Vec<String> {
     out
 }
 
-pub fn start_llama_direct(
-    llama_bin_dir: &str,
+/// 组装模型库 llama.cpp 直启参数（供启动与「复制完整启动命令」共用）。
+pub(super) fn build_llama_direct_args(
     model: &crate::model_store::LlamaModel,
-    port_override: Option<&str>,
-) -> Result<String, String> {
-    let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
-    let server = std::path::Path::new(llama_bin_dir).join(exe);
-
-    if !server.exists() {
-        return Err(crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display()));
-    }
-    if !std::path::Path::new(&model.path).exists() {
-        return Err(crate::tf!("模型文件不存在：{}", model.path));
-    }
-
-    // 拼参数
+    port: &str,
+) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     args.push("-m".into());
     args.push(model.path.clone());
@@ -703,12 +691,6 @@ pub fn start_llama_direct(
         args.push("--mmproj".into());
         args.push(model.mmproj.clone());
     }
-    // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
-    let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
-        Some(p) => p.to_string(),
-        None if model.port.is_empty() => model_default_port(model).to_string(),
-        None => model.port.clone(),
-    };
     args.push("--port".into());
     args.push(port.to_string());
     args.push("--host".into());
@@ -826,6 +808,112 @@ pub fn start_llama_direct(
     }
     // 用户自己加的额外参数，放最后（后面的覆盖前面的，方便临时改行为）
     args.extend(parse_extra_args(&p.extra));
+    args
+}
+
+/// 将单个命令行参数安全加引号（含空格或常见 shell 元字符时加双引号）。
+fn shell_quote_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '(' | ')'))
+    {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
+}
+
+/// 生成模型库条目的完整终端启动命令（方便复制到终端调试复现）。
+pub fn format_model_launch_command(
+    llama_bin_dir: &str,
+    strata_bin: &str,
+    model: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> String {
+    let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None if model.port.trim().is_empty() => model_default_port(model).to_string(),
+        None => model.port.trim().to_string(),
+    };
+    let (exe, args) = if resolve_engine(model) == "strata" {
+        let bin = if strata_bin.trim().is_empty() {
+            "strata".to_string()
+        } else {
+            strata_bin.trim().to_string()
+        };
+        (bin, build_strata_direct_args(model, &port, lan_share()))
+    } else {
+        let name = if is_windows() { "llama-server.exe" } else { "llama-server" };
+        let bin = if llama_bin_dir.trim().is_empty() {
+            name.to_string()
+        } else {
+            std::path::Path::new(llama_bin_dir.trim())
+                .join(name)
+                .display()
+                .to_string()
+        };
+        (bin, build_llama_direct_args(model, &port))
+    };
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(shell_quote_arg(&exe));
+    for a in &args {
+        parts.push(shell_quote_arg(a));
+    }
+    parts.join(" ")
+}
+
+/// 提取脚本的核心启动命令行（去掉注释与样板头，拼接续行；兜底返回脚本路径）。
+pub fn format_script_launch_command(s: &ModelScript) -> String {
+    let content = s.read_content();
+    let mut kept: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || is_script_comment_line(line) {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if low == "@echo off"
+            || low.starts_with("chcp ")
+            || low == "pause"
+            || low.starts_with("if \"${1:-}\"")
+            || low.starts_with("if [ \"${1:-}\"")
+        {
+            continue;
+        }
+        kept.push(line.to_string());
+    }
+    if kept.is_empty() {
+        shell_quote_arg(&s.path.display().to_string())
+    } else {
+        kept.join("\n")
+    }
+}
+
+pub fn start_llama_direct(
+    llama_bin_dir: &str,
+    model: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> Result<String, String> {
+    let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
+    let server = std::path::Path::new(llama_bin_dir).join(exe);
+
+    if !server.exists() {
+        return Err(crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display()));
+    }
+    if !std::path::Path::new(&model.path).exists() {
+        return Err(crate::tf!("模型文件不存在：{}", model.path));
+    }
+
+    // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
+    let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None if model.port.is_empty() => model_default_port(model).to_string(),
+        None => model.port.clone(),
+    };
+    let p = &model.params;
+    let args = build_llama_direct_args(model, &port);
 
     // 日志：写文件，UI 的「日志/速度」和运行指标（预填/解码）都靠它
     let log = model_log_path(model);

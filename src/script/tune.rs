@@ -1264,9 +1264,11 @@ pub struct StrataVisionConfig {
     pub enabled: bool,
     pub mmproj: String,
     pub gpu: bool,
+    pub max_tokens: String,
+    pub threads: String,
 }
 
-/// 读取 Strata 运行配置中的视觉开关、mmproj 路径与设备（GPU/CPU）。
+/// 读取 Strata 运行配置中的视觉开关、mmproj 路径、设备（GPU/CPU）及 max_tokens/threads。
 pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig> {
     let raw = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -1276,25 +1278,40 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
     let args = json_arg_list(v.get("args"));
     let user = json_arg_list(v.get("user_args"));
     let eff = effective_args(&args, &user);
-    let mmproj = v
-        .get("vision")
+    let vis = v.get("vision");
+    let mmproj = vis
         .and_then(|o| o.get("mmproj"))
         .and_then(|s| s.as_str())
         .unwrap_or("")
         .to_string();
-    let gpu = v
-        .get("vision")
+    let gpu = vis
         .and_then(|o| o.get("gpu"))
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
+    let max_tokens = vis
+        .and_then(|o| o.get("max_tokens"))
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let threads = vis
+        .and_then(|o| o.get("threads"))
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_default();
     let enabled = v
         .get("ui_vision_enabled")
         .and_then(|b| b.as_bool())
         .unwrap_or_else(|| flag_present(&eff, "--vision") || !mmproj.is_empty());
-    Some(StrataVisionConfig { enabled, mmproj, gpu })
+    Some(StrataVisionConfig {
+        enabled,
+        mmproj,
+        gpu,
+        max_tokens,
+        threads,
+    })
 }
 
-/// 将视觉开关、mmproj 路径与设备写回 Strata 运行配置 JSON（保留 exe/model/threads 等其它字段）。
+/// 将视觉开关、mmproj 路径、设备及 max_tokens/threads 写回 Strata 运行配置 JSON（保留 exe/model 等其它字段）。
 pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> std::io::Result<()> {
     let raw = std::fs::read_to_string(path)?;
     let mut v: serde_json::Value = serde_json::from_str(&raw)
@@ -1319,6 +1336,16 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
     if let Some(vis_obj) = vis_val.as_object_mut() {
         vis_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
         vis_obj.insert("gpu".to_string(), serde_json::Value::Bool(cfg.gpu));
+        if let Ok(n) = cfg.max_tokens.trim().parse::<u64>() {
+            if n > 0 {
+                vis_obj.insert("max_tokens".to_string(), serde_json::Value::from(n));
+            }
+        }
+        if let Ok(n) = cfg.threads.trim().parse::<u64>() {
+            if n > 0 {
+                vis_obj.insert("threads".to_string(), serde_json::Value::from(n));
+            }
+        }
     }
     // 同步 --vision 标志：开启时确保 args/user_args 中存在，关闭时移除以免引擎强制加载视觉
     let mut args = json_arg_list(obj.get("args"));
@@ -1352,6 +1379,119 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
     let out = serde_json::to_string_pretty(&v)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     crate::config::atomic_write(path, format!("{}\n", out).as_bytes())
+}
+
+/// Strata 运行配置（strata-*.json）的原生资源与投机高级字段。
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct StrataConfigExtra {
+    pub vram_reserve_mib: String, // vram_reserve_mib（显存预留 MiB）
+    pub resource_profile: String, // ui_resource_profile（"" / performance / balanced / memory）
+    pub spec: String,             // --spec（投机步数，如 4）
+    pub spec_min_p: String,       // --spec-min-p（投机最小概率阈值，如 0.5）
+    pub expert_cache: String,     // --expert-cache（auto / on / off / 数值）
+    pub prefill: String,          // --prefill（auto 等）
+}
+
+/// 读取 Strata 运行配置中的资源档位、显存预留与投机/专家缓存参数。
+pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return None;
+    }
+    let args = json_arg_list(v.get("args"));
+    let user = json_arg_list(v.get("user_args"));
+    let eff = effective_args(&args, &user);
+    Some(StrataConfigExtra {
+        vram_reserve_mib: v
+            .get("vram_reserve_mib")
+            .and_then(|x| x.as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        resource_profile: v
+            .get("ui_resource_profile")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        spec: flag_value(&eff, "--spec").unwrap_or_default(),
+        spec_min_p: flag_value(&eff, "--spec-min-p").unwrap_or_default(),
+        expert_cache: flag_value(&eff, "--expert-cache").unwrap_or_default(),
+        prefill: flag_value(&eff, "--prefill").unwrap_or_default(),
+    })
+}
+
+/// 将 Strata 运行配置中的资源与投机高级字段写回 JSON（args 保持不变，CLI 项写入 user_args 覆盖层）。
+pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> std::io::Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut v: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "不是 Strata 运行配置（缺少 args 数组）",
+        ));
+    }
+    let obj = v.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
+    })?;
+    let vr = extra.vram_reserve_mib.trim();
+    if !vr.is_empty() {
+        let n = vr
+            .parse::<u64>()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        obj.insert("vram_reserve_mib".to_string(), serde_json::Value::from(n));
+        if obj.contains_key("ui_reserve_applied") {
+            obj.insert("ui_reserve_applied".to_string(), serde_json::Value::from(n));
+        }
+    }
+    let rp = extra.resource_profile.trim();
+    if !rp.is_empty() {
+        obj.insert(
+            "ui_resource_profile".to_string(),
+            serde_json::Value::String(rp.to_string()),
+        );
+    }
+
+    let user = json_arg_list(obj.get("user_args"));
+    let mut groups = arg_groups(&user);
+    for (flag, val) in [
+        ("--spec", &extra.spec),
+        ("--spec-min-p", &extra.spec_min_p),
+        ("--expert-cache", &extra.expert_cache),
+        ("--prefill", &extra.prefill),
+    ] {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            set_group(&mut groups, flag, None);
+        } else {
+            set_group(&mut groups, flag, Some(trimmed.to_string()));
+        }
+    }
+    let flat: Vec<serde_json::Value> = groups
+        .iter()
+        .flatten()
+        .map(|s| serde_json::Value::String(s.clone()))
+        .collect();
+    obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+
+    let out = serde_json::to_string_pretty(&v)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::config::atomic_write(path, format!("{}\n", out).as_bytes())
+}
+
+/// 替换脚本中 `--config <旧.json>` 的路径为新 JSON 路径（用于原配置移动/删除后重新指定）。
+pub fn update_strata_run_config_path(content: &str, new_json: &str) -> String {
+    let clean = new_json.trim();
+    if clean.is_empty() {
+        return content.to_string();
+    }
+    let quoted = format!("\"{}\"", clean.trim_matches('"'));
+    let (out, hit) = replace_flag_non_comment(content, &["--config"], &quoted);
+    if hit {
+        out
+    } else {
+        content.to_string()
+    }
 }
 
 /// 判断文件是否为 Strata 生成的运行配置 JSON（如 `strata-iq3_xxs.json`）。

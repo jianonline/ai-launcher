@@ -1857,12 +1857,16 @@ fn test_strata_json_config_vision_and_gpu_roundtrip() {
     assert!(vis.enabled);
     assert!(!vis.gpu);
     assert_eq!(vis.mmproj, r"E:\Moden\models\mmproj-Qwen3.8-Flash-Next-BF16.gguf");
+    assert_eq!(vis.max_tokens, "300");
+    assert_eq!(vis.threads, "12");
 
-    // 更换任意目录的 mmproj 并切到 GPU，确认不丢 exe/threads 等原有字段
+    // 更换任意目录的 mmproj 并切到 GPU，确认不丢 exe 等原有字段且正确保存 max_tokens/threads
     let updated = StrataVisionConfig {
         enabled: true,
         mmproj: r"D:\Vision\custom-mmproj.gguf".to_string(),
         gpu: true,
+        max_tokens: "512".to_string(),
+        threads: "8".to_string(),
     };
     save_strata_vision_to_config(&cfg, &updated).unwrap();
     let vis2 = load_strata_vision_from_config(&cfg).unwrap();
@@ -1870,13 +1874,29 @@ fn test_strata_json_config_vision_and_gpu_roundtrip() {
     let saved_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
     assert_eq!(saved_json["vision"]["exe"], "strata-vision.exe");
-    assert_eq!(saved_json["vision"]["threads"], 12);
+    assert_eq!(saved_json["vision"]["max_tokens"], 512);
+    assert_eq!(saved_json["vision"]["threads"], 8);
+
+    // 高级资源与投机配置往返读写
+    let extra_in = StrataConfigExtra {
+        vram_reserve_mib: "2048".to_string(),
+        resource_profile: "performance".to_string(),
+        spec: "4".to_string(),
+        spec_min_p: "0.5".to_string(),
+        expert_cache: "auto".to_string(),
+        prefill: "auto".to_string(),
+    };
+    save_strata_extra_to_config(&cfg, &extra_in).unwrap();
+    let extra_out = load_strata_extra_from_config(&cfg).unwrap();
+    assert_eq!(extra_out, extra_in);
 
     // 关闭视觉应移除 --vision 标志
     let disabled = StrataVisionConfig {
         enabled: false,
         mmproj: updated.mmproj.clone(),
         gpu: false,
+        max_tokens: updated.max_tokens.clone(),
+        threads: updated.threads.clone(),
     };
     save_strata_vision_to_config(&cfg, &disabled).unwrap();
     let vis3 = load_strata_vision_from_config(&cfg).unwrap();
@@ -1890,7 +1910,32 @@ fn test_strata_json_config_vision_and_gpu_roundtrip() {
         .any(|x| x.as_str() == Some("--vision"));
     assert!(!has_v, "关闭视觉后应移除 args 中的 --vision");
 
+    // 替换脚本中 --config 指向的 JSON 路径
+    let bat = "python serve\\server.py --engine strata --config \"C:\\old\\a.json\" --port 8080\r\n";
+    let bat2 = update_strata_run_config_path(bat, r"D:\New Dir\strata-new.json");
+    assert!(bat2.contains(r#"--config "D:\New Dir\strata-new.json""#));
+    assert!(bat2.contains("--port 8080"));
+
     let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_format_model_launch_command() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "qwen-test".into(),
+        path: r"D:\My Models\qwen.gguf".into(),
+        mmproj: r"D:\Vision\mmproj.gguf".into(),
+        port: "8092".into(),
+        engine: "llama".into(),
+        ..Default::default()
+    };
+    m.params.ctx = "16384".into();
+    m.params.ngl = "99".into();
+    let cmd = format_model_launch_command(r"D:\llama", "", &m, None);
+    assert!(cmd.contains("llama-server"));
+    assert!(cmd.contains(r#""D:\My Models\qwen.gguf""#));
+    assert!(cmd.contains("--mmproj"));
+    assert!(cmd.contains("--ctx-size 16384"));
 }
 
 #[test]

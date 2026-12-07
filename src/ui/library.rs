@@ -176,7 +176,7 @@ impl App {
         if added.len() == 1 {
             self.selected = Some(SelectedItem::Model(added[0].0.clone()));
             self.edit_key = None;
-            if matches!(self.tab, Tab::Settings | Tab::About) {
+            if self.tab == Tab::Settings {
                 self.tab = Tab::Detail;
             }
         }

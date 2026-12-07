@@ -5,6 +5,50 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.7] - 2026-12-07
+
+### 简体中文
+
+#### 新增 (Added)
+- **Strata 运行配置（`strata-*.json`）原生高级参数可视化 (`src/script/tune.rs`、`src/ui/tune.rs`)**：
+  - 新增 `StrataConfigExtra` 与 `load/save_strata_extra_from_config()`，在 Strata 调参页增加「Strata 运行配置高级参数（资源与投机）」折叠区，支持编辑并回写 `vram_reserve_mib`（显存预留 MiB，同步更新 `ui_reserve_applied`）、`ui_resource_profile`（`performance` / `balanced` / `memory`）、`--spec`（投机步数）、`--spec-min-p`（投机最小概率阈值）、`--expert-cache`（专家缓存）与 `--prefill`（预填策略），均附带 `ⓘ` 参数说明。
+  - `StrataVisionConfig` 扩展支持直接编辑 `vision.max_tokens` 与 `vision.threads`（带悬浮说明）。
+- **Strata 配置文件路径展示、缺失检测与「重新指定 JSON」 (`src/ui/panels.rs`、`src/script/tune.rs`、`src/ui/helpers.rs`)**：
+  - 导入型 Strata 脚本详情页直接展示 `--config` 指向的 JSON 路径并检测文件是否存在：存在时提供「打开所在位置」「用默认编辑器打开」「重新指定 JSON」；若原 JSON 已被移动或删除，显示红色缺失提醒并支持一键「重新指定 JSON」（经 `update_strata_run_config_path()` 安全写回脚本并即时刷新调参页）。
+- **一键「复制启动命令」 (`src/script/launch.rs`、`src/ui/panels.rs`)**：
+  - 抽取 `build_llama_direct_args()` 并新增 `format_model_launch_command()` 与 `format_script_launch_command()`，在侧边栏右键菜单与脚本/模型详情页均提供「复制启动命令」按钮，一键复制完整终端命令便于调试复现。
+
+#### 改进与修复 (Improved & Fixed)
+- **去掉重复的「关于」入口 (`src/main.rs`、`src/ui/panels.rs`、`src/ui/logs.rs`、`src/ui/library.rs`)**：
+  - 移除顶部标签栏重复的「关于」标签页（保留「设置 → 关于」唯一入口），顶部栏更新徽标点击后直接跳转至「设置 → 关于」。
+- **修复删除 Strata 脚本后元数据缓存残留 (`src/ui/panels.rs`)**：删除脚本时同步清理 `self.strata_meta_path`，避免同路径重新导入时读到旧缓存。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 29 条新增译文（共 720 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 测试 (Testing)
+- 扩展 `test_strata_json_config_vision_and_gpu_roundtrip` 覆盖 `vision.max_tokens`/`threads`、`StrataConfigExtra` 往返读写与 `update_strata_run_config_path()`；新增 `test_format_model_launch_command` 单元测试。
+
+### English
+
+#### Added
+- **Native advanced fields UI for Strata run configs (`strata-*.json`) (`src/script/tune.rs`, `src/ui/tune.rs`)**:
+  - Added `StrataConfigExtra` and `load/save_strata_extra_from_config()` with a collapsible "Strata Run-Config Advanced (Resources & Speculative)" section to edit `vram_reserve_mib` (syncing `ui_reserve_applied`), `ui_resource_profile` (`performance` / `balanced` / `memory`), `--spec`, `--spec-min-p`, `--expert-cache`, and `--prefill`, each with `ⓘ` tooltips.
+  - Extended `StrataVisionConfig` to edit `vision.max_tokens` and `vision.threads` directly.
+- **Strata JSON path display, missing-file detection & "Relink JSON" (`src/ui/panels.rs`, `src/script/tune.rs`, `src/ui/helpers.rs`)**:
+  - Script Detail now displays the `--config` JSON path for Strata config-backed scripts with quick "Reveal", "Open in Default Editor", and "Relink JSON" actions, highlighting a red warning if the referenced JSON was moved or deleted.
+- **One-click "Copy Launch Command" (`src/script/launch.rs`, `src/ui/panels.rs`)**:
+  - Extracted `build_llama_direct_args()` and added `format_model_launch_command()` / `format_script_launch_command()`, exposed in both sidebar context menus and Detail views for quick terminal reproduction.
+
+#### Improved & Fixed
+- **Removed duplicate "About" tab (`src/main.rs`, `src/ui/panels.rs`, `src/ui/logs.rs`, `src/ui/library.rs`)**:
+  - Removed the redundant top-bar About tab (keeping Settings -> About as the single About page) and routed the top-bar update badge straight to Settings -> About.
+- **Cleared `strata_meta_path` on script deletion (`src/ui/panels.rs`)**: Prevents stale cached metadata if a script is re-imported at the same path.
+- **5-language i18n parity**: Added all 29 new strings across `en`, `zh_tw`, `ja`, and `ko` (720 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Testing
+- Expanded `test_strata_json_config_vision_and_gpu_roundtrip` for `vision.max_tokens`/`threads`, `StrataConfigExtra`, and `update_strata_run_config_path()`; added `test_format_model_launch_command`.
+
+---
+
 ## [v1.3.6] - 2026-12-07
 
 ### 简体中文

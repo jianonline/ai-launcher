@@ -1276,6 +1276,11 @@ impl App {
                 .as_deref()
                 .and_then(script::load_strata_vision_from_config)
                 .unwrap_or_default();
+            self.strata_extra_cfg = self
+                .strata_cfg_path
+                .as_deref()
+                .and_then(script::load_strata_extra_from_config)
+                .unwrap_or_default();
         }
         // 轮询后台「查看调参计划」输出
         if let Some((plan_key, plan_out)) =
@@ -1681,6 +1686,116 @@ impl App {
         if let Some((msg, err)) = strata_pending_msg {
             self.set_msg(msg, err);
         }
+        if let Some(cfg_path) = self.strata_cfg_path.clone() {
+            ui.add_space(6.0);
+            let mut save_extra = false;
+            let mut reset_extra = false;
+            egui::CollapsingHeader::new(i18n::t("Strata 运行配置高级参数（资源与投机）"))
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::Grid::new("strata_cfg_extra_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 8.0])
+                        .show(ui, |ui| {
+                            param_label(
+                                ui,
+                                i18n::t("显存预留 (vram_reserve_mib)"),
+                                i18n::t("为系统桌面与其它程序预留的显存容量（MiB，如 1024），避免显存吃满卡顿"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.vram_reserve_mib)
+                                    .desired_width(120.0)
+                                    .hint_text("1024"),
+                            );
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("资源档位 (ui_resource_profile)"),
+                                i18n::t("Strata 原生 UI 的资源调度预设：performance 性能优先 / balanced 均衡 / memory 省内存"),
+                            );
+                            ui.horizontal(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("引擎默认")),
+                                    ("performance", "performance"),
+                                    ("balanced", "balanced"),
+                                    ("memory", "memory"),
+                                ] {
+                                    if theme::pill(ui, l, self.strata_extra_cfg.resource_profile == v).clicked() {
+                                        self.strata_extra_cfg.resource_profile = v.to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("投机步数 (--spec)"),
+                                i18n::t("每次投机解码向前猜测的 token 步数（如 4），越大潜在加速越高但校验开销增加"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec)
+                                    .desired_width(120.0)
+                                    .hint_text(i18n::t("如 4")),
+                            );
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("投机概率阈值 (--spec-min-p)"),
+                                i18n::t("草稿 token 的最小置信概率阈值（如 0.5），越高越保守、接受率越稳"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec_min_p)
+                                    .desired_width(120.0)
+                                    .hint_text(i18n::t("如 0.5")),
+                            );
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("专家缓存 (--expert-cache)"),
+                                i18n::t("MoE 活跃专家在显存中的缓存策略（auto 自动 / on / off 或指定大小）"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.expert_cache)
+                                    .desired_width(120.0)
+                                    .hint_text("auto"),
+                            );
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("预填策略 (--prefill)"),
+                                i18n::t("长提示词预填（Prefill）调度模式（常用 auto）"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.prefill)
+                                    .desired_width(120.0)
+                                    .hint_text("auto"),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(i18n::t("保存高级配置")).clicked() {
+                            save_extra = true;
+                        }
+                        if ui.button(i18n::t("还原")).clicked() {
+                            reset_extra = true;
+                        }
+                    });
+                });
+            if reset_extra {
+                self.strata_extra_cfg = script::load_strata_extra_from_config(&cfg_path).unwrap_or_default();
+            }
+            if save_extra {
+                match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
+                    Ok(_) => self.set_msg(i18n::t("高级配置已写回 Strata 运行配置，下次启动生效"), false),
+                    Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                }
+            }
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
@@ -1737,6 +1852,7 @@ impl App {
                 if let Some(cfg_path) = self.strata_cfg_path.clone() {
                     let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                     let mut save_vis = false;
+                    let mut pick_vis_mmproj = false;
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut self.strata_vision_cfg.enabled, i18n::t("启用视觉"));
@@ -1748,6 +1864,21 @@ impl App {
                             if theme::pill(ui, "GPU", self.strata_vision_cfg.gpu).clicked() {
                                 self.strata_vision_cfg.gpu = true;
                             }
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("max_tokens").weak())
+                                .on_hover_text(i18n::t("视觉编码器单张图片描述最大 token 数（如 300）"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_vision_cfg.max_tokens)
+                                    .desired_width(56.0)
+                                    .hint_text("300"),
+                            );
+                            ui.label(egui::RichText::new("threads").weak())
+                                .on_hover_text(i18n::t("视觉编码器 CPU 推理线程数（如 12）"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_vision_cfg.threads)
+                                    .desired_width(48.0)
+                                    .hint_text("12"),
+                            );
                         });
                         ui.horizontal(|ui| {
                             ui.add(
@@ -1756,11 +1887,7 @@ impl App {
                                     .hint_text(i18n::t("指定任意目录下的 mmproj-*.gguf 路径")),
                             );
                             if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
-                                let cp = cfg_path.clone();
-                                self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForStrataCfg {
-                                    cfg_path: cp,
-                                    path: pick_mmproj_file(),
-                                });
+                                pick_vis_mmproj = true;
                             }
                             if !self.strata_vision_cfg.mmproj.trim().is_empty()
                                 && ui.button(i18n::t("清除")).clicked()
@@ -1772,6 +1899,13 @@ impl App {
                             }
                         });
                     });
+                    if pick_vis_mmproj {
+                        let cp = cfg_path.clone();
+                        self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForStrataCfg {
+                            cfg_path: cp,
+                            path: pick_mmproj_file(),
+                        });
+                    }
                     if save_vis {
                         match script::save_strata_vision_to_config(&cfg_path, &self.strata_vision_cfg) {
                             Ok(_) => self.set_msg(i18n::t("视觉配置已写回 Strata 运行配置，下次启动生效"), false),

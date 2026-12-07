@@ -420,6 +420,59 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
     }
 }
 
+/// 选择 Strata 运行配置 JSON 文件（如 `strata-*.json`）。
+pub(crate) fn pick_json_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let filter = i18n::t("Strata 配置文件 (*.json)|*.json|所有文件|*.*");
+        let ps = format!(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Filter = "{}"
+if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
+"#,
+            filter
+        );
+        let path = ps_pick(&ps)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = i18n::t("选择 Strata 配置文件 (.json)").replace('"', "'");
+        let script = format!("POSIX path of (choose file with prompt \"{}\")", prompt);
+        let path = osascript_pick(&script)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let zf = format!("--file-filter={}", i18n::t("Strata 配置文件 | *.json"));
+        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
+            ("kdialog", vec!["--getopenfilename", ".", "*.json"])
+        } else {
+            ("zenity", vec!["--file-selection", zf.as_str()])
+        };
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
 /// 用系统默认浏览器打开 URL。
 /// 百分号编码（工作流名字里常有中文）
 /// ComfyUI 详情页的「打开网页」：脚本带了 @workflow 就直接进那个工作流

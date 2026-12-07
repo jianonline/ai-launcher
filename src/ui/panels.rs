@@ -304,6 +304,29 @@ impl eframe::App for App {
                     }
                 }
                 BgUiResult::PickedMmprojForStrataCfg { path: None, .. } => {}
+                BgUiResult::PickedStrataJsonForScript { script_path, path: Some(new_json) } => {
+                    if !script::is_strata_json_config(&new_json) {
+                        self.set_msg(i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）"), true);
+                    } else if let Some(sc) = self.scripts.iter().find(|x| x.path == script_path).cloned() {
+                        let abs = std::fs::canonicalize(&new_json)
+                            .unwrap_or(new_json)
+                            .display()
+                            .to_string();
+                        let clean = abs.strip_prefix(r"\\?\").unwrap_or(&abs);
+                        let content = sc.read_content();
+                        let updated = script::update_strata_run_config_path(&content, clean);
+                        match sc.write_content(&updated) {
+                            Ok(_) => {
+                                self.strata_meta_path = None;
+                                self.strata_params_num = None;
+                                self.set_msg(crate::tf!("已重新指定 Strata 配置文件：{}", clean), false);
+                                self.refresh();
+                            }
+                            Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                        }
+                    }
+                }
+                BgUiResult::PickedStrataJsonForScript { path: None, .. } => {}
                 BgUiResult::PickedDir { slot, dir: Some(dir) } => {
                     let raw = dir.display().to_string();
                     match slot {
@@ -586,10 +609,11 @@ impl eframe::App for App {
                         .rounding(egui::Rounding::same(12.0));
                         if ui
                             .add(btn)
-                            .on_hover_text(i18n::t("新版本已下载，点击前往「关于」页重启安装"))
+                            .on_hover_text(i18n::t("新版本已下载，点击前往「设置 → 关于」重启安装"))
                             .clicked()
                         {
-                            self.tab = Tab::About;
+                            self.tab = Tab::Settings;
+                            self.settings_section = 3;
                         }
                     } else if let Some(upd) = self.app_update.clone() {
                         ui.add_space(6.0);
@@ -606,7 +630,8 @@ impl eframe::App for App {
                             .clicked()
                         {
                             if upd.asset_url.is_some() {
-                                self.tab = Tab::About;
+                                self.tab = Tab::Settings;
+                                self.settings_section = 3;
                             } else {
                                 open_in_browser(&upd.url);
                             }
@@ -715,6 +740,8 @@ impl eframe::App for App {
                 let mut reveal_target: Option<std::path::PathBuf> = None;
                 let mut open_editor_target: Option<std::path::PathBuf> = None;
                 let mut copy_url_target: Option<String> = None;
+                let mut copy_cmd_script: Option<std::path::PathBuf> = None;
+                let mut copy_cmd_model: Option<String> = None;
                 let mut ctx_start_script: Option<std::path::PathBuf> = None;
                 let mut ctx_stop_script: Option<std::path::PathBuf> = None;
                 let mut ctx_start_model: Option<String> = None;
@@ -889,6 +916,10 @@ impl eframe::App for App {
                                     copy_url_target = Some(api_url);
                                     ui.close_menu();
                                 }
+                                if ui.button(i18n::t("复制启动命令")).clicked() {
+                                    copy_cmd_script = Some(s.path.clone());
+                                    ui.close_menu();
+                                }
                                 ui.separator();
                                 if ui
                                     .add_enabled(
@@ -1029,6 +1060,10 @@ impl eframe::App for App {
                                         copy_url_target = Some(api_url);
                                         ui.close_menu();
                                     }
+                                    if ui.button(i18n::t("复制启动命令")).clicked() {
+                                        copy_cmd_model = Some(m.name.clone());
+                                        ui.close_menu();
+                                    }
                                     ui.separator();
                                     let locked = active || tune_busy;
                                     if ui
@@ -1076,6 +1111,32 @@ impl eframe::App for App {
                     if let Some(url) = copy_url_target {
                         ctx.copy_text(url.clone());
                         self.set_msg(crate::tf!("已复制 {}", url), false);
+                    }
+                    if let Some(sp) = copy_cmd_script {
+                        if let Some(sc) = self.scripts.iter().find(|x| x.path == sp) {
+                            let cmd = script::format_script_launch_command(sc);
+                            ctx.copy_text(cmd);
+                            self.set_msg(i18n::t("已复制完整启动命令"), false);
+                        }
+                    }
+                    if let Some(mname) = copy_cmd_model {
+                        if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname) {
+                            let strata_bin = self
+                                .strata_slot
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+                                .unwrap_or_default();
+                            let lan_port = self.lan_port_for(ScriptKind::Llama);
+                            let cmd = script::format_model_launch_command(
+                                &side_llama_dir,
+                                &strata_bin,
+                                m,
+                                lan_port.as_deref(),
+                            );
+                            ctx.copy_text(cmd);
+                            self.set_msg(i18n::t("已复制完整启动命令"), false);
+                        }
                     }
                     if let Some(sp) = ctx_start_script {
                         if let Some(s) = self.scripts.iter().find(|x| x.path == sp).cloned() {
@@ -1170,6 +1231,9 @@ impl eframe::App for App {
                                         if self.strata_params_num.as_deref() == Some(skey.as_str()) {
                                             self.strata_params_num = None;
                                         }
+                                        if self.strata_meta_path.as_ref() == Some(&s.path) {
+                                            self.strata_meta_path = None;
+                                        }
                                         if self.comfy_num.as_deref() == Some(skey.as_str()) {
                                             self.comfy_num = None;
                                         }
@@ -1227,7 +1291,7 @@ impl eframe::App for App {
                         if changed {
                             self.refresh_selected_log();
                         }
-                        if matches!(self.tab, Tab::Settings | Tab::Library | Tab::About) {
+                        if matches!(self.tab, Tab::Settings | Tab::Library) {
                             self.tab = Tab::Detail;
                         }
                     }
@@ -1355,7 +1419,6 @@ impl eframe::App for App {
                     (Tab::Log, i18n::t("日志/速度")),
                     (Tab::Usage, i18n::t("用量")),
                     (Tab::Library, i18n::t("模型库")),
-                    (Tab::About, i18n::t("关于")),
                 ] {
                     if !has_item && matches!(tab, Tab::Tune | Tab::Log | Tab::Usage) {
                         continue;
@@ -1501,10 +1564,7 @@ impl eframe::App for App {
                 dbg_slow("library_tab", t0);
                 return;
             }
-            if self.tab == Tab::About {
-                self.about_tab(ui);
-                return;
-            }
+
 
             if let Some(s) = self.selected_script() {
                 let no = format!("{}{}", script::no_prefix(s.kind), s.num);
@@ -1738,7 +1798,6 @@ impl eframe::App for App {
                 ui.add_space(8.0);
 
                 match self.tab {
-                    Tab::About => {}
                     Tab::Detail => {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             // 接口地址（点击复制）
@@ -1779,12 +1838,19 @@ impl eframe::App for App {
                                 }
                             }
 
-                            if ui.button(i18n::t("改名")).clicked() {
-                                self.editing = Some(SelectedItem::Script(s.path.clone()));
-                                self.editing_buf = s.name.clone();
-                                self.edit_focus = true;
-                                self.filter = Filter::All;
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.button(i18n::t("改名")).clicked() {
+                                    self.editing = Some(SelectedItem::Script(s.path.clone()));
+                                    self.editing_buf = s.name.clone();
+                                    self.edit_focus = true;
+                                    self.filter = Filter::All;
+                                }
+                                if ui.button(i18n::t("复制启动命令")).clicked() {
+                                    let cmd = script::format_script_launch_command(&s);
+                                    ui.output_mut(|o| o.copied_text = cmd);
+                                    self.set_msg(i18n::t("已复制完整启动命令"), false);
+                                }
+                            });
 
                             // 端口修改（跨帧持久缓冲，避免每帧 clone 覆盖用户输入）
                             // 显示的是脚本里配置的端口，而不是局域网共享时实际监听的端口；
@@ -1855,6 +1921,54 @@ impl eframe::App for App {
                                     ui.label(egui::RichText::new(k).weak());
                                     ui.monospace(v);
                                 });
+                            }
+                            if s.kind == ScriptKind::Strata {
+                                let sc_content = s.read_content();
+                                if let Some(cfg_path) = s
+                                    .path
+                                    .parent()
+                                    .and_then(|d| script::strata_run_config_path(&sc_content, d))
+                                {
+                                    let exists = cfg_path.is_file();
+                                    let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(i18n::t("Strata 配置文件")).weak());
+                                        ui.monospace(cfg_path.display().to_string());
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if exists {
+                                            if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                                                match script::reveal_file(&cfg_path) {
+                                                    Ok(m) => self.set_msg(m, false),
+                                                    Err(e) => self.set_msg(e, true),
+                                                }
+                                            }
+                                            if ui.small_button(i18n::t("用默认编辑器打开")).clicked() {
+                                                match script::open_with_default_app(&cfg_path) {
+                                                    Ok(m) => self.set_msg(m, false),
+                                                    Err(e) => self.set_msg(e, true),
+                                                }
+                                            }
+                                        } else {
+                                            ui.colored_label(
+                                                theme::ERR,
+                                                i18n::t("⚠ 配置文件不存在（可能已被移动或删除）"),
+                                            );
+                                        }
+                                        if ui
+                                            .add_enabled(!picking, egui::Button::new(i18n::t("重新指定 JSON")).small())
+                                            .clicked()
+                                        {
+                                            let sp = s.path.clone();
+                                            self.spawn_picker(ui.ctx(), move || {
+                                                BgUiResult::PickedStrataJsonForScript {
+                                                    script_path: sp,
+                                                    path: pick_json_file(),
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
                             }
                             // 分类：点一下即写 @kind 并把脚本挪进对应子目录（运行/加载中锁定）
                             ui.separator();
@@ -2251,12 +2365,31 @@ impl eframe::App for App {
                                 });
                             }
                         }
-                        if ui.button(i18n::t("改名")).clicked() {
-                            self.editing = Some(SelectedItem::Model(m.name.clone()));
-                            self.editing_buf = m.name.clone();
-                            self.edit_focus = true;
-                            self.filter = Filter::All;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button(i18n::t("改名")).clicked() {
+                                self.editing = Some(SelectedItem::Model(m.name.clone()));
+                                self.editing_buf = m.name.clone();
+                                self.edit_focus = true;
+                                self.filter = Filter::All;
+                            }
+                            if ui.button(i18n::t("复制启动命令")).clicked() {
+                                let strata_bin = self
+                                    .strata_slot
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+                                    .unwrap_or_default();
+                                let lan_port = self.lan_port_for(ScriptKind::Llama);
+                                let cmd = script::format_model_launch_command(
+                                    &llama_dir,
+                                    &strata_bin,
+                                    &m,
+                                    lan_port.as_deref(),
+                                );
+                                ui.output_mut(|o| o.copied_text = cmd);
+                                self.set_msg(i18n::t("已复制完整启动命令"), false);
+                            }
+                        });
 
                         ui.separator();
 

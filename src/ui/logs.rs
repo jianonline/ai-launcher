@@ -259,12 +259,7 @@ impl App {
         });
     }
 
-    /// 设置页：指定 llama.cpp / sd.cpp / ComfyUI 路径。
-    pub(crate) fn about_tab(&mut self, ui: &mut egui::Ui) {
-        self.about_body(ui);
-    }
-
-    /// 关于正文：独立「关于」页和设置页的「关于」分区共用这一份。
+    /// 关于正文：在设置页的「关于」分区展示。
     pub(crate) fn about_body(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_width();
         let pic_w = 236.0;

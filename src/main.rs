@@ -163,6 +163,10 @@ pub(crate) enum BgUiResult {
         cfg_path: std::path::PathBuf,
         path: Option<std::path::PathBuf>,
     },
+    PickedStrataJsonForScript {
+        script_path: std::path::PathBuf,
+        path: Option<std::path::PathBuf>,
+    },
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
     AppUpdate { info: Option<system::AppUpdateInfo>, manual: bool },
     UpdateDownload {
@@ -256,6 +260,8 @@ struct App {
     strata_cfg_path: Option<std::path::PathBuf>,
     /// Strata 运行配置里的视觉设置（启用开关、mmproj 路径、GPU/CPU）
     strata_vision_cfg: script::StrataVisionConfig,
+    /// Strata 运行配置里的资源与投机高级参数
+    strata_extra_cfg: script::StrataConfigExtra,
     /// Strata 调参页：模式 quick / thorough
     strata_mode: String,
     /// Strata 调参页：目标 speed / room / room:2048
@@ -420,7 +426,6 @@ enum Tab {
     Usage,
     Settings,
     Library,
-    About,
 }
 
 impl App {
@@ -530,6 +535,7 @@ impl App {
             strata_params_num: None,
             strata_cfg_path: None,
             strata_vision_cfg: script::StrataVisionConfig::default(),
+            strata_extra_cfg: script::StrataConfigExtra::default(),
             strata_mode: "quick".to_string(),
             strata_goal: "speed".to_string(),
             strata_use: "chat".to_string(),
