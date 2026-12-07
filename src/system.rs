@@ -100,7 +100,7 @@ pub(crate) fn run_cmd_timeout(
     run_cmd_timeout_stdin(cmd, timeout, capture_stderr, None)
 }
 
-fn run_cmd_timeout_stdin(
+pub(crate) fn run_cmd_timeout_stdin(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
     capture_stderr: bool,

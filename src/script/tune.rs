@@ -1181,6 +1181,9 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
             break;
         }
     }
+    p.drafting = flag_value(&eff, "--drafting")
+        .or_else(|| v.get("drafting").and_then(|s| s.as_str()).map(str::to_string))
+        .unwrap_or_default();
     if let Some(v) = flag_value(&eff, "--draft") {
         p.draft = if v.eq_ignore_ascii_case("off") {
             "off".to_string()
@@ -1340,9 +1343,25 @@ pub fn save_strata_params_to_config(
         }
     }
 
+    // 顶层 drafting 字段（Qwen4 qwen4exp_q4_lite 等运行配置原生支持）
+    let is_qwen4 = obj
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .is_some_and(|a| a.eq_ignore_ascii_case("qwen4exp_q4_lite"));
+    let supports_top_drafting = is_qwen4 || obj.contains_key("drafting");
+    if supports_top_drafting {
+        let dr = p.drafting.trim();
+        if dr.is_empty() {
+            obj.remove("drafting");
+        } else {
+            obj.insert("drafting".to_string(), serde_json::Value::String(dr.to_string()));
+        }
+    } else if !p.drafting.trim().is_empty() {
+        ignored.push("预测草稿 (--drafting)".to_string());
+    }
+
     // 这些只有 `strata launch` 有，server.py + 运行配置的形态没有对应开关
     for (v, label) in [
-        (&p.drafting, "预测草稿 (--drafting)"),
         (&p.draft_vocab, "草稿词表 (--draft-vocab)"),
         (&p.mtp, "MTP 层 (--mtp)"),
         (&p.split_engine, "多卡切分 (--split-engine)"),
@@ -1420,12 +1439,22 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
     let mmproj = vis
         .and_then(|o| o.get("mmproj"))
         .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .or_else(|| flag_value(&eff, "--vision"))
+        .unwrap_or_default();
     let gpu = vis
         .and_then(|o| o.get("gpu"))
         .and_then(|b| b.as_bool())
-        .unwrap_or(false);
+        .unwrap_or_else(|| {
+            v.get("ui_vision_device")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| {
+                    s.eq_ignore_ascii_case("yes")
+                        || s.eq_ignore_ascii_case("gpu")
+                        || s.eq_ignore_ascii_case("true")
+                })
+        });
     let max_tokens = vis
         .and_then(|o| o.get("max_tokens"))
         .and_then(|x| x.as_u64())
@@ -1449,7 +1478,7 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
     })
 }
 
-/// 将视觉开关、mmproj 路径、设备及 max_tokens/threads 写回 Strata 运行配置 JSON（保留 exe/model 等其它字段）。
+/// 将视觉开关、mmproj 路径、设备及 max_tokens/threads 写回 Strata 运行配置 JSON（兼容旧版 `vision` 对象与 Qwen4 `--vision <path>` 写法）。
 pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> std::io::Result<()> {
     let raw = std::fs::read_to_string(path)?;
     let mut v: serde_json::Value = serde_json::from_str(&raw)
@@ -1465,53 +1494,109 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
     })?;
     obj.insert("ui_vision_enabled".to_string(), serde_json::Value::Bool(cfg.enabled));
     let mm = cfg.mmproj.trim().to_string();
-    let vis_val = obj
-        .entry("vision".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if !vis_val.is_object() {
-        *vis_val = serde_json::Value::Object(serde_json::Map::new());
-    }
-    if let Some(vis_obj) = vis_val.as_object_mut() {
-        vis_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
-        vis_obj.insert("gpu".to_string(), serde_json::Value::Bool(cfg.gpu));
-        if let Ok(n) = cfg.max_tokens.trim().parse::<u64>() {
-            if n > 0 {
-                vis_obj.insert("max_tokens".to_string(), serde_json::Value::from(n));
-            }
+    let args = json_arg_list(obj.get("args"));
+    let user = json_arg_list(obj.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let is_qwen4_vision = !obj.contains_key("vision")
+        && (obj
+            .get("arch")
+            .and_then(|a| a.as_str())
+            .is_some_and(|a| a.eq_ignore_ascii_case("qwen4exp_q4_lite"))
+            || obj.contains_key("ui_vision_device")
+            || flag_value(&eff, "--vision").is_some());
+
+    if is_qwen4_vision {
+        let dev = if !cfg.enabled {
+            "no"
+        } else if cfg.gpu {
+            "yes"
+        } else {
+            "cpu"
+        };
+        obj.insert(
+            "ui_vision_device".to_string(),
+            serde_json::Value::String(dev.to_string()),
+        );
+        let mut args_groups = arg_groups(&args);
+        let mut user_groups = arg_groups(&user);
+        set_group(&mut user_groups, "--vision", None);
+        if cfg.enabled && !mm.is_empty() {
+            set_group(&mut args_groups, "--vision", Some(mm.clone()));
+        } else {
+            set_group(&mut args_groups, "--vision", None);
         }
-        if let Ok(n) = cfg.threads.trim().parse::<u64>() {
-            if n > 0 {
-                vis_obj.insert("threads".to_string(), serde_json::Value::from(n));
-            }
+        let flat_args: Vec<serde_json::Value> = args_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        obj.insert("args".to_string(), serde_json::Value::Array(flat_args.clone()));
+        if obj.contains_key("args_written") {
+            obj.insert("args_written".to_string(), serde_json::Value::Array(flat_args));
         }
-    }
-    // 同步 --vision 标志：开启时确保 args/user_args 中存在，关闭时移除以免引擎强制加载视觉
-    let mut args = json_arg_list(obj.get("args"));
-    let mut user = json_arg_list(obj.get("user_args"));
-    if cfg.enabled {
-        if !flag_present(&args, "--vision") && !flag_present(&user, "--vision") {
-            user.push("--vision".to_string());
-            obj.insert(
-                "user_args".to_string(),
-                serde_json::Value::Array(user.into_iter().map(serde_json::Value::String).collect()),
-            );
+        let flat_user: Vec<serde_json::Value> = user_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        if !flat_user.is_empty() || obj.contains_key("user_args") {
+            obj.insert("user_args".to_string(), serde_json::Value::Array(flat_user));
         }
     } else {
-        let had_in_args = args.iter().any(|a| a == "--vision");
-        let had_in_user = user.iter().any(|a| a == "--vision");
-        if had_in_args {
-            args.retain(|a| a != "--vision");
-            obj.insert(
-                "args".to_string(),
-                serde_json::Value::Array(args.into_iter().map(serde_json::Value::String).collect()),
-            );
+        let vis_val = obj
+            .entry("vision".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !vis_val.is_object() {
+            *vis_val = serde_json::Value::Object(serde_json::Map::new());
         }
-        if had_in_user {
-            user.retain(|a| a != "--vision");
-            obj.insert(
-                "user_args".to_string(),
-                serde_json::Value::Array(user.into_iter().map(serde_json::Value::String).collect()),
-            );
+        if let Some(vis_obj) = vis_val.as_object_mut() {
+            vis_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
+            vis_obj.insert("gpu".to_string(), serde_json::Value::Bool(cfg.gpu));
+            if let Ok(n) = cfg.max_tokens.trim().parse::<u64>() {
+                if n > 0 {
+                    vis_obj.insert("max_tokens".to_string(), serde_json::Value::from(n));
+                }
+            }
+            if let Ok(n) = cfg.threads.trim().parse::<u64>() {
+                if n > 0 {
+                    vis_obj.insert("threads".to_string(), serde_json::Value::from(n));
+                }
+            }
+        }
+        // 同步 --vision 标志：开启时确保 args/user_args 中存在，关闭时整组移除以免残留值 token
+        let mut args_groups = arg_groups(&args);
+        let mut user_groups = arg_groups(&user);
+        if cfg.enabled {
+            if !flag_present(&args, "--vision") && !flag_present(&user, "--vision") {
+                user_groups.push(vec!["--vision".to_string()]);
+                let flat: Vec<serde_json::Value> = user_groups
+                    .iter()
+                    .flatten()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect();
+                obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+            }
+        } else {
+            let had_in_args = flag_present(&args, "--vision");
+            let had_in_user = flag_present(&user, "--vision");
+            if had_in_args {
+                set_group(&mut args_groups, "--vision", None);
+                let flat: Vec<serde_json::Value> = args_groups
+                    .iter()
+                    .flatten()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect();
+                obj.insert("args".to_string(), serde_json::Value::Array(flat));
+            }
+            if had_in_user {
+                set_group(&mut user_groups, "--vision", None);
+                let flat: Vec<serde_json::Value> = user_groups
+                    .iter()
+                    .flatten()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect();
+                obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+            }
         }
     }
     let out = serde_json::to_string_pretty(&v)
@@ -1519,7 +1604,7 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
     crate::config::atomic_write(path, format!("{}\n", out).as_bytes())
 }
 
-/// Strata 运行配置（strata-*.json）的原生资源与投机高级字段。
+/// Strata 运行配置（strata-*.json）的原生资源、Qwen4 加载项与投机高级字段。
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct StrataConfigExtra {
     pub vram_reserve_mib: String, // vram_reserve_mib（显存预留 MiB）
@@ -1528,9 +1613,15 @@ pub struct StrataConfigExtra {
     pub spec_min_p: String,       // --spec-min-p（投机最小概率阈值，如 0.5）
     pub expert_cache: String,     // --expert-cache（auto / on / off / 数值）
     pub prefill: String,          // --prefill（auto 等）
+    pub ple_gguf: String,         // --ple-gguf（Qwen4 PLE 权重路径）
+    pub qwen4_mtp: String,        // qwen4_mtp（Qwen4 MTP .strata 路径）
+    pub qwen4_mtp_mode: String,   // qwen4_mtp_mode（"" / auto / on / off）
+    pub thinking: String,         // thinking / ui_thinking_written（"" / on / off）
+    pub effort: String,           // effort（"" / low / medium / high）
+    pub tokenizer: String,        // tokenizer 目录路径
 }
 
-/// 读取 Strata 运行配置中的资源档位、显存预留与投机/专家缓存参数。
+/// 读取 Strata 运行配置中的资源档位、显存预留、Qwen4 加载项与投机/专家缓存参数。
 pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
     let raw = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -1555,10 +1646,36 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
         spec_min_p: flag_value(&eff, "--spec-min-p").unwrap_or_default(),
         expert_cache: flag_value(&eff, "--expert-cache").unwrap_or_default(),
         prefill: flag_value(&eff, "--prefill").unwrap_or_default(),
+        ple_gguf: flag_value(&eff, "--ple-gguf").unwrap_or_default(),
+        qwen4_mtp: v
+            .get("qwen4_mtp")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        qwen4_mtp_mode: v
+            .get("qwen4_mtp_mode")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        thinking: v
+            .get("thinking")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        effort: v
+            .get("effort")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        tokenizer: v
+            .get("tokenizer")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
     })
 }
 
-/// 将 Strata 运行配置中的资源与投机高级字段写回 JSON（args 保持不变，CLI 项写入 user_args 覆盖层）。
+/// 将 Strata 运行配置中的资源、Qwen4 加载项与投机高级字段写回 JSON（CLI 项写入 user_args 覆盖层）。
 pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> std::io::Result<()> {
     let raw = std::fs::read_to_string(path)?;
     let mut v: serde_json::Value = serde_json::from_str(&raw)
@@ -1590,6 +1707,33 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         );
     }
 
+    for (key, val) in [
+        ("qwen4_mtp", &extra.qwen4_mtp),
+        ("qwen4_mtp_mode", &extra.qwen4_mtp_mode),
+        ("thinking", &extra.thinking),
+        ("effort", &extra.effort),
+        ("tokenizer", &extra.tokenizer),
+    ] {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            obj.remove(key);
+        } else {
+            obj.insert(
+                key.to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+    let th_trim = extra.thinking.trim();
+    if th_trim.is_empty() {
+        obj.remove("ui_thinking_written");
+    } else if obj.contains_key("ui_thinking_written") {
+        obj.insert(
+            "ui_thinking_written".to_string(),
+            serde_json::Value::String(th_trim.to_string()),
+        );
+    }
+
     let user = json_arg_list(obj.get("user_args"));
     let mut groups = arg_groups(&user);
     for (flag, val) in [
@@ -1597,6 +1741,7 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         ("--spec-min-p", &extra.spec_min_p),
         ("--expert-cache", &extra.expert_cache),
         ("--prefill", &extra.prefill),
+        ("--ple-gguf", &extra.ple_gguf),
     ] {
         let trimmed = val.trim();
         if trimmed.is_empty() {

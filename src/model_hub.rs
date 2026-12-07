@@ -309,8 +309,47 @@ pub(crate) fn parse_ms_files_json(raw_json: &str, repo_id: &str) -> Result<Vec<H
     Ok(out)
 }
 
+/// 判断目标 URL 是否属于 HuggingFace / HF-Mirror（避免把 HF Token 发送到 ModelScope 或其它直链站点）。
+pub(crate) fn should_send_hf_token(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "huggingface.co"
+        || host.ends_with(".huggingface.co")
+        || host == "hf-mirror.com"
+        || host.ends_with(".hf-mirror.com")
+        || host == "hf.co"
+        || host.ends_with(".hf.co")
+}
+
+/// 构造传给 `curl --config -` 的 Authorization 头配置（过滤控制字符与引号，防止注入与命令行泄露）。
+pub(crate) fn build_curl_auth_config(token: &str) -> Option<String> {
+    let clean: String = token
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(format!("header = \"Authorization: Bearer {}\"\n", clean))
+    }
+}
+
 /// 查询远程仓库的 `.gguf` / `.strata` 文件列表（或构造直链单文件条目）。
-pub(crate) fn fetch_repo_files(target: &HubTarget, proxy: &str) -> Result<Vec<HubFileEntry>, String> {
+pub(crate) fn fetch_repo_files(
+    target: &HubTarget,
+    proxy: &str,
+    hf_token: &str,
+) -> Result<Vec<HubFileEntry>, String> {
     match target {
         HubTarget::DirectFile { url, filename } => {
             let is_vision = crate::script::is_vision_projector_file(Path::new(filename));
@@ -341,15 +380,25 @@ pub(crate) fn fetch_repo_files(target: &HubTarget, proxy: &str) -> Result<Vec<Hu
                 ),
             };
             let mut cmd = crate::proc::hidden(crate::proc::sys_tool("curl"));
-            cmd.args(["-fsSL", "--connect-timeout", "15", "--max-time", "30", &api_url]);
+            cmd.args(["-fsSL", "--connect-timeout", "15", "--max-time", "30"]);
             if !proxy.trim().is_empty() {
                 cmd.env("HTTPS_PROXY", proxy.trim())
                     .env("https_proxy", proxy.trim());
             }
-            let (ok, out) = crate::system::run_cmd_timeout(
+            let auth_cfg = if should_send_hf_token(&api_url) {
+                build_curl_auth_config(hf_token)
+            } else {
+                None
+            };
+            if auth_cfg.is_some() {
+                cmd.args(["--config", "-"]);
+            }
+            cmd.arg(&api_url);
+            let (ok, out) = crate::system::run_cmd_timeout_stdin(
                 cmd,
                 std::time::Duration::from_secs(35),
                 true,
+                auth_cfg.as_deref().map(str::as_bytes),
             );
             if !ok {
                 let detail = out.trim();
@@ -441,12 +490,70 @@ pub(crate) fn expand_download_queue(
     queue
 }
 
+/// 扫描指定目录下残留的 `.gguf.part` / `.strata.part` 断点续传临时文件（最多 2 层，按路径去重）。
+pub(crate) fn scan_part_files(dirs: &[PathBuf]) -> Vec<(PathBuf, u64)> {
+    fn walk(dir: &Path, depth: usize, seen: &mut std::collections::HashSet<PathBuf>, out: &mut Vec<(PathBuf, u64)>) {
+        if depth > 2 || !dir.is_dir() {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name.starts_with('.') {
+                    walk(&p, depth + 1, seen, out);
+                }
+            } else if p.is_file() {
+                let low = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if (low.ends_with(".gguf.part") || low.ends_with(".strata.part")) && seen.insert(p.clone()) {
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push((p, sz));
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for d in dirs {
+        let canon = std::fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+        walk(&canon, 0, &mut seen, &mut out);
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// 删除指定的 `.part` 断点文件，返回 `(成功删除数, 释放字节数)`。
+pub(crate) fn remove_part_files(paths: &[PathBuf]) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut freed = 0u64;
+    for p in paths {
+        if !p.is_file() {
+            continue;
+        }
+        let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        if std::fs::remove_file(p).is_ok() {
+            count += 1;
+            freed = freed.saturating_add(sz);
+        }
+    }
+    (count, freed)
+}
+
 /// 使用系统 `curl -C -` 断点续传下载单个文件到 `dest`（临时写入 `.part`，完成后原子改名）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn download_file_resumable(
     url: &str,
     dest: &Path,
     expected_size: u64,
     proxy: &str,
+    hf_token: &str,
     cancel: &AtomicBool,
     progress: &Arc<Mutex<HubDownloadProgress>>,
     ctx: Option<&eframe::egui::Context>,
@@ -466,6 +573,11 @@ pub(crate) fn download_file_resumable(
     }
     let part = PathBuf::from(format!("{}.part", dest.display()));
     let mut cmd = crate::proc::hidden(crate::proc::sys_tool("curl"));
+    let auth_cfg = if should_send_hf_token(url) {
+        build_curl_auth_config(hf_token)
+    } else {
+        None
+    };
     cmd.args([
         "-fsSL",
         "-C",
@@ -476,21 +588,32 @@ pub(crate) fn download_file_resumable(
         "3",
         "--retry-delay",
         "2",
-        "-o",
-        &part.to_string_lossy(),
-        url,
     ]);
+    if auth_cfg.is_some() {
+        cmd.args(["--config", "-"]);
+    }
+    cmd.args(["-o", &part.to_string_lossy(), url]);
     if !proxy.trim().is_empty() {
         cmd.env("HTTPS_PROXY", proxy.trim())
             .env("https_proxy", proxy.trim());
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+    if auth_cfg.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
 
     let mut child = cmd
         .spawn()
         .map_err(|e| crate::tf!("启动 curl 下载失败：{}", e))?;
+    if let Some(ref cfg_txt) = auth_cfg {
+        if let Some(mut sin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = sin.write_all(cfg_txt.as_bytes());
+        }
+    }
     let mut stderr = child.stderr.take();
 
     loop {
@@ -647,5 +770,32 @@ mod hub_tests {
         assert_eq!(ms_files.len(), 2);
         assert_eq!(visible_model_files(&ms_files).len(), 1);
         assert_eq!(visible_vision_files(&ms_files).len(), 1);
+    }
+
+    #[test]
+    fn test_part_files_scan_and_remove() {
+        let base = std::env::temp_dir().join(format!("ai-launcher-part-test-{}", std::process::id()));
+        let sub = base.join("sub");
+        if std::fs::create_dir_all(&sub).is_err() {
+            return;
+        }
+        let p1 = base.join("a.gguf.part");
+        let p2 = sub.join("b.strata.part");
+        let keep = base.join("c.gguf");
+        let _ = std::fs::write(&p1, vec![0u8; 1024]);
+        let _ = std::fs::write(&p2, vec![0u8; 2048]);
+        let _ = std::fs::write(&keep, b"GGUF");
+
+        let found = scan_part_files(&[base.clone(), sub.clone()]);
+        assert_eq!(found.len(), 2);
+        let paths: Vec<PathBuf> = found.into_iter().map(|(p, _)| p).collect();
+        let (cnt, freed) = remove_part_files(&paths);
+        assert_eq!(cnt, 2);
+        assert_eq!(freed, 3072);
+        assert!(!p1.exists());
+        assert!(!p2.exists());
+        assert!(keep.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

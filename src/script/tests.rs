@@ -2296,3 +2296,118 @@ fn test_find_all_mmproj_returns_all_sorted_candidates() {
     let _ = std::fs::remove_dir_all(&td);
 }
 
+#[test]
+fn test_qwen4_strata_config_vision_drafting_and_extra_roundtrip() {
+    let Some(td) = unit_tests::test_tmp_dir("qwen4_strata_cfg") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let cfg = td.join("strata-qwen4-35b-a3b-balanced.json");
+    let raw = r#"{
+  "exe": "component:strata-q4-lite/strata-q4-lite",
+  "args": [
+    "--model", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Balanced.strata",
+    "--ple-gguf", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-PLE-Q8_0.gguf",
+    "--max-ctx", "65536",
+    "--kv", "int8",
+    "--vision", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Vision.strata"
+  ],
+  "cwd": "C:\\Users\\HERMIT\\AppData\\Local\\Strata\\components\\control\\0.1.75.2",
+  "tokenizer": "E:\\Moden\\packs\\qwen4-35b-a3b-balanced\\tokenizer",
+  "model_name": "qwen4-35b-a3b-balanced",
+  "arch": "qwen4exp_q4_lite",
+  "port": 8080,
+  "drafting": "off",
+  "effort": "high",
+  "thinking": "on",
+  "ui_thinking_written": "on",
+  "qwen4_mtp": "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-MTP.strata",
+  "qwen4_mtp_mode": "auto",
+  "gpu": 0,
+  "ui_resource_profile": "performance",
+  "ui_vision_enabled": true,
+  "ui_vision_device": "yes",
+  "args_written": [
+    "--model", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Balanced.strata",
+    "--ple-gguf", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-PLE-Q8_0.gguf",
+    "--max-ctx", "65536",
+    "--kv", "int8",
+    "--vision", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Vision.strata"
+  ]
+}"#;
+    std::fs::write(&cfg, raw).unwrap();
+
+    // 1. 读取启动参数（含顶层 drafting）
+    let mut params = load_strata_params_from_config(&cfg).expect("应能读取 Qwen4 配置");
+    assert_eq!(params.context, "64k");
+    assert_eq!(params.kv, "int8");
+    assert_eq!(params.drafting, "off");
+    assert_eq!(params.gpu, "0");
+
+    // 修改 drafting 为 auto，确认不报 ignored 且写回顶层
+    params.drafting = "auto".to_string();
+    let ignored = save_strata_params_to_config(&cfg, &params).unwrap();
+    assert!(!ignored.iter().any(|x| x.contains("drafting")), "{ignored:?}");
+    let v1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v1["drafting"], "auto");
+
+    // 2. 读取与保存 Qwen4 视觉（--vision <path> + ui_vision_device）
+    let vis = load_strata_vision_from_config(&cfg).expect("应能读取 Qwen4 视觉");
+    assert!(vis.enabled);
+    assert!(vis.gpu);
+    assert_eq!(vis.mmproj, r"E:\Moden\models\qwen4-35b-a3b\Qwen4-35B-A3B-Vision.strata");
+
+    // 关闭视觉：必须同时移除 args 与 args_written 中的 --vision 与路径，不能留下孤立路径
+    let vis_off = StrataVisionConfig {
+        enabled: false,
+        mmproj: vis.mmproj.clone(),
+        gpu: false,
+        ..Default::default()
+    };
+    save_strata_vision_to_config(&cfg, &vis_off).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v2["ui_vision_enabled"], false);
+    assert_eq!(v2["ui_vision_device"], "no");
+    assert!(v2.get("vision").is_none(), "Qwen4 不应凭空新建 vision 对象");
+    let args2: Vec<&str> = v2["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(!args2.contains(&"--vision"), "{args2:?}");
+    assert!(
+        !args2.iter().any(|a| a.contains("Vision.strata")),
+        "关闭视觉后不得残留孤立 Vision.strata 路径: {args2:?}"
+    );
+
+    // 重新开启并切 CPU
+    let vis_cpu = StrataVisionConfig {
+        enabled: true,
+        mmproj: r"D:\New\Vision.strata".to_string(),
+        gpu: false,
+        ..Default::default()
+    };
+    save_strata_vision_to_config(&cfg, &vis_cpu).unwrap();
+    let vis_re = load_strata_vision_from_config(&cfg).unwrap();
+    assert!(vis_re.enabled);
+    assert!(!vis_re.gpu);
+    assert_eq!(vis_re.mmproj, r"D:\New\Vision.strata");
+
+    // 3. Qwen4 专属高级字段读写往返
+    let mut extra = load_strata_extra_from_config(&cfg).expect("应能读取 Qwen4 高级配置");
+    assert_eq!(extra.ple_gguf, r"E:\Moden\models\qwen4-35b-a3b\Qwen4-35B-A3B-PLE-Q8_0.gguf");
+    assert_eq!(extra.qwen4_mtp, r"E:\Moden\models\qwen4-35b-a3b\Qwen4-35B-A3B-MTP.strata");
+    assert_eq!(extra.qwen4_mtp_mode, "auto");
+    assert_eq!(extra.thinking, "on");
+    assert_eq!(extra.effort, "high");
+    assert_eq!(extra.tokenizer, r"E:\Moden\packs\qwen4-35b-a3b-balanced\tokenizer");
+
+    extra.thinking = "off".to_string();
+    extra.effort = "medium".to_string();
+    extra.qwen4_mtp_mode = "on".to_string();
+    save_strata_extra_to_config(&cfg, &extra).unwrap();
+    let v3: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v3["thinking"], "off");
+    assert_eq!(v3["ui_thinking_written"], "off");
+    assert_eq!(v3["effort"], "medium");
+    assert_eq!(v3["qwen4_mtp_mode"], "on");
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+

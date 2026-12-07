@@ -1923,6 +1923,98 @@ impl App {
                                     .hint_text("auto"),
                             );
                             ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("思考开关 (thinking)"),
+                                i18n::t("控制 Qwen4 等支持原生思考开关的配置（on 开启 / off 关闭）"),
+                            );
+                            ui.horizontal(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("引擎默认")),
+                                    ("on", "on"),
+                                    ("off", "off"),
+                                ] {
+                                    if theme::pill(ui, l, self.strata_extra_cfg.thinking == v).clicked() {
+                                        self.strata_extra_cfg.thinking = v.to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("推理强度 (effort)"),
+                                i18n::t("思考推理强度档位（low / medium / high）"),
+                            );
+                            ui.horizontal(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("引擎默认")),
+                                    ("low", "low"),
+                                    ("medium", "medium"),
+                                    ("high", "high"),
+                                ] {
+                                    if theme::pill(ui, l, self.strata_extra_cfg.effort == v).clicked() {
+                                        self.strata_extra_cfg.effort = v.to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("Qwen4 MTP 模式 (qwen4_mtp_mode)"),
+                                i18n::t("Qwen4 多步预测草稿模式（auto 自动 / on 开启 / off 关闭）"),
+                            );
+                            ui.horizontal(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("引擎默认")),
+                                    ("auto", "auto"),
+                                    ("on", "on"),
+                                    ("off", "off"),
+                                ] {
+                                    if theme::pill(ui, l, self.strata_extra_cfg.qwen4_mtp_mode == v).clicked() {
+                                        self.strata_extra_cfg.qwen4_mtp_mode = v.to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("Qwen4 MTP 文件 (qwen4_mtp)"),
+                                i18n::t("Qwen4 MTP 草稿权重文件（*-MTP.strata）路径"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.qwen4_mtp)
+                                    .desired_width((ui.available_width() - 40.0).clamp(180.0, 360.0))
+                                    .hint_text(i18n::t("可选，*-MTP.strata 路径")),
+                            );
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("PLE 权重 (--ple-gguf)"),
+                                i18n::t("Qwen4 Per-Layer Embeddings 权重文件（*-PLE-*.gguf）路径"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.ple_gguf)
+                                    .desired_width((ui.available_width() - 40.0).clamp(180.0, 360.0))
+                                    .hint_text(i18n::t("可选，*-PLE-*.gguf 路径")),
+                            );
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("Tokenizer 目录 (tokenizer)"),
+                                i18n::t("Qwen4 等 Strata 包外置分词器目录路径"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.tokenizer)
+                                    .desired_width((ui.available_width() - 40.0).clamp(180.0, 360.0))
+                                    .hint_text(i18n::t("可选，tokenizer 目录路径")),
+                            );
+                            ui.end_row();
                         });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {

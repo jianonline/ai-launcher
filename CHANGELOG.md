@@ -5,6 +5,42 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.18] - 2026-12-07
+
+### 简体中文
+
+#### 新增与改进 (Added & Improved)
+- **深化 Qwen4 (`qwen4exp_q4_lite`) Strata 运行配置支持与边界修复 (`src/script/tune.rs`、`src/ui/tune.rs`)**：
+  - 修复 `load_strata_vision_from_config()` / `save_strata_vision_to_config()` 对 Qwen4 配置的兼容问题：兼容读取 `--vision <path>` 与 `ui_vision_device`（`yes` / `cpu` / `no`），保存时按 `arg_groups` 整组更新或清理 `--vision <path>`（同步 `args`、`args_written` 与 `user_args`），不再在关闭视觉后遗留孤立路径 token。
+  - 修复 `load_strata_params_from_config()` / `save_strata_params_to_config()` 忽略顶层 `drafting` 的问题：支持直接读写 Qwen4 顶层 `drafting`（`auto` / `off` 等），不再误报为不支持并丢弃。
+  - 扩展 `StrataConfigExtra` 与「Strata 运行配置高级参数」面板，支持编辑并回写 Qwen4 专属加载项：`--ple-gguf`（PLE 权重）、`qwen4_mtp`（MTP `.strata` 路径）、`qwen4_mtp_mode`（`auto` / `on` / `off`）、`thinking`（同步 `ui_thinking_written`）、`effort`（`low` / `medium` / `high`）与 `tokenizer`（外置分词器目录）。
+- **HuggingFace Token 鉴权下载 (`src/config.rs`、`src/system.rs`、`src/model_hub.rs`、`src/ui/settings.rs`、`src/ui/library.rs`)**：
+  - `Config` 向后兼容新增 `hf_token`，在「设置 → 网络」新增密码掩码输入与保存；拉取 HuggingFace 仓库文件列表与断点续传下载时通过 `curl --config -` 标准输入安全传递 Bearer Token（严格校验仅对 `huggingface.co` / `hf.co` / `hf-mirror.com` HTTPS 域名发送），支持下载受限（Gated）或私有仓库模型。
+- **在线下载断点 `.part` 文件一键清理 (`src/model_hub.rs`、`src/ui/library.rs`)**：
+  - 新增 `scan_part_files()` 与 `remove_part_files()`，在「下载模型 (HF / MS)」面板提供 **「清理断点 (.part)」** 按钮，扫描并清理下载目录与常用模型目录中残留的 `.gguf.part` / `.strata.part` 临时文件并报告释放空间。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 23 条新增译文（共 952 条）。
+
+#### 测试 (Testing)
+- 新增 `script::tests::test_qwen4_strata_config_vision_drafting_and_extra_roundtrip` 与 `model_hub::hub_tests::test_part_files_scan_and_remove`，并更新 `config::tests::test_save_keys_unchanged`（21 键）。
+
+### English
+
+#### Added & Improved
+- **Full Qwen4 (`qwen4exp_q4_lite`) Strata Run-Config Support & Bug Fixes (`src/script/tune.rs`, `src/ui/tune.rs`)**:
+  - Updated `load_strata_vision_from_config()` / `save_strata_vision_to_config()` to support Qwen4's `--vision <path>` + `ui_vision_device` (`yes` / `cpu` / `no`) layout, updating/removing `--vision <path>` cleanly as a whole argument group across `args`, `args_written`, and `user_args` so disabling vision never leaves an orphan path token.
+  - Updated `load_strata_params_from_config()` / `save_strata_params_to_config()` to read and write Qwen4's top-level `drafting` field instead of ignoring it.
+  - Extended `StrataConfigExtra` and the collapsible Strata Advanced Config UI to edit `--ple-gguf`, `qwen4_mtp`, `qwen4_mtp_mode`, `thinking` (syncing `ui_thinking_written`), `effort` (`low` / `medium` / `high`), and `tokenizer`.
+- **HuggingFace Token Authentication (`src/config.rs`, `src/system.rs`, `src/model_hub.rs`, `src/ui/settings.rs`, `src/ui/library.rs`)**:
+  - Added backwards-compatible `hf_token` to `Config` with a masked input in Settings -> Network, passing Bearer auth via `curl --config -` stdin exclusively for HTTPS HuggingFace / HF-Mirror hosts to support gated and private repos.
+- **Leftover `.part` Resume File Cleanup (`src/model_hub.rs`, `src/ui/library.rs`)**:
+  - Added `scan_part_files()` / `remove_part_files()` and a **"Clean .part files"** button in the Model Hub downloader to reclaim space from leftover `.gguf.part` / `.strata.part` files.
+- **5-Language i18n Sync**: Added all 23 new strings across `en`, `zh_tw`, `ja`, and `ko` (952 entries total).
+
+#### Testing
+- Added `test_qwen4_strata_config_vision_drafting_and_extra_roundtrip` and `test_part_files_scan_and_remove`, and updated `config::tests::test_save_keys_unchanged` (21 keys).
+
+---
+
 ## [v1.3.17] - 2026-12-07
 
 ### 简体中文

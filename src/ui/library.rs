@@ -1130,6 +1130,7 @@ impl App {
             let mut do_hub_pick_dir = false;
             let mut do_hub_start_dl = false;
             let mut do_hub_cancel_dl = false;
+            let mut do_clean_parts = false;
             ui.group(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("在线下载模型")).strong().size(12.5));
@@ -1142,6 +1143,13 @@ impl App {
                         }
                     }
                     ui.checkbox(&mut self.hub_hf_mirror, "HF-Mirror");
+                    if ui
+                        .add_enabled(!hub_downloading, egui::Button::new(i18n::t("清理断点 (.part)")).small())
+                        .on_hover_text(i18n::t("扫描并清理下载目录与常用模型目录中残留的 .gguf.part / .strata.part 临时文件"))
+                        .clicked()
+                    {
+                        do_clean_parts = true;
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     let in_w = ui.available_width().clamp(200.0, 420.0);
@@ -1280,6 +1288,33 @@ impl App {
             if do_hub_cancel_dl {
                 self.hub_dl_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            if do_clean_parts {
+                let mut scan_dirs: Vec<std::path::PathBuf> = Vec::new();
+                let dl_dir = self.hub_download_dir.trim();
+                if !dl_dir.is_empty() {
+                    scan_dirs.push(std::path::PathBuf::from(dl_dir));
+                }
+                for d in &self.config.model_dirs {
+                    if !d.trim().is_empty() {
+                        scan_dirs.push(std::path::PathBuf::from(d));
+                    }
+                }
+                let found = crate::model_hub::scan_part_files(&scan_dirs);
+                if found.is_empty() {
+                    self.set_msg(i18n::t("未发现残留 .part 断点文件"), false);
+                } else {
+                    let paths: Vec<std::path::PathBuf> = found.into_iter().map(|(p, _)| p).collect();
+                    let (cnt, freed) = crate::model_hub::remove_part_files(&paths);
+                    if cnt > 0 {
+                        self.set_msg(
+                            crate::tf!("已清理 {} 个断点文件，释放 {}", cnt.to_string(), fmt_bytes(freed)),
+                            false,
+                        );
+                    } else {
+                        self.set_msg(i18n::t("断点文件清理失败，请检查文件占用或权限"), true);
+                    }
+                }
+            }
             if do_hub_fetch {
                 match crate::model_hub::parse_hub_input(&self.hub_input, self.hub_hf_mirror, self.hub_source) {
                     Ok(target) => {
@@ -1295,13 +1330,14 @@ impl App {
                                 crate::model_hub::HubTarget::DirectFile { filename, .. } => Some(filename.clone()),
                             };
                             let proxy = self.config.proxy.clone();
+                            let hf_token = self.config.hf_token.clone();
                             let busy = self.hub_fetch_busy.clone();
                             let results = self.bg_ui_results.clone();
                             let ctx2 = ui.ctx().clone();
                             self.set_msg(i18n::t("正在获取仓库文件列表…"), false);
                             std::thread::spawn(move || {
                                 let _guard = proc::BusyGuard::new(busy);
-                                let files = crate::model_hub::fetch_repo_files(&target, &proxy);
+                                let files = crate::model_hub::fetch_repo_files(&target, &proxy, &hf_token);
                                 if let Ok(mut g) = results.lock() {
                                     g.push(BgUiResult::HubRepoFiles {
                                         label,
@@ -1333,6 +1369,7 @@ impl App {
                     self.hub_dl_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
                     let dest_root = std::path::PathBuf::from(self.hub_download_dir.trim());
                     let proxy = self.config.proxy.clone();
+                    let hf_token = self.config.hf_token.clone();
                     let busy = self.hub_dl_busy.clone();
                     let cancel = self.hub_dl_cancel.clone();
                     let prog = self.hub_dl_progress.clone();
@@ -1362,6 +1399,7 @@ impl App {
                                 &dest,
                                 item.size,
                                 &proxy,
+                                &hf_token,
                                 &cancel,
                                 &prog,
                                 Some(&ctx2),

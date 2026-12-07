@@ -113,6 +113,9 @@ pub struct Config {
     /// 只在 strata 自带 feed 不可用、退回 GitHub API 时才用到。
     #[serde(deserialize_with = "de_string")]
     pub github_token: String,
+    /// HuggingFace Access Token（可选）。填了可用于拉取/下载受限（Gated）或私有仓库模型。
+    #[serde(deserialize_with = "de_string")]
+    pub hf_token: String,
     /// 下载代理（http://127.0.0.1:7890 之类），空 = 直连
     #[serde(deserialize_with = "de_string")]
     pub proxy: String,
@@ -154,6 +157,7 @@ impl Default for Config {
             theme: String::new(),
             always_on_top: false,
             github_token: String::new(),
+            hf_token: String::new(),
             proxy: String::new(),
             open_browser: false,
             log_retention_days: 3,
@@ -377,8 +381,8 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
 mod tests {
     use super::*;
 
-    /// Config 全部 20 个 JSON key（旧 19 项 + auto_sync_model_dirs）。
-    const SAVE_KEYS: [&str; 20] = [
+    /// Config 全部 21 个 JSON key（旧 20 项 + hf_token）。
+    const SAVE_KEYS: [&str; 21] = [
         "llama_path",
         "sd_path",
         "comfy_path",
@@ -392,6 +396,7 @@ mod tests {
         "theme",
         "always_on_top",
         "github_token",
+        "hf_token",
         "proxy",
         "open_browser",
         "log_retention_days",

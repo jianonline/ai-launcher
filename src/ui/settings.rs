@@ -1384,6 +1384,39 @@ impl App {
                 open_in_browser("https://github.com/settings/tokens");
             }
         });
+
+        ui.add_space(6.0);
+        // HuggingFace Token：用于拉取/下载受限（Gated）或私有仓库模型（如 Llama / Gemma）
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("HuggingFace Token：")).weak());
+            let hw = (ui.available_width() - 150.0).clamp(160.0, 320.0);
+            ui.add_sized(
+                [hw, 22.0],
+                egui::TextEdit::singleline(&mut self.config.hf_token)
+                    .password(true)
+                    .hint_text(i18n::t("可选，用于访问 HuggingFace 受限 (Gated) 或私有仓库")),
+            );
+            if ui.button(i18n::t("保存")).clicked() {
+                self.config.hf_token = self.config.hf_token.trim().to_string();
+                if self.save_config() {
+                    self.set_msg(i18n::t("HuggingFace Token 已保存"), false);
+                }
+            }
+            if ui
+                .selectable_label(
+                    false,
+                    egui::RichText::new(i18n::t("怎么获取"))
+                        .color(egui::Color32::from_rgb(120, 170, 255))
+                        .size(11.5),
+                )
+                .on_hover_text(i18n::t(
+                    "HuggingFace → Settings → Access Tokens → Create new token（Read 权限即可）",
+                ))
+                .clicked()
+            {
+                open_in_browser("https://huggingface.co/settings/tokens");
+            }
+        });
         // ---- 下载代理：引擎更新走 PowerShell 下载，给它一个代理出口 ----
         ui.add_space(10.0);
         ui.label(egui::RichText::new(i18n::t("下载代理")).strong());
