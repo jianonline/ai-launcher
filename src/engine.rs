@@ -149,6 +149,7 @@ pub fn clear_job() {
     let _ = std::fs::remove_file(job_file());
 }
 
+#[cfg(target_os = "windows")]
 fn ps_quote(p: &str) -> String {
     format!("'{}'", p.replace('\'', "''"))
 }
@@ -175,6 +176,7 @@ pub fn llama_tag_of(dir: &str) -> String {
     String::new()
 }
 
+#[cfg(target_os = "windows")]
 fn write_script(name: &str, body: &str) -> std::io::Result<PathBuf> {
     let dir = appdata_dir();
     std::fs::create_dir_all(&dir)?;
@@ -214,7 +216,6 @@ pub fn set_github_token(t: &str) {
     }
 }
 
-#[cfg(target_os = "windows")]
 fn current_github_token() -> String {
     github_token_store()
         .lock()
@@ -223,43 +224,34 @@ fn current_github_token() -> String {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "windows")]
 fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = script;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            crate::i18n::t("自动下载引擎目前仅支持 Windows，请手动指定目录"),
-        ))
+    let mut cmd = Command::new(crate::proc::sys_tool("powershell"));
+    cmd.arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(script);
+    let proxy = current_proxy();
+    if proxy.is_empty() {
+        cmd.env_remove("AI_LAUNCHER_PROXY");
+    } else {
+        cmd.env("AI_LAUNCHER_PROXY", proxy);
     }
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new(crate::proc::sys_tool("powershell"));
-        cmd.arg("-NoProfile")
-            .arg("-NonInteractive")
-            .arg("-ExecutionPolicy")
-            .arg("Bypass")
-            .arg("-File")
-            .arg(script);
-        let proxy = current_proxy();
-        if proxy.is_empty() {
-            cmd.env_remove("AI_LAUNCHER_PROXY");
-        } else {
-            cmd.env("AI_LAUNCHER_PROXY", proxy);
-        }
-        let gh_token = current_github_token();
-        if gh_token.is_empty() {
-            cmd.env_remove("AI_LAUNCHER_GH_TOKEN");
-        } else {
-            cmd.env("AI_LAUNCHER_GH_TOKEN", gh_token);
-        }
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        // 不 wait：让它在后台跑，Child 掉了进程也继续
-        let _ = cmd.spawn()?;
-        Ok(())
+    let gh_token = current_github_token();
+    if gh_token.is_empty() {
+        cmd.env_remove("AI_LAUNCHER_GH_TOKEN");
+    } else {
+        cmd.env("AI_LAUNCHER_GH_TOKEN", gh_token);
     }
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    // 不 wait：让它在后台跑，Child 掉了进程也继续
+    let _ = cmd.spawn()?;
+    Ok(())
 }
 
+#[cfg(target_os = "windows")]
 fn progress_fn(kind: &str) -> String {
     format!(
         r#"
@@ -295,6 +287,7 @@ pub fn set_proxy(p: &str) {
 }
 
 /// 通用的分块下载（每 1 MB 回一次进度）。有代理就走代理。
+#[cfg(target_os = "windows")]
 fn download_fn() -> &'static str {
     r#"
 function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [string]$ver) {
@@ -352,15 +345,11 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
 "#
 }
 
-/// 启动 llama.cpp 更新（自动检测 NVIDIA CUDA / AMD HIP(ROCm) / Vulkan / CPU 并下载最新二进制包）。
-/// 显卡/驱动探测与脚本拉起在后台线程完成，不阻塞 UI 主线程。
+/// 启动 llama.cpp 更新：
+/// - Windows：自动检测 CUDA 13/12 / AMD HIP / Vulkan / CPU 并下载最新二进制包；
+/// - macOS：自动匹配 Apple Silicon (Metal) / Intel 预编译包并清除隔离属性；
+/// - Linux：自动检测 CUDA / ROCm / Vulkan / CPU 与 x64/ARM64 架构下载最新发行版。
 pub fn spawn_llama_update() -> std::io::Result<()> {
-    if !cfg!(target_os = "windows") {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            crate::i18n::t("自动下载引擎目前仅支持 Windows，请手动指定目录"),
-        ));
-    }
     if ENGINE_JOB_STARTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -383,6 +372,7 @@ pub fn spawn_llama_update() -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
 fn spawn_llama_update_worker() -> std::io::Result<()> {
     let backend = crate::system::detect_llama_download_backend();
     let (pats_ps, backend_desc) = match &backend {
@@ -496,6 +486,312 @@ try {{
     let script = write_script("engine-llama.ps1", &body)?;
     run_hidden(&script)?;
     Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_llama_update_worker() -> std::io::Result<()> {
+    let (pats, backend_desc): (Vec<&'static str>, String) = if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            (
+                vec!["llama-b*-bin-macos-arm64.tar.gz", "llama-b*-bin-macos-arm64.zip"],
+                "macOS Apple Silicon (Metal)".to_string(),
+            )
+        } else {
+            (
+                vec!["llama-b*-bin-macos-x64.tar.gz", "llama-b*-bin-macos-x64.zip"],
+                "macOS x64".to_string(),
+            )
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        (
+            vec![
+                "llama-b*-bin-ubuntu-cuda-*-arm64.tar.gz",
+                "llama-b*-bin-ubuntu-vulkan-arm64.tar.gz",
+                "llama-b*-bin-ubuntu-arm64.tar.gz",
+            ],
+            "Linux ARM64".to_string(),
+        )
+    } else {
+        match crate::system::detect_llama_download_backend() {
+            crate::system::LlamaDownloadBackend::NvidiaCuda13 => (
+                vec![
+                    "llama-b*-bin-ubuntu-cuda-13.*-x64.tar.gz",
+                    "llama-b*-bin-ubuntu-cuda-12.*-x64.tar.gz",
+                    "llama-b*-bin-ubuntu-vulkan-x64.tar.gz",
+                    "llama-b*-bin-ubuntu-x64.tar.gz",
+                ],
+                "Linux CUDA 13+".to_string(),
+            ),
+            crate::system::LlamaDownloadBackend::NvidiaCuda12 => (
+                vec![
+                    "llama-b*-bin-ubuntu-cuda-12.*-x64.tar.gz",
+                    "llama-b*-bin-ubuntu-vulkan-x64.tar.gz",
+                    "llama-b*-bin-ubuntu-x64.tar.gz",
+                ],
+                "Linux CUDA 12".to_string(),
+            ),
+            crate::system::LlamaDownloadBackend::AmdHip(ver) => (
+                vec![
+                    "llama-b*-bin-ubuntu-rocm-*-x64.tar.gz",
+                    "llama-b*-bin-ubuntu-vulkan-x64.tar.gz",
+                    "llama-b*-bin-ubuntu-x64.tar.gz",
+                ],
+                if ver.is_empty() {
+                    "Linux AMD ROCm".to_string()
+                } else {
+                    format!("Linux AMD ROCm {}", ver)
+                },
+            ),
+            crate::system::LlamaDownloadBackend::Vulkan => (
+                vec![
+                    "llama-b*-bin-ubuntu-vulkan-x64.tar.gz",
+                    "llama-b*-bin-ubuntu-x64.tar.gz",
+                ],
+                "Linux Vulkan".to_string(),
+            ),
+            crate::system::LlamaDownloadBackend::Cpu => (
+                vec!["llama-b*-bin-ubuntu-x64.tar.gz"],
+                "Linux CPU".to_string(),
+            ),
+        }
+    };
+    let body = build_unix_llama_update_script(
+        &job_file().to_string_lossy(),
+        &llama_root().to_string_lossy(),
+        &pats,
+        &backend_desc,
+    );
+    let script = write_unix_script("engine-llama.sh", &body)?;
+    run_unix_script(&script)?;
+    Ok(())
+}
+
+/// 构造 macOS / Linux 的 llama.cpp 自动下载与更新脚本（纯函数，便于单测）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn build_unix_llama_update_script(
+    prog_path: &str,
+    root_path: &str,
+    patterns: &[&str],
+    backend_desc: &str,
+) -> String {
+    let prog = sh_quote(prog_path);
+    let root = sh_quote(root_path);
+    let pats_joined = sh_quote(&patterns.join("\n"));
+    let check_msg = sh_quote(&format!("正在读取 llama.cpp 的 release 列表（目标：{}）", backend_desc));
+    format!(
+        r#"#!/bin/sh
+set -u
+trap '' HUP
+prog={prog}
+root={root}
+pats_raw={pats_joined}
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH
+
+json_esc() {{
+  printf '%s' "$1" | tr '\r\n' '  ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}}
+
+set_prog() {{
+  _run="$1"
+  _phase="$(json_esc "$2")"
+  _pct="$3"
+  _detail="$(json_esc "$4")"
+  _done="$5"
+  _ok="$6"
+  _ver="$(json_esc "$7")"
+  _np="$(json_esc "$8")"
+  _tmp="${{prog}}.$$.tmp"
+  printf '{{"running":%s,"kind":"llama","phase":"%s","pct":%s,"detail":"%s","done":%s,"ok":%s,"version":"%s","new_path":"%s"}}\n' \
+    "$_run" "$_phase" "$_pct" "$_detail" "$_done" "$_ok" "$_ver" "$_np" >"$_tmp" 2>/dev/null \
+    && mv -f "$_tmp" "$prog" 2>/dev/null || true
+}}
+
+workdir="$(mktemp -d /tmp/ai-launcher-llama.XXXXXX)"
+errf="$workdir/err.log"
+relf="$workdir/releases.json"
+hb_pid=""
+
+cleanup() {{
+  if [ -n "$hb_pid" ]; then
+    kill "$hb_pid" 2>/dev/null || true
+    wait "$hb_pid" 2>/dev/null || true
+    hb_pid=""
+  fi
+  rm -rf "$workdir" 2>/dev/null || true
+}}
+
+fail() {{
+  cleanup
+  set_prog false "失败" 0 "$1" true false "" ""
+  exit 1
+}}
+
+command -v curl >/dev/null 2>&1 || fail "系统缺少 curl，无法下载 llama.cpp"
+command -v python3 >/dev/null 2>&1 || fail "系统缺少 python3，无法解析 llama.cpp 发行版列表"
+
+mkdir -p "$root/downloads" || fail "无法创建目录：$root/downloads"
+set_prog true "检查更新" 5 {check_msg} false false "" ""
+
+if [ -n "${{AI_LAUNCHER_GH_TOKEN:-}}" ]; then
+  printf 'header = "Authorization: Bearer %s"\n' "$AI_LAUNCHER_GH_TOKEN" | curl -fsSL --connect-timeout 15 --max-time 45 \
+    -H "User-Agent: ai-launcher" --config - \
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20" \
+    -o "$relf" 2>"$errf" || {{
+      msg="$(tail -n 3 "$errf" 2>/dev/null | tr '\r\n' '  ')"
+      [ -n "$msg" ] || msg="读取 GitHub Releases 失败，请检查网络或代理"
+      fail "$msg"
+    }}
+else
+  curl -fsSL --connect-timeout 15 --max-time 45 \
+    -H "User-Agent: ai-launcher" \
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20" \
+    -o "$relf" 2>"$errf" || {{
+      msg="$(tail -n 3 "$errf" 2>/dev/null | tr '\r\n' '  ')"
+      [ -n "$msg" ] || msg="读取 GitHub Releases 失败，请检查网络或代理"
+      fail "$msg"
+    }}
+fi
+
+pick="$(python3 - "$relf" "$pats_raw" <<'PY'
+import fnmatch, json, sys
+with open(sys.argv[1], 'r', encoding='utf-8') as f:
+    rels = json.load(f)
+pats = [p.strip() for p in sys.argv[2].splitlines() if p.strip()]
+for r in rels:
+    if not isinstance(r, dict) or r.get('draft'):
+        continue
+    assets = r.get('assets') or []
+    for pat in pats:
+        for a in assets:
+            name = a.get('name') or ''
+            if fnmatch.fnmatch(name, pat):
+                print(f"{{r.get('tag_name','')}}\t{{name}}\t{{a.get('browser_download_url','')}}\t{{int(a.get('size') or 0)}}")
+                sys.exit(0)
+PY
+)"
+
+[ -n "$pick" ] || fail "上游没有找到适配当前系统的 llama.cpp 二进制包"
+
+tag="$(printf '%s' "$pick" | cut -f 1)"
+name="$(printf '%s' "$pick" | cut -f 2)"
+url="$(printf '%s' "$pick" | cut -f 3)"
+size="$(printf '%s' "$pick" | cut -f 4)"
+archive="$root/downloads/$name"
+
+need_dl=1
+if [ -f "$archive" ] && [ "$size" -gt 0 ] 2>/dev/null; then
+  cur_sz="$(wc -c < "$archive" 2>/dev/null | tr -d ' ')"
+  if [ "$cur_sz" = "$size" ]; then
+    need_dl=0
+    set_prog true "下载" 100 "压缩包已存在，跳过下载" false false "$tag" ""
+  fi
+fi
+
+if [ "$need_dl" = "1" ]; then
+  rm -f "$archive"
+  set_prog true "下载" 0 "$name" false false "$tag" ""
+  (
+    while true; do
+      sleep 2
+      if [ -f "$archive" ]; then
+        got="$(wc -c < "$archive" 2>/dev/null | tr -d ' ')"
+        if [ "$size" -gt 0 ] 2>/dev/null; then
+          pct=$((got * 100 / size))
+          [ "$pct" -le 99 ] || pct=99
+          got_mb=$((got / 1048576))
+          tot_mb=$((size / 1048576))
+          set_prog true "下载" "$pct" "${{got_mb}} / ${{tot_mb}} MB" false false "$tag" ""
+        else
+          got_mb=$((got / 1048576))
+          set_prog true "下载" 0 "${{got_mb}} MB" false false "$tag" ""
+        fi
+      fi
+    done
+  ) &
+  hb_pid=$!
+  if ! curl -fsSL --connect-timeout 15 --max-time 1800 "$url" -o "$archive" 2>"$errf"; then
+    rm -f "$archive"
+    msg="$(tail -n 3 "$errf" 2>/dev/null | tr '\r\n' '  ')"
+    [ -n "$msg" ] || msg="下载 $name 失败"
+    fail "$msg"
+  fi
+  if [ -n "$hb_pid" ]; then
+    kill "$hb_pid" 2>/dev/null || true
+    wait "$hb_pid" 2>/dev/null || true
+    hb_pid=""
+  fi
+  if [ "$size" -gt 0 ] 2>/dev/null; then
+    got="$(wc -c < "$archive" 2>/dev/null | tr -d ' ')"
+    if [ "$got" != "$size" ]; then
+      rm -f "$archive"
+      fail "下载不完整：收到 $got / $size 字节"
+    fi
+  fi
+fi
+
+set_prog true "解压" 100 "正在展开压缩包" false false "$tag" ""
+tmpdir="$root/_tmp-$tag"
+rm -rf "$tmpdir"
+mkdir -p "$tmpdir"
+case "$name" in
+  *.tar.gz|*.tgz)
+    if ! tar -xzf "$archive" -C "$tmpdir" 2>"$errf"; then
+      rm -f "$archive"
+      rm -rf "$tmpdir"
+      fail "解压 $name 失败"
+    fi
+    ;;
+  *.zip)
+    if ! (ditto -x -k "$archive" "$tmpdir" 2>"$errf" || unzip -qo "$archive" -d "$tmpdir" 2>"$errf"); then
+      rm -f "$archive"
+      rm -rf "$tmpdir"
+      fail "解压 $name 失败"
+    fi
+    ;;
+  *)
+    rm -rf "$tmpdir"
+    fail "不支持的压缩包格式：$name"
+    ;;
+esac
+
+server_bin="$(find "$tmpdir" -name 'llama-server' -type f | head -n 1)"
+if [ -z "$server_bin" ]; then
+  rm -f "$archive"
+  rm -rf "$tmpdir"
+  fail "压缩包里没有 llama-server"
+fi
+
+src_dir="$(dirname "$server_bin")"
+dst="$root/llama-$tag"
+bak="${{dst}}.old"
+rm -rf "$bak"
+had_old=0
+if [ -d "$dst" ]; then
+  mv -f "$dst" "$bak" && had_old=1
+fi
+if mv -f "$src_dir" "$dst"; then
+  [ "$had_old" = "1" ] && rm -rf "$bak" 2>/dev/null || true
+else
+  rm -rf "$dst" 2>/dev/null || true
+  [ "$had_old" = "1" ] && mv -f "$bak" "$dst" 2>/dev/null || true
+  rm -rf "$tmpdir" 2>/dev/null || true
+  fail "移动解压目录到 $dst 失败"
+fi
+rm -rf "$tmpdir" 2>/dev/null || true
+chmod +x "$dst"/llama-* 2>/dev/null || true
+if command -v xattr >/dev/null 2>&1; then
+  xattr -dr com.apple.quarantine "$dst" 2>/dev/null || true
+fi
+
+cleanup
+set_prog false "完成" 100 "已安装 llama.cpp $tag" true true "$tag" "$dst"
+"#,
+        prog = prog,
+        root = root,
+        pats_joined = pats_joined,
+        check_msg = check_msg,
+    )
 }
 
 fn write_failed_job(kind: &str, detail: &str) {
@@ -682,17 +978,25 @@ fn write_unix_script(name: &str, body: &str) -> std::io::Result<PathBuf> {
 
 #[cfg(not(target_os = "windows"))]
 fn run_unix_script(script: &PathBuf) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(crate::proc::sys_tool("sh"));
     cmd.arg(script)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
     let proxy = current_proxy();
     if !proxy.is_empty() {
         cmd.env("HTTPS_PROXY", &proxy)
             .env("https_proxy", &proxy)
             .env("HTTP_PROXY", &proxy)
             .env("http_proxy", &proxy);
+    }
+    let gh_token = current_github_token();
+    if gh_token.is_empty() {
+        cmd.env_remove("AI_LAUNCHER_GH_TOKEN");
+    } else {
+        cmd.env("AI_LAUNCHER_GH_TOKEN", gh_token);
     }
     let _ = cmd.spawn()?;
     Ok(())
@@ -830,6 +1134,21 @@ mod tests {
         assert!(sh.contains("https://github.com/Niko1221/Strata/releases/latest/download/install.sh"));
         assert!(sh.contains("hb_pid=$!"));
         assert!(sh.contains("mv -f \"$_tmp\" \"$prog\""));
+    }
+
+    #[test]
+    fn unix_llama_update_script_contains_patterns_and_quarantine_strip() {
+        let sh = build_unix_llama_update_script(
+            "/tmp/ai launcher/engine-job.json",
+            "/tmp/ai launcher/llamacpp",
+            &["llama-b*-bin-macos-arm64.tar.gz", "llama-b*-bin-macos-arm64.zip"],
+            "macOS Apple Silicon (Metal)",
+        );
+        assert!(sh.starts_with("#!/bin/sh\n"));
+        assert!(sh.contains("llama-b*-bin-macos-arm64.tar.gz"));
+        assert!(sh.contains("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20"));
+        assert!(sh.contains("xattr -dr com.apple.quarantine"));
+        assert!(sh.contains("hb_pid=$!"));
     }
 
     #[test]

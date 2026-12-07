@@ -605,4 +605,6 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("新版本 v{} 已下载{}", "New version v{} downloaded{}"),
     ("端口已改为 {}，{}", "Port changed to {}, {}"),
     ("运行配置端口同步失败：{}", "failed to sync run-config port: {}"),
+    ("当前应用正运行在 macOS 隔离只读路径，请先将 AI Launcher.app 拖入「应用程序」文件夹后再更新", "App is running from a read-only macOS App Translocation path; drag AI Launcher.app into Applications first"),
+    ("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），拉取最新 llama.cpp 发行版", "Auto-detects OS/arch & GPU (Metal / CUDA / ROCm / Vulkan / CPU) and downloads the latest llama.cpp release"),
 ];

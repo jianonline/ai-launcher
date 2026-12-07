@@ -10,6 +10,12 @@ pub fn current_exe() -> Option<PathBuf> {
     std::env::current_exe().ok()
 }
 
+/// 判断路径是否处于 macOS Gatekeeper App Translocation 只读隔离挂载中。
+/// 从下载目录直接双击未拖入「应用程序」的 `.app` 时，macOS 会在只读路径运行，无法原地替换。
+pub fn is_macos_translocated(exe: &Path) -> bool {
+    exe.to_string_lossy().contains("/AppTranslocation/")
+}
+
 /// 新 exe 的下载临时路径（每个版本一个，重复下载覆盖；清理非法路径字符防遍历）。
 pub fn temp_update_exe(version: &str) -> PathBuf {
     let safe_ver: String = version
@@ -256,54 +262,85 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
     if tmp_s.to_ascii_lowercase().ends_with(".zip") {
         if let Some(app_bundle) = crate::engine::macos_app_bundle_root(Path::new(exe_s)) {
             let app_q = app_bundle.to_string_lossy().replace('\'', "'\\''");
+            let log_q = crate::engine::appdata_dir()
+                .join("update.log")
+                .to_string_lossy()
+                .replace('\'', "'\\''");
             return format!(
-                "w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
+                "trap '' HUP; \
+                 log='{log}'; mkdir -p \"$(dirname \"$log\")\" 2>/dev/null || true; \
+                 exec >>\"$log\" 2>&1; \
+                 echo \"--- update start $(date) pid={pid} app='{app}' ---\"; \
+                 w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
+                 sleep 0.4; \
                  stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
-                 if ditto -x -k '{tmp}' \"$stage\" 2>/dev/null || unzip -qo '{tmp}' -d \"$stage\" 2>/dev/null; then \
-                   newapp=\"$(find \"$stage\" -maxdepth 2 -name '*.app' -type d | head -n 1)\"; \
-                   if [ -n \"$newapp\" ] && [ -f \"$newapp/Contents/MacOS/ai-launcher\" ]; then \
+                 if ditto -x -k '{tmp}' \"$stage\" || unzip -qo '{tmp}' -d \"$stage\"; then \
+                   newapp=\"\"; \
+                   for c in \"$stage\"/*.app \"$stage\"/*/*.app; do \
+                     case \"$c\" in *\"__MACOSX\"*) continue ;; esac; \
+                     if [ -d \"$c\" ] && [ -f \"$c/Contents/MacOS/ai-launcher\" ]; then newapp=\"$c\"; break; fi; \
+                   done; \
+                   if [ -n \"$newapp\" ]; then \
                      chmod 755 \"$newapp/Contents/MacOS/ai-launcher\" 2>/dev/null || true; \
                      xattr -dr com.apple.quarantine \"$newapp\" 2>/dev/null || true; \
-                     bak='{app}.old'; rm -rf \"$bak\"; \
-                     if mv -f '{app}' \"$bak\"; then \
-                       if mv -f \"$newapp\" '{app}'; then \
-                         rm -f '{tmp}'; rm -rf \"$stage\"; \
-                         if open -n '{app}' >/dev/null 2>&1; then \
-                           rm -rf \"$bak\"; \
-                         else \
-                           rm -rf '{app}'; mv -f \"$bak\" '{app}' 2>/dev/null || true; \
-                           open -n '{app}' >/dev/null 2>&1 || true; \
-                         fi; \
+                     bak='{app}.old'; \
+                     replaced=0; \
+                     rm -rf \"$bak\" 2>/dev/null || true; \
+                     if mv -f '{app}' \"$bak\" 2>/dev/null; then \
+                       if mv -f \"$newapp\" '{app}' 2>/dev/null || ditto \"$newapp\" '{app}'; then \
+                         replaced=1; \
                        else \
+                         rm -rf '{app}' 2>/dev/null || true; \
                          mv -f \"$bak\" '{app}' 2>/dev/null || true; \
-                         rm -f '{tmp}'; rm -rf \"$stage\"; \
-                         open -n '{app}' >/dev/null 2>&1 || true; \
                        fi; \
                      else \
+                       echo \"direct replace failed, requesting macOS administrator privileges\"; \
+                       if osascript -e \"on run argv\" -e \"do shell script (item 1 of argv) with administrator privileges\" -e \"end run\" \"rm -rf '\"$bak\"' && mv -f '{app}' '\"$bak\"' && (mv -f '\"$newapp\"' '{app}' || ditto '\"$newapp\"' '{app}') && xattr -dr com.apple.quarantine '{app}' && rm -rf '\"$bak\"'\"; then \
+                         replaced=1; \
+                       fi; \
+                     fi; \
+                     if [ \"$replaced\" = \"1\" ]; then \
                        rm -f '{tmp}'; rm -rf \"$stage\"; \
-                       open -n '{app}' >/dev/null 2>&1 || true; \
+                       touch '{app}' 2>/dev/null || true; \
+                       /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f '{app}' 2>/dev/null || true; \
+                       if open -n '{app}'; then \
+                         rm -rf \"$bak\" 2>/dev/null || true; \
+                         echo \"update ok\"; \
+                       else \
+                         echo \"open new app failed, rolling back\"; \
+                         rm -rf '{app}' 2>/dev/null || true; \
+                         mv -f \"$bak\" '{app}' 2>/dev/null || true; \
+                         open -n '{app}' || true; \
+                       fi; \
+                     else \
+                       echo \"replace failed, reopening existing app\"; \
+                       rm -f '{tmp}'; rm -rf \"$stage\"; \
+                       open -n '{app}' || true; \
                      fi; \
                    else \
+                     echo \"valid .app not found inside zip\"; \
                      rm -f '{tmp}'; rm -rf \"$stage\"; \
-                     open -n '{app}' >/dev/null 2>&1 || true; \
+                     open -n '{app}' || true; \
                    fi; \
                  else \
+                   echo \"failed to extract zip\"; \
                    rm -f '{tmp}'; rm -rf \"$stage\"; \
-                   open -n '{app}' >/dev/null 2>&1 || true; \
+                   open -n '{app}' || true; \
                  fi",
                 pid = pid,
                 tmp = tmp_q,
                 app = app_q,
+                log = log_q,
             );
         }
 
         // 裸二进制从 macOS .zip 中提取内部可执行文件替换
         return format!(
-            "w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
+            "trap '' HUP; w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
              stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
              bak='{exe}.old'; rm -f \"$bak\"; \
              if ditto -x -k '{tmp}' \"$stage\" 2>/dev/null || unzip -qo '{tmp}' -d \"$stage\" 2>/dev/null; then \
-               newbin=\"$(find \"$stage\" -maxdepth 5 -path '*/Contents/MacOS/ai-launcher' -type f | head -n 1)\"; \
+               newbin=\"$(find \"$stage\" -maxdepth 5 -not -path '*/__MACOSX/*' -path '*/Contents/MacOS/ai-launcher' -type f | head -n 1)\"; \
                if [ -n \"$newbin\" ] && cp -f \"$newbin\" '{exe}.new' && chmod +x '{exe}.new'; then \
                  xattr -d com.apple.quarantine '{exe}.new' 2>/dev/null || true; \
                  cp -f '{exe}' \"$bak\" 2>/dev/null || true; \
@@ -367,6 +404,12 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
 
 /// 为当前进程 spawn 一个辅助进程：等本进程退出 → 用新 exe 覆盖 → 启动新 exe。
 pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
+    if cfg!(target_os = "macos") && is_macos_translocated(current_exe) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            crate::i18n::t("当前应用正运行在 macOS 隔离只读路径，请先将 AI Launcher.app 拖入「应用程序」文件夹后再更新"),
+        ));
+    }
     let pid = std::process::id();
     let tmp_s = tmp_exe.to_string_lossy().to_string();
     let exe_s = current_exe.to_string_lossy().to_string();
@@ -383,13 +426,15 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        use std::os::unix::process::CommandExt;
         let sh = build_unix_update_script(pid, &tmp_s, &exe_s);
-        let _ = hidden(sys_tool("sh"))
-            .args(["-c", &sh])
+        let mut cmd = hidden(sys_tool("sh"));
+        cmd.args(["-c", &sh])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn()?;
+            .process_group(0);
+        let _ = cmd.spawn()?;
     }
     Ok(())
 }
@@ -496,22 +541,31 @@ mod tests {
             None
         );
 
+        assert!(is_macos_translocated(Path::new(
+            "/private/var/folders/xx/yy/T/AppTranslocation/ABC/d/AI Launcher.app/Contents/MacOS/ai-launcher"
+        )));
+        assert!(!is_macos_translocated(app_exe));
+
         let app_sh = build_unix_update_script(
             99,
-            "/tmp/ai-launcher-update-1.3.2.zip",
+            "/tmp/ai-launcher-update-1.3.4.zip",
             "/Applications/AI Launcher.app/Contents/MacOS/ai-launcher",
         );
+        assert!(app_sh.contains("trap '' HUP"), "更新助手应忽略 SIGHUP: {app_sh}");
         assert!(app_sh.contains("ditto -x -k"), "应使用 ditto 解压 .app zip: {app_sh}");
+        assert!(app_sh.contains("__MACOSX"), "应排除 __MACOSX 元数据目录: {app_sh}");
         assert!(app_sh.contains("xattr -dr com.apple.quarantine"), "应递归清除隔离属性: {app_sh}");
+        assert!(app_sh.contains("osascript"), "无写权限时应支持提权替换: {app_sh}");
         assert!(app_sh.contains("'/Applications/AI Launcher.app'"), "应替换整个 .app 包: {app_sh}");
         assert!(app_sh.contains("open -n '/Applications/AI Launcher.app'"), "应使用 open -n 重启 .app: {app_sh}");
 
         let cli_sh = build_unix_update_script(
             99,
-            "/tmp/ai-launcher-update-1.3.2.zip",
+            "/tmp/ai-launcher-update-1.3.4.zip",
             "/usr/local/bin/ai-launcher",
         );
         assert!(cli_sh.contains("Contents/MacOS/ai-launcher"), "裸二进制应从 zip 中提取内部二进制: {cli_sh}");
+        assert!(cli_sh.contains("__MACOSX"), "裸二进制提取也应排除 __MACOSX: {cli_sh}");
         assert!(cli_sh.contains("newpid=$!"), "裸二进制更新应验活回滚: {cli_sh}");
     }
 

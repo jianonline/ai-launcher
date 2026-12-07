@@ -605,4 +605,6 @@ pub(super) static ZH_TW: &[(&str, &str)] = &[
     ("新版本 v{} 已下载{}", "新版本 v{} 已下載{}"),
     ("端口已改为 {}，{}", "連接埠已改為 {}，{}"),
     ("运行配置端口同步失败：{}", "執行組態連接埠同步失敗：{}"),
+    ("当前应用正运行在 macOS 隔离只读路径，请先将 AI Launcher.app 拖入「应用程序」文件夹后再更新", "目前應用程式正於 macOS 隔離唯讀路徑執行，請先將 AI Launcher.app 拖入「應用程式」資料夾後再更新"),
+    ("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），拉取最新 llama.cpp 发行版", "自動比對本機架構與 GPU（Metal / CUDA / ROCm / Vulkan / CPU），拉取最新 llama.cpp 發行版"),
 ];

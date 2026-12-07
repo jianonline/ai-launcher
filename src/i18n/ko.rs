@@ -605,4 +605,6 @@ pub(super) static KO: &[(&str, &str)] = &[
     ("新版本 v{} 已下载{}", "새 버전 v{} 다운로드 완료{}"),
     ("端口已改为 {}，{}", "포트가 {}(으)로 변경됨 ({})"),
     ("运行配置端口同步失败：{}", "실행 설정 포트 동기화 실패: {}"),
+    ("当前应用正运行在 macOS 隔离只读路径，请先将 AI Launcher.app 拖入「应用程序」文件夹后再更新", "macOS 읽기 전용 격리 경로에서 실행 중입니다. 먼저 AI Launcher.app을 '응용 프로그램' 폴더로 옮긴 뒤 업데이트하세요"),
+    ("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），拉取最新 llama.cpp 发行版", "OS/아키텍처 및 GPU(Metal / CUDA / ROCm / Vulkan / CPU)를 자동 감지해 최신 llama.cpp 다운로드"),
 ];

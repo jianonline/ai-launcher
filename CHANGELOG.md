@@ -5,6 +5,46 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.4] - 2026-12-07
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **彻底修复 macOS 应用内自动更新无法替换原 `AI Launcher.app` 的问题 (`src/update.rs`)**：
+  - **排除 `__MACOSX` 干扰目录**：`ditto -c -k --sequesterRsrc` 打包的 `.zip` 解压时会产生 `__MACOSX/AI Launcher.app`，原先 `find` 未排除该目录且按文件系统顺序返回，命中 `__MACOSX` 后会校验失败或回滚并重新打开旧版；现改为遍历候选 `.app` 显式跳过 `__MACOSX` 并确认 `Contents/MacOS/ai-launcher` 存在（裸二进制提取同步补齐 `-not -path '*/__MACOSX/*'`）。
+  - **独立进程组防退出被杀**：`spawn_helper()` 在 Unix 平台启用 `.process_group(0)` 并在脚本开头加入 `trap '' HUP`，避免主进程退出后 macOS LaunchServices 回收进程组提前终止更新助手。
+  - **跨卷复制、权限提权与缓存刷新**：替换 `.app` 时支持 `mv || ditto` 跨卷兜底；当目标目录（如 `/Applications`）无普通用户写权限时自动经 `osascript ... with administrator privileges` 弹出 macOS 原生授权框完成替换；替换完成后执行 `touch` 与 `lsregister -f` 刷新访达/Dock 图标与版本缓存，并将更新全过程日志写入 `~/Library/Application Support/ai-launcher/update.log` 便于排查。
+  - **检测 macOS App Translocation 只读隔离**：新增 `is_macos_translocated()`，若用户直接从下载目录运行未移入「应用程序」的隔离应用，点击更新时明确提示先拖入「应用程序」文件夹，不再静默重启旧版。
+
+#### 新增 (Added)
+- **macOS 与 Linux 一键自动下载/更新 `llama.cpp` 引擎 (`src/engine.rs`)**：
+  - 新增 `build_unix_llama_update_script()` 并在 `spawn_llama_update()` 开放非 Windows 支持：macOS 自动匹配 Apple Silicon (Metal) `macos-arm64` / Intel `macos-x64` 预编译包并自动清除 `com.apple.quarantine`；Linux 自动识别 x64 / ARM64 与 CUDA 13/12 / ROCm / Vulkan / CPU 后端包。
+  - 支持复用已下载完整包、后台实时 MB/百分比进度心跳、`.tar.gz`/`.zip` 解压、`.old` 原子备份回滚，以及通过 `curl --config -` 安全透传 GitHub Token 与下载代理。
+  - 更新设置页 `llama.cpp` 按钮跨平台提示，并补齐 5 语言翻译（606 条全覆盖，0 重复、0 缺失）。
+
+#### 测试 (Testing)
+- 扩展 `update::tests::macos_app_bundle_detection_and_zip_update_scripts` 覆盖 `is_macos_translocated()`、`__MACOSX` 过滤、`trap '' HUP` 与 `osascript` 提权回退；新增 `engine::tests::unix_llama_update_script_contains_patterns_and_quarantine_strip` 单元测试。
+
+### English
+
+#### Fixed
+- **Fixed macOS in-app auto-update failing to replace the existing `AI Launcher.app` (`src/update.rs`)**:
+  - **Excluded `__MACOSX` metadata bundles**: `ditto -c -k --sequesterRsrc` zips contain `__MACOSX/AI Launcher.app`; the previous `find` command could pick it first and abort/reopen the old app. Both `.app` and bare-binary extraction now explicitly skip `__MACOSX` and verify `Contents/MacOS/ai-launcher`.
+  - **Detached helper process group**: Added `.process_group(0)` in Unix `spawn_helper()` and `trap '' HUP` in the helper script so macOS LaunchServices teardown never kills the updater when the parent app exits.
+  - **Cross-volume fallback, admin elevation & cache refresh**: Added `mv || ditto` fallback, automatic macOS authorization prompt via `osascript ... with administrator privileges` when `/Applications` is not user-writable, `touch` + `lsregister -f` to refresh Finder/Dock metadata, and persistent logging to `~/Library/Application Support/ai-launcher/update.log`.
+  - **Detected macOS App Translocation**: Added `is_macos_translocated()` to warn users clearly if the app is running from a read-only translocated path instead of silently reopening the old version.
+
+#### Added
+- **One-click `llama.cpp` auto-download & update on macOS and Linux (`src/engine.rs`)**:
+  - Added `build_unix_llama_update_script()` and enabled `spawn_llama_update()` on non-Windows: macOS auto-selects Apple Silicon (Metal) `macos-arm64` or Intel `macos-x64` archives and strips `com.apple.quarantine`; Linux auto-detects x64/ARM64 and CUDA 13/12 / ROCm / Vulkan / CPU backends.
+  - Supports cached archive reuse, live MB/percent progress heartbeats, `.tar.gz`/`.zip` extraction, `.old` atomic rollback, and secure GitHub token (`curl --config -`) + proxy forwarding.
+  - Updated the Settings `llama.cpp` tooltip to be platform-aware across all 5 languages (606 entries, 0 duplicates, 0 missing).
+
+#### Testing
+- Expanded `update::tests::macos_app_bundle_detection_and_zip_update_scripts` for `is_macos_translocated()`, `__MACOSX` filtering, `trap '' HUP`, and `osascript` elevation; added `engine::tests::unix_llama_update_script_contains_patterns_and_quarantine_strip`.
+
+---
+
 ## [v1.3.3] - 2026-12-07
 
 ### 简体中文

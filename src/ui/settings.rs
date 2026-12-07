@@ -1013,9 +1013,14 @@ impl App {
                 });
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
+                    let llama_hover = if cfg!(target_os = "windows") {
+                        i18n::t("拉取最新带 Windows CUDA 二进制的 pre-release，下到 llamacpp\\")
+                    } else {
+                        i18n::t("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），拉取最新 llama.cpp 发行版")
+                    };
                     if ui
                         .add_enabled(!busy, egui::Button::new(i18n::t("检查并更新")))
-                        .on_hover_text(i18n::t("拉取最新带 Windows CUDA 二进制的 pre-release，下到 llamacpp\\"))
+                        .on_hover_text(llama_hover)
                         .clicked()
                     {
                         act_llama = true;

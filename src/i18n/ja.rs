@@ -605,4 +605,6 @@ pub(super) static JA: &[(&str, &str)] = &[
     ("新版本 v{} 已下载{}", "新バージョン v{} をダウンロード済み{}"),
     ("端口已改为 {}，{}", "ポートを {} に変更しました（{}）"),
     ("运行配置端口同步失败：{}", "実行設定のポート同期に失敗：{}"),
+    ("当前应用正运行在 macOS 隔离只读路径，请先将 AI Launcher.app 拖入「应用程序」文件夹后再更新", "macOS の読み取り専用隔離パスで実行中です。先に AI Launcher.app を「アプリケーション」フォルダへ移動してから更新してください"),
+    ("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），拉取最新 llama.cpp 发行版", "OS・アーキテクチャと GPU（Metal / CUDA / ROCm / Vulkan / CPU）を自動判定し最新の llama.cpp を取得"),
 ];
