@@ -340,7 +340,11 @@ pub fn open_in_browser(url: &str) {
             .args(["url.dll,FileProtocolHandler", url])
             .spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = crate::proc::hidden("open").arg(url).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let _ = crate::proc::hidden("xdg-open").arg(url).spawn();
     }

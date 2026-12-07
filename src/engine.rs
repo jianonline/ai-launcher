@@ -430,9 +430,19 @@ try {{
   }}
   $srcDir = $exe.Directory.FullName
   $dst = Join-Path $root ('llama-' + $pick.tag)
-  if (Test-Path $dst) {{ Remove-Item $dst -Recurse -Force }}
-  New-Item -ItemType Directory -Force -Path $dst | Out-Null
-  Get-ChildItem -Path $srcDir -Force | Move-Item -Destination $dst -Force
+  $bak = $dst + '.old'
+  if (Test-Path $bak) {{ Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }}
+  $hadOld = Test-Path $dst
+  if ($hadOld) {{ Move-Item -LiteralPath $dst -Destination $bak -Force }}
+  try {{
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    Get-ChildItem -Path $srcDir -Force | Move-Item -Destination $dst -Force
+    if ($hadOld) {{ Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }}
+  }} catch {{
+    Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
+    if ($hadOld -and (Test-Path $bak)) {{ Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue }}
+    throw
+  }}
   Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
   SetProg '完成' 100 ('已安装 llama.cpp ' + $pick.tag) $true $true $pick.tag $dst
 }} catch {{
@@ -549,7 +559,8 @@ try {{
     throw ('sha256 不匹配：' + $h)
   }}
   SetProg '安装' 100 '正在静默安装到程序目录' $false $false $ver ''
-  $proc = Start-Process -FilePath $exe -ArgumentList '/S', ('/D=' + $root) -Wait -PassThru
+  # NSIS 规定 /D= 必须是最后一个参数且绝不能带引号，传单字符串可避免 PowerShell 对含空格路径自动加引号
+  $proc = Start-Process -FilePath $exe -ArgumentList ('/S /D=' + $root) -Wait -PassThru
   if ($proc.ExitCode -ne 0) {{ throw ('安装器返回 ' + $proc.ExitCode) }}
   $cmd = Join-Path $root 'control\bin\strata.cmd'
   if (-not (Test-Path $cmd)) {{ throw '安装完成但没找到 control\bin\strata.cmd' }}

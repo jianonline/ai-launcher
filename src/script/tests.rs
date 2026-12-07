@@ -1658,3 +1658,32 @@ fn test_match_model_in_procs_empty_and_strata() {
         true
     ));
 }
+
+#[test]
+fn test_inject_extra_args_preserves_crlf_and_trailing_newline() {
+    let bat = "@echo off\r\npython main.py --port 8292\r\n";
+    let out = super::comfy::inject_extra_args(bat, "--lowvram");
+    assert_eq!(out, "@echo off\r\npython main.py --port 8292 --lowvram\r\n");
+
+    let sh = "#!/bin/bash\npython main.py --port 8292\n";
+    let out_sh = super::comfy::inject_extra_args(sh, "--lowvram");
+    assert_eq!(out_sh, "#!/bin/bash\npython main.py --port 8292 --lowvram\n");
+}
+
+#[test]
+fn test_parse_lsof_pcn() {
+    let sample = "\
+p1234
+cllama-server
+n127.0.0.1:8092
+n[::1]:8092
+p5678
+cPython
+n*:8188
+";
+    let entries = super::process::parse_lsof_pcn(sample);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0], ("8092".to_string(), 1234, "llama-server".to_string()));
+    assert_eq!(entries[1], ("8092".to_string(), 1234, "llama-server".to_string()));
+    assert_eq!(entries[2], ("8188".to_string(), 5678, "Python".to_string()));
+}

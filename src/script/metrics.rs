@@ -994,7 +994,7 @@ pub(super) fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
         return String::new();
     }
     let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() {
+    if f.take(cap).read_to_end(&mut buf).is_err() {
         return String::new();
     }
     let text = String::from_utf8_lossy(&buf);

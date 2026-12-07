@@ -1627,26 +1627,22 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // 关窗口时只收掉由本启动器拉起的脚本与模型进程树，并施加 ~2 秒总预算避免退出卡死。
+        // 关窗口时只收掉由本启动器拉起的脚本与模型进程树，并统一施加 ~2 秒总预算避免退出卡死。
         let active: Vec<ModelScript> = self
             .scripts
             .iter()
             .filter(|s| s.running || s.loading)
             .cloned()
             .collect();
-        if !active.is_empty() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                for s in &active {
-                    let _ = script::stop_script(s);
-                }
-                script::kill_all_owned_pids();
-                let _ = tx.send(());
-            });
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
-        } else {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in &active {
+                let _ = script::stop_script(s);
+            }
             script::kill_all_owned_pids();
-        }
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
         script::flush_usage();
     }
 }

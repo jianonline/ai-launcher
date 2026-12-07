@@ -288,10 +288,12 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
     if extra.is_empty() {
         return content.to_string();
     }
-    let mut out = String::with_capacity(content.len() + extra.len() + 2);
+    let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let mut out = String::with_capacity(content.len() + extra.len() + 4);
     for (i, line) in content.lines().enumerate() {
         if i > 0 {
-            out.push('\n');
+            out.push_str(eol);
         }
         let t = line.trim_start();
         let tl = t.to_ascii_lowercase();
@@ -331,6 +333,9 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
         } else {
             out.push_str(line);
         }
+    }
+    if trailing_nl {
+        out.push_str(eol);
     }
     out
 }
@@ -579,7 +584,11 @@ pub fn open_folder(path: &str) -> Result<String, String> {
     {
         let _ = crate::proc::hidden("explorer").arg(&t).spawn();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = crate::proc::hidden("open").arg(&t).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let _ = crate::proc::hidden("xdg-open").arg(&t).spawn();
     }
@@ -629,7 +638,8 @@ pub fn make_workflow_script(
 
     let is_bat = ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd");
     let eol = if is_bat { "\r\n" } else { "\n" };
-    let content = std::fs::read_to_string(&base.path)?;
+    let content = read_script_text(&base.path)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "模板脚本读不到"))?;
     let mut out = String::new();
     for line in content.lines() {
         out.push_str(line);

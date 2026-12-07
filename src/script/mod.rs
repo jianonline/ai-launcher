@@ -986,9 +986,11 @@ pub fn find_bash() -> Option<String> {
             return Some(cand.to_string());
         }
     }
-    // PATH 里的 bash.exe
-    if let Ok(out) = crate::proc::hidden("where").arg("bash.exe").output() {
-        let s = String::from_utf8_lossy(&out.stdout);
+    // PATH 里的 bash.exe（经 sys_tool + 超时保护避免挂起）
+    let mut cmd = crate::proc::hidden(crate::proc::sys_tool("where"));
+    cmd.arg("bash.exe");
+    let (ok, s) = crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(5), false);
+    if ok {
         if let Some(line) = s.lines().map(|l| l.trim()).find(|l| !l.is_empty()) {
             return Some(line.to_string());
         }
@@ -1378,16 +1380,11 @@ pub fn llama_version(llama_dir: &str) -> String {
     if !server.exists() {
         return String::new();
     }
-    let out = crate::proc::hidden(&server).arg("--version").output();
-    match out {
-        Ok(o) => {
-            // llama-server 把 --version 打到 stderr（stdout 是空的），两边都要读
-            let mut text = String::from_utf8_lossy(&o.stdout).to_string();
-            text.push_str(&String::from_utf8_lossy(&o.stderr));
-            parse_llama_version(&text)
-        }
-        Err(_) => String::new(),
-    }
+    // llama-server 把 --version 打到 stderr，带 8 秒超时防止损坏/被拦的二进制永久锁死探测线程
+    let mut cmd = crate::proc::hidden(&server);
+    cmd.arg("--version");
+    let (_, text) = crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(8), true);
+    parse_llama_version(&text)
 }
 
 /// 从 llama-server --version 输出解析版本号。

@@ -567,8 +567,8 @@ pub fn start_script(
             }
             Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
         };
-        let mut cmd = crate::proc::hidden("setsid");
-        cmd.arg("bash")
+        let mut cmd = detached_cmd("bash");
+        cmd
             .env("LAN_HOST", lan_host())
             .env("LLAMA_ARG_ENDPOINT_METRICS", "1")
             .env(
@@ -792,6 +792,11 @@ pub fn start_llama_direct(
         let _ = std::fs::create_dir_all(dir);
     }
 
+    // 防重入：同一模型仍在启动或运行中时不自杀重启
+    let mkey = format!("m:{}", model.name);
+    if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
+        return Ok(crate::tf!("{} 正在启动或运行中，要重来请先点「停止」", model.name));
+    }
     // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程
     kill_owned_model_pids();
     // 跨平台统一实时检查端口冲突（杀掉旧进程后短暂等待端口释放，避免切换模型误报占用）
@@ -830,8 +835,8 @@ pub fn start_llama_direct(
 
     #[cfg(not(target_os = "windows"))]
     let out = {
-        let mut cmd = crate::proc::hidden("setsid");
-        cmd.arg(&server).args(&args).stdin(std::process::Stdio::null());
+        let mut cmd = detached_cmd(&server);
+        cmd.args(&args).stdin(std::process::Stdio::null());
         match std::fs::File::create(&log) {
             Ok(f) => {
                 if let Ok(f2) = f.try_clone() {
@@ -875,6 +880,21 @@ pub fn start_llama_direct(
             Ok(crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port))
         }
         Err(e) => Err(crate::tf!("启动失败：{}", e)),
+    }
+}
+
+/// Unix 脱离终端启动命令：Linux 用 `setsid` 脱离进程组；macOS 默认无 `setsid`，直接拉起目标程序。
+#[cfg(not(target_os = "windows"))]
+fn detached_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    {
+        crate::proc::hidden(program)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = crate::proc::hidden("setsid");
+        cmd.arg(program);
+        cmd
     }
 }
 
@@ -1017,6 +1037,11 @@ pub fn start_strata_direct(
             }
         });
 
+    // 防重入：同一模型仍在启动或运行中时不自杀重启
+    let mkey = format!("m:{}", m.name);
+    if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
+        return Ok(crate::tf!("{} 正在启动或运行中，要重来请先点「停止」", m.name));
+    }
     // 同组互斥：先清理本启动器拉起的模型库进程，再做实时端口冲突检查
     kill_owned_model_pids();
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -1054,10 +1079,8 @@ pub fn start_strata_direct(
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {
-        let mut c = crate::proc::hidden("setsid");
-        c.arg(strata_bin)
-            .args(&launch_args)
-            .stdin(std::process::Stdio::null());
+        let mut c = detached_cmd(strata_bin);
+        c.args(&launch_args).stdin(std::process::Stdio::null());
         c
     };
 
@@ -1262,7 +1285,13 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
             !t.is_empty() && !t.starts_with('#') && t.contains("--stop")
         });
         if has_stop_handler {
-            let _ = crate::proc::hidden("bash").arg(&s.path).arg("--stop").output();
+            let mut stop_cmd = crate::proc::hidden("bash");
+            stop_cmd.arg(&s.path).arg("--stop");
+            let _ = crate::system::run_cmd_timeout(
+                stop_cmd,
+                std::time::Duration::from_secs(8),
+                false,
+            );
         }
         let port_ok = port.trim().parse::<u16>().is_ok_and(|n| n > 0);
         if !killed && port_ok {

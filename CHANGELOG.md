@@ -5,6 +5,42 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.2.8] - 2026-12-06
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复非 Windows 自动更新回滚死代码**：`update.rs` `spawn_helper` 原先使用 `if nohup ... & then` 判断启动成败，在 POSIX `sh` 中后台任务条件恒为真导致 `else` 回滚分支永远不会触发；现改为记录 `$!` 并短等 0.5 秒后通过 `kill -0` 验活，秒退时自动还原 `.old` 并重启旧版；同时为 Windows 与 Unix 等待旧进程退出增加最大超时上限，并在失败路径兜底清理临时文件。
+- **修复 Strata 静默安装在含空格路径下失败**：`engine.rs` `spawn_strata_install` 改用单字符串参数传递 `/S /D=<root>`，避免 PowerShell 对含空格路径自动添加双引号导致 NSIS 忽略目标安装目录。
+- **完善 macOS 跨平台适配**：`launch.rs` 新增 `detached_cmd()`（Linux 用 `setsid`，macOS 直接拉起，避免 macOS 缺少 `setsid` 命令直接失败）；`open_folder()` 与 `open_in_browser()` 在 macOS 改用 `open`；`process.rs` 端口检测、监听表与属主查询在 macOS 改用 `lsof -nP -iTCP -sTCP:LISTEN -F pcn`。
+- **修复 ComfyUI 工作流生成遇 GBK 模板报错与换行破坏**：`make_workflow_script()` 改用 `read_script_text()` 兼容 GBK/ANSI 模板脚本；`inject_extra_args()` 保留原脚本的 CRLF/LF 换行风格与末尾换行符。
+- **补齐剩余子进程超时与模型库直启防重入保护**：`llama_version()`（8s）、`find_bash()`（5s + `sys_tool("where")`）与非 Windows `stop_script()` 的 `--stop`（8s）统一接入 `run_cmd_timeout`；`start_llama_direct()` / `start_strata_direct()` 补充 `launch_pid_alive || launch_in_flight` 防重入保护；删除模型库条目时同步清理 `model_states`、编辑缓冲与 PID/端口覆盖残留。
+
+#### 改进 (Improved)
+- **`llama.cpp` 解压更新改为备份回滚**：覆盖同版本目录前先将旧目录改名为 `.old`，移入新文件失败时自动回滚，避免 `llama-server.exe` 被占用时删掉一半留下残破目录。
+- **严格限制日志尾部单次读取量与关窗清理超时**：`read_tail_lines()` 增加 `.take(64 KiB)` 上限防止高频刷日志时内存抖动；`App::drop()` 统一在 2 秒超时预算线程内完成脚本与模型库直启进程清理，避免关窗卡顿。
+
+#### 测试 (Testing)
+- 新增 `update_helper_scripts_have_bounded_wait_and_liveness_check`、`test_inject_extra_args_preserves_crlf_and_trailing_newline` 与 `test_parse_lsof_pcn` 单元测试。
+
+### English
+
+#### Fixed
+- **Fixed dead rollback branch in non-Windows self-updater**: Replaced `if nohup ... & then` (always true in POSIX `sh`) in `update.rs` `spawn_helper` with `$!` capture plus a 0.5s `kill -0` liveness check so failed launches restore `.old` and restart the previous binary; added bounded wait loops and temp-file cleanup on both Windows and Unix.
+- **Fixed Strata silent installer failing on paths with spaces**: Passed `/S /D=<root>` as a single string argument in `engine.rs` `spawn_strata_install` so PowerShell does not quote `/D=...` (which NSIS rejects).
+- **Fixed macOS cross-platform support**: Added `detached_cmd()` in `launch.rs` (avoiding missing `setsid` on macOS), switched `open_folder()` and `open_in_browser()` to `open` on macOS, and added `lsof -nP -iTCP -sTCP:LISTEN -F pcn` port probing in `process.rs`.
+- **Fixed GBK template crash in `make_workflow_script` & newline mangling in `inject_extra_args`**: Used `read_script_text()` in `make_workflow_script()` and preserved original CRLF/LF and trailing newline in `inject_extra_args()`.
+- **Added remaining subprocess timeouts & Model Library re-entry guards**: Routed `llama_version()` (8s), `find_bash()` (5s via `sys_tool("where")`), and Unix `stop_script --stop` (8s) through `run_cmd_timeout`; added `launch_pid_alive || launch_in_flight` guards to `start_llama_direct()` / `start_strata_direct()`; cleaned up `model_states`, edit buffers, and PID/port records when deleting a model.
+
+#### Improved
+- **Atomic backup/rollback for `llama.cpp` updates**: Renamed existing target folder to `.old` before moving extracted files and rolled back automatically on error.
+- **Bounded log-tail reads & unified exit-cleanup budget**: Capped `read_tail_lines()` with `.take(64 KiB)` and moved all `App::drop()` process cleanup into the 2-second bounded thread.
+
+#### Testing
+- Added unit tests for update helper script generation, CRLF/newline preservation in `inject_extra_args`, and `parse_lsof_pcn`.
+
+---
+
 ## [v1.2.7] - 2026-12-06
 
 ### 简体中文

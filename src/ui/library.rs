@@ -427,6 +427,25 @@ impl App {
                     if self.selected == Some(SelectedItem::Model(m.name.clone())) {
                         self.selected = None;
                     }
+                    let mkey = format!("m:{}", m.name);
+                    script::clear_launch_pid(&mkey);
+                    script::clear_launch_mark(&mkey);
+                    script::clear_port_override(&mkey);
+                    self.model_states.remove(&m.name);
+                    if self
+                        .edit_key
+                        .as_deref()
+                        .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
+                    {
+                        self.edit_key = None;
+                    }
+                    if self
+                        .strata_model_edit_key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with(&format!("{}|", m.name)))
+                    {
+                        self.strata_model_edit_key = None;
+                    }
                     self.model_store.remove(&m.name);
                     if self.save_models() {
                         self.set_msg(crate::tf!("已删除 {}", m.name), false);

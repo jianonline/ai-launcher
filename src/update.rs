@@ -191,6 +191,85 @@ pub fn download_asset(
     Ok(meta.len())
 }
 
+/// 构造 Windows 更新辅助 PowerShell 脚本（纯函数，便于单测）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn build_windows_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> String {
+    format!(
+        "$targetPid = {pid}; \
+         for ($w = 0; $w -lt 150; $w++) {{ \
+           if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}; \
+           Start-Sleep -Milliseconds 400 \
+         }}; \
+         $bak = '{exe}.old'; \
+         Remove-Item -Force -LiteralPath $bak -ErrorAction SilentlyContinue; \
+         $moved = $false; \
+         for ($i = 0; $i -lt 15; $i++) {{ \
+           try {{ Move-Item -Force -LiteralPath '{exe}' -Destination $bak -ErrorAction Stop; $moved = $true; break }} \
+           catch {{ Start-Sleep -Milliseconds 300 }} \
+         }}; \
+         $replaced = $false; \
+         if ($moved) {{ \
+           try {{ \
+             Copy-Item -Force -LiteralPath '{tmp}' -Destination '{exe}' -ErrorAction Stop; \
+             $replaced = $true; \
+             Remove-Item -Force -LiteralPath '{tmp}' -ErrorAction SilentlyContinue \
+           }} catch {{ \
+             Remove-Item -Force -LiteralPath '{exe}' -ErrorAction SilentlyContinue; \
+             Remove-Item -Force -LiteralPath '{tmp}' -ErrorAction SilentlyContinue; \
+             if (Test-Path -LiteralPath $bak) {{ Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue }} \
+           }} \
+         }} else {{ \
+           Remove-Item -Force -LiteralPath '{tmp}' -ErrorAction SilentlyContinue \
+         }}; \
+         try {{ \
+           Start-Process -FilePath '{exe}' -ErrorAction Stop; \
+           if ($replaced) {{ Remove-Item -Force -LiteralPath $bak -ErrorAction SilentlyContinue }} \
+         }} catch {{ \
+           if ($replaced -and $moved -and (Test-Path -LiteralPath $bak)) {{ \
+             Remove-Item -Force -LiteralPath '{exe}' -ErrorAction SilentlyContinue; \
+             Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue; \
+             Start-Process -FilePath '{exe}' -ErrorAction SilentlyContinue \
+           }} \
+         }}",
+        pid = pid,
+        tmp = tmp_s.replace('\'', "''"),
+        exe = exe_s.replace('\'', "''"),
+    )
+}
+
+/// 构造 Unix (Linux/macOS) 更新辅助 sh 脚本（纯函数，便于单测）。
+/// 后台启动新二进制后记录 `$!` 并短等 0.5s 用 `kill -0` 验活，避免 `if cmd & then` 恒为真导致无法回滚。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> String {
+    format!(
+        "w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
+         bak='{exe}.old'; rm -f \"$bak\"; \
+         if cp -f '{tmp}' '{exe}.new' && chmod +x '{exe}.new'; then \
+           cp -f '{exe}' \"$bak\" 2>/dev/null || true; \
+           if mv -f '{exe}.new' '{exe}'; then \
+             rm -f '{tmp}'; \
+             nohup '{exe}' >/dev/null 2>&1 & newpid=$!; \
+             sleep 0.5; \
+             if kill -0 \"$newpid\" 2>/dev/null; then \
+               rm -f \"$bak\"; \
+             else \
+               mv -f \"$bak\" '{exe}' 2>/dev/null || true; \
+               nohup '{exe}' >/dev/null 2>&1 & \
+             fi; \
+           else \
+             rm -f '{exe}.new' '{tmp}'; \
+             nohup '{exe}' >/dev/null 2>&1 & \
+           fi; \
+         else \
+           rm -f '{exe}.new' '{tmp}'; \
+           nohup '{exe}' >/dev/null 2>&1 & \
+         fi",
+        pid = pid,
+        tmp = tmp_s.replace('\'', "'\\''"),
+        exe = exe_s.replace('\'', "'\\''"),
+    )
+}
+
 /// 为当前进程 spawn 一个辅助进程：等本进程退出 → 用新 exe 覆盖 → 启动新 exe。
 pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
     let pid = std::process::id();
@@ -199,43 +278,7 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        // 先循环重试把旧 exe 改名为 .old（避开 Defender/句柄释放短暂锁），
-        // 移入新文件失败时自动还原 .old，并清理临时文件；若新 exe 启动失败同样尝试还原。
-        let ps = format!(
-            "$targetPid = {pid}; \
-             while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 400 }}; \
-             $bak = '{exe}.old'; \
-             Remove-Item -Force -LiteralPath $bak -ErrorAction SilentlyContinue; \
-             $moved = $false; \
-             for ($i = 0; $i -lt 15; $i++) {{ \
-               try {{ Move-Item -Force -LiteralPath '{exe}' -Destination $bak -ErrorAction Stop; $moved = $true; break }} \
-               catch {{ Start-Sleep -Milliseconds 300 }} \
-             }}; \
-             $replaced = $false; \
-             if ($moved) {{ \
-               try {{ \
-                 Copy-Item -Force -LiteralPath '{tmp}' -Destination '{exe}' -ErrorAction Stop; \
-                 $replaced = $true; \
-                 Remove-Item -Force -LiteralPath '{tmp}' -ErrorAction SilentlyContinue \
-               }} catch {{ \
-                 Remove-Item -Force -LiteralPath '{exe}' -ErrorAction SilentlyContinue; \
-                 if (Test-Path -LiteralPath $bak) {{ Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue }} \
-               }} \
-             }}; \
-             try {{ \
-               Start-Process -FilePath '{exe}' -ErrorAction Stop; \
-               if ($replaced) {{ Remove-Item -Force -LiteralPath $bak -ErrorAction SilentlyContinue }} \
-             }} catch {{ \
-               if ($replaced -and $moved -and (Test-Path -LiteralPath $bak)) {{ \
-                 Remove-Item -Force -LiteralPath '{exe}' -ErrorAction SilentlyContinue; \
-                 Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue; \
-                 Start-Process -FilePath '{exe}' -ErrorAction SilentlyContinue \
-               }} \
-             }}",
-            pid = pid,
-            tmp = tmp_s.replace('\'', "''"),
-            exe = exe_s.replace('\'', "''"),
-        );
+        let ps = build_windows_update_script(pid, &tmp_s, &exe_s);
         let _ = hidden(sys_tool("powershell"))
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .stdin(std::process::Stdio::null())
@@ -245,31 +288,7 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let sh = format!(
-            "while kill -0 {pid} 2>/dev/null; do sleep 0.3; done; \
-             bak='{exe}.old'; rm -f \"$bak\"; \
-             if cp -f '{tmp}' '{exe}.new' && chmod +x '{exe}.new'; then \
-               cp -f '{exe}' \"$bak\" 2>/dev/null || true; \
-               if mv -f '{exe}.new' '{exe}'; then \
-                 rm -f '{tmp}'; \
-                 if nohup '{exe}' >/dev/null 2>&1 & then \
-                   rm -f \"$bak\"; \
-                 else \
-                   mv -f \"$bak\" '{exe}' 2>/dev/null || true; \
-                   nohup '{exe}' >/dev/null 2>&1 & \
-                 fi; \
-               else \
-                 rm -f '{exe}.new'; \
-                 nohup '{exe}' >/dev/null 2>&1 & \
-               fi; \
-             else \
-               rm -f '{exe}.new'; \
-               nohup '{exe}' >/dev/null 2>&1 & \
-             fi",
-            pid = pid,
-            tmp = tmp_s.replace('\'', "'\\''"),
-            exe = exe_s.replace('\'', "'\\''"),
-        );
+        let sh = build_unix_update_script(pid, &tmp_s, &exe_s);
         let _ = hidden(sys_tool("sh"))
             .args(["-c", &sh])
             .stdin(std::process::Stdio::null())
@@ -342,6 +361,27 @@ mod tests {
         let bad = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
         assert!(verify_file_sha256(&p, bad).is_err());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn update_helper_scripts_have_bounded_wait_and_liveness_check() {
+        let sh = build_unix_update_script(42, "/tmp/new-bin", "/usr/local/bin/ai-launcher");
+        assert!(sh.contains("newpid=$!"), "Unix 更新脚本应记录新进程 PID: {sh}");
+        assert!(
+            sh.contains("if kill -0 \"$newpid\" 2>/dev/null; then"),
+            "Unix 更新脚本应验活而非使用 if cmd & then: {sh}"
+        );
+        assert!(sh.contains("[ $w -lt 200 ]"), "Unix 更新脚本应有等待上限: {sh}");
+
+        let ps = build_windows_update_script(42, r"C:\Temp\new.exe", r"C:\App\ai-launcher.exe");
+        assert!(
+            ps.contains("for ($w = 0; $w -lt 150; $w++)"),
+            "Windows 更新脚本应有等待上限: {ps}"
+        );
+        assert!(
+            ps.contains("} else { Remove-Item -Force -LiteralPath 'C:\\Temp\\new.exe'"),
+            "Windows 更新脚本在移动旧文件失败时也应清理临时文件: {ps}"
+        );
     }
 
     /// 真实下载 v1.2.3 的 Windows 资产（网络用例，默认跳过）。

@@ -456,6 +456,43 @@ fn has_proc(procs: &str, names: &[&str]) -> bool {
     })
 }
 
+/// 解析 `lsof -nP -iTCP -sTCP:LISTEN -F pcn` 输出，返回 `(port, pid, command)` 列表（纯函数，便于单测）。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn parse_lsof_pcn(text: &str) -> Vec<(String, u32, String)> {
+    let mut out = Vec::new();
+    let mut cur_pid: u32 = 0;
+    let mut cur_cmd = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix('p') {
+            cur_pid = rest.trim().parse::<u32>().unwrap_or(0);
+            cur_cmd.clear();
+        } else if let Some(rest) = line.strip_prefix('c') {
+            cur_cmd = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix('n') {
+            // 形如 `127.0.0.1:8092` / `*:8092` / `[::1]:8092`
+            let host_port = rest.split("->").next().unwrap_or(rest).trim();
+            if let Some(p) = host_port.rsplit(':').next() {
+                if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                    out.push((p.to_string(), cur_pid, cur_cmd.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn lsof_listening_entries() -> Vec<(String, u32, String)> {
+    let mut cmd = crate::proc::hidden("lsof");
+    cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]);
+    let (_, text) = crate::system::run_cmd_timeout(
+        cmd,
+        std::time::Duration::from_secs(5),
+        false,
+    );
+    parse_lsof_pcn(&text)
+}
+
 /// 端口上的 LISTENING 进程：(PID, 进程名)。
 #[allow(dead_code)]
 pub fn port_proc(port: &str) -> Option<(u32, String)> {
@@ -463,7 +500,8 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
     if want.is_empty() {
         return None;
     }
-    if cfg!(windows) {
+    #[cfg(target_os = "windows")]
+    {
         let mut cmd = crate::proc::hidden(sys_tool("netstat"));
         cmd.args(["-ano"]);
         let (ok, text) = crate::system::run_cmd_timeout(
@@ -504,7 +542,16 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
             .unwrap_or("")
             .to_string();
         Some((pid, name))
-    } else {
+    }
+    #[cfg(target_os = "macos")]
+    {
+        lsof_listening_entries()
+            .into_iter()
+            .find(|(p, pid, _)| p == want && *pid != 0)
+            .map(|(_, pid, name)| (pid, name))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
         let mut cmd = crate::proc::hidden("ss");
         cmd.args(["-ltnp"]);
         let (ok, text) = crate::system::run_cmd_timeout(
@@ -800,7 +847,19 @@ fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        for (p, pid, _) in lsof_listening_entries() {
+            map.entry(p)
+                .and_modify(|v| {
+                    if *v == 0 && pid != 0 {
+                        *v = pid;
+                    }
+                })
+                .or_insert(pid);
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let mut cmd = crate::proc::hidden("ss");
         cmd.args(["-ltnp"]);
@@ -906,7 +965,18 @@ pub fn port_owner(port: &str) -> String {
             return crate::tf!("（被 PID {} 占用）", pid);
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some((_, pid, name)) = lsof_listening_entries().into_iter().find(|(p, _, _)| p == want) {
+            if !name.is_empty() && pid != 0 {
+                return crate::tf!("（被 {} PID {} 占用）", name, pid);
+            }
+            if pid != 0 {
+                return crate::tf!("（被 PID {} 占用）", pid);
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let mut cmd = crate::proc::hidden("ss");
         cmd.args(["-ltnp"]);
@@ -949,38 +1019,48 @@ pub fn port_owner(port: &str) -> String {
     String::new()
 }
 
-/// 查出监听某个端口的进程 PID（Linux：ss -ltnp）。
+/// 查出监听某个端口的进程 PID（Linux：ss -ltnp；macOS：lsof）。
 #[cfg(not(target_os = "windows"))]
 pub(super) fn port_pid(port: &str) -> Option<String> {
     let want = port.trim();
     if want.is_empty() {
         return None;
     }
-    let mut cmd = crate::proc::hidden("ss");
-    cmd.args(["-ltnp"]);
-    let (_, out) = crate::system::run_cmd_timeout(
-        cmd,
-        std::time::Duration::from_secs(5),
-        false,
-    );
-    for line in out.lines() {
-        let mut it = line.split_whitespace();
-        if it.next() != Some("LISTEN") {
-            continue;
-        }
-        let _ = it.next();
-        let _ = it.next();
-        if it.next().and_then(|local| local.rsplit(':').next()) != Some(want) {
-            continue;
-        }
-        if let Some(i) = line.find("pid=") {
-            let pid: String = line[i + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !pid.is_empty() {
-                return Some(pid);
+    #[cfg(target_os = "macos")]
+    {
+        return lsof_listening_entries()
+            .into_iter()
+            .find(|(p, pid, _)| p == want && *pid != 0)
+            .map(|(_, pid, _)| pid.to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = crate::proc::hidden("ss");
+        cmd.args(["-ltnp"]);
+        let (_, out) = crate::system::run_cmd_timeout(
+            cmd,
+            std::time::Duration::from_secs(5),
+            false,
+        );
+        for line in out.lines() {
+            let mut it = line.split_whitespace();
+            if it.next() != Some("LISTEN") {
+                continue;
+            }
+            let _ = it.next();
+            let _ = it.next();
+            if it.next().and_then(|local| local.rsplit(':').next()) != Some(want) {
+                continue;
+            }
+            if let Some(i) = line.find("pid=") {
+                let pid: String = line[i + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !pid.is_empty() {
+                    return Some(pid);
+                }
             }
         }
+        None
     }
-    None
 }
 
 /// 结合端口监听 PID 与进程快照判断模型库直启条目是否在跑（纯逻辑，便于单测）。
