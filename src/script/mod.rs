@@ -190,6 +190,10 @@ pub struct ModelScript {
     pub running: bool,
     pub loading: bool,
     pub model_files: Vec<String>,
+    /// Strata 运行配置 JSON 路径（来自 `--config`，用于在同端口多脚本或外部启动时精准识别归属）。
+    pub strata_config: Option<String>,
+    /// Strata `--model` 参数（用于无 `--config` 时精准匹配正在运行的 Strata 实例）。
+    pub strata_model: Option<String>,
 }
 
 /// 左侧列表用的轻量视图：只含列表要显示的那几个字段。
@@ -467,7 +471,33 @@ pub fn scan_scripts() -> Vec<ModelScript> {
             stem.get(3..).unwrap_or(stem).trim().to_string()
         });
         let port = parse_port(&content).unwrap_or_else(|| default_port(kind).to_string());
-        let model_files = extract_model_files(&content);
+        let mut model_files = extract_model_files(&content);
+        if let Some(mp) = extract_model_path_in(&content, path.parent()) {
+            if let Some(fname) = Path::new(&mp).file_name().and_then(|n| n.to_str()) {
+                let low = fname.to_ascii_lowercase();
+                if (low.ends_with(".gguf")
+                    || low.ends_with(".strata")
+                    || low.ends_with(".safetensors")
+                    || low.ends_with(".bin"))
+                    && !model_files.iter().any(|x| x.eq_ignore_ascii_case(fname))
+                {
+                    model_files.insert(0, fname.to_string());
+                }
+            }
+        }
+        let strata_config = if kind == ScriptKind::Strata {
+            path.parent()
+                .and_then(|d| strata_run_config_path(&content, d))
+                .map(|p| p.display().to_string())
+        } else {
+            None
+        };
+        let strata_model = if kind == ScriptKind::Strata {
+            let m = strata_model_of(&content);
+            if m.is_empty() { None } else { Some(m) }
+        } else {
+            None
+        };
         let item = ModelScript {
             num,
             name: label,
@@ -477,6 +507,8 @@ pub fn scan_scripts() -> Vec<ModelScript> {
             running: false,
             loading: false,
             model_files,
+            strata_config,
+            strata_model,
         };
         if let Some((mtime, size)) = meta_sig {
             cache.insert(path, (mtime, size, item.clone()));

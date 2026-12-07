@@ -746,4 +746,10 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("导入备份失败：{}", "Import backup failed: {}"),
     ("关联 Strata 配置 (.json)", "Link Strata Config (.json)"),
     ("关联后可直接编辑自定义 mmproj、资源预留与投机参数", "Once linked, you can edit custom mmproj, VRAM reserve, and speculative settings directly"),
+    ("内存 {}", "Mem {}"),
+    ("复制全部", "Copy All"),
+    ("已复制全部日志", "Copied all logs"),
+    ("已还原配置备份（共 {} 个模型；原配置已快照为 {}）", "Config backup restored ({} models; previous config saved as {})"),
+    ("暂无可复制的日志内容", "No log content to copy"),
+    ("（当前筛选下没有匹配的日志行）", "(No log lines match the current filter)"),
 ];

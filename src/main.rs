@@ -224,6 +224,8 @@ struct App {
     launch_log: Vec<String>,
     /// 日志页是否切到「启动记录」（false = 运行日志）
     log_show_launch: bool,
+    /// 日志页级别筛选：0 = 全部 / 1 = WARN+ / 2 = ERROR
+    log_level_filter: u8,
     /// 用量页：后台线程拉取 /metrics 的缓存（端口 → 结果），绝不在 UI 线程同步阻塞
     usage_cache: UsageCache,
     usage_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -518,6 +520,7 @@ impl App {
             was_running: std::collections::HashSet::new(),
             launch_log,
             log_show_launch: false,
+            log_level_filter: 0,
             usage_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             usage_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             usage_view: None,

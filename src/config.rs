@@ -278,6 +278,64 @@ pub fn export_backup(
     atomic_write(path, format!("{}\n", text).as_bytes())
 }
 
+/// 在导入备份覆盖当前配置前，自动保存一份带时间戳的回滚快照到配置目录（最多保留最近 5 份）。
+pub fn snapshot_before_import_in(
+    dir: &std::path::Path,
+    cfg: &Config,
+    models: &crate::model_store::ModelStore,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut dst = dir.join(format!("backup-before-import.{}.json", ts));
+    if dst.exists() {
+        for n in 1u32..=99 {
+            let cand = dir.join(format!("backup-before-import.{}-{}.json", ts, n));
+            if !cand.exists() {
+                dst = cand;
+                break;
+            }
+        }
+    }
+    export_backup(&dst, cfg, models)?;
+    // 清理过旧的回滚快照，仅保留最新 5 份避免堆积
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut snaps: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_str()?;
+                if name.starts_with("backup-before-import.") && name.ends_with(".json") {
+                    let mtime = e.metadata().ok()?.modified().ok()?;
+                    Some((mtime, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        snaps.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old) in snaps.into_iter().skip(5) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Ok(dst)
+}
+
+/// 在默认配置目录下自动保存导入前快照。
+pub fn snapshot_before_import(
+    cfg: &Config,
+    models: &crate::model_store::ModelStore,
+) -> std::io::Result<PathBuf> {
+    let cfg_path = Config::config_path();
+    let dir = cfg_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    snapshot_before_import_in(dir, cfg, models)
+}
+
 /// 从备份 JSON 文件读取配置与模型库快照（兼容 UTF-8 BOM）。
 pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
     let raw = std::fs::read_to_string(path)?;
@@ -406,6 +464,11 @@ mod tests {
         assert_eq!(loaded.config.lang, "en");
         assert_eq!(loaded.models.models.len(), 1);
         assert_eq!(loaded.models.models[0].name, "qwen-bak");
+
+        let snap = snapshot_before_import_in(&td, &cfg, &store).unwrap();
+        assert!(snap.is_file());
+        let reloaded = import_backup(&snap).unwrap();
+        assert_eq!(reloaded.config.llama_path, "D:/llama");
 
         let bad = td.join("bad.json");
         std::fs::write(&bad, r#"{"hello":"world"}"#).unwrap();

@@ -257,19 +257,32 @@ pub(crate) fn macos_memory_mb() -> Option<(u64, u64)> {
     parse_macos_vm_stat(&vm, total_bytes)
 }
 
-/// 从 macOS `ioreg -r -d 1 -w 0 -c IOAccelerator` 输出中解析 GPU 利用率(%)与温度(°C)。
+/// 从 macOS `ioreg -r -d 1 -w 0 -c IOAccelerator` 输出中解析 GPU 利用率(%)、温度(°C) 与 Metal 占用字节数。
 /// 无需 root 权限，兼容 Apple Silicon (M1~M4) 与 Intel/AMD Mac。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_macos_gpu_stats(raw: &str) -> (Option<u64>, Option<u64>) {
+fn parse_macos_gpu_stats(raw: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
     let extract_num = |line: &str, key: &str| -> Option<u64> {
-        let pos = line.find(key)?;
-        let rest = line[pos + key.len()..].trim_start();
-        let rest = rest.strip_prefix('=')?.trim_start();
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse::<u64>().ok()
+        let mut search = line;
+        while let Some(pos) = search.find(key) {
+            let after = &search[pos + key.len()..];
+            let trimmed = after.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('=') {
+                let digits: String = rest
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(v) = digits.parse::<u64>() {
+                    return Some(v);
+                }
+            }
+            search = after;
+        }
+        None
     };
     let mut max_util: Option<u64> = None;
     let mut max_temp: Option<u64> = None;
+    let mut max_metal_bytes: Option<u64> = None;
     for line in raw.lines() {
         if !line.contains("PerformanceStatistics") {
             continue;
@@ -286,22 +299,34 @@ fn parse_macos_gpu_stats(raw: &str) -> (Option<u64>, Option<u64>) {
                 max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
             }
         }
+        if let Some(bytes) = extract_num(line, "\"In use system memory\"") {
+            if bytes > 0 {
+                max_metal_bytes = Some(max_metal_bytes.map_or(bytes, |prev| prev.max(bytes)));
+            }
+        }
     }
-    (max_util, max_temp)
+    (max_util, max_temp, max_metal_bytes)
 }
 
 #[cfg(target_os = "macos")]
 fn probe_macos_memory() -> SystemStatus {
-    let vram = match macos_memory_mb() {
-        Some((used, total)) => format!("{:.1} / {:.1} GB", used as f64 / 1024.0, total as f64 / 1024.0),
-        None => "-".to_string(),
-    };
     let ioreg_out = run_stdout_timeout(
         "ioreg",
         &["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"],
         std::time::Duration::from_secs(3),
     );
-    let (util_opt, temp_opt) = parse_macos_gpu_stats(&ioreg_out);
+    let (util_opt, temp_opt, metal_opt) = parse_macos_gpu_stats(&ioreg_out);
+    let vram = match (macos_memory_mb(), metal_opt) {
+        (Some((used, total)), Some(metal_bytes)) if metal_bytes >= 10 * 1024 * 1024 => format!(
+            "{:.1}/{:.1} GB (Metal {:.1}G)",
+            used as f64 / 1024.0,
+            total as f64 / 1024.0,
+            metal_bytes as f64 / 1_073_741_824.0,
+        ),
+        (Some((used, total)), _) => format!("{:.1} / {:.1} GB", used as f64 / 1024.0, total as f64 / 1024.0),
+        (None, Some(metal_bytes)) => format!("Metal {:.1} GB", metal_bytes as f64 / 1_073_741_824.0),
+        (None, None) => "-".to_string(),
+    };
     SystemStatus {
         vram,
         temp: temp_opt.map(|t| format!("{}°C", t)).unwrap_or_else(|| "-".to_string()),
@@ -2357,11 +2382,11 @@ mod tests {
         let ifc = "lo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863\n\tinet 192.168.1.68 netmask 0xffffff00\n\tinet 169.254.10.2 netmask 0xffff0000\n";
         assert_eq!(parse_ifconfig_ipv4(ifc), vec!["192.168.1.68".to_string()]);
 
-        // Apple Silicon M4 ioreg IOAccelerator 真实输出解析
-        let ioreg_m4 = r#"      "PerformanceStatistics" = {"Tiler Utilization %"=48,"Renderer Utilization %"=47,"Device Utilization %"=48,"In use system memory"=711294976}"#;
-        assert_eq!(parse_macos_gpu_stats(ioreg_m4), (Some(48), None));
+        // Apple Silicon M4 ioreg IOAccelerator 真实输出解析（含 Metal In use system memory）
+        let ioreg_m4 = r#"      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Tiler Utilization %"=48,"Renderer Utilization %"=47,"Device Utilization %"=48,"In use system memory"=711294976}"#;
+        assert_eq!(parse_macos_gpu_stats(ioreg_m4), (Some(48), None, Some(711294976)));
         let ioreg_dgpu = r#"      "PerformanceStatistics" = {"Renderer Utilization %"=62,"Temperature(C)"=58}"#;
-        assert_eq!(parse_macos_gpu_stats(ioreg_dgpu), (Some(62), Some(58)));
+        assert_eq!(parse_macos_gpu_stats(ioreg_dgpu), (Some(62), Some(58), None));
     }
 
     #[test]

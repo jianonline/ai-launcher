@@ -5,6 +5,52 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.10] - 2026-12-07
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复外部未导入脚本使用相同端口时误点亮列表第一条脚本的问题 (`src/script/process.rs`、`src/script/mod.rs`)**：
+  - 在 `ModelScript` 中缓存 `strata_config`（`--config` JSON 路径）与 `strata_model`（`--model` 目标），并补齐命令行 `-m`/`--model` 模型文件名提取到 `model_files`。
+  - `run_state()` 改用 `port_matches_script()` 按进程命令行精准校验脚本归属：Strata 优先比对 `--config` 指向的 JSON 配置文件（路径或文件名不一致即拒绝认领，哪怕存在过期端口覆盖也不串台），无 `--config` 时核对 `--model`/模型指纹或启动器归属；`llama.cpp` 校验监听进程命令行是否包含本脚本主模型文件。用未导入启动器的外部脚本在同端口启动 Strata 或 `llama-server` 时，不再误将同端口第一条脚本标为「运行中」。
+
+#### 新增与改进 (Added & Improved)
+- **macOS 顶栏与状态卡片区分「内存 / 统一内存」并显示 Metal 实际占用 (`src/system.rs`、`src/ui/panels.rs`)**：
+  - `parse_macos_gpu_stats()` 同步解析 `IOAccelerator` 的 `In use system memory`（Metal 实际占用字节），在 Apple Silicon 上展示为 `已用/总量 GB (Metal X.XG)`；顶栏与状态卡片在 macOS 上分别显示「内存」「统一内存」而非「显存」。
+- **导入脚本路径绝对化支持工作目录切换与相对引擎二进制 (`src/script/tune.rs`)**：
+  - 扩展 `absolutize_imported_script_paths()`，同步将外部脚本中的 `cd /d "%~dp0"`、`cd "$(dirname "$0")"`、`BIN=`/`SERVER=`/`LLAMA_DIR=` 及行首存在的相对引擎路径（如 `.\llama-server.exe`、`./llama-server`）转换为规范绝对路径。
+- **导入配置备份前自动留存回滚快照 (`src/config.rs`、`src/ui/panels.rs`)**：
+  - 新增 `snapshot_before_import()`，还原备份覆盖 `config.json` 与 `models.json` 前自动在配置目录生成 `backup-before-import.<ts>.json`（保留最近 5 份），误导入旧备份时可直接重新导入该快照一键回退。
+- **日志面板与 Strata 调参输出增强 (`src/ui/logs.rs`、`src/ui/panels.rs`、`src/ui/tune.rs`)**：
+  - 脚本日志页与模型库日志页新增「复制全部」按钮与 `全部` / `WARN+` / `ERROR` 级别快速筛选，方便快速定位 OOM 或参数报错；Strata 调参实时输出区同步新增「复制全部」按钮。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 6 条新增译文（共 751 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 测试 (Testing)
+- 新增 `test_port_matches_script_prevents_external_strata_false_positive`、`log_filter_tests::test_filter_log_lines_levels`，并扩展 `test_macos_parsers`、`test_backup_export_and_import_roundtrip` 与 `test_absolutize_imported_script_paths_and_convert_strata` 回归测试。
+
+### English
+
+#### Fixed
+- **Fixed external unimported scripts falsely lighting up the first script on the same port (`src/script/process.rs`, `src/script/mod.rs`)**:
+  - Cached `strata_config` (`--config` JSON path) and `strata_model` (`--model` target) on `ModelScript`, and populated `model_files` from inline `-m`/`--model` flags as well.
+  - Replaced broad kind-only port matching in `run_state()` with `port_matches_script()`, verifying `--config` JSON identity (or `--model`/model fingerprint/launcher ownership) for Strata and primary model filename for `llama.cpp` so an external unimported script running on the same port no longer marks the first imported script as running.
+
+#### Added & Improved
+- **macOS Unified Memory / Metal memory reporting (`src/system.rs`, `src/ui/panels.rs`)**:
+  - Extended `parse_macos_gpu_stats()` to extract `In use system memory` (Metal active allocation) from `IOAccelerator` and display `used/total GB (Metal X.XG)`; switched macOS top-bar and status card labels from "VRAM" to "Mem" / "Unified Memory".
+- **Extended imported script path absolutization (`src/script/tune.rs`)**:
+  - Updated `absolutize_imported_script_paths()` to also rewrite `cd /d "%~dp0"`, `cd "$(dirname "$0")"`, `BIN=`/`SERVER=`/`LLAMA_DIR=`, and leading relative engine binaries (e.g. `.\llama-server.exe`, `./llama-server`) when present in the source folder.
+- **Automatic pre-import rollback snapshot (`src/config.rs`, `src/ui/panels.rs`)**:
+  - Added `snapshot_before_import()` to save `backup-before-import.<ts>.json` (pruned to the latest 5) before restoring a config backup so users can roll back in one click.
+- **Log panel & Strata tune output enhancements (`src/ui/logs.rs`, `src/ui/panels.rs`, `src/ui/tune.rs`)**:
+  - Added "Copy All" and `All` / `WARN+` / `ERROR` quick filters to both Script and Model Log tabs, plus "Copy All" for Strata auto-tune output.
+- **5-language i18n parity**: Added all 6 new strings across `en`, `zh_tw`, `ja`, and `ko` (751 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Testing
+- Added `test_port_matches_script_prevents_external_strata_false_positive` and `log_filter_tests::test_filter_log_lines_levels`, and expanded `test_macos_parsers`, `test_backup_export_and_import_roundtrip`, and `test_absolutize_imported_script_paths_and_convert_strata`.
+
+---
+
 ## [v1.3.9] - 2026-12-07
 
 ### 简体中文

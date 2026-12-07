@@ -681,24 +681,7 @@ fn cmd_port(cmd: &str) -> Option<String> {
     None
 }
 
-pub fn port_owned_by_kind(port: &str, kind: ScriptKind, procs: &str) -> bool {
-    // 直接查后台缓存的端口→PID 映射与进程快照，绝不在 UI 主线程同步 spawn netstat/tasklist。
-    let Some(pid) = listening_port_pids().get(port.trim()).copied() else {
-        return false;
-    };
-    if pid == 0 {
-        return false;
-    }
-    let Some(line) = procs.lines().find(|l| {
-        l.split('|')
-            .next()
-            .and_then(|p| p.trim().parse::<u32>().ok())
-            == Some(pid)
-    }) else {
-        // 进程快照还没刷到这个新 PID 时先保守放行，等下一轮后台刷新核对
-        return true;
-    };
-    let (name, cmd) = split_proc_line(line);
+fn proc_matches_kind(name: &str, cmd: &str, kind: ScriptKind) -> bool {
     let low = name.to_lowercase();
     match kind {
         ScriptKind::Llama => low.starts_with("llama-server"),
@@ -719,27 +702,182 @@ pub fn port_owned_by_kind(port: &str, kind: ScriptKind, procs: &str) -> bool {
     }
 }
 
+/// 从运行中进程的命令行提取 `--config <path>` / `--config=<path>`（供 Strata 精准归属判定）。
+fn extract_cli_config_arg(cmd: &str) -> Option<String> {
+    let toks = tune::split_cmd_tokens(cmd);
+    for (i, tok) in toks.iter().enumerate() {
+        if let Some(v) = tok.strip_prefix("--config=") {
+            let clean = v.trim().trim_matches('"').trim_matches('\'');
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        } else if tok == "--config" {
+            if let Some(v) = toks.get(i + 1) {
+                let clean = v.trim().trim_matches('"').trim_matches('\'');
+                if !clean.is_empty() && !clean.starts_with('-') {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 规范化配置路径（统一斜杠、去 `\\?\` 与多余引号），比较两个 `--config` 指向是否为同一配置文件。
+fn paths_match_config(script_cfg: &str, running_cfg: &str) -> bool {
+    let norm = |p: &str| -> String {
+        let s = p
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .strip_prefix(r"\\?\")
+            .unwrap_or(p.trim().trim_matches('"').trim_matches('\''))
+            .replace('\\', "/");
+        s.to_ascii_lowercase()
+    };
+    let a = norm(script_cfg);
+    let b = norm(running_cfg);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    // 其中一方为相对路径时，比较文件名（如 `strata-iq3_xxs.json`）
+    let a_has_dir = a.contains('/');
+    let b_has_dir = b.contains('/');
+    if !a_has_dir || !b_has_dir {
+        let af = a.rsplit('/').next().unwrap_or("");
+        let bf = b.rsplit('/').next().unwrap_or("");
+        return !af.is_empty() && af == bf;
+    }
+    false
+}
+
+/// 进程快照中是否存在任意 Strata 进程行包含指定关键词（不区分大小写）。
+fn strata_procs_mention(procs: &str, needle: &str) -> bool {
+    let n = needle.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    procs.lines().any(|l| {
+        let (name, cmd) = split_proc_line(l);
+        proc_matches_kind(name, cmd, ScriptKind::Strata) && cmd.to_ascii_lowercase().contains(&n)
+    })
+}
+
+/// 校验监听在端口上的进程是否真正属于当前脚本（纯函数，便于单测）。
+/// 解决「用未导入启动器的外部脚本启动同端口 Strata/llama，导致列表第一条同端口脚本误亮绿灯」的问题。
+pub(super) fn port_matches_script(
+    s: &ModelScript,
+    pid: u32,
+    procs: &str,
+    owned_by_launcher: bool,
+) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Some(line) = procs.lines().find(|l| {
+        l.split('|')
+            .next()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            == Some(pid)
+    }) else {
+        // 进程快照尚未刷新到新 PID 时，仅对本启动器拉起的条目放行，避免误点亮外部进程
+        return owned_by_launcher;
+    };
+    let (name, cmd) = split_proc_line(line);
+    if !proc_matches_kind(name, cmd, s.kind) {
+        return false;
+    }
+    let cmd_low = cmd.to_ascii_lowercase();
+
+    match s.kind {
+        ScriptKind::Strata => {
+            let running_cfg = extract_cli_config_arg(cmd);
+            if let Some(ref my_cfg) = s.strata_config {
+                if let Some(ref rc) = running_cfg {
+                    // 两边都有 --config 时必须指向同一配置文件，哪怕有过期端口覆盖也不能串台
+                    return paths_match_config(my_cfg, rc);
+                }
+                if owned_by_launcher {
+                    return true;
+                }
+                if s.model_files
+                    .iter()
+                    .any(|f| strata_procs_mention(procs, f))
+                {
+                    return true;
+                }
+                if let Some(ref m) = s.strata_model {
+                    if strata_procs_mention(procs, m) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if let Some(ref my_model) = s.strata_model {
+                let stem = std::path::Path::new(my_model)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(my_model);
+                if let Some(ref rc) = running_cfg {
+                    if rc.to_ascii_lowercase().contains(&stem.to_ascii_lowercase())
+                        || strata_procs_mention(procs, stem)
+                        || s.model_files.iter().any(|f| strata_procs_mention(procs, f))
+                    {
+                        return true;
+                    }
+                    return owned_by_launcher;
+                }
+                if strata_procs_mention(procs, stem)
+                    || s.model_files.iter().any(|f| strata_procs_mention(procs, f))
+                {
+                    return true;
+                }
+                return owned_by_launcher;
+            }
+            if !s.model_files.is_empty() {
+                if s.model_files
+                    .iter()
+                    .any(|f| strata_procs_mention(procs, f))
+                {
+                    return true;
+                }
+                return owned_by_launcher;
+            }
+            // 无任何配置或模型指纹的裸 Strata 脚本：仅当由本启动器拉起时才认领该端口
+            owned_by_launcher
+        }
+        ScriptKind::Llama => {
+            if let Some(main_model) = s.model_files.first() {
+                if !cmd_low.is_empty() {
+                    return cmd_low.contains(&main_model.to_ascii_lowercase());
+                }
+            }
+            owned_by_launcher
+        }
+        ScriptKind::Diffusers => {
+            if let Some(main_model) = s.model_files.first() {
+                if !cmd_low.is_empty() {
+                    return cmd_low.contains(&main_model.to_ascii_lowercase());
+                }
+            }
+            true
+        }
+        ScriptKind::Sd => true,
+    }
+}
+
 pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::HashSet<String>) -> (bool, bool) {
-    // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
-    // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
-    // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
-    //
-    // 「现在真在监听的端口」不一定等于脚本里写的端口：启动时会把脚本临时改到
-    // 局域网共享端口（如脚本 @port 8292、实际跑 8091），覆盖记录才是事实。
-    // 只看 s.port 会把正在跑的判成「已停止」，进而误报、还会让下次启动去截断
-    // 那个端口上旧进程正占着的日志。
+    // 端口在监听 + 属主确是本类引擎且配置/模型指纹匹配 = 运行中。
+    // 只看端口或只看进程名，会在外部未导入脚本使用相同端口时误点亮同端口第一条脚本。
     let key = script_key(s);
     let override_port = port_override_for(&key);
     let actual = override_port.clone().unwrap_or_else(|| s.port.clone());
-    if port_listening(&actual) {
-        // 端口在监听 + 属主确是本类引擎 = 运行中。只看端口会被别人的 python
-        // 之类的服务骗过去（明明不是我们起的却显示「运行中」），也会盖掉冲突提醒；
-        // 只看引擎指纹又会因为 ComfyUI 跑的是 python.exe 而漏判。
-        //
-        // 不再额外要求「本条目的 cmd 还活着」：strata 的 launch 是「发命令→cmd 退出、
-        // python 服务继续跑」，只看 cmd 会把它永远判成已停止。同端口多脚本的歧义
-        // 由 refresh 的「同端口只留一个运行中」兜底。
-        return (port_owned_by_kind(&actual, s.kind, procs), false);
+    let owned_by_launcher = launching.contains(&key) || launch_pid_alive(&key);
+    if let Some(&pid) = listening_port_pids().get(actual.trim()) {
+        return (port_matches_script(s, pid, procs, owned_by_launcher), false);
     }
     // 端口还没监听：再看引擎进程在不在，在就是加载中。
     // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里

@@ -1789,11 +1789,12 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
         }
     }
 
-    // 2. 变量赋值行：set "MODEL=..." / MODEL=... / set "MMPROJ=..." / MMPROJ=...
+    // 2. 变量赋值行、工作目录切换（cd /d "%~dp0"、cd "$(dirname "$0")"）与行首相对可执行文件路径
     let crlf = out.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = out.ends_with('\n');
-    let mut changed_var = false;
+    let abs_src_dir = canonical_str(src_dir);
+    let mut changed_lines = false;
     let mut new_lines: Vec<String> = Vec::new();
     for raw_line in out.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -1801,38 +1802,92 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
         if !is_script_comment(line) {
             let trimmed = line.trim();
             let low = trimmed.to_ascii_lowercase();
-            for key in ["MODEL", "MMPROJ"] {
-                let key_eq = format!("{}=", key);
-                if low.starts_with("set ") || low.starts_with("set\t") {
-                    let rest = trimmed[3..].trim();
-                    let quoted = rest.starts_with('"') && rest.ends_with('"');
-                    let inner = rest.trim_matches('"');
-                    if let Some(val) = inner.strip_prefix(&key_eq) {
+            // 2a. 工作目录切换：cd /d "%~dp0" / cd "%~dp0" / cd "$(dirname "$0")"
+            if low == "cd /d \"%~dp0\"" || low == "cd /d %~dp0" || low == "cd /d \"%~dp0\\\"" {
+                replaced_line = Some(format!("cd /d \"{}\"", abs_src_dir));
+            } else if low == "cd \"%~dp0\"" || low == "cd %~dp0" || low == "cd \"%~dp0\\\"" {
+                replaced_line = Some(format!("cd \"{}\"", abs_src_dir));
+            } else if low == "cd \"$(dirname \"$0\")\""
+                || low == "cd \"$(dirname -- \"$0\")\""
+                || low == "cd $(dirname \"$0\")"
+            {
+                replaced_line = Some(format!("cd \"{}\"", abs_src_dir));
+            }
+            // 2b. 变量赋值行：MODEL / MMPROJ / BIN / SERVER / LLAMA_DIR
+            if replaced_line.is_none() {
+                for key in ["MODEL", "MMPROJ", "BIN", "SERVER", "LLAMA_DIR"] {
+                    let key_eq = format!("{}=", key);
+                    if low.starts_with("set ") || low.starts_with("set\t") {
+                        let rest = trimmed[3..].trim();
+                        let quoted = rest.starts_with('"') && rest.ends_with('"');
+                        let inner = rest.trim_matches('"');
+                        if let Some(val) = inner.strip_prefix(&key_eq) {
+                            if let Some(abs) = resolve_if_relative(val, true) {
+                                replaced_line = Some(if quoted || abs.contains(char::is_whitespace) {
+                                    format!("set \"{}={}\"", key, abs)
+                                } else {
+                                    format!("set {}={}", key, abs)
+                                });
+                                break;
+                            }
+                        }
+                    } else if let Some(val) = trimmed.strip_prefix(&key_eq) {
                         if let Some(abs) = resolve_if_relative(val, true) {
-                            replaced_line = Some(if quoted || abs.contains(char::is_whitespace) {
-                                format!("set \"{}={}\"", key, abs)
-                            } else {
-                                format!("set {}={}", key, abs)
-                            });
+                            replaced_line = Some(format!("{}=\"{}\"", key, abs));
                             break;
                         }
                     }
-                } else if let Some(val) = trimmed.strip_prefix(&key_eq) {
-                    if let Some(abs) = resolve_if_relative(val, true) {
-                        replaced_line = Some(format!("{}=\"{}\"", key, abs));
-                        break;
+                }
+            }
+            // 2c. 行首相对可执行文件路径（如 .\llama-server.exe / ./llama-server / "%~dp0strata.exe"）
+            if replaced_line.is_none() && !is_var_assign_line(line) {
+                let lead_ws_len = line.len() - line.trim_start().len();
+                let lead_ws = &line[..lead_ws_len];
+                let rest = &line[lead_ws_len..];
+                let (first_span, first_unquoted) = if let Some(r) = rest.strip_prefix('"') {
+                    if let Some(end) = r.find('"') {
+                        (&rest[..end + 2], &r[..end])
+                    } else {
+                        (rest, r)
+                    }
+                } else {
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    (&rest[..end], &rest[..end])
+                };
+                let looks_rel_exe = first_unquoted.starts_with("./")
+                    || first_unquoted.starts_with(".\\")
+                    || first_unquoted.starts_with("../")
+                    || first_unquoted.starts_with("..\\")
+                    || first_unquoted.to_ascii_lowercase().contains("%~dp0")
+                    || first_unquoted.contains('/')
+                    || first_unquoted.contains('\\');
+                if looks_rel_exe {
+                    if let Some(abs) = resolve_if_relative(first_unquoted, true) {
+                        if Path::new(&abs).is_file() {
+                            let formatted = if abs.contains(char::is_whitespace) || first_span.starts_with('"') {
+                                format!("\"{}\"", abs)
+                            } else {
+                                abs
+                            };
+                            replaced_line = Some(format!(
+                                "{}{}{}",
+                                lead_ws,
+                                formatted,
+                                &rest[first_span.len()..]
+                            ));
+                        }
                     }
                 }
             }
         }
         if let Some(rl) = replaced_line {
             new_lines.push(rl);
-            changed_var = true;
+            changed_lines = true;
         } else {
             new_lines.push(line.to_string());
         }
     }
-    if changed_var {
+    if changed_lines {
         out = new_lines.join(nl);
         if trailing_nl {
             out.push_str(nl);

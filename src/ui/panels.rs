@@ -357,6 +357,9 @@ impl eframe::App for App {
                 BgUiResult::PickedBackupImport(Some(src)) => {
                     match config::import_backup(&src) {
                         Ok(bak) => {
+                            let snap_name = config::snapshot_before_import(&self.config, &self.model_store)
+                                .ok()
+                                .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
                             self.config = bak.config;
                             self.model_store = bak.models;
                             engine::set_proxy(&self.config.proxy);
@@ -396,10 +399,18 @@ impl eframe::App for App {
                             self.sync_path_env_files();
                             self.refresh();
                             if ok1 && ok2 {
-                                self.set_msg(
-                                    crate::tf!("已还原配置备份（共 {} 个模型）", self.model_store.models.len()),
-                                    false,
-                                );
+                                let msg = match snap_name {
+                                    Some(sn) => crate::tf!(
+                                        "已还原配置备份（共 {} 个模型；原配置已快照为 {}）",
+                                        self.model_store.models.len(),
+                                        sn
+                                    ),
+                                    None => crate::tf!(
+                                        "已还原配置备份（共 {} 个模型）",
+                                        self.model_store.models.len()
+                                    ),
+                                };
+                                self.set_msg(msg, false);
                             }
                         }
                         Err(e) => self.set_msg(crate::tf!("导入备份失败：{}", e), true),
@@ -674,7 +685,12 @@ impl eframe::App for App {
                     ui.add_space(7.0);
                     ui.label(egui::RichText::new(i18n::t("模型启动器")).size(17.0).strong());
                     ui.add_space(12.0);
-                    theme::chip(ui, &crate::tf!("显存 {}", self.status.vram), th.text_weak);
+                    let mem_chip = if cfg!(target_os = "macos") {
+                        crate::tf!("内存 {}", self.status.vram)
+                    } else {
+                        crate::tf!("显存 {}", self.status.vram)
+                    };
+                    theme::chip(ui, &mem_chip, th.text_weak);
                     theme::chip(ui, &self.status.temp, th.text_weak);
                     theme::chip(ui, &format!("GPU {}", self.status.util), th.text_weak);
                     if let Some((_, ver)) = self.update_ready.clone() {
@@ -1673,7 +1689,12 @@ impl eframe::App for App {
                     };
                     status_card(ui, i18n::t("状态"), state, sc);
                     status_card(ui, i18n::t("端口"), &format!(":{}", s.port), egui::Color32::WHITE);
-                    status_card(ui, i18n::t("显存"), &self.status.vram, egui::Color32::WHITE);
+                    let mem_label = if cfg!(target_os = "macos") {
+                        i18n::t("统一内存")
+                    } else {
+                        i18n::t("显存")
+                    };
+                    status_card(ui, mem_label, &self.status.vram, egui::Color32::WHITE);
                     status_card(ui, i18n::t("温度"), &self.status.temp, egui::Color32::WHITE);
                     status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
                 });
@@ -2209,7 +2230,12 @@ impl eframe::App for App {
                     };
                     status_card(ui, i18n::t("状态"), state, sc);
                     status_card(ui, i18n::t("端口"), &format!(":{}", mport), egui::Color32::WHITE);
-                    status_card(ui, i18n::t("显存"), &self.status.vram, egui::Color32::WHITE);
+                    let mem_label = if cfg!(target_os = "macos") {
+                        i18n::t("统一内存")
+                    } else {
+                        i18n::t("显存")
+                    };
+                    status_card(ui, mem_label, &self.status.vram, egui::Color32::WHITE);
                     status_card(ui, i18n::t("温度"), &self.status.temp, egui::Color32::WHITE);
                     status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
                 });
@@ -2354,13 +2380,34 @@ impl eframe::App for App {
                     self.model_tune_tab(ui, &m);
                 } else if self.tab == Tab::Log {
                     ui.separator();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(&mut self.log_show_launch, false, i18n::t("运行日志"));
                         ui.selectable_value(&mut self.log_show_launch, true, i18n::t("操作记录"));
                         ui.separator();
+                        if !self.log_show_launch {
+                            for (lvl, label) in [(0u8, i18n::t("全部")), (1u8, "WARN+"), (2u8, "ERROR")] {
+                                if theme::pill(ui, label, self.log_level_filter == lvl).clicked() {
+                                    self.log_level_filter = lvl;
+                                }
+                            }
+                            ui.separator();
+                        }
                         if ui.button(i18n::t("刷新日志")).clicked() {
                             self.log_cache = script::read_model_log_tail(&m, 200);
                             self.log_gen = self.log_gen.wrapping_add(1);
+                        }
+                        if ui.button(i18n::t("复制全部")).clicked() {
+                            let text = if self.log_show_launch {
+                                self.launch_log.join("\n")
+                            } else {
+                                super::logs::filter_log_lines(&self.log_cache, self.log_level_filter)
+                            };
+                            if text.trim().is_empty() {
+                                self.set_msg(i18n::t("暂无可复制的日志内容"), false);
+                            } else {
+                                ui.ctx().copy_text(text);
+                                self.set_msg(i18n::t("已复制全部日志"), false);
+                            }
                         }
                         if ui.button(i18n::t("清空日志")).clicked() {
                             if script::clear_model_log(&m) {
@@ -2390,10 +2437,13 @@ impl eframe::App for App {
                                 }
                             }
                         } else {
+                            let filtered = super::logs::filter_log_lines(&self.log_cache, self.log_level_filter);
                             let text: &str = if self.log_cache.is_empty() {
                                 i18n::t("（暂无日志，启动模型后写入）")
+                            } else if filtered.is_empty() {
+                                i18n::t("（当前筛选下没有匹配的日志行）")
                             } else {
-                                self.log_cache.as_str()
+                                filtered.as_str()
                             };
                             ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)));
                         }

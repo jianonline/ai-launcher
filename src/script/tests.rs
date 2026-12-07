@@ -235,6 +235,8 @@ strata:drafts_accepted_total 150
             running: false,
             loading: false,
             model_files: Vec::new(),
+            strata_config: None,
+            strata_model: None,
         };
         let issues = check_script_paths(std::slice::from_ref(&s), "D:\\llama\\llama-NEW-2", "", "", "");
         assert_eq!(issues.len(), 1, "{:?}", issues);
@@ -758,6 +760,8 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
             running: false,
             loading: false,
             model_files: Vec::new(),
+            strata_config: None,
+            strata_model: None,
         };
         let main_log = s.log_path();
         if let Some(parent) = main_log.parent() {
@@ -884,6 +888,8 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
             running: false,
             loading: false,
             model_files: Vec::new(),
+            strata_config: None,
+            strata_model: None,
         };
         let issue = PathIssue {
             file: "01-test.bat".to_string(),
@@ -1506,6 +1512,8 @@ fn test_non_utf8_script_readable_but_not_rewritable() {
         running: false,
         loading: false,
         model_files: Vec::new(),
+        strata_config: None,
+        strata_model: None,
     };
     assert!(!s.read_content().is_empty(), "有损读不能丢正文");
     assert!(s.read_content().contains("server.py"));
@@ -1544,6 +1552,8 @@ fn test_non_utf8_script_port_override_copy() {
         running: false,
         loading: false,
         model_files: Vec::new(),
+        strata_config: None,
+        strata_model: None,
     };
 
     let copy_path = super::launch::make_port_override_script_in(&td.join(".lan"), &s, "9090", "--api-key secret", true)
@@ -2068,6 +2078,8 @@ fn test_absolutize_imported_script_paths_and_convert_strata() {
         running: false,
         loading: false,
         model_files: Vec::new(),
+        strata_config: None,
+        strata_model: None,
     };
     let linked = convert_script_to_strata_config(&sc, &cfg, "").expect("原地关联应成功");
     assert!(linked.ends_with("strata-iq3.json"));
@@ -2078,6 +2090,91 @@ fn test_absolutize_imported_script_paths_and_convert_strata() {
     assert!(new_body.contains("--config"));
     assert!(strata_run_config_path(&new_body, &td).is_some());
 
+    // 3. cd /d "%~dp0"、cd "$(dirname "$0")" 与行首相对二进制路径自动绝对化
+    let bin_exe = td.join("llama-server.exe");
+    std::fs::write(&bin_exe, b"MZ").unwrap();
+    let cd_bat = "@echo off\r\ncd /d \"%~dp0\"\r\n.\\llama-server.exe -m model.gguf --port 8092\r\n";
+    let abs_cd = absolutize_imported_script_paths(cd_bat, &td);
+    assert!(!abs_cd.contains("%~dp0"), "cd /d %~dp0 应展开：{abs_cd}");
+    assert!(!abs_cd.contains(".\\llama-server.exe"), "相对二进制应绝对化：{abs_cd}");
+    assert!(abs_cd.contains("llama-server.exe"));
+    let cd_sh = "#!/bin/bash\ncd \"$(dirname \"$0\")\"\n./llama-server.exe -m model.gguf\n";
+    let abs_sh = absolutize_imported_script_paths(cd_sh, &td);
+    assert!(!abs_sh.contains("dirname"), "dirname $0 应展开：{abs_sh}");
+    assert!(!abs_sh.contains("./llama-server.exe"), "相对二进制应绝对化：{abs_sh}");
+
     let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_port_matches_script_prevents_external_strata_false_positive() {
+    let mk_strata = |num: &str, cfg: Option<&str>, model: Option<&str>| ModelScript {
+        num: num.into(),
+        name: format!("strata-{num}"),
+        kind: ScriptKind::Strata,
+        port: "8080".into(),
+        path: PathBuf::from(format!("/scripts/strata/{num}-test.bat")),
+        running: false,
+        loading: false,
+        model_files: Vec::new(),
+        strata_config: cfg.map(str::to_string),
+        strata_model: model.map(str::to_string),
+    };
+
+    let s1 = mk_strata("01", Some(r"D:\Strata\strata-qwen.json"), None);
+    let s2 = mk_strata("02", Some(r"D:\Strata\strata-inkling.json"), None);
+    let s3 = mk_strata("03", None, Some("qwen3.5-35b"));
+    let s4 = mk_strata("04", None, None);
+
+    // 场景 1：外部未导入脚本使用 strata-external.json 在同端口 8080 启动
+    let ext_procs = "500|python.exe|\"C:\\py\\python.exe\" \"serve\\server.py\" --engine strata --config \"E:\\Other\\strata-external.json\" --port 8080\n";
+    assert!(!super::process::port_matches_script(&s1, 500, ext_procs, false));
+    assert!(!super::process::port_matches_script(&s2, 500, ext_procs, false));
+    assert!(!super::process::port_matches_script(&s3, 500, ext_procs, false));
+    assert!(!super::process::port_matches_script(&s4, 500, ext_procs, false));
+    // 即便 s1 曾残留过旧的 owned 标记，--config 明确不同也不能串台
+    assert!(!super::process::port_matches_script(&s1, 500, ext_procs, true));
+
+    // 场景 2：真正运行 s2 的 strata-inkling.json -> 只命中 s2，不误点亮 s1/s3/s4
+    let s2_procs = "501|python.exe|\"C:\\py\\python.exe\" \"serve\\server.py\" --engine strata --config \"D:\\Strata\\strata-inkling.json\" --port 8080\n";
+    assert!(!super::process::port_matches_script(&s1, 501, s2_procs, false));
+    assert!(super::process::port_matches_script(&s2, 501, s2_procs, false));
+    assert!(!super::process::port_matches_script(&s3, 501, s2_procs, false));
+    assert!(!super::process::port_matches_script(&s4, 501, s2_procs, false));
+
+    // 场景 3：无 --config 的 s3（--model qwen3.5-35b），进程树中有对应模型 -> 命中 s3
+    let s3_procs = concat!(
+        "600|python.exe|python.exe -m serve.server --engine strata --port 8080\n",
+        "601|strata.exe|strata.exe --native E:\\models\\qwen3.5-35b.gguf\n",
+    );
+    assert!(!super::process::port_matches_script(&s1, 600, s3_procs, false));
+    assert!(super::process::port_matches_script(&s3, 600, s3_procs, false));
+    assert!(!super::process::port_matches_script(&s4, 600, s3_procs, false));
+
+    // 场景 4：Llama 外部脚本跑了另一个 gguf 在同端口 8092 -> 不误点亮已导入脚本
+    let llama_s = ModelScript {
+        num: "01".into(),
+        name: "qwen".into(),
+        kind: ScriptKind::Llama,
+        port: "8092".into(),
+        path: PathBuf::from("/scripts/llama/01-qwen.bat"),
+        running: false,
+        loading: false,
+        model_files: vec!["qwen-32b.gguf".into()],
+        strata_config: None,
+        strata_model: None,
+    };
+    assert!(!super::process::port_matches_script(
+        &llama_s,
+        700,
+        "700|llama-server.exe|llama-server.exe -m D:\\other-model.gguf --port 8092\n",
+        false
+    ));
+    assert!(super::process::port_matches_script(
+        &llama_s,
+        701,
+        "701|llama-server.exe|llama-server.exe -m D:\\qwen-32b.gguf --port 8092\n",
+        false
+    ));
 }
 

@@ -2345,7 +2345,13 @@ impl App {
             .filter(|(k, _, _)| k == &skey);
         if !out_text.trim().is_empty() || done.is_some() {
             ui.add_space(8.0);
-            theme::section(ui, i18n::t("调参输出"));
+            ui.horizontal(|ui| {
+                theme::section(ui, i18n::t("调参输出"));
+                if !out_text.trim().is_empty() && ui.small_button(i18n::t("复制全部")).clicked() {
+                    ui.ctx().copy_text(out_text.clone());
+                    self.set_msg(i18n::t("已复制全部日志"), false);
+                }
+            });
             if let Some((_, ok, d)) = done {
                 ui.colored_label(
                     if ok {
