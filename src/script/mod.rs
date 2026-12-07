@@ -1228,11 +1228,6 @@ pub fn extract_model_path_in(content: &str, script_dir: Option<&Path>) -> Option
     None
 }
 
-/// 从脚本内容提取模型文件的完整路径（兼容无目录上下文调用）。
-pub fn extract_model_path(content: &str) -> Option<String> {
-    extract_model_path_in(content, None)
-}
-
 /// 自动识别根目录：从给定根目录找含目标可执行文件的目录。
 /// 规则：先看根目录本身，再看 bin/ 子目录，再递归查找（最多 2 层）。
 /// 返回找到的目录（含可执行文件），找不到返回原根目录。
