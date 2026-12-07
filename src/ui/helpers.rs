@@ -517,14 +517,14 @@ pub(crate) fn invalidate_file_exists_cache(path: &str) {
     }
 }
 
+type ModelFileStatusMap = std::collections::HashMap<String, (std::time::Instant, bool, u64)>;
+
 /// 异步后台缓存模型文件的存在性与字节大小（10 秒 TTL），避免侧边栏/模型库在 NAS 或机械盘上每帧同步 stat。
 /// 首次尚未探测完时返回 `None`（UI 视作正常不误报红标），探测完成后返回 `Some((exists, file_size))`。
-fn model_file_status_cell(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool, u64)>> {
+fn model_file_status_cell() -> &'static std::sync::Mutex<ModelFileStatusMap> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, bool, u64)>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<ModelFileStatusMap>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

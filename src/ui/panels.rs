@@ -1188,7 +1188,7 @@ impl eframe::App for App {
                                 }
                             })
                             .collect();
-                        models.sort_by(|a, b| b.0.pinned.cmp(&a.0.pinned));
+                        models.sort_by_key(|a| std::cmp::Reverse(a.0.pinned));
                         if !models.is_empty() {
                             shown_any = true;
                             ui.add_space(6.0);
