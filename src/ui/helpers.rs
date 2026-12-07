@@ -592,6 +592,59 @@ pub(crate) fn invalidate_model_file_status_cache(path: &str) {
     invalidate_file_exists_cache(key);
 }
 
+type GgufMetaCacheMap = std::collections::HashMap<String, (std::time::Instant, Option<script::GgufMeta>)>;
+
+/// 异步后台缓存 GGUF 头部元数据（30 秒 TTL），避免详情页每帧同步解析文件头。
+pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script::GgufMeta> {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = path.trim();
+    if key.is_empty() || script::is_strata_file(key) {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<GgufMetaCacheMap>> = OnceLock::new();
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let mut cached: Option<script::GgufMeta> = None;
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((at, meta)) = g.get(key) {
+            cached = meta.clone();
+            if now.duration_since(*at) < Duration::from_secs(30) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(key.to_string()))
+            .unwrap_or(false);
+        if start {
+            let p_owned = key.to_string();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let meta = script::read_gguf_meta(&p_owned);
+                let ts = Instant::now();
+                if let Ok(mut g) = cell.lock() {
+                    if g.len() > 256 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(120));
+                    }
+                    g.insert(p_owned.clone(), (ts, meta));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&p_owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
+}
+
 /// 格式化文件大小：如 `4.7 GB`、`640 MB`、`12 KB`。
 pub(crate) fn fmt_bytes(bytes: u64) -> String {
     if bytes == 0 {

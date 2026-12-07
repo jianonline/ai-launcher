@@ -132,6 +132,9 @@ pub struct Config {
     /// 常用模型根目录列表（支持模型库一键同步新增模型）
     #[serde(deserialize_with = "de_string_vec")]
     pub model_dirs: Vec<String>,
+    /// 启动时自动在后台增量同步常用模型目录中的新增模型
+    #[serde(deserialize_with = "de_bool_false")]
+    pub auto_sync_model_dirs: bool,
 }
 
 impl Default for Config {
@@ -157,6 +160,7 @@ impl Default for Config {
             auto_check_update: true,
             auto_update: true,
             model_dirs: Vec::new(),
+            auto_sync_model_dirs: false,
         }
     }
 }
@@ -373,8 +377,8 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
 mod tests {
     use super::*;
 
-    /// Config 全部 19 个 JSON key（旧 18 项 + model_dirs）。
-    const SAVE_KEYS: [&str; 19] = [
+    /// Config 全部 20 个 JSON key（旧 19 项 + auto_sync_model_dirs）。
+    const SAVE_KEYS: [&str; 20] = [
         "llama_path",
         "sd_path",
         "comfy_path",
@@ -394,6 +398,7 @@ mod tests {
         "auto_check_update",
         "auto_update",
         "model_dirs",
+        "auto_sync_model_dirs",
     ];
 
     #[test]

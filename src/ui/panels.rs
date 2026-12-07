@@ -58,6 +58,9 @@ impl eframe::App for App {
             self.spawn_proc_probe(ctx);
             self.spawn_status_probe(ctx);
             self.spawn_scan(ctx);
+            if self.config.auto_sync_model_dirs && !self.config.model_dirs.is_empty() {
+                self.spawn_startup_model_sync(ctx);
+            }
             if self.config.auto_check_update {
                 let _ = self.spawn_app_update_check(ctx, false);
             }
@@ -287,6 +290,23 @@ impl eframe::App for App {
                     } else {
                         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                         self.add_scanned_models(ctx, items, &llama_dir);
+                    }
+                }
+                BgUiResult::StartupSyncModels(items) => {
+                    let new_items: Vec<ScannedModel> = items
+                        .into_iter()
+                        .filter(|it| {
+                            let p = it.path.display().to_string();
+                            !self
+                                .model_store
+                                .models
+                                .iter()
+                                .any(|m| super::library::same_model_path(&m.path, &p))
+                        })
+                        .collect();
+                    if !new_items.is_empty() {
+                        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                        self.add_scanned_models(ctx, new_items, &llama_dir);
                     }
                 }
                 BgUiResult::PickedModelRelocate { model_name, path: Some(new_path) } => {
@@ -829,9 +849,17 @@ impl eframe::App for App {
                 });
             });
 
+        let screen_w = ctx.screen_rect().width();
+        let side_max = if screen_w > 500.0 {
+            (screen_w - 420.0).clamp(280.0, 560.0)
+        } else {
+            520.0
+        };
         egui::SidePanel::left("list")
             .resizable(true)
             .default_width(320.0)
+            .min_width(240.0)
+            .max_width(side_max)
             .frame(
                 egui::Frame::none()
                     .fill(th.bg)
@@ -863,7 +891,7 @@ impl eframe::App for App {
                 ui.add_space(4.0);
                 // 分组过滤按钮
                 let prev_filter = self.filter;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     filter_button(ui, i18n::t("全部"), Filter::All, &mut self.filter);
                     filter_button(ui, "llama", Filter::Kind(ScriptKind::Llama), &mut self.filter);
                     filter_button(ui, "strata", Filter::Kind(ScriptKind::Strata), &mut self.filter);
@@ -886,38 +914,44 @@ impl eframe::App for App {
                 ui.separator();
 
                 // 侧边栏快速搜索框（Cmd/Ctrl+F 聚焦，Esc 清空）+「仅看运行中」过滤开关
+                // 注意：使用固定总宽的 right_to_left 容器，避免 desired_width(available - 常量) 触发 SidePanel 逐帧正反馈撑大。
                 if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
                     self.sidebar_search_focus = true;
                 }
-                ui.horizontal(|ui| {
-                    let clear_w = if self.sidebar_search.is_empty() { 0.0 } else { 24.0 };
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.sidebar_search)
-                            .hint_text(i18n::t("搜索名称 / 编号 / 端口… (Ctrl+F)"))
-                            .desired_width((ui.available_width() - clear_w - 86.0).max(80.0)),
-                    );
-                    if self.sidebar_search_focus {
-                        resp.request_focus();
-                        self.sidebar_search_focus = false;
-                    }
-                    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        self.sidebar_search.clear();
-                    }
-                    if !self.sidebar_search.is_empty()
-                        && ui
-                            .small_button("×")
-                            .on_hover_text(i18n::t("清空搜索"))
+                let row_w = ui.available_width().max(180.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_w, 28.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if theme::pill(ui, i18n::t("仅看运行中"), self.sidebar_running_only)
+                            .on_hover_text(i18n::t("只显示当前运行中或加载中的模型与脚本"))
                             .clicked()
-                    {
-                        self.sidebar_search.clear();
-                    }
-                    if theme::pill(ui, i18n::t("仅看运行中"), self.sidebar_running_only)
-                        .on_hover_text(i18n::t("只显示当前运行中或加载中的模型与脚本"))
-                        .clicked()
-                    {
-                        self.sidebar_running_only = !self.sidebar_running_only;
-                    }
-                });
+                        {
+                            self.sidebar_running_only = !self.sidebar_running_only;
+                        }
+                        if !self.sidebar_search.is_empty()
+                            && ui
+                                .small_button("×")
+                                .on_hover_text(i18n::t("清空搜索"))
+                                .clicked()
+                        {
+                            self.sidebar_search.clear();
+                        }
+                        let text_w = ui.available_width().max(60.0);
+                        let resp = ui.add_sized(
+                            [text_w, 24.0],
+                            egui::TextEdit::singleline(&mut self.sidebar_search)
+                                .hint_text(i18n::t("搜索名称 / 编号 / 端口… (Ctrl+F)")),
+                        );
+                        if self.sidebar_search_focus {
+                            resp.request_focus();
+                            self.sidebar_search_focus = false;
+                        }
+                        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.sidebar_search.clear();
+                        }
+                    },
+                );
                 ui.add_space(3.0);
                 let search_q = self.sidebar_search.trim().to_ascii_lowercase();
 
@@ -941,7 +975,7 @@ impl eframe::App for App {
                 let side_action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let side_picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let side_llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             !side_picking,
@@ -981,7 +1015,10 @@ impl eframe::App for App {
                     self.spawn_picker(ctx, || BgUiResult::PickedScript(pick_sh_file()));
                 }
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar_list_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                     let mut to_select: Option<SelectedItem> = None;
                     let mut commit_edit: Option<SelectedItem> = None;
 
@@ -2596,6 +2633,46 @@ impl eframe::App for App {
                         status_card(ui, i18n::t("草稿接受率"), da, egui::Color32::from_rgb(120, 170, 255));
                         status_card(ui, i18n::t("KV 缓存"), kv, egui::Color32::from_rgb(200, 160, 255));
                     });
+                }
+
+                if model_file_exists && !script::is_strata_file(&m.path) {
+                    if let Some(meta) = gguf_meta_cached(ui.ctx(), &m.path) {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(i18n::t("GGUF 规格")).weak().size(11.5));
+                            if !meta.arch.is_empty() {
+                                theme::chip(ui, &meta.arch, th.text_weak);
+                            }
+                            theme::chip(ui, &crate::tf!("{} 层", meta.block_count), th.text_weak);
+                            if meta.context_length > 0 {
+                                let ctx_lbl = if meta.context_length >= 1024 && meta.context_length % 1024 == 0 {
+                                    format!("{}K", meta.context_length / 1024)
+                                } else {
+                                    meta.context_length.to_string()
+                                };
+                                theme::chip(ui, &crate::tf!("原生 ctx {}", ctx_lbl), th.text_weak);
+                            }
+                            theme::chip(
+                                ui,
+                                &format!("Q {} / KV {}", meta.head_count, meta.head_count_kv),
+                                th.text_weak,
+                            );
+                            if meta.tensor_count > 0 {
+                                theme::chip(ui, &crate::tf!("{} 张量", meta.tensor_count), th.text_weak);
+                            }
+                            let tpl_lbl = if meta.has_chat_template {
+                                i18n::t("内置聊天模板 ✓")
+                            } else {
+                                i18n::t("无内置模板")
+                            };
+                            let tpl_color = if meta.has_chat_template {
+                                egui::Color32::from_rgb(80, 200, 120)
+                            } else {
+                                th.text_weak
+                            };
+                            theme::chip(ui, tpl_lbl, tpl_color);
+                        });
+                    }
                 }
 
                 ui.add_space(10.0);

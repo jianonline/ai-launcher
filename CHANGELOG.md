@@ -5,6 +5,52 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.15] - 2026-12-07
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **彻底修复 Windows 右侧主面板自动收缩、拖回后又自动弹回、拖到最左出现黑区且无法操作的问题 (`src/ui/panels.rs`)**：
+  - 定位根本原因：左侧边栏搜索行中 `TextEdit` 的 `desired_width(ui.available_width() - 86.0)` 与右侧「仅看运行中」胶囊（微软雅黑字宽 + 内边距 + 间距）在 Windows 下合计超出 `ui.available_width()`，在无 `.max_width()` 约束的 `SidePanel::left("list")` 中形成每帧宽度正反馈循环（左侧栏每帧自动右扩并挤压右侧 `CentralPanel`，手动拖回也会被内容最小宽度拉回）。
+  - 改用固定总宽的 `ui.allocate_ui_with_layout(..., Layout::right_to_left)` 容器包裹搜索框与「仅看运行中」开关，使输入框严格填充剩余可用宽度、绝不反向撑大侧边栏；为 `SidePanel::left("list")` 增加 `.min_width(240.0)` 与基于窗口宽度的 `.max_width(...)`（确保右侧主面板始终保留 ≥420px 可用空间），并将筛选与操作按钮行改为 `horizontal_wrapped`、侧边栏滚动区启用 `auto_shrink([false, false])`。
+
+#### 新增与改进 (Added & Improved)
+- **GGUF 头部元数据深度解析与详情展示 (`src/script/tune.rs`、`src/ui/helpers.rs`、`src/ui/panels.rs`)**：
+  - 扩展 `GgufMeta` 与 `read_gguf_meta()` 单遍流式提取 `tensor_count` 与 `has_chat_template`（`tokenizer.chat_template`）；新增 30 秒 TTL 异步缓存 `gguf_meta_cached()`，在模型详情页直观展示 **GGUF 规格**（架构、总层数、原生上下文上限、Q/KV 注意力头数、张量数与是否内置聊天模板），辅助精准设置 `-c` 与 `-ngl`。
+- **模型库「批量操作」模式 (`src/main.rs`、`src/ui/library.rs`)**：
+  - 模型库新增 **「批量操作」** 开关，卡片展示勾选框并弹出批量工具栏，支持 **全选当前 / 清空选择**、**批量加标签**、**批量设置引擎**（自动 / llama.cpp / Strata）、**重排连续无冲突端口** 与 6 秒二次确认 **批量移除**（不删除磁盘文件）。
+- **Ollama / LM Studio 本地模型一键导入 (`src/ui/library.rs`)**：
+  - 新增 `collect_ollama_models_in()`、`discover_ollama_dirs()`、`discover_lmstudio_dirs()` 与 **「导入 Ollama / LM Studio」** 后台扫描按钮：自动解析 Ollama `manifests` JSON + `blobs`（校验 `GGUF` 魔数并还原 `ollama/<model>-<tag>` 友好名称）及 LM Studio 模型目录一键入库。
+- **启动时后台静默增量同步常用模型目录 (`src/config.rs`、`src/ui/settings.rs`、`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - `Config` 向后兼容新增 `auto_sync_model_dirs`（默认关闭），在「设置 → 基本」提供开关；开启后每次启动自动在后台增量扫描 `model_dirs` 下的新下载模型，有新增时自动入库并提示。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 27 条新增译文（共 878 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 测试 (Testing)
+- 更新 `config::tests::test_save_keys_unchanged`（20 键），新增 `ui::library::library_tests::test_collect_ollama_models_in` 单元测试。
+
+### English
+
+#### Fixed
+- **Fixed Windows right-side `CentralPanel` auto-shrinking, snapping back when dragged, and showing a black area (`src/ui/panels.rs`)**:
+  - Root cause: in `SidePanel::left("list")` (which had no `.max_width(...)`), the sidebar search `TextEdit` used `desired_width(ui.available_width() - 86.0)` alongside the "Running only" pill whose rendered width + spacing exceeded `86.0` on Windows fonts, creating a per-frame positive feedback loop that ratcheted the left panel across the window and crushed `CentralPanel`.
+  - Replaced the row with a bounded `allocate_ui_with_layout(..., Layout::right_to_left)` container so the `TextEdit` fills remaining space without ever expanding the parent panel; added `.min_width(240.0)` and screen-aware `.max_width(...)` (guaranteeing >=420px for `CentralPanel`), wrapped filter/action rows with `horizontal_wrapped`, and set `auto_shrink([false, false])` on the sidebar `ScrollArea`.
+
+#### Added & Improved
+- **GGUF header metadata specs in Model Detail (`src/script/tune.rs`, `src/ui/helpers.rs`, `src/ui/panels.rs`)**:
+  - Extended `GgufMeta` / `read_gguf_meta()` to extract `tensor_count` and `has_chat_template`, backed by an async 30s-TTL cache (`gguf_meta_cached()`), displaying architecture, layer count, native `context_length`, Q/KV head counts, tensor count, and built-in chat template status right in Model Detail.
+- **Model Library "Batch actions" mode (`src/main.rs`, `src/ui/library.rs`)**:
+  - Added a **"Batch actions"** toggle with per-card checkboxes and a batch toolbar supporting Select All / Clear, Batch Add Tags, Batch Engine Override (Auto / llama.cpp / Strata), Reassign Conflict-Free Ports, and two-click Batch Remove (files kept on disk).
+- **One-click Ollama / LM Studio local model import (`src/ui/library.rs`)**:
+  - Added `collect_ollama_models_in()` and **"Import Ollama / LM Studio"** to scan Ollama `manifests` + `blobs` (validating `GGUF` headers and restoring `ollama/<model>-<tag>` names) and LM Studio folders in the background.
+- **Optional background auto-sync of saved model folders on startup (`src/config.rs`, `src/ui/settings.rs`, `src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - Added backwards-compatible `auto_sync_model_dirs` to `Config` with a toggle in Settings -> General to silently scan `model_dirs` on launch and import newly downloaded models.
+- **5-language i18n parity**: Added all 27 new strings across `en`, `zh_tw`, `ja`, and `ko` (878 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Testing
+- Updated `config::tests::test_save_keys_unchanged` (20 keys) and added `ui::library::library_tests::test_collect_ollama_models_in`.
+
+---
+
 ## [v1.3.14] - 2026-12-07
 
 ### 简体中文

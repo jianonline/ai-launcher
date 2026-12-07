@@ -173,6 +173,21 @@ impl App {
                     .size(11.0),
             );
         });
+        ui.horizontal(|ui| {
+            let mut asd = self.config.auto_sync_model_dirs;
+            if ui
+                .checkbox(&mut asd, i18n::t("启动时自动同步常用模型目录"))
+                .changed()
+            {
+                self.config.auto_sync_model_dirs = asd;
+                let _ = self.save_config();
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("开启后每次启动在后台增量扫描已登记目录的新下载模型"))
+                    .weak()
+                    .size(11.0),
+            );
+        });
         // ---- 日志保留 ----
         ui.horizontal(|ui| {
             ui.label(i18n::t("日志保留（天）"));

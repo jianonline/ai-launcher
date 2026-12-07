@@ -157,6 +157,7 @@ pub(crate) enum BgUiResult {
         items: Vec<ScannedModel>,
         from_folder: bool,
     },
+    StartupSyncModels(Vec<ScannedModel>),
     KilledExternalPid { pid: u32, port: String },
     PickedGgufForEdit {
         model_key: String,
@@ -417,6 +418,11 @@ struct App {
     library_sort: u8,
     /// 模型库页是否展开常用模型目录管理区
     show_model_dirs: bool,
+    /// 模型库批量操作模式与选中模型名集合
+    library_batch_mode: bool,
+    library_selected: std::collections::HashSet<String>,
+    batch_tag_buf: String,
+    confirm_batch_remove: Option<std::time::Instant>,
     /// 模型库「清理缺失」二次确认时间戳（6 秒窗口）
     confirm_prune_missing: Option<std::time::Instant>,
     /// 后台模型目录扫描状态与已发现模型数
@@ -665,6 +671,10 @@ impl App {
             library_tag_filter: String::new(),
             library_sort: 0,
             show_model_dirs: false,
+            library_batch_mode: false,
+            library_selected: std::collections::HashSet::new(),
+            batch_tag_buf: String::new(),
+            confirm_batch_remove: None,
             confirm_prune_missing: None,
             import_scan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             import_scan_found: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),

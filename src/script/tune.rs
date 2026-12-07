@@ -2231,6 +2231,9 @@ pub struct GgufMeta {
     pub value_length: u64,
     /// 混合注意力模型（Qwen3.5 这类）：每隔 N 层才有一层全注意力，只有这些层占 KV
     pub full_attention_interval: u64,
+    /// GGUF 张量总数与是否内置聊天模板
+    pub tensor_count: u64,
+    pub has_chat_template: bool,
 }
 
 impl GgufMeta {
@@ -2350,13 +2353,14 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
         return None;
     }
     let _version = c.u32()?;
-    let _tensor_count = c.u64()?;
+    let tensor_count = c.u64()?;
     let kv_count = c.u64()?;
     if kv_count > 65_536 {
         return None;
     }
 
     let mut arch = String::new();
+    let mut has_chat_template = false;
     let mut nums: Vec<(String, u64)> = Vec::new();
     for _ in 0..kv_count {
         let key = c.string()?;
@@ -2371,6 +2375,9 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
                 if key == "general.architecture" {
                     text = c.string();
                 } else {
+                    if key == "tokenizer.chat_template" {
+                        has_chat_template = true;
+                    }
                     c.skip(8, 0)?;
                 }
             }
@@ -2435,6 +2442,8 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
         }
     }
     meta.arch = arch;
+    meta.tensor_count = tensor_count;
+    meta.has_chat_template = has_chat_template;
     if meta.block_count == 0 || meta.head_count == 0 {
         return None;
     }

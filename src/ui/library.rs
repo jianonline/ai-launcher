@@ -9,6 +9,7 @@ pub(crate) struct ScannedModel {
     pub arch: String,
     pub mmproj: String,
     pub file_size: u64,
+    pub display_name: Option<String>,
 }
 
 /// 判断路径是否是模型库支持的模型文件（`.gguf` 或 `.strata`）。
@@ -164,6 +165,7 @@ pub(crate) fn probe_scanned_model(path: std::path::PathBuf) -> ScannedModel {
         arch,
         mmproj,
         file_size,
+        display_name: None,
     }
 }
 
@@ -495,6 +497,136 @@ fn discover_common_model_dirs(existing: &[String]) -> Vec<String> {
     out
 }
 
+/// 快速校验文件前 4 字节是否为 `GGUF` 魔数（用于过滤 Ollama 非模型 blob）。
+fn is_gguf_header(p: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(p) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+fn walk_ollama_manifests(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    depth: usize,
+    blobs_dir: &std::path::Path,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for child in entries {
+        if child.is_dir() {
+            walk_ollama_manifests(root, &child, depth + 1, blobs_dir, out, seen);
+            continue;
+        }
+        if !child.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&child) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(layers) = v.get("layers").and_then(|l| l.as_array()) else {
+            continue;
+        };
+        let mut model_digest: Option<&str> = None;
+        for layer in layers {
+            if layer.get("mediaType").and_then(|m| m.as_str())
+                == Some("application/vnd.ollama.image.model")
+            {
+                model_digest = layer.get("digest").and_then(|d| d.as_str());
+                break;
+            }
+        }
+        let Some(digest) = model_digest else {
+            continue;
+        };
+        let blob_name = digest.replace(':', "-");
+        let blob_path = blobs_dir.join(&blob_name);
+        if !blob_path.is_file() || !is_gguf_header(&blob_path) {
+            continue;
+        }
+        let key = normalized_path_key(&blob_path.display().to_string());
+        if !seen.insert(key) {
+            continue;
+        }
+        let rel = child.strip_prefix(root).unwrap_or(&child);
+        let comps: Vec<String> = rel
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
+            .collect();
+        let friendly = if comps.len() >= 4 && comps[1] == "library" {
+            format!("{}-{}", comps[2], comps[3])
+        } else if comps.len() >= 4 {
+            format!("{}-{}-{}", comps[1], comps[2], comps[3])
+        } else {
+            comps.join("-")
+        };
+        let clean: String = friendly
+            .chars()
+            .map(|c| if "\\/:*?\"<>|".contains(c) { '-' } else { c })
+            .collect();
+        out.push((format!("ollama/{}", clean), blob_path));
+    }
+}
+
+/// 从指定 Ollama `models` 根目录（含 `manifests/` 与 `blobs/`）解析可用 GGUF 模型。
+pub(crate) fn collect_ollama_models_in(root: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let manifests = root.join("manifests");
+    let blobs = root.join("blobs");
+    if !manifests.is_dir() || !blobs.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    walk_ollama_manifests(&manifests, &manifests, 0, &blobs, &mut out, &mut seen);
+    out
+}
+
+fn discover_ollama_dirs() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(env_dir) = std::env::var("OLLAMA_MODELS") {
+        let p = std::path::PathBuf::from(env_dir.trim());
+        if p.is_dir() {
+            out.push(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let p = std::path::PathBuf::from(home).join(".ollama").join("models");
+        if p.is_dir() && !out.iter().any(|x| x == &p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn discover_lmstudio_dirs() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let h = std::path::PathBuf::from(home);
+        for p in [
+            h.join(".lmstudio").join("models"),
+            h.join(".cache").join("lm-studio").join("models"),
+        ] {
+            if p.is_dir() {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 impl App {
     /// 记录一个常用模型根目录到 `config.model_dirs`（自动去重并持久化）。
     pub(crate) fn register_model_dir(&mut self, dir: &std::path::Path) -> bool {
@@ -511,6 +643,84 @@ impl App {
         self.config.model_dirs.push(s);
         let _ = self.save_config();
         true
+    }
+
+    /// 后台一键导入 Ollama（manifests+blobs）与 LM Studio 本地模型。
+    pub(crate) fn spawn_ollama_lmstudio_import(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        if self.import_scan_busy.swap(true, Ordering::SeqCst) {
+            self.set_msg(i18n::t("正在扫描模型目录，请稍候…"), false);
+            return;
+        }
+        self.import_scan_found.store(0, Ordering::Relaxed);
+        let busy = self.import_scan_busy.clone();
+        let found = self.import_scan_found.clone();
+        let results = self.bg_ui_results.clone();
+        let ctx2 = ctx.clone();
+        self.set_msg(i18n::t("正在扫描 Ollama / LM Studio 本地模型…"), false);
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let mut items: Vec<ScannedModel> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for root in discover_ollama_dirs() {
+                for (name, blob_path) in collect_ollama_models_in(&root) {
+                    let k = normalized_path_key(&blob_path.display().to_string());
+                    if seen.insert(k) {
+                        found.fetch_add(1, Ordering::Relaxed);
+                        let mut sm = probe_scanned_model(blob_path);
+                        sm.display_name = Some(name);
+                        items.push(sm);
+                    }
+                }
+            }
+            let lms_dirs = discover_lmstudio_dirs();
+            if !lms_dirs.is_empty() {
+                for p in collect_dropped_model_paths_counted(lms_dirs, Some(&found)) {
+                    let k = normalized_path_key(&p.display().to_string());
+                    if seen.insert(k) {
+                        items.push(probe_scanned_model(p));
+                    }
+                }
+            }
+            if let Ok(mut g) = results.lock() {
+                g.push(BgUiResult::ScannedImportModels {
+                    items,
+                    from_folder: true,
+                });
+            }
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 启动时后台静默增量同步已登记的常用模型目录（不弹无新增提示）。
+    pub(crate) fn spawn_startup_model_sync(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        let dirs: Vec<std::path::PathBuf> = self
+            .config
+            .model_dirs
+            .iter()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+            .collect();
+        if dirs.is_empty() || self.import_scan_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let busy = self.import_scan_busy.clone();
+        let found = self.import_scan_found.clone();
+        let results = self.bg_ui_results.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let _guard = proc::BusyGuard::new(busy);
+            let paths = collect_dropped_model_paths_counted(dirs, Some(&found));
+            let mut items: Vec<ScannedModel> = Vec::with_capacity(paths.len());
+            for p in paths {
+                items.push(probe_scanned_model(p));
+            }
+            if let Ok(mut g) = results.lock() {
+                g.push(BgUiResult::StartupSyncModels(items));
+            }
+            ctx2.request_repaint();
+        });
     }
 
     /// 后台扫描文件夹或拖入路径，收集模型、解析 GGUF 架构、体积与同目录视觉文件，绝不阻塞 UI 主线程。
@@ -572,7 +782,9 @@ impl App {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("model");
-            let base_name = if raw_name.len() > 7
+            let base_name: &str = if let Some(ref dn) = item.display_name {
+                dn.as_str()
+            } else if raw_name.len() > 7
                 && raw_name.is_char_boundary(raw_name.len() - 7)
                 && raw_name[raw_name.len() - 7..].eq_ignore_ascii_case(".strata")
             {
@@ -754,6 +966,7 @@ impl App {
             .load(std::sync::atomic::Ordering::SeqCst);
         let mut do_add = false;
         let mut do_add_folder = false;
+        let mut do_import_ollama = false;
         let mut do_sync_dirs = false;
         let mut do_add_root_dir = false;
         let mut do_rescan_vision = false;
@@ -761,7 +974,7 @@ impl App {
             if ui
                 .add_enabled(
                     !picking && !scanning,
-                    egui::Button::new(i18n::t("添加模型")).min_size(egui::vec2(110.0, 32.0)),
+                    egui::Button::new(i18n::t("添加模型")).min_size(egui::vec2(100.0, 32.0)),
                 )
                 .on_hover_text(i18n::t("选择单个 .gguf / .strata 模型文件"))
                 .clicked()
@@ -771,7 +984,7 @@ impl App {
             if ui
                 .add_enabled(
                     !picking && !scanning,
-                    egui::Button::new(i18n::t("导入文件夹")).min_size(egui::vec2(110.0, 32.0)),
+                    egui::Button::new(i18n::t("导入文件夹")).min_size(egui::vec2(100.0, 32.0)),
                 )
                 .on_hover_text(i18n::t(
                     "后台递归扫描文件夹（最多 3 层）批量导入 .gguf / .strata 模型，自动跳过视觉分片与后续分片",
@@ -780,11 +993,21 @@ impl App {
             {
                 do_add_folder = true;
             }
+            if ui
+                .add_enabled(
+                    !picking && !scanning,
+                    egui::Button::new(i18n::t("导入 Ollama / LM Studio")).min_size(egui::vec2(130.0, 32.0)),
+                )
+                .on_hover_text(i18n::t("自动扫描本机 Ollama (manifests/blobs) 与 LM Studio 本地模型目录并导入"))
+                .clicked()
+            {
+                do_import_ollama = true;
+            }
             if !self.config.model_dirs.is_empty()
                 && ui
                     .add_enabled(
                         !picking && !scanning,
-                        egui::Button::new(i18n::t("一键同步新增")).min_size(egui::vec2(110.0, 32.0)),
+                        egui::Button::new(i18n::t("一键同步新增")).min_size(egui::vec2(100.0, 32.0)),
                     )
                     .on_hover_text(i18n::t("扫描全部已登记的常用模型目录，自动增量导入新增模型"))
                     .clicked()
@@ -807,6 +1030,14 @@ impl App {
                     .clicked()
             {
                 do_rescan_vision = true;
+            }
+            if !self.model_store.models.is_empty()
+                && theme::pill(ui, i18n::t("批量操作"), self.library_batch_mode)
+                    .on_hover_text(i18n::t("勾选多个模型进行批量加标签、切换引擎、重排端口或批量移除"))
+                    .clicked()
+            {
+                self.library_batch_mode = !self.library_batch_mode;
+                self.confirm_batch_remove = None;
             }
             if scanning {
                 ui.spinner();
@@ -890,6 +1121,9 @@ impl App {
         }
         if do_add_folder {
             self.spawn_picker(ui.ctx(), || BgUiResult::PickedModelFolder(pick_directory()));
+        }
+        if do_import_ollama {
+            self.spawn_ollama_lmstudio_import(ui.ctx());
         }
         if do_add_root_dir {
             self.spawn_picker(ui.ctx(), || BgUiResult::PickedModelRootDir(pick_directory()));
@@ -1161,6 +1395,276 @@ impl App {
         });
 
         let q = self.library_search.trim().to_ascii_lowercase();
+        let filtered_indices: Vec<usize> = order
+            .into_iter()
+            .filter(|&idx| {
+                let m = &self.model_store.models[idx];
+                let tags = &tags_all[idx];
+                let (file_exists, _) = status_all[idx];
+                let filter_ok = match self.library_filter {
+                    1 => tags.engine != "Strata",
+                    2 => tags.engine == "Strata",
+                    3 => tags.is_vision,
+                    4 => tags.is_code,
+                    5 => tags.is_reasoning,
+                    6 => m.pinned,
+                    7 => !file_exists,
+                    _ => true,
+                };
+                if !filter_ok {
+                    return false;
+                }
+                if !self.library_tag_filter.is_empty()
+                    && !m
+                        .tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&self.library_tag_filter))
+                {
+                    return false;
+                }
+                if !q.is_empty() {
+                    let hit = m.name.to_ascii_lowercase().contains(&q)
+                        || m.path.to_ascii_lowercase().contains(&q)
+                        || m.port.to_ascii_lowercase().contains(&q)
+                        || m.note.to_ascii_lowercase().contains(&q)
+                        || m.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+                        || tags.family.to_ascii_lowercase().contains(&q)
+                        || tags.quant.to_ascii_lowercase().contains(&q)
+                        || tags.size_tag.to_ascii_lowercase().contains(&q)
+                        || tags.engine.to_ascii_lowercase().contains(&q)
+                        || tags.category.label().to_ascii_lowercase().contains(&q);
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        if self
+            .confirm_batch_remove
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(6))
+        {
+            self.confirm_batch_remove = None;
+        }
+        if self.library_batch_mode {
+            // 清理已不存在于模型库中的选中名
+            let valid_names: std::collections::HashSet<&str> = self
+                .model_store
+                .models
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect();
+            self.library_selected
+                .retain(|n| valid_names.contains(n.as_str()));
+            let sel_n = self.library_selected.len();
+            let mut do_sel_all = false;
+            let mut do_clear_sel = false;
+            let mut do_batch_tag = false;
+            let mut batch_engine: Option<&'static str> = None;
+            let mut do_batch_repack_ports = false;
+            let mut do_batch_remove = false;
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(crate::tf!("已选 {} 个", sel_n))
+                            .strong()
+                            .color(theme::ACCENT),
+                    );
+                    if ui.small_button(i18n::t("全选当前")).clicked() {
+                        do_sel_all = true;
+                    }
+                    if sel_n > 0 && ui.small_button(i18n::t("清空选择")).clicked() {
+                        do_clear_sel = true;
+                    }
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.batch_tag_buf)
+                            .desired_width(130.0)
+                            .hint_text(i18n::t("输入标签…")),
+                    );
+                    if ui
+                        .add_enabled(
+                            sel_n > 0 && !self.batch_tag_buf.trim().is_empty(),
+                            egui::Button::new(i18n::t("批量加标签")).small(),
+                        )
+                        .clicked()
+                    {
+                        do_batch_tag = true;
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("设为自动")).small())
+                        .clicked()
+                    {
+                        batch_engine = Some("");
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new("llama.cpp").small())
+                        .clicked()
+                    {
+                        batch_engine = Some("llama");
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new("Strata").small())
+                        .clicked()
+                    {
+                        batch_engine = Some("strata");
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("重排端口")).small())
+                        .on_hover_text(i18n::t("为所选非运行中模型重新分配不冲突的连续端口"))
+                        .clicked()
+                    {
+                        do_batch_repack_ports = true;
+                    }
+                    let confirming_rem = self.confirm_batch_remove.is_some();
+                    let rem_btn = if confirming_rem {
+                        egui::Button::new(
+                            egui::RichText::new(crate::tf!("确认移除 {} 个？", sel_n))
+                                .color(theme::ERR)
+                                .strong(),
+                        )
+                        .small()
+                    } else {
+                        egui::Button::new(
+                            egui::RichText::new(i18n::t("批量移除")).color(theme::ERR),
+                        )
+                        .small()
+                    };
+                    if ui.add_enabled(sel_n > 0, rem_btn).clicked() {
+                        if confirming_rem {
+                            do_batch_remove = true;
+                            self.confirm_batch_remove = None;
+                        } else {
+                            self.confirm_batch_remove = Some(std::time::Instant::now());
+                        }
+                    }
+                });
+            });
+            if do_sel_all {
+                for &idx in &filtered_indices {
+                    self.library_selected
+                        .insert(self.model_store.models[idx].name.clone());
+                }
+            }
+            if do_clear_sel {
+                self.library_selected.clear();
+                self.confirm_batch_remove = None;
+            }
+            if do_batch_tag {
+                let new_tags = parse_tags_input(&self.batch_tag_buf);
+                if !new_tags.is_empty() {
+                    let mut updated = 0usize;
+                    for m in self.model_store.models.iter_mut() {
+                        if self.library_selected.contains(&m.name) {
+                            for t in &new_tags {
+                                if !m.tags.iter().any(|x| x.eq_ignore_ascii_case(t)) && m.tags.len() < 10 {
+                                    m.tags.push(t.clone());
+                                }
+                            }
+                            updated += 1;
+                        }
+                    }
+                    if updated > 0 && self.save_models() {
+                        self.edit_key = None;
+                        self.batch_tag_buf.clear();
+                        self.set_msg(crate::tf!("已为 {} 个模型添加标签", updated), false);
+                    }
+                }
+            }
+            if let Some(eng) = batch_engine {
+                let mut updated = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if self.library_selected.contains(&m.name) {
+                        m.engine = eng.to_string();
+                        updated += 1;
+                    }
+                }
+                if updated > 0 && self.save_models() {
+                    self.edit_key = None;
+                    self.set_msg(crate::tf!("已批量更新 {} 个模型的引擎设置", updated), false);
+                }
+            }
+            if do_batch_repack_ports {
+                let active_names: std::collections::HashSet<String> = self
+                    .model_store
+                    .models
+                    .iter()
+                    .filter(|m| {
+                        let (r, l, _) = self.model_state(m);
+                        r || l
+                    })
+                    .map(|m| m.name.clone())
+                    .collect();
+                let mut used_ports: std::collections::HashSet<String> = self
+                    .scripts
+                    .iter()
+                    .map(|s| s.port.clone())
+                    .collect();
+                used_ports.insert(self.config.lan_port_chat.trim().to_string());
+                used_ports.insert(self.config.lan_port_draw.trim().to_string());
+                for m in &self.model_store.models {
+                    if !self.library_selected.contains(&m.name) || active_names.contains(&m.name) {
+                        used_ports.insert(m.port.clone());
+                    }
+                }
+                let mut updated = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if self.library_selected.contains(&m.name) && !active_names.contains(&m.name) {
+                        let is_s = script::resolve_engine(m) == "strata";
+                        let mut p = if is_s { 8192u16 } else { 8092u16 };
+                        while p < u16::MAX && used_ports.contains(&p.to_string()) {
+                            p += 1;
+                        }
+                        let ps = p.to_string();
+                        used_ports.insert(ps.clone());
+                        m.port = ps;
+                        updated += 1;
+                    }
+                }
+                if updated > 0 && self.save_models() {
+                    self.edit_key = None;
+                    self.set_msg(crate::tf!("已为 {} 个模型重排端口", updated), false);
+                }
+            }
+            if do_batch_remove {
+                let mut removed = 0usize;
+                let mut keep = Vec::with_capacity(self.model_store.models.len());
+                for m in self.model_store.models.iter() {
+                    let (r, l, _) = self.model_state(m);
+                    if self.library_selected.contains(&m.name) && !r && !l {
+                        let mkey = format!("m:{}", m.name);
+                        script::clear_launch_pid(&mkey);
+                        script::clear_launch_mark(&mkey);
+                        script::clear_port_override(&mkey);
+                        self.model_states.remove(&m.name);
+                        if self.selected == Some(SelectedItem::Model(m.name.clone())) {
+                            self.selected = None;
+                        }
+                        if self
+                            .edit_key
+                            .as_deref()
+                            .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
+                        {
+                            self.edit_key = None;
+                        }
+                        removed += 1;
+                    } else {
+                        keep.push(m.clone());
+                    }
+                }
+                if removed > 0 {
+                    self.model_store.models = keep;
+                    self.library_selected.clear();
+                    if self.save_models() {
+                        self.set_msg(crate::tf!("已批量移除 {} 个模型（不删除磁盘文件）", removed), false);
+                    }
+                }
+                return;
+            }
+        }
+
         let total_vram_gb = parse_total_vram_gb(&self.status.vram);
         let mut action_idx: Option<(usize, &'static str)> = None;
         let mut shown = 0usize;
@@ -1169,46 +1673,10 @@ impl App {
             .id_salt("library_models_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for idx in order {
+                for &idx in &filtered_indices {
                     let m = &self.model_store.models[idx];
                     let tags = &tags_all[idx];
                     let (file_exists, eff_size) = status_all[idx];
-                    let filter_ok = match self.library_filter {
-                        1 => tags.engine != "Strata",
-                        2 => tags.engine == "Strata",
-                        3 => tags.is_vision,
-                        4 => tags.is_code,
-                        5 => tags.is_reasoning,
-                        6 => m.pinned,
-                        7 => !file_exists,
-                        _ => true,
-                    };
-                    if !filter_ok {
-                        continue;
-                    }
-                    if !self.library_tag_filter.is_empty()
-                        && !m
-                            .tags
-                            .iter()
-                            .any(|t| t.eq_ignore_ascii_case(&self.library_tag_filter))
-                    {
-                        continue;
-                    }
-                    if !q.is_empty() {
-                        let hit = m.name.to_ascii_lowercase().contains(&q)
-                            || m.path.to_ascii_lowercase().contains(&q)
-                            || m.port.to_ascii_lowercase().contains(&q)
-                            || m.note.to_ascii_lowercase().contains(&q)
-                            || m.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
-                            || tags.family.to_ascii_lowercase().contains(&q)
-                            || tags.quant.to_ascii_lowercase().contains(&q)
-                            || tags.size_tag.to_ascii_lowercase().contains(&q)
-                            || tags.engine.to_ascii_lowercase().contains(&q)
-                            || tags.category.label().to_ascii_lowercase().contains(&q);
-                        if !hit {
-                            continue;
-                        }
-                    }
                     shown += 1;
 
                     let (mrunning, mloading, _) = self.model_state(m);
@@ -1216,6 +1684,16 @@ impl App {
                     let is_strata = tags.engine == "Strata";
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
+                            if self.library_batch_mode {
+                                let mut checked = self.library_selected.contains(&m.name);
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        self.library_selected.insert(m.name.clone());
+                                    } else {
+                                        self.library_selected.remove(&m.name);
+                                    }
+                                }
+                            }
                             let star_lbl = if m.pinned { "★" } else { "☆" };
                             let star_color = if m.pinned { theme::WARN } else { th.text_weak };
                             if ui
@@ -1710,6 +2188,37 @@ mod library_tests {
         assert!(!names.contains(&"mmproj-F16.gguf".to_string()));
         assert!(!names.contains(&"skip.gguf".to_string()));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_collect_ollama_models_in() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-ollama-test-{}",
+            std::process::id()
+        ));
+        let manifest_dir = base
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("qwen2.5");
+        let blobs_dir = base.join("blobs");
+        if std::fs::create_dir_all(&manifest_dir).is_err()
+            || std::fs::create_dir_all(&blobs_dir).is_err()
+        {
+            return;
+        }
+        let blob = blobs_dir.join("sha256-deadbeef");
+        let _ = std::fs::write(&blob, b"GGUF\x03\x00\x00\x00");
+        let manifest = manifest_dir.join("7b");
+        let _ = std::fs::write(
+            &manifest,
+            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:deadbeef"}]}"#,
+        );
+        let got = collect_ollama_models_in(&base);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "ollama/qwen2.5-7b");
+        assert_eq!(got[0].1, blob);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
