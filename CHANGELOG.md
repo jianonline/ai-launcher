@@ -5,6 +5,48 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.8] - 2026-12-07
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 Win11 已导入 `.bat` 脚本不显示自定义 `mmproj` 且无法启动调参的问题 (`src/script/tune.rs`、`src/script/mod.rs`、`src/ui/tune.rs`)**：
+  - **批处理变量与路径展开**：新增 `expand_script_vars()`（支持多轮展开 `set "K=V"` / `set K=V`、`%~dp0`、`%LOCALAPPDATA%`、`%USERPROFILE%`、`%APPDATA%`、`%VAR%` 与 `$HOME`，并防护自引用变量死循环）；`strata_run_config_path()` 先展开变量再校验 `.json` 后缀与 Windows 绝对路径，解决 Win11 已导入 `run-*.bat` 中通过 `%CFG%` / `%LOCALAPPDATA%` / `%~dp0` 引用 JSON 时识别失败、导致不显示自定义 `mmproj` 视觉配置的问题。
+  - **Strata 调参对象自动补齐**：新增 `strata_model_from_config()`；当导入的 Strata `.bat` 脚本不含 `--model` 参数时，自动回退读取 `--config` JSON 中的 `model_name`（或 `--model-path` / `MODEL=` 变量），恢复「查看调参计划」与「开始自动调参」按钮可用。
+  - **`llama.cpp` 导入脚本一键优化与回写增强**：新增 `extract_model_path_in()` 与 `infer_llama_dir_from_content()`，支持直接解析命令行 `-m` / `--model` / `--model-path`（无需 `set MODEL=`）并自动从命令行 `llama-server.exe` 路径推断同目录 `llama-bench.exe`；`insert_llama_flag()` 支持回退至 `%BIN% -m ...` 命令行追加 `--mmproj` 与调参项；`detect_kind_from_content()` 补齐 `strata launch` 与 `strata.exe` 识别。
+  - 无 `--config` 的 `strata launch` 脚本在视觉行补齐清晰提示，引导直接导入 Strata `.json` 配置以指定自定义 `mmproj`。
+
+#### 改进与新增 (Improved & Added)
+- **消除脚本详情页 Strata 配置的每帧磁盘 I/O (`src/main.rs`、`src/ui/panels.rs`)**：新增 `detail_strata_cfg_key` / `detail_strata_cfg_path` / `detail_strata_cfg_exists` 缓存，仅在切换脚本、`refresh()` 或重新指定 JSON 时读盘校验。
+- **全场景自定义 `mmproj` 文件缺失告警 (`src/ui/panels.rs`、`src/ui/tune.rs`)**：在模型详情、`llama.cpp` 模型/脚本调参页及 Strata 视觉配置中，当非空自定义 `mmproj` 路径不存在时统一显示红色「⚠ 视觉文件不存在（可能已被移动或删除）」提醒。
+- **一键场景预设模板 (`src/ui/tune.rs`)**：在 `llama.cpp`（模型库与脚本）与 `Strata`（模型库与脚本）调参页新增「场景预设」快捷按钮：
+  - `llama.cpp`：**超长上下文省显存** / **代码 / 思考优先** / **多并发服务**。
+  - `Strata`：**超长上下文省显存** / **代码 / 速度优先** / **多并发服务**。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 13 条新增译文（共 733 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 测试 (Testing)
+- 新增 `test_win11_imported_bat_var_expansion_and_model_fallback` 回归测试，覆盖 `%CFG%` / `%~dp0` 展开、自引用防死循环、`strata_model_from_config`、`extract_model_path_in`、`%BIN%` 回写 `--mmproj` 与 `strata launch` 分类识别。
+
+### English
+
+#### Fixed
+- **Fixed Win11 imported `.bat` scripts not showing custom `mmproj` or failing to start tuning (`src/script/tune.rs`, `src/script/mod.rs`, `src/ui/tune.rs`)**:
+  - **Batch variable & path expansion**: Added `expand_script_vars()` (multi-pass expansion of `set "K=V"`, `%~dp0`, `%LOCALAPPDATA%`, `%USERPROFILE%`, `%APPDATA%`, `%VAR%`, and `$HOME` with self-reference loop protection); `strata_run_config_path()` now expands variables before checking `.json` and Windows absolute paths so Win11 imported `run-*.bat` scripts resolve their JSON and display custom `mmproj` settings.
+  - **Strata auto-tune target fallback**: Added `strata_model_from_config()`; when an imported Strata `.bat` omits `--model`, the tune tab falls back to `model_name` from its `--config` JSON (or `--model-path` / `MODEL=`), re-enabling "Show plan" and "Start auto-tune".
+  - **`llama.cpp` imported `.bat` benchmark & writeback**: Added `extract_model_path_in()` and `infer_llama_dir_from_content()` to parse inline `-m` / `--model` / `--model-path` without `set MODEL=` and locate `llama-bench.exe` beside `llama-server.exe`; updated `insert_llama_flag()` to fall back to `%BIN% -m ...` lines; added `strata launch` and `strata.exe` to `detect_kind_from_content()`.
+  - Added a clear hint for `strata launch` scripts without `--config` guiding users to import the Strata `.json` config for custom `mmproj` paths.
+
+#### Improved & Added
+- **Eliminated per-frame disk I/O in Script Detail (`src/main.rs`, `src/ui/panels.rs`)**: Cached `detail_strata_cfg_path` and `detail_strata_cfg_exists` per script, refreshing only on selection change, `refresh()`, or relink.
+- **Missing custom `mmproj` warning everywhere (`src/ui/panels.rs`, `src/ui/tune.rs`)**: Displayed a red missing-file warning whenever a non-empty custom `mmproj` path does not exist on disk across Model Detail, `llama.cpp` Tune, and Strata Vision Config.
+- **One-click Preset Templates (`src/ui/tune.rs`)**: Added quick preset buttons for both `llama.cpp` ("Long Context (Low VRAM)", "Coding / Reasoning", "Multi-Slot Server") and `Strata` ("Long Context (Low VRAM)", "Coding / Speed", "Multi-Slot Server").
+- **5-language i18n parity**: Added all 13 new strings across `en`, `zh_tw`, `ja`, and `ko` (733 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Testing
+- Added `test_win11_imported_bat_var_expansion_and_model_fallback` covering `%CFG%`/`%~dp0` expansion, self-reference safety, `strata_model_from_config`, `extract_model_path_in`, `%BIN%` `--mmproj` writeback, and `strata launch` kind detection.
+
+---
+
 ## [v1.3.7] - 2026-12-07
 
 ### 简体中文

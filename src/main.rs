@@ -262,6 +262,10 @@ struct App {
     strata_vision_cfg: script::StrataVisionConfig,
     /// Strata 运行配置里的资源与投机高级参数
     strata_extra_cfg: script::StrataConfigExtra,
+    /// 脚本详情页 Strata JSON 路径与存在性缓存（避免每帧读盘与 is_file()）
+    detail_strata_cfg_key: Option<String>,
+    detail_strata_cfg_path: Option<std::path::PathBuf>,
+    detail_strata_cfg_exists: bool,
     /// Strata 调参页：模式 quick / thorough
     strata_mode: String,
     /// Strata 调参页：目标 speed / room / room:2048
@@ -536,6 +540,9 @@ impl App {
             strata_cfg_path: None,
             strata_vision_cfg: script::StrataVisionConfig::default(),
             strata_extra_cfg: script::StrataConfigExtra::default(),
+            detail_strata_cfg_key: None,
+            detail_strata_cfg_path: None,
+            detail_strata_cfg_exists: false,
             strata_mode: "quick".to_string(),
             strata_goal: "speed".to_string(),
             strata_use: "chat".to_string(),
@@ -1094,6 +1101,7 @@ impl App {
     /// 显式操作（导入/删除/改名/改分类等）后的即时同步刷新：递增 scan_epoch 废掉在途旧扫描，
     /// 同步重扫 scripts/ 并清理 .lan/ 孤儿副本，再刷新运行状态。
     fn refresh(&mut self) {
+        self.detail_strata_cfg_key = None;
         self.scan_epoch = self.scan_epoch.wrapping_add(1);
         self.scan_dirty
             .store(false, std::sync::atomic::Ordering::SeqCst);

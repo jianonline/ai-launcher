@@ -319,6 +319,7 @@ impl eframe::App for App {
                             Ok(_) => {
                                 self.strata_meta_path = None;
                                 self.strata_params_num = None;
+                                self.detail_strata_cfg_key = None;
                                 self.set_msg(crate::tf!("已重新指定 Strata 配置文件：{}", clean), false);
                                 self.refresh();
                             }
@@ -1923,13 +1924,19 @@ impl eframe::App for App {
                                 });
                             }
                             if s.kind == ScriptKind::Strata {
-                                let sc_content = s.read_content();
-                                if let Some(cfg_path) = s
-                                    .path
-                                    .parent()
-                                    .and_then(|d| script::strata_run_config_path(&sc_content, d))
-                                {
-                                    let exists = cfg_path.is_file();
+                                let dkey = script::script_key(&s);
+                                if self.detail_strata_cfg_key.as_deref() != Some(dkey.as_str()) {
+                                    let sc_content = s.read_content();
+                                    let found = s
+                                        .path
+                                        .parent()
+                                        .and_then(|d| script::strata_run_config_path(&sc_content, d));
+                                    self.detail_strata_cfg_exists = found.as_deref().is_some_and(|p| p.is_file());
+                                    self.detail_strata_cfg_path = found;
+                                    self.detail_strata_cfg_key = Some(dkey);
+                                }
+                                if let Some(cfg_path) = self.detail_strata_cfg_path.clone() {
+                                    let exists = self.detail_strata_cfg_exists;
                                     let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                                     ui.horizontal(|ui| {
                                         ui.label(egui::RichText::new(i18n::t("Strata 配置文件")).weak());
@@ -2479,6 +2486,13 @@ impl eframe::App for App {
                                 self.edit_mmproj.clear();
                             }
                         });
+                        let mm_check = self.edit_mmproj.trim();
+                        if !mm_check.is_empty() && !std::path::Path::new(mm_check).is_file() {
+                            ui.colored_label(
+                                theme::ERR,
+                                i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
+                            );
+                        }
 
                         ui.separator();
                         ui.label(egui::RichText::new(i18n::t("启动参数（改完点保存，下次启动生效）")).weak());

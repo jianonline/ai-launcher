@@ -293,35 +293,64 @@ fn is_var_assign_line(line: &str) -> bool {
     false
 }
 
+/// 把参数片段追加到命令行末尾（保留行尾续行符 `^` / `\` 与输出重定向）。
+fn append_snippet_to_cmd_line(line: &str, snippet: &str) -> String {
+    let trimmed = line.trim_end();
+    if let Some(body) = trimmed.strip_suffix('^') {
+        format!("{} {} ^", body.trim_end(), snippet)
+    } else if let Some(body) = trimmed.strip_suffix('\\') {
+        format!("{} {} \\", body.trim_end(), snippet)
+    } else if let Some(pos) = trimmed
+        .find(" >")
+        .or_else(|| trimmed.find(" 1>"))
+        .or_else(|| trimmed.find(" 2>"))
+    {
+        format!(
+            "{} {} {}",
+            trimmed[..pos].trim_end(),
+            snippet,
+            trimmed[pos..].trim_start()
+        )
+    } else {
+        format!("{} {}", trimmed, snippet)
+    }
+}
+
 /// 把参数片段追加到第一个非注释、非变量赋值的 `llama-server` 命令行（保留行尾续行符 `^` / `\` 与输出重定向）。
+/// 若外部导入脚本通过 `%BIN%` 等变量调用可执行文件，回退到首个包含 `-m` / `--model` / `--port` 的命令行。
 fn insert_llama_flag(content: &str, snippet: &str) -> String {
     let crlf = content.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
-    let mut inserted = false;
-    let mut lines: Vec<String> = Vec::new();
-    for raw in content.lines() {
-        let line = raw.trim_end_matches('\r');
-        if !inserted
-            && !is_script_comment(line)
-            && !is_var_assign_line(line)
-            && line.to_ascii_lowercase().contains("llama-server")
-        {
-            let trimmed = line.trim_end();
-            let new_line = if let Some(body) = trimmed.strip_suffix('^') {
-                format!("{} {} ^", body.trim_end(), snippet)
-            } else if let Some(body) = trimmed.strip_suffix('\\') {
-                format!("{} {} \\", body.trim_end(), snippet)
-            } else if let Some(pos) = trimmed.find(" >").or_else(|| trimmed.find(" 1>")).or_else(|| trimmed.find(" 2>")) {
-                format!("{} {} {}", trimmed[..pos].trim_end(), snippet, trimmed[pos..].trim_start())
-            } else {
-                format!("{} {}", trimmed, snippet)
-            };
-            lines.push(new_line);
-            inserted = true;
-            continue;
-        }
-        lines.push(line.to_string());
+    let raw_lines: Vec<String> = content
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    let target_idx = raw_lines
+        .iter()
+        .position(|line| {
+            !is_script_comment(line)
+                && !is_var_assign_line(line)
+                && line.to_ascii_lowercase().contains("llama-server")
+        })
+        .or_else(|| {
+            raw_lines.iter().position(|line| {
+                if is_script_comment(line) || is_var_assign_line(line) {
+                    return false;
+                }
+                let toks = split_cmd_tokens(line);
+                toks.iter().any(|t| {
+                    t == "-m"
+                        || t == "--model"
+                        || t == "--port"
+                        || t.starts_with("--model=")
+                        || t.starts_with("--port=")
+                })
+            })
+        });
+    let mut lines = raw_lines;
+    if let Some(idx) = target_idx {
+        lines[idx] = append_snippet_to_cmd_line(&lines[idx], snippet);
     }
     let mut out = lines.join(nl);
     if trailing_nl {
@@ -874,10 +903,118 @@ pub(crate) fn split_cmd_tokens(line: &str) -> Vec<String> {
     out
 }
 
+/// 判断路径字符串是否为 Windows 绝对路径（盘符 `C:\` / `C:/` 或 UNC `\\server\...`）。
+pub(crate) fn is_windows_abs_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with(r"\\")
+}
+
+/// 收集脚本中的变量定义（`set "K=V"` / `set K=V` / `export K=V` / `K=V`），
+/// 并展开 `%VAR%`、`$VAR`、`${VAR}`、`%~dp0` 及常见用户目录环境变量（最多 3 轮处理链式引用）。
+pub(crate) fn expand_script_vars(raw: &str, content: &str, script_dir: Option<&Path>) -> String {
+    let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || is_script_comment(line) {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        let assign = if low.starts_with("set ") || low.starts_with("set\t") {
+            let r = line[3..].trim();
+            // 跳过 `set /p` / `set /a` 交互/算术语句
+            if r.starts_with('/') {
+                continue;
+            }
+            r.trim_start_matches('"')
+        } else if low.starts_with("export ") || low.starts_with("export\t") {
+            line[6..].trim()
+        } else {
+            line
+        };
+        if let Some((k, v)) = assign.split_once('=') {
+            let k = k.trim();
+            if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                vars.insert(k.to_ascii_lowercase(), v);
+            }
+        }
+    }
+
+    let dir_prefix = script_dir.map(|d| {
+        let mut s = d.display().to_string();
+        if !s.ends_with('\\') && !s.ends_with('/') {
+            s.push(if s.contains('\\') || cfg!(windows) { '\\' } else { '/' });
+        }
+        s
+    });
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+
+    let replace_ci = |input: &str, needle_lower: &str, val: &str| -> String {
+        if needle_lower.is_empty() {
+            return input.to_string();
+        }
+        let low = input.to_ascii_lowercase();
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = low[cursor..].find(needle_lower) {
+            let pos = cursor + rel;
+            out.push_str(&input[cursor..pos]);
+            out.push_str(val);
+            cursor = pos + needle_lower.len();
+        }
+        out.push_str(&input[cursor..]);
+        out
+    };
+
+    let mut out = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+    for _ in 0..3 {
+        let before = out.clone();
+        if let Some(ref dp) = dir_prefix {
+            out = replace_ci(&out, "%~dp0", dp);
+        }
+        if !home.is_empty() {
+            out = out.replace("${HOME}", &home).replace("$HOME", &home);
+            out = replace_ci(&out, "%userprofile%", &home);
+        }
+        if !local_app.is_empty() {
+            out = replace_ci(&out, "%localappdata%", &local_app);
+        }
+        if !appdata.is_empty() {
+            out = replace_ci(&out, "%appdata%", &appdata);
+        }
+        for (k, v) in &vars {
+            let pct = format!("%{}%", k);
+            out = replace_ci(&out, &pct, v);
+            let brace = format!("${{{}}}", k);
+            out = replace_ci(&out, &brace, v);
+        }
+        if out == before {
+            break;
+        }
+    }
+    out
+}
+
+/// 从 Strata 运行配置 JSON 中读取 `model_name`（供无 `--model` 的导入脚本作为调参目标）。
+pub fn strata_model_from_config(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).ok()?;
+    v.get("model_name")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
 /// Strata 自己生成的 `run-*.bat` 不是 `strata launch`，而是
 /// `python …\serve\server.py --engine strata --config <run.json> --port …`：
 /// 引擎参数（上下文/KV/草稿…）在运行配置里，脚本行本身没有可写的开关。
-/// 返回 `--config` 指向的 JSON 路径；没有就返回 None。
+/// 返回 `--config` 指向的 JSON 路径（支持展开 `%VAR%` / `%~dp0` / `%LOCALAPPDATA%`）；没有就返回 None。
 pub fn strata_run_config_path(content: &str, script_dir: &Path) -> Option<PathBuf> {
     for line in content.lines() {
         if is_script_comment(line) {
@@ -895,11 +1032,12 @@ pub fn strata_run_config_path(content: &str, script_dir: &Path) -> Option<PathBu
             if raw.is_empty() || raw.starts_with('-') {
                 continue;
             }
-            if !raw.to_ascii_lowercase().ends_with(".json") {
+            let expanded = expand_script_vars(raw, content, Some(script_dir));
+            if expanded.is_empty() || !expanded.to_ascii_lowercase().ends_with(".json") {
                 continue;
             }
-            let p = Path::new(raw);
-            return Some(if p.is_absolute() {
+            let p = Path::new(&expanded);
+            return Some(if p.is_absolute() || is_windows_abs_path(&expanded) {
                 p.to_path_buf()
             } else {
                 script_dir.join(p)
@@ -1714,20 +1852,45 @@ pub struct BenchPoint {
     pub tps: f64, // tokens per second（tg 生成速度）
 }
 
+/// 从脚本中推断 llama-server 所在目录（用于外部导入的 .bat 未设 LLAMA_DIR 时定位同目录的 llama-bench）。
+fn infer_llama_dir_from_content(content: &str, script_dir: Option<&Path>) -> Option<PathBuf> {
+    for line in content.lines() {
+        if is_script_comment(line) {
+            continue;
+        }
+        for tok in split_cmd_tokens(line) {
+            let expanded = expand_script_vars(&tok, content, script_dir);
+            let low = expanded.to_ascii_lowercase();
+            if low.ends_with("llama-server.exe") || low.ends_with("llama-server") {
+                if let Some(parent) = Path::new(&expanded).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        return Some(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// 实测基准优化：跑 llama-bench 测多组参数，返回结果列表（按 tps 降序）。
 /// 返回 None 表示无法获取模型路径或找不到 llama-bench。
 pub fn bench_optimize(s: &ModelScript, configured_llama_dir: &str) -> Option<Vec<BenchPoint>> {
     let content = s.read_content();
-    let model = extract_model_path(&content)?;
+    let model = extract_model_path_in(&content, s.path.parent())?;
     let exe = if is_windows() { "llama-bench.exe" } else { "llama-bench" };
 
-    // llama-bench 路径：优先用设置页 / current.txt 解析出的目录，其次脚本内的 LLAMA_DIR，最后回落 PATH
+    // llama-bench 路径：优先用设置页 / current.txt 解析出的目录，其次脚本内的 LLAMA_DIR，
+    // 再次从命令行中的 llama-server 路径推断同目录，最后回落 PATH
     let llama_bin = {
         let cfg_dir = configured_llama_dir.trim();
         if !cfg_dir.is_empty() {
             std::path::Path::new(cfg_dir).join(exe).display().to_string()
         } else if let Some(dir) = extract_var(&content, "LLAMA_DIR").filter(|d| !d.trim().is_empty()) {
-            std::path::Path::new(dir.trim()).join(exe).display().to_string()
+            let expanded = expand_script_vars(&dir, &content, s.path.parent());
+            std::path::Path::new(expanded.trim()).join(exe).display().to_string()
+        } else if let Some(dir) = infer_llama_dir_from_content(&content, s.path.parent()) {
+            dir.join(exe).display().to_string()
         } else {
             exe.to_string()
         }

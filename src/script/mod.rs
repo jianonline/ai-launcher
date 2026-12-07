@@ -103,9 +103,11 @@ pub fn detect_kind_from_content(content: &str) -> Option<ScriptKind> {
     if sq.contains("--engine strata")
         || sq.contains("--engine=strata")
         || sq.contains("strata.cmd")
+        || sq.contains("strata.exe")
         || sq.contains("\\strata\\")
         || sq.contains("/strata/")
         || low.contains("strata_")
+        || sq.contains("strata launch")
         || sq.contains("strata run")
         || sq.contains("strata monitor")
         || sq.contains("strata tune")
@@ -1188,21 +1190,47 @@ pub fn update_port(content: &str, new_port: &str) -> String {
     out
 }
 
-/// 从脚本内容提取模型文件的完整路径（展开 $HOME / ${HOME} / %USERPROFILE%）。
-pub fn extract_model_path(content: &str) -> Option<String> {
-    let v = extract_var(content, "MODEL")?;
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
-    let v = v
-        .replace("$HOME", &home)
-        .replace("${HOME}", &home)
-        .replace("%USERPROFILE%", &home)
-        .replace("%userprofile%", &home);
-    if !v.is_empty() {
-        return Some(v);
+/// 从脚本内容提取模型文件的完整路径（优先读 `MODEL=` 变量，否则解析命令行 `-m` / `--model` / `--model-path`，
+/// 并展开脚本内 `set` 变量、`%~dp0`、`$HOME`、`%USERPROFILE%`、`%LOCALAPPDATA%`）。
+pub fn extract_model_path_in(content: &str, script_dir: Option<&Path>) -> Option<String> {
+    if let Some(raw) = extract_var(content, "MODEL") {
+        let expanded = tune::expand_script_vars(&raw, content, script_dir);
+        if !expanded.is_empty() {
+            return Some(expanded);
+        }
+    }
+    for line in content.lines() {
+        if tune::is_script_comment(line) {
+            continue;
+        }
+        let toks = tune::split_cmd_tokens(line);
+        for (i, tok) in toks.iter().enumerate() {
+            let cand = if let Some(v) = tok
+                .strip_prefix("--model-path=")
+                .or_else(|| tok.strip_prefix("--model="))
+                .or_else(|| tok.strip_prefix("-m="))
+            {
+                v
+            } else if tok == "-m" || tok == "--model" || tok == "--model-path" {
+                toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+            } else {
+                continue;
+            };
+            if cand.is_empty() || cand.starts_with('-') || cand == "^" || cand == "\\" {
+                continue;
+            }
+            let expanded = tune::expand_script_vars(cand, content, script_dir);
+            if !expanded.is_empty() {
+                return Some(expanded);
+            }
+        }
     }
     None
+}
+
+/// 从脚本内容提取模型文件的完整路径（兼容无目录上下文调用）。
+pub fn extract_model_path(content: &str) -> Option<String> {
+    extract_model_path_in(content, None)
 }
 
 /// 自动识别根目录：从给定根目录找含目标可执行文件的目录。

@@ -12,6 +12,17 @@ fn param_label(ui: &mut egui::Ui, label: &str, tip: &str) {
     });
 }
 
+/// 非空自定义视觉文件路径不存在时显示红色告警。
+fn mmproj_missing_warn(ui: &mut egui::Ui, path: &str) {
+    let p = path.trim();
+    if !p.is_empty() && !std::path::Path::new(p).is_file() {
+        ui.colored_label(
+            theme::ERR,
+            i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
+        );
+    }
+}
+
 impl App {
     /// 调参页：win11 式表单（开关 + 输入框），默认加载脚本原值，改动标黄。
     /// 返回 Some(脚本) 表示用户点了「一键优化」。
@@ -333,6 +344,46 @@ impl App {
                         self.m_edit = m.params.clone();
                     }
                     let mut dirty = false;
+
+                    // 常用场景一键预设
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
+                        if ui
+                            .small_button(i18n::t("超长上下文省显存"))
+                            .on_hover_text(i18n::t("256k 上下文 + q4_0 KV + KV 自动卸载 + 单并发"))
+                            .clicked()
+                        {
+                            self.m_edit.ctx = "256k".to_string();
+                            self.m_edit.kv = "q4_0".to_string();
+                            self.m_edit.kv_offload = "auto".to_string();
+                            self.m_edit.parallel = "1".to_string();
+                            dirty = true;
+                        }
+                        if ui
+                            .small_button(i18n::t("代码 / 速度优先"))
+                            .on_hover_text(i18n::t("128k 上下文 + int8 KV + 自动预测草稿 + --turbo + 单并发"))
+                            .clicked()
+                        {
+                            self.m_edit.ctx = "128k".to_string();
+                            self.m_edit.kv = "int8".to_string();
+                            self.m_edit.drafting = "auto".to_string();
+                            self.m_edit.turbo = "turbo".to_string();
+                            self.m_edit.parallel = "1".to_string();
+                            dirty = true;
+                        }
+                        if ui
+                            .small_button(i18n::t("多并发服务"))
+                            .on_hover_text(i18n::t("64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载"))
+                            .clicked()
+                        {
+                            self.m_edit.ctx = "64k".to_string();
+                            self.m_edit.kv = "int8".to_string();
+                            self.m_edit.parallel = "4".to_string();
+                            self.m_edit.kv_offload = "auto".to_string();
+                            dirty = true;
+                        }
+                    });
+                    ui.add_space(4.0);
 
                     // 上下文
                     ui.horizontal(|ui| {
@@ -804,6 +855,49 @@ impl App {
                     let mut dirty = false;
                     let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
 
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
+                        if ui
+                            .small_button(i18n::t("超长上下文省显存"))
+                            .on_hover_text(i18n::t("q4_0 KV + FlashAttn + 显存自适应 + 上下文滚动 + 单并发"))
+                            .clicked()
+                        {
+                            self.m_edit.kv = "q4_0".to_string();
+                            self.m_edit.fa = "on".to_string();
+                            self.m_edit.fit = "on".to_string();
+                            self.m_edit.context_shift = "on".to_string();
+                            self.m_edit.parallel = "1".to_string();
+                            dirty = true;
+                        }
+                        if ui
+                            .small_button(i18n::t("代码 / 思考优先"))
+                            .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256"))
+                            .clicked()
+                        {
+                            self.m_edit.kv = "q8_0".to_string();
+                            self.m_edit.fa = "on".to_string();
+                            self.m_edit.reasoning = "on".to_string();
+                            self.m_edit.reasoning_format = "deepseek".to_string();
+                            self.m_edit.jinja = true;
+                            self.m_edit.cache_reuse = "256".to_string();
+                            self.m_edit.parallel = "1".to_string();
+                            dirty = true;
+                        }
+                        if ui
+                            .small_button(i18n::t("多并发服务"))
+                            .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存"))
+                            .clicked()
+                        {
+                            self.m_edit.kv = "q8_0".to_string();
+                            self.m_edit.fa = "on".to_string();
+                            self.m_edit.kv_unified = "on".to_string();
+                            self.m_edit.parallel = "4".to_string();
+                            self.m_edit.cache_ram = "8192".to_string();
+                            dirty = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+
                     egui::Grid::new("llama_model_tune_grid")
                         .num_columns(2)
                         .spacing([12.0, 8.0])
@@ -813,26 +907,29 @@ impl App {
                                 i18n::t("视觉文件 (--mmproj)"),
                                 i18n::t("指定多模态视觉投影文件（mmproj-*.gguf）路径，可位于任意目录，无需放在模型同目录下"),
                             );
-                            ui.horizontal(|ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.edit_mmproj)
-                                        .desired_width(340.0)
-                                        .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf")),
-                                );
-                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    dirty = true;
-                                }
-                                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
-                                    let model_name = m.name.clone();
-                                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
-                                        model_name,
-                                        path: pick_mmproj_file(),
-                                    });
-                                }
-                                if !self.edit_mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
-                                    self.edit_mmproj.clear();
-                                    dirty = true;
-                                }
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.edit_mmproj)
+                                            .desired_width(340.0)
+                                            .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf")),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                        let model_name = m.name.clone();
+                                        self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
+                                            model_name,
+                                            path: pick_mmproj_file(),
+                                        });
+                                    }
+                                    if !self.edit_mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                                        self.edit_mmproj.clear();
+                                        dirty = true;
+                                    }
+                                });
+                                mmproj_missing_warn(ui, &self.edit_mmproj);
                             });
                             ui.end_row();
 
@@ -1261,7 +1358,6 @@ impl App {
         if self.strata_meta_path.as_ref() != Some(&s.path) {
             self.strata_meta_path = Some(s.path.clone());
             let content = s.read_content();
-            self.strata_model_cache = script::strata_model_of(&content);
             self.strata_vision_cache = script::read_meta(&s.path, "@vision").unwrap_or_default();
             let key = script::read_meta(&s.path, "@api_key").unwrap_or_default();
             self.strata_api_key_buf = key.clone();
@@ -1271,6 +1367,23 @@ impl App {
                 .path
                 .parent()
                 .and_then(|d| script::strata_run_config_path(&content, d));
+            // 调参对象：优先 `--model <name>`，缺失时从 `--config` JSON 的 `model_name` 或 `--model-path` 补齐
+            let mut resolved_model = script::strata_model_of(&content);
+            if resolved_model.is_empty() {
+                if let Some(cfg_model) = self
+                    .strata_cfg_path
+                    .as_deref()
+                    .and_then(script::strata_model_from_config)
+                {
+                    resolved_model = cfg_model;
+                }
+            }
+            if resolved_model.is_empty() {
+                if let Some(mp) = script::extract_model_path_in(&content, s.path.parent()) {
+                    resolved_model = mp;
+                }
+            }
+            self.strata_model_cache = resolved_model;
             self.strata_vision_cfg = self
                 .strata_cfg_path
                 .as_deref()
@@ -1341,6 +1454,41 @@ impl App {
             i18n::t("启动参数（保存后写回脚本，下次启动生效）")
         };
         ui.label(egui::RichText::new(params_title).strong());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
+            if ui
+                .small_button(i18n::t("超长上下文省显存"))
+                .on_hover_text(i18n::t("256k 上下文 + q4_0 KV + KV 自动卸载 + 单并发"))
+                .clicked()
+            {
+                p.context = "256k".to_string();
+                p.kv = "q4_0".to_string();
+                p.kv_offload = "auto".to_string();
+                p.parallel = "1".to_string();
+            }
+            if ui
+                .small_button(i18n::t("代码 / 速度优先"))
+                .on_hover_text(i18n::t("128k 上下文 + int8 KV + 自动预测草稿 + --turbo + 单并发"))
+                .clicked()
+            {
+                p.context = "128k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "auto".to_string();
+                p.turbo = "turbo".to_string();
+                p.parallel = "1".to_string();
+            }
+            if ui
+                .small_button(i18n::t("多并发服务"))
+                .on_hover_text(i18n::t("64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载"))
+                .clicked()
+            {
+                p.context = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.parallel = "4".to_string();
+                p.kv_offload = "auto".to_string();
+            }
+        });
         ui.add_space(4.0);
         let ctx_label = if p.context.is_empty() {
             i18n::t("引擎默认").to_string()
@@ -1898,6 +2046,7 @@ impl App {
                                 save_vis = true;
                             }
                         });
+                        mmproj_missing_warn(ui, &self.strata_vision_cfg.mmproj);
                     });
                     if pick_vis_mmproj {
                         let cp = cfg_path.clone();
@@ -1913,28 +2062,37 @@ impl App {
                         }
                     }
                 } else {
-                    ui.horizontal(|ui| {
-                        let cur = self.strata_vision_cache.clone();
-                        for (v, l) in [
-                            ("auto", i18n::t("自动（推荐）")),
-                            ("on", i18n::t("开启")),
-                            ("gpu", "GPU"),
-                            ("cpu", "CPU"),
-                            ("off", i18n::t("关闭")),
-                        ] {
-                            let selected = if v == "auto" {
-                                cur.trim().is_empty() || cur.trim() == "auto"
-                            } else {
-                                cur.trim() == v
-                            };
-                            if theme::pill(ui, l, selected).clicked() {
-                                let val = if v == "auto" { "" } else { v };
-                                match script::set_meta(&s.path, "@vision", val) {
-                                    Ok(_) => self.strata_vision_cache = val.to_string(),
-                                    Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let cur = self.strata_vision_cache.clone();
+                            for (v, l) in [
+                                ("auto", i18n::t("自动（推荐）")),
+                                ("on", i18n::t("开启")),
+                                ("gpu", "GPU"),
+                                ("cpu", "CPU"),
+                                ("off", i18n::t("关闭")),
+                            ] {
+                                let selected = if v == "auto" {
+                                    cur.trim().is_empty() || cur.trim() == "auto"
+                                } else {
+                                    cur.trim() == v
+                                };
+                                if theme::pill(ui, l, selected).clicked() {
+                                    let val = if v == "auto" { "" } else { v };
+                                    match script::set_meta(&s.path, "@vision", val) {
+                                        Ok(_) => self.strata_vision_cache = val.to_string(),
+                                        Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                                    }
                                 }
                             }
-                        }
+                        });
+                        ui.label(
+                            egui::RichText::new(i18n::t(
+                                "未检测到 --config 运行配置 JSON；如需指定自定义 mmproj 路径，可直接导入 Strata .json 配置",
+                            ))
+                            .weak()
+                            .size(11.0),
+                        );
                     });
                 }
                 ui.end_row();
@@ -2221,7 +2379,46 @@ impl App {
         let origin = self.tune_origin.clone().unwrap_or_default();
 
         ui.label(egui::RichText::new(i18n::t("只填想改的项，留空 = 用脚本原值；改动会标黄，脚本里没有的项会自动追加")).weak());
-        ui.add_space(6.0);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
+            if ui
+                .small_button(i18n::t("超长上下文省显存"))
+                .on_hover_text(i18n::t("q4_0 KV + FlashAttn + 显存自适应 + 上下文滚动 + 单并发"))
+                .clicked()
+            {
+                params.kv = "q4_0".to_string();
+                params.fa = "on".to_string();
+                params.fit = "on".to_string();
+                params.context_shift = "on".to_string();
+                params.parallel = "1".to_string();
+            }
+            if ui
+                .small_button(i18n::t("代码 / 思考优先"))
+                .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256"))
+                .clicked()
+            {
+                params.kv = "q8_0".to_string();
+                params.fa = "on".to_string();
+                params.think = "on".to_string();
+                params.reasoning_format = "deepseek".to_string();
+                params.jinja = true;
+                params.cache_reuse = "256".to_string();
+                params.parallel = "1".to_string();
+            }
+            if ui
+                .small_button(i18n::t("多并发服务"))
+                .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存"))
+                .clicked()
+            {
+                params.kv = "q8_0".to_string();
+                params.fa = "on".to_string();
+                params.kv_unified = "on".to_string();
+                params.parallel = "4".to_string();
+                params.cache_ram = "8192".to_string();
+            }
+        });
+        ui.add_space(4.0);
 
         // 布局：每行 [标签 | 输入框 | 原值提示]
         let none_lbl = i18n::t("无");
@@ -2441,22 +2638,25 @@ impl App {
                     i18n::t("视觉文件 (--mmproj)"),
                     i18n::t("指定任意目录下的 mmproj-*.gguf 视觉投影文件，保存后写入脚本的 --mmproj 参数"),
                 );
-                ui.horizontal(|ui| {
-                    let mm_changed = params.mmproj.trim() != origin.mmproj.trim();
-                    let mut te = egui::TextEdit::singleline(&mut params.mmproj)
-                        .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf"))
-                        .desired_width(260.0);
-                    if mm_changed {
-                        te = te.text_color(egui::Color32::from_rgb(230, 180, 60));
-                    }
-                    ui.add(te);
-                    if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
-                        pick_script_mmproj = true;
-                    }
-                    if !params.mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
-                        params.mmproj.clear();
-                        params.vision = "off".to_string();
-                    }
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let mm_changed = params.mmproj.trim() != origin.mmproj.trim();
+                        let mut te = egui::TextEdit::singleline(&mut params.mmproj)
+                            .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf"))
+                            .desired_width(260.0);
+                        if mm_changed {
+                            te = te.text_color(egui::Color32::from_rgb(230, 180, 60));
+                        }
+                        ui.add(te);
+                        if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                            pick_script_mmproj = true;
+                        }
+                        if !params.mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                            params.mmproj.clear();
+                            params.vision = "off".to_string();
+                        }
+                    });
+                    mmproj_missing_warn(ui, &params.mmproj);
                 });
                 ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.mmproj.is_empty() { none_lbl } else { &origin.mmproj })).weak());
                 ui.end_row();

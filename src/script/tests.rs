@@ -1960,3 +1960,66 @@ fn test_tune_params_custom_mmproj_roundtrip() {
     let p4 = TuneParams::from_content(&out_off);
     assert_eq!(p4.vision, "off");
 }
+
+#[test]
+fn test_win11_imported_bat_var_expansion_and_model_fallback() {
+    let Some(td) = unit_tests::test_tmp_dir("win11_bat") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let cfg = td.join("strata-iq3_xxs.json");
+    std::fs::write(
+        &cfg,
+        r#"{
+  "args": ["--max-context", "131072"],
+  "model_name": "qwen3.8-flash-next-iq3_xxs",
+  "port": 8080
+}"#,
+    )
+    .unwrap();
+
+    // 1. Strata run-*.bat 通过 set 变量 + %~dp0 指定 --config，且无 --model
+    let strata_bat = concat!(
+        "@echo off\r\n",
+        "set \"CFG=%~dp0strata-iq3_xxs.json\"\r\n",
+        "\"C:\\py\\python.exe\" \"serve\\server.py\" --engine strata --config \"%CFG%\" --port 8080\r\n",
+    );
+    let resolved_cfg = strata_run_config_path(strata_bat, &td).expect("应展开 %CFG% 与 %~dp0 找到 JSON");
+    assert_eq!(resolved_cfg, cfg);
+    assert_eq!(
+        strata_model_from_config(&resolved_cfg).as_deref(),
+        Some("qwen3.8-flash-next-iq3_xxs")
+    );
+
+    // 2. 自引用变量（如 set PATH=%PATH%;...）不得触发死循环
+    let self_ref = "set \"CFG=%CFG%\\sub\"\r\npython server.py --config \"%CFG%\"\r\n";
+    assert!(strata_run_config_path(self_ref, &td).is_none());
+
+    // 3. 外部导入的 llama.cpp .bat 无 set MODEL=，直接用 -m 传路径且通过 %BIN% 启动
+    let llama_bat = concat!(
+        "@echo off\r\n",
+        "set \"BIN=D:\\llama\\llama-server.exe\"\r\n",
+        "set \"MDIR=%~dp0models\"\r\n",
+        "\"%BIN%\" -m \"%MDIR%\\qwen.gguf\" --port 8092\r\n",
+    );
+    let model_path = extract_model_path_in(llama_bat, Some(&td)).expect("应从 -m 提取模型路径");
+    assert!(
+        model_path.ends_with("models\\qwen.gguf") || model_path.ends_with("models/qwen.gguf"),
+        "应展开 %MDIR% 与 %~dp0：{model_path}"
+    );
+    // 通过 %BIN% 调用时，apply_tune 也应正确追加 --mmproj 与参数
+    let mut tp = TuneParams::from_content(llama_bat);
+    tp.vision = "on".to_string();
+    tp.mmproj = r"D:\Vision\mmproj.gguf".to_string();
+    let updated = apply_tune(llama_bat, &tp);
+    assert!(updated.contains(r"--mmproj D:\Vision\mmproj.gguf"), "{updated}");
+
+    // 4. `strata launch` 脚本识别为 ScriptKind::Strata
+    assert_eq!(
+        detect_kind_from_content("@echo off\r\nstrata launch --model-path D:\\m.gguf\r\n"),
+        Some(ScriptKind::Strata)
+    );
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
