@@ -1273,6 +1273,58 @@ pub(super) fn port_pid(port: &str) -> Option<String> {
     }
 }
 
+/// 外部占用端口的进程摘要（零子进程开销，直接从端口缓存 + 进程快照解析）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalPortOccupant {
+    pub pid: u32,
+    pub name: String,
+    /// 若该外部进程是 Strata `serve.server --config <path.json>`，记录其 JSON 配置路径。
+    pub strata_config: Option<std::path::PathBuf>,
+}
+
+pub(super) fn external_port_info_from_pid(pid: u32, procs: &str) -> Option<ExternalPortOccupant> {
+    if pid == 0 {
+        return None;
+    }
+    let line = procs.lines().find(|l| {
+        l.split('|')
+            .next()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            == Some(pid)
+    });
+    let Some(line) = line else {
+        return Some(ExternalPortOccupant {
+            pid,
+            name: String::new(),
+            strata_config: None,
+        });
+    };
+    let (name, cmd) = split_proc_line(line);
+    let strata_config = if proc_matches_kind(name, cmd, ScriptKind::Strata) {
+        extract_cli_config_arg(cmd)
+            .filter(|p| p.to_ascii_lowercase().ends_with(".json"))
+            .map(std::path::PathBuf::from)
+    } else {
+        None
+    };
+    Some(ExternalPortOccupant {
+        pid,
+        name: name.to_string(),
+        strata_config,
+    })
+}
+
+/// 查询指定端口上当前监听的进程信息（走 1.2s 缓存与现有进程快照，零 UI 阻塞）。
+pub fn external_port_info(port: &str, procs: &str) -> Option<ExternalPortOccupant> {
+    let want = port.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let pids = listening_port_pids();
+    let &pid = pids.get(want)?;
+    external_port_info_from_pid(pid, procs)
+}
+
 /// 结合端口监听 PID 与进程快照判断模型库直启条目是否在跑（纯逻辑，便于单测）。
 pub(super) fn match_model_in_procs(
     model: &crate::model_store::LlamaModel,
@@ -1280,52 +1332,41 @@ pub(super) fn match_model_in_procs(
     procs: &str,
     owned_by_launcher: bool,
 ) -> bool {
-    if procs.is_empty() {
+    if procs.is_empty() || pid == 0 {
         return false;
     }
     let name = std::path::Path::new(&model.path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let pid_line = if pid != 0 {
-        procs.lines().find(|l| {
-            l.split('|')
-                .next()
-                .and_then(|p| p.trim().parse::<u32>().ok())
-                == Some(pid)
-        })
-    } else {
-        None
-    };
+    let pid_line = procs.lines().find(|l| {
+        l.split('|')
+            .next()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            == Some(pid)
+    });
     // Strata 直启服务的监听进程通常是 `python.exe -m serve.server ...`，命令行里常不含模型文件名；
-    // 改为校验监听进程确属 Strata 引擎，并结合启动器归属或文件名命中判定。
+    // 校验监听进程确属 Strata 引擎，并严格要求由启动器拉起或在 Strata 进程命令行中命中模型文件名，
+    // 防止外部未导入脚本使用同端口时误把模型库条目点亮。
     if resolve_engine(model) == "strata" {
-        if pid == 0 {
-            return false;
-        }
-        let is_strata_proc = match pid_line {
-            Some(line) => {
-                let (pname, cmd) = split_proc_line(line);
-                let low = pname.to_lowercase();
-                let is_py = low.starts_with("python") || low.starts_with("pythonw");
-                let c = cmd.to_lowercase();
-                low.starts_with("strata")
-                    || (is_py && (c.contains("strata") || c.contains("serve.server")))
-            }
-            None => true,
+        let Some(line) = pid_line else {
+            return owned_by_launcher;
         };
-        if !is_strata_proc {
+        let (pname, cmd) = split_proc_line(line);
+        if !proc_matches_kind(pname, cmd, ScriptKind::Strata) {
             return false;
         }
-        return owned_by_launcher || (!name.is_empty() && procs.contains(name));
+        return owned_by_launcher || (!name.is_empty() && strata_procs_mention(procs, name));
     }
     if name.is_empty() {
         return false;
     }
     if let Some(line) = pid_line {
-        return line.contains(name);
+        return line
+            .to_ascii_lowercase()
+            .contains(&name.to_ascii_lowercase());
     }
-    procs.contains(name)
+    owned_by_launcher
 }
 
 /// 模型库里直接启动的模型是否在跑（按端口与进程快照判断）。
@@ -1341,7 +1382,8 @@ pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> boo
     let Some(&pid) = pids.get(port.trim()) else {
         return false;
     };
-    let owned = launch_pid_alive(&key) || port_override.as_deref() == Some(port.trim());
+    // 仅当本启动器记录的 PID 仍存活时才视为本条目归属，不拿可能过期的持久化 port_override 误认外部进程
+    let owned = launch_pid_alive(&key);
     match_model_in_procs(model, pid, procs, owned)
 }
 

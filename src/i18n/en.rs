@@ -752,4 +752,10 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("已还原配置备份（共 {} 个模型；原配置已快照为 {}）", "Config backup restored ({} models; previous config saved as {})"),
     ("暂无可复制的日志内容", "No log content to copy"),
     ("（当前筛选下没有匹配的日志行）", "(No log lines match the current filter)"),
+    ("NVIDIA GPU 利用率（低功耗 P8 空闲状态下已按当前频率折算，避免桌面重绘导致虚高）", "NVIDIA GPU utilization (scaled by current clock in idle P8 state to avoid inflated desktop repaint spikes)"),
+    ("搜索日志关键词…", "Search log keywords…"),
+    ("自动换行", "Word wrap"),
+    ("⚠ 端口 {} 正被外部进程占用（PID {}）", "⚠ Port {} is in use by an external process (PID {})"),
+    ("⚠ 端口 {} 正被外部进程占用（{} · PID {}）", "⚠ Port {} is in use by an external process ({} · PID {})"),
+    ("导入该 Strata 配置", "Import this Strata config"),
 ];

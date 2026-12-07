@@ -83,7 +83,6 @@ impl eframe::App for App {
         } else {
             std::time::Duration::from_secs(10)
         };
-        ctx.request_repaint_after(poll_interval.saturating_sub(self.last_refresh.elapsed()));
 
         // 后台进程/GPU 探测、scripts 扫描完成后立刻同步到界面（不触发 UI 线程同步扫盘）
         let probe_ready = self
@@ -103,6 +102,8 @@ impl eframe::App for App {
             self.spawn_scan(ctx);
             self.last_refresh = std::time::Instant::now();
         }
+        // 放在重置 last_refresh 之后再安排下一次定时唤醒，避免每到轮询点多触发一帧 0ms 重绘干扰 GPU 采样
+        ctx.request_repaint_after(poll_interval.saturating_sub(self.last_refresh.elapsed()));
 
         // 轮询 bench 结果（后台完成时会主动 request_repaint，这里仅 250ms 兜底防空转抢 GPU）
         if self.bench_running {
@@ -692,7 +693,12 @@ impl eframe::App for App {
                     };
                     theme::chip(ui, &mem_chip, th.text_weak);
                     theme::chip(ui, &self.status.temp, th.text_weak);
-                    theme::chip(ui, &format!("GPU {}", self.status.util), th.text_weak);
+                    let gpu_chip = theme::chip(ui, &format!("GPU {}", self.status.util), th.text_weak);
+                    if cfg!(target_os = "windows") {
+                        gpu_chip.on_hover_text(i18n::t(
+                            "NVIDIA GPU 利用率（低功耗 P8 空闲状态下已按当前频率折算，避免桌面重绘导致虚高）",
+                        ));
+                    }
                     if let Some((_, ver)) = self.update_ready.clone() {
                         ui.add_space(6.0);
                         let btn = egui::Button::new(
@@ -1895,6 +1901,9 @@ impl eframe::App for App {
                     }
                 });
 
+                if !s.running && !s.loading {
+                    self.external_port_banner(ui, &s.port);
+                }
                 ui.add_space(8.0);
 
                 match self.tab {
@@ -2374,6 +2383,9 @@ impl eframe::App for App {
                     }
                 });
 
+                if !mactive {
+                    self.external_port_banner(ui, &mport);
+                }
                 ui.add_space(8.0);
 
                 if self.tab == Tab::Tune {
@@ -2392,15 +2404,37 @@ impl eframe::App for App {
                             }
                             ui.separator();
                         }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.log_search)
+                                .hint_text(i18n::t("搜索日志关键词…"))
+                                .desired_width(145.0),
+                        );
+                        if !self.log_search.is_empty()
+                            && ui
+                                .small_button("×")
+                                .on_hover_text(i18n::t("清空搜索"))
+                                .clicked()
+                        {
+                            self.log_search.clear();
+                        }
+                        if theme::pill(ui, i18n::t("自动换行"), self.log_wrap).clicked() {
+                            self.log_wrap = !self.log_wrap;
+                        }
+                        ui.separator();
                         if ui.button(i18n::t("刷新日志")).clicked() {
                             self.log_cache = script::read_model_log_tail(&m, 200);
                             self.log_gen = self.log_gen.wrapping_add(1);
                         }
                         if ui.button(i18n::t("复制全部")).clicked() {
                             let text = if self.log_show_launch {
-                                self.launch_log.join("\n")
+                                let joined = self.launch_log.join("\n");
+                                super::logs::filter_log_lines(&joined, 0, &self.log_search)
                             } else {
-                                super::logs::filter_log_lines(&self.log_cache, self.log_level_filter)
+                                super::logs::filter_log_lines(
+                                    &self.log_cache,
+                                    self.log_level_filter,
+                                    &self.log_search,
+                                )
                             };
                             if text.trim().is_empty() {
                                 self.set_msg(i18n::t("暂无可复制的日志内容"), false);
@@ -2422,32 +2456,34 @@ impl eframe::App for App {
                         ui.monospace(script::model_log_path_display(&m));
                     });
                     // 用满剩余高度：日志短的时候也不会在下方留一大块空白
-                    let log_height = ui.available_height().max(120.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(log_height)
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                        if self.log_show_launch {
-                            if self.launch_log.is_empty() {
-                                ui.label(egui::RichText::new(i18n::t("还没有启动记录")).weak());
-                            } else {
-                                for line in &self.launch_log {
-                                    ui.monospace(egui::RichText::new(line).size(11.0));
-                                }
-                            }
+                    if self.log_show_launch {
+                        if self.launch_log.is_empty() {
+                            ui.label(egui::RichText::new(i18n::t("还没有启动记录")).weak());
                         } else {
-                            let filtered = super::logs::filter_log_lines(&self.log_cache, self.log_level_filter);
-                            let text: &str = if self.log_cache.is_empty() {
-                                i18n::t("（暂无日志，启动模型后写入）")
-                            } else if filtered.is_empty() {
+                            let joined = self.launch_log.join("\n");
+                            let filtered = super::logs::filter_log_lines(&joined, 0, &self.log_search);
+                            let shown: &str = if filtered.is_empty() {
                                 i18n::t("（当前筛选下没有匹配的日志行）")
                             } else {
                                 filtered.as_str()
                             };
-                            ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(11.0)));
+                            super::logs::show_log_scroll(ui, "model_log_launch", shown, self.log_wrap);
                         }
-                    });
+                    } else {
+                        let filtered = super::logs::filter_log_lines(
+                            &self.log_cache,
+                            self.log_level_filter,
+                            &self.log_search,
+                        );
+                        let text: &str = if self.log_cache.is_empty() {
+                            i18n::t("（暂无日志，启动模型后写入）")
+                        } else if filtered.is_empty() {
+                            i18n::t("（当前筛选下没有匹配的日志行）")
+                        } else {
+                            filtered.as_str()
+                        };
+                        super::logs::show_log_scroll(ui, "model_log_live", text, self.log_wrap);
+                    }
                 } else if self.tab == Tab::Usage {
                     let strata_opt = if is_strata {
                         Some(UsageStrata::ModelPreset {
@@ -2904,6 +2940,100 @@ impl eframe::App for App {
                 egui::FontId::proportional(20.0),
                 egui::Color32::WHITE,
             );
+        }
+    }
+}
+
+impl App {
+    /// 当目标端口正被未纳入本启动器管理的外部进程占用时，在详情页展示告警横幅；
+    /// 若该外部进程是带 `--config <path.json>` 的 Strata 实例且文件存在，提供一键导入按钮。
+    fn external_port_banner(&mut self, ui: &mut egui::Ui, port: &str) {
+        let port = port.trim();
+        if port.is_empty() {
+            return;
+        }
+        let managed_on_port = self
+            .scripts
+            .iter()
+            .any(|x| (x.running || x.loading) && x.port.trim() == port)
+            || self
+                .model_states
+                .values()
+                .any(|(r, l, p)| (*r || *l) && p.trim() == port);
+        if managed_on_port {
+            return;
+        }
+        let procs = self.procs_now();
+        let Some(occ) = script::external_port_info(port, &procs) else {
+            return;
+        };
+        let th = theme::Theme::from_ctx(ui.ctx());
+        let banner_text = if occ.name.is_empty() {
+            crate::tf!("⚠ 端口 {} 正被外部进程占用（PID {}）", port, occ.pid)
+        } else {
+            crate::tf!(
+                "⚠ 端口 {} 正被外部进程占用（{} · PID {}）",
+                port,
+                occ.name,
+                occ.pid
+            )
+        };
+        let mut import_cfg: Option<std::path::PathBuf> = None;
+        ui.add_space(6.0);
+        egui::Frame::none()
+            .fill(if th.dark {
+                egui::Color32::from_rgb(56, 42, 18)
+            } else {
+                egui::Color32::from_rgb(254, 243, 199)
+            })
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(230, 180, 60)))
+            .rounding(8.0)
+            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(banner_text)
+                            .size(12.0)
+                            .color(if th.dark {
+                                egui::Color32::from_rgb(252, 211, 77)
+                            } else {
+                                egui::Color32::from_rgb(146, 64, 14)
+                            }),
+                    );
+                    if let Some(cfg_path) = occ.strata_config.as_ref() {
+                        let pstr = cfg_path.display().to_string();
+                        if file_exists_cached(&pstr)
+                            && ui
+                                .small_button(i18n::t("导入该 Strata 配置"))
+                                .on_hover_text(&pstr)
+                                .clicked()
+                        {
+                            import_cfg = Some(cfg_path.clone());
+                        }
+                    }
+                });
+            });
+        if let Some(cfg_path) = import_cfg {
+            match script::import_strata_json_config(
+                &cfg_path,
+                &self.scripts,
+                &self.config.strata_path,
+            ) {
+                Ok(dst) => {
+                    let fname = dst
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.selected = Some(SelectedItem::Script(dst));
+                    self.tab = Tab::Detail;
+                    self.strata_meta_path = None;
+                    self.strata_params_num = None;
+                    self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
+                    self.refresh();
+                }
+                Err(e) => self.set_msg(e, true),
+            }
         }
     }
 }

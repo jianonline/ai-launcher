@@ -531,32 +531,13 @@ pub fn all_processes() -> String {
 }
 
 // ============ Windows：NVIDIA nvidia-smi ============
-#[cfg(target_os = "windows")]
-fn probe_windows_gpu() -> SystemStatus {
-    // 无 NVIDIA 显卡时做短期负缓存，避免周期性空跑 nvidia-smi。
-    // 超时给到 5 秒：驱动繁忙或混合显卡里 dGPU 刚唤醒时，nvidia-smi 常常要 2~4 秒才答；
-    // 负缓存只留 20 秒：真的没卡时省掉重复 spawn，但「这次没答上来」不会把界面锁成 "-" 一分钟。
-    static NO_GPU_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
-        std::sync::OnceLock::new();
-    let neg = NO_GPU_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
-    if let Some(until) = *neg.lock().unwrap_or_else(|e| e.into_inner()) {
-        if std::time::Instant::now() < until {
-            return SystemStatus::default();
-        }
-    }
-    let out = run_stdout_timeout(
-        "nvidia-smi",
-        &[
-            "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
-            "--format=csv,noheader,nounits",
-        ],
-        std::time::Duration::from_secs(5),
-    );
-    if out.trim().is_empty() {
-        *neg.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
-        return SystemStatus::default();
-    }
+/// 解析 `nvidia-smi --query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu[,pstate,clocks.current.graphics,clocks.max.graphics]`
+/// 的 CSV 输出，返回 `(vram_text, max_temp, max_util)`。
+/// Windows WDDM 下 GPU 空闲降频到低功耗档（P5~P12，常见 P8 仅 210 MHz）时，
+/// 少量桌面合成/OpenGL 帧就会让 NVML `utilization.gpu` 飙到 20%~45%；
+/// 仅在低功耗 P-state（>= P5）按 `cur_clock / max_clock` 折算等效占用，高负载 P0~P3 保持原值。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_gpu_csv(out: &str) -> Option<(String, Option<f64>, Option<f64>)> {
     let mut sum_used = 0.0_f64;
     let mut sum_total = 0.0_f64;
     let mut cards = 0usize;
@@ -574,9 +555,28 @@ fn probe_windows_gpu() -> SystemStatus {
         if let Some(Ok(t)) = parts.get(2).map(|s| s.parse::<f64>()) {
             max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
         }
-        if let Some(Ok(u)) = parts.get(3).map(|s| s.parse::<f64>()) {
+        if let Some(Ok(raw_u)) = parts.get(3).map(|s| s.parse::<f64>()) {
+            let mut u = raw_u.clamp(0.0, 100.0);
+            if let (Some(ps), Some(cur_s), Some(max_s)) = (parts.get(4), parts.get(5), parts.get(6)) {
+                let plevel = ps
+                    .trim()
+                    .strip_prefix(['P', 'p'])
+                    .and_then(|d| d.parse::<u32>().ok());
+                if let (Some(pl), Ok(cur_clk), Ok(max_clk)) = (
+                    plevel,
+                    cur_s.parse::<f64>(),
+                    max_s.parse::<f64>(),
+                ) {
+                    if pl >= 5 && cur_clk > 0.0 && max_clk > cur_clk {
+                        u = (u * (cur_clk / max_clk)).clamp(0.0, 100.0);
+                    }
+                }
+            }
             max_util = Some(max_util.map_or(u, |prev| prev.max(u)));
         }
+    }
+    if cards == 0 && max_temp.is_none() && max_util.is_none() {
+        return None;
     }
     let vram = if cards == 0 {
         "?".to_string()
@@ -585,10 +585,70 @@ fn probe_windows_gpu() -> SystemStatus {
     } else {
         format!("{:.1} / {:.1} GB", sum_used, sum_total)
     };
+    Some((vram, max_temp, max_util))
+}
+
+/// Windows GPU 利用率轻度平滑：滤除单帧毛刺，但在推理起停（跳变 >= 35%）时立刻跟进。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn smooth_windows_gpu_util(prev: Option<f64>, cur: f64) -> f64 {
+    let cur = cur.clamp(0.0, 100.0);
+    match prev {
+        Some(p) if (cur - p).abs() < 35.0 => (p * 0.4 + cur * 0.6).clamp(0.0, 100.0),
+        _ => cur,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_gpu() -> SystemStatus {
+    // 无 NVIDIA 显卡时做短期负缓存，避免周期性空跑 nvidia-smi。
+    // 超时给到 5 秒：驱动繁忙或混合显卡里 dGPU 刚唤醒时，nvidia-smi 常常要 2~4 秒才答；
+    // 负缓存只留 20 秒：真的没卡时省掉重复 spawn，但「这次没答上来」不会把界面锁成 "-" 一分钟。
+    static NO_GPU_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    static PREV_UTIL: std::sync::OnceLock<std::sync::Mutex<Option<f64>>> =
+        std::sync::OnceLock::new();
+    let neg = NO_GPU_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some(until) = *neg.lock().unwrap_or_else(|e| e.into_inner()) {
+        if std::time::Instant::now() < until {
+            return SystemStatus::default();
+        }
+    }
+    let out = run_stdout_timeout(
+        "nvidia-smi",
+        &[
+            "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics",
+            "--format=csv,noheader,nounits",
+        ],
+        std::time::Duration::from_secs(5),
+    );
+    // 极少数老驱动/虚拟 GPU 若不支持 clocks/pstate 字段导致解析失败，回退到基础 4 列查询
+    let parsed = parse_windows_gpu_csv(&out).or_else(|| {
+        let fallback = run_stdout_timeout(
+            "nvidia-smi",
+            &[
+                "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            std::time::Duration::from_secs(5),
+        );
+        parse_windows_gpu_csv(&fallback)
+    });
+    let Some((vram, max_temp, raw_util)) = parsed else {
+        *neg.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
+        return SystemStatus::default();
+    };
+    let util_val = raw_util.map(|cur| {
+        let cell = PREV_UTIL.get_or_init(|| std::sync::Mutex::new(None));
+        let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let smoothed = smooth_windows_gpu_util(*g, cur);
+        *g = Some(smoothed);
+        smoothed
+    });
     SystemStatus {
         vram,
         temp: max_temp.map(|t| format!("{:.0}°C", t)).unwrap_or_else(|| "-".to_string()),
-        util: max_util.map(|u| format!("{:.0}%", u)).unwrap_or_else(|| "-".to_string()),
+        util: util_val.map(|u| format!("{:.0}%", u)).unwrap_or_else(|| "-".to_string()),
     }
 }
 
@@ -2387,6 +2447,38 @@ mod tests {
         assert_eq!(parse_macos_gpu_stats(ioreg_m4), (Some(48), None, Some(711294976)));
         let ioreg_dgpu = r#"      "PerformanceStatistics" = {"Renderer Utilization %"=62,"Temperature(C)"=58}"#;
         assert_eq!(parse_macos_gpu_stats(ioreg_dgpu), (Some(62), Some(58), None));
+    }
+
+    #[test]
+    fn test_windows_gpu_csv_pstate_scaling_and_smoothing() {
+        // Win11 空闲 P8（210 / 2520 MHz）时，36% 桌面/OpenGL 采样应折算为约 3%
+        let p8 = "1024, 24576, 42, 36, P8, 210, 2520\n";
+        let (vram, temp, util) = parse_windows_gpu_csv(p8).unwrap();
+        assert_eq!(vram, "1.0 / 24.0 GB");
+        assert_eq!(temp, Some(42.0));
+        assert!((util.unwrap() - 3.0).abs() < 0.05);
+
+        // 推理高负载 P2（2100 / 2520 MHz）时，98% 应保持原值不被折算压低
+        let p2 = "18432, 24576, 71, 98, P2, 2100, 2520\n";
+        let (_, _, util_p2) = parse_windows_gpu_csv(p2).unwrap();
+        assert_eq!(util_p2, Some(98.0));
+
+        // 多卡：0 号卡空闲 P8 36%（折算 3%），1 号卡推理 P0 92%，应取 92%
+        let multi = "1024, 24576, 40, 36, P8, 210, 2520\n16384, 24576, 68, 92, P0, 2520, 2520\n";
+        let (mv, mt, mu) = parse_windows_gpu_csv(multi).unwrap();
+        assert_eq!(mv, "17.0 / 48.0 GB (2x)");
+        assert_eq!(mt, Some(68.0));
+        assert_eq!(mu, Some(92.0));
+
+        // 4 列回退格式应兼容
+        let fb = "2048, 8192, 55, 44\n";
+        let (_, _, ufb) = parse_windows_gpu_csv(fb).unwrap();
+        assert_eq!(ufb, Some(44.0));
+
+        // 平滑：小幅波动做 EMA，大幅起停跳变立刻响应
+        assert!((smooth_windows_gpu_util(Some(4.0), 14.0) - 10.0).abs() < 0.01);
+        assert_eq!(smooth_windows_gpu_util(Some(4.0), 92.0), 92.0);
+        assert_eq!(smooth_windows_gpu_util(None, 7.0), 7.0);
     }
 
     #[test]

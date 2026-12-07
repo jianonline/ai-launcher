@@ -226,6 +226,10 @@ struct App {
     log_show_launch: bool,
     /// 日志页级别筛选：0 = 全部 / 1 = WARN+ / 2 = ERROR
     log_level_filter: u8,
+    /// 日志页关键词搜索
+    log_search: String,
+    /// 日志页是否自动换行（false 时支持横向滚动看宽表格/长命令）
+    log_wrap: bool,
     /// 用量页：后台线程拉取 /metrics 的缓存（端口 → 结果），绝不在 UI 线程同步阻塞
     usage_cache: UsageCache,
     usage_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -521,6 +525,8 @@ impl App {
             launch_log,
             log_show_launch: false,
             log_level_filter: 0,
+            log_search: String::new(),
+            log_wrap: true,
             usage_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             usage_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             usage_view: None,
@@ -1172,9 +1178,15 @@ impl App {
         self.model_states.clear();
         let mut active_models = 0usize;
         for m in &self.model_store.models {
+            let mkey = format!("m:{}", m.name);
             let running = script::model_running(m, &procs);
             let loading = !running && script::model_loading(m, &procs);
-            let port = script::port_override_for(&format!("m:{}", m.name)).unwrap_or_else(|| {
+            if let Some(lp) = script::port_override_for(&mkey) {
+                if !running && !loading && !script::port_listening(&lp) {
+                    script::clear_port_override(&mkey);
+                }
+            }
+            let port = script::port_override_for(&mkey).unwrap_or_else(|| {
                 if m.port.is_empty() {
                     script::model_default_port(m).to_string()
                 } else {

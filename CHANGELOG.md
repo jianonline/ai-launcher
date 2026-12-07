@@ -5,6 +5,50 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.11] - 2026-12-07
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 Win11 顶栏与状态卡 GPU 使用率虚高 (`src/system.rs`、`src/ui/panels.rs`)**：
+  - `probe_windows_gpu()` 新增 `parse_windows_gpu_csv()` 与 `smooth_windows_gpu_util()`，扩展 `nvidia-smi` 查询 `pstate,clocks.current.graphics,clocks.max.graphics`（不兼容驱动自动回退 4 列）：在低功耗空闲档（`P5`～`P12`，常见 `P8` 仅 210 MHz）按 `cur_clock / max_clock` 折算等效占用，避免 Win11 WDDM 桌面合成/OpenGL 重绘导致 NVML `utilization.gpu` 虚高至 20%～45%；而在高负载推理档（`P0`～`P3`）保持原值不折算。同时对小幅波动做轻度 EMA 平滑、大跳变（≥35%）即时响应，并在顶栏 GPU 标签补充悬停说明。
+  - 修复 `panels.rs` 在轮询到点前调用 `request_repaint_after(Duration::ZERO)` 导致每 3s/10s 多触发一帧 0ms OpenGL 重绘干扰 GPU 采样的问题（改为在重置 `last_refresh` 后安排下一次定时唤醒）。
+- **收紧模型库 Strata 直启状态识别 (`src/script/process.rs`、`src/main.rs`)**：
+  - `model_running()` 移除对持久化 `port_override` 的归属放行，仅在启动器记录的 PID 仍存活时视为本条目归属；`match_model_in_procs()` 在 `pid_line` 缺失时要求 `owned_by_launcher`，Strata 进程文件名匹配改为 `strata_procs_mention()` 避免无关进程串台；`refresh_state()` 同步清理失效的模型库 `port_overrides`。
+
+#### 新增与改进 (Added & Improved)
+- **外部端口占用告警横幅与一键导入 Strata 配置 (`src/script/process.rs`、`src/ui/panels.rs`)**：
+  - 新增零阻塞 `external_port_info()`（直接复用端口缓存与进程快照）；当脚本或模型未运行、且端口正被未纳入本启动器管理的外部进程占用时，详情页展示醒目的琥珀色横幅 `⚠ 端口 X 正被外部进程占用（进程名 · PID）`。
+  - 若外部占用者是带 `--config <path.json>` 的 Strata 实例且 JSON 文件存在，横幅直接提供 **「导入该 Strata 配置」** 一键按钮，导入后自动切换并接管状态显示。
+- **日志面板关键词搜索与自动换行切换 (`src/main.rs`、`src/ui/logs.rs`、`src/ui/panels.rs`)**：
+  - 脚本日志页与模型库日志页均新增关键词搜索框（支持不区分大小写子串过滤，联动「运行日志」「操作记录」与「复制全部」）以及 **「自动换行」** 开关（关闭时自动切换双向滚动查看宽表格/长命令）。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 6 条新增译文（共 757 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 测试 (Testing)
+- 新增 `system::tests::test_windows_gpu_csv_pstate_scaling_and_smoothing`、`script::tests::test_external_port_info_and_strict_model_matching`，并扩展 `ui::logs::log_filter_tests::test_filter_log_lines_levels` 回归测试。
+
+### English
+
+#### Fixed
+- **Fixed inflated GPU utilization readings on Windows 11 (`src/system.rs`, `src/ui/panels.rs`)**:
+  - Added `parse_windows_gpu_csv()` and `smooth_windows_gpu_util()`, extending `nvidia-smi` queries with `pstate,clocks.current.graphics,clocks.max.graphics` (with automatic fallback to the 4-column query): scales down raw NVML `utilization.gpu` by `cur_clock / max_clock` only in low-power idle P-states (`P5`–`P12`, e.g. `P8` at 210 MHz) so WDDM desktop/OpenGL repaints no longer spike idle readings to 20–45%, while preserving unscaled readings in active compute P-states (`P0`–`P3`). Added light EMA smoothing with immediate snap on large (≥35%) load transitions and a Windows hover tooltip on the top-bar GPU chip.
+  - Moved `ctx.request_repaint_after(...)` after resetting `self.last_refresh` in `panels.rs` to eliminate an unnecessary 0ms back-to-back OpenGL repaint right as `nvidia-smi` spawns.
+- **Tightened Model Library Strata direct-launch detection (`src/script/process.rs`, `src/main.rs`)**:
+  - Removed stale persisted `port_override` ownership from `model_running()` (requiring live `launch_pid_alive`), tightened `match_model_in_procs()` when `pid_line` is absent and via `strata_procs_mention()`, and pruned stale Model Library `port_overrides` in `refresh_state()`.
+
+#### Added & Improved
+- **External port occupation warning banner & one-click Strata config import (`src/script/process.rs`, `src/ui/panels.rs`)**:
+  - Added zero-blocking `external_port_info()` reusing cached listening PIDs and process snapshots; when a stopped script or model's port is held by an unmanaged external process, Detail views show an amber warning banner with process name and PID.
+  - When the external occupant is a Strata `serve.server --config <path.json>` instance whose JSON exists on disk, the banner offers a one-click **"Import this Strata config"** button.
+- **Log panel keyword search & word-wrap toggle (`src/main.rs`, `src/ui/logs.rs`, `src/ui/panels.rs`)**:
+  - Added case-insensitive keyword search (wired into Runtime Log, Action History, and Copy All) and a **"Word wrap"** toggle (switching between vertical and 2D scroll) to both Script Log and Model Log tabs.
+- **5-language i18n parity**: Added all 6 new strings across `en`, `zh_tw`, `ja`, and `ko` (757 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Testing
+- Added `system::tests::test_windows_gpu_csv_pstate_scaling_and_smoothing` and `script::tests::test_external_port_info_and_strict_model_matching`, and expanded `ui::logs::log_filter_tests::test_filter_log_lines_levels`.
+
+---
+
 ## [v1.3.10] - 2026-12-07
 
 ### 简体中文

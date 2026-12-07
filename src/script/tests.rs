@@ -2178,3 +2178,56 @@ fn test_port_matches_script_prevents_external_strata_false_positive() {
     ));
 }
 
+#[test]
+fn test_external_port_info_and_strict_model_matching() {
+    let ext_procs = concat!(
+        "801|python.exe|\"C:\\py\\python.exe\" \"serve\\server.py\" --engine strata --config \"E:\\Strata\\strata-iq3_xxs.json\" --port 8080\n",
+        "802|nginx.exe|nginx.exe -c conf/nginx.conf\n",
+    );
+    let occ = super::process::external_port_info_from_pid(801, ext_procs).unwrap();
+    assert_eq!(occ.pid, 801);
+    assert_eq!(occ.name, "python.exe");
+    assert_eq!(
+        occ.strata_config,
+        Some(PathBuf::from(r"E:\Strata\strata-iq3_xxs.json"))
+    );
+
+    let occ2 = super::process::external_port_info_from_pid(802, ext_procs).unwrap();
+    assert_eq!(occ2.name, "nginx.exe");
+    assert_eq!(occ2.strata_config, None);
+
+    // 进程快照尚未包含该 PID 时仍返回 PID（name 为空）
+    let occ3 = super::process::external_port_info_from_pid(999, ext_procs).unwrap();
+    assert_eq!(occ3.pid, 999);
+    assert!(occ3.name.is_empty());
+    assert_eq!(occ3.strata_config, None);
+
+    // Strata 模型库条目：当 PID 不在快照里且未由启动器拉起时，不得误判为运行中
+    let strata_m = crate::model_store::LlamaModel {
+        name: "Inkling".to_string(),
+        path: "/models/inkling.strata".to_string(),
+        engine: "strata".to_string(),
+        ..Default::default()
+    };
+    assert!(!super::process::match_model_in_procs(
+        &strata_m,
+        999,
+        ext_procs,
+        false
+    ));
+    assert!(super::process::match_model_in_procs(
+        &strata_m,
+        999,
+        ext_procs,
+        true
+    ));
+    // 非 Strata 进程行即使含模型文件名也不得误判为 Strata 运行中
+    let unrelated = "803|notepad.exe|notepad.exe inkling.strata\n801|python.exe|python.exe -m serve.server --engine strata --port 8080\n";
+    assert!(!super::process::match_model_in_procs(
+        &strata_m,
+        801,
+        unrelated,
+        false
+    ));
+}
+

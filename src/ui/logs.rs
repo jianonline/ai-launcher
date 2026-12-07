@@ -18,9 +18,11 @@ fn fmt_bytes(n: u64) -> String {
     }
 }
 
-/// 按日志级别过滤行：`level = 0` 返回原文，`1` 保留 WARN/ERROR，`2` 仅保留 ERROR/FATAL/OOM。
-pub(crate) fn filter_log_lines(text: &str, level: u8) -> String {
-    if level == 0 || text.is_empty() {
+/// 按日志级别与关键词过滤行：`level = 0` 不限级别，`1` 保留 WARN/ERROR，`2` 仅保留 ERROR/FATAL/OOM；
+/// `keyword` 非空时再按不区分大小写的子串匹配。
+pub(crate) fn filter_log_lines(text: &str, level: u8, keyword: &str) -> String {
+    let kw = keyword.trim().to_ascii_lowercase();
+    if (level == 0 && kw.is_empty()) || text.is_empty() {
         return text.to_string();
     }
     let is_err = |low: &str| -> bool {
@@ -38,12 +40,14 @@ pub(crate) fn filter_log_lines(text: &str, level: u8) -> String {
     let mut out = String::new();
     for line in text.lines() {
         let low = line.to_ascii_lowercase();
-        let hit = if level >= 2 {
+        let level_ok = if level == 0 {
+            true
+        } else if level >= 2 {
             is_err(&low)
         } else {
             low.contains("warn") || is_err(&low)
         };
-        if hit {
+        if level_ok && (kw.is_empty() || low.contains(&kw)) {
             if !out.is_empty() {
                 out.push('\n');
             }
@@ -53,10 +57,34 @@ pub(crate) fn filter_log_lines(text: &str, level: u8) -> String {
     out
 }
 
+/// 渲染等宽日志文本：支持自动换行（纵向滚动）与不换行（双向滚动）。
+pub(crate) fn show_log_scroll(ui: &mut egui::Ui, id: &str, text: &str, wrap: bool) {
+    let max_h = ui.available_height().max(120.0);
+    let scroll = if wrap {
+        egui::ScrollArea::vertical()
+    } else {
+        egui::ScrollArea::both()
+    };
+    scroll
+        .id_salt(id)
+        .max_height(max_h)
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            let rich = egui::RichText::new(text).monospace().size(11.0);
+            let lbl = if wrap {
+                egui::Label::new(rich).wrap()
+            } else {
+                egui::Label::new(rich).extend()
+            };
+            ui.add(lbl);
+        });
+}
+
 impl App {
     /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
     pub(crate) fn log_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
-        // 顶部固定一行：运行日志 / 操作记录 切换 + 级别筛选 + 复制全部 + 清空日志
+        // 顶部固定一行：运行日志 / 操作记录 切换 + 级别筛选 + 关键词搜索 + 自动换行 + 复制全部 + 清空日志
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.log_show_launch, false, i18n::t("运行日志"));
             ui.selectable_value(&mut self.log_show_launch, true, i18n::t("操作记录"));
@@ -69,11 +97,29 @@ impl App {
                 }
                 ui.separator();
             }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.log_search)
+                    .hint_text(i18n::t("搜索日志关键词…"))
+                    .desired_width(145.0),
+            );
+            if !self.log_search.is_empty()
+                && ui
+                    .small_button("×")
+                    .on_hover_text(i18n::t("清空搜索"))
+                    .clicked()
+            {
+                self.log_search.clear();
+            }
+            if theme::pill(ui, i18n::t("自动换行"), self.log_wrap).clicked() {
+                self.log_wrap = !self.log_wrap;
+            }
+            ui.separator();
             if ui.button(i18n::t("复制全部")).clicked() {
                 let text = if self.log_show_launch {
-                    self.launch_log.join("\n")
+                    let joined = self.launch_log.join("\n");
+                    filter_log_lines(&joined, 0, &self.log_search)
                 } else {
-                    filter_log_lines(&self.log_cache, self.log_level_filter)
+                    filter_log_lines(&self.log_cache, self.log_level_filter, &self.log_search)
                 };
                 if text.trim().is_empty() {
                     self.set_msg(i18n::t("暂无可复制的日志内容"), false);
@@ -98,20 +144,18 @@ impl App {
         });
         ui.separator();
         if self.log_show_launch {
-            egui::ScrollArea::vertical()
-                .id_salt("log_launch")
-                .max_height(ui.available_height().max(120.0))
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if self.launch_log.is_empty() {
-                        ui.label(egui::RichText::new(i18n::t("还没有启动记录")).weak());
-                    } else {
-                        for line in &self.launch_log {
-                            ui.monospace(egui::RichText::new(line).size(11.0));
-                        }
-                    }
-                });
+            if self.launch_log.is_empty() {
+                ui.label(egui::RichText::new(i18n::t("还没有启动记录")).weak());
+            } else {
+                let joined = self.launch_log.join("\n");
+                let filtered = filter_log_lines(&joined, 0, &self.log_search);
+                let shown: &str = if filtered.is_empty() {
+                    i18n::t("（当前筛选下没有匹配的日志行）")
+                } else {
+                    filtered.as_str()
+                };
+                show_log_scroll(ui, "log_launch", shown, self.log_wrap);
+            }
         } else if s.running || s.loading {
             // 从日志 + 运行中 /metrics 提取速度
             let (prompt, eval) = if s.kind == ScriptKind::Llama {
@@ -147,7 +191,7 @@ impl App {
                 });
                 ui.separator();
             }
-            let filtered = filter_log_lines(&self.log_cache, self.log_level_filter);
+            let filtered = filter_log_lines(&self.log_cache, self.log_level_filter, &self.log_search);
             let log_text: &str = if self.log_cache.is_empty() {
                 i18n::t("（日志为空，模型可能还在初始化）")
             } else if filtered.is_empty() {
@@ -155,14 +199,7 @@ impl App {
             } else {
                 filtered.as_str()
             };
-            egui::ScrollArea::vertical()
-                .id_salt("log_live")
-                .max_height(ui.available_height().max(120.0))
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    ui.monospace(log_text);
-                });
+            show_log_scroll(ui, "log_live", log_text, self.log_wrap);
         } else {
             // 未运行：直接展示已缓存的日志尾部（切换条目与定时刷新时更新，避免每帧全量读盘）
             if self.log_cache.trim().is_empty() {
@@ -176,20 +213,13 @@ impl App {
                         .size(11.0),
                 );
                 ui.separator();
-                let filtered = filter_log_lines(&self.log_cache, self.log_level_filter);
+                let filtered = filter_log_lines(&self.log_cache, self.log_level_filter, &self.log_search);
                 let shown: &str = if filtered.is_empty() {
                     i18n::t("（当前筛选下没有匹配的日志行）")
                 } else {
                     filtered.as_str()
                 };
-                egui::ScrollArea::vertical()
-                    .id_salt("log_hist")
-                    .max_height(ui.available_height().max(120.0))
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.monospace(egui::RichText::new(shown).size(11.0));
-                    });
+                show_log_scroll(ui, "log_hist", shown, self.log_wrap);
             }
         }
     }
@@ -585,11 +615,14 @@ mod log_filter_tests {
     #[test]
     fn test_filter_log_lines_levels() {
         let log = "INFO server listening on 8080\nWARN kv cache tight\nERROR CUDA out of memory\nnormal line\n";
-        assert_eq!(filter_log_lines(log, 0), log);
+        assert_eq!(filter_log_lines(log, 0, ""), log);
         assert_eq!(
-            filter_log_lines(log, 1),
+            filter_log_lines(log, 1, ""),
             "WARN kv cache tight\nERROR CUDA out of memory"
         );
-        assert_eq!(filter_log_lines(log, 2), "ERROR CUDA out of memory");
+        assert_eq!(filter_log_lines(log, 2, ""), "ERROR CUDA out of memory");
+        assert_eq!(filter_log_lines(log, 0, "8080"), "INFO server listening on 8080");
+        assert_eq!(filter_log_lines(log, 1, "cuda"), "ERROR CUDA out of memory");
+        assert_eq!(filter_log_lines(log, 2, "kv cache"), "");
     }
 }
