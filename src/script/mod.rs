@@ -1489,20 +1489,114 @@ fn parse_llama_version(out: &str) -> String {
     String::new()
 }
 
-/// 检测模型是否支持视觉：检查同目录是否有 mmproj 文件。
-/// 返回找到的 mmproj 路径（None = 不支持视觉）。
+/// 判断文件是否为多模态视觉投影文件（支持 `.gguf` 与 `.strata` 两种格式）。
+/// 识别规则：
+/// - `.gguf`：文件名含 `mmproj`（如 `mmproj-F16.gguf`、`model.mmproj-Q8_0.gguf`）。
+/// - `.strata`：文件名含 `mmproj` / `projector` / `vision-proj` / `vision_proj` /
+///   `vision-encoder` / `vision_encoder` / `vl-proj` / `vl_proj`，或包含独立 `vision` 分段
+///   （如 `Inkling-2-Mini-Vision-v2.strata`、`Inkling-2-Mini-Vision.strata`）且不含主模型特征
+///   （`instruct` / `chat` / `base` / `sq10` / `sq15` / `sq20` / `sq64` / `sq96` / `sq128` / `sq-`）。
+pub fn is_vision_projector_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    if low.ends_with(".gguf") {
+        return low.contains("mmproj");
+    }
+    let Some(stem) = low.strip_suffix(".strata") else {
+        return false;
+    };
+    if stem.contains("mmproj")
+        || stem.contains("projector")
+        || stem.contains("vision-proj")
+        || stem.contains("vision_proj")
+        || stem.contains("vision-encoder")
+        || stem.contains("vision_encoder")
+        || stem.contains("vl-proj")
+        || stem.contains("vl_proj")
+    {
+        return true;
+    }
+    // 识别 Strata 原生视觉分片（如 `Inkling-2-Mini-Vision-v2.strata`），同时避免误伤含 Vision 的主模型
+    let tokens: Vec<&str> = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_vision_tok = tokens.contains(&"vision");
+    if !has_vision_tok {
+        return false;
+    }
+    let looks_main_model = tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "instruct" | "chat" | "base" | "sq" | "sq10" | "sq15" | "sq20" | "sq64" | "sq96" | "sq128"
+        )
+    });
+    !looks_main_model
+}
+
+/// 检测模型是否支持视觉：检查同目录是否有匹配的视觉投影文件（支持 `.gguf` 与 `.strata`）。
+/// - `.strata` 模型优先匹配同目录 `.strata` 视觉文件，其次回退 `.gguf` mmproj；
+/// - `.gguf` 模型仅自动匹配 `.gguf` mmproj（避免给 `llama-server` 传入不兼容的 `.strata` 视觉文件）。
+/// 同目录存在多个候选时，优先按文件名前缀/词元重合度匹配当前模型。
 pub fn find_mmproj(model_path: &str) -> Option<String> {
     let model = std::path::Path::new(model_path);
     let dir = model.parent()?;
+    let model_name_low = model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let model_stem_low = model
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let model_tokens: std::collections::HashSet<&str> = model_stem_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .collect();
+    let strata_model = is_strata_file(model_path);
+
     let entries = std::fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<(u8, usize, String, String)> = Vec::new();
     for e in entries.flatten() {
         let p = e.path();
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
-        if name.ends_with(".gguf") && name.contains("mmproj") {
-            return Some(p.display().to_string());
+        if !p.is_file() {
+            continue;
         }
+        let fname_low = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname_low == model_name_low || !is_vision_projector_file(&p) {
+            continue;
+        }
+        let cand_is_strata = fname_low.ends_with(".strata");
+        if !strata_model && cand_is_strata {
+            continue;
+        }
+        // 优先级：0 = 与模型同扩展名，1 = 跨扩展名回退（仅 .strata 模型回退 .gguf）
+        let ext_rank: u8 = if strata_model == cand_is_strata { 0 } else { 1 };
+        let cand_stem = p
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let overlap = cand_stem
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| t.len() >= 2 && model_tokens.contains(t))
+            .count();
+        candidates.push((ext_rank, overlap, fname_low, p.display().to_string()));
     }
-    None
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    candidates.into_iter().next().map(|(_, _, _, path)| path)
 }
 
 /// 从 strata 脚本内容里解析 `--model XXX`（`strata tune auto` 的 target）。

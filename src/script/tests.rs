@@ -2231,3 +2231,45 @@ fn test_external_port_info_and_strict_model_matching() {
     ));
 }
 
+#[test]
+fn test_strata_vision_projector_detection_and_find_mmproj() {
+    // 1. 识别 .strata 与 .gguf 视觉文件，且不误伤主模型
+    assert!(is_vision_projector_file(Path::new("mmproj-F16.gguf")));
+    assert!(is_vision_projector_file(Path::new("mmproj-Qwen3.8-BF16.strata")));
+    assert!(is_vision_projector_file(Path::new("Inkling-2-Mini-Vision-v2.strata")));
+    assert!(is_vision_projector_file(Path::new("Inkling-2-Mini-Vision.strata")));
+    assert!(is_vision_projector_file(Path::new("qwen-vl-proj.strata")));
+    assert!(!is_vision_projector_file(Path::new("Inkling-2-Mini-SQ-20.strata")));
+    assert!(!is_vision_projector_file(Path::new("Llama-3.2-11B-Vision-Instruct-SQ20.strata")));
+    assert!(!is_vision_projector_file(Path::new("Qwen2.5-VL-7B-Q4_K_M.gguf")));
+
+    // 2. 同目录自动匹配：.strata 模型优先匹配 .strata 视觉分片，.gguf 模型只匹配 .gguf mmproj
+    let Some(td) = unit_tests::test_tmp_dir("strata_vision_auto") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let s_model = td.join("Inkling-2-Mini-SQ-20.strata");
+    let s_vis = td.join("Inkling-2-Mini-Vision-v2.strata");
+    let g_model = td.join("Qwen2.5-VL-7B.gguf");
+    let g_vis = td.join("mmproj-Qwen2.5-VL-F16.gguf");
+    std::fs::write(&s_model, b"x").unwrap();
+    std::fs::write(&s_vis, b"x").unwrap();
+    std::fs::write(&g_model, b"x").unwrap();
+    std::fs::write(&g_vis, b"x").unwrap();
+
+    let found_s = find_mmproj(&s_model.display().to_string()).expect("应匹配到 .strata 视觉文件");
+    assert!(found_s.ends_with("Inkling-2-Mini-Vision-v2.strata"), "{found_s}");
+
+    let found_g = find_mmproj(&g_model.display().to_string()).expect("应匹配到 .gguf 视觉文件");
+    assert!(found_g.ends_with("mmproj-Qwen2.5-VL-F16.gguf"), "{found_g}");
+
+    // 只有 .strata 视觉文件时，.gguf 模型不得误匹配不兼容的 .strata 视觉文件
+    let _ = std::fs::remove_file(&g_vis);
+    assert!(
+        find_mmproj(&g_model.display().to_string()).is_none(),
+        "gguf 模型不应自动关联 .strata 视觉文件"
+    );
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+

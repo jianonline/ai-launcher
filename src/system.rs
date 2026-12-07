@@ -598,43 +598,140 @@ fn smooth_windows_gpu_util(prev: Option<f64>, cur: f64) -> f64 {
     }
 }
 
+/// 解析 Windows 非 NVIDIA 显卡（AMD / Intel）通过 PowerShell 性能计数器与 WMI 采回的单行摘要：
+/// 格式：`USED_MB|TOTAL_MB|UTIL_PCT`（任一字段缺失或为 `-` 时按 None 处理）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_fallback_gpu(out: &str) -> Option<(String, Option<f64>, Option<f64>)> {
+    let line = out.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let used_mb = parts[0].parse::<f64>().ok().filter(|v| *v >= 0.0);
+    let total_mb = parts[1].parse::<f64>().ok().filter(|v| *v > 0.0);
+    let util = parts[2]
+        .parse::<f64>()
+        .ok()
+        .map(|v| v.clamp(0.0, 100.0));
+    if used_mb.is_none() && total_mb.is_none() && util.is_none() {
+        return None;
+    }
+    let vram = match (used_mb, total_mb) {
+        (Some(u), Some(t)) => format!("{:.1} / {:.1} GB", u / 1024.0, t / 1024.0),
+        (Some(u), None) => format!("{:.1} GB", u / 1024.0),
+        (None, Some(t)) => format!("- / {:.1} GB", t / 1024.0),
+        (None, None) => "-".to_string(),
+    };
+    Some((vram, None, util))
+}
+
+/// Windows 非 NVIDIA 显卡（AMD Radeon / Intel Arc / 核显）兜底探测：
+/// 通过 WDDM 性能计数器（`\GPU Adapter Memory(*)\Dedicated Usage`、`\GPU Engine(*)\Utilization Percentage`）
+/// 与注册表/CIM 总显存采集显存占用与 GPU 利用率。
+#[cfg(target_os = "windows")]
+fn probe_windows_fallback_gpu() -> Option<(String, Option<f64>, Option<f64>)> {
+    let ps = "\
+$used = 0.0; $hasUsed = $false; \
+try { \
+  $m = (Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage' -ErrorAction Stop).CounterSamples; \
+  $s = ($m | Measure-Object -Property CookedValue -Sum).Sum; \
+  if ($null -ne $s -and $s -ge 0) { $used = [double]$s / 1048576.0; $hasUsed = $true } \
+} catch {}; \
+$total = 0.0; $hasTotal = $false; \
+try { \
+  $reg = Get-ItemProperty 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | \
+    Where-Object { $_.'HardwareInformation.qwMemorySize' -gt 0 }; \
+  if ($reg) { \
+    $bytes = ($reg | Measure-Object -Property 'HardwareInformation.qwMemorySize' -Maximum).Maximum; \
+    if ($bytes -gt 0) { $total = [double]$bytes / 1048576.0; $hasTotal = $true } \
+  } \
+} catch {}; \
+if (-not $hasTotal) { \
+  try { \
+    $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.AdapterRAM -gt 0 }; \
+    $bytes = ($vc | Measure-Object -Property AdapterRAM -Maximum).Maximum; \
+    if ($bytes -gt 0) { $total = [double]$bytes / 1048576.0; $hasTotal = $true } \
+  } catch {} \
+}; \
+$util = -1.0; \
+try { \
+  $e = (Get-Counter '\\GPU Engine(*)\\Utilization Percentage' -ErrorAction Stop).CounterSamples | Where-Object { $_.CookedValue -gt 0 }; \
+  if ($e) { \
+    $byEng = $e | Group-Object { if ($_.InstanceName -match 'engtype_([^_]+)') { $matches[1] } else { 'other' } } | \
+      ForEach-Object { ($_.Group | Measure-Object -Property CookedValue -Sum).Sum }; \
+    $mx = ($byEng | Measure-Object -Maximum).Maximum; \
+    if ($null -ne $mx) { $util = [Math]::Min(100.0, [double]$mx) } \
+  } else { $util = 0.0 } \
+} catch {}; \
+$uStr = if ($hasUsed) { '{0:F1}' -f $used } else { '-' }; \
+$tStr = if ($hasTotal) { '{0:F1}' -f $total } else { '-' }; \
+$gStr = if ($util -ge 0) { '{0:F1}' -f $util } else { '-' }; \
+Write-Output \"$uStr|$tStr|$gStr\"";
+    let out = run_stdout_timeout(
+        &crate::proc::sys_tool("powershell"),
+        &["-NoProfile", "-NonInteractive", "-Command", ps],
+        std::time::Duration::from_secs(5),
+    );
+    parse_windows_fallback_gpu(&out)
+}
+
 #[cfg(target_os = "windows")]
 fn probe_windows_gpu() -> SystemStatus {
-    // 无 NVIDIA 显卡时做短期负缓存，避免周期性空跑 nvidia-smi。
-    // 超时给到 5 秒：驱动繁忙或混合显卡里 dGPU 刚唤醒时，nvidia-smi 常常要 2~4 秒才答；
-    // 负缓存只留 20 秒：真的没卡时省掉重复 spawn，但「这次没答上来」不会把界面锁成 "-" 一分钟。
-    static NO_GPU_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    // 优先 NVIDIA（nvidia-smi）；失败时自动回落 AMD/Intel 性能计数器，并保留短期负缓存避免反复空跑。
+    static NO_NV_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    static NO_ANY_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
         std::sync::OnceLock::new();
     static PREV_UTIL: std::sync::OnceLock<std::sync::Mutex<Option<f64>>> =
         std::sync::OnceLock::new();
-    let neg = NO_GPU_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
-    if let Some(until) = *neg.lock().unwrap_or_else(|e| e.into_inner()) {
+    let neg_any = NO_ANY_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some(until) = *neg_any.lock().unwrap_or_else(|e| e.into_inner()) {
         if std::time::Instant::now() < until {
             return SystemStatus::default();
         }
     }
-    let out = run_stdout_timeout(
-        "nvidia-smi",
-        &[
-            "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics",
-            "--format=csv,noheader,nounits",
-        ],
-        std::time::Duration::from_secs(5),
-    );
-    // 极少数老驱动/虚拟 GPU 若不支持 clocks/pstate 字段导致解析失败，回退到基础 4 列查询
-    let parsed = parse_windows_gpu_csv(&out).or_else(|| {
-        let fallback = run_stdout_timeout(
+    let neg_nv = NO_NV_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
+    let skip_nv = neg_nv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|until| std::time::Instant::now() < until);
+
+    let mut parsed = if skip_nv {
+        None
+    } else {
+        let out = run_stdout_timeout(
             "nvidia-smi",
             &[
-                "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
+                "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics",
                 "--format=csv,noheader,nounits",
             ],
             std::time::Duration::from_secs(5),
         );
-        parse_windows_gpu_csv(&fallback)
-    });
+        // 极少数老驱动/虚拟 GPU 若不支持 clocks/pstate 字段导致解析失败，回退到基础 4 列查询
+        let nv = parse_windows_gpu_csv(&out).or_else(|| {
+            let fallback = run_stdout_timeout(
+                "nvidia-smi",
+                &[
+                    "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                std::time::Duration::from_secs(5),
+            );
+            parse_windows_gpu_csv(&fallback)
+        });
+        if nv.is_none() {
+            *neg_nv.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        }
+        nv
+    };
+
+    if parsed.is_none() {
+        parsed = probe_windows_fallback_gpu();
+    }
+
     let Some((vram, max_temp, raw_util)) = parsed else {
-        *neg.lock().unwrap_or_else(|e| e.into_inner()) =
+        *neg_any.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
         return SystemStatus::default();
     };
@@ -2479,6 +2576,21 @@ mod tests {
         assert!((smooth_windows_gpu_util(Some(4.0), 14.0) - 10.0).abs() < 0.01);
         assert_eq!(smooth_windows_gpu_util(Some(4.0), 92.0), 92.0);
         assert_eq!(smooth_windows_gpu_util(None, 7.0), 7.0);
+    }
+
+    #[test]
+    fn test_windows_fallback_gpu_parser() {
+        let (vram, temp, util) = parse_windows_fallback_gpu("4096.0|16384.0|28.5\n").unwrap();
+        assert_eq!(vram, "4.0 / 16.0 GB");
+        assert_eq!(temp, None);
+        assert_eq!(util, Some(28.5));
+
+        let (vram2, _, util2) = parse_windows_fallback_gpu("-|8192|105.0").unwrap();
+        assert_eq!(vram2, "- / 8.0 GB");
+        assert_eq!(util2, Some(100.0));
+
+        assert!(parse_windows_fallback_gpu("-|-|-").is_none());
+        assert!(parse_windows_fallback_gpu("").is_none());
     }
 
     #[test]

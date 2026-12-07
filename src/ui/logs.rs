@@ -137,6 +137,18 @@ impl App {
                     self.set_msg(i18n::t("日志被占用，等模型停稳再清"), true);
                 }
             }
+            if !self.log_actual_path_cache.is_empty()
+                && ui
+                    .small_button(i18n::t("打开所在位置"))
+                    .on_hover_text(&self.log_actual_path_cache)
+                    .clicked()
+            {
+                let p = std::path::PathBuf::from(&self.log_actual_path_cache);
+                match script::reveal_file(&p) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
+                }
+            }
             ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
             ui.monospace(
                 egui::RichText::new(&self.log_actual_path_cache).size(10.0),

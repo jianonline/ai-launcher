@@ -367,11 +367,11 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
     }
 }
 
-/// 选择多模态视觉投影文件（mmproj-*.gguf，允许从任意目录选取）。
+/// 选择多模态视觉投影文件（支持 `.gguf` 与 `.strata`，允许从任意目录选取）。
 pub(crate) fn pick_mmproj_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let filter = i18n::t("视觉投影文件 (*.gguf)|*.gguf|所有文件|*.*");
+        let filter = i18n::t("视觉投影文件 (*.gguf;*.strata)|*.gguf;*.strata|所有文件|*.*");
         let ps = format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
@@ -388,7 +388,7 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(target_os = "macos")]
     {
-        let prompt = i18n::t("选择视觉文件 (mmproj)").replace('"', "'");
+        let prompt = i18n::t("选择视觉文件 (mmproj / .strata)").replace('"', "'");
         let script = format!("POSIX path of (choose file with prompt \"{}\")", prompt);
         let path = osascript_pick(&script)?;
         let p = std::path::PathBuf::from(path);
@@ -397,9 +397,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let zf = format!("--file-filter={}", i18n::t("视觉投影文件 | *.gguf"));
+        let zf = format!("--file-filter={}", i18n::t("视觉投影文件 | *.gguf *.strata"));
         let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
-            ("kdialog", vec!["--getopenfilename", ".", "*.gguf"])
+            ("kdialog", vec!["--getopenfilename", ".", "*.gguf *.strata"])
         } else {
             ("zenity", vec!["--file-selection", zf.as_str()])
         };

@@ -5,6 +5,60 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.12] - 2026-12-07
+
+### 简体中文
+
+#### 新增与改进 (Added & Improved)
+- **原生支持 Strata `.strata` 视觉文件与同目录自动加载 (`src/script/mod.rs`、`src/ui/library.rs`、`src/ui/panels.rs`、`src/ui/helpers.rs`、`src/ui/tune.rs`)**：
+  - 新增 `script::is_vision_projector_file()`，统一识别 `mmproj*.gguf`、`*mmproj*`/`*projector*`/`*vision-proj*`/`*vision-encoder*`/`*vl-proj*` `.strata` 以及 Strata 原生 `*-Vision*.strata` 视觉分片（如 `Inkling-2-Mini-Vision-v2.strata`，同时排除含 `instruct`/`chat`/`base`/`sq*` 的主模型文件），导入模型或扫描目录时自动跳过视觉文件，避免误当作独立对话模型入库。
+  - 升级 `script::find_mmproj()`：对 `.strata` 模型优先匹配同目录 `.strata` 视觉文件（兼容回退 `.gguf`），按文件名词元重合度排序；对 `.gguf` 模型仅匹配 `.gguf` 视觉文件，防止误传 `.strata` 给 `llama-server`。模型导入与修改模型路径时均为 `.gguf` 与 `.strata` 自动绑定同目录视觉文件。
+  - `pick_mmproj_file()` 在 Windows / macOS / Linux (`kdialog`/`zenity`) 全部补齐 `*.strata` 过滤；模型库列表与模型详情页均支持为 Strata 模型展示视觉状态、浏览/更换 `.strata` / `.gguf` 视觉文件；新增 **「重扫同目录视觉」** 按钮一键批量补齐已有模型的视觉绑定。
+- **以直接导入模型为主体升级模型库与自动分类 (`src/ui/library.rs`、`src/ui/panels.rs`、`src/main.rs`)**：
+  - 左侧栏操作行新增前置 **「导入模型」** 按钮；模型库页新增 **「导入文件夹」**（`BgUiResult::PickedModelFolder`），`collect_dropped_model_paths()` 支持最深 3 层递归扫描子目录（自动跳过隐藏目录、`node_modules`、`__pycache__`、`target`、视觉文件与 GGUF 后续分片）。
+  - 新增 `ModelCategory` / `ModelTags` / `classify_model()` 自动分类：按模型文件名、架构与视觉绑定自动提取引擎（`llama.cpp` / `Strata`）、能力类别（**视觉** / **代码** / **推理** / **对话**）、模型家族（如 `Qwen` / `DeepSeek` / `Inkling` / `Gemma` / `Llama` 等）、参数规模（`7B` / `32B` / `A3B` 等）与量化标签（`Q4_K_M` / `UD-Q4_K_XL` / `SQ-20` 等），在模型卡片展示彩色标签。
+  - 模型库页新增 **自动分类筛选栏**（`全部` / `llama.cpp` / `Strata` / `视觉` / `代码` / `推理` 及实时计数）与 **搜索框**（按名称、路径、家族、规模、量化、类别模糊检索）。
+- **落地 4 项实用优化 (`src/system.rs`、`src/ui/panels.rs`、`src/ui/logs.rs`、`src/main.rs`)**：
+  - **Windows 非 NVIDIA GPU（AMD / Intel）监控回退**：`probe_windows_gpu()` 在 `nvidia-smi` 不可用时自动通过 WDDM 性能计数器与注册表/CIM（`probe_windows_fallback_gpu()` / `parse_windows_fallback_gpu()`）探测独立显存占用与 GPU 利用率（60s NVIDIA 负缓存 + 20s 整体负缓存）。
+  - **外部端口占用横幅一键「结束进程」**：新增 `confirm_kill_pid` 6 秒二次确认机制与后台 `script::kill_pid_tree()` + 端口缓存失效，无需切到任务管理器即可直接释放被占用的端口。
+  - **日志面板快捷「打开所在位置」**：脚本日志页与模型库日志页工具栏均新增「打开所在位置」按钮，一键调用 `script::reveal_file()` 定位日志文件。
+  - **左侧边栏「仅看运行中」快速开关**：侧边栏搜索栏旁新增「仅看运行中」切换按钮，一键过滤所有脚本与模型库条目。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 40 条新增译文（共 797 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 修复 (Fixed)
+- **修复模型库直接导入时的重名覆盖与路径重复判断 (`src/ui/library.rs`)**：`add_models_from_paths()` 将名称查重改为忽略大小写（对齐 `ModelStore::upsert()`，防止大小写差异静默覆盖已有已调参模型），并新增 `same_model_path()` 规范化路径比对（Windows/macOS 忽略大小写与斜杠差异）。
+- **修复模型库列表超出窗口高度后被裁切 (`src/ui/library.rs`)**：为模型库列表区域包裹 `egui::ScrollArea::vertical()`，大量直接导入模型后可流畅滚动浏览。
+
+#### 测试 (Testing)
+- 新增 `script::tests::test_strata_vision_projector_detection_and_find_mmproj`、`system::tests::test_windows_fallback_gpu_parser`、`ui::library::tests::test_classify_model_auto_tags` 与 `ui::library::tests::test_collect_dropped_model_paths_recursive_and_skips_strata_vision` 单元测试。
+
+### English
+
+#### Added & Improved
+- **Native Strata `.strata` vision file support & same-directory auto-loading (`src/script/mod.rs`, `src/ui/library.rs`, `src/ui/panels.rs`, `src/ui/helpers.rs`, `src/ui/tune.rs`)**:
+  - Added `script::is_vision_projector_file()` to recognize `mmproj*.gguf`, `*mmproj*`/`*projector*`/`*vision-proj*`/`*vision-encoder*`/`*vl-proj*` `.strata`, and native Strata `*-Vision*.strata` shards (such as `Inkling-2-Mini-Vision-v2.strata`, while excluding main models containing `instruct`/`chat`/`base`/`sq*`), skipping them during model/folder imports so they are never added as standalone chat models.
+  - Upgraded `script::find_mmproj()` to prefer matching extensions (`.strata` first with `.gguf` fallback for `.strata` models, ranked by stem token overlap; `.gguf`-only for `.gguf` models so `llama-server` never receives `.strata`). Enabled auto-discovery on both model import and path edits for `.strata` models.
+  - Updated `pick_mmproj_file()` across Windows, macOS, and Linux (`kdialog`/`zenity`) to accept `*.strata`, exposed vision status and picker buttons for Strata models in Model Library, and added a one-click **"Rescan sibling vision"** action.
+- **Direct-model-first workflow & automatic model classification (`src/ui/library.rs`, `src/ui/panels.rs`, `src/main.rs`)**:
+  - Added a prominent **"Import model"** button in the sidebar action row and **"Import folder"** in Model Library (`BgUiResult::PickedModelFolder`), upgrading `collect_dropped_model_paths()` to scan up to 3 levels deep (skipping hidden dirs, `node_modules`, `__pycache__`, `target`, vision files, and secondary GGUF shards).
+  - Added `ModelCategory`, `ModelTags`, and `classify_model()` to automatically classify imported models by engine (`llama.cpp` / `Strata`), capability (**Vision** / **Code** / **Reasoning** / **Chat**), family, parameter size, and quantization, displaying colored chips on Model Library cards.
+  - Added category filter pills (`All` / `llama.cpp` / `Strata` / `Vision` / `Code` / `Reasoning` with live counts) and a live search bar in Model Library.
+- **4 Quality-of-Life Enhancements (`src/system.rs`, `src/ui/panels.rs`, `src/ui/logs.rs`, `src/main.rs`)**:
+  - **Windows non-NVIDIA GPU (AMD / Intel) fallback**: Added `probe_windows_fallback_gpu()` and `parse_windows_fallback_gpu()` using WDDM performance counters + registry/CIM VRAM when `nvidia-smi` is unavailable (with 60s NVIDIA and 20s overall negative caches).
+  - **One-click "Kill process" on external port occupation banner**: Added a two-click (6s confirmation) "Kill process" button backed by background `script::kill_pid_tree()` and port-cache invalidation.
+  - **Quick "Reveal" button in Log panels**: Added a "Reveal" (`script::reveal_file()`) button to both Script Log and Model Log toolbars.
+  - **Sidebar "Running only" filter toggle**: Added a quick toggle pill beside the sidebar search bar to filter both scripts and models to active instances.
+- **5-language i18n parity**: Added all 40 new strings across `en`, `zh_tw`, `ja`, and `ko` (797 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Fixed
+- **Fixed case-insensitive name collision & path dedup on direct model import (`src/ui/library.rs`)**: Made `add_models_from_paths()` deduplicate names case-insensitively (matching `ModelStore::upsert()` so existing tuned models are never silently overwritten) and added `same_model_path()` for normalized path comparison.
+- **Fixed Model Library overflow clipping (`src/ui/library.rs`)**: Wrapped the model card list in `egui::ScrollArea::vertical()`.
+
+#### Testing
+- Added `script::tests::test_strata_vision_projector_detection_and_find_mmproj`, `system::tests::test_windows_fallback_gpu_parser`, `ui::library::tests::test_classify_model_auto_tags`, and `ui::library::tests::test_collect_dropped_model_paths_recursive_and_skips_strata_vision`.
+
+---
+
 ## [v1.3.11] - 2026-12-07
 
 ### 简体中文

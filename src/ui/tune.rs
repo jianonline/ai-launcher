@@ -2032,7 +2032,7 @@ impl App {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.strata_vision_cfg.mmproj)
                                     .desired_width(340.0)
-                                    .hint_text(i18n::t("指定任意目录下的 mmproj-*.gguf 路径")),
+                                    .hint_text(i18n::t("指定任意目录下的 .gguf / .strata 视觉文件路径")),
                             );
                             if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
                                 pick_vis_mmproj = true;

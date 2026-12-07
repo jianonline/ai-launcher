@@ -262,6 +262,24 @@ impl eframe::App for App {
                     self.add_models_from_paths(ctx, vec![model_path], &llama_dir);
                 }
                 BgUiResult::PickedGgufForAdd(None) => {}
+                BgUiResult::PickedModelFolder(Some(folder)) => {
+                    let models = super::library::collect_dropped_model_paths(vec![folder]);
+                    if models.is_empty() {
+                        self.set_msg(
+                            i18n::t("该目录（含 3 层子目录）下未找到可导入的 .gguf / .strata 模型文件"),
+                            true,
+                        );
+                    } else {
+                        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                        self.add_models_from_paths(ctx, models, &llama_dir);
+                    }
+                }
+                BgUiResult::PickedModelFolder(None) => {}
+                BgUiResult::KilledExternalPid { pid, port } => {
+                    self.confirm_kill_pid = None;
+                    self.set_msg(crate::tf!("已结束占用端口 {} 的外部进程（PID {}）", port, pid), false);
+                    self.spawn_proc_probe(ctx);
+                }
                 BgUiResult::PickedGgufForEdit { model_key, path: Some(p) } => {
                     let prefix = format!("{}|", model_key);
                     if self
@@ -696,7 +714,7 @@ impl eframe::App for App {
                     let gpu_chip = theme::chip(ui, &format!("GPU {}", self.status.util), th.text_weak);
                     if cfg!(target_os = "windows") {
                         gpu_chip.on_hover_text(i18n::t(
-                            "NVIDIA GPU 利用率（低功耗 P8 空闲状态下已按当前频率折算，避免桌面重绘导致虚高）",
+                            "GPU 利用率（NVIDIA 低功耗 P8 空闲时按频率折算；非 N 卡自动回落 AMD/Intel 性能计数器）",
                         ));
                     }
                     if let Some((_, ver)) = self.update_ready.clone() {
@@ -806,16 +824,16 @@ impl eframe::App for App {
                 }
                 ui.separator();
 
-                // 侧边栏快速搜索框（Cmd/Ctrl+F 聚焦，Esc 清空）
+                // 侧边栏快速搜索框（Cmd/Ctrl+F 聚焦，Esc 清空）+「仅看运行中」过滤开关
                 if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
                     self.sidebar_search_focus = true;
                 }
                 ui.horizontal(|ui| {
-                    let clear_w = if self.sidebar_search.is_empty() { 0.0 } else { 26.0 };
+                    let clear_w = if self.sidebar_search.is_empty() { 0.0 } else { 24.0 };
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.sidebar_search)
                             .hint_text(i18n::t("搜索名称 / 编号 / 端口… (Ctrl+F)"))
-                            .desired_width((ui.available_width() - clear_w).max(80.0)),
+                            .desired_width((ui.available_width() - clear_w - 86.0).max(80.0)),
                     );
                     if self.sidebar_search_focus {
                         resp.request_focus();
@@ -832,11 +850,17 @@ impl eframe::App for App {
                     {
                         self.sidebar_search.clear();
                     }
+                    if theme::pill(ui, i18n::t("仅看运行中"), self.sidebar_running_only)
+                        .on_hover_text(i18n::t("只显示当前运行中或加载中的模型与脚本"))
+                        .clicked()
+                    {
+                        self.sidebar_running_only = !self.sidebar_running_only;
+                    }
                 });
                 ui.add_space(3.0);
                 let search_q = self.sidebar_search.trim().to_ascii_lowercase();
 
-                // 删除/导入按钮（右键菜单与顶部「删除选中」共用 delete_target）
+                // 导入/删除按钮（右键菜单与顶部「删除选中」共用 delete_target）
                 let mut delete_target: Option<SelectedItem> = None;
                 let mut reveal_target: Option<std::path::PathBuf> = None;
                 let mut open_editor_target: Option<std::path::PathBuf> = None;
@@ -847,10 +871,32 @@ impl eframe::App for App {
                 let mut ctx_stop_script: Option<std::path::PathBuf> = None;
                 let mut ctx_start_model: Option<String> = None;
                 let mut ctx_stop_model: Option<String> = None;
+                let mut do_import_model = false;
                 let mut do_import = false;
                 let side_action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let side_picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let side_llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !side_picking,
+                            egui::Button::new(egui::RichText::new(i18n::t("导入模型")).size(12.0)),
+                        )
+                        .on_hover_text(i18n::t("直接导入 .gguf / .strata 模型文件（自动分类并关联同目录视觉文件）"))
+                        .clicked()
+                    {
+                        do_import_model = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !side_picking,
+                            egui::Button::new(egui::RichText::new(i18n::t("导入脚本")).size(12.0)),
+                        )
+                        .on_hover_text(i18n::t("支持导入 .bat / .sh 脚本或 Strata 运行配置 (.json)"))
+                        .clicked()
+                    {
+                        do_import = true;
+                    }
                     if ui
                         .add_enabled(
                             self.selected.is_some(),
@@ -860,15 +906,11 @@ impl eframe::App for App {
                     {
                         delete_target = self.selected.clone();
                     }
-                    if ui
-                        .add(egui::Button::new(egui::RichText::new(i18n::t("导入脚本")).size(12.0)))
-                        .on_hover_text(i18n::t("支持导入 .bat / .sh 脚本或 Strata 运行配置 (.json)"))
-                        .clicked()
-                    {
-                        do_import = true;
-                    }
                 });
 
+                if do_import_model {
+                    self.spawn_picker(ctx, || BgUiResult::PickedGgufForAdd(pick_gguf_file()));
+                }
                 if do_import {
                     // 选脚本文件放后台线程（Windows 是 .bat，Linux 是 .sh），弹窗期间窗口保持响应
                     self.spawn_picker(ctx, || BgUiResult::PickedScript(pick_sh_file()));
@@ -906,6 +948,7 @@ impl eframe::App for App {
                                 Filter::Kind(k) => s.kind == k,
                                 _ => true,
                             })
+                            .filter(|s| !self.sidebar_running_only || s.running || s.loading)
                             .filter(|s| {
                                 search_q.is_empty()
                                     || s.name.to_ascii_lowercase().contains(&search_q)
@@ -1055,6 +1098,13 @@ impl eframe::App for App {
                                 _ => false,
                             })
                             .filter(|m| {
+                                if !self.sidebar_running_only {
+                                    return true;
+                                }
+                                let (r, l, _) = self.model_state(m);
+                                r || l
+                            })
+                            .filter(|m| {
                                 search_q.is_empty()
                                     || m.name.to_ascii_lowercase().contains(&search_q)
                                     || m.port.to_ascii_lowercase().contains(&search_q)
@@ -1188,10 +1238,15 @@ impl eframe::App for App {
                         }
                     }
 
-                    if !search_q.is_empty() && !shown_any {
+                    if (!search_q.is_empty() || self.sidebar_running_only) && !shown_any {
                         ui.add_space(14.0);
+                        let empty_tip = if self.sidebar_running_only && search_q.is_empty() {
+                            i18n::t("当前没有正在运行的模型或脚本")
+                        } else {
+                            i18n::t("没有匹配的脚本或模型")
+                        };
                         ui.label(
-                            egui::RichText::new(i18n::t("没有匹配的脚本或模型"))
+                            egui::RichText::new(empty_tip)
                                 .size(12.0)
                                 .color(th.text_weak),
                         );
@@ -2452,8 +2507,20 @@ impl eframe::App for App {
                                 self.set_msg(i18n::t("日志被占用，等模型停稳再清"), true);
                             }
                         }
+                        let mlog = script::model_log_path_display(&m);
+                        if !mlog.is_empty()
+                            && ui
+                                .small_button(i18n::t("打开所在位置"))
+                                .on_hover_text(&mlog)
+                                .clicked()
+                        {
+                            match script::reveal_file(std::path::Path::new(&mlog)) {
+                                Ok(msg) => self.set_msg(msg, false),
+                                Err(e) => self.set_msg(e, true),
+                            }
+                        }
                         ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
-                        ui.monospace(script::model_log_path_display(&m));
+                        ui.monospace(mlog);
                     });
                     // 用满剩余高度：日志短的时候也不会在下方留一大块空白
                     if self.log_show_launch {
@@ -2649,11 +2716,11 @@ impl eframe::App for App {
                         });
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(i18n::t("视觉文件 (mmproj)")).weak())
-                                .on_hover_text(i18n::t("可指定任意目录下的 mmproj 视觉投影文件，无需放在模型同目录"));
+                                .on_hover_text(i18n::t("可指定任意目录下的 .gguf / .strata 视觉投影文件，同目录视觉文件会自动发现"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.edit_mmproj)
                                     .desired_width(450.0)
-                                    .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf")),
+                                    .hint_text(i18n::t("可选，支持浏览任意目录下的 .gguf / .strata 视觉文件")),
                             );
                             let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                             if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
@@ -2757,7 +2824,7 @@ impl eframe::App for App {
                                                 .map(|g| g.arch)
                                                 .unwrap_or_default()
                                         };
-                                        if !mmproj_edited && entry.mmproj.is_empty() && !is_strata_ext {
+                                        if !mmproj_edited && entry.mmproj.is_empty() {
                                             entry.mmproj = script::find_mmproj(&npath).unwrap_or_default();
                                         }
                                     }
@@ -2979,6 +3046,17 @@ impl App {
             )
         };
         let mut import_cfg: Option<std::path::PathBuf> = None;
+        let mut kill_pid_now: Option<u32> = None;
+        let confirming = self.confirm_kill_pid.is_some_and(|(p, t)| {
+            p == occ.pid && t.elapsed() < std::time::Duration::from_secs(6)
+        });
+        if self
+            .confirm_kill_pid
+            .is_some_and(|(_, t)| t.elapsed() >= std::time::Duration::from_secs(6))
+        {
+            self.confirm_kill_pid = None;
+        }
+        let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
         ui.add_space(6.0);
         egui::Frame::none()
             .fill(if th.dark {
@@ -3011,8 +3089,43 @@ impl App {
                             import_cfg = Some(cfg_path.clone());
                         }
                     }
+                    let kill_btn = if confirming {
+                        egui::Button::new(
+                            egui::RichText::new(crate::tf!("确认结束 PID {}？", occ.pid))
+                                .color(theme::ERR)
+                                .strong(),
+                        )
+                        .small()
+                    } else {
+                        egui::Button::new(i18n::t("结束进程")).small()
+                    };
+                    if ui
+                        .add_enabled(!bg_busy, kill_btn)
+                        .on_hover_text(i18n::t("连续点击两次以结束占用该端口的外部进程树"))
+                        .clicked()
+                    {
+                        if confirming {
+                            kill_pid_now = Some(occ.pid);
+                        } else {
+                            self.confirm_kill_pid = Some((occ.pid, std::time::Instant::now()));
+                        }
+                    }
                 });
             });
+        if let Some(pid) = kill_pid_now {
+            let port_owned = port.to_string();
+            if self.spawn_bg_ui(ui.ctx(), move || {
+                script::kill_pid_tree(pid);
+                script::invalidate_port_cache();
+                BgUiResult::KilledExternalPid {
+                    pid,
+                    port: port_owned,
+                }
+            }) {
+                self.confirm_kill_pid = None;
+                self.set_msg(crate::tf!("正在结束进程 PID {}…", pid), false);
+            }
+        }
         if let Some(cfg_path) = import_cfg {
             match script::import_strata_json_config(
                 &cfg_path,

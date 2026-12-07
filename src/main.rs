@@ -147,6 +147,8 @@ pub(crate) enum BgUiResult {
     EngineVer { kind: u8, path: String, ver: String },
     PickedScript(Option<std::path::PathBuf>),
     PickedGgufForAdd(Option<std::path::PathBuf>),
+    PickedModelFolder(Option<std::path::PathBuf>),
+    KilledExternalPid { pid: u32, port: String },
     PickedGgufForEdit {
         model_key: String,
         path: Option<std::path::PathBuf>,
@@ -392,9 +394,15 @@ struct App {
     edit_path: String,
     edit_mmproj: String,
     edit_note: String,
-    /// 左侧边栏快速搜索词与聚焦触发（Cmd/Ctrl+F）
+    /// 左侧边栏快速搜索词、聚焦触发（Cmd/Ctrl+F）与「仅看运行中」开关
     sidebar_search: String,
     sidebar_search_focus: bool,
+    sidebar_running_only: bool,
+    /// 外部占用端口一键结束进程的二次确认状态（6 秒内再点确认）
+    confirm_kill_pid: Option<(u32, std::time::Instant)>,
+    /// 模型库页搜索词与分类筛选（0=全部 / 1=llama.cpp / 2=Strata / 3=视觉 / 4=代码 / 5=推理）
+    library_search: String,
+    library_filter: u8,
     /// 脚本详情页「端口」独立输入缓冲（跨帧持久，解决每帧重置无法输入）
     edit_script_port_key: Option<String>,
     edit_script_port: String,
@@ -630,6 +638,10 @@ impl App {
             edit_note: String::new(),
             sidebar_search: String::new(),
             sidebar_search_focus: false,
+            sidebar_running_only: false,
+            confirm_kill_pid: None,
+            library_search: String::new(),
+            library_filter: 0,
             edit_script_port_key: None,
             edit_script_port: String::new(),
             editing: None,
