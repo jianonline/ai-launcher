@@ -2986,7 +2986,7 @@ impl App {
             } else {
                 egui::Color32::from_rgb(254, 243, 199)
             })
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(230, 180, 60)))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(230, 180, 60)))
             .rounding(8.0)
             .inner_margin(egui::Margin::symmetric(10.0, 6.0))
             .show(ui, |ui| {

@@ -1731,11 +1731,20 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
             return None;
         }
         let p_exp = Path::new(&expanded);
-        let cand = if p_exp.is_absolute() || is_windows_abs_path(&expanded) {
+        #[allow(unused_mut)]
+        let mut cand = if p_exp.is_absolute() || is_windows_abs_path(&expanded) {
             p_exp.to_path_buf()
         } else {
             src_dir.join(p_exp)
         };
+        #[cfg(not(target_os = "windows"))]
+        if !cand.exists() && expanded.contains('\\') {
+            let slash_exp = expanded.replace('\\', "/");
+            let alt = src_dir.join(slash_exp);
+            if alt.exists() || !require_exists {
+                cand = alt;
+            }
+        }
         if require_exists && !cand.exists() {
             return None;
         }
@@ -1805,9 +1814,10 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
             // 2a. 工作目录切换：cd /d "%~dp0" / cd "%~dp0" / cd "$(dirname "$0")"
             if low == "cd /d \"%~dp0\"" || low == "cd /d %~dp0" || low == "cd /d \"%~dp0\\\"" {
                 replaced_line = Some(format!("cd /d \"{}\"", abs_src_dir));
-            } else if low == "cd \"%~dp0\"" || low == "cd %~dp0" || low == "cd \"%~dp0\\\"" {
-                replaced_line = Some(format!("cd \"{}\"", abs_src_dir));
-            } else if low == "cd \"$(dirname \"$0\")\""
+            } else if low == "cd \"%~dp0\""
+                || low == "cd %~dp0"
+                || low == "cd \"%~dp0\\\""
+                || low == "cd \"$(dirname \"$0\")\""
                 || low == "cd \"$(dirname -- \"$0\")\""
                 || low == "cd $(dirname \"$0\")"
             {

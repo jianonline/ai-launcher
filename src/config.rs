@@ -315,7 +315,7 @@ pub fn snapshot_before_import_in(
                 }
             })
             .collect();
-        snaps.sort_by(|a, b| b.0.cmp(&a.0));
+        snaps.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, old) in snaps.into_iter().skip(5) {
             let _ = std::fs::remove_file(old);
         }
