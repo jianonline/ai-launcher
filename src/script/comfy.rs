@@ -625,6 +625,36 @@ pub fn reveal_file(path: &std::path::Path) -> Result<String, String> {
     open_folder(&path.to_string_lossy())
 }
 
+/// 用系统默认文本编辑器打开脚本文件（避免直接执行 .bat/.sh）。
+pub fn open_with_default_app(path: &std::path::Path) -> Result<String, String> {
+    if !path.is_file() {
+        return Err(crate::tf!("文件不存在：{}", path.display()));
+    }
+    let p = path.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        crate::proc::hidden(crate::proc::sys_tool("notepad"))
+            .arg(&p)
+            .spawn()
+            .map_err(|e| crate::tf!("打开失败：{}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::proc::hidden("open")
+            .args(["-t", &p])
+            .spawn()
+            .map_err(|e| crate::tf!("打开失败：{}", e))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        crate::proc::hidden("xdg-open")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| crate::tf!("打开失败：{}", e))?;
+    }
+    Ok(crate::tf!("已打开 {}", p))
+}
+
 pub fn make_workflow_script(
     base: &ModelScript,
     file: &str,

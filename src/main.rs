@@ -151,6 +151,18 @@ pub(crate) enum BgUiResult {
         model_key: String,
         path: Option<std::path::PathBuf>,
     },
+    PickedMmprojForModel {
+        model_name: String,
+        path: Option<std::path::PathBuf>,
+    },
+    PickedMmprojForScript {
+        script_key: String,
+        path: Option<std::path::PathBuf>,
+    },
+    PickedMmprojForStrataCfg {
+        cfg_path: std::path::PathBuf,
+        path: Option<std::path::PathBuf>,
+    },
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
     AppUpdate { info: Option<system::AppUpdateInfo>, manual: bool },
     UpdateDownload {
@@ -242,6 +254,8 @@ struct App {
     strata_params_num: Option<String>,
     /// Strata 启动参数：当前脚本若为导入的 server.py 包装器，参数存在 `--config` 指向的运行配置里
     strata_cfg_path: Option<std::path::PathBuf>,
+    /// Strata 运行配置里的视觉设置（启用开关、mmproj 路径、GPU/CPU）
+    strata_vision_cfg: script::StrataVisionConfig,
     /// Strata 调参页：模式 quick / thorough
     strata_mode: String,
     /// Strata 调参页：目标 speed / room / room:2048
@@ -358,7 +372,11 @@ struct App {
     edit_key: Option<String>,
     edit_port: String,
     edit_path: String,
+    edit_mmproj: String,
     edit_note: String,
+    /// 左侧边栏快速搜索词与聚焦触发（Cmd/Ctrl+F）
+    sidebar_search: String,
+    sidebar_search_focus: bool,
     /// 脚本详情页「端口」独立输入缓冲（跨帧持久，解决每帧重置无法输入）
     edit_script_port_key: Option<String>,
     edit_script_port: String,
@@ -511,6 +529,7 @@ impl App {
             strata_params: None,
             strata_params_num: None,
             strata_cfg_path: None,
+            strata_vision_cfg: script::StrataVisionConfig::default(),
             strata_mode: "quick".to_string(),
             strata_goal: "speed".to_string(),
             strata_use: "chat".to_string(),
@@ -583,7 +602,10 @@ impl App {
             edit_key: None,
             edit_port: String::new(),
             edit_path: String::new(),
+            edit_mmproj: String::new(),
             edit_note: String::new(),
+            sidebar_search: String::new(),
+            sidebar_search_focus: false,
             edit_script_port_key: None,
             edit_script_port: String::new(),
             editing: None,

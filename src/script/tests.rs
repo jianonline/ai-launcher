@@ -1812,3 +1812,106 @@ fn test_collect_descendant_pids_and_unix_ps_stat() {
     assert!(!super::process::parse_unix_ps_stat_alive("X"));
     assert!(!super::process::parse_unix_ps_stat_alive(""));
 }
+
+#[test]
+fn test_strata_json_config_vision_and_gpu_roundtrip() {
+    let Some(td) = test_tmp_dir("strata_json_cfg") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let cfg = td.join("strata-iq3_xxs.json");
+    let raw = r#"{
+  "exe": "component:strata-engine",
+  "args": [
+    "--pack", "E:\\Moden\\packs\\iq3_xxs",
+    "--max-context", "131072",
+    "--kv", "int8",
+    "--kv-resident", "32768",
+    "--vision"
+  ],
+  "cwd": "C:\\Users\\HERMIT\\AppData\\Local\\Strata\\components\\control\\0.1.75.2",
+  "model_name": "qwen3.8-flash-next-iq3_xxs",
+  "port": 8080,
+  "gpu": 0,
+  "vision": {
+    "exe": "strata-vision.exe",
+    "mmproj": "E:\\Moden\\models\\mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+    "model": "E:\\Moden\\models\\model.gguf",
+    "gpu": false,
+    "max_tokens": 300,
+    "threads": 12
+  },
+  "ui_vision_enabled": true
+}"#;
+    std::fs::write(&cfg, raw).unwrap();
+    assert!(is_strata_json_config(&cfg), "应识别为 Strata 运行配置 JSON");
+
+    // 读取参数与视觉配置
+    let params = load_strata_params_from_config(&cfg).expect("应能读取 Strata 参数");
+    assert_eq!(params.context, "128k");
+    assert_eq!(params.kv, "int8");
+    assert_eq!(params.kv_resident, "32768");
+    assert_eq!(params.gpu, "0");
+
+    let vis = load_strata_vision_from_config(&cfg).expect("应能读取视觉配置");
+    assert!(vis.enabled);
+    assert!(!vis.gpu);
+    assert_eq!(vis.mmproj, r"E:\Moden\models\mmproj-Qwen3.8-Flash-Next-BF16.gguf");
+
+    // 更换任意目录的 mmproj 并切到 GPU，确认不丢 exe/threads 等原有字段
+    let updated = StrataVisionConfig {
+        enabled: true,
+        mmproj: r"D:\Vision\custom-mmproj.gguf".to_string(),
+        gpu: true,
+    };
+    save_strata_vision_to_config(&cfg, &updated).unwrap();
+    let vis2 = load_strata_vision_from_config(&cfg).unwrap();
+    assert_eq!(vis2, updated);
+    let saved_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(saved_json["vision"]["exe"], "strata-vision.exe");
+    assert_eq!(saved_json["vision"]["threads"], 12);
+
+    // 关闭视觉应移除 --vision 标志
+    let disabled = StrataVisionConfig {
+        enabled: false,
+        mmproj: updated.mmproj.clone(),
+        gpu: false,
+    };
+    save_strata_vision_to_config(&cfg, &disabled).unwrap();
+    let vis3 = load_strata_vision_from_config(&cfg).unwrap();
+    assert!(!vis3.enabled);
+    let saved_json2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    let has_v = saved_json2["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x.as_str() == Some("--vision"));
+    assert!(!has_v, "关闭视觉后应移除 args 中的 --vision");
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_tune_params_custom_mmproj_roundtrip() {
+    let base = "@echo off\r\nllama-server.exe -m model.gguf --ctx-size 8192\r\n";
+    let mut p = TuneParams::from_content(base);
+    assert_eq!(p.vision, "off");
+    assert!(p.mmproj.is_empty());
+
+    p.vision = "on".to_string();
+    p.mmproj = r"D:\My Vision\mmproj-q8.gguf".to_string();
+    let out = apply_tune(base, &p);
+    assert!(out.contains(r#"--mmproj "D:\My Vision\mmproj-q8.gguf""#));
+
+    let p2 = TuneParams::from_content(&out);
+    assert_eq!(p2.vision, "on");
+    assert_eq!(p2.mmproj, r"D:\My Vision\mmproj-q8.gguf");
+
+    let mut p3 = p2;
+    p3.vision = "off".to_string();
+    let out_off = apply_tune(&out, &p3);
+    let p4 = TuneParams::from_content(&out_off);
+    assert_eq!(p4.vision, "off");
+}

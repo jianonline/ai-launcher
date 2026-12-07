@@ -144,7 +144,32 @@ impl eframe::App for App {
                     self.set_msg(i18n::t("没有选择文件（或读取到的路径无效）"), false);
                 }
                 BgUiResult::PickedScript(Some(src)) => {
-                    if let Some(orig_name) = src.file_name().and_then(|n| n.to_str()) {
+                    let is_json = src
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                    if is_json {
+                        match script::import_strata_json_config(
+                            &src,
+                            &self.scripts,
+                            &self.config.strata_path,
+                        ) {
+                            Ok(dst) => {
+                                let fname = dst
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                self.selected = Some(SelectedItem::Script(dst));
+                                self.tab = Tab::Tune;
+                                self.strata_meta_path = None;
+                                self.strata_params_num = None;
+                                self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
+                                self.refresh();
+                            }
+                            Err(e) => self.set_msg(e, true),
+                        }
+                    } else if let Some(orig_name) = src.file_name().and_then(|n| n.to_str()) {
                         // 判定优先级：@kind 注释 > 内容特征（--engine strata 等）> 来源路径 > Llama 兜底
                         let kind = script::read_meta(&src, "@kind")
                             .as_deref()
@@ -240,6 +265,45 @@ impl eframe::App for App {
                     }
                 }
                 BgUiResult::PickedGgufForEdit { path: None, .. } => {}
+                BgUiResult::PickedMmprojForModel { model_name, path: Some(p) } => {
+                    let mm = p.display().to_string();
+                    let mkey = format!("m:{}", model_name);
+                    let prefix = format!("{}|", mkey);
+                    if self
+                        .edit_key
+                        .as_deref()
+                        .is_some_and(|k| k == mkey || k.starts_with(&prefix))
+                    {
+                        self.edit_mmproj = mm.clone();
+                    }
+                    if let Some(entry) = self
+                        .model_store
+                        .models
+                        .iter_mut()
+                        .find(|x| x.name == model_name)
+                    {
+                        entry.mmproj = mm.clone();
+                        if self.save_models() {
+                            self.set_msg(crate::tf!("已为 {} 指定视觉文件：{}", model_name, mm), false);
+                        }
+                    }
+                }
+                BgUiResult::PickedMmprojForModel { path: None, .. } => {}
+                BgUiResult::PickedMmprojForScript { script_key, path: Some(p) } => {
+                    if self.tune_num.as_deref() == Some(script_key.as_str()) {
+                        let tp = self.tune_params.get_or_insert_with(TuneParams::default);
+                        tp.mmproj = p.display().to_string();
+                        tp.vision = "on".to_string();
+                    }
+                }
+                BgUiResult::PickedMmprojForScript { path: None, .. } => {}
+                BgUiResult::PickedMmprojForStrataCfg { cfg_path, path: Some(p) } => {
+                    if self.strata_cfg_path.as_ref() == Some(&cfg_path) {
+                        self.strata_vision_cfg.mmproj = p.display().to_string();
+                        self.strata_vision_cfg.enabled = true;
+                    }
+                }
+                BgUiResult::PickedMmprojForStrataCfg { path: None, .. } => {}
                 BgUiResult::PickedDir { slot, dir: Some(dir) } => {
                     let raw = dir.display().to_string();
                     match slot {
@@ -616,11 +680,48 @@ impl eframe::App for App {
                 }
                 ui.separator();
 
+                // 侧边栏快速搜索框（Cmd/Ctrl+F 聚焦，Esc 清空）
+                if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+                    self.sidebar_search_focus = true;
+                }
+                ui.horizontal(|ui| {
+                    let clear_w = if self.sidebar_search.is_empty() { 0.0 } else { 26.0 };
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.sidebar_search)
+                            .hint_text(i18n::t("搜索名称 / 编号 / 端口… (Ctrl+F)"))
+                            .desired_width((ui.available_width() - clear_w).max(80.0)),
+                    );
+                    if self.sidebar_search_focus {
+                        resp.request_focus();
+                        self.sidebar_search_focus = false;
+                    }
+                    if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.sidebar_search.clear();
+                    }
+                    if !self.sidebar_search.is_empty()
+                        && ui
+                            .small_button("×")
+                            .on_hover_text(i18n::t("清空搜索"))
+                            .clicked()
+                    {
+                        self.sidebar_search.clear();
+                    }
+                });
+                ui.add_space(3.0);
+                let search_q = self.sidebar_search.trim().to_ascii_lowercase();
+
                 // 删除/导入按钮（右键菜单与顶部「删除选中」共用 delete_target）
                 let mut delete_target: Option<SelectedItem> = None;
                 let mut reveal_target: Option<std::path::PathBuf> = None;
+                let mut open_editor_target: Option<std::path::PathBuf> = None;
                 let mut copy_url_target: Option<String> = None;
+                let mut ctx_start_script: Option<std::path::PathBuf> = None;
+                let mut ctx_stop_script: Option<std::path::PathBuf> = None;
+                let mut ctx_start_model: Option<String> = None;
+                let mut ctx_stop_model: Option<String> = None;
                 let mut do_import = false;
+                let side_action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let side_llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -633,6 +734,7 @@ impl eframe::App for App {
                     }
                     if ui
                         .add(egui::Button::new(egui::RichText::new(i18n::t("导入脚本")).size(12.0)))
+                        .on_hover_text(i18n::t("支持导入 .bat / .sh 脚本或 Strata 运行配置 (.json)"))
                         .clicked()
                     {
                         do_import = true;
@@ -667,6 +769,7 @@ impl eframe::App for App {
                     } else {
                         vec![None]
                     };
+                    let mut shown_any = false;
                     for kind_opt in groups {
                         let rows: Vec<&script::ScriptView> = all_scripts
                             .iter()
@@ -675,10 +778,18 @@ impl eframe::App for App {
                                 Filter::Kind(k) => s.kind == k,
                                 _ => true,
                             })
+                            .filter(|s| {
+                                search_q.is_empty()
+                                    || s.name.to_ascii_lowercase().contains(&search_q)
+                                    || s.num.to_ascii_lowercase().contains(&search_q)
+                                    || s.port.to_ascii_lowercase().contains(&search_q)
+                                    || s.kind.label().to_ascii_lowercase().contains(&search_q)
+                            })
                             .collect();
                         if rows.is_empty() {
                             continue;
                         }
+                        shown_any = true;
                         if grouped {
                             if let Some(k) = kind_opt {
                                 theme::section(ui, k.label());
@@ -741,8 +852,29 @@ impl eframe::App for App {
                                 }
                             }
                             resp.context_menu(|ui| {
+                                let active = s.running || s.loading;
+                                if active {
+                                    if ui
+                                        .add_enabled(!side_action_busy, egui::Button::new(i18n::t("停止")))
+                                        .clicked()
+                                    {
+                                        ctx_stop_script = Some(s.path.clone());
+                                        ui.close_menu();
+                                    }
+                                } else if ui
+                                    .add_enabled(!side_action_busy, egui::Button::new(i18n::t("▶ 启动")))
+                                    .clicked()
+                                {
+                                    ctx_start_script = Some(s.path.clone());
+                                    ui.close_menu();
+                                }
+                                ui.separator();
                                 if ui.button(i18n::t("打开所在位置")).clicked() {
                                     reveal_target = Some(s.path.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button(i18n::t("用默认编辑器打开")).clicked() {
+                                    open_editor_target = Some(s.path.clone());
                                     ui.close_menu();
                                 }
                                 if ui.button(i18n::t("改名")).clicked() {
@@ -758,12 +890,11 @@ impl eframe::App for App {
                                     ui.close_menu();
                                 }
                                 ui.separator();
-                                let locked = s.running || s.loading;
                                 if ui
                                     .add_enabled(
-                                        !locked,
+                                        !active,
                                         egui::Button::new(
-                                            egui::RichText::new(i18n::t("删除")).color(if locked {
+                                            egui::RichText::new(i18n::t("删除")).color(if active {
                                                 th.text_weak
                                             } else {
                                                 theme::ERR
@@ -791,9 +922,15 @@ impl eframe::App for App {
                                 Filter::Kind(ScriptKind::Strata) => script::resolve_engine(m) == "strata",
                                 _ => false,
                             })
+                            .filter(|m| {
+                                search_q.is_empty()
+                                    || m.name.to_ascii_lowercase().contains(&search_q)
+                                    || m.port.to_ascii_lowercase().contains(&search_q)
+                            })
                             .cloned()
                             .collect();
                         if !models.is_empty() {
+                            shown_any = true;
                             ui.add_space(6.0);
                             theme::section(ui, i18n::t("模型库"));
                             let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
@@ -854,7 +991,29 @@ impl eframe::App for App {
                                         self.last_click = Some((item.clone(), now));
                                     }
                                 }
+                                let is_strata_m = script::resolve_engine(m) == "strata";
+                                let can_start_m = is_strata_m || !side_llama_dir.is_empty();
                                 resp.context_menu(|ui| {
+                                    let active = running || loading;
+                                    if active {
+                                        if ui
+                                            .add_enabled(!side_action_busy, egui::Button::new(i18n::t("停止")))
+                                            .clicked()
+                                        {
+                                            ctx_stop_model = Some(m.name.clone());
+                                            ui.close_menu();
+                                        }
+                                    } else if ui
+                                        .add_enabled(
+                                            can_start_m && !side_action_busy,
+                                            egui::Button::new(i18n::t("▶ 启动")),
+                                        )
+                                        .clicked()
+                                    {
+                                        ctx_start_model = Some(m.name.clone());
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
                                     if ui.button(i18n::t("打开所在位置")).clicked() {
                                         reveal_target = Some(std::path::PathBuf::from(&m.path));
                                         ui.close_menu();
@@ -871,7 +1030,7 @@ impl eframe::App for App {
                                         ui.close_menu();
                                     }
                                     ui.separator();
-                                    let locked = running || loading || tune_busy;
+                                    let locked = active || tune_busy;
                                     if ui
                                         .add_enabled(
                                             !locked,
@@ -893,8 +1052,23 @@ impl eframe::App for App {
                         }
                     }
 
+                    if !search_q.is_empty() && !shown_any {
+                        ui.add_space(14.0);
+                        ui.label(
+                            egui::RichText::new(i18n::t("没有匹配的脚本或模型"))
+                                .size(12.0)
+                                .color(th.text_weak),
+                        );
+                    }
+
                     if let Some(p) = reveal_target {
                         match script::reveal_file(&p) {
+                            Ok(m) => self.set_msg(m, false),
+                            Err(e) => self.set_msg(e, true),
+                        }
+                    }
+                    if let Some(p) = open_editor_target {
+                        match script::open_with_default_app(&p) {
                             Ok(m) => self.set_msg(m, false),
                             Err(e) => self.set_msg(e, true),
                         }
@@ -902,6 +1076,75 @@ impl eframe::App for App {
                     if let Some(url) = copy_url_target {
                         ctx.copy_text(url.clone());
                         self.set_msg(crate::tf!("已复制 {}", url), false);
+                    }
+                    if let Some(sp) = ctx_start_script {
+                        if let Some(s) = self.scripts.iter().find(|x| x.path == sp).cloned() {
+                            if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                let tkey = script::script_key(&s);
+                                let all_scripts = self.scripts.clone();
+                                let paths2 = script::LaunchPaths {
+                                    llama: side_llama_dir.clone(),
+                                    sd: self.config.sd_path.clone(),
+                                    comfy: self.config.comfy_path.clone(),
+                                    strata: self.config.strata_path.clone(),
+                                    comfy_pure: self.config.comfy_pure,
+                                    open_browser: self.config.open_browser,
+                                };
+                                let lan_port = self.lan_port_for(s.kind);
+                                let busy = self.switch_busy.clone();
+                                let slot = self.switch_result.clone();
+                                let ctx2 = ctx.clone();
+                                self.set_msg(crate::tf!("正在启动 {} 号…", s.num), false);
+                                std::thread::spawn(move || {
+                                    let _guard = proc::BusyGuard::new(busy);
+                                    let res = script::start_script(&s, &all_scripts, &paths2, lan_port.as_deref());
+                                    let failed = res.is_err();
+                                    let msg = res.unwrap_or_else(|e| e);
+                                    if let Ok(mut g) = slot.lock() {
+                                        *g = Some(BgActionResult::StartScript {
+                                            tkey,
+                                            stopped: Vec::new(),
+                                            msg,
+                                            failed,
+                                        });
+                                    }
+                                    ctx2.request_repaint();
+                                });
+                            }
+                        }
+                    }
+                    if let Some(sp) = ctx_stop_script {
+                        if let Some(s) = self.scripts.iter().find(|x| x.path == sp).cloned() {
+                            if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                let stop_key = script::script_key(&s);
+                                let busy = self.switch_busy.clone();
+                                let slot = self.switch_result.clone();
+                                let ctx2 = ctx.clone();
+                                self.set_msg(crate::tf!("正在停止 {} 号…", s.num), false);
+                                std::thread::spawn(move || {
+                                    let _guard = proc::BusyGuard::new(busy);
+                                    let msg = script::stop_script(&s);
+                                    if let Ok(mut g) = slot.lock() {
+                                        *g = Some(BgActionResult::Stop {
+                                            keys: vec![stop_key],
+                                            msg,
+                                            reset_tab: false,
+                                        });
+                                    }
+                                    ctx2.request_repaint();
+                                });
+                            }
+                        }
+                    }
+                    if let Some(mname) = ctx_start_model {
+                        if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname).cloned() {
+                            self.spawn_model_start(ctx, side_llama_dir.clone(), m);
+                        }
+                    }
+                    if let Some(mname) = ctx_stop_model {
+                        if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname).cloned() {
+                            self.spawn_model_stop(ctx, m);
+                        }
                     }
                     if let Some(sel) = delete_target {
                         match sel.clone() {
@@ -1957,6 +2200,7 @@ impl eframe::App for App {
                         if self.edit_key.as_deref() != Some(key.as_str()) {
                             self.edit_key = Some(key);
                             self.edit_path = m.path.clone();
+                            self.edit_mmproj = m.mmproj.clone();
                             // 端口输入框预填模型自身配置的端口，避免把临时局域网共享端口写死进配置
                             self.edit_port = if m.port.is_empty() {
                                 script::model_default_port(&m).to_string()
@@ -2082,13 +2326,26 @@ impl eframe::App for App {
                                     .desired_width(430.0),
                             );
                         });
-                        if !m.mmproj.is_empty() {
-                            ui.label(
-                                egui::RichText::new(crate::tf!("视觉 mmproj：{}", m.mmproj))
-                                    .weak()
-                                    .size(11.0),
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(i18n::t("视觉文件 (mmproj)")).weak())
+                                .on_hover_text(i18n::t("可指定任意目录下的 mmproj 视觉投影文件，无需放在模型同目录"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.edit_mmproj)
+                                    .desired_width(450.0)
+                                    .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf")),
                             );
-                        }
+                            let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                            if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                let model_name = m.name.clone();
+                                self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
+                                    model_name,
+                                    path: pick_mmproj_file(),
+                                });
+                            }
+                            if !self.edit_mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                                self.edit_mmproj.clear();
+                            }
+                        });
 
                         ui.separator();
                         ui.label(egui::RichText::new(i18n::t("启动参数（改完点保存，下次启动生效）")).weak());
@@ -2143,14 +2400,17 @@ impl eframe::App for App {
                                 self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                             } else {
                                 let npath = self.edit_path.trim().to_string();
+                                let nmmproj = self.edit_mmproj.trim().to_string();
                                 let nnote = self.edit_note.clone();
                                 let nparams = self.m_edit.clone();
                                 if let Some(entry) =
                                     self.model_store.models.iter_mut().find(|x| x.name == m.name)
                                 {
                                     let path_changed = entry.path != npath;
+                                    let mmproj_edited = entry.mmproj != nmmproj;
                                     entry.port = np.clone();
                                     entry.path = npath.clone();
+                                    entry.mmproj = nmmproj.clone();
                                     entry.note = nnote.clone();
                                     // 只覆盖详情页表单编辑的通用字段，保留「调参」页里的 Strata 专用开关
                                     entry.params.ctx = nparams.ctx;
@@ -2169,11 +2429,9 @@ impl eframe::App for App {
                                                 .map(|g| g.arch)
                                                 .unwrap_or_default()
                                         };
-                                        entry.mmproj = if is_strata_ext {
-                                            String::new()
-                                        } else {
-                                            script::find_mmproj(&npath).unwrap_or_default()
-                                        };
+                                        if !mmproj_edited && entry.mmproj.is_empty() && !is_strata_ext {
+                                            entry.mmproj = script::find_mmproj(&npath).unwrap_or_default();
+                                        }
                                     }
                                 }
                                 if self.save_models() {
@@ -2275,7 +2533,7 @@ impl eframe::App for App {
             }
         });
 
-        // 全局拖拽导入模型文件（任意标签页都可拖入 .gguf / .strata 文件或包含它们的文件夹）
+        // 全局拖拽导入：支持 .gguf / .strata 模型文件（或文件夹）以及 Strata 运行配置 .json
         let raw_dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -2284,15 +2542,51 @@ impl eframe::App for App {
                 .collect()
         });
         if !raw_dropped.is_empty() {
-            let models = super::library::collect_dropped_model_paths(raw_dropped);
+            let mut strata_jsons: Vec<std::path::PathBuf> = Vec::new();
+            let mut other_paths: Vec<std::path::PathBuf> = Vec::new();
+            for p in raw_dropped {
+                if script::is_strata_json_config(&p) {
+                    strata_jsons.push(p);
+                } else {
+                    other_paths.push(p);
+                }
+            }
+            let mut imported_strata: Vec<std::path::PathBuf> = Vec::new();
+            let mut strata_err: Option<String> = None;
+            for jp in strata_jsons {
+                match script::import_strata_json_config(&jp, &self.scripts, &self.config.strata_path) {
+                    Ok(dst) => {
+                        imported_strata.push(dst);
+                        self.refresh();
+                    }
+                    Err(e) => strata_err = Some(e),
+                }
+            }
+            if let Some(last) = imported_strata.last().cloned() {
+                let fname = last
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.selected = Some(SelectedItem::Script(last));
+                self.tab = Tab::Tune;
+                self.strata_meta_path = None;
+                self.strata_params_num = None;
+                self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
+            }
+            let models = super::library::collect_dropped_model_paths(other_paths);
             if !models.is_empty() {
                 let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 self.add_models_from_paths(ctx, models, &llama_dir);
-            } else {
-                self.set_msg(
-                    i18n::t("仅支持拖入 .gguf 或 .strata 模型文件（或包含它们的文件夹）"),
-                    true,
-                );
+            } else if imported_strata.is_empty() {
+                if let Some(e) = strata_err {
+                    self.set_msg(e, true);
+                } else {
+                    self.set_msg(
+                        i18n::t("仅支持拖入 .gguf / .strata 模型文件（或文件夹）及 Strata 配置文件 (.json)"),
+                        true,
+                    );
+                }
             }
         }
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
@@ -2314,7 +2608,7 @@ impl eframe::App for App {
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                i18n::t("松开即可导入到模型库（支持 .gguf / .strata 文件或文件夹）"),
+                i18n::t("松开即可导入（支持 .gguf / .strata 模型与 Strata .json 配置）"),
                 egui::FontId::proportional(20.0),
                 egui::Color32::WHITE,
             );

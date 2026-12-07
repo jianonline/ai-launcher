@@ -5,6 +5,52 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.6] - 2026-12-07
+
+### 简体中文
+
+#### 新增 (Added)
+- **支持直接导入 Strata 运行配置 `.json` 文件 (`src/script/tune.rs`、`src/ui/panels.rs`、`src/ui/helpers.rs`)**：
+  - 新增 `is_strata_json_config()` 与 `import_strata_json_config()`，可直接识别 Strata 原生生成的运行配置（如 `strata-iq3_xxs.json`，自动解析 `model_name`、`port`、`cwd`、`args`、`gpu` 与 `vision` 字段），自动定位嵌入式 Python 与 `serve/server.py` 并在 `scripts/strata/` 生成规范包装启动脚本，完整保留 `--pack`、`--ple-gguf`、`--mtp`、`--expert-profile` 等全部原生参数。
+  - 同时支持通过左侧「导入脚本」按钮（文件选择器新增 `.json` 过滤）与**全局拖拽 `.json` 到窗口**一键导入，导入后自动选中并跳转至「调参」页。
+- **全场景支持自由指定视觉投影文件 `mmproj` 路径 (`src/ui/tune.rs`、`src/ui/panels.rs`、`src/ui/library.rs`、`src/script/tune.rs`)**：
+  - 不再局限于寻找模型同目录的 `mmproj` 文件，新增跨平台 `pick_mmproj_file()` 文件选择器，支持从任意目录指定或清除 `mmproj-*.gguf`：
+    - **Strata 运行配置调参页**：新增 `StrataVisionConfig` 与 `load/save_strata_vision_to_config()`，可直接开关 `ui_vision_enabled`、切换 `CPU`/`GPU`（`vision.gpu`）、浏览并写回任意路径的 `vision.mmproj`（保留 `exe`、`model`、`threads` 等其它字段，并同步 `--vision` 标志），同时支持读写顶层 `gpu` 设备号。
+    - **模型库详情页 / 调参页 / 列表卡片**：模型详情与 `llama.cpp` 调参页新增可编辑「视觉文件 (`mmproj`)」路径、浏览与清除按钮；模型库列表「添加视觉 / 更换视觉」不再因同目录无文件而禁用，点击即可浏览任意目录选择。
+    - **`llama.cpp` 脚本调参页**：`TuneParams` 新增 `mmproj` 字段，支持解析（含已注释行）并可视化指定/浏览自定义 `--mmproj` 路径，保存后自动写回脚本（含空格路径自动加引号）。
+- **Strata 与 `llama.cpp` 全量参数悬浮说明 (`src/ui/tune.rs`)**：
+  - 新增带 `ⓘ` 图标的 `param_label()` 参数标签，为 Strata（对齐 Strata 原生 UI）与 `llama.cpp`（对齐 `llama-server --help`）的全部核心参数、草稿/KV/多卡/思考选项及布尔开关补齐清晰悬浮说明。
+- **左侧边栏快速搜索与右键菜单增强 (`src/ui/panels.rs`、`src/script/comfy.rs`)**：
+  - 侧边栏新增快速搜索框（支持 `Ctrl+F` / `Cmd+F` 快捷聚焦、`Esc` 与 `×` 一键清空），按名称、编号、端口或引擎实时过滤脚本与模型库条目。
+  - 右键快捷菜单新增 **▶ 启动 / 停止**（脚本与模型库条目均可直接启停）以及脚本专属的 **用默认编辑器打开**（新增 `script::open_with_default_app()`：Windows 用记事本打开防误执行 `.bat`，macOS 用 `open -t`，Linux 用 `xdg-open`）。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 81 条新增译文（共 691 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 测试 (Testing)
+- 新增 `test_strata_json_config_vision_and_gpu_roundtrip` 与 `test_tune_params_custom_mmproj_roundtrip` 单元测试，覆盖 Strata `.json` 识别、视觉/GPU 往返读写及 `llama.cpp` 自定义 `--mmproj` 含空格路径往返。
+
+### English
+
+#### Added
+- **Direct Strata `.json` run-config import (`src/script/tune.rs`, `src/ui/panels.rs`, `src/ui/helpers.rs`)**:
+  - Added `is_strata_json_config()` and `import_strata_json_config()` to recognize Strata-generated run configs (such as `strata-iq3_xxs.json`), automatically extracting `model_name`, `port`, `cwd`, `args`, `gpu`, and `vision`, resolving Python + `serve/server.py`, and generating a clean wrapper script under `scripts/strata/` while preserving all native flags (`--pack`, `--ple-gguf`, `--mtp`, `--expert-profile`, etc.).
+  - Works via both the sidebar "Import script" dialog (updated filter includes `.json`) and **global drag-and-drop**, automatically selecting the imported entry and opening its Tune tab.
+- **Explicit vision `mmproj` file selection from any directory (`src/ui/tune.rs`, `src/ui/panels.rs`, `src/ui/library.rs`, `src/script/tune.rs`)**:
+  - Added cross-platform `pick_mmproj_file()` so users are no longer restricted to auto-discovery in the model's current folder:
+    - **Strata run-config Tune tab**: Added `StrataVisionConfig` and `load/save_strata_vision_to_config()` to toggle `ui_vision_enabled`, switch `CPU`/`GPU` (`vision.gpu`), and browse/save `vision.mmproj` from any folder (preserving `exe`/`model`/`threads` and syncing `--vision`), plus reading/writing top-level `gpu`.
+    - **Model Library Detail / Tune / Cards**: Added editable `mmproj` path + Browse + Clear in Model Detail and `llama.cpp` Tune; kept the Model Library "Add/Change Vision" button always enabled to browse any folder.
+    - **`llama.cpp` Script Tune tab**: Added `TuneParams.mmproj` to parse (including commented lines) and browse/write custom `--mmproj` paths with automatic quoting for spaces.
+- **Parameter hover tooltips for Strata & `llama.cpp` (`src/ui/tune.rs`)**:
+  - Added `param_label()` with an `ⓘ` indicator and detailed hover explanations across all Strata (aligned with Strata's native UI) and `llama.cpp` parameters and switches.
+- **Sidebar quick search & enhanced right-click menu (`src/ui/panels.rs`, `src/script/comfy.rs`)**:
+  - Added a sidebar quick-filter search bar (`Ctrl/Cmd+F` to focus, `Esc` / `×` to clear) filtering scripts and Model Library items by name, number, port, or engine.
+  - Added **▶ Start / Stop** to both script and Model Library right-click menus and **Open in Default Editor** (`script::open_with_default_app()`: `notepad` on Windows so `.bat` files aren't executed, `open -t` on macOS, `xdg-open` on Linux).
+- **5-language i18n parity**: Added all 81 new strings across `en`, `zh_tw`, `ja`, and `ko` (691 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Testing
+- Added `test_strata_json_config_vision_and_gpu_roundtrip` and `test_tune_params_custom_mmproj_roundtrip` unit tests.
+
+---
+
 ## [v1.3.5] - 2026-12-07
 
 ### 简体中文

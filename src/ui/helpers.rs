@@ -158,7 +158,7 @@ fn ps_pick(ps_body: &str) -> Option<String> {
 pub(crate) fn pick_sh_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let filter = i18n::t("批处理 (*.bat)|*.bat|所有文件|*.*");
+        let filter = i18n::t("脚本与 Strata 配置 (*.bat;*.json)|*.bat;*.json|所有文件|*.*");
         let ps = format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
@@ -175,7 +175,7 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(target_os = "macos")]
     {
-        let prompt = i18n::t("导入脚本").replace('"', "'");
+        let prompt = i18n::t("导入脚本或 Strata 配置").replace('"', "'");
         let script = format!("POSIX path of (choose file with prompt \"{}\")", prompt);
         let path = osascript_pick(&script)?;
         let p = std::path::PathBuf::from(path);
@@ -184,9 +184,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let zf = format!("--file-filter={}", i18n::t("Shell 脚本 | *.sh"));
+        let zf = format!("--file-filter={}", i18n::t("脚本与 Strata 配置 | *.sh *.bash *.json"));
         let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
-            ("kdialog", vec!["--getopenfilename", ".", "*.sh *.bash"])
+            ("kdialog", vec!["--getopenfilename", ".", "*.sh *.bash *.json"])
         } else {
             ("zenity", vec!["--file-selection", zf.as_str()])
         };
@@ -347,6 +347,59 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         let zf = format!("--file-filter={}", i18n::t("模型文件 | *.gguf *.strata"));
         let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
             ("kdialog", vec!["--getopenfilename", ".", "*.gguf *.strata"])
+        } else {
+            ("zenity", vec!["--file-selection", zf.as_str()])
+        };
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.exists() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
+/// 选择多模态视觉投影文件（mmproj-*.gguf，允许从任意目录选取）。
+pub(crate) fn pick_mmproj_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let filter = i18n::t("视觉投影文件 (*.gguf)|*.gguf|所有文件|*.*");
+        let ps = format!(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Filter = "{}"
+if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
+"#,
+            filter
+        );
+        let path = ps_pick(&ps)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = i18n::t("选择视觉文件 (mmproj)").replace('"', "'");
+        let script = format!("POSIX path of (choose file with prompt \"{}\")", prompt);
+        let path = osascript_pick(&script)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let zf = format!("--file-filter={}", i18n::t("视觉投影文件 | *.gguf"));
+        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
+            ("kdialog", vec!["--getopenfilename", ".", "*.gguf"])
         } else {
             ("zenity", vec!["--file-selection", zf.as_str()])
         };

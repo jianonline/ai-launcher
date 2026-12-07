@@ -366,18 +366,27 @@ impl App {
                     {
                         action_idx = Some((idx, "tune"));
                     }
-                    // 视觉按钮仅针对 llama.cpp（mmproj），已关联视觉时禁用
+                    // 视觉按钮仅针对 llama.cpp（mmproj），支持自动关联或浏览任意目录指定
                     if !is_strata {
-                        if !m.mmproj.is_empty() {
-                            ui.add_enabled(false, egui::Button::new(i18n::t("添加视觉")))
-                                .on_hover_text(i18n::t("视觉 ✓"));
-                        } else if vision_supported {
-                            if ui.button(i18n::t("添加视觉")).clicked() {
-                                action_idx = Some((idx, "add_vision"));
-                            }
+                        let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                        let vbtn_lbl = if !m.mmproj.is_empty() {
+                            i18n::t("更换视觉")
                         } else {
-                            ui.add_enabled(false, egui::Button::new(i18n::t("添加视觉")))
-                                .on_hover_text(i18n::t("此模型不支持视觉（无 mmproj 文件）"));
+                            i18n::t("添加视觉")
+                        };
+                        let tip = if !m.mmproj.is_empty() {
+                            m.mmproj.clone()
+                        } else if vision_supported {
+                            i18n::t("检测到同目录 mmproj，点击立即关联").to_string()
+                        } else {
+                            i18n::t("点击浏览任意目录下的 mmproj 视觉投影文件").to_string()
+                        };
+                        if ui
+                            .add_enabled(!picking, egui::Button::new(vbtn_lbl))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            action_idx = Some((idx, "add_vision"));
                         }
                     }
                     if ui.button(i18n::t("查看详情")).clicked() {
@@ -445,19 +454,31 @@ impl App {
                     }
                 }
                 "add_vision" => {
-                    // 自动找同目录 mmproj 文件并关联
-                    if let Some(mmproj) = script::find_mmproj(&m.path) {
-                        if let Some(existing) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
-                            existing.mmproj = mmproj.clone();
-                            if self.save_models() {
-                                self.set_msg(
-                                    crate::tf!("已为 {} 添加视觉：{}", m.name, mmproj),
-                                    false,
-                                );
+                    // 未关联且同目录有 mmproj 时一键关联；否则弹出文件选择器允许指定任意目录下的 mmproj
+                    if m.mmproj.is_empty() {
+                        if let Some(mmproj) = script::find_mmproj(&m.path) {
+                            if let Some(existing) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                                existing.mmproj = mmproj.clone();
+                                if self.save_models() {
+                                    self.set_msg(
+                                        crate::tf!("已为 {} 添加视觉：{}", m.name, mmproj),
+                                        false,
+                                    );
+                                }
                             }
+                        } else {
+                            let model_name = m.name.clone();
+                            self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
+                                model_name,
+                                path: pick_mmproj_file(),
+                            });
                         }
                     } else {
-                        self.set_msg(i18n::t("未找到 mmproj 文件"), true);
+                        let model_name = m.name.clone();
+                        self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
+                            model_name,
+                            path: pick_mmproj_file(),
+                        });
                     }
                 }
                 _ => {}

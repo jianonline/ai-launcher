@@ -2,6 +2,16 @@
 
 use crate::*;
 
+/// 带悬浮参数说明（ⓘ）的参数标签：鼠标悬停文字或 ⓘ 图标即可查看详细作用。
+fn param_label(ui: &mut egui::Ui, label: &str, tip: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(label).on_hover_text(tip);
+        ui.label(egui::RichText::new("ⓘ").weak().size(11.0))
+            .on_hover_text(tip);
+    });
+}
+
 impl App {
     /// 调参页：win11 式表单（开关 + 输入框），默认加载脚本原值，改动标黄。
     /// 返回 Some(脚本) 表示用户点了「一键优化」。
@@ -313,6 +323,7 @@ impl App {
                     if self.edit_key.as_deref() != Some(mkey.as_str()) {
                         self.edit_key = Some(mkey);
                         self.edit_path = m.path.clone();
+                        self.edit_mmproj = m.mmproj.clone();
                         self.edit_port = if m.port.is_empty() {
                             script::model_default_port(m).to_string()
                         } else {
@@ -325,7 +336,11 @@ impl App {
 
                     // 上下文
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(i18n::t("上下文")).weak());
+                        param_label(
+                            ui,
+                            i18n::t("上下文"),
+                            i18n::t("单次对话可容纳的最大上下文长度（token 数），越长越占显存；支持 32k~512k 或直接填数字"),
+                        );
                         for v in ["32k", "64k", "128k", "256k", "512k"] {
                             let sel = self.m_edit.ctx.trim().eq_ignore_ascii_case(v);
                             if theme::pill(ui, v, sel).clicked() {
@@ -426,7 +441,11 @@ impl App {
                         .num_columns(2)
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label(i18n::t("预测草稿 (--drafting)"));
+                            param_label(
+                                ui,
+                                i18n::t("预测草稿 (--drafting)"),
+                                i18n::t("投机解码策略：用轻量草稿头/MTP 预先猜测后续 token 再并行校验，无损提升解码速度"),
+                            );
                             let draft_lbl = match self.m_edit.drafting.as_str() {
                                 "auto" => i18n::t("自动（MTP/DFlash2）"),
                                 "dflash2" => i18n::t("DFlash2"),
@@ -453,7 +472,11 @@ impl App {
                                 });
                             ui.end_row();
 
-                            ui.label(i18n::t("Inkling 草稿 (--draft)"));
+                            param_label(
+                                ui,
+                                i18n::t("Inkling 草稿 (--draft)"),
+                                i18n::t("控制 Inkling-2-Mini 的 DFlash 2 投机草稿开关；关闭可省少量显存"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -468,7 +491,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("草稿词表 (--draft-vocab)"));
+                            param_label(
+                                ui,
+                                i18n::t("草稿词表 (--draft-vocab)"),
+                                i18n::t("按语言习惯选择草稿高频词表子集（cjk 适合中英混合，en 适合英文与代码），提高命中率"),
+                            );
                             let vocab_lbl = if self.m_edit.draft_vocab.is_empty() {
                                 i18n::t("引擎默认")
                             } else {
@@ -493,7 +520,11 @@ impl App {
                                 });
                             ui.end_row();
 
-                            ui.label(i18n::t("MTP 层 (--mtp)"));
+                            param_label(
+                                ui,
+                                i18n::t("MTP 层 (--mtp)"),
+                                i18n::t("Multi-Token Prediction 多步预测层：开启可加速解码，关闭可释放部分显存"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -508,7 +539,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("多卡切分 (--split-engine)"));
+                            param_label(
+                                ui,
+                                i18n::t("多卡切分 (--split-engine)"),
+                                i18n::t("多张显卡时自动将模型层切分到不同 GPU 协同推理"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -524,7 +559,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("GPU 设备 (--gpu)"));
+                            param_label(
+                                ui,
+                                i18n::t("GPU 设备 (--gpu)"),
+                                i18n::t("指定使用的显卡序号（如 0 或 0,1），留空由引擎自动选择"),
+                            );
                             ui.horizontal(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.gpu)
@@ -538,7 +577,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("KV 卸载 (--set kv-offload)"));
+                            param_label(
+                                ui,
+                                i18n::t("KV 卸载 (--set kv-offload)"),
+                                i18n::t("显存不足时将部分 KV Cache 卸载到系统内存，防止超长上下文 OOM"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -554,7 +597,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("流式 KV 常驻 (kv-resident)"));
+                            param_label(
+                                ui,
+                                i18n::t("流式 KV 常驻 (kv-resident)"),
+                                i18n::t("超长上下文时固定常驻显存的 KV token 数（如 32768），其余流式放内存"),
+                            );
                             ui.horizontal(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.kv_resident)
@@ -568,7 +615,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("空闲自动卸载 (idle-unload)"));
+                            param_label(
+                                ui,
+                                i18n::t("空闲自动卸载 (idle-unload)"),
+                                i18n::t("连续空闲达到指定分钟数后自动释放显存，下次请求时自动重载"),
+                            );
                             ui.horizontal(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.idle_unload)
@@ -741,6 +792,7 @@ impl App {
                     if self.edit_key.as_deref() != Some(mkey.as_str()) {
                         self.edit_key = Some(mkey);
                         self.edit_path = m.path.clone();
+                        self.edit_mmproj = m.mmproj.clone();
                         self.edit_port = if m.port.is_empty() {
                             script::model_default_port(m).to_string()
                         } else {
@@ -750,12 +802,45 @@ impl App {
                         self.m_edit = m.params.clone();
                     }
                     let mut dirty = false;
+                    let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
 
                     egui::Grid::new("llama_model_tune_grid")
                         .num_columns(2)
                         .spacing([12.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label(i18n::t("FlashAttn fa"));
+                            param_label(
+                                ui,
+                                i18n::t("视觉文件 (--mmproj)"),
+                                i18n::t("指定多模态视觉投影文件（mmproj-*.gguf）路径，可位于任意目录，无需放在模型同目录下"),
+                            );
+                            ui.horizontal(|ui| {
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.edit_mmproj)
+                                        .desired_width(340.0)
+                                        .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf")),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
+                                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                    let model_name = m.name.clone();
+                                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
+                                        model_name,
+                                        path: pick_mmproj_file(),
+                                    });
+                                }
+                                if !self.edit_mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                                    self.edit_mmproj.clear();
+                                    dirty = true;
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("FlashAttn fa"),
+                                i18n::t("Flash Attention 加速：显著降低长上下文显存占用并提升速度，建议开启或 auto"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -771,7 +856,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("KV 量化 (-ctk/-ctv)"));
+                            param_label(
+                                ui,
+                                i18n::t("KV 量化 (-ctk/-ctv)"),
+                                i18n::t("KV Cache 量化精度：q8_0 几乎无损且省一半 KV 显存，q4_0 更省显存，f16/bf16 精度最高"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -789,7 +878,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("统一共享 KV (--kv-unified)"));
+                            param_label(
+                                ui,
+                                i18n::t("统一共享 KV (--kv-unified)"),
+                                i18n::t("多个并发槽位共享同一块 KV 缓存池，提升显存利用率"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -804,7 +897,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("物理批大小 (-ub)"));
+                            param_label(
+                                ui,
+                                i18n::t("物理批大小 (-ub)"),
+                                i18n::t("单次前向计算的物理微批大小（如 512/1024），适当调大可加快预填"),
+                            );
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.m_edit.ubatch)
                                     .desired_width(110.0)
@@ -815,7 +912,11 @@ impl App {
                             }
                             ui.end_row();
 
-                            ui.label(i18n::t("MoE CPU 卸载 (--n-cpu-moe)"));
+                            param_label(
+                                ui,
+                                i18n::t("MoE CPU 卸载 (--n-cpu-moe)"),
+                                i18n::t("将大 MoE 模型前 N 层专家权重放内存由 CPU 计算，显著省显存"),
+                            );
                             ui.horizontal(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.n_cpu_moe)
@@ -829,7 +930,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("显存自适应 (--fit)"));
+                            param_label(
+                                ui,
+                                i18n::t("显存自适应 (--fit)"),
+                                i18n::t("启动时自动测量可用显存，动态调整 GPU 层数与上下文长度防止 OOM"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -844,7 +949,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("自适应余量 / 最小上下文"));
+                            param_label(
+                                ui,
+                                i18n::t("自适应余量 / 最小上下文"),
+                                i18n::t("--fit 模式每卡预留的显存余量（MiB）与允许缩减到的最小上下文"),
+                            );
                             ui.horizontal(|ui| {
                                 let r1 = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.fit_target)
@@ -866,7 +975,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("思考开关 (--reasoning)"));
+                            param_label(
+                                ui,
+                                i18n::t("思考开关 (--reasoning)"),
+                                i18n::t("控制支持深度思考的模型（如 DeepSeek-R1 / Qwen3）是否输出思考过程"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -882,7 +995,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("思考格式 (--reasoning-format)"));
+                            param_label(
+                                ui,
+                                i18n::t("思考格式 (--reasoning-format)"),
+                                i18n::t("指定思考内容在 OpenAI API 中的返回字段格式（如 deepseek 拆分为 reasoning_content）"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -899,7 +1016,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("思考预算 (--reasoning-budget)"));
+                            param_label(
+                                ui,
+                                i18n::t("思考预算 (--reasoning-budget)"),
+                                i18n::t("深度思考 token 上限：-1 不限，0 立即停止思考，正数为上限"),
+                            );
                             ui.horizontal(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.reasoning_budget)
@@ -913,7 +1034,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("思考强度 (--reasoning-effort)"));
+                            param_label(
+                                ui,
+                                i18n::t("思考强度 (--reasoning-effort)"),
+                                i18n::t("控制推理深度档位（minimal → max），越高思考越充分但耗时更长"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -932,7 +1057,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("Prompt 缓存 (--cache-ram)"));
+                            param_label(
+                                ui,
+                                i18n::t("Prompt 缓存 (--cache-ram)"),
+                                i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"),
+                            );
                             ui.horizontal(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.cache_ram)
@@ -946,7 +1075,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("缓存位移复用 (--cache-reuse)"));
+                            param_label(
+                                ui,
+                                i18n::t("缓存位移复用 (--cache-reuse)"),
+                                i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"),
+                            );
                             ui.horizontal(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.cache_reuse)
@@ -960,7 +1093,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("上下文滚动 (--context-shift)"));
+                            param_label(
+                                ui,
+                                i18n::t("上下文滚动 (--context-shift)"),
+                                i18n::t("对话超过上下文上限时自动滑动窗口丢弃最早内容，避免报错中断"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -975,7 +1112,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("多卡切分 (--split-mode)"));
+                            param_label(
+                                ui,
+                                i18n::t("多卡切分 (--split-mode)"),
+                                i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"),
+                            );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
@@ -992,7 +1133,11 @@ impl App {
                             });
                             ui.end_row();
 
-                            ui.label(i18n::t("主卡 (--main-gpu)"));
+                            param_label(
+                                ui,
+                                i18n::t("主卡 (--main-gpu)"),
+                                i18n::t("指定主显卡序号（从 0 开始）"),
+                            );
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.m_edit.main_gpu)
                                     .desired_width(90.0)
@@ -1018,16 +1163,32 @@ impl App {
 
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.checkbox(&mut self.m_edit.jinja, "--jinja").changed() {
+                        if ui
+                            .checkbox(&mut self.m_edit.jinja, "--jinja")
+                            .on_hover_text(i18n::t("启用 GGUF 内置 Jinja 聊天模板（工具调用与深度思考模型建议开启）"))
+                            .changed()
+                        {
                             dirty = true;
                         }
-                        if ui.checkbox(&mut self.m_edit.no_mmap, "--no-mmap").changed() {
+                        if ui
+                            .checkbox(&mut self.m_edit.no_mmap, "--no-mmap")
+                            .on_hover_text(i18n::t("禁用内存映射，一次性读入内存；机械硬盘或部分系统下可减少加载卡顿"))
+                            .changed()
+                        {
                             dirty = true;
                         }
-                        if ui.checkbox(&mut self.m_edit.mlock, "--mlock").changed() {
+                        if ui
+                            .checkbox(&mut self.m_edit.mlock, "--mlock")
+                            .on_hover_text(i18n::t("将模型权重锁定在物理内存中，防止系统将其换出到磁盘"))
+                            .changed()
+                        {
                             dirty = true;
                         }
-                        if ui.checkbox(&mut self.m_edit.no_warmup, "--no-warmup").changed() {
+                        if ui
+                            .checkbox(&mut self.m_edit.no_warmup, "--no-warmup")
+                            .on_hover_text(i18n::t("跳过启动时的空跑预热，加快冷启动速度"))
+                            .changed()
+                        {
                             dirty = true;
                         }
                     });
@@ -1072,8 +1233,10 @@ impl App {
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                         } else {
                             self.m_edit.api_key = trimmed_key;
+                            let nmmproj = self.edit_mmproj.trim().to_string();
                             if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
                                 entry.params = self.m_edit.clone();
+                                entry.mmproj = nmmproj;
                             }
                             if self.save_models() && save_clicked {
                                 self.set_msg(crate::tf!("已保存 {} 的 llama.cpp 参数", m.name), false);
@@ -1103,11 +1266,16 @@ impl App {
             let key = script::read_meta(&s.path, "@api_key").unwrap_or_default();
             self.strata_api_key_buf = key.clone();
             self.strata_api_key_saved = key;
-            // 导入的 Strata 脚本（run-*.bat）参数在 `--config` 指向的运行配置里
+            // 导入的 Strata 脚本（run-*.bat / 导入的 .json 包装脚本）参数在 `--config` 指向的运行配置里
             self.strata_cfg_path = s
                 .path
                 .parent()
                 .and_then(|d| script::strata_run_config_path(&content, d));
+            self.strata_vision_cfg = self
+                .strata_cfg_path
+                .as_deref()
+                .and_then(script::load_strata_vision_from_config)
+                .unwrap_or_default();
         }
         // 轮询后台「查看调参计划」输出
         if let Some((plan_key, plan_out)) =
@@ -1202,7 +1370,11 @@ impl App {
             .num_columns(2)
             .spacing([10.0, 8.0])
             .show(ui, |ui| {
-                ui.label(i18n::t("上下文"));
+                param_label(
+                    ui,
+                    i18n::t("上下文"),
+                    i18n::t("单次对话可容纳的最大上下文长度（token 数），越长越占显存；支持 8k~512k"),
+                );
                 egui::ComboBox::from_id_salt("st_ctx")
                     .selected_text(ctx_label)
                     .show_ui(ui, |ui| {
@@ -1213,7 +1385,11 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label(i18n::t("并行槽"));
+                param_label(
+                    ui,
+                    i18n::t("并行槽"),
+                    i18n::t("同时处理的并发请求槽位数；单人使用建议 1 或自动，槽位越多显存占用越高"),
+                );
                 egui::ComboBox::from_id_salt("st_parallel")
                     .selected_text(par_label)
                     .show_ui(ui, |ui| {
@@ -1225,7 +1401,11 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label(i18n::t("KV 缓存"));
+                param_label(
+                    ui,
+                    i18n::t("KV 缓存"),
+                    i18n::t("KV Cache 存储精度：int8 / fp8 几乎无损且省一半显存；q4_0 / k8v4 更省显存；fp16 精度最高但占一倍显存"),
+                );
                 egui::ComboBox::from_id_salt("st_kv")
                     .selected_text(kv_label)
                     .show_ui(ui, |ui| {
@@ -1236,7 +1416,11 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label(i18n::t("预测草稿"));
+                param_label(
+                    ui,
+                    i18n::t("预测草稿"),
+                    i18n::t("投机解码策略：用轻量草稿头/MTP 预先猜测后续 token 再并行校验，无损提升解码速度"),
+                );
                 egui::ComboBox::from_id_salt("st_draft")
                     .selected_text(draft_label)
                     .show_ui(ui, |ui| {
@@ -1253,7 +1437,11 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label(i18n::t("Inkling 草稿 (--draft)"));
+                param_label(
+                    ui,
+                    i18n::t("Inkling 草稿 (--draft)"),
+                    i18n::t("控制 Inkling-2-Mini 的 DFlash 2 投机草稿开关；关闭可省少量显存"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1267,7 +1455,11 @@ impl App {
                 });
                 ui.end_row();
 
-                ui.label(i18n::t("草稿词表 (--draft-vocab)"));
+                param_label(
+                    ui,
+                    i18n::t("草稿词表 (--draft-vocab)"),
+                    i18n::t("按语言习惯选择草稿高频词表子集（cjk 适合中英混合，en 适合英文与代码），提高命中率"),
+                );
                 egui::ComboBox::from_id_salt("st_vocab")
                     .selected_text(vocab_label)
                     .show_ui(ui, |ui| {
@@ -1285,7 +1477,11 @@ impl App {
                     });
                 ui.end_row();
 
-                ui.label(i18n::t("MTP 层 (--mtp)"));
+                param_label(
+                    ui,
+                    i18n::t("MTP 层 (--mtp)"),
+                    i18n::t("Multi-Token Prediction 多步预测层：开启可加速解码，关闭可释放部分显存"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1299,7 +1495,11 @@ impl App {
                 });
                 ui.end_row();
 
-                ui.label(i18n::t("多卡切分 (--split-engine)"));
+                param_label(
+                    ui,
+                    i18n::t("多卡切分 (--split-engine)"),
+                    i18n::t("多张显卡时自动将模型层切分到不同 GPU 协同推理"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1314,7 +1514,11 @@ impl App {
                 });
                 ui.end_row();
 
-                ui.label(i18n::t("GPU 设备 (--gpu)"));
+                param_label(
+                    ui,
+                    i18n::t("GPU 设备 (--gpu)"),
+                    i18n::t("指定使用的显卡序号（如 0 或 0,1），留空由引擎自动选择"),
+                );
                 ui.add(
                     egui::TextEdit::singleline(&mut p.gpu)
                         .desired_width(120.0)
@@ -1322,7 +1526,11 @@ impl App {
                 );
                 ui.end_row();
 
-                ui.label(i18n::t("KV 卸载 (--set kv-offload)"));
+                param_label(
+                    ui,
+                    i18n::t("KV 卸载 (--set kv-offload)"),
+                    i18n::t("显存不足时将部分 KV Cache 卸载到系统内存，防止超长上下文 OOM"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1337,7 +1545,11 @@ impl App {
                 });
                 ui.end_row();
 
-                ui.label(i18n::t("流式 KV 常驻 (kv-resident)"));
+                param_label(
+                    ui,
+                    i18n::t("流式 KV 常驻 (kv-resident)"),
+                    i18n::t("超长上下文时固定常驻显存的 KV token 数（如 32768），其余流式放内存"),
+                );
                 ui.add(
                     egui::TextEdit::singleline(&mut p.kv_resident)
                         .desired_width(120.0)
@@ -1345,7 +1557,11 @@ impl App {
                 );
                 ui.end_row();
 
-                ui.label(i18n::t("空闲自动卸载 (idle-unload)"));
+                param_label(
+                    ui,
+                    i18n::t("空闲自动卸载 (idle-unload)"),
+                    i18n::t("连续空闲达到指定分钟数后自动释放显存，下次请求时自动重载"),
+                );
                 ui.add(
                     egui::TextEdit::singleline(&mut p.idle_unload)
                         .desired_width(120.0)
@@ -1353,7 +1569,11 @@ impl App {
                 );
                 ui.end_row();
 
-                ui.label(i18n::t("专家剪枝加速"));
+                param_label(
+                    ui,
+                    i18n::t("专家剪枝加速"),
+                    i18n::t("MoE 模型跳过低权重专家计算：--turbo 提速约 3% 几乎无感，--turbo-max 提速约 16% 轻微影响措辞"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("关闭（精确）")),
@@ -1509,13 +1729,55 @@ impl App {
                 });
                 ui.end_row();
 
-                ui.label(i18n::t("视觉"));
-                if self.strata_cfg_path.is_some() {
-                    // 导入脚本的看图开关是运行配置里的图像设置，不是 launch 的 --vision
-                    ui.label(
-                        egui::RichText::new(i18n::t("导入脚本的看图开关在 Strata 运行配置里，本页不改"))
-                            .weak(),
-                    );
+                param_label(
+                    ui,
+                    i18n::t("视觉"),
+                    i18n::t("启用多模态看图能力；Strata 运行配置支持直接指定任意目录下的 mmproj 文件并选择 GPU/CPU 运行"),
+                );
+                if let Some(cfg_path) = self.strata_cfg_path.clone() {
+                    let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    let mut save_vis = false;
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.strata_vision_cfg.enabled, i18n::t("启用视觉"));
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new(i18n::t("设备")).weak());
+                            if theme::pill(ui, "CPU", !self.strata_vision_cfg.gpu).clicked() {
+                                self.strata_vision_cfg.gpu = false;
+                            }
+                            if theme::pill(ui, "GPU", self.strata_vision_cfg.gpu).clicked() {
+                                self.strata_vision_cfg.gpu = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.strata_vision_cfg.mmproj)
+                                    .desired_width(340.0)
+                                    .hint_text(i18n::t("指定任意目录下的 mmproj-*.gguf 路径")),
+                            );
+                            if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                let cp = cfg_path.clone();
+                                self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForStrataCfg {
+                                    cfg_path: cp,
+                                    path: pick_mmproj_file(),
+                                });
+                            }
+                            if !self.strata_vision_cfg.mmproj.trim().is_empty()
+                                && ui.button(i18n::t("清除")).clicked()
+                            {
+                                self.strata_vision_cfg.mmproj.clear();
+                            }
+                            if ui.button(i18n::t("保存视觉配置")).clicked() {
+                                save_vis = true;
+                            }
+                        });
+                    });
+                    if save_vis {
+                        match script::save_strata_vision_to_config(&cfg_path, &self.strata_vision_cfg) {
+                            Ok(_) => self.set_msg(i18n::t("视觉配置已写回 Strata 运行配置，下次启动生效"), false),
+                            Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                        }
+                    }
                 } else {
                     ui.horizontal(|ui| {
                         let cur = self.strata_vision_cache.clone();
@@ -1829,32 +2091,34 @@ impl App {
 
         // 布局：每行 [标签 | 输入框 | 原值提示]
         let none_lbl = i18n::t("无");
+        let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let mut pick_script_mmproj = false;
         egui::Grid::new("tune_grid")
             .num_columns(3)
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
-                let fields: Vec<(&str, &mut String, &str, bool)> = vec![
-                    (i18n::t("上下文 ctx"), &mut params.ctx, &origin.ctx, true),
-                    (i18n::t("KV 缓存 kv"), &mut params.kv, &origin.kv, false),
-                    (i18n::t("GPU 层数 ngl"), &mut params.ngl, &origin.ngl, false),
-                    (i18n::t("线程 threads"), &mut params.threads, &origin.threads, false),
-                    (i18n::t("批大小 batch"), &mut params.batch, &origin.batch, false),
-                    (i18n::t("物理批大小 (-ub)"), &mut params.ubatch, &origin.ubatch, false),
-                    (i18n::t("并行槽 parallel"), &mut params.parallel, &origin.parallel, false),
-                    (i18n::t("MoE CPU 卸载 (--n-cpu-moe)"), &mut params.n_cpu_moe, &origin.n_cpu_moe, false),
-                    (i18n::t("自适应余量 (--fit-target)"), &mut params.fit_target, &origin.fit_target, false),
-                    (i18n::t("自适应最小 ctx (--fit-ctx)"), &mut params.fit_ctx, &origin.fit_ctx, false),
-                    (i18n::t("Prompt 缓存 (--cache-ram)"), &mut params.cache_ram, &origin.cache_ram, false),
-                    (i18n::t("缓存位移复用 (--cache-reuse)"), &mut params.cache_reuse, &origin.cache_reuse, false),
-                    (i18n::t("思考预算 (--reasoning-budget)"), &mut params.reasoning_budget, &origin.reasoning_budget, false),
-                    (i18n::t("多卡切分 (--split-mode)"), &mut params.split_mode, &origin.split_mode, false),
-                    (i18n::t("主卡 (--main-gpu)"), &mut params.main_gpu, &origin.main_gpu, false),
-                    ("API Key (--api-key)", &mut params.api_key, &origin.api_key, false),
+                let fields: Vec<(&str, &str, &mut String, &str)> = vec![
+                    (i18n::t("上下文 ctx"), i18n::t("单次对话最大上下文长度（token 数），越大越占显存"), &mut params.ctx, &origin.ctx),
+                    (i18n::t("KV 缓存 kv"), i18n::t("KV Cache 量化精度（f16/bf16/q8_0/q5_0/q4_0），q8_0 几乎无损且省一半 KV 显存"), &mut params.kv, &origin.kv),
+                    (i18n::t("GPU 层数 ngl"), i18n::t("卸载到 GPU 显存的模型层数；99 表示全放 GPU，0 表示纯 CPU"), &mut params.ngl, &origin.ngl),
+                    (i18n::t("线程 threads"), i18n::t("CPU 推理线程数，建议设为 CPU 物理核心数"), &mut params.threads, &origin.threads),
+                    (i18n::t("批大小 batch"), i18n::t("逻辑批处理大小，影响长提示词预填吞吐，常用 2048"), &mut params.batch, &origin.batch),
+                    (i18n::t("物理批大小 (-ub)"), i18n::t("单次前向计算的物理微批大小（如 512/1024），适当调大可加快预填"), &mut params.ubatch, &origin.ubatch),
+                    (i18n::t("并行槽 parallel"), i18n::t("同时处理的并发请求槽位数，单人使用建议 1"), &mut params.parallel, &origin.parallel),
+                    (i18n::t("MoE CPU 卸载 (--n-cpu-moe)"), i18n::t("将大 MoE 模型前 N 层专家权重放内存由 CPU 计算，显著省显存"), &mut params.n_cpu_moe, &origin.n_cpu_moe),
+                    (i18n::t("自适应余量 (--fit-target)"), i18n::t("--fit 模式每张显卡预留的显存安全余量（MiB，如 1024）"), &mut params.fit_target, &origin.fit_target),
+                    (i18n::t("自适应最小 ctx (--fit-ctx)"), i18n::t("--fit 自动缩减上下文时允许的最小长度（如 4096）"), &mut params.fit_ctx, &origin.fit_ctx),
+                    (i18n::t("Prompt 缓存 (--cache-ram)"), i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"), &mut params.cache_ram, &origin.cache_ram),
+                    (i18n::t("缓存位移复用 (--cache-reuse)"), i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"), &mut params.cache_reuse, &origin.cache_reuse),
+                    (i18n::t("思考预算 (--reasoning-budget)"), i18n::t("深度思考 token 上限：-1 不限，0 立即停止思考，正数为上限"), &mut params.reasoning_budget, &origin.reasoning_budget),
+                    (i18n::t("多卡切分 (--split-mode)"), i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"), &mut params.split_mode, &origin.split_mode),
+                    (i18n::t("主卡 (--main-gpu)"), i18n::t("指定主显卡序号（从 0 开始）"), &mut params.main_gpu, &origin.main_gpu),
+                    ("API Key (--api-key)", i18n::t("为 OpenAI 兼容接口设置 Bearer 访问密钥，留空不鉴权"), &mut params.api_key, &origin.api_key),
                 ];
 
                 let normal_text = ui.visuals().text_color();
-                for (label, val, origin_val, _is_num) in fields {
-                    ui.label(label);
+                for (label, tip, val, origin_val) in fields {
+                    param_label(ui, label, tip);
                     // 判断是否改动（标黄）
                     let changed = !val.is_empty() && val != origin_val;
                     let text_color = if changed {
@@ -1875,7 +2139,11 @@ impl App {
                 }
 
                 // FA 选项（支持 auto / on / off）
-                ui.label(i18n::t("FlashAttn fa"));
+                param_label(
+                    ui,
+                    i18n::t("FlashAttn fa"),
+                    i18n::t("Flash Attention 加速：显著降低长上下文显存占用并提升速度，建议开启或 auto"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1892,7 +2160,11 @@ impl App {
                 ui.end_row();
 
                 // 统一共享 KV 池
-                ui.label(i18n::t("统一共享 KV (--kv-unified)"));
+                param_label(
+                    ui,
+                    i18n::t("统一共享 KV (--kv-unified)"),
+                    i18n::t("多个并发槽位共享同一块 KV 缓存池，提升显存利用率"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1908,7 +2180,11 @@ impl App {
                 ui.end_row();
 
                 // 上下文滚动
-                ui.label(i18n::t("上下文滚动 (--context-shift)"));
+                param_label(
+                    ui,
+                    i18n::t("上下文滚动 (--context-shift)"),
+                    i18n::t("对话超过上下文上限时自动滑动窗口丢弃最早内容，避免报错中断"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1924,7 +2200,11 @@ impl App {
                 ui.end_row();
 
                 // fit 显存自适应开关
-                ui.label(i18n::t("显存自适应 (--fit)"));
+                param_label(
+                    ui,
+                    i18n::t("显存自适应 (--fit)"),
+                    i18n::t("启动时自动测量可用显存，动态调整 GPU 层数与上下文长度防止 OOM"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1940,7 +2220,11 @@ impl App {
                 ui.end_row();
 
                 // think 开关
-                ui.label(i18n::t("思考 think"));
+                param_label(
+                    ui,
+                    i18n::t("思考 think"),
+                    i18n::t("控制支持深度思考的模型（如 DeepSeek-R1 / Qwen3）是否输出思考过程"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1957,7 +2241,11 @@ impl App {
                 ui.end_row();
 
                 // 思考输出格式
-                ui.label(i18n::t("思考格式 (--reasoning-format)"));
+                param_label(
+                    ui,
+                    i18n::t("思考格式 (--reasoning-format)"),
+                    i18n::t("指定思考内容在 OpenAI API 中的返回字段格式（如 deepseek 拆分为 reasoning_content）"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1975,7 +2263,11 @@ impl App {
                 ui.end_row();
 
                 // 思考强度
-                ui.label(i18n::t("思考强度 (--reasoning-effort)"));
+                param_label(
+                    ui,
+                    i18n::t("思考强度 (--reasoning-effort)"),
+                    i18n::t("控制推理深度档位（minimal → max），越高思考越充分但耗时更长"),
+                );
                 ui.horizontal(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
@@ -1995,7 +2287,11 @@ impl App {
                 ui.end_row();
 
                 // vision 开关
-                ui.label(i18n::t("视觉 vision"));
+                param_label(
+                    ui,
+                    i18n::t("视觉 vision"),
+                    i18n::t("开启后加载 --mmproj 视觉投影文件以支持看图"),
+                );
                 let mut vision_on = params.vision == "on";
                 let vision_changed = !params.vision.is_empty() && params.vision != origin.vision;
                 let resp = ui.checkbox(&mut vision_on, if vision_changed { i18n::t("开（已改）") } else { i18n::t("开") });
@@ -2004,14 +2300,51 @@ impl App {
                 }
                 ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.vision.is_empty() { none_lbl } else { &origin.vision })).weak());
                 ui.end_row();
+
+                // 自定义 --mmproj 文件路径
+                param_label(
+                    ui,
+                    i18n::t("视觉文件 (--mmproj)"),
+                    i18n::t("指定任意目录下的 mmproj-*.gguf 视觉投影文件，保存后写入脚本的 --mmproj 参数"),
+                );
+                ui.horizontal(|ui| {
+                    let mm_changed = params.mmproj.trim() != origin.mmproj.trim();
+                    let mut te = egui::TextEdit::singleline(&mut params.mmproj)
+                        .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf"))
+                        .desired_width(260.0);
+                    if mm_changed {
+                        te = te.text_color(egui::Color32::from_rgb(230, 180, 60));
+                    }
+                    ui.add(te);
+                    if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                        pick_script_mmproj = true;
+                    }
+                    if !params.mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                        params.mmproj.clear();
+                        params.vision = "off".to_string();
+                    }
+                });
+                ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.mmproj.is_empty() { none_lbl } else { &origin.mmproj })).weak());
+                ui.end_row();
             });
+        if pick_script_mmproj {
+            let sk = key.clone();
+            self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForScript {
+                script_key: sk,
+                path: pick_mmproj_file(),
+            });
+        }
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut params.jinja, "--jinja");
-            ui.checkbox(&mut params.no_mmap, "--no-mmap");
-            ui.checkbox(&mut params.mlock, "--mlock");
-            ui.checkbox(&mut params.no_warmup, "--no-warmup");
+            ui.checkbox(&mut params.jinja, "--jinja")
+                .on_hover_text(i18n::t("启用 GGUF 内置 Jinja 聊天模板（工具调用与深度思考模型建议开启）"));
+            ui.checkbox(&mut params.no_mmap, "--no-mmap")
+                .on_hover_text(i18n::t("禁用内存映射，一次性读入内存；机械硬盘或部分系统下可减少加载卡顿"));
+            ui.checkbox(&mut params.mlock, "--mlock")
+                .on_hover_text(i18n::t("将模型权重锁定在物理内存中，防止系统将其换出到磁盘"));
+            ui.checkbox(&mut params.no_warmup, "--no-warmup")
+                .on_hover_text(i18n::t("跳过启动时的空跑预热，加快冷启动速度"));
         });
 
         ui.add_space(10.0);
