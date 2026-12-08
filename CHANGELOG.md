@@ -5,6 +5,40 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.27] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.3.26` GitHub Actions Clippy 报错 (`src/ui/tune.rs`)**：
+  - 为 `script_model_path_cached` 内的 `HashMap<PathBuf, (Instant, Option<String>)>` 提取类型别名 `ScriptPathCache`，修复 macOS / Linux `cargo clippy --locked --all-targets -- -D warnings` 的 `clippy::type_complexity` 报错。
+- **修复全库重扫未清理失效伴随文件引用的问题 (`src/ui/library.rs`)**：
+  - 抽取统一逻辑 `rescan_model_companions`，重扫时若 Strata 的 `ple_gguf` / `ngram` 或 llama.cpp 的 `--shard` 指向已移动/删除的文件，优先重新匹配同目录新文件，找不到时自动清理失效路径并计入清理数。
+
+#### 新增与改进 (Added & Improved)
+- **脚本调参页支持复用模型库自定义预设 (`src/ui/tune.rs`)**：
+  - `llama.cpp` 脚本调参页与 `Strata` 脚本调参页在「场景预设」下方同步显示模型库已保存的同引擎「自定义预设」，点击即可一键套用（自动保留当前脚本的 `--mmproj` 视觉与 `--shard` 伴随文件路径）。
+- **模型库批量操作新增「批量重扫伴随」 (`src/ui/library.rs`)**：
+  - 在模型库「批量操作」工具栏新增 **「批量重扫伴随」** 按钮，支持仅对勾选的模型重扫同目录视觉与伴随分片（`mmproj` / `--shard` / `--ple-gguf` / `--ngram`）并清理失效引用。
+- **四语言 i18n 100% 同步 (`src/i18n/{en,zh_tw,ja,ko}.rs`)**（1084 条零缺失、零重复、零占位符错配）。
+
+### English
+
+#### Fixed
+- **Fixed `v1.3.26` GitHub Actions Clippy failure (`src/ui/tune.rs`)**:
+  - Extracted `type ScriptPathCache = HashMap<std::path::PathBuf, (Instant, Option<String>)>` in `script_model_path_cached` to resolve `-D clippy::type_complexity` on macOS and Linux CI.
+- **Fixed stale companion file references not being cleared during rescan (`src/ui/library.rs`)**:
+  - Unified companion rescanning in `rescan_model_companions` so missing `ple_gguf`, `ngram`, and `--shard` paths are either relinked to newly discovered files or cleared cleanly.
+
+#### Added & Improved
+- **Custom preset reuse in script tuning tabs (`src/ui/tune.rs`)**:
+  - Both `llama.cpp` and `Strata` script tuning tabs now show saved same-engine custom presets from the Model Library below Scene Presets for one-click application (preserving the script's own `--mmproj` and `--shard` paths).
+- **Batch Rescan Companions in Model Library (`src/ui/library.rs`)**:
+  - Added a **Batch Rescan Companions** button to the Model Library batch toolbar to rescan `mmproj` / `--shard` / `--ple-gguf` / `--ngram` and clean stale references for checked models only.
+- **100% 4-language i18n sync (`src/i18n/{en,zh_tw,ja,ko}.rs`)** (1084 keys, zero missing/duplicates/placeholder mismatches).
+
+---
+
 ## [v1.3.26] - 2026-12-08
 
 ### 简体中文

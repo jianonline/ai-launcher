@@ -1600,50 +1600,10 @@ impl App {
             let mut cleared = 0usize;
             let mut comp_linked = 0usize;
             for entry in self.model_store.models.iter_mut() {
-                let mm_missing =
-                    !entry.mmproj.trim().is_empty() && !file_exists_cached(&entry.mmproj);
-                if entry.mmproj.trim().is_empty() || mm_missing {
-                    if let Some(found) = script::find_mmproj(&entry.path) {
-                        invalidate_file_exists_cache(&entry.mmproj);
-                        invalidate_file_exists_cache(&found);
-                        entry.mmproj = found;
-                        linked += 1;
-                    } else if mm_missing {
-                        invalidate_file_exists_cache(&entry.mmproj);
-                        entry.mmproj.clear();
-                        cleared += 1;
-                    }
-                }
-                // 同步重扫 Qwen4 等模型的伴随文件（--shard / --ple-gguf / --ngram）
-                let is_strata = script::resolve_engine(entry) == "strata";
-                let comps = script::find_model_companions(&entry.path);
-                if is_strata {
-                    if entry.params.ple_gguf.trim().is_empty() {
-                        if let Some(v) = comps.ple_gguf {
-                            invalidate_file_exists_cache(&v);
-                            entry.params.ple_gguf = v;
-                            comp_linked += 1;
-                        }
-                    }
-                    if entry.params.ngram.trim().is_empty() {
-                        if let Some(v) = comps.ngram {
-                            invalidate_file_exists_cache(&v);
-                            entry.params.ngram = v;
-                            comp_linked += 1;
-                        }
-                    }
-                } else {
-                    let sh_missing = !entry.params.shard.trim().is_empty()
-                        && !file_exists_cached(&entry.params.shard);
-                    if entry.params.shard.trim().is_empty() || sh_missing {
-                        if let Some(v) = comps.ngram {
-                            invalidate_file_exists_cache(&entry.params.shard);
-                            invalidate_file_exists_cache(&v);
-                            entry.params.shard = v;
-                            comp_linked += 1;
-                        }
-                    }
-                }
+                let (l, c, cl) = rescan_model_companions(entry);
+                linked += l;
+                cleared += c;
+                comp_linked += cl;
             }
             if (linked > 0 || cleared > 0 || comp_linked > 0) && self.save_models() {
                 self.edit_key = None;
@@ -2008,6 +1968,7 @@ impl App {
             let mut do_batch_clear_tags = false;
             let mut batch_engine: Option<&'static str> = None;
             let mut do_batch_repack_ports = false;
+            let mut do_batch_rescan_comp = false;
             let mut batch_apply_preset: Option<model_store::TunePreset> = None;
             let mut do_batch_remove = false;
             let presets_snap: Vec<model_store::TunePreset> = self.model_store.presets.clone();
@@ -2071,6 +2032,13 @@ impl App {
                         .clicked()
                     {
                         do_batch_repack_ports = true;
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("批量重扫伴随")).small())
+                        .on_hover_text(i18n::t("仅对所选模型重扫同目录视觉与伴随分片（mmproj / --shard / PLE / N-gram）并清理失效引用"))
+                        .clicked()
+                    {
+                        do_batch_rescan_comp = true;
                     }
                     if sel_n > 0 && !presets_snap.is_empty() {
                         ui.menu_button(i18n::t("批量套用预设"), |ui| {
@@ -2248,6 +2216,33 @@ impl App {
                     self.set_msg(msg, false);
                 } else if applied == 0 {
                     self.set_msg(i18n::t("所选模型与该预设的引擎不匹配"), true);
+                }
+            }
+            if do_batch_rescan_comp {
+                let mut linked = 0usize;
+                let mut cleared = 0usize;
+                let mut comp_linked = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if self.library_selected.contains(&m.name) {
+                        let (l, c, cl) = rescan_model_companions(m);
+                        linked += l;
+                        cleared += c;
+                        comp_linked += cl;
+                    }
+                }
+                if (linked > 0 || cleared > 0 || comp_linked > 0) && self.save_models() {
+                    self.edit_key = None;
+                    self.set_msg(
+                        crate::tf!(
+                            "已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用",
+                            linked,
+                            comp_linked,
+                            cleared
+                        ),
+                        false,
+                    );
+                } else if linked == 0 && cleared == 0 && comp_linked == 0 {
+                    self.set_msg(i18n::t("所选模型未发现新的伴随或视觉文件"), false);
                 }
             }
             if do_batch_remove {
@@ -2738,6 +2733,75 @@ impl App {
             }
         }
     }
+}
+
+/// 重扫单个模型同目录及子目录的视觉与伴随权重（mmproj / --shard / --ple-gguf / --ngram），
+/// 返回 `(新关联视觉数, 清理失效引用数, 新关联伴随文件数)`。
+fn rescan_model_companions(entry: &mut LlamaModel) -> (usize, usize, usize) {
+    let mut linked = 0usize;
+    let mut cleared = 0usize;
+    let mut comp_linked = 0usize;
+    let mm_missing = !entry.mmproj.trim().is_empty() && !file_exists_cached(&entry.mmproj);
+    if entry.mmproj.trim().is_empty() || mm_missing {
+        if let Some(found) = script::find_mmproj(&entry.path) {
+            invalidate_file_exists_cache(&entry.mmproj);
+            invalidate_file_exists_cache(&found);
+            entry.mmproj = found;
+            linked += 1;
+        } else if mm_missing {
+            invalidate_file_exists_cache(&entry.mmproj);
+            entry.mmproj.clear();
+            cleared += 1;
+        }
+    }
+    let is_strata = script::resolve_engine(entry) == "strata";
+    let comps = script::find_model_companions(&entry.path);
+    if is_strata {
+        let ple_missing = !entry.params.ple_gguf.trim().is_empty()
+            && !file_exists_cached(&entry.params.ple_gguf);
+        if entry.params.ple_gguf.trim().is_empty() || ple_missing {
+            if let Some(v) = comps.ple_gguf {
+                invalidate_file_exists_cache(&entry.params.ple_gguf);
+                invalidate_file_exists_cache(&v);
+                entry.params.ple_gguf = v;
+                comp_linked += 1;
+            } else if ple_missing {
+                invalidate_file_exists_cache(&entry.params.ple_gguf);
+                entry.params.ple_gguf.clear();
+                cleared += 1;
+            }
+        }
+        let ng_missing = !entry.params.ngram.trim().is_empty()
+            && !file_exists_cached(&entry.params.ngram);
+        if entry.params.ngram.trim().is_empty() || ng_missing {
+            if let Some(v) = comps.ngram {
+                invalidate_file_exists_cache(&entry.params.ngram);
+                invalidate_file_exists_cache(&v);
+                entry.params.ngram = v;
+                comp_linked += 1;
+            } else if ng_missing {
+                invalidate_file_exists_cache(&entry.params.ngram);
+                entry.params.ngram.clear();
+                cleared += 1;
+            }
+        }
+    } else {
+        let sh_missing = !entry.params.shard.trim().is_empty()
+            && !file_exists_cached(&entry.params.shard);
+        if entry.params.shard.trim().is_empty() || sh_missing {
+            if let Some(v) = comps.ngram {
+                invalidate_file_exists_cache(&entry.params.shard);
+                invalidate_file_exists_cache(&v);
+                entry.params.shard = v;
+                comp_linked += 1;
+            } else if sh_missing {
+                invalidate_file_exists_cache(&entry.params.shard);
+                entry.params.shard.clear();
+                cleared += 1;
+            }
+        }
+    }
+    (linked, cleared, comp_linked)
 }
 
 /// 格式化预计剩余时间（如 `02:15` 或 `1:05:30`）。

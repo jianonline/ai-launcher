@@ -1080,4 +1080,9 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("已为 {} 个模型套用预设「{}」", "Applied to {} model(s) using preset \"{}\""),
     ("已为 {} 个模型套用预设「{}」（跳过 {} 个不同引擎模型）", "Applied to {} model(s) using preset \"{}\" (skipped {} with different engine)"),
     ("所选模型与该预设的引擎不匹配", "Selected models do not match this preset's engine"),
+    ("仅对所选模型重扫同目录视觉与伴随分片（mmproj / --shard / PLE / N-gram）并清理失效引用", "Rescan same-directory vision and companion shards (mmproj / --shard / PLE / N-gram) for selected models only and clean stale references"),
+    ("所选模型未发现新的伴随或视觉文件", "No new companion or vision files found for selected models"),
+    ("批量重扫伴随", "Batch Rescan Companions"),
+    ("点击一键套用该自定义预设（保留当前脚本的视觉与伴随文件路径）", "Click to apply this custom preset (preserves current script's vision and companion file paths)"),
+    ("点击一键套用该自定义预设（需点「保存启动参数」生效）", "Click to apply this custom preset (click 'Save Launch Params' to take effect)"),
 ];

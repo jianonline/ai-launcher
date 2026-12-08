@@ -39,8 +39,8 @@ fn script_model_path_cached(s: &ModelScript) -> Option<String> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (Instant, Option<String>)>>> =
-        OnceLock::new();
+    type ScriptPathCache = HashMap<std::path::PathBuf, (Instant, Option<String>)>;
+    static CACHE: OnceLock<Mutex<ScriptPathCache>> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
     if let Ok(g) = cell.lock() {
@@ -59,6 +59,81 @@ fn script_model_path_cached(s: &ModelScript) -> Option<String> {
         g.insert(s.path.clone(), (now, val.clone()));
     }
     val
+}
+
+/// 将模型库自定义 llama 预设套用到脚本调参表单（仅覆盖非空文本项与布尔开关，保留脚本原有视觉/分片路径）。
+fn apply_model_preset_to_tune(params: &mut TuneParams, p: &model_store::ModelParams) {
+    if !p.ctx.trim().is_empty() {
+        params.ctx = script::ctx_label_tokens(&p.ctx).unwrap_or_else(|| p.ctx.trim().to_string());
+    }
+    for (dst, src) in [
+        (&mut params.kv, &p.kv),
+        (&mut params.fa, &p.fa),
+        (&mut params.ngl, &p.ngl),
+        (&mut params.threads, &p.threads),
+        (&mut params.batch, &p.batch),
+        (&mut params.ubatch, &p.ubatch),
+        (&mut params.parallel, &p.parallel),
+        (&mut params.n_cpu_moe, &p.n_cpu_moe),
+        (&mut params.fit, &p.fit),
+        (&mut params.fit_target, &p.fit_target),
+        (&mut params.fit_ctx, &p.fit_ctx),
+        (&mut params.cache_ram, &p.cache_ram),
+        (&mut params.cache_reuse, &p.cache_reuse),
+        (&mut params.kv_unified, &p.kv_unified),
+        (&mut params.context_shift, &p.context_shift),
+        (&mut params.split_mode, &p.split_mode),
+        (&mut params.main_gpu, &p.main_gpu),
+        (&mut params.api_key, &p.api_key),
+        (&mut params.think, &p.reasoning),
+        (&mut params.reasoning_format, &p.reasoning_format),
+        (&mut params.reasoning_budget, &p.reasoning_budget),
+        (&mut params.reasoning_effort, &p.reasoning_effort),
+        (&mut params.spec_type, &p.spec_type),
+        (&mut params.spec_draft_n_max, &p.spec_draft_n_max),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    params.jinja = p.jinja;
+    params.no_mmap = p.no_mmap;
+    params.mlock = p.mlock;
+    params.no_warmup = p.no_warmup;
+}
+
+/// 将模型库自定义 Strata 预设套用到脚本启动参数表单（仅覆盖非空文本项与布尔开关）。
+fn apply_model_preset_to_strata(
+    params: &mut script::StrataTuneParams,
+    p: &model_store::ModelParams,
+) {
+    for (dst, src) in [
+        (&mut params.context, &p.ctx),
+        (&mut params.parallel, &p.parallel),
+        (&mut params.kv, &p.kv),
+        (&mut params.drafting, &p.drafting),
+        (&mut params.draft, &p.draft),
+        (&mut params.draft_vocab, &p.draft_vocab),
+        (&mut params.mtp, &p.mtp),
+        (&mut params.split_engine, &p.split_engine),
+        (&mut params.gpu, &p.gpu),
+        (&mut params.idle_unload, &p.idle_unload),
+        (&mut params.kv_resident, &p.kv_resident),
+        (&mut params.turbo, &p.turbo),
+        (&mut params.kv_offload, &p.kv_offload),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    params.no_api_key = p.no_api_key;
+    params.lazy_load = p.lazy_load;
+    params.fast_kernels = p.fast_kernels;
+    params.deterministic = p.deterministic;
+    params.kv_prealloc = p.kv_prealloc;
+    params.tune_allow_small = p.tune_allow_small;
 }
 
 impl App {
@@ -2047,6 +2122,14 @@ impl App {
                 None => script::StrataTuneParams::from_content(&s.read_content()),
             });
         }
+        let custom_strata_presets: Vec<(String, model_store::ModelParams)> = self
+            .model_store
+            .presets
+            .iter()
+            .filter(|pr| pr.engine == "strata")
+            .map(|pr| (pr.name.clone(), pr.params.clone()))
+            .collect();
+        let mut strata_pending_msg: Option<(String, bool)> = None;
         let p = self.strata_params.get_or_insert_with(Default::default);
         ui.add_space(4.0);
         ui.separator();
@@ -2102,6 +2185,21 @@ impl App {
                 p.kv_offload = "auto".to_string();
             }
         });
+        if !custom_strata_presets.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
+                for (pname, pparams) in &custom_strata_presets {
+                    if ui
+                        .small_button(pname)
+                        .on_hover_text(i18n::t("点击一键套用该自定义预设（需点「保存启动参数」生效）"))
+                        .clicked()
+                    {
+                        apply_model_preset_to_strata(p, pparams);
+                        strata_pending_msg = Some((crate::tf!("已套用自定义预设：{}", pname), false));
+                    }
+                }
+            });
+        }
         ui.add_space(4.0);
         let ctx_label = if p.context.is_empty() {
             i18n::t("引擎默认").to_string()
@@ -2378,7 +2476,6 @@ impl App {
                 ));
         });
         ui.add_space(4.0);
-        let mut strata_pending_msg: Option<(String, bool)> = None;
         let mut strata_reset = false;
         ui.horizontal(|ui| {
             if ui.button(i18n::t("保存启动参数")).clicked() {
@@ -3278,6 +3375,14 @@ impl App {
             self.tune_origin = Some(parsed.clone());
             self.tune_params = Some(parsed);
         }
+        let custom_llama_presets: Vec<(String, model_store::ModelParams)> = self
+            .model_store
+            .presets
+            .iter()
+            .filter(|pr| pr.engine == "llama")
+            .map(|pr| (pr.name.clone(), pr.params.clone()))
+            .collect();
+        let mut tune_pending_msg: Option<(String, bool)> = None;
         let params = self.tune_params.get_or_insert_with(TuneParams::default);
         let origin = self.tune_origin.clone().unwrap_or_default();
 
@@ -3337,6 +3442,21 @@ impl App {
                 params.cache_ram = "8192".to_string();
             }
         });
+        if !custom_llama_presets.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
+                for (pname, pparams) in &custom_llama_presets {
+                    if ui
+                        .small_button(pname)
+                        .on_hover_text(i18n::t("点击一键套用该自定义预设（保留当前脚本的视觉与伴随文件路径）"))
+                        .clicked()
+                    {
+                        apply_model_preset_to_tune(params, pparams);
+                        tune_pending_msg = Some((crate::tf!("已套用自定义预设：{}", pname), false));
+                    }
+                }
+            });
+        }
         ui.add_space(4.0);
 
         // 实时显存预估（基于脚本内解析出的主 GGUF 与当前调优参数）
@@ -3793,7 +3913,6 @@ impl App {
         });
 
         ui.add_space(10.0);
-        let mut tune_pending_msg: Option<(String, bool)> = None;
         let mut tune_reset = false;
         ui.horizontal(|ui| {
             if ui.button(i18n::t("保存并应用")).clicked() {
