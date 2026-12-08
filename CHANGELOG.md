@@ -5,6 +5,36 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.29] - 2026-12-08
+
+### 简体中文
+
+#### 新增与改进 (Added & Improved)
+- **自动检测失效脚本与启动前预检 (`src/ui/helpers.rs`, `src/ui/panels.rs`)**：
+  - 新增后台异步缓存的 `script_health_cached` 与同步 `check_script_health`，自动巡检脚本本体、主模型文件、Strata `--config` 运行配置 JSON、`llama.cpp` 启用中的 `--mmproj` 与 `--shard` 路径是否存在（零 UI 线程磁盘阻塞）。
+  - 左侧边栏自动汇总展示红色 **`⚠ 失效脚本 (N)`** 微标，失效脚本条目以红点与 `⚠ :端口` 高亮并悬停显示缺失详情；脚本详情页顶部显示红色失效横幅并提供 **「去调参修复」** 快捷跳转。
+  - 在侧边栏右键启动、详情页「▶ 启动」与「切换到此」三处入口均加入启动前预检，脚本引用失效时直接拦截并提示缺失原因，不再先停掉其它健康运行中的模型。
+- **调参页 UI 分层更合理 (`src/ui/tune.rs`)**：
+  - 模型库 `llama.cpp` 调参页将低频参数（Prompt 缓存、缓存位移复用、上下文滚动、多卡切分、主卡、API Key 与 `--no-mmap`/`--mlock`/`--no-warmup`）收拢至 **「高级缓存 / 多卡与内存开关」** 折叠面板（有配置值时自动展开），核心参数与操作按钮更紧凑易用。
+- **Strata 脚本调参页新增一键「同步到模型库」 (`src/ui/tune.rs`)**：
+  - 按模型路径或名称自动匹配模型库已有条目，支持一键将 Strata 脚本调好的启动参数回写到模型库；保存脚本参数后同步刷新脚本健康缓存。
+- **四语言 i18n 100% 同步 (`src/i18n/{en,zh_tw,ja,ko}.rs`)**（1100 条零缺失、零重复、零占位符错配）。
+
+### English
+
+#### Added & Improved
+- **Automatic broken-script detection & pre-launch validation (`src/ui/helpers.rs`, `src/ui/panels.rs`)**:
+  - Added background-cached `script_health_cached` and `check_script_health` to automatically detect missing script files, model files, Strata `--config` JSON files, and active llama.cpp `--mmproj` / `--shard` references without blocking the UI thread.
+  - Sidebar displays a red **`⚠ Broken Scripts (N)`** summary chip and flags affected scripts with a red dot, `⚠ :port`, and hover tooltip; the Script Detail view shows an actionable banner with a **Fix in Tune** shortcut.
+  - Added pre-launch health checks across context-menu start, Detail Start, and Switch-to actions so broken scripts fail fast without stopping healthy running models.
+- **Cleaner, better-organized tuning UI (`src/ui/tune.rs`)**:
+  - Grouped secondary llama.cpp parameters (Prompt cache, cache reuse, context shift, multi-GPU split/main-gpu, API key, and memory flags) into a collapsible **Advanced Cache / Multi-GPU & Memory** section (auto-expanded when any value is set).
+- **One-click Sync to Model Library in Strata Script Tuning (`src/ui/tune.rs`)**:
+  - Automatically matches Strata scripts to Model Library entries by path or name and lets users sync tuned parameters back with one click; invalidates script health cache on save.
+- **100% 4-language i18n sync (`src/i18n/{en,zh_tw,ja,ko}.rs`)** (1100 keys, zero missing/duplicates/placeholder mismatches).
+
+---
+
 ## [v1.3.28] - 2026-12-08
 
 ### 简体中文

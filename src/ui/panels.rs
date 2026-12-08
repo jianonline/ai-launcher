@@ -1279,6 +1279,25 @@ impl eframe::App for App {
                     // 用 refresh() 预先算好的轻量快照：不再每帧深拷贝 self.scripts
                     // （那会连每条脚本的 model_files 完整路径一起复制）。
                     let all_scripts: Vec<script::ScriptView> = self.scripts_view.clone();
+                    let broken_scripts: Vec<String> = all_scripts
+                        .iter()
+                        .filter(|s| !s.running && !s.loading)
+                        .filter_map(|s| {
+                            script_health_cached(ctx, &s.path, s.kind)
+                                .map(|r| format!("{} — {}", s.name, r))
+                        })
+                        .collect();
+                    if !broken_scripts.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::chip(
+                                ui,
+                                &crate::tf!("⚠ 失效脚本 ({})", broken_scripts.len()),
+                                theme::ERR,
+                            )
+                            .on_hover_text(broken_scripts.join("\n"));
+                        });
+                        ui.add_space(2.0);
+                    }
                     // 按引擎分组（对应 scripts/ 下的 llama、strata、comfyui、sd 子目录）。
                     // 选了具体标签时就只剩一组，不再重复画分组标题。
                     let grouped = matches!(self.filter, Filter::All);
@@ -1344,24 +1363,38 @@ impl eframe::App for App {
                                 continue;
                             }
                             let is_sel = matches!(&self.selected, Some(SelectedItem::Script(p)) if p == &s.path);
-                            let (dot, color) = if s.running {
-                                ("●", egui::Color32::from_rgb(70, 200, 120))
-                            } else if s.loading {
-                                ("◐", egui::Color32::from_rgb(230, 180, 60))
+                            let broken_reason = if !s.running && !s.loading {
+                                script_health_cached(ctx, &s.path, s.kind)
                             } else {
-                                ("○", egui::Color32::from_rgb(150, 150, 150))
+                                None
                             };
-                            let _ = dot;
+                            let color = if s.running {
+                                egui::Color32::from_rgb(70, 200, 120)
+                            } else if s.loading {
+                                egui::Color32::from_rgb(230, 180, 60)
+                            } else if broken_reason.is_some() {
+                                theme::ERR
+                            } else {
+                                egui::Color32::from_rgb(150, 150, 150)
+                            };
                             let no = format!("{}{}", script::no_prefix(s.kind), s.num);
-                            let resp = theme::list_row(
+                            let port_lbl = if broken_reason.is_some() {
+                                format!("⚠ :{}", s.port)
+                            } else {
+                                format!(":{}", s.port)
+                            };
+                            let mut resp = theme::list_row(
                                 ui,
                                 &no,
                                 &s.name,
-                                &format!(":{}", s.port),
+                                &port_lbl,
                                 color,
                                 is_sel,
                                 s.running,
                             );
+                            if let Some(ref reason) = broken_reason {
+                                resp = resp.on_hover_text(reason);
+                            }
                             if resp.clicked() {
                                 to_select = Some(SelectedItem::Script(s.path.clone()));
                                 let now = std::time::Instant::now();
@@ -1743,7 +1776,10 @@ impl eframe::App for App {
                     }
                     if let Some(sp) = ctx_start_script {
                         if let Some(s) = self.scripts.iter().find(|x| x.path == sp).cloned() {
-                            if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            if let Some(reason) = check_script_health(&s.path, s.kind) {
+                                invalidate_script_health_cache(&s.path);
+                                self.set_msg(crate::tf!("启动失败：{}", reason), true);
+                            } else if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
                                 let tkey = script::script_key(&s);
                                 let all_scripts = self.scripts.clone();
                                 let paths2 = script::LaunchPaths {
@@ -2391,7 +2427,11 @@ impl eframe::App for App {
                     } else if ui
                         .add_enabled(!action_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
                         .clicked()
-                        && !self
+                    {
+                        if let Some(reason) = check_script_health(&s.path, s.kind) {
+                            invalidate_script_health_cache(&s.path);
+                            self.set_msg(crate::tf!("启动失败：{}", reason), true);
+                        } else if !self
                             .switch_busy
                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                         {
@@ -2425,6 +2465,7 @@ impl eframe::App for App {
                                 ctx2.request_repaint();
                             });
                         }
+                    }
                     if ui
                         .add_enabled(!action_busy, egui::Button::new(i18n::t("切换到此")).min_size(egui::vec2(110.0, 40.0)))
                         .clicked()
@@ -2581,6 +2622,22 @@ impl eframe::App for App {
                             });
 
                             ui.separator();
+                            if let Some(reason) = script_health_cached(ctx, &s.path, s.kind) {
+                                ui.group(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.colored_label(
+                                            theme::ERR,
+                                            crate::tf!("⚠ 检测到脚本引用已失效：{}", reason),
+                                        );
+                                        if matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata)
+                                            && ui.small_button(i18n::t("去调参修复")).clicked()
+                                        {
+                                            self.tab = Tab::Tune;
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
 
                             for (k, v) in s.details() {
                                 ui.horizontal(|ui| {
@@ -4034,7 +4091,10 @@ impl eframe::App for App {
 
             if let Some(target_path) = switch_to {
                 if let Some(idx) = self.scripts.iter().position(|x| x.path == target_path) {
-                    if self
+                    if let Some(reason) = check_script_health(&self.scripts[idx].path, self.scripts[idx].kind) {
+                        invalidate_script_health_cache(&self.scripts[idx].path);
+                        self.set_msg(crate::tf!("启动失败：{}", reason), true);
+                    } else if self
                         .switch_busy
                         .swap(true, std::sync::atomic::Ordering::SeqCst)
                     {

@@ -1058,6 +1058,131 @@ pub(crate) fn strata_cfg_companions_cached(
     cached
 }
 
+/// 同步校验单个脚本的外部引用是否有效（脚本文件、主模型、Strata 运行配置、视觉/分片伴随文件）。
+/// 返回 `None` 表示健康，`Some(原因)` 表示已失效。
+pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKind) -> Option<String> {
+    if !path.is_file() {
+        return Some(i18n::t("脚本文件已缺失").to_string());
+    }
+    let content = std::fs::read_to_string(path).unwrap_or_default();
+    let parent = path.parent();
+    match kind {
+        script::ScriptKind::Strata => {
+            if let Some(cfg) = parent.and_then(|d| script::strata_run_config_path(&content, d)) {
+                if !cfg.is_file() {
+                    return Some(crate::tf!("Strata 运行配置缺失：{}", cfg.display()));
+                }
+            } else if let Some(mp) = script::extract_model_path_in(&content, parent) {
+                let low = mp.to_ascii_lowercase();
+                let looks_path = mp.contains('/')
+                    || mp.contains('\\')
+                    || low.ends_with(".gguf")
+                    || low.ends_with(".strata");
+                if looks_path
+                    && !mp.contains('%')
+                    && !mp.contains('$')
+                    && !std::path::Path::new(&mp).is_file()
+                {
+                    return Some(crate::tf!("模型文件缺失：{}", mp));
+                }
+            }
+        }
+        script::ScriptKind::Llama => {
+            if let Some(mp) = script::extract_model_path_in(&content, parent) {
+                if !mp.contains('%') && !mp.contains('$') && !std::path::Path::new(&mp).is_file() {
+                    return Some(crate::tf!("模型文件缺失：{}", mp));
+                }
+            }
+            let tp = script::TuneParams::from_content_in(&content, parent);
+            if tp.vision != "off" {
+                let mm = tp.mmproj.trim();
+                if !mm.is_empty()
+                    && !mm.contains('%')
+                    && !mm.contains('$')
+                    && !std::path::Path::new(mm).is_file()
+                {
+                    return Some(crate::tf!("视觉文件缺失：{}", mm));
+                }
+            }
+            let sh = tp.shard.trim();
+            if !sh.is_empty()
+                && !sh.contains('%')
+                && !sh.contains('$')
+                && !std::path::Path::new(sh).is_file()
+            {
+                return Some(crate::tf!("伴随分片 (--shard) 缺失：{}", sh));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+type ScriptHealthMap = std::collections::HashMap<std::path::PathBuf, (std::time::Instant, Option<String>)>;
+
+fn script_health_cache_cell() -> &'static std::sync::Mutex<ScriptHealthMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<ScriptHealthMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_script_health_cache(path: &std::path::Path) {
+    if let Ok(mut g) = script_health_cache_cell().lock() {
+        g.remove(path);
+    }
+}
+
+/// 异步后台缓存脚本健康状态（10 秒 TTL），避免侧边栏与详情页每帧同步读盘。
+pub(crate) fn script_health_cached(
+    ctx: &egui::Context,
+    path: &std::path::Path,
+    kind: script::ScriptKind,
+) -> Option<String> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<std::path::PathBuf>>> = OnceLock::new();
+    let cell = script_health_cache_cell();
+    let now = Instant::now();
+    let mut cached: Option<String> = None;
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((at, res)) = g.get(path) {
+            cached = res.clone();
+            if now.duration_since(*at) < Duration::from_secs(10) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(path.to_path_buf()))
+            .unwrap_or(false);
+        if start {
+            let p_owned = path.to_path_buf();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let res = check_script_health(&p_owned, kind);
+                let ts = Instant::now();
+                if let Ok(mut g) = script_health_cache_cell().lock() {
+                    if g.len() > 256 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                    }
+                    g.insert(p_owned.clone(), (ts, res));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&p_owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
+}
+
 /// 格式化文件大小：如 `4.7 GB`、`640 MB`、`12 KB`。
 pub(crate) fn fmt_bytes(bytes: u64) -> String {
     if bytes == 0 {

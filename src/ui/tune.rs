@@ -242,6 +242,36 @@ fn sync_tune_params_to_model(entry: &mut model_store::LlamaModel, tp: &TuneParam
     }
 }
 
+/// 将 Strata 脚本启动参数表单回写到模型库中的匹配模型条目。
+fn sync_strata_params_to_model(entry: &mut model_store::LlamaModel, sp: &script::StrataTuneParams) {
+    for (dst, src) in [
+        (&mut entry.params.ctx, &sp.context),
+        (&mut entry.params.parallel, &sp.parallel),
+        (&mut entry.params.kv, &sp.kv),
+        (&mut entry.params.drafting, &sp.drafting),
+        (&mut entry.params.draft, &sp.draft),
+        (&mut entry.params.draft_vocab, &sp.draft_vocab),
+        (&mut entry.params.mtp, &sp.mtp),
+        (&mut entry.params.split_engine, &sp.split_engine),
+        (&mut entry.params.gpu, &sp.gpu),
+        (&mut entry.params.idle_unload, &sp.idle_unload),
+        (&mut entry.params.kv_resident, &sp.kv_resident),
+        (&mut entry.params.turbo, &sp.turbo),
+        (&mut entry.params.kv_offload, &sp.kv_offload),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    entry.params.no_api_key = sp.no_api_key;
+    entry.params.lazy_load = sp.lazy_load;
+    entry.params.fast_kernels = sp.fast_kernels;
+    entry.params.deterministic = sp.deterministic;
+    entry.params.kv_prealloc = sp.kv_prealloc;
+    entry.params.tune_allow_small = sp.tune_allow_small;
+}
+
 impl App {
     /// 模型库自定义调参预设栏（按引擎过滤）：支持一键套用、删除、将当前参数另存为命名预设。
     /// 返回 true 表示当前 `self.m_edit` 已被套用并需要落盘。
@@ -1929,109 +1959,6 @@ impl App {
                                 }
                             });
                             ui.end_row();
-
-                            param_label(
-                                ui,
-                                i18n::t("Prompt 缓存 (--cache-ram)"),
-                                i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"),
-                            );
-                            ui.horizontal(|ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.m_edit.cache_ram)
-                                        .desired_width(90.0)
-                                        .hint_text("8192"),
-                                );
-                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    dirty = true;
-                                }
-                                ui.label(egui::RichText::new(i18n::t("MiB；0=关闭，-1=不限")).weak().size(11.0));
-                            });
-                            ui.end_row();
-
-                            param_label(
-                                ui,
-                                i18n::t("缓存位移复用 (--cache-reuse)"),
-                                i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"),
-                            );
-                            ui.horizontal(|ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.m_edit.cache_reuse)
-                                        .desired_width(90.0)
-                                        .hint_text(i18n::t("如 256")),
-                                );
-                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    dirty = true;
-                                }
-                                ui.label(egui::RichText::new(i18n::t("切换系统提示词时按最小块复用 KV")).weak().size(11.0));
-                            });
-                            ui.end_row();
-
-                            param_label(
-                                ui,
-                                i18n::t("上下文滚动 (--context-shift)"),
-                                i18n::t("对话超过上下文上限时自动滑动窗口丢弃最早内容，避免报错中断"),
-                            );
-                            ui.horizontal(|ui| {
-                                for (v, l) in [
-                                    ("", i18n::t("引擎默认")),
-                                    ("on", i18n::t("开启")),
-                                    ("off", i18n::t("关闭")),
-                                ] {
-                                    if theme::pill(ui, l, self.m_edit.context_shift.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        self.m_edit.context_shift = v.to_string();
-                                        dirty = true;
-                                    }
-                                }
-                            });
-                            ui.end_row();
-
-                            param_label(
-                                ui,
-                                i18n::t("多卡切分 (--split-mode)"),
-                                i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"),
-                            );
-                            ui.horizontal(|ui| {
-                                for (v, l) in [
-                                    ("", i18n::t("引擎默认")),
-                                    ("none", "none"),
-                                    ("layer", "layer"),
-                                    ("row", "row"),
-                                    ("tensor", "tensor"),
-                                ] {
-                                    if theme::pill(ui, l, self.m_edit.split_mode.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        self.m_edit.split_mode = v.to_string();
-                                        dirty = true;
-                                    }
-                                }
-                            });
-                            ui.end_row();
-
-                            param_label(
-                                ui,
-                                i18n::t("主卡 (--main-gpu)"),
-                                i18n::t("指定主显卡序号（从 0 开始）"),
-                            );
-                            let r = ui.add(
-                                egui::TextEdit::singleline(&mut self.m_edit.main_gpu)
-                                    .desired_width(90.0)
-                                    .hint_text("0"),
-                            );
-                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                dirty = true;
-                            }
-                            ui.end_row();
-
-                            ui.label("API Key (--api-key)");
-                            let r = ui.add(
-                                egui::TextEdit::singleline(&mut self.m_edit.api_key)
-                                    .password(true)
-                                    .desired_width(220.0)
-                                    .hint_text(i18n::t("留空=不鉴权")),
-                            );
-                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                dirty = true;
-                            }
-                            ui.end_row();
                         });
                     if pick_model_shard {
                         let model_name = m.name.clone();
@@ -2050,28 +1977,153 @@ impl App {
                         {
                             dirty = true;
                         }
-                        if ui
-                            .checkbox(&mut self.m_edit.no_mmap, "--no-mmap")
-                            .on_hover_text(i18n::t("禁用内存映射，一次性读入内存；机械硬盘或部分系统下可减少加载卡顿"))
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .checkbox(&mut self.m_edit.mlock, "--mlock")
-                            .on_hover_text(i18n::t("将模型权重锁定在物理内存中，防止系统将其换出到磁盘"))
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .checkbox(&mut self.m_edit.no_warmup, "--no-warmup")
-                            .on_hover_text(i18n::t("跳过启动时的空跑预热，加快冷启动速度"))
-                            .changed()
-                        {
-                            dirty = true;
-                        }
                     });
+                    ui.add_space(4.0);
+                    let has_adv_llama = !self.m_edit.cache_ram.trim().is_empty()
+                        || !self.m_edit.cache_reuse.trim().is_empty()
+                        || !self.m_edit.context_shift.trim().is_empty()
+                        || !self.m_edit.split_mode.trim().is_empty()
+                        || !self.m_edit.main_gpu.trim().is_empty()
+                        || !self.m_edit.api_key.trim().is_empty()
+                        || self.m_edit.no_mmap
+                        || self.m_edit.mlock
+                        || self.m_edit.no_warmup;
+                    egui::CollapsingHeader::new(i18n::t("高级缓存 / 多卡与内存开关"))
+                        .id_salt(format!("llama_model_adv_{}", m.name))
+                        .default_open(has_adv_llama)
+                        .show(ui, |ui| {
+                            egui::Grid::new("llama_model_tune_adv_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 8.0])
+                                .show(ui, |ui| {
+                                    param_label(
+                                        ui,
+                                        i18n::t("Prompt 缓存 (--cache-ram)"),
+                                        i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let r = ui.add(
+                                            egui::TextEdit::singleline(&mut self.m_edit.cache_ram)
+                                                .desired_width(90.0)
+                                                .hint_text("8192"),
+                                        );
+                                        if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                            dirty = true;
+                                        }
+                                        ui.label(egui::RichText::new(i18n::t("MiB；0=关闭，-1=不限")).weak().size(11.0));
+                                    });
+                                    ui.end_row();
+
+                                    param_label(
+                                        ui,
+                                        i18n::t("缓存位移复用 (--cache-reuse)"),
+                                        i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let r = ui.add(
+                                            egui::TextEdit::singleline(&mut self.m_edit.cache_reuse)
+                                                .desired_width(90.0)
+                                                .hint_text(i18n::t("如 256")),
+                                        );
+                                        if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                            dirty = true;
+                                        }
+                                        ui.label(egui::RichText::new(i18n::t("切换系统提示词时按最小块复用 KV")).weak().size(11.0));
+                                    });
+                                    ui.end_row();
+
+                                    param_label(
+                                        ui,
+                                        i18n::t("上下文滚动 (--context-shift)"),
+                                        i18n::t("对话超过上下文上限时自动滑动窗口丢弃最早内容，避免报错中断"),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        for (v, l) in [
+                                            ("", i18n::t("引擎默认")),
+                                            ("on", i18n::t("开启")),
+                                            ("off", i18n::t("关闭")),
+                                        ] {
+                                            if theme::pill(ui, l, self.m_edit.context_shift.trim().eq_ignore_ascii_case(v)).clicked() {
+                                                self.m_edit.context_shift = v.to_string();
+                                                dirty = true;
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    param_label(
+                                        ui,
+                                        i18n::t("多卡切分 (--split-mode)"),
+                                        i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        for (v, l) in [
+                                            ("", i18n::t("引擎默认")),
+                                            ("none", "none"),
+                                            ("layer", "layer"),
+                                            ("row", "row"),
+                                            ("tensor", "tensor"),
+                                        ] {
+                                            if theme::pill(ui, l, self.m_edit.split_mode.trim().eq_ignore_ascii_case(v)).clicked() {
+                                                self.m_edit.split_mode = v.to_string();
+                                                dirty = true;
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    param_label(
+                                        ui,
+                                        i18n::t("主卡 (--main-gpu)"),
+                                        i18n::t("指定主显卡序号（从 0 开始）"),
+                                    );
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.main_gpu)
+                                            .desired_width(90.0)
+                                            .hint_text("0"),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("API Key (--api-key)");
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.api_key)
+                                            .password(true)
+                                            .desired_width(220.0)
+                                            .hint_text(i18n::t("留空=不鉴权")),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    ui.end_row();
+                                });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .checkbox(&mut self.m_edit.no_mmap, "--no-mmap")
+                                    .on_hover_text(i18n::t("禁用内存映射，一次性读入内存；机械硬盘或部分系统下可减少加载卡顿"))
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                                if ui
+                                    .checkbox(&mut self.m_edit.mlock, "--mlock")
+                                    .on_hover_text(i18n::t("将模型权重锁定在物理内存中，防止系统将其换出到磁盘"))
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                                if ui
+                                    .checkbox(&mut self.m_edit.no_warmup, "--no-warmup")
+                                    .on_hover_text(i18n::t("跳过启动时的空跑预热，加快冷启动速度"))
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                            });
+                        });
 
                     ui.add_space(10.0);
                     let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
@@ -2235,8 +2287,21 @@ impl App {
             .filter(|pr| pr.engine == "strata")
             .map(|pr| (pr.name.clone(), pr.params.clone()))
             .collect();
+        let linked_strata_model: Option<String> = if model.trim().is_empty() {
+            None
+        } else {
+            self.model_store
+                .models
+                .iter()
+                .find(|m| {
+                    super::library::same_model_path(&m.path, &model)
+                        || m.name.eq_ignore_ascii_case(model.trim())
+                })
+                .map(|m| m.name.clone())
+        };
         let mut strata_pending_msg: Option<(String, bool)> = None;
         let mut save_strata_preset: Option<(String, script::StrataTuneParams)> = None;
+        let mut sync_strata_to_model: Option<(String, script::StrataTuneParams)> = None;
         let p = self.strata_params.get_or_insert_with(Default::default);
         ui.add_space(4.0);
         ui.separator();
@@ -2654,6 +2719,15 @@ impl App {
             if ui.button(i18n::t("还原")).clicked() {
                 strata_reset = true;
             }
+            if let Some(ref mname) = linked_strata_model {
+                if ui
+                    .button(i18n::t("同步到模型库"))
+                    .on_hover_text(crate::tf!("将当前调参写回模型库中的同名模型「{}」", mname))
+                    .clicked()
+                {
+                    sync_strata_to_model = Some((mname.clone(), p.clone()));
+                }
+            }
             ui.label(
                 egui::RichText::new(i18n::t("上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认"))
                     .weak()
@@ -2662,6 +2736,21 @@ impl App {
         });
         if strata_reset {
             self.strata_params_num = None;
+            invalidate_script_health_cache(&s.path);
+        }
+        if let Some((mname, sp)) = sync_strata_to_model {
+            if let Some(entry) = self
+                .model_store
+                .models
+                .iter_mut()
+                .find(|x| x.name == mname)
+            {
+                sync_strata_params_to_model(entry, &sp);
+                if self.save_models() {
+                    self.edit_key = None;
+                    strata_pending_msg = Some((crate::tf!("已将参数同步到模型库：{}", mname), false));
+                }
+            }
         }
         if let Some((name, sp)) = save_strata_preset {
             self.model_store.upsert_preset(model_store::TunePreset {
@@ -4187,6 +4276,7 @@ impl App {
         }
         if tune_reset {
             self.tune_num = None;
+            invalidate_script_health_cache(&s.path);
         }
         if let Some((name, tp)) = save_llama_preset {
             self.model_store.upsert_preset(model_store::TunePreset {

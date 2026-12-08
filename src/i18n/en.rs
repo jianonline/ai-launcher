@@ -1092,4 +1092,13 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("启动失败：视觉文件不存在（{}），请在详情页更换或清除", "Launch failed: Vision file not found ({}). Replace or clear it in the Detail tab"),
     ("将当前调参写回模型库中的同名模型「{}」", "Write current tuning parameters back to matching Model Library entry '{}'"),
     ("已将参数同步到模型库：{}", "Synced parameters to Model Library: {}"),
+    ("Strata 运行配置缺失：{}", "Strata runtime config not found: {}"),
+    ("⚠ 失效脚本 ({})", "⚠ Broken Scripts ({})"),
+    ("⚠ 检测到脚本引用已失效：{}", "⚠ Broken script reference detected: {}"),
+    ("伴随分片 (--shard) 缺失：{}", "Companion shard (--shard) not found: {}"),
+    ("去调参修复", "Fix in Tune"),
+    ("模型文件缺失：{}", "Model file not found: {}"),
+    ("脚本文件已缺失", "Script file not found"),
+    ("视觉文件缺失：{}", "Vision file not found: {}"),
+    ("高级缓存 / 多卡与内存开关", "Advanced Cache / Multi-GPU & Memory"),
 ];
