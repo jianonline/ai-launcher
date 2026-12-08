@@ -5,6 +5,40 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.25] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.3.24` GitHub Actions Clippy `-D warnings` 告警**：
+  - `src/model_store.rs`、`src/ui/library.rs`、`src/ui/panels.rs`：将 `let mut params = ModelParams::default();` 后逐项赋值的写法统一重构为结构体字面量 + `..Default::default()`，彻底消除 `clippy::field_reassign_with_default`。
+  - `src/script/mod.rs`：将 `find_model_companions()` 中不再复用的 `std::fs::read_dir(&p)` 改为 `std::fs::read_dir(p)`，消除 `clippy::needless_borrows_for_generic_args`。
+  - `src/ui/helpers.rs`：`file_size_cached()` 使用 `map_or(0, |m| m.len())` 精简表达。
+
+#### 新增与改进 (Added & Improved)
+- **模型详情页一键「自动扫描」伴随文件 (`src/ui/panels.rs`)**：
+  - 在模型详情页 `--shard` 行新增 **「自动扫描」** 按钮：针对先入库主模型、后续才补下载 `ngram/` 或 `mmproj` 的场景，一键扫描同目录及子/父级 `ngram/` 目录并自动绑定保存。
+- **模型库批量重扫同步关联伴随分片 (`src/ui/library.rs`)**：
+  - 升级模型库「重扫同目录视觉」操作，同时为所有 `llama.cpp` 模型自动补全 `--shard`（`ngram`）、为 Strata 模型自动补全 `--ple-gguf` / `--ngram`，并在状态栏汇总展示关联数量。
+- **四语言 i18n 100% 同步 (`src/i18n/{en,zh_tw,ja,ko}.rs`)**（1075 条零缺失）。
+
+### English
+
+#### Fixed
+- **Fixed `v1.3.24` GitHub Actions Clippy `-D warnings` errors**:
+  - `src/model_store.rs`, `src/ui/library.rs`, `src/ui/panels.rs`: Refactored `ModelParams::default()` + field reassignment into struct literals with `..Default::default()` to resolve `clippy::field_reassign_with_default`.
+  - `src/script/mod.rs`: Changed `std::fs::read_dir(&p)` to `std::fs::read_dir(p)` where `p` is not reused (`clippy::needless_borrows_for_generic_args`).
+  - `src/ui/helpers.rs`: Simplified `file_size_cached()` with `map_or(0, |m| m.len())`.
+
+#### Added & Improved
+- **One-click "Auto-Scan" companion button in Model Detail (`src/ui/panels.rs`)**:
+  - Added an **Auto-Scan** button next to `--shard` in Model Detail to re-scan the model directory and `ngram/` subdirectories for newly downloaded `ngram` / `mmproj` files and bind them immediately.
+- **Library batch rescan now also binds companion shards (`src/ui/library.rs`)**:
+  - Extended the Model Library vision rescan action to also auto-bind `--shard` (`llama.cpp`) and `--ple-gguf` / `--ngram` (Strata) across all stored models.
+- **100% 4-language i18n parity (`src/i18n/{en,zh_tw,ja,ko}.rs`)** (1075 keys).
+
+---
+
 ## [v1.3.24] - 2026-12-08
 
 ### 简体中文

@@ -695,7 +695,7 @@ pub(crate) fn file_size_cached(path: &str) -> u64 {
             }
         }
     }
-    let sz = std::fs::metadata(key).map(|m| m.len()).unwrap_or(0);
+    let sz = std::fs::metadata(key).map_or(0, |m| m.len());
     if let Ok(mut g) = cell.lock() {
         if g.len() > 256 {
             g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));

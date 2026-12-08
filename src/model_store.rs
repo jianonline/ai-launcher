@@ -510,9 +510,11 @@ mod tests {
         let mut store: ModelStore = serde_json::from_str(legacy_json).unwrap();
         assert!(store.presets.is_empty());
 
-        let mut p1 = ModelParams::default();
-        p1.ctx = "131072".into();
-        p1.spec_type = "draft-mtp".into();
+        let p1 = ModelParams {
+            ctx: "131072".into(),
+            spec_type: "draft-mtp".into(),
+            ..Default::default()
+        };
         store.upsert_preset(TunePreset {
             name: "Qwen4-128K".into(),
             engine: "llama".into(),

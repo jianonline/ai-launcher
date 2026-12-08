@@ -863,13 +863,18 @@ impl App {
             {
                 port += 1;
             }
-            let mut params = model_store::ModelParams::default();
-            if is_strata {
-                params.ple_gguf = item.ple_gguf;
-                params.ngram = item.ngram;
+            let params = if is_strata {
+                model_store::ModelParams {
+                    ple_gguf: item.ple_gguf,
+                    ngram: item.ngram,
+                    ..Default::default()
+                }
             } else {
-                params.shard = item.shard;
-            }
+                model_store::ModelParams {
+                    shard: item.shard,
+                    ..Default::default()
+                }
+            };
             let model = LlamaModel {
                 name: name.clone(),
                 path: path_str.clone(),
@@ -1593,6 +1598,7 @@ impl App {
         if do_rescan_vision {
             let mut linked = 0usize;
             let mut cleared = 0usize;
+            let mut comp_linked = 0usize;
             for entry in self.model_store.models.iter_mut() {
                 let mm_missing =
                     !entry.mmproj.trim().is_empty() && !file_exists_cached(&entry.mmproj);
@@ -1608,18 +1614,57 @@ impl App {
                         cleared += 1;
                     }
                 }
-            }
-            if (linked > 0 || cleared > 0) && self.save_models() {
-                self.edit_key = None;
-                let msg = match (linked, cleared) {
-                    (l, c) if l > 0 && c > 0 => {
-                        crate::tf!("已为 {} 个模型关联同目录视觉文件，并清理 {} 条失效视觉引用", l, c)
+                // 同步重扫 Qwen4 等模型的伴随文件（--shard / --ple-gguf / --ngram）
+                let is_strata = script::resolve_engine(entry) == "strata";
+                let comps = script::find_model_companions(&entry.path);
+                if is_strata {
+                    if entry.params.ple_gguf.trim().is_empty() {
+                        if let Some(v) = comps.ple_gguf {
+                            invalidate_file_exists_cache(&v);
+                            entry.params.ple_gguf = v;
+                            comp_linked += 1;
+                        }
                     }
-                    (l, _) if l > 0 => crate::tf!("已为 {} 个模型自动关联同目录视觉文件", l),
-                    (_, c) => crate::tf!("已清理 {} 条失效视觉文件引用", c),
+                    if entry.params.ngram.trim().is_empty() {
+                        if let Some(v) = comps.ngram {
+                            invalidate_file_exists_cache(&v);
+                            entry.params.ngram = v;
+                            comp_linked += 1;
+                        }
+                    }
+                } else {
+                    let sh_missing = !entry.params.shard.trim().is_empty()
+                        && !file_exists_cached(&entry.params.shard);
+                    if entry.params.shard.trim().is_empty() || sh_missing {
+                        if let Some(v) = comps.ngram {
+                            invalidate_file_exists_cache(&entry.params.shard);
+                            invalidate_file_exists_cache(&v);
+                            entry.params.shard = v;
+                            comp_linked += 1;
+                        }
+                    }
+                }
+            }
+            if (linked > 0 || cleared > 0 || comp_linked > 0) && self.save_models() {
+                self.edit_key = None;
+                let msg = if comp_linked > 0 {
+                    crate::tf!(
+                        "已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用",
+                        linked,
+                        comp_linked,
+                        cleared
+                    )
+                } else {
+                    match (linked, cleared) {
+                        (l, c) if l > 0 && c > 0 => {
+                            crate::tf!("已为 {} 个模型关联同目录视觉文件，并清理 {} 条失效视觉引用", l, c)
+                        }
+                        (l, _) if l > 0 => crate::tf!("已为 {} 个模型自动关联同目录视觉文件", l),
+                        (_, c) => crate::tf!("已清理 {} 条失效视觉文件引用", c),
+                    }
                 };
                 self.set_msg(msg, false);
-            } else if linked == 0 && cleared == 0 {
+            } else if linked == 0 && cleared == 0 && comp_linked == 0 {
                 self.set_msg(i18n::t("未发现新的同目录视觉文件"), false);
             }
         }

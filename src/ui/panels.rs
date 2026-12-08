@@ -3647,6 +3647,39 @@ impl eframe::App for App {
                                         path: pick_mmproj_file(),
                                     });
                                 }
+                                if ui
+                                    .button(i18n::t("自动扫描"))
+                                    .on_hover_text(i18n::t("扫描模型同目录及 ngram/ 子目录自动填入 --shard 与视觉文件"))
+                                    .clicked()
+                                {
+                                    let comps = script::find_model_companions(&self.edit_path);
+                                    let mut found_any = false;
+                                    if let Some(v) = comps.ngram {
+                                        invalidate_file_exists_cache(&self.m_edit.shard);
+                                        invalidate_file_exists_cache(&v);
+                                        self.m_edit.shard = v.clone();
+                                        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                                            entry.params.shard = v;
+                                        }
+                                        found_any = true;
+                                    }
+                                    if self.edit_mmproj.trim().is_empty() {
+                                        if let Some(mm) = script::find_mmproj(&self.edit_path) {
+                                            invalidate_file_exists_cache(&mm);
+                                            self.edit_mmproj = mm.clone();
+                                            if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                                                entry.mmproj = mm;
+                                            }
+                                            found_any = true;
+                                        }
+                                    }
+                                    if found_any {
+                                        self.save_models();
+                                        self.set_msg(i18n::t("已自动扫描并绑定伴随文件"), false);
+                                    } else {
+                                        self.set_msg(i18n::t("未发现可自动绑定的 ngram / 视觉文件"), false);
+                                    }
+                                }
                                 if !self.m_edit.shard.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
                                     self.m_edit.shard.clear();
                                 }
@@ -4449,77 +4482,86 @@ impl App {
             return;
         };
         let is_strata = s.kind == ScriptKind::Strata;
-        let mut params = model_store::ModelParams::default();
         let mut mmproj = String::new();
-        if is_strata {
+        let params = if is_strata {
             let sp = cfg_path
                 .as_deref()
                 .and_then(script::load_strata_params_from_config)
                 .unwrap_or_else(|| script::StrataTuneParams::from_content(&content));
-            params.ctx = sp.context;
-            params.parallel = sp.parallel;
-            params.kv = sp.kv;
-            params.drafting = sp.drafting;
-            params.draft = sp.draft;
-            params.draft_vocab = sp.draft_vocab;
-            params.mtp = sp.mtp;
-            params.split_engine = sp.split_engine;
-            params.gpu = sp.gpu;
-            params.kv_offload = sp.kv_offload;
-            params.kv_resident = sp.kv_resident;
-            params.idle_unload = sp.idle_unload;
-            params.turbo = sp.turbo;
-            params.fast_kernels = sp.fast_kernels;
-            params.deterministic = sp.deterministic;
-            params.kv_prealloc = sp.kv_prealloc;
-            params.lazy_load = sp.lazy_load;
-            params.no_api_key = sp.no_api_key;
-            params.tune_allow_small = sp.tune_allow_small;
-            if let Some(ref cp) = cfg_path {
+            let mut ple_gguf = String::new();
+            let mut ngram = String::new();
+            if let Some(cp) = &cfg_path {
                 if let Some(ex) = script::load_strata_extra_from_config(cp) {
-                    params.ple_gguf = ex.ple_gguf;
-                    params.ngram = ex.ngram;
+                    ple_gguf = ex.ple_gguf;
+                    ngram = ex.ngram;
                 }
                 if let Some(vc) = script::load_strata_vision_from_config(cp) {
                     mmproj = vc.mmproj;
                 }
             }
+            model_store::ModelParams {
+                ctx: sp.context,
+                parallel: sp.parallel,
+                kv: sp.kv,
+                drafting: sp.drafting,
+                draft: sp.draft,
+                draft_vocab: sp.draft_vocab,
+                mtp: sp.mtp,
+                split_engine: sp.split_engine,
+                gpu: sp.gpu,
+                kv_offload: sp.kv_offload,
+                kv_resident: sp.kv_resident,
+                idle_unload: sp.idle_unload,
+                turbo: sp.turbo,
+                fast_kernels: sp.fast_kernels,
+                deterministic: sp.deterministic,
+                kv_prealloc: sp.kv_prealloc,
+                lazy_load: sp.lazy_load,
+                no_api_key: sp.no_api_key,
+                tune_allow_small: sp.tune_allow_small,
+                ple_gguf,
+                ngram,
+                ..Default::default()
+            }
         } else {
             let tp = TuneParams::from_content_in(&content, s.path.parent());
-            params.ctx = tp.ctx;
-            params.kv = tp.kv;
-            params.fa = tp.fa;
-            params.ngl = tp.ngl;
-            params.threads = tp.threads;
-            params.batch = tp.batch;
-            params.ubatch = tp.ubatch;
-            params.parallel = tp.parallel;
-            params.n_cpu_moe = tp.n_cpu_moe;
-            params.fit = tp.fit;
-            params.fit_target = tp.fit_target;
-            params.fit_ctx = tp.fit_ctx;
-            params.cache_ram = tp.cache_ram;
-            params.cache_reuse = tp.cache_reuse;
-            params.kv_unified = tp.kv_unified;
-            params.context_shift = tp.context_shift;
-            params.split_mode = tp.split_mode;
-            params.main_gpu = tp.main_gpu;
-            params.api_key = tp.api_key;
-            params.reasoning = tp.think;
-            params.reasoning_format = tp.reasoning_format;
-            params.reasoning_budget = tp.reasoning_budget;
-            params.reasoning_effort = tp.reasoning_effort;
-            params.shard = tp.shard;
-            params.spec_type = tp.spec_type;
-            params.spec_draft_n_max = tp.spec_draft_n_max;
-            params.jinja = tp.jinja;
-            params.no_mmap = tp.no_mmap;
-            params.mlock = tp.mlock;
-            params.no_warmup = tp.no_warmup;
             if tp.vision != "off" {
                 mmproj = tp.mmproj;
             }
-        }
+            model_store::ModelParams {
+                ctx: tp.ctx,
+                kv: tp.kv,
+                fa: tp.fa,
+                ngl: tp.ngl,
+                threads: tp.threads,
+                batch: tp.batch,
+                ubatch: tp.ubatch,
+                parallel: tp.parallel,
+                n_cpu_moe: tp.n_cpu_moe,
+                fit: tp.fit,
+                fit_target: tp.fit_target,
+                fit_ctx: tp.fit_ctx,
+                cache_ram: tp.cache_ram,
+                cache_reuse: tp.cache_reuse,
+                kv_unified: tp.kv_unified,
+                context_shift: tp.context_shift,
+                split_mode: tp.split_mode,
+                main_gpu: tp.main_gpu,
+                api_key: tp.api_key,
+                reasoning: tp.think,
+                reasoning_format: tp.reasoning_format,
+                reasoning_budget: tp.reasoning_budget,
+                reasoning_effort: tp.reasoning_effort,
+                shard: tp.shard,
+                spec_type: tp.spec_type,
+                spec_draft_n_max: tp.spec_draft_n_max,
+                jinja: tp.jinja,
+                no_mmap: tp.no_mmap,
+                mlock: tp.mlock,
+                no_warmup: tp.no_warmup,
+                ..Default::default()
+            }
+        };
         let base_name = if s.name.trim().is_empty() {
             std::path::Path::new(&mpath)
                 .file_stem()

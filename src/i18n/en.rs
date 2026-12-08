@@ -1071,4 +1071,9 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("提取脚本中的主模型、视觉、--shard 与调优参数，一键导入为模型库条目", "Extract primary model, mmproj, --shard, and tuning args from this script into a Model Library entry"),
     ("脚本中未找到主模型文件路径，无法转入模型库", "No primary model file path found in script; cannot import into Model Library"),
     ("转入模型库", "Import to Library"),
+    ("已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用", "Linked {} vision file(s), {} companion shard(s), and cleared {} broken reference(s)"),
+    ("已自动扫描并绑定伴随文件", "Auto-scanned and bound companion file(s)"),
+    ("扫描模型同目录及 ngram/ 子目录自动填入 --shard 与视觉文件", "Scan the model directory and ngram/ subdirectories to auto-fill --shard and vision files"),
+    ("未发现可自动绑定的 ngram / 视觉文件", "No ngram or vision files found to auto-bind"),
+    ("自动扫描", "Auto-Scan"),
 ];

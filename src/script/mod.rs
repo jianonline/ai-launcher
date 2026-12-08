@@ -1705,7 +1705,7 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if matches!(sub.as_str(), "ngram" | "ngrm" | "ple" | "mtp" | "companions") {
-                if let Ok(sub_rd) = std::fs::read_dir(&p) {
+                if let Ok(sub_rd) = std::fs::read_dir(p) {
                     for se in sub_rd.flatten() {
                         let sp = se.path();
                         if sp.is_file() {
@@ -1721,7 +1721,7 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
         for sub_name in ["ngram", "ngrm"] {
             let p = parent.join(sub_name);
             if p.is_dir() {
-                if let Ok(sub_rd) = std::fs::read_dir(&p) {
+                if let Ok(sub_rd) = std::fs::read_dir(p) {
                     for se in sub_rd.flatten() {
                         let sp = se.path();
                         if sp.is_file() {
