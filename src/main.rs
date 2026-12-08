@@ -173,6 +173,12 @@ pub(crate) enum BgUiResult {
     StartupSyncModels(Vec<ScannedModel>),
     RefreshedModelsMeta(Vec<(String, u64, String)>),
     DuplicateCompanions(Vec<DuplicateCompanionGroup>),
+    ScannedLeftoverFiles(Vec<(std::path::PathBuf, u64)>),
+    CleanedLeftoverFiles {
+        removed: Vec<std::path::PathBuf>,
+        freed: u64,
+        failed: usize,
+    },
     KilledExternalPid { pid: u32, port: String },
     PickedGgufForEdit {
         model_key: String,
@@ -474,6 +480,8 @@ struct App {
     confirm_prune_missing: Option<std::time::Instant>,
     /// 模型库后台检测出的重复伴随文件组（内容完全一致但路径不同）
     dup_companions: Vec<DuplicateCompanionGroup>,
+    /// 模型库后台扫描出的残留临时文件预览列表 `(路径, 字节数, 是否勾选清理)`
+    leftover_files: Vec<(std::path::PathBuf, u64, bool)>,
     /// 后台模型目录扫描状态与已发现模型数
     import_scan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     import_scan_found: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -760,6 +768,7 @@ impl App {
             confirm_batch_remove: None,
             confirm_prune_missing: None,
             dup_companions: Vec::new(),
+            leftover_files: Vec::new(),
             import_scan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             import_scan_found: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             show_hub_download: false,

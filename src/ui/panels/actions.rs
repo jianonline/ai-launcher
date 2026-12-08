@@ -1,0 +1,464 @@
+//! 跨面板共享操作：导出脚本、外部端口占用横幅、快捷对话测试抽屉与脚本导入模型库。
+
+use crate::*;
+
+impl App {
+    /// 将模型库条目一键导出为独立可运行的 `.bat` / `.sh` 脚本（含完整 `@kind`/`@name`/`@port`/`@note` 元数据与参数）。
+    pub(crate) fn export_model_script_action(&mut self, m: &LlamaModel) {
+        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+        let strata_bin = self
+            .strata_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+            .unwrap_or_default();
+        match script::export_model_to_script(&llama_dir, &strata_bin, m) {
+            Ok(dst) => {
+                let fname = dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.selected = Some(SelectedItem::Script(dst));
+                self.tab = Tab::Detail;
+                self.refresh();
+                self.set_msg(crate::tf!("已导出为独立脚本：{}", fname), false);
+            }
+            Err(e) => self.set_msg(e, true),
+        }
+    }
+
+    /// 当目标端口正被未纳入本启动器管理的外部进程占用时，在详情页展示告警横幅；
+    /// 若该外部进程是带 `--config <path.json>` 的 Strata 实例且文件存在，提供一键导入按钮。
+    fn external_port_banner(&mut self, ui: &mut egui::Ui, port: &str) {
+        let port = port.trim();
+        if port.is_empty() {
+            return;
+        }
+        let managed_on_port = self
+            .scripts
+            .iter()
+            .any(|x| (x.running || x.loading) && x.port.trim() == port)
+            || self
+                .model_states
+                .values()
+                .any(|(r, l, p)| (*r || *l) && p.trim() == port);
+        if managed_on_port {
+            return;
+        }
+        let procs = self.procs_now();
+        let Some(occ) = script::external_port_info(port, &procs) else {
+            return;
+        };
+        let th = theme::Theme::from_ctx(ui.ctx());
+        let banner_text = if occ.name.is_empty() {
+            crate::tf!("⚠ 端口 {} 正被外部进程占用（PID {}）", port, occ.pid)
+        } else {
+            crate::tf!(
+                "⚠ 端口 {} 正被外部进程占用（{} · PID {}）",
+                port,
+                occ.name,
+                occ.pid
+            )
+        };
+        let mut import_cfg: Option<std::path::PathBuf> = None;
+        let mut kill_pid_now: Option<u32> = None;
+        let confirming = self.confirm_kill_pid.is_some_and(|(p, t)| {
+            p == occ.pid && t.elapsed() < std::time::Duration::from_secs(6)
+        });
+        if self
+            .confirm_kill_pid
+            .is_some_and(|(_, t)| t.elapsed() >= std::time::Duration::from_secs(6))
+        {
+            self.confirm_kill_pid = None;
+        }
+        let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+        ui.add_space(6.0);
+        egui::Frame::none()
+            .fill(if th.dark {
+                egui::Color32::from_rgb(56, 42, 18)
+            } else {
+                egui::Color32::from_rgb(254, 243, 199)
+            })
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(230, 180, 60)))
+            .rounding(8.0)
+            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(banner_text)
+                            .size(12.0)
+                            .color(if th.dark {
+                                egui::Color32::from_rgb(252, 211, 77)
+                            } else {
+                                egui::Color32::from_rgb(146, 64, 14)
+                            }),
+                    );
+                    if let Some(cfg_path) = occ.strata_config.as_ref() {
+                        let pstr = cfg_path.display().to_string();
+                        if file_exists_cached(&pstr)
+                            && ui
+                                .small_button(i18n::t("导入该 Strata 配置"))
+                                .on_hover_text(&pstr)
+                                .clicked()
+                        {
+                            import_cfg = Some(cfg_path.clone());
+                        }
+                    }
+                    let kill_btn = if confirming {
+                        egui::Button::new(
+                            egui::RichText::new(crate::tf!("确认结束 PID {}？", occ.pid))
+                                .color(theme::ERR)
+                                .strong(),
+                        )
+                        .small()
+                    } else {
+                        egui::Button::new(i18n::t("结束进程")).small()
+                    };
+                    if ui
+                        .add_enabled(!bg_busy, kill_btn)
+                        .on_hover_text(i18n::t("连续点击两次以结束占用该端口的外部进程树"))
+                        .clicked()
+                    {
+                        if confirming {
+                            kill_pid_now = Some(occ.pid);
+                        } else {
+                            self.confirm_kill_pid = Some((occ.pid, std::time::Instant::now()));
+                        }
+                    }
+                });
+            });
+        if let Some(pid) = kill_pid_now {
+            let port_owned = port.to_string();
+            if self.spawn_bg_ui(ui.ctx(), move || {
+                script::kill_pid_tree(pid);
+                script::invalidate_port_cache();
+                BgUiResult::KilledExternalPid {
+                    pid,
+                    port: port_owned,
+                }
+            }) {
+                self.confirm_kill_pid = None;
+                self.set_msg(crate::tf!("正在结束进程 PID {}…", pid), false);
+            }
+        }
+        if let Some(cfg_path) = import_cfg {
+            match script::import_strata_json_config(
+                &cfg_path,
+                &self.scripts,
+                &self.config.strata_path,
+            ) {
+                Ok(dst) => {
+                    let fname = dst
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.selected = Some(SelectedItem::Script(dst));
+                    self.tab = Tab::Detail;
+                    self.strata_meta_path = None;
+                    self.strata_params_num = None;
+                    self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
+                    self.refresh();
+                }
+                Err(e) => self.set_msg(e, true),
+            }
+        }
+    }
+
+    /// 内置轻量「快速测试对话」抽屉：对运行中的 OpenAI 兼容端点发一条短请求，验收推理、耗时与速度。
+    fn quick_chat_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        target_key: &str,
+        port: &str,
+        strata_target: Option<UsageStrata>,
+    ) {
+        ui.add_space(6.0);
+        ui.separator();
+        let mut send_now = false;
+        let mut clear_res = false;
+        let mut copy_reply: Option<String> = None;
+        egui::CollapsingHeader::new(i18n::t("快速测试对话"))
+            .id_salt(format!("quick_chat_{}", target_key))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(i18n::t(
+                        "向当前运行中的 /v1/chat/completions 发一条轻量请求，快速验收推理是否正常（无需打开外部客户端）",
+                    ))
+                    .weak()
+                    .size(11.0),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("max_tokens").weak().size(11.0));
+                    for n in [64u32, 128, 256] {
+                        if theme::pill(ui, &n.to_string(), self.quick_chat_max_tokens == n).clicked() {
+                            self.quick_chat_max_tokens = n;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.quick_chat_prompt)
+                            .desired_width((ui.available_width() - 100.0).clamp(160.0, 420.0))
+                            .hint_text(i18n::t("输入一句测试提示词…")),
+                    );
+                    let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let can_send = !self.quick_chat_busy && !self.quick_chat_prompt.trim().is_empty();
+                    if ui.add_enabled(can_send, egui::Button::new(i18n::t("发送测试"))).clicked()
+                        || (enter && can_send)
+                    {
+                        send_now = true;
+                    }
+                    if self.quick_chat_busy {
+                        ui.spinner();
+                    }
+                });
+                if let Some((rk, res)) = &self.quick_chat_result {
+                    if rk == target_key {
+                        ui.add_space(4.0);
+                        match res {
+                            Ok(rep) => {
+                                let meta = if let Some(tps) = rep.tps {
+                                    crate::tf!(
+                                        "耗时 {} ms · 输出 {} tokens · {} t/s",
+                                        rep.elapsed_ms,
+                                        rep.completion_tokens,
+                                        format!("{:.1}", tps)
+                                    )
+                                } else if rep.completion_tokens > 0 {
+                                    crate::tf!(
+                                        "耗时 {} ms · 输出 {} tokens",
+                                        rep.elapsed_ms,
+                                        rep.completion_tokens
+                                    )
+                                } else {
+                                    crate::tf!("耗时 {} ms", rep.elapsed_ms)
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(egui::Color32::from_rgb(70, 200, 120), meta);
+                                    if !rep.content.trim().is_empty()
+                                        && ui.small_button(i18n::t("复制回复")).clicked()
+                                    {
+                                        copy_reply = Some(rep.content.trim().to_string());
+                                    }
+                                    if ui.small_button(i18n::t("清空")).clicked() {
+                                        clear_res = true;
+                                    }
+                                });
+                                if !rep.reasoning.trim().is_empty() {
+                                    egui::CollapsingHeader::new(i18n::t("思考过程"))
+                                        .id_salt(format!("quick_chat_reason_{}", target_key))
+                                        .default_open(false)
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(rep.reasoning.trim())
+                                                    .weak()
+                                                    .size(11.5),
+                                            );
+                                        });
+                                }
+                                let reply_txt = if rep.content.trim().is_empty() {
+                                    i18n::t("（无正文输出）")
+                                } else {
+                                    rep.content.trim()
+                                };
+                                ui.label(reply_txt);
+                            }
+                            Err(err) => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(theme::ERR, err);
+                                    if ui.small_button(i18n::t("清空")).clicked() {
+                                        clear_res = true;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        if let Some(txt) = copy_reply {
+            ui.ctx().copy_text(txt);
+            self.set_msg(i18n::t("已复制测试回复"), false);
+        }
+        if clear_res {
+            self.quick_chat_result = None;
+        }
+        if send_now && !self.quick_chat_busy {
+            self.quick_chat_busy = true;
+            let prompt = self.quick_chat_prompt.trim().to_string();
+            let max_tok = self.quick_chat_max_tokens;
+            let port_owned = port.to_string();
+            let tk = target_key.to_string();
+            let results = self.bg_ui_results.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let bearer = match strata_target {
+                    Some(UsageStrata::Script(sc)) => script::resolve_strata_api_key(&sc),
+                    Some(UsageStrata::ModelPreset { cache_id, preset }) => {
+                        script::resolve_strata_preset_key(&cache_id, &preset)
+                    }
+                    None => None,
+                };
+                let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref(), max_tok);
+                if let Ok(mut g) = results.lock() {
+                    g.push(BgUiResult::QuickChatDone {
+                        target_key: tk,
+                        res,
+                    });
+                }
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// 从 llama.cpp / Strata 脚本一键提取主模型、伴随文件与调优参数，转入模型库。
+    fn import_script_to_model_store(&mut self, s: &ModelScript) {
+        let content = s.read_content();
+        let cfg_path = s
+            .path
+            .parent()
+            .and_then(|d| script::strata_run_config_path(&content, d));
+        let model_path = script::extract_model_path_in(&content, s.path.parent()).or_else(|| {
+            cfg_path.as_deref().and_then(|cp| {
+                script::load_strata_config_companions(cp)
+                    .into_iter()
+                    .find(|(lbl, _, _)| lbl == "模型" || lbl == "主模型")
+                    .map(|(_, p, _)| p)
+            })
+        });
+        let Some(mpath) = model_path.filter(|p| !p.trim().is_empty()) else {
+            self.set_msg(i18n::t("脚本中未找到主模型文件路径，无法转入模型库"), true);
+            return;
+        };
+        let is_strata = s.kind == ScriptKind::Strata;
+        let mut mmproj = String::new();
+        let params = if is_strata {
+            let sp = cfg_path
+                .as_deref()
+                .and_then(script::load_strata_params_from_config)
+                .unwrap_or_else(|| script::StrataTuneParams::from_content(&content));
+            let mut ple_gguf = String::new();
+            let mut ngram = String::new();
+            if let Some(cp) = &cfg_path {
+                if let Some(ex) = script::load_strata_extra_from_config(cp) {
+                    ple_gguf = ex.ple_gguf;
+                    ngram = ex.ngram;
+                }
+                if let Some(vc) = script::load_strata_vision_from_config(cp) {
+                    mmproj = vc.mmproj;
+                }
+            }
+            model_store::ModelParams {
+                ctx: sp.context,
+                parallel: sp.parallel,
+                kv: sp.kv,
+                drafting: sp.drafting,
+                draft: sp.draft,
+                draft_vocab: sp.draft_vocab,
+                mtp: sp.mtp,
+                split_engine: sp.split_engine,
+                gpu: sp.gpu,
+                kv_offload: sp.kv_offload,
+                kv_resident: sp.kv_resident,
+                idle_unload: sp.idle_unload,
+                turbo: sp.turbo,
+                fast_kernels: sp.fast_kernels,
+                deterministic: sp.deterministic,
+                kv_prealloc: sp.kv_prealloc,
+                lazy_load: sp.lazy_load,
+                no_api_key: sp.no_api_key,
+                tune_allow_small: sp.tune_allow_small,
+                ple_gguf,
+                ngram,
+                ..Default::default()
+            }
+        } else {
+            let tp = TuneParams::from_content_in(&content, s.path.parent());
+            if tp.vision != "off" {
+                mmproj = tp.mmproj;
+            }
+            model_store::ModelParams {
+                ctx: tp.ctx,
+                kv: tp.kv,
+                fa: tp.fa,
+                ngl: tp.ngl,
+                threads: tp.threads,
+                batch: tp.batch,
+                ubatch: tp.ubatch,
+                parallel: tp.parallel,
+                n_cpu_moe: tp.n_cpu_moe,
+                fit: tp.fit,
+                fit_target: tp.fit_target,
+                fit_ctx: tp.fit_ctx,
+                cache_ram: tp.cache_ram,
+                cache_reuse: tp.cache_reuse,
+                kv_unified: tp.kv_unified,
+                context_shift: tp.context_shift,
+                split_mode: tp.split_mode,
+                main_gpu: tp.main_gpu,
+                api_key: tp.api_key,
+                reasoning: tp.think,
+                reasoning_format: tp.reasoning_format,
+                reasoning_budget: tp.reasoning_budget,
+                reasoning_effort: tp.reasoning_effort,
+                shard: tp.shard,
+                spec_type: tp.spec_type,
+                spec_draft_n_max: tp.spec_draft_n_max,
+                jinja: tp.jinja,
+                no_mmap: tp.no_mmap,
+                mlock: tp.mlock,
+                no_warmup: tp.no_warmup,
+                ..Default::default()
+            }
+        };
+        let base_name = if s.name.trim().is_empty() {
+            std::path::Path::new(&mpath)
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .unwrap_or("Model")
+                .to_string()
+        } else {
+            s.name.trim().to_string()
+        };
+        let mut name = base_name.clone();
+        let mut suffix = 2u32;
+        while self.model_store.models.iter().any(|x| x.name == name) {
+            name = format!("{} ({})", base_name, suffix);
+            suffix += 1;
+        }
+        let file_size = total_model_file_size(std::path::Path::new(&mpath));
+        let arch = if script::is_strata_file(&mpath) {
+            String::new()
+        } else {
+            script::read_gguf_meta(&mpath)
+                .map(|g| g.arch)
+                .unwrap_or_default()
+        };
+        let note = script::read_meta(&s.path, "@note").unwrap_or_default();
+        let model = model_store::LlamaModel {
+            name: name.clone(),
+            path: mpath,
+            mmproj,
+            port: s.port.clone(),
+            params,
+            tuned: Default::default(),
+            note,
+            engine: if is_strata { "strata".into() } else { "llama".into() },
+            arch,
+            pinned: false,
+            last_used: 0,
+            file_size,
+            tags: Vec::new(),
+        };
+        self.model_store.upsert(model);
+        if self.save_models() {
+            self.selected = Some(SelectedItem::Model(name.clone()));
+            self.edit_key = None;
+            self.tab = Tab::Detail;
+            self.set_msg(crate::tf!("已将「{}」转入模型库", name), false);
+        }
+    }
+}
+

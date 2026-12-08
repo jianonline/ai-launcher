@@ -1,0 +1,939 @@
+//! 后台异步结果消费（文件选择器 / 代理 / 更新 / 启动切换 / 引擎安装任务）。
+
+use crate::*;
+
+impl App {
+    pub(super) fn consume_bg_results(&mut self, ctx: &egui::Context) {
+        // 消费后台 UI 辅助任务结果（文件选择器 / 代理测试 / 防火墙 / IP / 版本探测 / 复制 Token）
+        let ui_results: Vec<BgUiResult> = self
+            .bg_ui_results
+            .lock()
+            .ok()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        for res in ui_results {
+            match res {
+                BgUiResult::Toast { msg, err } => {
+                    self.set_msg(msg, err);
+                }
+                BgUiResult::CopyText { text, msg } => {
+                    ctx.copy_text(text);
+                    self.set_msg(msg, false);
+                }
+                BgUiResult::LanIps(ips) => {
+                    self.lan_ips = ips;
+                }
+                BgUiResult::EngineVer { kind, path, ver } => match kind {
+                    0 => self.llama_ver = Some((path, ver)),
+                    1 => self.sd_ver = Some((path, ver)),
+                    _ => self.comfy_ver = Some((path, ver)),
+                },
+                BgUiResult::PickedScript(None) => {
+                    self.set_msg(i18n::t("没有选择文件（或读取到的路径无效）"), false);
+                }
+                BgUiResult::PickedScript(Some(src)) => {
+                    let is_json = src
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                    if is_json {
+                        match script::import_strata_json_config(
+                            &src,
+                            &self.scripts,
+                            &self.config.strata_path,
+                        ) {
+                            Ok(dst) => {
+                                let fname = dst
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                self.selected = Some(SelectedItem::Script(dst));
+                                self.tab = Tab::Tune;
+                                self.strata_meta_path = None;
+                                self.strata_params_num = None;
+                                self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
+                                self.refresh();
+                            }
+                            Err(e) => self.set_msg(e, true),
+                        }
+                    } else if let Some(orig_name) = src.file_name().and_then(|n| n.to_str()) {
+                        // 判定优先级：@kind 注释 > 内容特征（--engine strata 等）> 来源路径 > Llama 兜底
+                        let kind = script::read_meta(&src, "@kind")
+                            .as_deref()
+                            .map(script::ScriptKind::from_str)
+                            .or_else(|| {
+                                script::read_script_text(&src)
+                                    .and_then(|c| script::detect_kind_from_content(&c))
+                            })
+                            .or_else(|| script::detect_kind_from_path(&src))
+                            .unwrap_or(script::ScriptKind::Llama);
+                        let root = script::scripts_dir();
+                        let dir = root.join(script::kind_dir(kind));
+                        // 确保文件名带 NN- 前缀，否则 scan_scripts 不会识别
+                        let has_num_prefix = orig_name.len() >= 3
+                            && orig_name.as_bytes()[0].is_ascii_digit()
+                            && orig_name.as_bytes()[1].is_ascii_digit()
+                            && orig_name.as_bytes()[2] == b'-';
+                        let mut target_name = if has_num_prefix {
+                            orig_name.to_string()
+                        } else {
+                            let used: std::collections::HashSet<u32> = self
+                                .scripts
+                                .iter()
+                                .filter(|s| s.kind == kind)
+                                .filter_map(|s| s.num.parse::<u32>().ok())
+                                .collect();
+                            let next = (1u32..=99).find(|n| !used.contains(n)).unwrap_or(99);
+                            format!("{:02}-{}", next, orig_name)
+                        };
+                        let mut dst = dir.join(&target_name);
+                        // 防止自拷贝（Linux 下 fs::copy(p, p) 会 O_TRUNC 清空成 0 字节）
+                        let same_file = match (std::fs::canonicalize(&src), std::fs::canonicalize(&dst)) {
+                            (Ok(a), Ok(b)) => a == b,
+                            _ => src == dst,
+                        };
+                        if same_file {
+                            self.set_msg(i18n::t("该脚本已在脚本目录中，无需重复导入"), false);
+                            self.refresh();
+                        } else {
+                            // 若目标目录已有同名脚本，自动追加序号避免静默覆盖
+                            if dst.exists() {
+                                let stem = std::path::Path::new(&target_name)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("script");
+                                let ext = std::path::Path::new(&target_name)
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("");
+                                for n in 2usize..=999 {
+                                    let cand = if ext.is_empty() {
+                                        format!("{}-{}", stem, n)
+                                    } else {
+                                        format!("{}-{}.{}", stem, n, ext)
+                                    };
+                                    let p = dir.join(&cand);
+                                    if !p.exists() {
+                                        target_name = cand;
+                                        dst = p;
+                                        break;
+                                    }
+                                }
+                            }
+                            let copied = std::fs::create_dir_all(&dir).and_then(|_| {
+                                let raw_bytes = std::fs::read(&src)?;
+                                if let (Ok(text), Some(src_dir)) = (std::str::from_utf8(&raw_bytes), src.parent()) {
+                                    let fixed = script::absolutize_imported_script_paths(text, src_dir);
+                                    crate::config::atomic_write(&dst, fixed.as_bytes()).map(|_| fixed.len() as u64)
+                                } else {
+                                    std::fs::copy(&src, &dst)
+                                }
+                            });
+                            if let Err(e) = copied {
+                                self.set_msg(crate::tf!("导入失败（目标目录 {}）：{}", dir.display(), e), true);
+                            } else {
+                                #[cfg(not(target_os = "windows"))]
+                                let _ = std::fs::set_permissions(
+                                    &dst,
+                                    std::os::unix::fs::PermissionsExt::from_mode(0o755),
+                                );
+                                self.set_msg(crate::tf!("已导入 {}（{}）", target_name, dir.display()), false);
+                                self.refresh();
+                            }
+                        }
+                    }
+                }
+                BgUiResult::PickedGgufForAdd(Some(model_path)) => {
+                    let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                    self.add_models_from_paths(ctx, vec![model_path], &llama_dir);
+                }
+                BgUiResult::PickedGgufForAdd(None) => {}
+                BgUiResult::PickedModelFolder(Some(folder)) => {
+                    self.register_model_dir(&folder);
+                    self.spawn_import_scan(ctx, vec![folder], true);
+                }
+                BgUiResult::PickedModelFolder(None) => {}
+                BgUiResult::PickedModelRootDir(Some(dir)) => {
+                    let s = dir.display().to_string();
+                    if self.register_model_dir(&dir) {
+                        self.set_msg(crate::tf!("已添加常用模型目录：{}", s), false);
+                    } else {
+                        self.set_msg(i18n::t("该目录已在常用模型目录列表中"), false);
+                    }
+                }
+                BgUiResult::PickedModelRootDir(None) => {}
+                BgUiResult::PickedHubDownloadDir(Some(dir)) => {
+                    let s = dir.display().to_string();
+                    self.hub_download_dir = s.clone();
+                    self.config.hub_download_dir = s;
+                    let _ = self.save_config();
+                }
+                BgUiResult::PickedHubDownloadDir(None) => {}
+                BgUiResult::HubRepoFiles {
+                    label,
+                    repo_id,
+                    files,
+                    preselect_file,
+                } => match files {
+                    Ok(list) => {
+                        let count = crate::model_hub::visible_model_files(&list).len();
+                        self.hub_repo_label = label;
+                        self.hub_repo_id = repo_id.unwrap_or_default();
+                        self.hub_file_filter.clear();
+                        let pre = preselect_file.filter(|pf| list.iter().any(|f| &f.path == pf));
+                        let first_model = pre.or_else(|| {
+                            crate::model_hub::visible_model_files(&list)
+                                .first()
+                                .map(|f| f.path.clone())
+                        });
+                        self.hub_selected_model = first_model.unwrap_or_default();
+                        self.hub_selected_vision = crate::model_hub::visible_vision_files(&list)
+                            .first()
+                            .map(|f| f.path.clone())
+                            .unwrap_or_default();
+                        self.hub_repo_files = list;
+                        self.set_msg(crate::tf!("已加载仓库文件列表（{} 个可选模型）", count), false);
+                    }
+                    Err(e) => {
+                        self.hub_repo_files.clear();
+                        self.hub_repo_id.clear();
+                        self.hub_selected_model.clear();
+                        self.hub_selected_vision.clear();
+                        self.set_msg(e, true);
+                    }
+                },
+                BgUiResult::HubDownloadDone {
+                    scanned_models,
+                    mmproj_path,
+                    error,
+                } => {
+                    if let Some(e) = error {
+                        self.set_msg(e, true);
+                    } else if let Some(sm) = scanned_models.into_iter().next() {
+                        let primary_str = sm.path.display().to_string();
+                        if let Some(parent) = sm.path.parent() {
+                            self.register_model_dir(parent);
+                        }
+                        invalidate_model_file_status_cache(&primary_str);
+                        if let Some(existing) = self
+                            .model_store
+                            .models
+                            .iter_mut()
+                            .find(|m| crate::ui::library::same_model_path(&m.path, &primary_str))
+                        {
+                            let mut updated_vis = false;
+                            if !sm.mmproj.is_empty() && existing.mmproj != sm.mmproj {
+                                invalidate_file_exists_cache(&existing.mmproj);
+                                invalidate_file_exists_cache(&sm.mmproj);
+                                existing.mmproj = sm.mmproj.clone();
+                                updated_vis = true;
+                            }
+                            if sm.file_size > 0 {
+                                existing.file_size = sm.file_size;
+                            }
+                            let ename = existing.name.clone();
+                            if self.save_models() {
+                                self.edit_key = None;
+                                let msg = if updated_vis {
+                                    crate::tf!("已更新模型 {} 并关联新下载的视觉文件", ename)
+                                } else {
+                                    crate::tf!("模型 {} 下载校验完成（已在模型库中）", ename)
+                                };
+                                self.set_msg(msg, false);
+                            }
+                        } else {
+                            let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                            self.add_scanned_models(ctx, vec![sm], &llama_dir);
+                        }
+                    } else if let Some(vp) = mmproj_path {
+                        let vp_str = vp.display().to_string();
+                        invalidate_file_exists_cache(&vp_str);
+                        let mut linked_name: Option<String> = None;
+                        if let Some(vdir) = vp.parent() {
+                            for m in self.model_store.models.iter_mut() {
+                                let same_dir = std::path::Path::new(&m.path)
+                                    .parent()
+                                    .is_some_and(|p| p == vdir);
+                                if same_dir && m.mmproj.trim().is_empty() {
+                                    m.mmproj = vp_str.clone();
+                                    linked_name = Some(m.name.clone());
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(name) = linked_name {
+                            if self.save_models() {
+                                self.edit_key = None;
+                                self.set_msg(crate::tf!("视觉文件已下载并自动关联到 {}", name), false);
+                            }
+                        } else {
+                            let fname = vp
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&vp_str);
+                            self.set_msg(crate::tf!("已下载视觉文件：{}", fname), false);
+                        }
+                    }
+                }
+                BgUiResult::ScannedImportModels { items, from_folder } => {
+                    if items.is_empty() {
+                        let msg = if from_folder {
+                            i18n::t("该目录（含 3 层子目录）下未找到可导入的 .gguf / .strata 模型文件")
+                        } else {
+                            i18n::t("仅支持拖入 .gguf / .strata 模型文件（或文件夹）及 Strata 配置文件 (.json)")
+                        };
+                        self.set_msg(msg, true);
+                    } else {
+                        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                        self.add_scanned_models(ctx, items, &llama_dir);
+                    }
+                }
+                BgUiResult::StartupSyncModels(items) => {
+                    let new_items: Vec<ScannedModel> = items
+                        .into_iter()
+                        .filter(|it| {
+                            let p = it.path.display().to_string();
+                            !self
+                                .model_store
+                                .models
+                                .iter()
+                                .any(|m| crate::ui::library::same_model_path(&m.path, &p))
+                        })
+                        .collect();
+                    if !new_items.is_empty() {
+                        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                        self.add_scanned_models(ctx, new_items, &llama_dir);
+                    }
+                }
+                BgUiResult::RefreshedModelsMeta(items) => {
+                    let mut updated = 0usize;
+                    for (name, fsz, arch) in items {
+                        if let Some(m) = self.model_store.models.iter_mut().find(|x| x.name == name) {
+                            invalidate_gguf_meta_cache(&m.path);
+                            let mut changed = false;
+                            if fsz > 0 && m.file_size != fsz {
+                                m.file_size = fsz;
+                                changed = true;
+                            }
+                            if !arch.is_empty() && m.arch != arch {
+                                m.arch = arch;
+                                changed = true;
+                            }
+                            if changed {
+                                updated += 1;
+                            }
+                        }
+                    }
+                    if updated > 0 {
+                        if self.save_models() {
+                            self.set_msg(crate::tf!("已刷新 {} 个模型的元数据", updated), false);
+                        }
+                    } else {
+                        self.set_msg(i18n::t("模型库元数据均已是最新"), false);
+                    }
+                }
+                BgUiResult::DuplicateCompanions(groups) => {
+                    if groups.is_empty() {
+                        self.dup_companions.clear();
+                        self.set_msg(i18n::t("未发现重复的伴随文件"), false);
+                    } else {
+                        let wasted: u64 = groups
+                            .iter()
+                            .map(|g| g.file_size.saturating_mul(g.paths.len().saturating_sub(1) as u64))
+                            .fold(0u64, u64::saturating_add);
+                        let n = groups.len();
+                        self.dup_companions = groups;
+                        self.set_msg(
+                            crate::tf!("发现 {} 组重复伴随文件，统一引用后可省 {}", n, fmt_bytes(wasted)),
+                            false,
+                        );
+                    }
+                }
+                BgUiResult::ScannedLeftoverFiles(items) => {
+                    if items.is_empty() {
+                        self.leftover_files.clear();
+                        self.set_msg(i18n::t("未发现残留 .part / .download 临时文件"), false);
+                    } else {
+                        let total: u64 = items.iter().map(|(_, s)| *s).sum();
+                        let n = items.len();
+                        self.leftover_files = items.into_iter().map(|(p, s)| (p, s, true)).collect();
+                        self.set_msg(
+                            crate::tf!(
+                                "发现 {} 个残留临时文件（共 {}），请在下方确认清理",
+                                n,
+                                fmt_bytes(total)
+                            ),
+                            false,
+                        );
+                    }
+                }
+                BgUiResult::CleanedLeftoverFiles {
+                    removed,
+                    freed,
+                    failed,
+                } => {
+                    if !removed.is_empty() {
+                        let rem_set: std::collections::HashSet<std::path::PathBuf> =
+                            removed.iter().cloned().collect();
+                        self.leftover_files.retain(|(p, _, _)| !rem_set.contains(p));
+                    }
+                    let cnt = removed.len();
+                    if cnt > 0 && failed == 0 {
+                        self.set_msg(
+                            crate::tf!(
+                                "已清理 {} 个临时残留文件，释放 {}",
+                                cnt.to_string(),
+                                fmt_bytes(freed)
+                            ),
+                            false,
+                        );
+                    } else if cnt > 0 {
+                        self.set_msg(
+                            crate::tf!(
+                                "已清理 {} 个临时残留文件（释放 {}），另有 {} 个清理失败",
+                                cnt.to_string(),
+                                fmt_bytes(freed),
+                                failed.to_string()
+                            ),
+                            true,
+                        );
+                    } else {
+                        self.set_msg(i18n::t("临时残留文件清理失败，请检查文件占用或权限"), true);
+                    }
+                }
+                BgUiResult::PickedModelRelocate { model_name, path: Some(new_path) } => {
+                    let npath = new_path.display().to_string();
+                    let fsz = total_model_file_size(&new_path);
+                    let is_strata_ext = script::is_strata_file(&npath);
+                    let arch = if is_strata_ext {
+                        String::new()
+                    } else {
+                        script::read_gguf_meta(&npath)
+                            .map(|g| g.arch)
+                            .unwrap_or_default()
+                    };
+                    let mut linked_mm = false;
+                    if let Some(entry) = self
+                        .model_store
+                        .models
+                        .iter_mut()
+                        .find(|x| x.name == model_name)
+                    {
+                        invalidate_model_file_status_cache(&entry.path);
+                        invalidate_model_file_status_cache(&npath);
+                        entry.path = npath.clone();
+                        entry.arch = arch;
+                        if fsz > 0 {
+                            entry.file_size = fsz;
+                        }
+                        let mm_missing = !entry.mmproj.trim().is_empty()
+                            && !file_exists_cached(&entry.mmproj);
+                        if entry.mmproj.trim().is_empty() || mm_missing {
+                            if let Some(mm) = script::find_mmproj(&npath) {
+                                invalidate_file_exists_cache(&entry.mmproj);
+                                invalidate_file_exists_cache(&mm);
+                                entry.mmproj = mm;
+                                linked_mm = true;
+                            }
+                        }
+                    }
+                    if self.save_models() {
+                        self.edit_key = None;
+                        let msg = if linked_mm {
+                            crate::tf!("已重新定位 {}（并自动关联同目录视觉文件）", model_name)
+                        } else {
+                            crate::tf!("已重新定位 {}：{}", model_name, npath)
+                        };
+                        self.set_msg(msg, false);
+                    }
+                }
+                BgUiResult::PickedModelRelocate { path: None, .. } => {}
+                BgUiResult::KilledExternalPid { pid, port } => {
+                    self.confirm_kill_pid = None;
+                    self.set_msg(crate::tf!("已结束占用端口 {} 的外部进程（PID {}）", port, pid), false);
+                    self.spawn_proc_probe(ctx);
+                }
+                BgUiResult::PickedGgufForEdit { model_key, path: Some(p) } => {
+                    let prefix = format!("{}|", model_key);
+                    if self
+                        .edit_key
+                        .as_deref()
+                        .is_some_and(|k| k == model_key || k.starts_with(&prefix))
+                    {
+                        self.edit_path = p.display().to_string();
+                    }
+                }
+                BgUiResult::PickedGgufForEdit { path: None, .. } => {}
+                BgUiResult::PickedMmprojForModel { model_name, path: Some(p) } => {
+                    let mm = p.display().to_string();
+                    let mkey = format!("m:{}", model_name);
+                    let prefix = format!("{}|", mkey);
+                    if self
+                        .edit_key
+                        .as_deref()
+                        .is_some_and(|k| k == mkey || k.starts_with(&prefix))
+                    {
+                        self.edit_mmproj = mm.clone();
+                    }
+                    if let Some(entry) = self
+                        .model_store
+                        .models
+                        .iter_mut()
+                        .find(|x| x.name == model_name)
+                    {
+                        invalidate_file_exists_cache(&entry.mmproj);
+                        invalidate_file_exists_cache(&mm);
+                        entry.mmproj = mm.clone();
+                        if self.save_models() {
+                            self.set_msg(crate::tf!("已为 {} 指定视觉文件：{}", model_name, mm), false);
+                        }
+                    }
+                }
+                BgUiResult::PickedMmprojForModel { path: None, .. } => {}
+                BgUiResult::PickedMmprojForScript { script_key, path: Some(p) } => {
+                    if self.tune_num.as_deref() == Some(script_key.as_str()) {
+                        let tp = self.tune_params.get_or_insert_with(TuneParams::default);
+                        tp.mmproj = p.display().to_string();
+                        tp.vision = "on".to_string();
+                    }
+                }
+                BgUiResult::PickedMmprojForScript { path: None, .. } => {}
+                BgUiResult::PickedMmprojForStrataCfg { cfg_path, path: Some(p) } => {
+                    if self.strata_cfg_path.as_ref() == Some(&cfg_path) {
+                        self.strata_vision_cfg.mmproj = p.display().to_string();
+                        self.strata_vision_cfg.enabled = true;
+                    }
+                }
+                BgUiResult::PickedMmprojForStrataCfg { path: None, .. } => {}
+                BgUiResult::PickedShardForModel { model_name, path: Some(p) } => {
+                    let ps = p.display().to_string();
+                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
+                        invalidate_file_exists_cache(&entry.params.shard);
+                        invalidate_file_exists_cache(&ps);
+                        entry.params.shard = ps.clone();
+                    }
+                    let mkey = format!("m:{}", model_name);
+                    if self.edit_key.as_deref() == Some(mkey.as_str()) {
+                        self.m_edit.shard = ps.clone();
+                    }
+                    if self.save_models() {
+                        self.set_msg(crate::tf!("已为 {} 设置 --shard 伴随分片", model_name), false);
+                    }
+                }
+                BgUiResult::PickedShardForModel { path: None, .. } => {}
+                BgUiResult::PickedShardForScript { script_key, path: Some(p) } => {
+                    if self.tune_num.as_deref() == Some(script_key.as_str()) {
+                        let tp = self.tune_params.get_or_insert_with(TuneParams::default);
+                        tp.shard = p.display().to_string();
+                    }
+                }
+                BgUiResult::PickedShardForScript { path: None, .. } => {}
+                BgUiResult::PickedModelCompanion { model_name, field, path: Some(p) } => {
+                    let ps = p.display().to_string();
+                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
+                        if field == 0 {
+                            invalidate_file_exists_cache(&entry.params.ple_gguf);
+                            entry.params.ple_gguf = ps.clone();
+                        } else {
+                            invalidate_file_exists_cache(&entry.params.ngram);
+                            entry.params.ngram = ps.clone();
+                        }
+                        invalidate_file_exists_cache(&ps);
+                    }
+                    let mkey = format!("m:{}", model_name);
+                    if self.edit_key.as_deref() == Some(mkey.as_str()) {
+                        if field == 0 {
+                            self.m_edit.ple_gguf = ps.clone();
+                        } else {
+                            self.m_edit.ngram = ps.clone();
+                        }
+                    }
+                    if self.save_models() {
+                        let lbl = if field == 0 { "--ple-gguf" } else { "--ngram" };
+                        self.set_msg(crate::tf!("已为 {} 设置 {}", model_name, lbl), false);
+                    }
+                }
+                BgUiResult::PickedModelCompanion { path: None, .. } => {}
+                BgUiResult::PickedStrataExtraFile { cfg_path, field, path: Some(p) } => {
+                    if self.strata_cfg_path.as_ref() == Some(&cfg_path) {
+                        let ps = p.display().to_string();
+                        match field {
+                            0 => self.strata_extra_cfg.qwen4_mtp = ps,
+                            1 => self.strata_extra_cfg.ple_gguf = ps,
+                            2 => self.strata_extra_cfg.ngram = ps,
+                            _ => self.strata_extra_cfg.dflash = ps,
+                        }
+                    }
+                }
+                BgUiResult::PickedStrataExtraFile { path: None, .. } => {}
+                BgUiResult::PickedStrataTokenizerDir { cfg_path, dir: Some(d) } => {
+                    if self.strata_cfg_path.as_ref() == Some(&cfg_path) {
+                        self.strata_extra_cfg.tokenizer = d.display().to_string();
+                    }
+                }
+                BgUiResult::PickedStrataTokenizerDir { dir: None, .. } => {}
+                BgUiResult::QuickChatDone { target_key, res } => {
+                    self.quick_chat_busy = false;
+                    self.quick_chat_result = Some((target_key, res));
+                }
+                BgUiResult::PickedStrataJsonForScript { script_path, path: Some(new_json) } => {
+                    if !script::is_strata_json_config(&new_json) {
+                        self.set_msg(i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）"), true);
+                    } else if let Some(sc) = self.scripts.iter().find(|x| x.path == script_path).cloned() {
+                        let content = sc.read_content();
+                        let has_cfg = sc
+                            .path
+                            .parent()
+                            .and_then(|d| script::strata_run_config_path(&content, d))
+                            .is_some();
+                        let res: Result<String, String> = if has_cfg {
+                            let abs = std::fs::canonicalize(&new_json)
+                                .unwrap_or(new_json)
+                                .display()
+                                .to_string();
+                            let clean = abs.strip_prefix(r"\\?\").unwrap_or(&abs).to_string();
+                            let updated = script::update_strata_run_config_path(&content, &clean);
+                            sc.write_content(&updated)
+                                .map(|_| clean)
+                                .map_err(|e| crate::tf!("保存失败：{}", e))
+                        } else {
+                            script::convert_script_to_strata_config(&sc, &new_json, &self.config.strata_path)
+                        };
+                        match res {
+                            Ok(clean) => {
+                                invalidate_script_health_cache(&script_path);
+                                invalidate_strata_cfg_companions_cache(std::path::Path::new(&clean));
+                                self.strata_meta_path = None;
+                                self.strata_params_num = None;
+                                self.detail_strata_cfg_key = None;
+                                self.set_msg(crate::tf!("已重新指定 Strata 配置文件：{}", clean), false);
+                                self.refresh();
+                            }
+                            Err(e) => self.set_msg(e, true),
+                        }
+                    }
+                }
+                BgUiResult::PickedStrataJsonForScript { path: None, .. } => {}
+                BgUiResult::PickedBackupExport(Some(dst)) => {
+                    match config::export_backup(&dst, &self.config, &self.model_store) {
+                        Ok(_) => self.set_msg(crate::tf!("已导出配置备份：{}", dst.display()), false),
+                        Err(e) => self.set_msg(crate::tf!("导出备份失败：{}", e), true),
+                    }
+                }
+                BgUiResult::PickedBackupExport(None) => {}
+                BgUiResult::PickedBackupImport(Some(src)) => {
+                    match config::import_backup(&src) {
+                        Ok(bak) => {
+                            let snap_name = config::snapshot_before_import(&self.config, &self.model_store)
+                                .ok()
+                                .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
+                            self.config = bak.config;
+                            self.model_store = bak.models;
+                            engine::set_proxy(&self.config.proxy);
+                            engine::set_github_token(&self.config.github_token);
+                            system::set_strata_hint(&self.config.strata_path);
+                            script::set_lan_share(self.config.lan_share);
+                            crate::ui::settings::invalidate_strata_engine_exe_cache();
+                            i18n::set(match i18n::Lang::from_code(&self.config.lang) {
+                                Some(l) => l,
+                                None => i18n::detect(),
+                            });
+                            match self.config.theme.as_str() {
+                                "light" => ctx.set_theme(egui::ThemePreference::Light),
+                                "dark" => ctx.set_theme(egui::ThemePreference::Dark),
+                                _ => {
+                                    if system::system_dark() {
+                                        ctx.set_theme(egui::ThemePreference::Dark);
+                                    } else {
+                                        ctx.set_theme(egui::ThemePreference::Light);
+                                    }
+                                }
+                            }
+                            theme::apply(ctx);
+                            self.log_days_buf = self.config.log_retention_days.to_string();
+                            self.output_path_buf = self.config.output_path.clone();
+                            self.output_path_synced = self.config.output_path.clone();
+                            self.proxy_buf = self.config.proxy.clone();
+                            self.proxy_synced = self.config.proxy.clone();
+                            self.lan_port_chat_buf = self.config.lan_port_chat.clone();
+                            self.lan_port_draw_buf = self.config.lan_port_draw.clone();
+                            self.llama_ver = None;
+                            self.sd_ver = None;
+                            self.comfy_ver = None;
+                            self.edit_key = None;
+                            let ok1 = self.save_config();
+                            let ok2 = self.save_models();
+                            self.sync_path_env_files();
+                            self.refresh();
+                            if ok1 && ok2 {
+                                let msg = match snap_name {
+                                    Some(sn) => crate::tf!(
+                                        "已还原配置备份（共 {} 个模型；原配置已快照为 {}）",
+                                        self.model_store.models.len(),
+                                        sn
+                                    ),
+                                    None => crate::tf!(
+                                        "已还原配置备份（共 {} 个模型）",
+                                        self.model_store.models.len()
+                                    ),
+                                };
+                                self.set_msg(msg, false);
+                            }
+                        }
+                        Err(e) => self.set_msg(crate::tf!("导入备份失败：{}", e), true),
+                    }
+                }
+                BgUiResult::PickedBackupImport(None) => {}
+                BgUiResult::PickedDir { slot, dir: Some(dir) } => {
+                    let raw = dir.display().to_string();
+                    match slot {
+                        0 | 5 => {
+                            self.config.llama_path = script::resolve_llama_dir(&raw);
+                            self.llama_ver = None;
+                            match self.config.save() {
+                                Ok(_) => {
+                                    self.sync_path_env_files();
+                                    let msg = if slot == 5 {
+                                        i18n::t("llama.cpp 路径已保存")
+                                    } else {
+                                        i18n::t("路径已保存")
+                                    };
+                                    self.set_msg(msg, false);
+                                }
+                                Err(e) => {
+                                    self.set_msg(crate::tf!("保存配置失败：{}", e), true);
+                                }
+                            }
+                        }
+                        1 => {
+                            self.config.sd_path = script::resolve_sd_dir(&raw);
+                            self.sd_ver = None;
+                            match self.config.save() {
+                                Ok(_) => {
+                                    self.sync_path_env_files();
+                                    self.set_msg(i18n::t("路径已保存"), false);
+                                }
+                                Err(e) => {
+                                    self.set_msg(crate::tf!("保存配置失败：{}", e), true);
+                                }
+                            }
+                        }
+                        2 => {
+                            self.config.comfy_path = raw;
+                            self.comfy_ver = None;
+                            if let Err(e) = self.config.save() {
+                                self.set_msg(crate::tf!("保存配置失败：{}", e), true);
+                            } else {
+                                self.sync_path_env_files();
+                                self.set_msg(i18n::t("路径已保存"), false);
+                                match script::ensure_comfy_script(&self.config.comfy_path, &self.scripts) {
+                                    Ok(Some(p)) => {
+                                        let name = p
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("")
+                                            .to_string();
+                                        self.set_msg(crate::tf!("路径已保存，并自动生成启动项：{}", name), false);
+                                        self.refresh();
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        self.set_msg(crate::tf!("自动生成 ComfyUI 启动项失败：{}", e), true);
+                                    }
+                                }
+                            }
+                        }
+                        3 => {
+                            self.config.output_path = raw.clone();
+                            self.output_path_buf = raw.clone();
+                            self.output_path_synced = raw;
+                            match self.config.save() {
+                                Ok(_) => {
+                                    let now = script::resolve_output_dir(
+                                        &self.config.comfy_path,
+                                        &self.config.output_path,
+                                    );
+                                    self.set_msg(crate::tf!("出图目录已保存：{}", now), false);
+                                }
+                                Err(e) => {
+                                    self.set_msg(crate::tf!("保存失败：{}", e), true);
+                                }
+                            }
+                        }
+                        _ => {
+                            self.config.strata_path = raw;
+                            if let Ok(mut g) = self.strata_slot.lock() {
+                                *g = None;
+                            }
+                            if let Ok(mut g) = self.strata_engines.lock() {
+                                *g = None;
+                            }
+                            if let Ok(mut g) = self.strata_archs_cache.lock() {
+                                *g = None;
+                            }
+                            system::set_strata_hint(&self.config.strata_path);
+                            crate::ui::settings::invalidate_strata_engine_exe_cache();
+                            match self.config.save() {
+                                Ok(_) => {
+                                    self.sync_path_env_files();
+                                    self.set_msg(i18n::t("Strata 路径已保存"), false);
+                                }
+                                Err(e) => {
+                                    self.set_msg(crate::tf!("保存配置失败：{}", e), true);
+                                }
+                            }
+                        }
+                    }
+                }
+                BgUiResult::PickedDir { dir: None, .. } => {}
+                BgUiResult::AppUpdate { info, manual } => {
+                    match info {
+                        Some(u) if system::is_newer_version(&u.latest, env!("CARGO_PKG_VERSION")) => {
+                            self.app_update_checked = true;
+                            let ver = u.latest.clone();
+                            let u_clone = u.clone();
+                            self.app_update = Some(u);
+                            if manual {
+                                self.set_msg(crate::tf!("发现新版本 v{}", ver), false);
+                            }
+                            if self.config.auto_update {
+                                let _ = self.spawn_update_download(ctx, &u_clone);
+                            }
+                        }
+                        Some(_) => {
+                            self.app_update_checked = true;
+                            self.app_update = None;
+                            if manual {
+                                self.set_msg(i18n::t("当前已是最新版本"), false);
+                            }
+                        }
+                        None => {
+                            if manual {
+                                self.set_msg(i18n::t("检查更新失败，请稍后重试或配置代理"), true);
+                            }
+                        }
+                    }
+                }
+                BgUiResult::UpdateDownload { version, temp, error } => {
+                    self.update_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                    match (temp, error) {
+                        (Some(tmp), None) => {
+                            self.update_ready = Some((tmp, version));
+                            self.update_error = None;
+                        }
+                        (_, Some(e)) => {
+                            self.update_ready = None;
+                            self.update_error = Some(e);
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+
+        // 轮询后台启停/切换/一键停止结果（不阻塞 UI 线程）
+        if let Some(res) = self.switch_result.lock().ok().and_then(|mut g| g.take()) {
+            let (msg, failed) = match res {
+                BgActionResult::StartScript { tkey, stopped, msg, failed } => {
+                    for k in &stopped {
+                        self.launching.remove(k);
+                        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
+                            self.last_launch = None;
+                        }
+                    }
+                    if failed {
+                        self.launching.remove(&tkey);
+                        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &tkey) {
+                            self.last_launch = None;
+                        }
+                        script::clear_port_override(&tkey);
+                        script::clear_launch_mark(&tkey);
+                    } else {
+                        self.launching.insert(tkey.clone());
+                        self.last_launch = Some((tkey, std::time::Instant::now()));
+                    }
+                    (msg, failed)
+                }
+                BgActionResult::Stop {
+                    keys,
+                    msg,
+                    reset_tab,
+                } => {
+                    if keys.is_empty() {
+                        self.launching.clear();
+                        self.last_launch = None;
+                        self.was_running.clear();
+                    } else {
+                        for k in &keys {
+                            self.launching.remove(k);
+                            self.was_running.remove(k);
+                            if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
+                                self.last_launch = None;
+                            }
+                        }
+                    }
+                    if reset_tab {
+                        self.tab = Tab::Detail;
+                    }
+                    (msg, false)
+                }
+                BgActionResult::Message { stopped, msg, failed } => {
+                    for k in &stopped {
+                        self.launching.remove(k);
+                        self.was_running.remove(k);
+                        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
+                            self.last_launch = None;
+                        }
+                    }
+                    (msg, failed)
+                }
+            };
+            script::append_ops_log(&msg);
+            self.launch_log.push(msg.clone());
+            if self.launch_log.len() > 200 {
+                self.launch_log.drain(..50);
+            }
+            self.set_msg(msg, failed);
+            self.spawn_proc_probe(ctx);
+            self.refresh();
+        }
+
+        // 轮询引擎下载进度：仅在后台下载任务运行时每 0.5 秒读一次 engine-job.json
+        if self.engine_job.running && self.engine_poll_at.elapsed().as_millis() >= 500 {
+            self.engine_poll_at = std::time::Instant::now();
+            let job = engine::read_job_checked(&self.engine_job);
+            if job.running {
+                ctx.request_repaint_after(std::time::Duration::from_millis(400));
+            }
+            if job.done && job.ok && !self.engine_applied && !job.new_path.is_empty() {
+                self.engine_applied = true;
+                if job.kind == "llama" {
+                    self.config.llama_path = job.new_path.clone();
+                    self.set_msg(crate::tf!("llama.cpp 已更新到 {}", job.version), false);
+                } else if job.kind == "strata" {
+                    self.config.strata_path = job.new_path.clone();
+                    if let Ok(mut g) = self.strata_slot.lock() {
+                        *g = None;
+                    }
+                    if let Ok(mut g) = self.strata_engines.lock() {
+                        *g = None;
+                    }
+                    if let Ok(mut g) = self.strata_archs_cache.lock() {
+                        *g = None;
+                    }
+                    system::set_strata_hint(&self.config.strata_path);
+                    crate::ui::settings::invalidate_strata_engine_exe_cache();
+                    self.set_msg(crate::tf!("Strata 已就绪：{}", job.version), false);
+                }
+                let _ = self.save_config();
+                self.sync_path_env_files();
+                self.refresh();
+            }
+            if job.done && !job.ok {
+                self.engine_applied = false;
+            }
+            self.engine_job = job;
+        }
+    }
+}

@@ -235,19 +235,35 @@ pub(crate) struct ModelTags {
 }
 
 impl ModelTags {
-    /// 生成用于左侧边栏的紧凑微标文案与配色（如 `VL` / `Code` / `R1` / `SQ-20` / `Q4_K_M`）。
+    /// 生成用于左侧边栏的紧凑微标文案与配色：优先显示量化规格（如 `UD-Q4_K_XL` / `Q4_K_XL` / `IQ3_XXS` / `SQ-20`），
+    /// 通过徽标颜色保留能力分类信号（视觉绿 / 代码蓝 / 推理紫）；仅在无量化信息时回退显示 `VL` / `Code` / `R1`。
+    #[cfg(test)]
     pub(crate) fn sidebar_badge(&self) -> (String, egui::Color32) {
-        let cat = self.category.short_code();
-        if !cat.is_empty() {
-            return (cat.to_string(), self.category.color());
-        }
-        if !self.quant.is_empty() {
-            let color = if self.engine == "Strata" {
+        self.sidebar_badge_with_fallback(None)
+    }
+
+    pub(crate) fn sidebar_badge_with_fallback(
+        &self,
+        fallback_quant: Option<&str>,
+    ) -> (String, egui::Color32) {
+        let eff_quant = if !self.quant.is_empty() {
+            self.quant.as_str()
+        } else {
+            fallback_quant.unwrap_or("").trim()
+        };
+        if !eff_quant.is_empty() {
+            let color = if self.category != ModelCategory::Chat {
+                self.category.color()
+            } else if self.engine == "Strata" {
                 egui::Color32::from_rgb(190, 145, 255)
             } else {
                 egui::Color32::from_rgb(148, 155, 168)
             };
-            return (self.quant.clone(), color);
+            return (eff_quant.to_string(), color);
+        }
+        let cat = self.category.short_code();
+        if !cat.is_empty() {
+            return (cat.to_string(), self.category.color());
         }
         if !self.size_tag.is_empty() {
             return (self.size_tag.clone(), egui::Color32::from_rgb(148, 155, 168));
@@ -264,16 +280,18 @@ fn extract_quant_tag(text: &str) -> String {
     let up = text.to_ascii_uppercase();
     for pat in [
         "UD-Q8_K_XL", "UD-Q6_K_XL", "UD-Q5_K_XL", "UD-Q4_K_XL", "UD-Q3_K_XL", "UD-Q2_K_XL",
-        "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ2_XXS", "UD-IQ1_S", "UD-IQ1_M",
+        "UD-Q8_0", "UD-Q6_K", "UD-Q5_K_M", "UD-Q4_K_M", "UD-Q3_K_M", "UD-Q2_K",
+        "UD-IQ4_XS", "UD-IQ4_NL", "UD-IQ3_XXS", "UD-IQ3_XS", "UD-IQ3_S", "UD-IQ3_M",
+        "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-IQ1_S", "UD-IQ1_M",
         "Q8_K_XL", "Q6_K_XL", "Q5_K_XL", "Q4_K_XL", "Q3_K_XL", "Q2_K_XL",
         "SQ-128", "SQ-96", "SQ-64", "SQ-20", "SQ-15", "SQ-10",
         "SQ128", "SQ96", "SQ64", "SQ20", "SQ15", "SQ10",
-        "IQ4_XS", "IQ4_NL", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M",
+        "IQ4_XS", "IQ4_NL", "IQ4_S", "IQ3_XXS", "IQ3_XS", "IQ3_S", "IQ3_M",
         "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ1_S", "IQ1_M",
-        "Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q5_K_L", "Q5_0", "Q5_1",
-        "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q4_0", "Q4_1",
-        "Q3_K_M", "Q3_K_S", "Q3_K_L", "Q2_K",
-        "TQ2_0", "TQ1_0", "MXFP4_MOE", "MXFP4", "BF16", "F16", "FP16", "FP8", "INT8", "INT4",
+        "Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q5_K_L", "Q5_K", "Q5_0", "Q5_1",
+        "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q4_K", "Q4_0", "Q4_1",
+        "Q3_K_M", "Q3_K_S", "Q3_K_L", "Q3_K", "Q2_K_S", "Q2_K_L", "Q2_K",
+        "TQ2_0", "TQ1_0", "MXFP4_MOE", "MXFP4", "BF16", "F32", "FP32", "F16", "FP16", "FP8", "INT8", "INT4",
     ] {
         if up.contains(pat) {
             return pat.to_string();
@@ -1667,7 +1685,37 @@ impl App {
                     entries.push(("N-gram", m.params.ngram.trim().to_string(), m.name.clone()));
                 }
             }
+            let strata_cfgs: Vec<(String, std::path::PathBuf)> = self
+                .scripts
+                .iter()
+                .filter(|s| s.kind == ScriptKind::Strata)
+                .filter_map(|s| {
+                    s.strata_config
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| (s.name.clone(), std::path::PathBuf::from(p)))
+                })
+                .collect();
             if self.spawn_bg_ui(ui.ctx(), move || {
+                for (sname, cfg_path) in strata_cfgs {
+                    for (lbl, cpath, ok) in script::load_strata_config_companions(&cfg_path) {
+                        if !ok {
+                            continue;
+                        }
+                        let kind: Option<&'static str> = match lbl.as_str() {
+                            "视觉" => Some("视觉"),
+                            "PLE" => Some("PLE"),
+                            "MTP" => Some("MTP"),
+                            "DFlash2" => Some("DFlash2"),
+                            "N-gram" => Some("N-gram"),
+                            _ => None,
+                        };
+                        if let Some(k) = kind {
+                            entries.push((k, cpath, format!("Strata: {}", sname)));
+                        }
+                    }
+                }
                 BgUiResult::DuplicateCompanions(detect_duplicate_companions(entries))
             }) {
                 self.set_msg(i18n::t("正在后台检测重复伴随文件…"), false);
@@ -1693,28 +1741,9 @@ impl App {
             }
             if self.spawn_bg_ui(ui.ctx(), move || {
                 let found = crate::model_hub::scan_part_files(&scan_dirs);
-                if found.is_empty() {
-                    BgUiResult::Toast {
-                        msg: i18n::t("未发现残留 .part / .download 临时文件").to_string(),
-                        err: false,
-                    }
-                } else {
-                    let paths: Vec<std::path::PathBuf> = found.into_iter().map(|(p, _)| p).collect();
-                    let (cnt, freed) = crate::model_hub::remove_part_files(&paths);
-                    if cnt > 0 {
-                        BgUiResult::Toast {
-                            msg: crate::tf!("已清理 {} 个临时残留文件，释放 {}", cnt.to_string(), fmt_bytes(freed)),
-                            err: false,
-                        }
-                    } else {
-                        BgUiResult::Toast {
-                            msg: i18n::t("临时残留文件清理失败，请检查文件占用或权限").to_string(),
-                            err: true,
-                        }
-                    }
-                }
+                BgUiResult::ScannedLeftoverFiles(found)
             }) {
-                self.set_msg(i18n::t("正在后台扫描并清理残留临时文件…"), false);
+                self.set_msg(i18n::t("正在后台扫描残留临时文件…"), false);
             }
         }
         ui.add_space(6.0);
@@ -1799,6 +1828,119 @@ impl App {
                 }
             });
         }
+        if !self.leftover_files.is_empty() {
+            let mut reveal_lo: Option<std::path::PathBuf> = None;
+            let mut do_confirm_clean = false;
+            let mut do_close_lo = false;
+            let mut do_sel_all_lo = false;
+            let mut do_sel_none_lo = false;
+            let bg_busy_lo = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+            let lo_total: u64 = self.leftover_files.iter().map(|(_, s, _)| *s).sum();
+            let lo_sel_cnt = self.leftover_files.iter().filter(|(_, _, c)| *c).count();
+            let lo_sel_bytes: u64 = self
+                .leftover_files
+                .iter()
+                .filter(|(_, _, c)| *c)
+                .map(|(_, s, _)| *s)
+                .sum();
+            egui::CollapsingHeader::new(
+                egui::RichText::new(crate::tf!(
+                    "⚠ 残留临时文件 ({} 个 · 共 {})",
+                    self.leftover_files.len(),
+                    fmt_bytes(lo_total)
+                ))
+                .color(theme::WARN),
+            )
+            .id_salt("library_leftover_files")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button(i18n::t("全选")).clicked() {
+                        do_sel_all_lo = true;
+                    }
+                    if ui.small_button(i18n::t("取消全选")).clicked() {
+                        do_sel_none_lo = true;
+                    }
+                    let clean_lbl = if lo_sel_bytes > 0 {
+                        crate::tf!("确认清理选中 ({} · {})", lo_sel_cnt, fmt_bytes(lo_sel_bytes))
+                    } else {
+                        crate::tf!("确认清理选中 ({})", lo_sel_cnt)
+                    };
+                    if ui
+                        .add_enabled(
+                            !bg_busy_lo && lo_sel_cnt > 0,
+                            egui::Button::new(egui::RichText::new(clean_lbl).color(theme::ERR)).small(),
+                        )
+                        .on_hover_text(i18n::t("永久删除已勾选的 .part / .download 临时文件，请确认没有其它窗口正在下载"))
+                        .clicked()
+                    {
+                        do_confirm_clean = true;
+                    }
+                    if ui.small_button(i18n::t("关闭")).clicked() {
+                        do_close_lo = true;
+                    }
+                });
+                for (path, sz, checked) in self.leftover_files.iter_mut() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(checked, "");
+                        if *sz > 0 {
+                            theme::chip(ui, &fmt_bytes(*sz), th.text_weak);
+                        }
+                        ui.label(egui::RichText::new(path.display().to_string()).monospace().size(11.0));
+                        if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                            reveal_lo = Some(path.clone());
+                        }
+                    });
+                }
+            });
+            if do_sel_all_lo {
+                for (_, _, c) in self.leftover_files.iter_mut() {
+                    *c = true;
+                }
+            }
+            if do_sel_none_lo {
+                for (_, _, c) in self.leftover_files.iter_mut() {
+                    *c = false;
+                }
+            }
+            if let Some(p) = reveal_lo {
+                match script::reveal_file(&p) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
+                }
+            }
+            if do_close_lo {
+                self.leftover_files.clear();
+            } else if do_confirm_clean {
+                let targets: Vec<(std::path::PathBuf, u64)> = self
+                    .leftover_files
+                    .iter()
+                    .filter(|(_, _, c)| *c)
+                    .map(|(p, s, _)| (p.clone(), *s))
+                    .collect();
+                if self.spawn_bg_ui(ui.ctx(), move || {
+                    let mut removed = Vec::new();
+                    let mut freed = 0u64;
+                    let mut failed = 0usize;
+                    for (p, _) in targets {
+                        let (cnt, bytes) = crate::model_hub::remove_part_files(std::slice::from_ref(&p));
+                        if cnt > 0 {
+                            removed.push(p);
+                            freed = freed.saturating_add(bytes);
+                        } else {
+                            failed += 1;
+                        }
+                    }
+                    BgUiResult::CleanedLeftoverFiles {
+                        removed,
+                        freed,
+                        failed,
+                    }
+                }) {
+                    self.set_msg(i18n::t("正在后台清理选中的残留临时文件…"), false);
+                }
+            }
+        }
         if !self.dup_companions.is_empty() {
             let mut reveal_dup: Option<std::path::PathBuf> = None;
             let mut unify_idx: Option<usize> = None;
@@ -1841,7 +1983,7 @@ impl App {
                             );
                             if ui
                                 .small_button(i18n::t("统一指向首个"))
-                                .on_hover_text(i18n::t("将组内所有模型引用统一改为首个保留路径（不会删除磁盘文件）"))
+                                .on_hover_text(i18n::t("将组内所有模型与 Strata JSON 引用统一改为首个保留路径（不会删除磁盘文件）"))
                                 .clicked()
                             {
                                 unify_idx = Some(gi);
@@ -1895,22 +2037,65 @@ impl App {
                                 updated_models += 1;
                             }
                         }
+                        let mut updated_cfgs = 0usize;
+                        for s in &self.scripts {
+                            if s.kind != ScriptKind::Strata {
+                                continue;
+                            }
+                            let Some(cp) = s.strata_config.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+                                continue;
+                            };
+                            let cfg_path = std::path::Path::new(cp);
+                            if matches!(
+                                script::repoint_strata_config_companion(
+                                    cfg_path,
+                                    redundant,
+                                    canonical,
+                                    same_model_path
+                                ),
+                                Ok(true)
+                            ) {
+                                invalidate_strata_cfg_companions_cache(cfg_path);
+                                invalidate_script_health_cache(&s.path);
+                                updated_cfgs += 1;
+                            }
+                        }
+                        if updated_cfgs > 0 {
+                            self.strata_params_num = None;
+                            self.detail_strata_cfg_key = None;
+                        }
                         self.dup_companions.remove(gi);
-                        if updated_models > 0 && self.save_models() {
-                            self.edit_key = None;
+                        let models_saved = updated_models == 0 || self.save_models();
+                        if (updated_models > 0 || updated_cfgs > 0) && models_saved {
+                            if updated_models > 0 {
+                                self.edit_key = None;
+                            }
                             let cname = std::path::Path::new(canonical)
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or(canonical);
-                            self.set_msg(
+                            let msg = if updated_models > 0 && updated_cfgs > 0 {
+                                crate::tf!(
+                                    "已将 {} 个模型与 {} 份 Strata 配置的伴随引用统一指向 {}（未删除原文件，可手动清理多余副本）",
+                                    updated_models,
+                                    updated_cfgs,
+                                    cname
+                                )
+                            } else if updated_cfgs > 0 {
+                                crate::tf!(
+                                    "已将 {} 份 Strata 配置的伴随引用统一指向 {}（未删除原文件，可手动清理多余副本）",
+                                    updated_cfgs,
+                                    cname
+                                )
+                            } else {
                                 crate::tf!(
                                     "已将 {} 个模型的伴随引用统一指向 {}（未删除原文件，可手动清理多余副本）",
                                     updated_models,
                                     cname
-                                ),
-                                false,
-                            );
-                        } else if updated_models == 0 {
+                                )
+                            };
+                            self.set_msg(msg, false);
+                        } else if updated_models == 0 && updated_cfgs == 0 {
                             self.set_msg(i18n::t("没有需要更新的模型引用"), false);
                         }
                     }
@@ -3455,7 +3640,20 @@ mod library_tests {
         assert_eq!(t.category, ModelCategory::Vision);
         assert_eq!(t.family, "Inkling");
         assert_eq!(t.quant, "SQ-20");
-        assert_eq!(t.sidebar_badge().0, "VL");
+        assert_eq!(t.sidebar_badge().0, "SQ-20");
+        assert_eq!(t.sidebar_badge().1, ModelCategory::Vision.color());
+
+        // 关联了 mmproj 的 Q4_K_XL 模型：侧边栏必须优先显示量化参数而非被 VL 覆盖
+        let m_q4xl = LlamaModel {
+            name: "Qwen4-35B-A3B-UD-Q4_K_XL".into(),
+            path: "/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf".into(),
+            mmproj: "/models/mmproj-Qwen4-35B-A3B-BF16.gguf".into(),
+            ..Default::default()
+        };
+        let t_q4xl = classify_model(&m_q4xl);
+        assert_eq!(t_q4xl.category, ModelCategory::Vision);
+        assert_eq!(t_q4xl.quant, "UD-Q4_K_XL");
+        assert_eq!(t_q4xl.sidebar_badge().0, "UD-Q4_K_XL");
 
         m = LlamaModel {
             name: "Qwen2.5-Coder-32B-Instruct-Q4_K_M".into(),
@@ -3469,7 +3667,8 @@ mod library_tests {
         assert_eq!(t2.family, "Qwen");
         assert_eq!(t2.size_tag, "32B");
         assert_eq!(t2.quant, "Q4_K_M");
-        assert_eq!(t2.sidebar_badge().0, "Code");
+        assert_eq!(t2.sidebar_badge().0, "Q4_K_M");
+        assert_eq!(t2.sidebar_badge().1, ModelCategory::Code.color());
 
         m = LlamaModel {
             name: "DeepSeek-R1-Distill-Qwen-14B-IQ3_XXS".into(),
@@ -3480,7 +3679,8 @@ mod library_tests {
         assert_eq!(t3.category, ModelCategory::Reasoning);
         assert_eq!(t3.size_tag, "14B");
         assert_eq!(t3.quant, "IQ3_XXS");
-        assert_eq!(t3.sidebar_badge().0, "R1");
+        assert_eq!(t3.sidebar_badge().0, "IQ3_XXS");
+        assert_eq!(t3.sidebar_badge().1, ModelCategory::Reasoning.color());
 
         m = LlamaModel {
             name: "Qwen3-8B-Q4_K_M".into(),
@@ -3490,6 +3690,17 @@ mod library_tests {
         let t4 = classify_model(&m);
         assert_eq!(t4.category, ModelCategory::Chat);
         assert_eq!(t4.sidebar_badge().0, "Q4_K_M");
+
+        // 文件名不含量化标签时：视觉模型回退显示 VL，或通过 GGUF 回退显示量化
+        let m_no_quant = LlamaModel {
+            name: "LLaVA-1.6".into(),
+            path: "/models/llava.gguf".into(),
+            mmproj: "/models/mmproj.gguf".into(),
+            ..Default::default()
+        };
+        let t5 = classify_model(&m_no_quant);
+        assert_eq!(t5.sidebar_badge().0, "VL");
+        assert_eq!(t5.sidebar_badge_with_fallback(Some("Q4_K_XL")).0, "Q4_K_XL");
     }
 
     #[test]

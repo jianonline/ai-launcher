@@ -2088,6 +2088,46 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
     crate::config::atomic_write(path, format!("{}\n", out).as_bytes())
 }
 
+/// 将 Strata 运行配置 JSON 中匹配 `old_paths` 的伴随组件路径（视觉 / PLE / MTP / N-gram / DFlash2）统一改指 `new_path`。
+/// 返回 `Ok(true)` 表示至少更新了一处路径并成功写盘。
+pub fn repoint_strata_config_companion<F>(
+    path: &Path,
+    old_paths: &[String],
+    new_path: &str,
+    same_path: F,
+) -> std::io::Result<bool>
+where
+    F: Fn(&str, &str) -> bool,
+{
+    let mut changed = false;
+    if let Some(mut vcfg) = load_strata_vision_from_config(path) {
+        if !vcfg.mmproj.trim().is_empty() && old_paths.iter().any(|op| same_path(&vcfg.mmproj, op)) {
+            vcfg.mmproj = new_path.to_string();
+            save_strata_vision_to_config(path, &vcfg)?;
+            changed = true;
+        }
+    }
+    if let Some(mut extra) = load_strata_extra_from_config(path) {
+        let mut extra_changed = false;
+        for field in [
+            &mut extra.ple_gguf,
+            &mut extra.qwen4_mtp,
+            &mut extra.ngram,
+            &mut extra.dflash,
+        ] {
+            if !field.trim().is_empty() && old_paths.iter().any(|op| same_path(field, op)) {
+                *field = new_path.to_string();
+                extra_changed = true;
+            }
+        }
+        if extra_changed {
+            save_strata_extra_to_config(path, &extra)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// 替换脚本中 `--config <旧.json>` 的路径为新 JSON 路径（用于原配置移动/删除后重新指定）。
 pub fn update_strata_run_config_path(content: &str, new_json: &str) -> String {
     let clean = new_json.trim();
@@ -3425,5 +3465,405 @@ pub(super) fn parse_bench_tg(md: &str) -> f64 {
         }
     }
     0.0
+}
+
+// ============ 场景预设与脚本/模型库参数互转（从 UI 层下沉） ============
+
+/// Strata 常用场景一键预设（模型库调参页与脚本调参页共享同一份定义）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrataScenePreset {
+    /// 256k 上下文 + q4_0 KV + KV 自动卸载 + 单并发
+    LongCtx,
+    /// 128k 上下文 + int8 KV + 自动预测草稿 + --turbo + 单并发
+    CodeSpeed,
+    /// 64k 上下文 + int8 KV + 阿里官方新版 MTP 草稿 + 单并发
+    Qwen4Mtp,
+    /// Strata 0.2.29+ DFlash2 投机采样器：64k + int8 KV + dflash2 + 单并发
+    Qwen4DFlash2,
+    /// 64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载
+    MultiSlot,
+}
+
+impl StrataScenePreset {
+    pub fn apply_to_model_params(self, p: &mut crate::model_store::ModelParams) {
+        match self {
+            Self::LongCtx => {
+                p.ctx = "256k".to_string();
+                p.kv = "q4_0".to_string();
+                p.kv_offload = "auto".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::CodeSpeed => {
+                p.ctx = "128k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "auto".to_string();
+                p.turbo = "turbo".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4Mtp => {
+                p.ctx = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "mtp".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4DFlash2 => {
+                p.ctx = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "dflash2".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::MultiSlot => {
+                p.ctx = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.parallel = "4".to_string();
+                p.kv_offload = "auto".to_string();
+            }
+        }
+    }
+
+    pub fn apply_to_strata_params(self, p: &mut StrataTuneParams) {
+        match self {
+            Self::LongCtx => {
+                p.context = "256k".to_string();
+                p.kv = "q4_0".to_string();
+                p.kv_offload = "auto".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::CodeSpeed => {
+                p.context = "128k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "auto".to_string();
+                p.turbo = "turbo".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4Mtp => {
+                p.context = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "mtp".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4DFlash2 => {
+                p.context = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "dflash2".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::MultiSlot => {
+                p.context = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.parallel = "4".to_string();
+                p.kv_offload = "auto".to_string();
+            }
+        }
+    }
+}
+
+/// llama.cpp 常用场景一键预设（模型库调参页与脚本调参页共享同一份定义）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LlamaScenePreset {
+    /// q4_0 KV + FlashAttn + 显存自适应 + 上下文滚动 + 单并发
+    LongCtx,
+    /// q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256 + 单并发
+    CodeThink,
+    /// 64k 上下文（若未填）+ q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发
+    Qwen4Rec,
+    /// q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存
+    MultiSlot,
+}
+
+impl LlamaScenePreset {
+    pub fn apply_to_model_params(self, p: &mut crate::model_store::ModelParams) {
+        match self {
+            Self::LongCtx => {
+                p.kv = "q4_0".to_string();
+                p.fa = "on".to_string();
+                p.fit = "on".to_string();
+                p.context_shift = "on".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::CodeThink => {
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.reasoning = "on".to_string();
+                p.reasoning_format = "deepseek".to_string();
+                p.jinja = true;
+                p.cache_reuse = "256".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4Rec => {
+                if p.ctx.trim().is_empty() {
+                    p.ctx = "65536".to_string();
+                }
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.reasoning = "on".to_string();
+                p.reasoning_format = "deepseek".to_string();
+                p.jinja = true;
+                p.cache_reuse = "256".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::MultiSlot => {
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.kv_unified = "on".to_string();
+                p.parallel = "4".to_string();
+                p.cache_ram = "8192".to_string();
+            }
+        }
+    }
+
+    pub fn apply_to_tune_params(self, p: &mut TuneParams) {
+        match self {
+            Self::LongCtx => {
+                p.kv = "q4_0".to_string();
+                p.fa = "on".to_string();
+                p.fit = "on".to_string();
+                p.context_shift = "on".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::CodeThink => {
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.think = "on".to_string();
+                p.reasoning_format = "deepseek".to_string();
+                p.jinja = true;
+                p.cache_reuse = "256".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4Rec => {
+                if p.ctx.trim().is_empty() {
+                    p.ctx = "65536".to_string();
+                }
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.think = "on".to_string();
+                p.reasoning_format = "deepseek".to_string();
+                p.jinja = true;
+                p.cache_reuse = "256".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::MultiSlot => {
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.kv_unified = "on".to_string();
+                p.parallel = "4".to_string();
+                p.cache_ram = "8192".to_string();
+            }
+        }
+    }
+}
+
+/// 将模型库自定义 llama 预设套用到脚本调参表单（仅覆盖非空文本项与布尔开关，保留脚本原有视觉/分片路径）。
+pub fn apply_model_preset_to_tune(params: &mut TuneParams, p: &crate::model_store::ModelParams) {
+    if !p.ctx.trim().is_empty() {
+        params.ctx = ctx_label_tokens(&p.ctx).unwrap_or_else(|| p.ctx.trim().to_string());
+    }
+    for (dst, src) in [
+        (&mut params.kv, &p.kv),
+        (&mut params.fa, &p.fa),
+        (&mut params.ngl, &p.ngl),
+        (&mut params.threads, &p.threads),
+        (&mut params.batch, &p.batch),
+        (&mut params.ubatch, &p.ubatch),
+        (&mut params.parallel, &p.parallel),
+        (&mut params.n_cpu_moe, &p.n_cpu_moe),
+        (&mut params.fit, &p.fit),
+        (&mut params.fit_target, &p.fit_target),
+        (&mut params.fit_ctx, &p.fit_ctx),
+        (&mut params.cache_ram, &p.cache_ram),
+        (&mut params.cache_reuse, &p.cache_reuse),
+        (&mut params.kv_unified, &p.kv_unified),
+        (&mut params.context_shift, &p.context_shift),
+        (&mut params.split_mode, &p.split_mode),
+        (&mut params.main_gpu, &p.main_gpu),
+        (&mut params.api_key, &p.api_key),
+        (&mut params.think, &p.reasoning),
+        (&mut params.reasoning_format, &p.reasoning_format),
+        (&mut params.reasoning_budget, &p.reasoning_budget),
+        (&mut params.reasoning_effort, &p.reasoning_effort),
+        (&mut params.spec_type, &p.spec_type),
+        (&mut params.spec_draft_n_max, &p.spec_draft_n_max),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    params.jinja = p.jinja;
+    params.no_mmap = p.no_mmap;
+    params.mlock = p.mlock;
+    params.no_warmup = p.no_warmup;
+}
+
+/// 将模型库自定义 Strata 预设套用到脚本启动参数表单（仅覆盖非空文本项与布尔开关）。
+pub fn apply_model_preset_to_strata(
+    params: &mut StrataTuneParams,
+    p: &crate::model_store::ModelParams,
+) {
+    for (dst, src) in [
+        (&mut params.context, &p.ctx),
+        (&mut params.parallel, &p.parallel),
+        (&mut params.kv, &p.kv),
+        (&mut params.drafting, &p.drafting),
+        (&mut params.draft, &p.draft),
+        (&mut params.draft_vocab, &p.draft_vocab),
+        (&mut params.mtp, &p.mtp),
+        (&mut params.split_engine, &p.split_engine),
+        (&mut params.gpu, &p.gpu),
+        (&mut params.idle_unload, &p.idle_unload),
+        (&mut params.kv_resident, &p.kv_resident),
+        (&mut params.turbo, &p.turbo),
+        (&mut params.kv_offload, &p.kv_offload),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    params.no_api_key = p.no_api_key;
+    params.lazy_load = p.lazy_load;
+    params.fast_kernels = p.fast_kernels;
+    params.deterministic = p.deterministic;
+    params.kv_prealloc = p.kv_prealloc;
+    params.tune_allow_small = p.tune_allow_small;
+}
+
+/// 将 llama.cpp 脚本调参表单转为可跨模型复用的自定义预设（剥离视觉与伴随分片路径）。
+pub fn tune_params_to_model_params(p: &TuneParams) -> crate::model_store::ModelParams {
+    crate::model_store::ModelParams {
+        ctx: p.ctx.trim().to_string(),
+        kv: p.kv.trim().to_string(),
+        fa: p.fa.trim().to_string(),
+        ngl: p.ngl.trim().to_string(),
+        threads: p.threads.trim().to_string(),
+        batch: p.batch.trim().to_string(),
+        ubatch: p.ubatch.trim().to_string(),
+        parallel: p.parallel.trim().to_string(),
+        n_cpu_moe: p.n_cpu_moe.trim().to_string(),
+        fit: p.fit.trim().to_string(),
+        fit_target: p.fit_target.trim().to_string(),
+        fit_ctx: p.fit_ctx.trim().to_string(),
+        cache_ram: p.cache_ram.trim().to_string(),
+        cache_reuse: p.cache_reuse.trim().to_string(),
+        kv_unified: p.kv_unified.trim().to_string(),
+        context_shift: p.context_shift.trim().to_string(),
+        split_mode: p.split_mode.trim().to_string(),
+        main_gpu: p.main_gpu.trim().to_string(),
+        api_key: p.api_key.trim().to_string(),
+        reasoning: p.think.trim().to_string(),
+        reasoning_format: p.reasoning_format.trim().to_string(),
+        reasoning_budget: p.reasoning_budget.trim().to_string(),
+        reasoning_effort: p.reasoning_effort.trim().to_string(),
+        spec_type: p.spec_type.trim().to_string(),
+        spec_draft_n_max: p.spec_draft_n_max.trim().to_string(),
+        jinja: p.jinja,
+        no_mmap: p.no_mmap,
+        mlock: p.mlock,
+        no_warmup: p.no_warmup,
+        ..Default::default()
+    }
+}
+
+/// 将 Strata 脚本启动参数表单转为可跨模型复用的自定义预设。
+pub fn strata_params_to_model_params(p: &StrataTuneParams) -> crate::model_store::ModelParams {
+    crate::model_store::ModelParams {
+        ctx: p.context.trim().to_string(),
+        parallel: p.parallel.trim().to_string(),
+        kv: p.kv.trim().to_string(),
+        drafting: p.drafting.trim().to_string(),
+        draft: p.draft.trim().to_string(),
+        draft_vocab: p.draft_vocab.trim().to_string(),
+        mtp: p.mtp.trim().to_string(),
+        split_engine: p.split_engine.trim().to_string(),
+        gpu: p.gpu.trim().to_string(),
+        idle_unload: p.idle_unload.trim().to_string(),
+        kv_resident: p.kv_resident.trim().to_string(),
+        no_api_key: p.no_api_key,
+        lazy_load: p.lazy_load,
+        turbo: p.turbo.trim().to_string(),
+        fast_kernels: p.fast_kernels,
+        deterministic: p.deterministic,
+        kv_prealloc: p.kv_prealloc,
+        kv_offload: p.kv_offload.trim().to_string(),
+        tune_allow_small: p.tune_allow_small,
+        ..Default::default()
+    }
+}
+
+/// 将 llama.cpp 脚本调参表单回写到模型库中的同名/同路径模型条目。
+pub fn sync_tune_params_to_model(entry: &mut crate::model_store::LlamaModel, tp: &TuneParams) {
+    for (dst, src) in [
+        (&mut entry.params.ctx, &tp.ctx),
+        (&mut entry.params.kv, &tp.kv),
+        (&mut entry.params.fa, &tp.fa),
+        (&mut entry.params.ngl, &tp.ngl),
+        (&mut entry.params.threads, &tp.threads),
+        (&mut entry.params.batch, &tp.batch),
+        (&mut entry.params.ubatch, &tp.ubatch),
+        (&mut entry.params.parallel, &tp.parallel),
+        (&mut entry.params.n_cpu_moe, &tp.n_cpu_moe),
+        (&mut entry.params.fit, &tp.fit),
+        (&mut entry.params.fit_target, &tp.fit_target),
+        (&mut entry.params.fit_ctx, &tp.fit_ctx),
+        (&mut entry.params.cache_ram, &tp.cache_ram),
+        (&mut entry.params.cache_reuse, &tp.cache_reuse),
+        (&mut entry.params.kv_unified, &tp.kv_unified),
+        (&mut entry.params.context_shift, &tp.context_shift),
+        (&mut entry.params.split_mode, &tp.split_mode),
+        (&mut entry.params.main_gpu, &tp.main_gpu),
+        (&mut entry.params.api_key, &tp.api_key),
+        (&mut entry.params.reasoning, &tp.think),
+        (&mut entry.params.reasoning_format, &tp.reasoning_format),
+        (&mut entry.params.reasoning_budget, &tp.reasoning_budget),
+        (&mut entry.params.reasoning_effort, &tp.reasoning_effort),
+        (&mut entry.params.spec_type, &tp.spec_type),
+        (&mut entry.params.spec_draft_n_max, &tp.spec_draft_n_max),
+        (&mut entry.params.shard, &tp.shard),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    entry.params.jinja = tp.jinja;
+    entry.params.no_mmap = tp.no_mmap;
+    entry.params.mlock = tp.mlock;
+    entry.params.no_warmup = tp.no_warmup;
+    if tp.vision != "off" && !tp.mmproj.trim().is_empty() {
+        entry.mmproj = tp.mmproj.trim().to_string();
+    }
+}
+
+/// 将 Strata 脚本启动参数表单回写到模型库中的匹配模型条目。
+pub fn sync_strata_params_to_model(
+    entry: &mut crate::model_store::LlamaModel,
+    sp: &StrataTuneParams,
+) {
+    for (dst, src) in [
+        (&mut entry.params.ctx, &sp.context),
+        (&mut entry.params.parallel, &sp.parallel),
+        (&mut entry.params.kv, &sp.kv),
+        (&mut entry.params.drafting, &sp.drafting),
+        (&mut entry.params.draft, &sp.draft),
+        (&mut entry.params.draft_vocab, &sp.draft_vocab),
+        (&mut entry.params.mtp, &sp.mtp),
+        (&mut entry.params.split_engine, &sp.split_engine),
+        (&mut entry.params.gpu, &sp.gpu),
+        (&mut entry.params.idle_unload, &sp.idle_unload),
+        (&mut entry.params.kv_resident, &sp.kv_resident),
+        (&mut entry.params.turbo, &sp.turbo),
+        (&mut entry.params.kv_offload, &sp.kv_offload),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    entry.params.no_api_key = sp.no_api_key;
+    entry.params.lazy_load = sp.lazy_load;
+    entry.params.fast_kernels = sp.fast_kernels;
+    entry.params.deterministic = sp.deterministic;
+    entry.params.kv_prealloc = sp.kv_prealloc;
+    entry.params.tune_allow_small = sp.tune_allow_small;
 }
 

@@ -1,0 +1,637 @@
+//! 模型库详情表单：基础属性编辑、伴随文件与视觉路径、端口/备注/标签与快捷对话抽屉。
+
+use crate::*;
+
+pub(super) struct ModelFormCtx<'a> {
+    pub(super) m: &'a LlamaModel,
+    pub(super) mport: &'a str,
+    pub(super) is_strata: bool,
+    pub(super) mrunning: bool,
+    pub(super) model_file_exists: bool,
+}
+
+impl App {
+    pub(super) fn draw_model_detail_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        fctx: ModelFormCtx<'_>,
+    ) {
+        let ModelFormCtx {
+            m,
+            mport,
+            is_strata,
+            mrunning,
+            model_file_exists,
+        } = fctx;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // key 里带上生效参数与基础字段：调优/保存后变了就重新预填，
+            // 用户手动改输入框不会动 m，所以不会被打断。
+            let key = format!("m:{}", m.name);
+            if self.edit_key.as_deref() != Some(key.as_str()) {
+                self.edit_key = Some(key);
+                self.edit_path = m.path.clone();
+                self.edit_mmproj = m.mmproj.clone();
+                // 端口输入框预填模型自身配置的端口，避免把临时局域网共享端口写死进配置
+                self.edit_port = if m.port.is_empty() {
+                    script::model_default_port(m).to_string()
+                } else {
+                    m.port.clone()
+                };
+                self.edit_note = m.note.clone();
+                self.edit_tags = m.tags.join(", ");
+                self.m_edit = m.params.clone();
+            }
+
+            // 接口地址（点击复制）
+            let api_url = format!("http://127.0.0.1:{}/v1", mport);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("接口地址")).weak());
+                if ui
+                    .selectable_label(
+                        false,
+                        egui::RichText::new(&api_url)
+                            .color(egui::Color32::from_rgb(120, 170, 255)),
+                    )
+                    .on_hover_text(i18n::t("点击复制"))
+                    .clicked()
+                {
+                    ui.output_mut(|o| o.copied_text = api_url.clone());
+                    self.set_msg(crate::tf!("已复制 {}", api_url), false);
+                }
+            });
+            if self.config.lan_share {
+                if let Some(ip) = self.lan_ips.first() {
+                    let lp = self
+                        .lan_port_for(ScriptKind::Llama)
+                        .unwrap_or_else(|| mport.to_string());
+                    let lan_url = format!("http://{}:{}/v1", ip, lp);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("局域网")).weak());
+                        if ui
+                            .selectable_label(
+                                false,
+                                egui::RichText::new(&lan_url)
+                                    .color(egui::Color32::from_rgb(120, 170, 255)),
+                            )
+                            .on_hover_text(i18n::t("点击复制"))
+                            .clicked()
+                        {
+                            ui.output_mut(|o| o.copied_text = lan_url.clone());
+                            self.set_msg(crate::tf!("已复制 {}", lan_url), false);
+                        }
+                    });
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button(i18n::t("改名")).clicked() {
+                    self.editing = Some(SelectedItem::Model(m.name.clone()));
+                    self.editing_buf = m.name.clone();
+                    self.edit_focus = true;
+                    self.filter = Filter::All;
+                }
+                if ui.button(i18n::t("复制启动命令")).clicked() {
+                    let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                    let strata_bin = self
+                        .strata_slot
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+                        .unwrap_or_default();
+                    let lan_port = self.lan_port_for(ScriptKind::Llama);
+                    let cmd = script::format_model_launch_command(
+                        &llama_dir,
+                        &strata_bin,
+                        m,
+                        lan_port.as_deref(),
+                    );
+                    ui.output_mut(|o| o.copied_text = cmd);
+                    self.set_msg(i18n::t("已复制完整启动命令"), false);
+                }
+                if ui
+                    .button(i18n::t("导出为脚本"))
+                    .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
+                    .clicked()
+                {
+                    self.export_model_script_action(m);
+                }
+            });
+
+            ui.separator();
+
+            // 引擎选择：自动按 gguf 架构判断，也可以手动钉死
+            let mut engine_pick: Option<String> = None;
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("引擎")).weak());
+                let cur = m.engine.clone();
+                for (val, label) in
+                    [("", i18n::t("自动")), ("llama", "llama.cpp"), ("strata", "Strata")]
+                {
+                    if theme::pill(ui, label, cur == val).clicked() {
+                        engine_pick = Some(val.to_string());
+                    }
+                }
+                let resolved = script::resolve_engine(m);
+                let shown = if resolved == "strata" { "Strata" } else { "llama.cpp" };
+                let why = if m.engine.is_empty() {
+                    if script::is_strata_file(&m.path) {
+                        crate::tf!("实际用 {}（.strata 格式）", shown)
+                    } else if m.arch.is_empty() {
+                        crate::tf!("实际用 {}（架构未知）", shown)
+                    } else {
+                        crate::tf!("实际用 {}（架构 {}）", shown, m.arch)
+                    }
+                } else {
+                    crate::tf!("已手动指定 {}", shown)
+                };
+                ui.label(egui::RichText::new(why).weak().size(11.0));
+            });
+            if let Some(v) = engine_pick {
+                if let Some(entry) =
+                    self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                {
+                    entry.engine = v.clone();
+                }
+                if self.save_models() {
+                    let shown = match v.as_str() {
+                        "llama" => "llama.cpp",
+                        "strata" => "Strata",
+                        _ => i18n::t("自动"),
+                    };
+                    self.set_msg(crate::tf!("{} 的引擎已设为 {}", m.name, shown), false);
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("端口")).weak());
+                ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(i18n::t("模型路径")).weak());
+                let path_w = (ui.available_width() - 160.0).clamp(160.0, 440.0);
+                ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(path_w));
+                let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                    let model_key = format!("m:{}", m.name);
+                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedGgufForEdit {
+                        model_key,
+                        path: pick_gguf_file(),
+                    });
+                }
+                let p_trim = self.edit_path.trim().to_string();
+                if ui
+                    .add_enabled(!p_trim.is_empty(), egui::Button::new(i18n::t("打开所在位置")))
+                    .clicked()
+                {
+                    match script::reveal_file(std::path::Path::new(&p_trim)) {
+                        Ok(msg) => self.set_msg(msg, false),
+                        Err(e) => self.set_msg(e, true),
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("备注")).weak());
+                let note_w = ui.available_width().clamp(200.0, 430.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.edit_note)
+                        .desired_rows(2)
+                        .desired_width(note_w),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(i18n::t("视觉文件 (mmproj)")).weak())
+                    .on_hover_text(i18n::t("可指定任意目录下的 .gguf / .strata 视觉投影文件，同目录视觉文件会自动发现"));
+                let mm_w = ui.available_width().clamp(180.0, 450.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.edit_mmproj)
+                        .desired_width(mm_w)
+                        .hint_text(i18n::t("可选，支持浏览任意目录下的 .gguf / .strata 视觉文件")),
+                );
+                let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                    let model_name = m.name.clone();
+                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
+                        model_name,
+                        path: pick_mmproj_file(),
+                    });
+                }
+                if !self.edit_mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                    self.edit_mmproj.clear();
+                }
+                let sibling_mms = sibling_mmproj_cached(ui.ctx(), &self.edit_path);
+                if !sibling_mms.is_empty() {
+                    let mut pick_sibling_mm: Option<String> = None;
+                    ui.menu_button(i18n::t("快速切换视觉"), |ui| {
+                        for smp in &sibling_mms {
+                            let sname = std::path::Path::new(smp)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(smp.as_str());
+                            let active = self.edit_mmproj.trim() == smp.as_str();
+                            if ui.selectable_label(active, sname).clicked() {
+                                pick_sibling_mm = Some(smp.clone());
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if let Some(smp) = pick_sibling_mm {
+                        self.edit_mmproj = smp.clone();
+                        if let Some(entry) = self
+                            .model_store
+                            .models
+                            .iter_mut()
+                            .find(|x| x.name == m.name)
+                        {
+                            invalidate_file_exists_cache(&entry.mmproj);
+                            invalidate_file_exists_cache(&smp);
+                            entry.mmproj = smp.clone();
+                        }
+                        if self.save_models() {
+                            let fname = std::path::Path::new(&smp)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&smp);
+                            self.set_msg(crate::tf!("已切换视觉文件：{}", fname), false);
+                        }
+                    }
+                }
+            });
+            let mm_check = self.edit_mmproj.trim().to_string();
+            if !mm_check.is_empty() && !file_exists_cached(&mm_check) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        theme::ERR,
+                        i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
+                    );
+                    if ui.small_button(i18n::t("清理失效视觉")).clicked() {
+                        invalidate_file_exists_cache(&mm_check);
+                        self.edit_mmproj.clear();
+                        if let Some(entry) = self
+                            .model_store
+                            .models
+                            .iter_mut()
+                            .find(|x| x.name == m.name)
+                        {
+                            entry.mmproj.clear();
+                        }
+                        if self.save_models() {
+                            self.set_msg(i18n::t("已清理失效视觉文件引用"), false);
+                        }
+                    }
+                });
+            }
+            if !is_strata {
+                let picking_sh = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("伴随分片 / N-gram (--shard)")).weak())
+                        .on_hover_text(i18n::t(
+                            "Qwen4 等模型的附加分片或 N-gram GGUF 文件路径（如 ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf），可保留原名不必改名成 00002",
+                        ));
+                    let sh_w = ui.available_width().clamp(180.0, 430.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.m_edit.shard)
+                            .desired_width(sh_w)
+                            .hint_text(i18n::t("可选，如 ngram/*-ngram-*.gguf")),
+                    );
+                    if ui.add_enabled(!picking_sh, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                        let model_name = m.name.clone();
+                        self.spawn_picker(ui.ctx(), move || BgUiResult::PickedShardForModel {
+                            model_name,
+                            path: pick_mmproj_file(),
+                        });
+                    }
+                    if ui
+                        .button(i18n::t("自动扫描"))
+                        .on_hover_text(i18n::t("扫描模型同目录及 ngram/ 子目录自动填入 --shard 与视觉文件"))
+                        .clicked()
+                    {
+                        let comps = script::find_model_companions(&self.edit_path);
+                        let mut found_any = false;
+                        if let Some(v) = comps.ngram {
+                            invalidate_file_exists_cache(&self.m_edit.shard);
+                            invalidate_file_exists_cache(&v);
+                            self.m_edit.shard = v.clone();
+                            if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                                entry.params.shard = v;
+                            }
+                            found_any = true;
+                        }
+                        if self.edit_mmproj.trim().is_empty() {
+                            if let Some(mm) = script::find_mmproj(&self.edit_path) {
+                                invalidate_file_exists_cache(&mm);
+                                self.edit_mmproj = mm.clone();
+                                if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                                    entry.mmproj = mm;
+                                }
+                                found_any = true;
+                            }
+                        }
+                        if found_any {
+                            self.save_models();
+                            self.set_msg(i18n::t("已自动扫描并绑定伴随文件"), false);
+                        } else {
+                            self.set_msg(i18n::t("未发现可自动绑定的 ngram / 视觉文件"), false);
+                        }
+                    }
+                    if !self.m_edit.shard.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                        self.m_edit.shard.clear();
+                    }
+                });
+                let sh_check = self.m_edit.shard.trim().to_string();
+                if !sh_check.is_empty() && !file_exists_cached(&sh_check) {
+                    ui.colored_label(
+                        theme::ERR,
+                        i18n::t("⚠ 伴随文件不存在（可能已被移动或删除）"),
+                    );
+                }
+                if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
+                    if !st.missing.is_empty() {
+                        let has_ext_sh = model_has_external_shard(m) || !sh_check.is_empty();
+                        if st.missing.len() == 1 && has_ext_sh {
+                            ui.horizontal_wrapped(|ui| {
+                                theme::chip(
+                                    ui,
+                                    i18n::t("--shard 已挂载 ✓"),
+                                    egui::Color32::from_rgb(70, 200, 120),
+                                );
+                                ui.label(
+                                    egui::RichText::new(i18n::t(
+                                        "已用 --shard 替代缺失分片，无需手动硬链接 00002",
+                                    ))
+                                    .weak()
+                                    .size(11.5),
+                                );
+                            });
+                        } else if st.missing.len() == 1 {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    theme::WARN,
+                                    crate::tf!(
+                                        "⚠ 缺少分片 {}：若为 Qwen4 N-gram 等外部伴随分片，可直接指定 --shard，无需硬链接",
+                                        format_missing_shards(&st.missing)
+                                    ),
+                                );
+                                if ui
+                                    .add_enabled(!picking_sh, egui::Button::new(i18n::t("指定 --shard…")).small())
+                                    .clicked()
+                                {
+                                    let model_name = m.name.clone();
+                                    self.spawn_picker(ui.ctx(), move || {
+                                        BgUiResult::PickedShardForModel {
+                                            model_name,
+                                            path: pick_mmproj_file(),
+                                        }
+                                    });
+                                }
+                            });
+                        } else {
+                            ui.colored_label(
+                                theme::ERR,
+                                crate::tf!(
+                                    "⚠ 缺少分片：{}（{}/{}）",
+                                    format_missing_shards(&st.missing),
+                                    st.present,
+                                    st.total
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(i18n::t("自定义标签")).weak());
+                let tags_w = ui.available_width().clamp(200.0, 430.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.edit_tags)
+                        .desired_width(tags_w)
+                        .hint_text(i18n::t("如 主力, 翻译, 工作（逗号或空格分隔）")),
+                );
+            });
+            if !m.tags.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for utag in &m.tags {
+                        let active = self.sidebar_tag_filter.eq_ignore_ascii_case(utag);
+                        if theme::pill(ui, &format!("#{}", utag), active)
+                            .on_hover_text(i18n::t("点击筛选该标签"))
+                            .clicked()
+                        {
+                            if active {
+                                self.sidebar_tag_filter.clear();
+                            } else {
+                                self.sidebar_tag_filter = utag.clone();
+                            }
+                        }
+                    }
+                });
+            }
+            if model_file_exists {
+                let comps = model_companions_cached(ui.ctx(), &self.edit_path);
+                if !comps.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("关联组件")).weak().size(11.5));
+                        let ok_col = egui::Color32::from_rgb(70, 200, 120);
+                        if let Some(p) = &comps.ple_gguf {
+                            theme::chip(ui, "PLE ✓", ok_col).on_hover_text(p);
+                            if is_strata && self.m_edit.ple_gguf.trim().is_empty()
+                                && ui.small_button(i18n::t("写入 --ple-gguf")).clicked()
+                            {
+                                self.m_edit.ple_gguf = p.clone();
+                                self.set_msg(i18n::t("已填入 --ple-gguf（点「保存修改」生效）"), false);
+                            } else if !is_strata && self.m_edit.shard.trim().is_empty()
+                                && ui.small_button(i18n::t("设为 --shard")).clicked()
+                            {
+                                self.m_edit.shard = p.clone();
+                                self.set_msg(i18n::t("已填入 --shard（点「保存修改」生效）"), false);
+                            }
+                        }
+                        if let Some(p) = &comps.mtp {
+                            theme::chip(ui, "MTP ✓", ok_col).on_hover_text(p);
+                        }
+                        if let Some(p) = &comps.ngram {
+                            theme::chip(ui, "N-gram ✓", ok_col).on_hover_text(p);
+                            if is_strata && self.m_edit.ngram.trim().is_empty()
+                                && ui.small_button(i18n::t("写入 --ngram")).clicked()
+                            {
+                                self.m_edit.ngram = p.clone();
+                                self.set_msg(i18n::t("已填入 --ngram（点「保存修改」生效）"), false);
+                            } else if !is_strata && self.m_edit.shard.trim().is_empty()
+                                && ui.small_button(i18n::t("设为 --shard")).clicked()
+                            {
+                                self.m_edit.shard = p.clone();
+                                self.set_msg(i18n::t("已填入 --shard（点「保存修改」生效）"), false);
+                            }
+                        }
+                        if let Some(p) = &comps.tokenizer {
+                            theme::chip(ui, "Tokenizer ✓", ok_col).on_hover_text(p);
+                        }
+                    });
+                }
+            }
+
+            ui.separator();
+            let mut copy_from_peer: Option<(String, model_store::ModelParams)> = None;
+            let peers: Vec<(String, model_store::ModelParams)> = self
+                .model_store
+                .models
+                .iter()
+                .filter(|x| {
+                    x.name != m.name
+                        && (script::resolve_engine(x) == "strata") == is_strata
+                })
+                .map(|x| (x.name.clone(), x.params.clone()))
+                .collect();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(i18n::t("启动参数（改完点保存，下次启动生效）")).weak());
+                if !peers.is_empty() {
+                    ui.menu_button(i18n::t("复制参数自…"), |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                for (pname, pparams) in &peers {
+                                    if ui.button(pname).clicked() {
+                                        copy_from_peer = Some((pname.clone(), pparams.clone()));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                    });
+                }
+            });
+            if let Some((pname, mut pparams)) = copy_from_peer {
+                // 保留当前模型自身的伴随文件路径，避免跨模型串用 --shard / --ple-gguf / --ngram
+                pparams.shard = self.m_edit.shard.clone();
+                pparams.ple_gguf = self.m_edit.ple_gguf.clone();
+                pparams.ngram = self.m_edit.ngram.clone();
+                self.m_edit = pparams;
+                self.set_msg(
+                    crate::tf!("已从 {} 复制参数到编辑区（点「保存修改」生效）", pname),
+                    false,
+                );
+            }
+            if self.custom_presets_bar(ui, if is_strata { "strata" } else { "llama" }) {
+                if let Some(entry) =
+                    self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                {
+                    entry.params = self.m_edit.clone();
+                }
+                self.save_models();
+            }
+            egui::Grid::new("model_param_grid")
+                .num_columns(3)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    let t = m.tuned.clone();
+                    if is_strata {
+                        param_row(ui, i18n::t("上下文 ctx"), &mut self.m_edit.ctx, i18n::t("如 128k"), "");
+                        param_row(ui, i18n::t("并发 parallel"), &mut self.m_edit.parallel, i18n::t("留空=自动"), "");
+                    } else {
+                        param_row(ui, i18n::t("上下文 ctx"), &mut self.m_edit.ctx, i18n::t("如 8192"), &t.ctx);
+                        param_row(ui, i18n::t("GPU 层数 ngl"), &mut self.m_edit.ngl, i18n::t("如 99"), &t.ngl);
+                        param_row(ui, i18n::t("FlashAttn fa"), &mut self.m_edit.fa, "auto / on / off", &t.fa);
+                        param_row(ui, i18n::t("线程数 threads"), &mut self.m_edit.threads, i18n::t("如 12"), &t.threads);
+                        param_row(ui, i18n::t("批大小 batch"), &mut self.m_edit.batch, i18n::t("如 2048"), &t.batch);
+                        param_row(ui, i18n::t("并发 parallel"), &mut self.m_edit.parallel, i18n::t("如 1"), &t.parallel);
+                    }
+                });
+
+            // 额外参数用多行框：参数多了能换行，不会被遮住
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(i18n::t("额外参数")).weak());
+            ui.add(
+                egui::TextEdit::multiline(&mut self.m_edit.extra)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(if is_strata {
+                        i18n::t("如 --turbo --kv fp8\n可以换行写，更多 Strata 选项请到「调参」页设置")
+                    } else {
+                        i18n::t("如 --jinja --temp 0.7 --no-mmap\n可以换行写，也可以一次填很多个")
+                    }),
+            );
+            ui.label(
+                egui::RichText::new(if is_strata {
+                    i18n::t("整段原样追加到 strata launch 命令行最后；换行当空格处理")
+                } else {
+                    i18n::t(
+                        "整段原样追加到 llama-server 命令行最后；换行当空格处理，后面的参数覆盖前面的",
+                    )
+                })
+                .weak()
+                .size(11.0),
+            );
+
+            ui.add_space(8.0);
+            if ui.button(i18n::t("保存修改")).clicked() {
+                let np = self.edit_port.trim().to_string();
+                let port_ok = np.is_empty() || np.parse::<u16>().is_ok_and(|n| n > 0);
+                if !port_ok {
+                    self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
+                } else {
+                    let npath = self.edit_path.trim().to_string();
+                    let nmmproj = self.edit_mmproj.trim().to_string();
+                    let nnote = self.edit_note.clone();
+                    self.m_edit.shard = self.m_edit.shard.trim().to_string();
+                    self.m_edit.ple_gguf = self.m_edit.ple_gguf.trim().to_string();
+                    self.m_edit.ngram = self.m_edit.ngram.trim().to_string();
+                    let nparams = self.m_edit.clone();
+                    if let Some(entry) =
+                        self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                    {
+                        let path_changed = entry.path != npath;
+                        let mmproj_edited = entry.mmproj != nmmproj;
+                        let old_path = entry.path.clone();
+                        let old_mmproj = entry.mmproj.clone();
+                        entry.port = np.clone();
+                        entry.path = npath.clone();
+                        entry.mmproj = nmmproj.clone();
+                        entry.note = nnote.clone();
+                        entry.tags = crate::ui::library::parse_tags_input(&self.edit_tags);
+                        // m_edit 完整承载当前参数（含调参页开关与「复制参数自…」导入的值）
+                        entry.params = nparams;
+                        if mmproj_edited {
+                            invalidate_file_exists_cache(&old_mmproj);
+                            invalidate_file_exists_cache(&nmmproj);
+                        }
+                        if path_changed {
+                            invalidate_model_file_status_cache(&old_path);
+                            invalidate_model_file_status_cache(&npath);
+                            let fsz = total_model_file_size(std::path::Path::new(&npath));
+                            if fsz > 0 {
+                                entry.file_size = fsz;
+                            }
+                            let is_strata_ext = script::is_strata_file(&npath);
+                            entry.arch = if is_strata_ext {
+                                String::new()
+                            } else {
+                                script::read_gguf_meta(&npath)
+                                    .map(|g| g.arch)
+                                    .unwrap_or_default()
+                            };
+                            let mm_missing = !entry.mmproj.is_empty()
+                                && !file_exists_cached(&entry.mmproj);
+                            if !mmproj_edited && (entry.mmproj.is_empty() || mm_missing) {
+                                if let Some(mm) = script::find_mmproj(&npath) {
+                                    entry.mmproj = mm;
+                                }
+                            }
+                        }
+                    }
+                    if self.save_models() {
+                        self.edit_key = None;
+                        self.set_msg(crate::tf!("{} 已保存", m.name), false);
+                    }
+                }
+            }
+            if mrunning {
+                let strata_opt = if is_strata {
+                    Some(UsageStrata::ModelPreset {
+                        cache_id: format!("m:{}", m.name),
+                        preset: script::strata_model_preset(m),
+                    })
+                } else {
+                    None
+                };
+                let qkey = format!("m:{}", m.name);
+                self.quick_chat_drawer(ui, &qkey, mport, strata_opt);
+            }
+        });
+    }
+}

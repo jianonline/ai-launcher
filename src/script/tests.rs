@@ -2904,5 +2904,50 @@ fn test_strata_0229_gsq_rco_config_and_mtp_rt_dir() {
     assert!(clist.iter().any(|(l, _, ok)| l == "模型" && *ok));
     assert!(clist.iter().any(|(l, _, ok)| l == "MTP" && *ok));
 
+    // 验证 repoint_strata_config_companion 能跨字段统一视觉路径并同步 own_gguf_files.mmproj
+    let unified = r"E:\Moden\shared\mmproj-Qwen4-Unified-BF16.gguf";
+    let changed = repoint_strata_config_companion(
+        &cfg,
+        &[r"E:\Moden\models\Qwen4\mmproj-Qwen4-35B-A3B-BF16.gguf".to_string()],
+        unified,
+        |a, b| a.eq_ignore_ascii_case(b),
+    )
+    .unwrap();
+    assert!(changed);
+    let v3: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v3["vision"]["mmproj"], unified);
+    assert_eq!(v3["own_gguf_files"]["mmproj"], unified);
+
     let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_scene_presets_and_param_sync_roundtrip() {
+    let mut mp = crate::model_store::ModelParams::default();
+    StrataScenePreset::Qwen4DFlash2.apply_to_model_params(&mut mp);
+    assert_eq!(mp.ctx, "64k");
+    assert_eq!(mp.kv, "int8");
+    assert_eq!(mp.drafting, "dflash2");
+    assert_eq!(mp.parallel, "1");
+
+    let mut sp = StrataTuneParams::default();
+    apply_model_preset_to_strata(&mut sp, &mp);
+    assert_eq!(sp.context, "64k");
+    assert_eq!(sp.drafting, "dflash2");
+    let mp_back = strata_params_to_model_params(&sp);
+    assert_eq!(mp_back.ctx, "64k");
+    assert_eq!(mp_back.drafting, "dflash2");
+
+    let mut tp = TuneParams::default();
+    LlamaScenePreset::Qwen4Rec.apply_to_tune_params(&mut tp);
+    assert_eq!(tp.ctx, "65536");
+    assert_eq!(tp.kv, "q8_0");
+    assert_eq!(tp.think, "on");
+    assert_eq!(tp.reasoning_format, "deepseek");
+    assert!(tp.jinja);
+    let mut model = crate::model_store::LlamaModel::default();
+    sync_tune_params_to_model(&mut model, &tp);
+    assert_eq!(model.params.ctx, "65536");
+    assert_eq!(model.params.reasoning, "on");
+    assert!(model.params.jinja);
 }

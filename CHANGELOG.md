@@ -5,6 +5,34 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.33] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复侧边栏导入模型量化标签被 `VL` 覆盖 (`src/ui/library.rs`, `src/ui/panels/sidebar.rs`)**：重构 `ModelTags::sidebar_badge_with_fallback()`，优先展示量化精度（`Q4_K_XL` / `UD-Q4_K_XL` / `IQ3_XXS` 等，并通过徽标配色区分视觉/代码/推理能力，不再因为挂了 `mmproj` 而一律显示 `VL`）；扩展 `extract_quant_tag()` 支持全系 `UD-*`、`Q4_K`、`IQ4_S`、`F32` 等量化命名，文件名缺失量化时自动回退读取 GGUF 头部 `general.file_type`，并补充悬停明细提示。
+
+#### 新增与改进 (Added & Improved)
+- **拆巨型 UI 文件至千行以内子模块 (`src/ui/panels/`, `src/ui/tune/`)**：将原 `src/ui/panels.rs`（4816 行）拆分为 8 个职责清晰的子模块（`mod.rs`、`bg_results.rs`、`sidebar.rs`、`sidebar_actions.rs`、`script_detail.rs`、`model_detail.rs`、`model_form.rs`、`actions.rs`），将原 `src/ui/tune.rs`（4420 行）拆分为 7 个子模块（`mod.rs`、`comfy.rs`、`model_strata.rs`、`model_llama.rs`、`strata_script.rs`、`strata_config.rs`、`llama_script.rs`），每个文件均 `< 1000` 行。
+- **调参逻辑下沉去重 (`src/script/tune.rs`, `src/ui/tune/`)**：将场景预设（`StrataScenePreset` / `LlamaScenePreset`）以及脚本/模型库参数互转与同步函数统一下沉至 `src/script/tune.rs`，UI 层只负责渲染，并抽取共用 `render_vram_estimate_row()` 消除 3 处重复显存预估渲染。
+- **精简多语言为简体中文 + 英文 (`src/i18n/`)**：移除手工同步成本高的 `zh_tw`、`ja`、`ko` 译文表与枚举分支（旧 `config.json` 中繁体配置平滑映射为简体中文），全量同步 `en.rs`（1153 条，0 缺失、0 重复、0 占位符错配）。
+- **跨引擎重复伴随文件检测与一键统一 (`src/script/tune.rs`, `src/ui/library.rs`)**：「检测重复伴随」现同时扫描模型库与 Strata JSON 运行配置中的伴随文件，点击「统一指向首个」同步改写 `models.json` 与 Strata JSON（含 `own_gguf_files.mmproj`）。
+- **残留 `.part` / `.download` 清理预览与勾选确认 (`src/main.rs`, `src/ui/library.rs`, `src/ui/panels/bg_results.rs`)**：「清理残留」改为先后台扫描并展示可勾选的文件清单（支持全选/取消全选/打开所在位置），确认后再删除选中临时文件。
+
+### English
+
+#### Fixed
+- **Fixed sidebar quant badges being masked by `VL` (`src/ui/library.rs`, `src/ui/panels/sidebar.rs`)**: Refactored `ModelTags::sidebar_badge_with_fallback()` to prioritize quantization tags (`Q4_K_XL`, `UD-Q4_K_XL`, `IQ3_XXS`, etc.) while color-coding capability categories, expanded `extract_quant_tag()` for `UD-*` and additional quant names, added GGUF header `general.file_type` fallback, and added hover metadata tooltips.
+
+#### Added & Improved
+- **Split giant UI files into `< 1000`-line submodules (`src/ui/panels/`, `src/ui/tune/`)**: Modularized `src/ui/panels.rs` (4,816 lines) into 8 focused submodules and `src/ui/tune.rs` (4,420 lines) into 7 submodules, with every file strictly under 1,000 lines.
+- **Deduplicated tuning logic (`src/script/tune.rs`, `src/ui/tune/`)**: Moved scene presets (`StrataScenePreset`, `LlamaScenePreset`) and script/library parameter conversion & sync helpers down to `src/script/tune.rs`, leaving the UI layer focused on rendering, and consolidated VRAM estimate rows into `render_vram_estimate_row()`.
+- **Simplified i18n to Simplified Chinese + English (`src/i18n/`)**: Removed `zh_tw`, `ja`, and `ko` translation tables and enum variants (mapping legacy Traditional Chinese configs gracefully to Simplified Chinese), keeping `en.rs` 100% synchronized (1,153 entries, 0 missing/duplicates/placeholder mismatches).
+- **Cross-engine duplicate companion unify (`src/script/tune.rs`, `src/ui/library.rs`)**: Extended duplicate companion detection and one-click unify to cover both Model Library entries and Strata JSON configs (syncing `own_gguf_files.mmproj`).
+- **Leftover `.part` / `.download` preview & checkbox cleanup (`src/main.rs`, `src/ui/library.rs`, `src/ui/panels/bg_results.rs`)**: Changed leftover cleanup to scan first and present a reviewable checkbox list before deleting selected temp files.
+
+---
+
 ## [v1.3.32] - 2026-12-08
 
 ### 简体中文

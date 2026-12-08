@@ -1,0 +1,794 @@
+//! 模型库 llama.cpp 引擎调参页。
+
+use super::{companion_missing_warn, mmproj_missing_warn, param_label, render_vram_estimate_row};
+use crate::*;
+
+impl App {
+    pub(super) fn model_tune_llama(&mut self, ui: &mut egui::Ui, m: &model_store::LlamaModel) {
+        egui::ScrollArea::vertical()
+            .id_salt("llama_model_tune_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(i18n::t(
+                        "支持最新版 llama-server 常用参数与加速开关；留空表示交由引擎默认决定，保存后下次启动生效。",
+                    ))
+                    .weak()
+                    .size(12.0),
+                );
+                ui.add_space(8.0);
+
+                // 复用 self.m_edit 作为跨帧缓冲：文本输入只在失焦/回车/点保存时落盘，并与「详情」页天然同步。
+                let mkey = format!("m:{}", m.name);
+                if self.edit_key.as_deref() != Some(mkey.as_str()) {
+                    self.edit_key = Some(mkey);
+                    self.edit_path = m.path.clone();
+                    self.edit_mmproj = m.mmproj.clone();
+                    self.edit_port = if m.port.is_empty() {
+                        script::model_default_port(m).to_string()
+                    } else {
+                        m.port.clone()
+                    };
+                    self.edit_note = m.note.clone();
+                    self.m_edit = m.params.clone();
+                }
+                let mut dirty = false;
+                let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
+                    if ui
+                        .small_button(i18n::t("超长上下文省显存"))
+                        .on_hover_text(i18n::t("q4_0 KV + FlashAttn + 显存自适应 + 上下文滚动 + 单并发"))
+                        .clicked()
+                    {
+                        script::LlamaScenePreset::LongCtx.apply_to_model_params(&mut self.m_edit);
+                        dirty = true;
+                    }
+                    if ui
+                        .small_button(i18n::t("代码 / 思考优先"))
+                        .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256"))
+                        .clicked()
+                    {
+                        script::LlamaScenePreset::CodeThink.apply_to_model_params(&mut self.m_edit);
+                        dirty = true;
+                    }
+                    if ui
+                        .small_button(i18n::t("Qwen4 / 3.5 推荐"))
+                        .on_hover_text(i18n::t("64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发"))
+                        .clicked()
+                    {
+                        if self.m_edit.ctx.trim().is_empty() {
+                            self.m_edit.ctx = "65536".to_string();
+                        }
+                        script::LlamaScenePreset::CodeThink.apply_to_model_params(&mut self.m_edit);
+                        dirty = true;
+                    }
+                    if ui
+                        .small_button(i18n::t("多并发服务"))
+                        .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存"))
+                        .clicked()
+                    {
+                        script::LlamaScenePreset::MultiSlot.apply_to_model_params(&mut self.m_edit);
+                        dirty = true;
+                    }
+                });
+                if self.custom_presets_bar(ui, "llama") {
+                    dirty = true;
+                }
+                ui.add_space(4.0);
+
+                if let Some(meta) = gguf_meta_cached(ui.ctx(), &m.path) {
+                    let eff_sz = model_file_status_cached(ui.ctx(), &m.path)
+                        .map(|(_, sz)| sz)
+                        .filter(|&sz| sz > 0)
+                        .unwrap_or(m.file_size);
+                    let kv_per_tok = meta.kv_bytes_per_token();
+                    if eff_sz > 0 && kv_per_tok > 0 {
+                        let ctx_tokens = script::ctx_label_tokens(&self.m_edit.ctx)
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .filter(|&v| v > 0)
+                            .unwrap_or_else(|| {
+                                if meta.context_length > 0 {
+                                    meta.context_length.min(32768)
+                                } else {
+                                    8192
+                                }
+                            });
+                        let parallel = self
+                            .m_edit
+                            .parallel
+                            .trim()
+                            .parse::<u64>()
+                            .unwrap_or(1)
+                            .max(1);
+                        let kv_unified = self.m_edit.kv_unified.trim().eq_ignore_ascii_case("on");
+                        let mtp_extra = if self.m_edit.spec_type.trim().eq_ignore_ascii_case("draft-mtp") {
+                            520 * 1024 * 1024
+                        } else {
+                            0
+                        };
+                        let comp_sz = file_size_cached(&self.edit_mmproj)
+                            .saturating_add(file_size_cached(&self.m_edit.shard))
+                            .saturating_add(mtp_extra);
+                        let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
+                            eff_sz.saturating_add(comp_sz),
+                            kv_per_tok,
+                            ctx_tokens,
+                            &self.m_edit.kv,
+                            parallel,
+                            kv_unified,
+                        );
+                        let kv_tag = if self.m_edit.kv.trim().is_empty() {
+                            "f16"
+                        } else {
+                            self.m_edit.kv.trim()
+                        };
+                        render_vram_estimate_row(ui, &self.status.vram, w_b, kv_b, tot_b, ctx_tokens, kv_tag);
+                    }
+                }
+
+                let mut pick_model_shard = false;
+                egui::Grid::new("llama_model_tune_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        param_label(
+                            ui,
+                            i18n::t("视觉文件 (--mmproj)"),
+                            i18n::t("指定多模态视觉投影文件（mmproj-*.gguf）路径，可位于任意目录，无需放在模型同目录下"),
+                        );
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.edit_mmproj)
+                                        .desired_width((ui.available_width() - 130.0).clamp(160.0, 340.0))
+                                        .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf")),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
+                                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                    let model_name = m.name.clone();
+                                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
+                                        model_name,
+                                        path: pick_mmproj_file(),
+                                    });
+                                }
+                                if !self.edit_mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                                    self.edit_mmproj.clear();
+                                    dirty = true;
+                                }
+                            });
+                            mmproj_missing_warn(ui, &self.edit_mmproj);
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("伴随分片 / N-gram (--shard)"),
+                            i18n::t("Qwen4 等模型的附加分片或 N-gram GGUF 文件路径（如 ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf），可保留原名不必改名成 00002"),
+                        );
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.shard)
+                                        .desired_width((ui.available_width() - 130.0).clamp(160.0, 340.0))
+                                        .hint_text(i18n::t("可选，如 ngram/*-ngram-*.gguf")),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
+                                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                    pick_model_shard = true;
+                                }
+                                if !self.m_edit.shard.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                                    self.m_edit.shard.clear();
+                                    dirty = true;
+                                }
+                            });
+                            companion_missing_warn(ui, &self.m_edit.shard);
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("上下文 ctx"),
+                            i18n::t("单次对话最大上下文长度（token 数），支持直接填数字或 64k/128k"),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for (lbl, toks) in [
+                                ("8k", "8192"),
+                                ("16k", "16384"),
+                                ("32k", "32768"),
+                                ("64k", "65536"),
+                                ("128k", "131072"),
+                                ("256k", "262144"),
+                            ] {
+                                let sel = self.m_edit.ctx.trim().eq_ignore_ascii_case(lbl)
+                                    || self.m_edit.ctx.trim() == toks;
+                                if theme::pill(ui, lbl, sel).clicked() {
+                                    self.m_edit.ctx = toks.to_string();
+                                    dirty = true;
+                                }
+                            }
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.ctx)
+                                    .desired_width(90.0)
+                                    .hint_text("32768"),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("GPU 层数 ngl"),
+                            i18n::t("卸载到 GPU 显存的模型层数；99 表示全放 GPU，0 表示纯 CPU"),
+                        );
+                        ui.horizontal(|ui| {
+                            for (v, l) in [("99", "99"), ("0", "0")] {
+                                if theme::pill(ui, l, self.m_edit.ngl.trim() == v).clicked() {
+                                    self.m_edit.ngl = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.ngl)
+                                    .desired_width(80.0)
+                                    .hint_text("99"),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("线程 threads"),
+                            i18n::t("CPU 推理线程数，建议设为 CPU 物理核心数"),
+                        );
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.m_edit.threads)
+                                .desired_width(90.0)
+                                .hint_text(i18n::t("留空=自动")),
+                        );
+                        if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                            dirty = true;
+                        }
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("批大小 batch"),
+                            i18n::t("逻辑批处理大小，影响长提示词预填吞吐，常用 2048"),
+                        );
+                        ui.horizontal(|ui| {
+                            for v in ["512", "1024", "2048"] {
+                                if theme::pill(ui, v, self.m_edit.batch.trim() == v).clicked() {
+                                    self.m_edit.batch = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.batch)
+                                    .desired_width(80.0)
+                                    .hint_text("2048"),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("并行槽 parallel"),
+                            i18n::t("同时处理的并发请求槽位数，单人使用建议 1"),
+                        );
+                        ui.horizontal(|ui| {
+                            for v in ["1", "2", "4"] {
+                                if theme::pill(ui, v, self.m_edit.parallel.trim() == v).clicked() {
+                                    self.m_edit.parallel = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.parallel)
+                                    .desired_width(70.0)
+                                    .hint_text("1"),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("FlashAttn fa"),
+                            i18n::t("Flash Attention 加速：显著降低长上下文显存占用并提升速度，建议开启或 auto"),
+                        );
+                        ui.horizontal(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("auto", "auto"),
+                                ("on", i18n::t("开启")),
+                                ("off", i18n::t("关闭")),
+                            ] {
+                                if theme::pill(ui, l, self.m_edit.fa.trim().eq_ignore_ascii_case(v)).clicked() {
+                                    self.m_edit.fa = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("KV 量化 (-ctk/-ctv)"),
+                            i18n::t("KV Cache 量化精度：q8_0 几乎无损且省一半 KV 显存，q4_0 更省显存，f16/bf16 精度最高"),
+                        );
+                        ui.horizontal(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("f16", "f16"),
+                                ("bf16", "bf16"),
+                                ("q8_0", "q8_0"),
+                                ("q5_0", "q5_0"),
+                                ("q4_0", "q4_0"),
+                            ] {
+                                if theme::pill(ui, l, self.m_edit.kv.trim().eq_ignore_ascii_case(v)).clicked() {
+                                    self.m_edit.kv = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("统一共享 KV (--kv-unified)"),
+                            i18n::t("多个并发槽位共享同一块 KV 缓存池，提升显存利用率"),
+                        );
+                        ui.horizontal(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("on", i18n::t("开启")),
+                                ("off", i18n::t("关闭")),
+                            ] {
+                                if theme::pill(ui, l, self.m_edit.kv_unified.trim().eq_ignore_ascii_case(v)).clicked() {
+                                    self.m_edit.kv_unified = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("物理批大小 (-ub)"),
+                            i18n::t("单次前向计算的物理微批大小（如 512/1024），适当调大可加快预填"),
+                        );
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.m_edit.ubatch)
+                                .desired_width(110.0)
+                                .hint_text(i18n::t("如 512 / 1024")),
+                        );
+                        if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                            dirty = true;
+                        }
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("MoE CPU 卸载 (--n-cpu-moe)"),
+                            i18n::t("将大 MoE 模型前 N 层专家权重放内存由 CPU 计算，显著省显存"),
+                        );
+                        ui.horizontal(|ui| {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.n_cpu_moe)
+                                    .desired_width(90.0)
+                                    .hint_text(i18n::t("留空=不卸载")),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                            ui.label(egui::RichText::new(i18n::t("大 MoE 模型显存不足时填卸载层数")).weak().size(11.0));
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("显存自适应 (--fit)"),
+                            i18n::t("启动时自动测量可用显存，动态调整 GPU 层数与上下文长度防止 OOM"),
+                        );
+                        ui.horizontal(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("on", i18n::t("开启")),
+                                ("off", i18n::t("关闭")),
+                            ] {
+                                if theme::pill(ui, l, self.m_edit.fit.trim().eq_ignore_ascii_case(v)).clicked() {
+                                    self.m_edit.fit = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("自适应余量 / 最小上下文"),
+                            i18n::t("--fit 模式每卡预留的显存余量（MiB）与允许缩减到的最小上下文"),
+                        );
+                        ui.horizontal(|ui| {
+                            let r1 = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.fit_target)
+                                    .desired_width(90.0)
+                                    .hint_text("1024 MiB"),
+                            );
+                            if r1.lost_focus() || (r1.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                            ui.label(egui::RichText::new("--fit-ctx").weak().size(11.0));
+                            let r2 = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.fit_ctx)
+                                    .desired_width(90.0)
+                                    .hint_text("4096"),
+                            );
+                            if r2.lost_focus() || (r2.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("思考开关 (--reasoning)"),
+                            i18n::t("控制支持深度思考的模型（如 DeepSeek-R1 / Qwen3）是否输出思考过程"),
+                        );
+                        ui.horizontal(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("auto", "auto"),
+                                ("on", i18n::t("开启")),
+                                ("off", i18n::t("关闭")),
+                            ] {
+                                if theme::pill(ui, l, self.m_edit.reasoning.trim().eq_ignore_ascii_case(v)).clicked() {
+                                    self.m_edit.reasoning = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("思考格式 (--reasoning-format)"),
+                            i18n::t("指定思考内容在 OpenAI API 中的返回字段格式（如 deepseek 拆分为 reasoning_content）"),
+                        );
+                        ui.horizontal(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("auto", "auto"),
+                                ("deepseek", "deepseek"),
+                                ("deepseek-legacy", "legacy"),
+                                ("none", "none"),
+                            ] {
+                                if theme::pill(ui, l, self.m_edit.reasoning_format.trim().eq_ignore_ascii_case(v)).clicked() {
+                                    self.m_edit.reasoning_format = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("思考预算 (--reasoning-budget)"),
+                            i18n::t("深度思考 token 上限：-1 不限，0 立即停止思考，正数为上限"),
+                        );
+                        ui.horizontal(|ui| {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.reasoning_budget)
+                                    .desired_width(90.0)
+                                    .hint_text("-1"),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                            ui.label(egui::RichText::new(i18n::t("-1=不限，0=立即停止思考，正数=token 上限")).weak().size(11.0));
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("思考强度 (--reasoning-effort)"),
+                            i18n::t("控制推理深度档位（minimal → max），越高思考越充分但耗时更长"),
+                        );
+                        ui.horizontal(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("minimal", "minimal"),
+                                ("low", "low"),
+                                ("medium", "medium"),
+                                ("high", "high"),
+                                ("xhigh", "xhigh"),
+                                ("max", "max"),
+                            ] {
+                                if theme::pill(ui, l, self.m_edit.reasoning_effort.trim().eq_ignore_ascii_case(v)).clicked() {
+                                    self.m_edit.reasoning_effort = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("投机解码 (--spec-type)"),
+                            i18n::t("Qwen4 内置 MTP 投机解码选 draft-mtp（约占 0.49 GB 显存），也支持 ngram-simple / ngram-map-k / ngram-mod"),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("draft-mtp", "draft-mtp"),
+                                ("ngram-simple", "ngram-simple"),
+                                ("ngram-map-k", "ngram-map-k"),
+                                ("ngram-mod", "ngram-mod"),
+                                ("none", "none"),
+                            ] {
+                                if theme::pill(ui, l, self.m_edit.spec_type.trim().eq_ignore_ascii_case(v)).clicked() {
+                                    self.m_edit.spec_type = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("投机步数 (--spec-draft-n-max)"),
+                            i18n::t("投机解码单步最多预测的草稿 token 数（Qwen4 draft-mtp 推荐 3）"),
+                        );
+                        ui.horizontal(|ui| {
+                            for v in ["3", "4", "8", "16"] {
+                                if theme::pill(ui, v, self.m_edit.spec_draft_n_max.trim() == v).clicked() {
+                                    self.m_edit.spec_draft_n_max = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.spec_draft_n_max)
+                                    .desired_width(70.0)
+                                    .hint_text("3"),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                        });
+                        ui.end_row();
+                    });
+                if pick_model_shard {
+                    let model_name = m.name.clone();
+                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedShardForModel {
+                        model_name,
+                        path: pick_mmproj_file(),
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut self.m_edit.jinja, "--jinja")
+                        .on_hover_text(i18n::t("启用 GGUF 内置 Jinja 聊天模板（工具调用与深度思考模型建议开启）"))
+                        .changed()
+                    {
+                        dirty = true;
+                    }
+                });
+                ui.add_space(4.0);
+                let has_adv_llama = !self.m_edit.cache_ram.trim().is_empty()
+                    || !self.m_edit.cache_reuse.trim().is_empty()
+                    || !self.m_edit.context_shift.trim().is_empty()
+                    || !self.m_edit.split_mode.trim().is_empty()
+                    || !self.m_edit.main_gpu.trim().is_empty()
+                    || !self.m_edit.api_key.trim().is_empty()
+                    || self.m_edit.no_mmap
+                    || self.m_edit.mlock
+                    || self.m_edit.no_warmup;
+                egui::CollapsingHeader::new(i18n::t("高级缓存 / 多卡与内存开关"))
+                    .id_salt(format!("llama_model_adv_{}", m.name))
+                    .default_open(has_adv_llama)
+                    .show(ui, |ui| {
+                        egui::Grid::new("llama_model_tune_adv_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                param_label(
+                                    ui,
+                                    i18n::t("Prompt 缓存 (--cache-ram)"),
+                                    i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"),
+                                );
+                                ui.horizontal(|ui| {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.cache_ram)
+                                            .desired_width(90.0)
+                                            .hint_text("8192"),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    ui.label(egui::RichText::new(i18n::t("MiB；0=关闭，-1=不限")).weak().size(11.0));
+                                });
+                                ui.end_row();
+
+                                param_label(
+                                    ui,
+                                    i18n::t("缓存位移复用 (--cache-reuse)"),
+                                    i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"),
+                                );
+                                ui.horizontal(|ui| {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.cache_reuse)
+                                            .desired_width(90.0)
+                                            .hint_text(i18n::t("如 256")),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    ui.label(egui::RichText::new(i18n::t("切换系统提示词时按最小块复用 KV")).weak().size(11.0));
+                                });
+                                ui.end_row();
+
+                                param_label(
+                                    ui,
+                                    i18n::t("上下文滚动 (--context-shift)"),
+                                    i18n::t("对话超过上下文上限时自动滑动窗口丢弃最早内容，避免报错中断"),
+                                );
+                                ui.horizontal(|ui| {
+                                    for (v, l) in [
+                                        ("", i18n::t("引擎默认")),
+                                        ("on", i18n::t("开启")),
+                                        ("off", i18n::t("关闭")),
+                                    ] {
+                                        if theme::pill(ui, l, self.m_edit.context_shift.trim().eq_ignore_ascii_case(v)).clicked() {
+                                            self.m_edit.context_shift = v.to_string();
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                param_label(
+                                    ui,
+                                    i18n::t("多卡切分 (--split-mode)"),
+                                    i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"),
+                                );
+                                ui.horizontal(|ui| {
+                                    for (v, l) in [
+                                        ("", i18n::t("引擎默认")),
+                                        ("none", "none"),
+                                        ("layer", "layer"),
+                                        ("row", "row"),
+                                        ("tensor", "tensor"),
+                                    ] {
+                                        if theme::pill(ui, l, self.m_edit.split_mode.trim().eq_ignore_ascii_case(v)).clicked() {
+                                            self.m_edit.split_mode = v.to_string();
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                param_label(
+                                    ui,
+                                    i18n::t("主卡 (--main-gpu)"),
+                                    i18n::t("指定主显卡序号（从 0 开始）"),
+                                );
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.main_gpu)
+                                        .desired_width(90.0)
+                                        .hint_text("0"),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("API Key (--api-key)");
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.api_key)
+                                        .password(true)
+                                        .desired_width(220.0)
+                                        .hint_text(i18n::t("留空=不鉴权")),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
+                                ui.end_row();
+                            });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .checkbox(&mut self.m_edit.no_mmap, "--no-mmap")
+                                .on_hover_text(i18n::t("禁用内存映射，一次性读入内存；机械硬盘或部分系统下可减少加载卡顿"))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            if ui
+                                .checkbox(&mut self.m_edit.mlock, "--mlock")
+                                .on_hover_text(i18n::t("将模型权重锁定在物理内存中，防止系统将其换出到磁盘"))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            if ui
+                                .checkbox(&mut self.m_edit.no_warmup, "--no-warmup")
+                                .on_hover_text(i18n::t("跳过启动时的空跑预热，加快冷启动速度"))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+                let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                let (mrunning, mloading, _) = self.model_state(m);
+                let mactive = mrunning || mloading;
+                let tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let mut save_clicked = false;
+                ui.horizontal(|ui| {
+                    if ui.button(i18n::t("保存参数")).clicked() {
+                        save_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!mactive && !tuning, egui::Button::new(i18n::t("重新自动调优")))
+                        .clicked()
+                    {
+                        if llama_dir.is_empty() {
+                            self.set_msg(i18n::t("请先在设置里指定 llama.cpp 目录"), true);
+                        } else if self.spawn_auto_tune(
+                            ui.ctx(),
+                            llama_dir.clone(),
+                            m.path.clone(),
+                            m.name.clone(),
+                        ) {
+                            self.set_msg(
+                                crate::tf!("正在重新调优 {}（约 1~3 分钟）…", m.name),
+                                false,
+                            );
+                        }
+                    }
+                    if tuning {
+                        ui.spinner();
+                    }
+                });
+
+                if save_clicked || dirty {
+                    let trimmed_key = self.m_edit.api_key.trim().to_string();
+                    if !script::valid_api_key(&trimmed_key) {
+                        self.m_edit.api_key = m.params.api_key.clone();
+                        self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                    } else {
+                        self.m_edit.api_key = trimmed_key;
+                        self.m_edit.shard = self.m_edit.shard.trim().to_string();
+                        let nmmproj = self.edit_mmproj.trim().to_string();
+                        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                            entry.params = self.m_edit.clone();
+                            entry.mmproj = nmmproj;
+                        }
+                        if self.save_models() && save_clicked {
+                            self.set_msg(crate::tf!("已保存 {} 的 llama.cpp 参数", m.name), false);
+                        }
+                    }
+                }
+            });
+    }
+}

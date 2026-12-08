@@ -1,0 +1,588 @@
+//! Strata 脚本调参页：启动参数、场景预设与模型库同步。
+
+use super::param_label;
+use crate::*;
+
+impl App {
+    pub(crate) fn strata_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+        egui::ScrollArea::vertical()
+            .id_salt("strata_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.strata_tab_inner(ui, s));
+    }
+
+    fn strata_tab_inner(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
+        self.ensure_strata_probe(ui.ctx());
+        let skey = script::script_key(s);
+        // 切换脚本时再读盘一次并缓存，避免每帧重复 read_content / read_meta
+        if self.strata_meta_path.as_ref() != Some(&s.path) {
+            self.strata_meta_path = Some(s.path.clone());
+            let content = s.read_content();
+            self.strata_vision_cache = script::read_meta(&s.path, "@vision").unwrap_or_default();
+            let key = script::read_meta(&s.path, "@api_key").unwrap_or_default();
+            self.strata_api_key_buf = key.clone();
+            self.strata_api_key_saved = key;
+            // 导入的 Strata 脚本（run-*.bat / 导入的 .json 包装脚本）参数在 `--config` 指向的运行配置里
+            self.strata_cfg_path = s
+                .path
+                .parent()
+                .and_then(|d| script::strata_run_config_path(&content, d));
+            // 调参对象：优先 `--model <name>`，缺失时从 `--config` JSON 的 `model_name` 或 `--model-path` 补齐
+            let mut resolved_model = script::strata_model_of(&content);
+            if resolved_model.is_empty() {
+                if let Some(cfg_model) = self
+                    .strata_cfg_path
+                    .as_deref()
+                    .and_then(script::strata_model_from_config)
+                {
+                    resolved_model = cfg_model;
+                }
+            }
+            if resolved_model.is_empty() {
+                if let Some(mp) = script::extract_model_path_in(&content, s.path.parent()) {
+                    resolved_model = mp;
+                }
+            }
+            self.strata_model_cache = resolved_model;
+            self.strata_vision_cfg = self
+                .strata_cfg_path
+                .as_deref()
+                .and_then(script::load_strata_vision_from_config)
+                .unwrap_or_default();
+            self.strata_extra_cfg = self
+                .strata_cfg_path
+                .as_deref()
+                .and_then(script::load_strata_extra_from_config)
+                .unwrap_or_default();
+        }
+        // 轮询后台「查看调参计划」输出
+        if let Some((plan_key, plan_out)) =
+            self.strata_plan_slot.lock().ok().and_then(|mut g| g.take())
+        {
+            self.strata_plan = Some((plan_key, plan_out));
+            self.set_msg(i18n::t("已生成调参计划"), false);
+        }
+        let model = self.strata_model_cache.clone();
+        let bin = self
+            .strata_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+            .unwrap_or_default();
+
+        ui.label(
+            egui::RichText::new(i18n::t("Strata 自带调参：测量本机、逐轮试单参数、只保留超过噪声的收益，最后存成 preset，以后每次启动自动应用"))
+                .weak(),
+        );
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            ui.label(i18n::t("调参对象："));
+            if model.is_empty() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(210, 140, 50),
+                    i18n::t("未指定 --model（仅可改启动参数）"),
+                );
+            } else {
+                ui.label(egui::RichText::new(&model).strong());
+            }
+            ui.label(egui::RichText::new(crate::tf!("（引擎：{}）", if bin.is_empty() { i18n::t("未检测到") } else { bin.as_str() })).weak());
+        });
+        ui.add_space(4.0);
+
+        // 启动参数：直接写回脚本，下次启动生效（自动调参之外的手动控制）
+        if self.strata_params_num.as_deref() != Some(skey.as_str()) {
+            self.strata_params_num = Some(skey.clone());
+            let from_cfg = self
+                .strata_cfg_path
+                .as_deref()
+                .and_then(script::load_strata_params_from_config);
+            self.strata_params = Some(match from_cfg {
+                Some(p) => p,
+                None => script::StrataTuneParams::from_content(&s.read_content()),
+            });
+        }
+        let custom_strata_presets: Vec<(String, model_store::ModelParams)> = self
+            .model_store
+            .presets
+            .iter()
+            .filter(|pr| pr.engine == "strata")
+            .map(|pr| (pr.name.clone(), pr.params.clone()))
+            .collect();
+        let linked_strata_model: Option<String> = if model.trim().is_empty() {
+            None
+        } else {
+            self.model_store
+                .models
+                .iter()
+                .find(|m| {
+                    crate::ui::library::same_model_path(&m.path, &model)
+                        || m.name.eq_ignore_ascii_case(model.trim())
+                })
+                .map(|m| m.name.clone())
+        };
+        let mut strata_pending_msg: Option<(String, bool)> = None;
+        let mut save_strata_preset: Option<(String, script::StrataTuneParams)> = None;
+        let mut sync_strata_to_model: Option<(String, script::StrataTuneParams)> = None;
+        let p = self.strata_params.get_or_insert_with(Default::default);
+        ui.add_space(4.0);
+        ui.separator();
+        ui.add_space(4.0);
+        let params_title = if self.strata_cfg_path.is_some() {
+            i18n::t("启动参数（保存后写回 Strata 运行配置，下次启动生效）")
+        } else {
+            i18n::t("启动参数（保存后写回脚本，下次启动生效）")
+        };
+        ui.label(egui::RichText::new(params_title).strong());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
+            if ui
+                .small_button(i18n::t("超长上下文省显存"))
+                .on_hover_text(i18n::t("256k 上下文 + q4_0 KV + KV 自动卸载 + 单并发"))
+                .clicked()
+            {
+                script::StrataScenePreset::LongCtx.apply_to_strata_params(p);
+            }
+            if ui
+                .small_button(i18n::t("代码 / 速度优先"))
+                .on_hover_text(i18n::t("128k 上下文 + int8 KV + 自动预测草稿 + --turbo + 单并发"))
+                .clicked()
+            {
+                script::StrataScenePreset::CodeSpeed.apply_to_strata_params(p);
+            }
+            if ui
+                .small_button(i18n::t("Qwen4-35B 推荐"))
+                .on_hover_text(i18n::t("64k 上下文 + int8 KV + 阿里官方新版 MTP 草稿 + 单并发"))
+                .clicked()
+            {
+                script::StrataScenePreset::Qwen4Mtp.apply_to_strata_params(p);
+            }
+            if ui
+                .small_button(i18n::t("Qwen4 DFlash2 加速"))
+                .on_hover_text(i18n::t("Strata 0.2.29+ 可选 DFlash2 投机采样器（RTX 20+ 约占 0.8GB）：64k + int8 KV + dflash2"))
+                .clicked()
+            {
+                script::StrataScenePreset::Qwen4DFlash2.apply_to_strata_params(p);
+            }
+            if ui
+                .small_button(i18n::t("多并发服务"))
+                .on_hover_text(i18n::t("64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载"))
+                .clicked()
+            {
+                script::StrataScenePreset::MultiSlot.apply_to_strata_params(p);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
+            for (pname, pparams) in &custom_strata_presets {
+                if ui
+                    .small_button(pname)
+                    .on_hover_text(i18n::t("点击一键套用该自定义预设（需点「保存启动参数」生效）"))
+                    .clicked()
+                {
+                    script::apply_model_preset_to_strata(p, pparams);
+                    strata_pending_msg = Some((crate::tf!("已套用自定义预设：{}", pname), false));
+                }
+            }
+            ui.menu_button(i18n::t("存为预设"), |ui| {
+                ui.set_min_width(200.0);
+                ui.label(egui::RichText::new(i18n::t("将当前参数保存为可复用预设")).weak().size(11.0));
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.preset_name_buf)
+                        .hint_text(i18n::t("输入预设名称，如 35B-128K"))
+                        .desired_width(180.0),
+                );
+                let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let trimmed = self.preset_name_buf.trim().to_string();
+                if ui.add_enabled(!trimmed.is_empty(), egui::Button::new(i18n::t("保存预设"))).clicked()
+                    || (enter && !trimmed.is_empty())
+                {
+                    save_strata_preset = Some((trimmed, p.clone()));
+                    ui.close_menu();
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let ctx_label = if p.context.is_empty() {
+            i18n::t("引擎默认").to_string()
+        } else {
+            p.context.clone()
+        };
+        let par_label = if p.parallel.is_empty() {
+            i18n::t("自动（引擎决定）").to_string()
+        } else {
+            p.parallel.clone()
+        };
+        let kv_label = if p.kv.is_empty() {
+            i18n::t("引擎默认").to_string()
+        } else {
+            p.kv.clone()
+        };
+        let draft_label = match p.drafting.as_str() {
+            "auto" => i18n::t("自动（MTP/DFlash2）"),
+            "dflash2" => i18n::t("DFlash2"),
+            "mtp" => i18n::t("MTP"),
+            "dfly" => "Dfly (Hy4)",
+            "off" => i18n::t("关闭"),
+            _ => i18n::t("引擎默认"),
+        }
+        .to_string();
+        let vocab_label = if p.draft_vocab.is_empty() {
+            i18n::t("引擎默认").to_string()
+        } else {
+            p.draft_vocab.clone()
+        };
+        egui::Grid::new("strata_launch_params")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                param_label(
+                    ui,
+                    i18n::t("上下文"),
+                    i18n::t("单次对话可容纳的最大上下文长度（token 数），越长越占显存；支持 8k~512k"),
+                );
+                egui::ComboBox::from_id_salt("st_ctx")
+                    .selected_text(ctx_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut p.context, String::new(), i18n::t("引擎默认"));
+                        for v in ["8k", "16k", "32k", "64k", "128k", "256k", "512k"] {
+                            ui.selectable_value(&mut p.context, v.to_string(), v);
+                        }
+                    });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("并行槽"),
+                    i18n::t("同时处理的并发请求槽位数；单人使用建议 1 或自动，槽位越多显存占用越高"),
+                );
+                egui::ComboBox::from_id_salt("st_parallel")
+                    .selected_text(par_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut p.parallel, String::new(), i18n::t("自动（引擎决定）"));
+                        for n in [1u32, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64] {
+                            let v = n.to_string();
+                            ui.selectable_value(&mut p.parallel, v.clone(), v);
+                        }
+                    });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("KV 缓存"),
+                    i18n::t("KV Cache 存储精度：int8 / fp8 几乎无损且省一半显存；q4_0 / k8v4 更省显存；fp16 精度最高但占一倍显存"),
+                );
+                egui::ComboBox::from_id_salt("st_kv")
+                    .selected_text(kv_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut p.kv, String::new(), i18n::t("引擎默认"));
+                        for v in ["int8", "q4_0", "k8v4", "fp8", "k8v8", "fp16"] {
+                            ui.selectable_value(&mut p.kv, v.to_string(), v);
+                        }
+                    });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("预测草稿"),
+                    i18n::t("投机解码策略：用轻量草稿头/MTP 预先猜测后续 token 再并行校验，无损提升解码速度"),
+                );
+                egui::ComboBox::from_id_salt("st_draft")
+                    .selected_text(draft_label)
+                    .show_ui(ui, |ui| {
+                        for (v, l) in [
+                            ("", i18n::t("引擎默认")),
+                            ("auto", i18n::t("自动（MTP/DFlash2）")),
+                            ("dflash2", i18n::t("DFlash2")),
+                            ("mtp", i18n::t("MTP")),
+                            ("dfly", "Dfly (Hy4)"),
+                            ("off", i18n::t("关闭")),
+                        ] {
+                            ui.selectable_value(&mut p.drafting, v.to_string(), l);
+                        }
+                    });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("Inkling 草稿 (--draft)"),
+                    i18n::t("控制 Inkling-2-Mini 的 DFlash 2 投机草稿开关；关闭可省少量显存"),
+                );
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("on", i18n::t("强制开启")),
+                        ("off", i18n::t("关闭")),
+                    ] {
+                        if theme::pill(ui, l, p.draft == v).clicked() {
+                            p.draft = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("草稿词表 (--draft-vocab)"),
+                    i18n::t("按语言习惯选择草稿高频词表子集（cjk 适合中英混合，en 适合英文与代码），提高命中率"),
+                );
+                egui::ComboBox::from_id_salt("st_vocab")
+                    .selected_text(vocab_label)
+                    .show_ui(ui, |ui| {
+                        for (v, l) in [
+                            ("", i18n::t("引擎默认")),
+                            ("cjk", i18n::t("cjk（中日韩+英文）")),
+                            ("en", i18n::t("en（英文/代码）")),
+                            ("cyrillic", "cyrillic"),
+                            ("fr", "fr"),
+                            ("latin", "latin"),
+                            ("arabic", "arabic"),
+                        ] {
+                            ui.selectable_value(&mut p.draft_vocab, v.to_string(), l);
+                        }
+                    });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("MTP 层 (--mtp)"),
+                    i18n::t("Multi-Token Prediction 多步预测层：开启可加速解码，关闭可释放部分显存"),
+                );
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭（省显存）")),
+                    ] {
+                        if theme::pill(ui, l, p.mtp == v).clicked() {
+                            p.mtp = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("多卡切分 (--split-engine)"),
+                    i18n::t("多张显卡时自动将模型层切分到不同 GPU 协同推理"),
+                );
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("auto", i18n::t("自动")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭")),
+                    ] {
+                        if theme::pill(ui, l, p.split_engine == v).clicked() {
+                            p.split_engine = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("GPU 设备 (--gpu)"),
+                    i18n::t("指定使用的显卡序号（如 0 或 0,1），留空由引擎自动选择"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.gpu)
+                        .desired_width(120.0)
+                        .hint_text(i18n::t("如 0 或 0,1")),
+                );
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("KV 卸载 (--set kv-offload)"),
+                    i18n::t("显存不足时将部分 KV Cache 卸载到系统内存，防止超长上下文 OOM"),
+                );
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("auto", i18n::t("自动")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭（纯显存）")),
+                    ] {
+                        if theme::pill(ui, l, p.kv_offload == v).clicked() {
+                            p.kv_offload = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("流式 KV 常驻 (kv-resident)"),
+                    i18n::t("超长上下文时固定常驻显存的 KV token 数（如 32768），其余流式放内存"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.kv_resident)
+                        .desired_width(120.0)
+                        .hint_text(i18n::t("如 32768")),
+                );
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("空闲自动卸载 (idle-unload)"),
+                    i18n::t("连续空闲达到指定分钟数后自动释放显存，下次请求时自动重载"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.idle_unload)
+                        .desired_width(120.0)
+                        .hint_text(i18n::t("分钟，如 60")),
+                );
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("专家剪枝加速"),
+                    i18n::t("MoE 模型跳过低权重专家计算：--turbo 提速约 3% 几乎无感，--turbo-max 提速约 16% 轻微影响措辞"),
+                );
+                ui.horizontal(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("关闭（精确）")),
+                        ("turbo", "--turbo (~3%)"),
+                        ("turbo-max", "--turbo-max (~16%)"),
+                    ] {
+                        if theme::pill(ui, l, p.turbo == v).clicked() {
+                            p.turbo = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut p.fast_kernels, i18n::t("--fast-kernels（R9700 快速核）"))
+                .on_hover_text(i18n::t(
+                    "Inkling-2-Mini 在 Radeon AI PRO R9700 上启用整套快速核（解码提速 23%~55%，回答措辞略有差异）",
+                ));
+            ui.checkbox(&mut p.deterministic, i18n::t("--deterministic（Qwen 确定性输出）"))
+                .on_hover_text(i18n::t(
+                    "Qwen 在 NVIDIA/AMD 上同提示词每次给出完全一致的回答（略降速约 2%~3%）",
+                ));
+            ui.checkbox(&mut p.kv_prealloc, i18n::t("KV 预分配 (STRATA_INK_KV_PREALLOC)"))
+                .on_hover_text(i18n::t(
+                    "NVIDIA 单槽启动时一次性映射全部上下文 KV 显存，避免推理途中虚拟内存动态扩容",
+                ));
+            ui.checkbox(&mut p.lazy_load, i18n::t("按需延迟加载 (lazy-load)"))
+                .on_hover_text(i18n::t(
+                    "仅启动 HTTP 接口，收到首个推理请求时再加载模型权重与视觉编码器",
+                ));
+            ui.checkbox(&mut p.no_api_key, "--no-api-key");
+            ui.checkbox(&mut p.tune_allow_small, i18n::t("--tune-allow-small（调参含微变项）"))
+                .on_hover_text(i18n::t(
+                    "启用启动调参时允许尝试可能轻微改变措辞的加速参数",
+                ));
+        });
+        ui.add_space(4.0);
+        let mut strata_reset = false;
+        ui.horizontal(|ui| {
+            if ui.button(i18n::t("保存启动参数")).clicked() {
+                if let Some(cfg) = self.strata_cfg_path.clone() {
+                    // 导入脚本：写进 Strata 运行配置的 user_args（引擎启动时覆盖 args）
+                    match script::save_strata_params_to_config(&cfg, p) {
+                        Ok(ignored) => {
+                            let note = if ignored.is_empty() {
+                                String::new()
+                            } else {
+                                crate::tf!("；该脚本形态不支持：{}", ignored.join("、"))
+                            };
+                            strata_pending_msg = Some((
+                                crate::tf!(
+                                    "已保存 {} 号启动参数到 {}，下次启动生效{}",
+                                    s.num,
+                                    cfg.display(),
+                                    note
+                                ),
+                                false,
+                            ));
+                            strata_reset = true;
+                        }
+                        Err(e) => strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true)),
+                    }
+                } else {
+                    let content = s.read_content();
+                    let fresh = script::apply_strata_tune(&content, p);
+                    if fresh == content {
+                        let has_launch = script::has_launch_line(&content);
+                        let msg = if has_launch {
+                            i18n::t("参数没有变化，无需保存").to_string()
+                        } else {
+                            i18n::t("这个脚本里没有可写回的 launch 行，也没有 --config 运行配置，参数存不了")
+                                .to_string()
+                        };
+                        strata_pending_msg = Some((msg, !has_launch));
+                    } else {
+                        match s.write_content(&fresh) {
+                            Ok(_) => {
+                                strata_pending_msg = Some((
+                                    crate::tf!("已保存 {} 号启动参数，下次启动生效", s.num),
+                                    false,
+                                ));
+                                strata_reset = true;
+                            }
+                            Err(e) => {
+                                strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true))
+                            }
+                        }
+                    }
+                }
+            }
+            if ui.button(i18n::t("还原")).clicked() {
+                strata_reset = true;
+            }
+            if let Some(ref mname) = linked_strata_model {
+                if ui
+                    .button(i18n::t("同步到模型库"))
+                    .on_hover_text(crate::tf!("将当前调参写回模型库中的同名模型「{}」", mname))
+                    .clicked()
+                {
+                    sync_strata_to_model = Some((mname.clone(), p.clone()));
+                }
+            }
+            ui.label(
+                egui::RichText::new(i18n::t("上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认"))
+                    .weak()
+                    .size(12.0),
+            );
+        });
+        if strata_reset {
+            self.strata_params_num = None;
+            invalidate_script_health_cache(&s.path);
+        }
+        if let Some((mname, sp)) = sync_strata_to_model {
+            if let Some(entry) = self
+                .model_store
+                .models
+                .iter_mut()
+                .find(|x| x.name == mname)
+            {
+                script::sync_strata_params_to_model(entry, &sp);
+                if self.save_models() {
+                    self.edit_key = None;
+                    strata_pending_msg = Some((crate::tf!("已将参数同步到模型库：{}", mname), false));
+                }
+            }
+        }
+        if let Some((name, sp)) = save_strata_preset {
+            self.model_store.upsert_preset(model_store::TunePreset {
+                name: name.clone(),
+                engine: "strata".to_string(),
+                params: script::strata_params_to_model_params(&sp),
+            });
+            self.preset_name_buf.clear();
+            if self.save_models() {
+                strata_pending_msg = Some((crate::tf!("已保存自定义预设：{}", name), false));
+            }
+        }
+        if let Some((msg, err)) = strata_pending_msg {
+            self.set_msg(msg, err);
+        }
+        self.strata_config_extra_section(ui, s, &skey);
+        self.strata_auto_tune_section(ui, s, &skey, &model, &bin);
+    }
+}

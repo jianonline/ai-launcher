@@ -1,0 +1,359 @@
+//! 侧边栏右键菜单、启停、收藏、标签、删除与双击改名动作处理。
+
+use crate::*;
+
+pub(super) struct SidebarActions {
+    pub(super) delete_target: Option<SelectedItem>,
+    pub(super) reveal_target: Option<std::path::PathBuf>,
+    pub(super) open_editor_target: Option<std::path::PathBuf>,
+    pub(super) copy_url_target: Option<String>,
+    pub(super) copy_cmd_script: Option<std::path::PathBuf>,
+    pub(super) copy_cmd_model: Option<String>,
+    pub(super) ctx_export_model: Option<String>,
+    pub(super) ctx_start_script: Option<std::path::PathBuf>,
+    pub(super) ctx_stop_script: Option<std::path::PathBuf>,
+    pub(super) ctx_start_model: Option<String>,
+    pub(super) ctx_stop_model: Option<String>,
+    pub(super) ctx_pin_model: Option<String>,
+    pub(super) ctx_toggle_tag_model: Option<(String, String)>,
+    pub(super) ctx_relocate_model: Option<String>,
+    pub(super) ctx_tune_model: Option<String>,
+    pub(super) ctx_log_model: Option<String>,
+    pub(super) to_select: Option<SelectedItem>,
+    pub(super) commit_edit: Option<SelectedItem>,
+    pub(super) side_llama_dir: String,
+}
+
+impl App {
+    pub(super) fn handle_sidebar_actions(&mut self, ctx: &egui::Context, act: SidebarActions) {
+        let SidebarActions {
+            delete_target,
+            reveal_target,
+            open_editor_target,
+            copy_url_target,
+            copy_cmd_script,
+            copy_cmd_model,
+            ctx_export_model,
+            ctx_start_script,
+            ctx_stop_script,
+            ctx_start_model,
+            ctx_stop_model,
+            ctx_pin_model,
+            ctx_toggle_tag_model,
+            ctx_relocate_model,
+            ctx_tune_model,
+            ctx_log_model,
+            to_select,
+            commit_edit,
+            side_llama_dir,
+        } = act;
+        if let Some(p) = reveal_target {
+            match script::reveal_file(&p) {
+                Ok(m) => self.set_msg(m, false),
+                Err(e) => self.set_msg(e, true),
+            }
+        }
+        if let Some(p) = open_editor_target {
+            match script::open_with_default_app(&p) {
+                Ok(m) => self.set_msg(m, false),
+                Err(e) => self.set_msg(e, true),
+            }
+        }
+        if let Some(url) = copy_url_target {
+            ctx.copy_text(url.clone());
+            self.set_msg(crate::tf!("已复制 {}", url), false);
+        }
+        if let Some(sp) = copy_cmd_script {
+            if let Some(sc) = self.scripts.iter().find(|x| x.path == sp) {
+                let cmd = script::format_script_launch_command(sc);
+                ctx.copy_text(cmd);
+                self.set_msg(i18n::t("已复制完整启动命令"), false);
+            }
+        }
+        if let Some(mname) = copy_cmd_model {
+            if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname) {
+                let strata_bin = self
+                    .strata_slot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+                    .unwrap_or_default();
+                let lan_port = self.lan_port_for(ScriptKind::Llama);
+                let cmd = script::format_model_launch_command(
+                    &side_llama_dir,
+                    &strata_bin,
+                    m,
+                    lan_port.as_deref(),
+                );
+                ctx.copy_text(cmd);
+                self.set_msg(i18n::t("已复制完整启动命令"), false);
+            }
+        }
+        if let Some(mname) = ctx_export_model {
+            if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname).cloned() {
+                self.export_model_script_action(&m);
+            }
+        }
+        if let Some(sp) = ctx_start_script {
+            if let Some(s) = self.scripts.iter().find(|x| x.path == sp).cloned() {
+                if let Some(reason) = check_script_health(&s.path, s.kind) {
+                    invalidate_script_health_cache(&s.path);
+                    self.set_msg(crate::tf!("启动失败：{}", reason), true);
+                } else if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let tkey = script::script_key(&s);
+                    let all_scripts = self.scripts.clone();
+                    let paths2 = script::LaunchPaths {
+                        llama: side_llama_dir.clone(),
+                        sd: self.config.sd_path.clone(),
+                        comfy: self.config.comfy_path.clone(),
+                        strata: self.config.strata_path.clone(),
+                        comfy_pure: self.config.comfy_pure,
+                        open_browser: self.config.open_browser,
+                    };
+                    let lan_port = self.lan_port_for(s.kind);
+                    let busy = self.switch_busy.clone();
+                    let slot = self.switch_result.clone();
+                    let ctx2 = ctx.clone();
+                    self.set_msg(crate::tf!("正在启动 {} 号…", s.num), false);
+                    std::thread::spawn(move || {
+                        let _guard = proc::BusyGuard::new(busy);
+                        let res = script::start_script(&s, &all_scripts, &paths2, lan_port.as_deref());
+                        let failed = res.is_err();
+                        let msg = res.unwrap_or_else(|e| e);
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(BgActionResult::StartScript {
+                                tkey,
+                                stopped: Vec::new(),
+                                msg,
+                                failed,
+                            });
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
+            }
+        }
+        if let Some(sp) = ctx_stop_script {
+            if let Some(s) = self.scripts.iter().find(|x| x.path == sp).cloned() {
+                if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let stop_key = script::script_key(&s);
+                    let busy = self.switch_busy.clone();
+                    let slot = self.switch_result.clone();
+                    let ctx2 = ctx.clone();
+                    self.set_msg(crate::tf!("正在停止 {} 号…", s.num), false);
+                    std::thread::spawn(move || {
+                        let _guard = proc::BusyGuard::new(busy);
+                        let msg = script::stop_script(&s);
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(BgActionResult::Stop {
+                                keys: vec![stop_key],
+                                msg,
+                                reset_tab: false,
+                            });
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
+            }
+        }
+        if let Some(mname) = ctx_start_model {
+            if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname).cloned() {
+                self.spawn_model_start(ctx, side_llama_dir.clone(), m);
+            }
+        }
+        if let Some(mname) = ctx_stop_model {
+            if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname).cloned() {
+                self.spawn_model_stop(ctx, m);
+            }
+        }
+        if let Some(mname) = ctx_pin_model {
+            if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == mname) {
+                entry.pinned = !entry.pinned;
+                let now_pinned = entry.pinned;
+                if self.save_models() {
+                    let msg = if now_pinned {
+                        crate::tf!("已收藏置顶 {}", mname)
+                    } else {
+                        crate::tf!("已取消收藏 {}", mname)
+                    };
+                    self.set_msg(msg, false);
+                }
+            }
+        }
+        if let Some((mname, tag)) = ctx_toggle_tag_model {
+            if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == mname) {
+                let removed = if let Some(pos) = entry.tags.iter().position(|t| t.eq_ignore_ascii_case(&tag)) {
+                    entry.tags.remove(pos);
+                    true
+                } else {
+                    if entry.tags.len() < 10 {
+                        entry.tags.push(tag.clone());
+                    }
+                    false
+                };
+                if self.save_models() {
+                    self.edit_key = None;
+                    let msg = if removed {
+                        crate::tf!("已从 {} 移除标签 #{}", mname, tag)
+                    } else {
+                        crate::tf!("已为 {} 添加标签 #{}", mname, tag)
+                    };
+                    self.set_msg(msg, false);
+                }
+            }
+        }
+        if let Some(mname) = ctx_relocate_model {
+            self.spawn_picker(ctx, move || BgUiResult::PickedModelRelocate {
+                model_name: mname,
+                path: pick_gguf_file(),
+            });
+        }
+        if let Some(mname) = ctx_log_model {
+            self.selected = Some(SelectedItem::Model(mname));
+            self.tab = Tab::Log;
+            self.refresh_selected_log();
+        }
+        if let Some(mname) = ctx_tune_model {
+            if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname).cloned() {
+                if self.spawn_auto_tune(ctx, side_llama_dir.clone(), m.path.clone(), m.name.clone()) {
+                    self.set_msg(crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name), false);
+                }
+            }
+        }
+        if let Some(sel) = delete_target {
+            match sel.clone() {
+                SelectedItem::Script(path) => {
+                    if let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() {
+                        if s.running || s.loading {
+                            self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
+                        } else if let Err(e) = std::fs::remove_file(&s.path) {
+                            self.set_msg(crate::tf!("删除失败：{}", e), true);
+                        } else {
+                            let skey = script::script_key(&s);
+                            script::clear_launch_pid(&skey);
+                            script::clear_launch_mark(&skey);
+                            script::clear_port_override(&skey);
+                            self.launching.remove(&skey);
+                            self.was_running.remove(&skey);
+                            if self.edit_script_port_key.as_deref() == Some(skey.as_str()) {
+                                self.edit_script_port_key = None;
+                            }
+                            if self.tune_num.as_deref() == Some(skey.as_str()) {
+                                self.tune_num = None;
+                            }
+                            if self.strata_params_num.as_deref() == Some(skey.as_str()) {
+                                self.strata_params_num = None;
+                            }
+                            if self.strata_meta_path.as_ref() == Some(&s.path) {
+                                self.strata_meta_path = None;
+                            }
+                            if self.comfy_num.as_deref() == Some(skey.as_str()) {
+                                self.comfy_num = None;
+                            }
+                            self.set_msg(crate::tf!("已删除 {} 号脚本", s.num), false);
+                            if self.selected.as_ref() == Some(&sel) {
+                                self.selected = None;
+                            }
+                            self.refresh();
+                        }
+                    }
+                }
+                SelectedItem::Model(name) => {
+                    let is_running = self
+                        .model_store
+                        .models
+                        .iter()
+                        .find(|x| x.name == name)
+                        .is_some_and(|m| {
+                            let (r, l, _) = self.model_state(m);
+                            r || l
+                        });
+                    let is_tuning = self
+                        .tune_busy
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if is_running || is_tuning {
+                        self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
+                    } else {
+                        let mkey = format!("m:{}", name);
+                        script::clear_launch_pid(&mkey);
+                        script::clear_launch_mark(&mkey);
+                        script::clear_port_override(&mkey);
+                        self.model_states.remove(&name);
+                        if self
+                            .edit_key
+                            .as_deref()
+                            .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
+                        {
+                            self.edit_key = None;
+                        }
+                        self.model_store.remove(&name);
+                        if self.save_models() {
+                            self.set_msg(crate::tf!("已删除模型 {}", name), false);
+                        }
+                        if self.selected.as_ref() == Some(&sel) {
+                            self.selected = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(n) = to_select {
+            let changed = self.selected.as_ref() != Some(&n);
+            self.selected = Some(n);
+            if changed {
+                self.refresh_selected_log();
+            }
+            if matches!(self.tab, Tab::Settings | Tab::Library) {
+                self.tab = Tab::Detail;
+            }
+        }
+        if let Some(item) = commit_edit {
+            let new = self.editing_buf.trim().to_string();
+            self.editing = None;
+            match &item {
+                SelectedItem::Model(old) => {
+                    let is_running = self
+                        .model_store
+                        .models
+                        .iter()
+                        .find(|x| &x.name == old)
+                        .is_some_and(|m| {
+                            let (r, l, _) = self.model_state(m);
+                            r || l
+                        });
+                    let is_tuning = self
+                        .tune_busy
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if is_running || is_tuning {
+                        self.set_msg(i18n::t("模型正在运行或调优，请先停止再改名"), true);
+                    } else if self.model_store.rename(old, &new) {
+                        self.model_states.remove(old);
+                        if self.save_models() {
+                            if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == old) {
+                                self.selected = Some(SelectedItem::Model(new.clone()));
+                            }
+                            self.edit_key = None;
+                            self.set_msg(crate::tf!("已改名为 {}", new), false);
+                        }
+                    } else {
+                        self.set_msg(i18n::t("改名失败：名字为空或重名"), true);
+                    }
+                }
+                SelectedItem::Script(path) => {
+                    if new.is_empty() {
+                        self.set_msg(i18n::t("名字不能为空"), true);
+                    } else if let Some(sc) = self.scripts.iter().find(|x| &x.path == path) {
+                        match script::set_meta(&sc.path, "@name", &new) {
+                            Ok(_) => {
+                                self.set_msg(crate::tf!("已改名为 {}", new), false);
+                                self.refresh();
+                            }
+                            Err(e) => self.set_msg(crate::tf!("改名失败：{}", e), true),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

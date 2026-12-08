@@ -1,0 +1,608 @@
+//! 模型库详情面板：头部徽章、显存适配、运行时指标、启停按钮与日志/用量页。
+
+use super::model_form::ModelFormCtx;
+use crate::*;
+
+impl App {
+    pub(super) fn draw_model_panel(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        th: theme::Theme,
+        m: LlamaModel,
+    ) {
+        // 选中模型库模型：和脚本一样有状态卡 / 指标 / 调参
+        let (model_file_exists, live_sz) =
+            model_file_status_cached(ui.ctx(), &m.path).unwrap_or((true, m.file_size));
+        let eff_sz = if live_sz > 0 { live_sz } else { m.file_size };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&m.name).size(20.0).strong());
+            let star_lbl = if m.pinned { "★" } else { "☆" };
+            let star_color = if m.pinned { theme::WARN } else { th.text_weak };
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(star_lbl).color(star_color).size(16.0),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text(if m.pinned {
+                    i18n::t("取消收藏置顶")
+                } else {
+                    i18n::t("星标收藏置顶")
+                })
+                .clicked()
+            {
+                if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                    entry.pinned = !entry.pinned;
+                    let now_pinned = entry.pinned;
+                    if self.save_models() {
+                        let msg = if now_pinned {
+                            crate::tf!("已收藏置顶 {}", m.name)
+                        } else {
+                            crate::tf!("已取消收藏 {}", m.name)
+                        };
+                        self.set_msg(msg, false);
+                    }
+                }
+            }
+            if eff_sz > 0 {
+                theme::chip(ui, &fmt_bytes(eff_sz), th.text_weak);
+                if let Some(total_gb) = crate::ui::library::parse_total_vram_gb(&self.status.vram) {
+                    if let Some((fit, est_gb)) = crate::ui::library::estimate_model_fit(
+                        eff_sz,
+                        total_gb,
+                        cfg!(target_os = "macos"),
+                    ) {
+                        theme::chip(ui, fit.label(), fit.color()).on_hover_text(
+                            crate::tf!(
+                                "预计显存占用约 {} GB / 本机 {} GB",
+                                format!("{:.1}", est_gb),
+                                format!("{:.1}", total_gb)
+                            ),
+                        );
+                    }
+                }
+            }
+        });
+        let (mrunning, mloading, mport) = self.model_state(&m);
+        let mactive = mrunning || mloading;
+        let is_strata = script::resolve_engine(&m) == "strata";
+        let eng_label = if is_strata { "strata" } else { "llama" };
+        ui.label(egui::RichText::new(crate::tf!("{} · 端口 {}", eng_label, mport)).weak());
+        ui.add_space(8.0);
+
+        // 状态卡片（和脚本详情一致）
+        ui.horizontal(|ui| {
+            let (state, sc) = if mrunning {
+                (i18n::t("运行中"), egui::Color32::from_rgb(70, 200, 120))
+            } else if mloading {
+                (i18n::t("加载中…"), egui::Color32::from_rgb(230, 180, 60))
+            } else {
+                (i18n::t("已停止"), egui::Color32::from_rgb(150, 150, 150))
+            };
+            status_card(ui, i18n::t("状态"), state, sc);
+            status_card(ui, i18n::t("端口"), &format!(":{}", mport), egui::Color32::WHITE);
+            let mem_label = if cfg!(target_os = "macos") {
+                i18n::t("统一内存")
+            } else {
+                i18n::t("显存")
+            };
+            status_card(ui, mem_label, &self.status.vram, egui::Color32::WHITE);
+            status_card(ui, i18n::t("温度"), &self.status.temp, egui::Color32::WHITE);
+            status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
+        });
+
+        // 运行时指标：Strata 走 strata monitor，llama.cpp 走日志 + /metrics + /props
+        if is_strata {
+            if mactive {
+                self.spawn_strata_model_probe(ui.ctx(), &m, &mport);
+            }
+            let mkey = format!("m:{}", m.name);
+            let snap = self
+                .strata_cache
+                .lock()
+                .ok()
+                .and_then(|g| match g.as_ref() {
+                    Some((k, v)) if k == &mkey => Some(v.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let dash = "-/-".to_string();
+            let pv = snap
+                .prefill_tok_s
+                .map(|v| format!("{:.1} t/s", v))
+                .unwrap_or_else(|| dash.clone());
+            let ev = snap
+                .answer_tok_s
+                .map(|v| format!("{:.1} t/s", v))
+                .unwrap_or_else(|| dash.clone());
+            let ctx_s = snap
+                .context
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| dash.clone());
+            let occ = match (snap.held_tokens, snap.context) {
+                (Some(h), Some(c)) if c > 0 => format!("{:.0}%", (h as f64 / c as f64) * 100.0),
+                _ => dash.clone(),
+            };
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                status_card(ui, i18n::t("预填速度"), &pv, egui::Color32::from_rgb(80, 200, 120));
+                status_card(ui, i18n::t("解码速度"), &ev, egui::Color32::from_rgb(80, 200, 120));
+                status_card(ui, i18n::t("上下文占用"), &occ, egui::Color32::from_rgb(120, 170, 255));
+                status_card(ui, i18n::t("上下文"), &ctx_s, egui::Color32::from_rgb(200, 160, 255));
+            });
+            if mactive {
+                ui.add_space(6.0);
+                let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+                if ui
+                    .add_enabled(!bg_busy, egui::Button::new(i18n::t("复制 API Token")))
+                    .clicked()
+                {
+                    if m.params.no_api_key {
+                        self.set_msg(i18n::t("当前模型以 --no-api-key 启动，无需 API Token"), false);
+                    } else if !m.params.api_key.trim().is_empty() {
+                        let k = m.params.api_key.trim().to_string();
+                        ui.ctx().copy_text(k.clone());
+                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                    } else {
+                        let preset = script::strata_model_preset(&m);
+                        if self.spawn_bg_ui(ui.ctx(), move || {
+                            match script::strata_api_key_for_preset(&preset) {
+                                Some(k) => BgUiResult::CopyText {
+                                    msg: crate::tf!("已复制 API Token：{}", k),
+                                    text: k,
+                                },
+                                None => BgUiResult::Toast {
+                                    msg: i18n::t("取不到 API Token：请先启动一次该 Strata 模型再复制")
+                                        .to_string(),
+                                    err: true,
+                                },
+                            }
+                        }) {
+                            self.set_msg(i18n::t("正在读取 API Token…"), false);
+                        }
+                    }
+                }
+            }
+        } else {
+            let stats = self.llama_runtime_stats(ui.ctx(), &mport, mrunning);
+            let dash = "-/-".to_string();
+            let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };
+            let ev = if stats.eval_speed.is_empty() { &dash } else { &stats.eval_speed };
+            let da = if stats.draft_accept.is_empty() { &dash } else { &stats.draft_accept };
+            let kv = if stats.kv_ctx.is_empty() { &dash } else { &stats.kv_ctx };
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                status_card(ui, i18n::t("预填速度"), pv, egui::Color32::from_rgb(80, 200, 120));
+                status_card(ui, i18n::t("解码速度"), ev, egui::Color32::from_rgb(80, 200, 120));
+                status_card(ui, i18n::t("草稿接受率"), da, egui::Color32::from_rgb(120, 170, 255));
+                status_card(ui, i18n::t("KV 缓存"), kv, egui::Color32::from_rgb(200, 160, 255));
+            });
+        }
+
+        if model_file_exists {
+            if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
+                if !st.missing.is_empty() {
+                    ui.add_space(4.0);
+                    if st.missing.len() == 1 && model_has_external_shard(&m) {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::chip(
+                                ui,
+                                i18n::t("--shard 已挂载 ✓"),
+                                egui::Color32::from_rgb(70, 200, 120),
+                            )
+                            .on_hover_text(&m.params.shard);
+                            ui.label(
+                                egui::RichText::new(i18n::t(
+                                    "已用 --shard 替代缺失分片，无需手动硬链接 00002",
+                                ))
+                                .weak()
+                                .size(11.5),
+                            );
+                        });
+                    } else {
+                        ui.colored_label(
+                            theme::ERR,
+                            crate::tf!(
+                                "⚠ 分片模型不完整（{}/{}），缺少分片：{}",
+                                st.present,
+                                st.total,
+                                format_missing_shards(&st.missing)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if model_file_exists && !script::is_strata_file(&m.path) {
+            if let Some(meta) = gguf_meta_cached(ui.ctx(), &m.path) {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("GGUF 规格")).weak().size(11.5));
+                    if !meta.arch.is_empty() {
+                        theme::chip(ui, &meta.arch, th.text_weak);
+                    }
+                    if !meta.size_label.is_empty() {
+                        theme::chip(ui, &meta.size_label, egui::Color32::from_rgb(120, 170, 255));
+                    }
+                    if let Some(qname) = meta.quant_name() {
+                        theme::chip(ui, qname, egui::Color32::from_rgb(200, 160, 255));
+                    }
+                    if meta.block_count > 0 {
+                        theme::chip(ui, &crate::tf!("{} 层", meta.block_count), th.text_weak);
+                    }
+                    if meta.embedding_length > 0 {
+                        let r = theme::chip(ui, &format!("dim {}", meta.embedding_length), th.text_weak);
+                        if meta.feed_forward_length > 0 {
+                            r.on_hover_text(crate::tf!(
+                                "隐藏层维度 {} · FFN 维度 {}",
+                                meta.embedding_length,
+                                meta.feed_forward_length
+                            ));
+                        }
+                    }
+                    if meta.context_length > 0 {
+                        let ctx_lbl = if meta.context_length >= 1024 && meta.context_length % 1024 == 0 {
+                            format!("{}K", meta.context_length / 1024)
+                        } else {
+                            meta.context_length.to_string()
+                        };
+                        theme::chip(ui, &crate::tf!("原生 ctx {}", ctx_lbl), th.text_weak);
+                    }
+                    if meta.head_count > 0 {
+                        let r = theme::chip(
+                            ui,
+                            &format!("Q {} / KV {}", meta.head_count, meta.head_count_kv),
+                            th.text_weak,
+                        );
+                        if meta.key_length > 0 || meta.value_length > 0 {
+                            r.on_hover_text(format!(
+                                "head_dim K={} / V={}",
+                                meta.key_length,
+                                meta.value_length
+                            ));
+                        }
+                    }
+                    let kv_per_k = meta.kv_bytes_per_token().saturating_mul(1024);
+                    if kv_per_k > 0 {
+                        let kv_str = fmt_bytes(kv_per_k);
+                        theme::chip(ui, &crate::tf!("KV/1K ≈ {}", kv_str), th.text_weak).on_hover_text(
+                            crate::tf!(
+                                "F16 KV 缓存理论开销：每 1024 token 约 {}（量化 KV 如 Q8_0/Q4_0 可减半或更低）",
+                                kv_str
+                            ),
+                        );
+                    }
+                    if meta.vocab_size > 0 {
+                        let v_lbl = if meta.vocab_size >= 1000 {
+                            format!("{}K", (meta.vocab_size + 500) / 1000)
+                        } else {
+                            meta.vocab_size.to_string()
+                        };
+                        theme::chip(ui, &crate::tf!("词表 {}", v_lbl), th.text_weak)
+                            .on_hover_text(crate::tf!("词表大小：{} tokens", fmt_num(meta.vocab_size)));
+                    }
+                    if meta.rope_freq_base > 0.0 {
+                        let rope_lbl = if meta.rope_freq_base >= 1_000_000.0 {
+                            let m_val = meta.rope_freq_base / 1_000_000.0;
+                            if (m_val - m_val.round()).abs() < 0.01 {
+                                format!("RoPE {}M", m_val.round() as u64)
+                            } else {
+                                format!("RoPE {:.1}M", m_val)
+                            }
+                        } else if meta.rope_freq_base >= 1_000.0 {
+                            let k_val = meta.rope_freq_base / 1_000.0;
+                            if (k_val - k_val.round()).abs() < 0.01 {
+                                format!("RoPE {}K", k_val.round() as u64)
+                            } else {
+                                format!("RoPE {:.1}K", k_val)
+                            }
+                        } else {
+                            format!("RoPE {:.0}", meta.rope_freq_base)
+                        };
+                        theme::chip(ui, &rope_lbl, th.text_weak);
+                    }
+                    if meta.full_attention_interval > 1 {
+                        theme::chip(
+                            ui,
+                            &crate::tf!("混合注意力 1/{}", meta.full_attention_interval),
+                            th.text_weak,
+                        );
+                    }
+                    if meta.sliding_window > 0 {
+                        let sw_lbl = if meta.sliding_window >= 1024 && meta.sliding_window % 1024 == 0 {
+                            format!("{}K", meta.sliding_window / 1024)
+                        } else {
+                            meta.sliding_window.to_string()
+                        };
+                        theme::chip(ui, &crate::tf!("滑窗 {}", sw_lbl), th.text_weak);
+                    }
+                    if meta.expert_count > 0 {
+                        let moe_lbl = if meta.expert_used_count > 0 {
+                            crate::tf!("MoE {}/{} 专家", meta.expert_used_count, meta.expert_count)
+                        } else {
+                            crate::tf!("MoE {} 专家", meta.expert_count)
+                        };
+                        theme::chip(ui, &moe_lbl, th.text_weak);
+                    }
+                    if meta.tensor_count > 0 {
+                        theme::chip(ui, &crate::tf!("{} 张量", meta.tensor_count), th.text_weak);
+                    }
+                    let tpl_lbl = if meta.has_chat_template {
+                        i18n::t("内置聊天模板 ✓")
+                    } else {
+                        i18n::t("无内置模板")
+                    };
+                    let tpl_color = if meta.has_chat_template {
+                        egui::Color32::from_rgb(80, 200, 120)
+                    } else {
+                        th.text_weak
+                    };
+                    theme::chip(ui, tpl_lbl, tpl_color);
+                });
+                let mut sub_parts: Vec<&str> = Vec::new();
+                if !meta.name.trim().is_empty() {
+                    sub_parts.push(meta.name.trim());
+                }
+                if !meta.organization.trim().is_empty() {
+                    sub_parts.push(meta.organization.trim());
+                }
+                if !meta.license.trim().is_empty() {
+                    sub_parts.push(meta.license.trim());
+                }
+                if !sub_parts.is_empty() {
+                    ui.label(
+                        egui::RichText::new(sub_parts.join(" · "))
+                            .weak()
+                            .size(11.0),
+                    );
+                }
+                if !meta.chat_template.is_empty() {
+                    egui::CollapsingHeader::new(i18n::t("查看聊天模板"))
+                        .id_salt(format!("chat_tpl_{}", m.name))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            if ui.small_button(i18n::t("复制模板")).clicked() {
+                                ui.ctx().copy_text(meta.chat_template.clone());
+                                self.set_msg(i18n::t("已复制聊天模板"), false);
+                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt(format!("chat_tpl_scroll_{}", m.name))
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&meta.chat_template)
+                                            .monospace()
+                                            .size(11.0),
+                                    );
+                                });
+                        });
+                }
+            }
+        }
+
+        ui.add_space(10.0);
+
+        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+        let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let can_start = model_file_exists && (is_strata || !llama_dir.is_empty());
+        ui.horizontal(|ui| {
+            if can_start
+                && !mactive
+                && ui
+                    .add_enabled(!action_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
+                    .clicked()
+            {
+                self.spawn_model_start(ctx, llama_dir.clone(), m.clone());
+            }
+            if mactive
+                && ui
+                    .add_enabled(!action_busy, egui::Button::new(i18n::t("停止")).min_size(egui::vec2(110.0, 40.0)))
+                    .clicked()
+            {
+                self.spawn_model_stop(ctx, m.clone());
+            }
+            if ui
+                .add_enabled(mrunning, egui::Button::new(i18n::t("打开网页")).min_size(egui::vec2(110.0, 40.0)))
+                .clicked()
+            {
+                open_in_browser(&format!("http://127.0.0.1:{}/", mport));
+            }
+            if model_file_exists
+                && !llama_dir.is_empty()
+                && !is_strata
+                && ui
+                    .add_enabled(!mactive && !tune_busy, egui::Button::new(i18n::t("自动调优")).min_size(egui::vec2(110.0, 40.0)))
+                    .clicked()
+                && self.spawn_auto_tune(
+                    ui.ctx(),
+                    llama_dir.clone(),
+                    m.path.clone(),
+                    m.name.clone(),
+                ) {
+                    self.set_msg(crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name), false);
+                }
+            if action_busy || tune_busy {
+                ui.spinner();
+            }
+        });
+
+        if !model_file_exists && !mactive {
+            let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+            ui.add_space(6.0);
+            egui::Frame::none()
+                .fill(if th.dark {
+                    egui::Color32::from_rgb(58, 24, 24)
+                } else {
+                    egui::Color32::from_rgb(254, 226, 226)
+                })
+                .stroke(egui::Stroke::new(1.0_f32, theme::ERR))
+                .rounding(8.0)
+                .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(i18n::t(
+                                "⚠ 模型文件不存在（可能已被移动、删除或外接盘未挂载）",
+                            ))
+                            .size(12.0)
+                            .color(theme::ERR),
+                        );
+                        if ui
+                            .add_enabled(
+                                !picking,
+                                egui::Button::new(i18n::t("重新定位文件")).small(),
+                            )
+                            .clicked()
+                        {
+                            let model_name = m.name.clone();
+                            self.spawn_picker(ui.ctx(), move || {
+                                BgUiResult::PickedModelRelocate {
+                                    model_name,
+                                    path: pick_gguf_file(),
+                                }
+                            });
+                        }
+                    });
+                });
+        }
+
+        if !mactive {
+            self.external_port_banner(ui, &mport);
+        }
+        ui.add_space(8.0);
+
+        if self.tab == Tab::Tune {
+            self.model_tune_tab(ui, &m);
+        } else if self.tab == Tab::Log {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.log_show_launch, false, i18n::t("运行日志"));
+                ui.selectable_value(&mut self.log_show_launch, true, i18n::t("操作记录"));
+                ui.separator();
+                if !self.log_show_launch {
+                    for (lvl, label) in [(0u8, i18n::t("全部")), (1u8, "WARN+"), (2u8, "ERROR")] {
+                        if theme::pill(ui, label, self.log_level_filter == lvl).clicked() {
+                            self.log_level_filter = lvl;
+                        }
+                    }
+                    ui.separator();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.log_search)
+                        .hint_text(i18n::t("搜索日志关键词…"))
+                        .desired_width(145.0),
+                );
+                if !self.log_search.is_empty()
+                    && ui
+                        .small_button("×")
+                        .on_hover_text(i18n::t("清空搜索"))
+                        .clicked()
+                {
+                    self.log_search.clear();
+                }
+                if theme::pill(ui, i18n::t("自动换行"), self.log_wrap).clicked() {
+                    self.log_wrap = !self.log_wrap;
+                }
+                ui.separator();
+                if ui.button(i18n::t("刷新日志")).clicked() {
+                    self.log_cache = script::read_model_log_tail(&m, 200);
+                    self.log_gen = self.log_gen.wrapping_add(1);
+                }
+                if ui.button(i18n::t("复制全部")).clicked() {
+                    let text = if self.log_show_launch {
+                        let joined = self.launch_log.join("\n");
+                        crate::ui::logs::filter_log_lines(&joined, 0, &self.log_search)
+                    } else {
+                        crate::ui::logs::filter_log_lines(
+                            &self.log_cache,
+                            self.log_level_filter,
+                            &self.log_search,
+                        )
+                    };
+                    if text.trim().is_empty() {
+                        self.set_msg(i18n::t("暂无可复制的日志内容"), false);
+                    } else {
+                        ui.ctx().copy_text(text);
+                        self.set_msg(i18n::t("已复制全部日志"), false);
+                    }
+                }
+                if ui.button(i18n::t("清空日志")).clicked() {
+                    if script::clear_model_log(&m) {
+                        self.log_cache.clear();
+                        self.log_gen = self.log_gen.wrapping_add(1);
+                        self.set_msg(i18n::t("日志已清空"), false);
+                    } else {
+                        self.set_msg(i18n::t("日志被占用，等模型停稳再清"), true);
+                    }
+                }
+                let mlog = script::model_log_path_display(&m);
+                if !mlog.is_empty()
+                    && ui
+                        .small_button(i18n::t("打开所在位置"))
+                        .on_hover_text(&mlog)
+                        .clicked()
+                {
+                    match script::reveal_file(std::path::Path::new(&mlog)) {
+                        Ok(msg) => self.set_msg(msg, false),
+                        Err(e) => self.set_msg(e, true),
+                    }
+                }
+                ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
+                ui.monospace(mlog);
+            });
+            // 用满剩余高度：日志短的时候也不会在下方留一大块空白
+            if self.log_show_launch {
+                if self.launch_log.is_empty() {
+                    ui.label(egui::RichText::new(i18n::t("还没有启动记录")).weak());
+                } else {
+                    let joined = self.launch_log.join("\n");
+                    let filtered = crate::ui::logs::filter_log_lines(&joined, 0, &self.log_search);
+                    let shown: &str = if filtered.is_empty() {
+                        i18n::t("（当前筛选下没有匹配的日志行）")
+                    } else {
+                        filtered.as_str()
+                    };
+                    crate::ui::logs::show_log_scroll(ui, "model_log_launch", shown, self.log_wrap);
+                }
+            } else {
+                let filtered = crate::ui::logs::filter_log_lines(
+                    &self.log_cache,
+                    self.log_level_filter,
+                    &self.log_search,
+                );
+                let text: &str = if self.log_cache.is_empty() {
+                    i18n::t("（暂无日志，启动模型后写入）")
+                } else if filtered.is_empty() {
+                    i18n::t("（当前筛选下没有匹配的日志行）")
+                } else {
+                    filtered.as_str()
+                };
+                crate::ui::logs::show_log_scroll(ui, "model_log_live", text, self.log_wrap);
+            }
+        } else if self.tab == Tab::Usage {
+            let strata_opt = if is_strata {
+                Some(UsageStrata::ModelPreset {
+                    cache_id: format!("m:{}", m.name),
+                    preset: script::strata_model_preset(&m),
+                })
+            } else {
+                None
+            };
+            self.usage_tab(ui, &mport, strata_opt);
+        } else {
+            self.draw_model_detail_form(
+                ui,
+                ModelFormCtx {
+                    m: &m,
+                    mport: &mport,
+                    is_strata,
+                    mrunning,
+                    model_file_exists,
+                },
+            );
+        }
+    }
+}
