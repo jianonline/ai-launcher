@@ -1102,7 +1102,7 @@ impl App {
                 } else {
                     for (i, d) in self.config.model_dirs.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            let ok = std::path::Path::new(d).is_dir();
+                            let ok = dir_exists_cached(ui.ctx(), d);
                             ui.label(
                                 egui::RichText::new(d)
                                     .monospace()
@@ -1115,7 +1115,7 @@ impl App {
                         });
                     }
                 }
-                let suggested = discover_common_model_dirs(&self.config.model_dirs);
+                let suggested = common_model_dirs_cached(ui.ctx(), &self.config.model_dirs);
                 if !suggested.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("发现本机目录：")).weak().size(11.0));
@@ -1129,10 +1129,12 @@ impl App {
             });
             if let Some(i) = remove_dir_idx {
                 self.config.model_dirs.remove(i);
+                invalidate_common_model_dirs_cache();
                 let _ = self.save_config();
             }
             if let Some(s) = add_suggested {
                 self.register_model_dir(std::path::Path::new(&s));
+                invalidate_common_model_dirs_cache();
             }
         }
 
@@ -1196,15 +1198,32 @@ impl App {
                 });
                 if !self.hub_repo_files.is_empty() {
                     ui.separator();
-                    if !self.hub_repo_label.is_empty() {
-                        ui.label(egui::RichText::new(&self.hub_repo_label).weak().size(11.5));
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if !self.hub_repo_label.is_empty() {
+                            ui.label(egui::RichText::new(&self.hub_repo_label).weak().size(11.5));
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.hub_file_filter)
+                                .desired_width(170.0)
+                                .hint_text(i18n::t("筛选量化 / 文件名…")),
+                        );
+                        if !self.hub_file_filter.is_empty() && ui.small_button("×").clicked() {
+                            self.hub_file_filter.clear();
+                        }
+                    });
                     let visible_models = crate::model_hub::visible_model_files(&self.hub_repo_files);
+                    let fq = self.hub_file_filter.trim().to_ascii_lowercase();
+                    let hub_vram_gb = parse_total_vram_gb(&self.status.vram);
                     egui::ScrollArea::vertical()
                         .id_salt("hub_files_scroll")
                         .max_height(190.0)
                         .show(ui, |ui| {
+                            let mut matched = 0usize;
                             for mf in &visible_models {
+                                if !fq.is_empty() && !mf.path.to_ascii_lowercase().contains(&fq) {
+                                    continue;
+                                }
+                                matched += 1;
                                 let total_sz = crate::model_hub::grouped_model_size(&self.hub_repo_files, mf);
                                 let sz_str = if total_sz > 0 { fmt_bytes(total_sz) } else { String::new() };
                                 let shard_note = mf
@@ -1218,9 +1237,29 @@ impl App {
                                     format!("{}  ({}{})", mf.path, sz_str, shard_note)
                                 };
                                 let selected = self.hub_selected_model == mf.path;
-                                if ui.selectable_label(selected, label).clicked() {
-                                    self.hub_selected_model = mf.path.clone();
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        self.hub_selected_model = mf.path.clone();
+                                    }
+                                    if let Some(total_gb) = hub_vram_gb {
+                                        if let Some((fit, est_gb)) = estimate_model_fit(
+                                            total_sz,
+                                            total_gb,
+                                            cfg!(target_os = "macos"),
+                                        ) {
+                                            theme::chip(ui, fit.label(), fit.color()).on_hover_text(
+                                                crate::tf!(
+                                                    "预计显存占用约 {} GB / 本机 {} GB",
+                                                    format!("{:.1}", est_gb),
+                                                    format!("{:.1}", total_gb)
+                                                ),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            if matched == 0 {
+                                ui.label(egui::RichText::new(i18n::t("没有匹配的模型文件")).weak().size(11.5));
                             }
                         });
                     let vis_files = crate::model_hub::visible_vision_files(&self.hub_repo_files);
@@ -1260,7 +1299,9 @@ impl App {
                         .lock()
                         .map(|g| g.clone())
                         .unwrap_or_default();
-                    let frac = if prog.current_total > 0 {
+                    let frac = if prog.total_all > 0 && prog.total_files > 1 {
+                        (prog.total_done as f32 / prog.total_all as f32).clamp(0.0, 1.0)
+                    } else if prog.current_total > 0 {
                         (prog.current_done as f32 / prog.current_total as f32).clamp(0.0, 1.0)
                     } else {
                         0.0
@@ -1269,14 +1310,25 @@ impl App {
                         ui.spinner();
                         let done_s = fmt_bytes(prog.current_done);
                         let tot_s = if prog.current_total > 0 { fmt_bytes(prog.current_total) } else { "?".into() };
+                        let speed_s = if prog.speed_bps >= 1024 {
+                            format!(" · {}/s", fmt_bytes(prog.speed_bps))
+                        } else {
+                            String::new()
+                        };
+                        let eta_s = prog
+                            .eta_secs
+                            .map(|sec| format!(" · ETA {}", fmt_eta(sec)))
+                            .unwrap_or_default();
                         ui.label(
                             egui::RichText::new(crate::tf!(
-                                "正在下载 ({}/{}) {} — {} / {}",
+                                "正在下载 ({}/{}) {} — {} / {}{}{}",
                                 prog.file_idx.max(1).to_string(),
                                 prog.total_files.max(1).to_string(),
                                 prog.current_name,
                                 done_s,
-                                tot_s
+                                tot_s,
+                                speed_s,
+                                eta_s
                             ))
                             .color(theme::ACCENT)
                             .size(12.0),
@@ -1285,7 +1337,7 @@ impl App {
                             do_hub_cancel_dl = true;
                         }
                     });
-                    if prog.current_total > 0 {
+                    if prog.current_total > 0 || prog.total_all > 0 {
                         let pb_w = ui.available_width().clamp(160.0, 360.0);
                         ui.add(
                             egui::ProgressBar::new(frac)
@@ -1333,11 +1385,13 @@ impl App {
                 match crate::model_hub::parse_hub_input(&self.hub_input, self.hub_hf_mirror, self.hub_source) {
                     Ok(target) => {
                         if !self.hub_fetch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                            let label = match &target {
+                            let (label, repo_id) = match &target {
                                 crate::model_hub::HubTarget::Repo { source, repo_id, .. } => {
-                                    format!("{} · {}", source.label(), repo_id)
+                                    (format!("{} · {}", source.label(), repo_id), Some(repo_id.clone()))
                                 }
-                                crate::model_hub::HubTarget::DirectFile { filename, .. } => filename.clone(),
+                                crate::model_hub::HubTarget::DirectFile { filename, .. } => {
+                                    (filename.clone(), None)
+                                }
                             };
                             let preselect = match &target {
                                 crate::model_hub::HubTarget::Repo { preselect_file, .. } => preselect_file.clone(),
@@ -1355,6 +1409,7 @@ impl App {
                                 if let Ok(mut g) = results.lock() {
                                     g.push(BgUiResult::HubRepoFiles {
                                         label,
+                                        repo_id,
                                         files,
                                         preselect_file: preselect,
                                     });
@@ -1377,11 +1432,32 @@ impl App {
                     &self.hub_selected_model,
                     vis_opt,
                 );
+                let raw_dir = self.hub_download_dir.trim().to_string();
+                let eff_dir = if !raw_dir.is_empty() {
+                    raw_dir
+                } else if let Some(first) = self.config.model_dirs.first() {
+                    self.hub_download_dir = first.clone();
+                    first.clone()
+                } else {
+                    String::new()
+                };
                 if queue.is_empty() {
                     self.set_msg(i18n::t("请先选择要下载的模型文件"), true);
+                } else if eff_dir.is_empty() {
+                    self.set_msg(i18n::t("请先指定模型保存目录"), true);
                 } else if !self.hub_dl_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    if self.config.hub_download_dir != eff_dir {
+                        self.config.hub_download_dir = eff_dir.clone();
+                        let _ = self.save_config();
+                    }
                     self.hub_dl_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-                    let dest_root = std::path::PathBuf::from(self.hub_download_dir.trim());
+                    let base_root = std::path::PathBuf::from(&eff_dir);
+                    let dest_root = if !self.hub_repo_id.trim().is_empty() {
+                        base_root.join(crate::model_hub::safe_repo_subdir(&self.hub_repo_id))
+                    } else {
+                        base_root
+                    };
+                    let total_all: u64 = queue.iter().map(|it| it.size).sum();
                     let proxy = self.config.proxy.clone();
                     let hf_token = self.config.hf_token.clone();
                     let busy = self.hub_dl_busy.clone();
@@ -1396,10 +1472,15 @@ impl App {
                         if let Ok(mut g) = prog.lock() {
                             g.active = true;
                             g.total_files = queue.len();
+                            g.total_done = 0;
+                            g.total_all = total_all;
+                            g.speed_bps = 0;
+                            g.eta_secs = None;
                         }
                         let mut model_paths: Vec<std::path::PathBuf> = Vec::new();
                         let mut mmproj_path: Option<std::path::PathBuf> = None;
                         let mut err_out: Option<String> = None;
+                        let mut completed_before: u64 = 0;
                         for (idx, item) in queue.iter().enumerate() {
                             if let Ok(mut g) = prog.lock() {
                                 g.file_idx = idx + 1;
@@ -1412,6 +1493,8 @@ impl App {
                                 &item.url,
                                 &dest,
                                 item.size,
+                                item.sha256.as_deref(),
+                                completed_before,
                                 &proxy,
                                 &hf_token,
                                 &cancel,
@@ -1419,6 +1502,8 @@ impl App {
                                 Some(&ctx2),
                             ) {
                                 Ok(p) => {
+                                    let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(item.size);
+                                    completed_before = completed_before.saturating_add(sz);
                                     if vis_selected.as_deref() == Some(item.path.as_str()) || item.is_vision {
                                         mmproj_path = Some(p);
                                     } else {
@@ -1434,9 +1519,22 @@ impl App {
                         if let Ok(mut g) = prog.lock() {
                             g.active = false;
                         }
+                        let scanned_models = if err_out.is_none() {
+                            if let Some(primary) = model_paths.first().cloned() {
+                                let mut sm = probe_scanned_model(primary);
+                                if let Some(ref vp) = mmproj_path {
+                                    sm.mmproj = vp.display().to_string();
+                                }
+                                vec![sm]
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
                         if let Ok(mut g) = results.lock() {
                             g.push(BgUiResult::HubDownloadDone {
-                                model_paths,
+                                scanned_models,
                                 mmproj_path,
                                 error: err_out,
                             });
@@ -2460,6 +2558,113 @@ impl App {
             }
         }
     }
+}
+
+/// 格式化预计剩余时间（如 `02:15` 或 `1:05:30`）。
+fn fmt_eta(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{}:{:02}:{:02}", h, m, s)
+    } else {
+        format!("{:02}:{:02}", m, s)
+    }
+}
+
+/// 后台缓存目录存在性（8 秒 TTL），避免「常用模型目录」展开时每帧在 UI 线程同步 stat 磁盘。
+fn dir_exists_cached(ctx: &egui::Context, dir: &str) -> bool {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let mut cached = true;
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((t, v)) = g.get(dir) {
+            cached = *v;
+            if now.duration_since(*t) < Duration::from_secs(8) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(dir.to_string()))
+            .unwrap_or(false);
+        if start {
+            let owned = dir.to_string();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let ok = std::path::Path::new(&owned).is_dir();
+                let ts = Instant::now();
+                if let Ok(mut g) = cell.lock() {
+                    if g.len() > 128 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                    }
+                    g.insert(owned.clone(), (ts, ok));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
+}
+
+type CommonDirsEntry = (std::time::Instant, Vec<String>, Vec<String>);
+static COMMON_DIRS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CommonDirsEntry>>> =
+    std::sync::OnceLock::new();
+static COMMON_DIRS_BUSY: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+    std::sync::OnceLock::new();
+
+fn invalidate_common_model_dirs_cache() {
+    if let Some(cell) = COMMON_DIRS_CACHE.get() {
+        if let Ok(mut g) = cell.lock() {
+            *g = None;
+        }
+    }
+}
+
+/// 后台异步探测本机常见模型目录（10 秒 TTL），避免 Windows 下休眠盘/网络盘阻塞 UI 渲染。
+fn common_model_dirs_cached(ctx: &egui::Context, existing: &[String]) -> Vec<String> {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let cell = COMMON_DIRS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let busy = COMMON_DIRS_BUSY.get_or_init(|| std::sync::atomic::AtomicBool::new(false));
+    let now = Instant::now();
+    let mut cached = Vec::new();
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((t, ref snap_existing, ref found)) = *g {
+            if snap_existing.as_slice() == existing {
+                cached = found.clone();
+                if now.duration_since(t) < Duration::from_secs(10) {
+                    stale = false;
+                }
+            }
+        }
+    }
+    if stale && !busy.swap(true, Ordering::SeqCst) {
+        let ex_owned = existing.to_vec();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let found = discover_common_model_dirs(&ex_owned);
+            if let Ok(mut g) = cell.lock() {
+                *g = Some((Instant::now(), ex_owned, found));
+            }
+            busy.store(false, Ordering::SeqCst);
+            ctx2.request_repaint();
+        });
+    }
+    cached
 }
 
 /// 缓存同目录视觉文件探测结果（5 秒 TTL，后台异步刷新），避免模型库页面在 UI 线程同步 read_dir。

@@ -1024,16 +1024,26 @@ pub(crate) fn export_model_to_script_in(
 
     if is_strata {
         let mut args = build_strata_direct_args(model, "__AI_PORT__", false);
+        let mut replace_next_access = false;
         for a in &mut args {
-            if a == "__AI_PORT__" {
+            if replace_next_access {
+                *a = if is_win {
+                    "%STRATA_ACCESS%".into()
+                } else {
+                    "${STRATA_ACCESS}".into()
+                };
+                replace_next_access = false;
+            } else if a == "--access" {
+                replace_next_access = true;
+            } else if a == "__AI_PORT__" {
                 *a = if is_win { "%PORT%".into() } else { "${PORT}".into() };
             }
         }
         let joined_args: String = args
             .iter()
             .map(|a| {
-                if !is_win && a == "${PORT}" {
-                    "\"${PORT}\"".to_string()
+                if !is_win && (a == "${PORT}" || a == "${STRATA_ACCESS}") {
+                    format!("\"{}\"", a)
                 } else {
                     shell_quote_arg(a)
                 }
@@ -1046,6 +1056,8 @@ pub(crate) fn export_model_to_script_in(
             strata_bin.trim()
         };
         if is_win {
+            lines.push("set \"STRATA_ACCESS=local\"".to_string());
+            lines.push("if \"%LAN_HOST%\"==\"0.0.0.0\" set \"STRATA_ACCESS=lan\"".to_string());
             lines.push("if \"%STRATA%\"==\"\" if exist \"%~dp0..\\strata-path.bat\" call \"%~dp0..\\strata-path.bat\"".to_string());
             lines.push(format!("if \"%STRATA%\"==\"\" set \"STRATA={}\"", fallback_bin));
             let is_cmd = fallback_bin.to_ascii_lowercase().ends_with(".cmd")
@@ -1056,6 +1068,8 @@ pub(crate) fn export_model_to_script_in(
                 lines.push(format!("\"%STRATA%\" {}", joined_args));
             }
         } else {
+            lines.push("STRATA_ACCESS=local".to_string());
+            lines.push("if [ \"$LAN_HOST\" = \"0.0.0.0\" ]; then STRATA_ACCESS=lan; fi".to_string());
             lines.push(format!("STRATA_BIN=\"${{STRATA_BIN:-{}}}\"", fallback_bin));
             lines.push(format!("exec \"$STRATA_BIN\" {}", joined_args));
         }
@@ -1419,6 +1433,10 @@ pub fn start_strata_direct(
     if !std::path::Path::new(&m.path).is_file() {
         return Err(crate::tf!("模型文件不存在：{}", m.path));
     }
+    let mm = m.mmproj.trim();
+    if !mm.is_empty() && !std::path::Path::new(mm).is_file() {
+        return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
+    }
 
     let port = port_override
         .map(|p| p.trim())
@@ -1583,17 +1601,12 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     }
 }
 
-/// 直接启动模型的日志路径。
+/// 直接启动模型的日志路径（统一落盘到应用数据目录，避免污染 macOS / Linux 用户主目录）。
 fn model_log_path(model: &crate::model_store::LlamaModel) -> PathBuf {
-    #[cfg(target_os = "windows")]
-    let home = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
-    #[cfg(not(target_os = "windows"))]
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-
     let safe_name = model
         .name
         .replace(['/', '\\', ' ', ':', '*', '?', '"', '<', '>', '|'], "_");
-    PathBuf::from(format!("{}/ai-launcher", home)).join(format!("{}.log", safe_name))
+    crate::engine::appdata_dir().join(format!("{}.log", safe_name))
 }
 
 /// 模型日志文件路径（给 UI 显示用）。

@@ -153,11 +153,12 @@ pub(crate) enum BgUiResult {
     PickedHubDownloadDir(Option<std::path::PathBuf>),
     HubRepoFiles {
         label: String,
+        repo_id: Option<String>,
         files: Result<Vec<model_hub::HubFileEntry>, String>,
         preselect_file: Option<String>,
     },
     HubDownloadDone {
-        model_paths: Vec<std::path::PathBuf>,
+        scanned_models: Vec<ScannedModel>,
         mmproj_path: Option<std::path::PathBuf>,
         error: Option<String>,
     },
@@ -334,6 +335,8 @@ struct App {
     /// 日志缓存 + 实际日志路径缓存 + 日志解析指标缓存（避免每帧 read_dir 和重复解析）
     log_cache: String,
     log_actual_path_cache: String,
+    /// 上次读取日志的文件签名（路径 + 字节数 + 修改时间），避免后台轮询重复读盘
+    log_file_sig: Option<(String, u64, std::time::SystemTime)>,
     /// 日志缓存的代次号：每次 `refresh_selected_log` 真正重读日志就 +1，
     /// 用它判断是否需要重新解析，避免每帧对整段日志做哈希。
     log_gen: u64,
@@ -448,6 +451,8 @@ struct App {
     hub_hf_mirror: bool,
     hub_fetch_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     hub_repo_label: String,
+    hub_repo_id: String,
+    hub_file_filter: String,
     hub_repo_files: Vec<model_hub::HubFileEntry>,
     hub_selected_model: String,
     hub_selected_vision: String,
@@ -643,6 +648,7 @@ impl App {
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_cache: String::new(),
             log_actual_path_cache: String::new(),
+            log_file_sig: None,
             log_gen: 0,
             log_stats_cache: (0, script::RuntimeStats::default()),
             active_models: 0,
@@ -711,13 +717,19 @@ impl App {
             hub_hf_mirror: false,
             hub_fetch_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hub_repo_label: String::new(),
+            hub_repo_id: String::new(),
+            hub_file_filter: String::new(),
             hub_repo_files: Vec::new(),
             hub_selected_model: String::new(),
             hub_selected_vision: String::new(),
-            hub_download_dir: script::scripts_dir()
-                .parent()
-                .map(|p| p.join("models").display().to_string())
-                .unwrap_or_default(),
+            hub_download_dir: if !cfg0.hub_download_dir.trim().is_empty() {
+                cfg0.hub_download_dir.clone()
+            } else {
+                script::scripts_dir()
+                    .parent()
+                    .map(|p| p.join("models").display().to_string())
+                    .unwrap_or_default()
+            },
             hub_dl_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hub_dl_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hub_dl_progress: std::sync::Arc::new(std::sync::Mutex::new(
@@ -1110,18 +1122,55 @@ impl App {
         stats
     }
 
-    /// 立即刷新当前选中条目的日志尾部与实际路径缓存（切换条目或定时刷新共用）。
+    /// 立即刷新当前选中条目的日志尾部与实际路径缓存（切换条目或手动点击刷新共用）。
     pub(crate) fn refresh_selected_log(&mut self) {
-        if let Some(s) = self.selected_script() {
-            self.log_cache = script::read_log_tail(&s, 200);
-            self.log_actual_path_cache = s.log_actual_path().display().to_string();
+        self.log_file_sig = None;
+        self.refresh_selected_log_inner(true);
+    }
+
+    /// 按需刷新日志：仅在日志页或当前选中项为运行中 llama 模型时检查文件元数据，
+    /// 文件长度与修改时间未变时跳过读盘，减少后台轮询对 UI 线程的同步 IO。
+    fn refresh_selected_log_if_needed(&mut self) {
+        let need = self.tab == Tab::Log
+            || self.selected_script().is_some_and(|s| {
+                s.kind == ScriptKind::Llama && (s.running || s.loading)
+            })
+            || self.selected_model().is_some_and(|m| {
+                let (r, l, _) = self.model_state(&m);
+                (r || l) && script::resolve_engine(&m) != "strata"
+            });
+        if need {
+            self.refresh_selected_log_inner(false);
+        }
+    }
+
+    fn refresh_selected_log_inner(&mut self, force: bool) {
+        let (actual_path, is_script) = if let Some(s) = self.selected_script() {
+            (s.log_actual_path().display().to_string(), Some(true))
         } else if let Some(m) = self.selected_model() {
-            self.log_cache = script::read_model_log_tail(&m, 200);
-            self.log_actual_path_cache = script::model_log_path_display(&m);
+            (script::model_log_path_display(&m), Some(false))
         } else {
             self.log_cache.clear();
             self.log_actual_path_cache.clear();
+            self.log_file_sig = None;
+            self.log_gen = self.log_gen.wrapping_add(1);
+            return;
+        };
+        let new_sig = std::fs::metadata(&actual_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|mt| (actual_path.clone(), meta.len(), mt)));
+        if !force && new_sig.is_some() && self.log_file_sig == new_sig {
+            return;
         }
+        if is_script == Some(true) {
+            if let Some(s) = self.selected_script() {
+                self.log_cache = script::read_log_tail(&s, 200);
+            }
+        } else if let Some(m) = self.selected_model() {
+            self.log_cache = script::read_model_log_tail(&m, 200);
+        }
+        self.log_actual_path_cache = actual_path;
+        self.log_file_sig = new_sig;
         // 日志缓存变了：递增代次，让 llama_runtime_stats 的解析缓存失效
         self.log_gen = self.log_gen.wrapping_add(1);
     }
@@ -1363,8 +1412,8 @@ impl App {
         self.status = self.status_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // 左侧列表的轻量快照：一次算好，之后每帧只克隆这个（不含 model_files）
         self.scripts_view = self.scripts.iter().map(script::ScriptView::of).collect();
-        // 更新日志缓存
-        self.refresh_selected_log();
+        // 按需增量更新日志缓存（非日志页且未运行时不反复同步读盘）
+        self.refresh_selected_log_if_needed();
     }
 
     /// 在后台线程刷新进程列表。

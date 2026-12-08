@@ -5,6 +5,63 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.20] - 2026-12-07
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.3.19` GitHub Actions 编译与测试报错 (`src/ui/panels.rs`、`src/script/tests.rs`、`src/main.rs`)**：
+  - 修复 `panels.rs` 调用 `probe_scanned_model` 作用域缺失 (`E0425`)，并将在线下载完成后的文件探测移至后台线程（`BgUiResult::HubDownloadDone` 直接传递 `Vec<ScannedModel>`），同步消除 UI 线程阻塞。
+  - 补齐 `tests.rs` 中 `StrataConfigExtra` 初始化默认字段 (`E0063`)，移除 `build_llama_direct_args` 多余参数 (`E0061`) 并修正 `--ctx-size 65536` 断言。
+- **修复在线下载器 6 处可靠性与安全边界 (`src/model_hub.rs`、`src/ui/library.rs`、`src/ui/panels.rs`)**：
+  - **消除 `curl` stderr 管道缓冲死锁**：为 `download_file_resumable()` 增加独立后台线程持续排空 `stderr`（上限 16 KB），避免代理/TLS 重试日志写满管道卡死下载进程。
+  - **完善断点续传完整性校验**：自动清理超长损坏 `.part` 文件，校验最终文件大小不超预期、`.gguf` 前 4 字节 `GGUF` 魔数（拦截代理/认证 HTML 页）以及 HF `lfs.oid` / ModelScope `Sha256` 摘要。
+  - **仓库子目录隔离与 URL 百分号解码**：新增 `safe_repo_subdir()` 将不同仓库下载自动隔离到 `<保存目录>/<仓库名>/` 避免同名 `mmproj-F16.gguf` 互相覆盖；新增 `percent_decode()` 还原 URL 编码文件名。
+  - **修复下载空目录、重复入库更新与纯视觉文件下载**：空保存目录启动前明确拦截提示；重下已入库模型时自动更新新下载的 `mmproj` 与文件大小；仅下载视觉文件时自动关联同目录模型或清晰提示。
+- **修复跨平台日志路径、导出脚本局域网参数与 macOS 提权回滚 (`src/script/launch.rs`、`src/update.rs`)**：
+  - `model_log_path()` 全平台统一走 `engine::appdata_dir()`，不再在 macOS / Linux 污染 `$HOME/ai-launcher`。
+  - `start_strata_direct()` 在停止运行中模型前先校验非空 `mmproj` 文件存在；`export_model_to_script_in()` 导出的 Strata 脚本改为按 `LAN_HOST` 动态传递 `--access lan/local`。
+  - `update.rs` 移除 macOS `osascript` 提权替换命令中过早删除备份的 `&& rm -rf "$bak"`，保障新版启动失败时可正常回滚。
+- **消除 UI 主线程多处每帧同步磁盘 I/O (`src/ui/library.rs`、`src/ui/logs.rs`、`src/main.rs`)**：
+  - 模型库目录存在性检测与常见目录发现改为后台 TTL 缓存（`dir_exists_cached` / `common_model_dirs_cached`）；关于页更新日志按钮改用 `file_exists_cached()`；后台轮询仅在日志页或存在活跃 `llama.cpp` 模型且文件大小/修改时间变化时才重读日志。
+
+#### 新增与改进 (Added & Improved)
+- **在线下载器体验全面升级 (`src/config.rs`、`src/model_hub.rs`、`src/ui/library.rs`)**：
+  - 持久化记住模型下载目录（`Config.hub_download_dir`），支持文件列表实时关键词筛选、逐文件显存适配预判徽标（全卡 / 部分卸载 / 显存紧张），以及下载过程中的实时速率（`MB/s`）、预计剩余时间（`ETA`）与整组总进度展示。
+- **Strata 调参新增「Qwen4-35B 推荐」场景预设 (`src/ui/tune.rs`)**：在模型库与脚本 Strata 调参页一键应用 `64k` 上下文 + `int8` KV + 自动预测草稿 + 单并发配置。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 12 条新增与 1 条更新译文（共 980 条）。
+
+#### 测试 (Testing)
+- 新增 `model_hub::hub_tests::test_percent_decode_safe_subdir_and_sha256_parse`，并更新 `config::tests::test_save_keys_unchanged`（22 键）。
+
+### English
+
+#### Fixed
+- **Fixed `v1.3.19` GitHub Actions compile & test errors (`src/ui/panels.rs`, `src/script/tests.rs`, `src/main.rs`)**:
+  - Fixed `E0425` (`probe_scanned_model` out of scope) by moving post-download probing onto the background download thread (`BgUiResult::HubDownloadDone` now carries `Vec<ScannedModel>`), also eliminating UI-thread stalls.
+  - Fixed `E0063` (`StrataConfigExtra` missing fields via `..Default::default()`) and `E0061` (extra 3rd arg to `build_llama_direct_args`) in `src/script/tests.rs` and updated the `--ctx-size 65536` assertion.
+- **Hardened Model Hub downloader reliability & integrity (`src/model_hub.rs`, `src/ui/library.rs`, `src/ui/panels.rs`)**:
+  - **Eliminated `curl` stderr pipe deadlock**: Spawned a dedicated reader thread (16 KB cap) in `download_file_resumable()` to drain `stderr` continuously.
+  - **Full download verification**: Cleans oversized stale `.part` files, rejects oversized downloads, validates the 4-byte `GGUF` magic header on `.gguf` files, and verifies HF `lfs.oid` / ModelScope `Sha256` digests.
+  - **Per-repo subfolder isolation & percent-decoding**: Added `safe_repo_subdir()` so sibling `mmproj-F16.gguf` files from different repos never overwrite each other, and `percent_decode()` for URL-encoded filenames.
+  - **Edge-case guards**: Validated non-empty download folder before starting, updated existing library entries with newly downloaded `mmproj`/`file_size`, and auto-linked vision-only downloads.
+- **Fixed cross-platform log path, exported Strata LAN access & macOS updater rollback (`src/script/launch.rs`, `src/update.rs`)**:
+  - Unified `model_log_path()` onto `engine::appdata_dir()` across all platforms instead of writing into `$HOME/ai-launcher`.
+  - Verified non-empty `m.mmproj` exists before stopping active models in `start_strata_direct()`, made exported Strata scripts map `LAN_HOST` dynamically to `--access lan/local`, and removed premature `&& rm -rf "$bak"` from macOS `osascript` elevation so rollback works if relaunch fails.
+- **Eliminated remaining per-frame UI-thread disk I/O (`src/ui/library.rs`, `src/ui/logs.rs`, `src/main.rs`)**:
+  - Added async TTL caches (`dir_exists_cached`, `common_model_dirs_cached`) in Model Library, switched About's `update.log` check to `file_exists_cached()`, and skipped log file re-reads unless on the Log tab or an active `llama.cpp` model with changed `(path, len, mtime)`.
+
+#### Added & Improved
+- **Model Hub UX upgrades (`src/config.rs`, `src/model_hub.rs`, `src/ui/library.rs`)**:
+  - Persisted `Config.hub_download_dir`, added a live file filter box and per-file VRAM fit chips, and displayed real-time download speed (`MB/s`), `ETA`, and overall queue progress.
+- **Added "Qwen4-35B Recommended" Strata preset (`src/ui/tune.rs`)**: One-click `64k` context + `int8` KV + auto drafting + 1 slot preset in both Model Library and Script Strata Tune tabs.
+- **5-Language i18n Sync**: Synced 12 new and 1 updated string across `en`, `zh_tw`, `ja`, and `ko` (980 entries total).
+
+#### Testing
+- Added `model_hub::hub_tests::test_percent_decode_safe_subdir_and_sha256_parse` and updated `config::tests::test_save_keys_unchanged` (22 keys).
+
+---
+
 ## [v1.3.19] - 2026-12-07
 
 ### 简体中文

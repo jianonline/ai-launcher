@@ -1895,6 +1895,7 @@ fn test_strata_json_config_vision_and_gpu_roundtrip() {
         spec_min_p: "0.5".to_string(),
         expert_cache: "auto".to_string(),
         prefill: "auto".to_string(),
+        ..Default::default()
     };
     save_strata_extra_to_config(&cfg, &extra_in).unwrap();
     let extra_out = load_strata_extra_from_config(&cfg).unwrap();
@@ -2425,16 +2426,16 @@ fn test_build_llama_direct_args_ctx_and_kv_sanitization() {
     m.params.reasoning = "on".to_string();
     m.params.reasoning_format = "deepseek".to_string();
 
-    let args = launch::build_llama_direct_args(&m, "8092", false);
+    let args = launch::build_llama_direct_args(&m, "8092");
     let joined = args.join(" ");
-    assert!(joined.contains("-c 65536"), "64k 应转为 65536: {joined}");
+    assert!(joined.contains("--ctx-size 65536"), "64k 应转为 65536: {joined}");
     assert!(joined.contains("-ctk q8_0 -ctv q8_0"), "int8 应映射为 q8_0: {joined}");
     assert!(joined.contains("--jinja"), "{joined}");
     assert!(joined.contains("--reasoning on"), "{joined}");
     assert!(joined.contains("--reasoning-format deepseek"), "{joined}");
 
     m.params.kv = "k8v4".to_string();
-    let args2 = launch::build_llama_direct_args(&m, "8092", false);
+    let args2 = launch::build_llama_direct_args(&m, "8092");
     let joined2 = args2.join(" ");
     assert!(!joined2.contains("-ctk"), "不兼容的 k8v4 不应传给 llama-server: {joined2}");
 

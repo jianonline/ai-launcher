@@ -372,6 +372,17 @@ impl App {
                             dirty = true;
                         }
                         if ui
+                            .small_button(i18n::t("Qwen4-35B 推荐"))
+                            .on_hover_text(i18n::t("64k 上下文 + int8 KV + 自动预测草稿 + 单并发"))
+                            .clicked()
+                        {
+                            self.m_edit.ctx = "64k".to_string();
+                            self.m_edit.kv = "int8".to_string();
+                            self.m_edit.drafting = "auto".to_string();
+                            self.m_edit.parallel = "1".to_string();
+                            dirty = true;
+                        }
+                        if ui
                             .small_button(i18n::t("多并发服务"))
                             .on_hover_text(i18n::t("64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载"))
                             .clicked()
@@ -1609,6 +1620,16 @@ impl App {
                 p.kv = "int8".to_string();
                 p.drafting = "auto".to_string();
                 p.turbo = "turbo".to_string();
+                p.parallel = "1".to_string();
+            }
+            if ui
+                .small_button(i18n::t("Qwen4-35B 推荐"))
+                .on_hover_text(i18n::t("64k 上下文 + int8 KV + 自动预测草稿 + 单并发"))
+                .clicked()
+            {
+                p.context = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "auto".to_string();
                 p.parallel = "1".to_string();
             }
             if ui

@@ -138,6 +138,9 @@ pub struct Config {
     /// 启动时自动在后台增量同步常用模型目录中的新增模型
     #[serde(deserialize_with = "de_bool_false")]
     pub auto_sync_model_dirs: bool,
+    /// 模型库在线下载默认保存目录（空 = 自动使用默认 models 目录）
+    #[serde(deserialize_with = "de_string")]
+    pub hub_download_dir: String,
 }
 
 impl Default for Config {
@@ -165,6 +168,7 @@ impl Default for Config {
             auto_update: true,
             model_dirs: Vec::new(),
             auto_sync_model_dirs: false,
+            hub_download_dir: String::new(),
         }
     }
 }
@@ -381,8 +385,8 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
 mod tests {
     use super::*;
 
-    /// Config 全部 21 个 JSON key（旧 20 项 + hf_token）。
-    const SAVE_KEYS: [&str; 21] = [
+    /// Config 全部 22 个 JSON key（旧 21 项 + hub_download_dir）。
+    const SAVE_KEYS: [&str; 22] = [
         "llama_path",
         "sd_path",
         "comfy_path",
@@ -404,6 +408,7 @@ mod tests {
         "auto_update",
         "model_dirs",
         "auto_sync_model_dirs",
+        "hub_download_dir",
     ];
 
     #[test]

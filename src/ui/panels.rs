@@ -280,17 +280,23 @@ impl eframe::App for App {
                 }
                 BgUiResult::PickedModelRootDir(None) => {}
                 BgUiResult::PickedHubDownloadDir(Some(dir)) => {
-                    self.hub_download_dir = dir.display().to_string();
+                    let s = dir.display().to_string();
+                    self.hub_download_dir = s.clone();
+                    self.config.hub_download_dir = s;
+                    let _ = self.save_config();
                 }
                 BgUiResult::PickedHubDownloadDir(None) => {}
                 BgUiResult::HubRepoFiles {
                     label,
+                    repo_id,
                     files,
                     preselect_file,
                 } => match files {
                     Ok(list) => {
                         let count = crate::model_hub::visible_model_files(&list).len();
                         self.hub_repo_label = label;
+                        self.hub_repo_id = repo_id.unwrap_or_default();
+                        self.hub_file_filter.clear();
                         let pre = preselect_file.filter(|pf| list.iter().any(|f| &f.path == pf));
                         let first_model = pre.or_else(|| {
                             crate::model_hub::visible_model_files(&list)
@@ -307,29 +313,83 @@ impl eframe::App for App {
                     }
                     Err(e) => {
                         self.hub_repo_files.clear();
+                        self.hub_repo_id.clear();
                         self.hub_selected_model.clear();
                         self.hub_selected_vision.clear();
                         self.set_msg(e, true);
                     }
                 },
                 BgUiResult::HubDownloadDone {
-                    model_paths,
+                    scanned_models,
                     mmproj_path,
                     error,
                 } => {
                     if let Some(e) = error {
                         self.set_msg(e, true);
-                    } else if let Some(primary) = model_paths.first().cloned() {
-                        if let Some(parent) = primary.parent() {
+                    } else if let Some(sm) = scanned_models.into_iter().next() {
+                        let primary_str = sm.path.display().to_string();
+                        if let Some(parent) = sm.path.parent() {
                             self.register_model_dir(parent);
                         }
-                        let mut sm = probe_scanned_model(primary.clone());
-                        if let Some(ref vp) = mmproj_path {
-                            sm.mmproj = vp.display().to_string();
+                        invalidate_model_file_status_cache(&primary_str);
+                        if let Some(existing) = self
+                            .model_store
+                            .models
+                            .iter_mut()
+                            .find(|m| super::library::same_model_path(&m.path, &primary_str))
+                        {
+                            let mut updated_vis = false;
+                            if !sm.mmproj.is_empty() && existing.mmproj != sm.mmproj {
+                                invalidate_file_exists_cache(&existing.mmproj);
+                                invalidate_file_exists_cache(&sm.mmproj);
+                                existing.mmproj = sm.mmproj.clone();
+                                updated_vis = true;
+                            }
+                            if sm.file_size > 0 {
+                                existing.file_size = sm.file_size;
+                            }
+                            let ename = existing.name.clone();
+                            if self.save_models() {
+                                self.edit_key = None;
+                                let msg = if updated_vis {
+                                    crate::tf!("已更新模型 {} 并关联新下载的视觉文件", ename)
+                                } else {
+                                    crate::tf!("模型 {} 下载校验完成（已在模型库中）", ename)
+                                };
+                                self.set_msg(msg, false);
+                            }
+                        } else {
+                            let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+                            self.add_scanned_models(ctx, vec![sm], &llama_dir);
                         }
-                        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-                        self.add_scanned_models(ctx, vec![sm], &llama_dir);
-                        invalidate_model_file_status_cache(&primary.display().to_string());
+                    } else if let Some(vp) = mmproj_path {
+                        let vp_str = vp.display().to_string();
+                        invalidate_file_exists_cache(&vp_str);
+                        let mut linked_name: Option<String> = None;
+                        if let Some(vdir) = vp.parent() {
+                            for m in self.model_store.models.iter_mut() {
+                                let same_dir = std::path::Path::new(&m.path)
+                                    .parent()
+                                    .is_some_and(|p| p == vdir);
+                                if same_dir && m.mmproj.trim().is_empty() {
+                                    m.mmproj = vp_str.clone();
+                                    linked_name = Some(m.name.clone());
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(name) = linked_name {
+                            if self.save_models() {
+                                self.edit_key = None;
+                                self.set_msg(crate::tf!("视觉文件已下载并自动关联到 {}", name), false);
+                            }
+                        } else {
+                            let fname = vp
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&vp_str);
+                            self.set_msg(crate::tf!("已下载视觉文件：{}", fname), false);
+                        }
                     }
                 }
                 BgUiResult::ScannedImportModels { items, from_folder } => {

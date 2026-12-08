@@ -295,7 +295,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                        fi; \
                      else \
                        echo \"direct replace failed, requesting macOS administrator privileges\"; \
-                       if osascript -e \"on run argv\" -e \"do shell script (item 1 of argv) with administrator privileges\" -e \"end run\" \"rm -rf '\"$bak\"' && mv -f '{app}' '\"$bak\"' && (mv -f '\"$newapp\"' '{app}' || ditto '\"$newapp\"' '{app}') && xattr -dr com.apple.quarantine '{app}' && rm -rf '\"$bak\"'\"; then \
+                       if osascript -e \"on run argv\" -e \"do shell script (item 1 of argv) with administrator privileges\" -e \"end run\" \"rm -rf '\"$bak\"' && mv -f '{app}' '\"$bak\"' && (mv -f '\"$newapp\"' '{app}' || ditto '\"$newapp\"' '{app}') && xattr -dr com.apple.quarantine '{app}'\"; then \
                          replaced=1; \
                        fi; \
                      fi; \
