@@ -546,6 +546,8 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("新版本 v{} 已下载", "New version v{} downloaded"),
     ("更新下载失败：{}", "Update download failed: {}"),
     ("重试下载", "Retry download"),
+    ("无法校验文件完整性：系统缺少哈希工具，且没有预期文件大小可供核对", "Cannot verify file integrity: no hash tool available and no expected file size to check against"),
+    ("已下载新版本，但缺少哈希工具，未校验 SHA-256（已按文件大小与魔数兜底），请留意下载来源", "New version downloaded, but no hash tool available: SHA-256 check skipped (file size and magic bytes verified instead); please be mindful of the download source"),
     ("下载更新 v{}", "Download update v{}"),
     ("无法定位当前程序路径，无法安装更新", "Cannot locate current executable, cannot install update"),
     ("无法启动更新程序：{}", "Failed to launch the update helper: {}"),

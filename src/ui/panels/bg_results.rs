@@ -815,16 +815,21 @@ impl App {
                         }
                     }
                 }
-                BgUiResult::UpdateDownload { version, temp, error } => {
+                BgUiResult::UpdateDownload { version, temp, error, warning } => {
                     self.update_busy.store(false, std::sync::atomic::Ordering::SeqCst);
                     match (temp, error) {
                         (Some(tmp), None) => {
                             self.update_ready = Some((tmp, version));
                             self.update_error = None;
+                            self.update_warn = warning.clone();
+                            if let Some(w) = warning {
+                                self.set_msg(w, false);
+                            }
                         }
                         (_, Some(e)) => {
                             self.update_ready = None;
                             self.update_error = Some(e);
+                            self.update_warn = None;
                         }
                         (None, None) => {}
                     }

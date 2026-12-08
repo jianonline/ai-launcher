@@ -78,14 +78,17 @@ pub(crate) fn has_valid_exe_magic(head: &[u8]) -> bool {
 
 /// 调用系统原生哈希工具计算文件 SHA-256（小写十六进制），避免引入额外 crate 依赖。
 /// 支持格式：GitHub Release API 的 `"sha256:<hex>"` 或纯 64 位十六进制字符串。
-pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<(), String> {
+/// 返回：`Ok(true)`=哈希一致；`Ok(false)`=无法校验（摘要格式异常，或系统缺少哈希工具），
+/// 调用方必须用其它手段兜底（文件大小/魔数）并向用户提示；`Err`=校验失败或输出不可解析。
+pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<bool, String> {
     let want = expected_digest
         .trim()
         .strip_prefix("sha256:")
         .unwrap_or_else(|| expected_digest.trim())
         .to_ascii_lowercase();
     if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(());
+        // 摘要格式异常：无法校验，交由调用方兜底（不再静默当作通过）
+        return Ok(false);
     }
 
     #[cfg(target_os = "windows")]
@@ -108,8 +111,8 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<(
     };
 
     if !ok {
-        // 系统缺少哈希工具时不阻断更新（已有 size + 魔数双校验兜底）
-        return Ok(());
+        // 系统缺少哈希工具：不再静默放行，由调用方决定是否兜底放行并提示用户
+        return Ok(false);
     }
 
     let got = out
@@ -123,7 +126,7 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<(
         });
 
     match got {
-        Some(actual) if actual == want => Ok(()),
+        Some(actual) if actual == want => Ok(true),
         Some(actual) => Err(format!(
             "SHA-256 校验失败（预期 {}…，实际 {}…）",
             &want[..12],
@@ -133,14 +136,17 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<(
     }
 }
 
-/// 用 curl 下载资产到 dest；校验大小、可执行文件魔数（仅读前 4 字节）与 SHA-256 后返回写入字节数。
+/// 用 curl 下载资产到 dest；校验大小、可执行文件魔数（仅读前 4 字节）与 SHA-256 后
+/// 返回 `(写入字节数, 是否跳过了 SHA-256)`。
+/// 第二项为 `true` 表示系统缺哈希工具跳过了完整性校验：此时放行以「大小 + 魔数」
+/// 双校验都已通过为前提（大小缺失则直接拒绝），调用方应向用户提示未做完整性校验。
 pub fn download_asset(
     url: &str,
     dest: &Path,
     expected_size: Option<u64>,
     expected_digest: Option<&str>,
     proxy: Option<&str>,
-) -> Result<u64, String> {
+) -> Result<(u64, bool), String> {
     if !url.starts_with("https://") {
         return Err(format!("非法下载地址（仅允许 HTTPS）: {url}"));
     }
@@ -195,13 +201,29 @@ pub fn download_asset(
         let _ = std::fs::remove_file(dest);
         return Err("下载文件不是有效的可执行程序（可能被网络网关拦截）".to_string());
     }
+    let mut hash_skipped = false;
     if let Some(digest) = expected_digest.filter(|s| !s.is_empty()) {
-        if let Err(e) = verify_file_sha256(dest, digest) {
-            let _ = std::fs::remove_file(dest);
-            return Err(e);
+        match verify_file_sha256(dest, digest) {
+            Ok(true) => {}
+            Ok(false) => {
+                // 缺哈希工具/摘要异常：仅当大小校验确实执行过才兜底放行
+                // （魔数校验在上方已强制通过，不通过早已返回 Err）
+                if expected_size.filter(|&n| n > 0).is_none() {
+                    let _ = std::fs::remove_file(dest);
+                    return Err(crate::i18n::t(
+                        "无法校验文件完整性：系统缺少哈希工具，且没有预期文件大小可供核对",
+                    )
+                    .to_string());
+                }
+                hash_skipped = true;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(dest);
+                return Err(e);
+            }
         }
     }
-    Ok(meta.len())
+    Ok((meta.len(), hash_skipped))
 }
 
 /// 构造 Windows 更新辅助 PowerShell 脚本（纯函数，便于单测）。
@@ -501,6 +523,8 @@ mod tests {
         assert!(verify_file_sha256(&p, valid).is_ok());
         let bad = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
         assert!(verify_file_sha256(&p, bad).is_err());
+        // 摘要格式异常 => 无法校验（Ok(false)），由调用方兜底，不再当作校验通过
+        assert_eq!(verify_file_sha256(&p, "not-a-sha256"), Ok(false));
         let _ = std::fs::remove_file(&p);
     }
 
@@ -576,7 +600,7 @@ mod tests {
     fn real_download() {
         let url = "https://github.com/jianonline/ai-launcher/releases/download/v1.2.3/ai-launcher.exe";
         let dest = temp_update_exe("1.2.3");
-        let n = download_asset(url, &dest, None, None, None).expect("download failed");
+        let (n, _skipped) = download_asset(url, &dest, None, None, None).expect("download failed");
         assert!(n > 1_000_000, "downloaded suspiciously small: {n}");
         let bytes = std::fs::read(&dest).unwrap();
         assert!(bytes.len() > 1_000_000);

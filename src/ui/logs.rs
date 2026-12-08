@@ -381,6 +381,7 @@ impl App {
             let upd_snap = self.app_update.clone();
             let update_ready_snap = self.update_ready.clone();
             let update_error_snap = self.update_error.clone();
+            let update_warn_snap = self.update_warn.clone();
             let update_busy_snap = self.update_busy.load(std::sync::atomic::Ordering::SeqCst);
             ui.horizontal(|ui| {
                 ui.label(
@@ -455,6 +456,13 @@ impl App {
                         }
                     }
                 });
+                if let Some(w) = &update_warn_snap {
+                    ui.label(
+                        egui::RichText::new(w.as_str())
+                            .color(egui::Color32::from_rgb(240, 185, 70))
+                            .size(11.5),
+                    );
+                }
             } else if let Some(err) = &update_error_snap {
                 ui.horizontal(|ui| {
                     ui.label(

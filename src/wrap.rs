@@ -159,6 +159,8 @@ struct Rules {
 }
 
 fn rules() -> &'static Rules {
+    // 全部为静态字面量正则：`Regex::new(..).unwrap()` 只有在模式是编译期常量时才安全，
+    // 写错属开发期错误，由 tests::rules_table_compiles_and_key_patterns_hit 在 CI 提前暴露。
     static R: OnceLock<Rules> = OnceLock::new();
     R.get_or_init(|| Rules {
         loading: Regex::new(r"(?i)loading model").unwrap(),
@@ -759,4 +761,37 @@ fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
 /// 按字符截断（不能按字节切，否则中文会切出半个字）。
 fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 规则表 25 条静态正则必须全部可编译，且关键规则对样例行必须命中：
+    /// 把「正则写错 → 运行时 panic / 静默失效」提前到 CI 测试暴露。
+    #[test]
+    fn rules_table_compiles_and_key_patterns_hit() {
+        let r = rules();
+        assert!(r.loading.is_match("Loading model weights..."));
+        assert!(r.loaded.is_match("llama_model_loader: loaded model foo"));
+        assert!(r.listen.is_match("server is listening on 127.0.0.1:8080"));
+        assert!(r.err.is_match("12.345 E some error"));
+        let caps = r
+            .prompt_ok
+            .captures("prompt eval time =   123.456 ms /   100 tokens (  1.234 ms per token,  810.12 tokens per second)")
+            .expect("prompt eval 样例行应命中");
+        assert_eq!(caps.get(1).map(|m| m.as_str()), Some("123.456"));
+        assert_eq!(caps.get(2).map(|m| m.as_str()), Some("100"));
+        assert_eq!(caps.get(4).map(|m| m.as_str()), Some("810.12"));
+        let caps = r
+            .st_ready
+            .captures("ready: http://127.0.0.1:8090")
+            .expect("ready 样例行应命中");
+        assert_eq!(caps.get(1).map(|m| m.as_str()), Some("http://127.0.0.1:8090"));
+        let caps = r
+            .draft
+            .captures("draft acceptance = 0.85 ( 17 accepted / 20 generated)")
+            .expect("draft acceptance 样例行应命中");
+        assert_eq!(caps.get(2).map(|m| m.as_str()), Some("17"));
+    }
 }

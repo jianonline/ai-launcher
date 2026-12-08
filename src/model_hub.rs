@@ -844,6 +844,7 @@ pub(crate) fn download_file_resumable(
         }
     }
     if let Some(digest) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+        // Ok(false)=系统缺哈希工具已跳过校验：模型下载已有大小+GGUF 魔数兜底，维持放行
         if let Err(e) = crate::update::verify_file_sha256(&part, digest) {
             let _ = std::fs::remove_file(&part);
             return Err(e);

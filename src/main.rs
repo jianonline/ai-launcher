@@ -236,6 +236,8 @@ pub(crate) enum BgUiResult {
         version: String,
         temp: Option<std::path::PathBuf>,
         error: Option<String>,
+        /// 下载成功但跳过了 SHA-256 校验（系统缺哈希工具）时的警示文案
+        warning: Option<String>,
     },
 }
 
@@ -541,6 +543,8 @@ struct App {
     update_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     update_ready: Option<(std::path::PathBuf, String)>,
     update_error: Option<String>,
+    /// 已下载但未能做 SHA-256 完整性校验时的常驻提示（缺哈希工具）
+    update_warn: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -814,6 +818,7 @@ impl App {
             update_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             update_ready: None,
             update_error: None,
+            update_warn: None,
         }
     }
 
@@ -1020,6 +1025,7 @@ impl App {
         let results = self.bg_ui_results.clone();
         let busy = self.update_busy.clone();
         self.update_error = None;
+        self.update_warn = None;
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let res = update::download_asset(
@@ -1029,15 +1035,26 @@ impl App {
                 expected_digest.as_deref(),
                 proxy.as_deref(),
             );
-            let (temp, error) = match res {
-                Ok(_) => (Some(tmp), None),
-                Err(e) => (None, Some(e)),
+            let (temp, error, warning) = match res {
+                Ok((_bytes, hash_skipped)) => {
+                    // 缺哈希工具跳过了 SHA-256：放行前提是大小+魔数已校验
+                    // （download_asset 内保证），但仍需让用户知情
+                    let warning = hash_skipped.then(|| {
+                        crate::i18n::t(
+                            "已下载新版本，但缺少哈希工具，未校验 SHA-256（已按文件大小与魔数兜底），请留意下载来源",
+                        )
+                        .to_string()
+                    });
+                    (Some(tmp), None, warning)
+                }
+                Err(e) => (None, Some(e), None),
             };
             if let Ok(mut g) = results.lock() {
                 g.push(BgUiResult::UpdateDownload {
                     version,
                     temp,
                     error,
+                    warning,
                 });
             }
             ctx.request_repaint();
