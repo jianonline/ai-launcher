@@ -926,6 +926,87 @@ impl App {
                     });
                     ui.add_space(4.0);
 
+                    if let Some(meta) = gguf_meta_cached(ui.ctx(), &m.path) {
+                        let eff_sz = model_file_status_cached(ui.ctx(), &m.path)
+                            .map(|(_, sz)| sz)
+                            .filter(|&sz| sz > 0)
+                            .unwrap_or(m.file_size);
+                        let kv_per_tok = meta.kv_bytes_per_token();
+                        if eff_sz > 0 && kv_per_tok > 0 {
+                            let ctx_tokens = script::ctx_label_tokens(&self.m_edit.ctx)
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .filter(|&v| v > 0)
+                                .unwrap_or_else(|| {
+                                    if meta.context_length > 0 {
+                                        meta.context_length.min(32768)
+                                    } else {
+                                        8192
+                                    }
+                                });
+                            let parallel = self
+                                .m_edit
+                                .parallel
+                                .trim()
+                                .parse::<u64>()
+                                .unwrap_or(1)
+                                .max(1);
+                            let kv_unified = self.m_edit.kv_unified.trim().eq_ignore_ascii_case("on");
+                            let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
+                                eff_sz,
+                                kv_per_tok,
+                                ctx_tokens,
+                                &self.m_edit.kv,
+                                parallel,
+                                kv_unified,
+                            );
+                            let tot_gb = tot_b as f64 / (1024.0 * 1024.0 * 1024.0);
+                            let th = theme::Theme::from_ctx(ui.ctx());
+                            let total_vram_gb = super::library::parse_total_vram_gb(&self.status.vram);
+                            let color = if let Some(vgb) = total_vram_gb {
+                                let budget = vgb * if cfg!(target_os = "macos") { 0.75 } else { 0.92 };
+                                if tot_gb <= budget * 0.90 {
+                                    egui::Color32::from_rgb(70, 200, 120)
+                                } else if tot_gb <= budget * 1.25 {
+                                    egui::Color32::from_rgb(230, 180, 60)
+                                } else {
+                                    theme::ERR
+                                }
+                            } else {
+                                th.text
+                            };
+                            let kv_tag = if self.m_edit.kv.trim().is_empty() {
+                                "f16"
+                            } else {
+                                self.m_edit.kv.trim()
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(i18n::t("实时显存预估")).weak().size(11.5));
+                                let est_txt = if let Some(vgb) = total_vram_gb {
+                                    crate::tf!(
+                                        "约 {} / 本机 {} GB（权重 {} + KV {} · ctx {} · {}）",
+                                        fmt_bytes(tot_b),
+                                        format!("{:.1}", vgb),
+                                        fmt_bytes(w_b),
+                                        fmt_bytes(kv_b),
+                                        ctx_tokens,
+                                        kv_tag
+                                    )
+                                } else {
+                                    crate::tf!(
+                                        "约 {}（权重 {} + KV {} · ctx {} · {}）",
+                                        fmt_bytes(tot_b),
+                                        fmt_bytes(w_b),
+                                        fmt_bytes(kv_b),
+                                        ctx_tokens,
+                                        kv_tag
+                                    )
+                                };
+                                ui.label(egui::RichText::new(est_txt).size(11.5).color(color));
+                            });
+                            ui.add_space(4.0);
+                        }
+                    }
+
                     egui::Grid::new("llama_model_tune_grid")
                         .num_columns(2)
                         .spacing([12.0, 8.0])
@@ -1992,8 +2073,14 @@ impl App {
             ui.add_space(6.0);
             let mut save_extra = false;
             let mut reset_extra = false;
+            let has_qwen4_extra = !self.strata_extra_cfg.ple_gguf.trim().is_empty()
+                || !self.strata_extra_cfg.qwen4_mtp.trim().is_empty()
+                || !self.strata_extra_cfg.ngram.trim().is_empty()
+                || !self.strata_extra_cfg.tokenizer.trim().is_empty();
+            let cfg_comps = strata_cfg_companions_cached(ui.ctx(), &cfg_path);
             egui::CollapsingHeader::new(i18n::t("Strata 运行配置高级参数（资源与投机）"))
-                .default_open(false)
+                .id_salt(format!("strata_cfg_extra_{}", skey))
+                .default_open(has_qwen4_extra)
                 .show(ui, |ui| {
                     egui::Grid::new("strata_cfg_extra_grid")
                         .num_columns(2)
@@ -2139,11 +2226,21 @@ impl App {
                                 i18n::t("Qwen4 MTP 文件 (qwen4_mtp)"),
                                 i18n::t("Qwen4 MTP 草稿权重文件（*-MTP.strata）路径"),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.qwen4_mtp)
-                                    .desired_width((ui.available_width() - 40.0).clamp(180.0, 360.0))
-                                    .hint_text(i18n::t("可选，*-MTP.strata 路径")),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.qwen4_mtp)
+                                        .desired_width((ui.available_width() - 80.0).clamp(180.0, 360.0))
+                                        .hint_text(i18n::t("可选，*-MTP.strata 路径")),
+                                );
+                                let p = self.strata_extra_cfg.qwen4_mtp.trim();
+                                if !p.is_empty() {
+                                    if file_exists_cached(p) {
+                                        ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                    } else {
+                                        ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
+                                    }
+                                }
+                            });
                             ui.end_row();
 
                             param_label(
@@ -2151,11 +2248,43 @@ impl App {
                                 i18n::t("PLE 权重 (--ple-gguf)"),
                                 i18n::t("Qwen4 Per-Layer Embeddings 权重文件（*-PLE-*.gguf）路径"),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.ple_gguf)
-                                    .desired_width((ui.available_width() - 40.0).clamp(180.0, 360.0))
-                                    .hint_text(i18n::t("可选，*-PLE-*.gguf 路径")),
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.ple_gguf)
+                                        .desired_width((ui.available_width() - 80.0).clamp(180.0, 360.0))
+                                        .hint_text(i18n::t("可选，*-PLE-*.gguf 路径")),
+                                );
+                                let p = self.strata_extra_cfg.ple_gguf.trim();
+                                if !p.is_empty() {
+                                    if file_exists_cached(p) {
+                                        ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                    } else {
+                                        ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("N-gram 权重 (--ngram)"),
+                                i18n::t("Qwen4 N-gram 词表/加速权重文件（*-ngram* / *-ngrm*）路径"),
                             );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.ngram)
+                                        .desired_width((ui.available_width() - 80.0).clamp(180.0, 360.0))
+                                        .hint_text(i18n::t("可选，*-ngram* / *-ngrm* 路径")),
+                                );
+                                let p = self.strata_extra_cfg.ngram.trim();
+                                if !p.is_empty() {
+                                    if file_exists_cached(p) {
+                                        ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                    } else {
+                                        ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
+                                    }
+                                }
+                            });
                             ui.end_row();
 
                             param_label(
@@ -2163,11 +2292,23 @@ impl App {
                                 i18n::t("Tokenizer 目录 (tokenizer)"),
                                 i18n::t("Qwen4 等 Strata 包外置分词器目录路径"),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.tokenizer)
-                                    .desired_width((ui.available_width() - 40.0).clamp(180.0, 360.0))
-                                    .hint_text(i18n::t("可选，tokenizer 目录路径")),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.tokenizer)
+                                        .desired_width((ui.available_width() - 80.0).clamp(180.0, 360.0))
+                                        .hint_text(i18n::t("可选，tokenizer 目录路径")),
+                                );
+                                let p = self.strata_extra_cfg.tokenizer.trim();
+                                if !p.is_empty() {
+                                    if let Some((_, _, ok)) = cfg_comps.iter().find(|(lbl, cp, _)| lbl == "Tokenizer" && cp == p) {
+                                        if *ok {
+                                            ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                        } else {
+                                            ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
+                                        }
+                                    }
+                                }
+                            });
                             ui.end_row();
                         });
                     ui.add_space(4.0);
@@ -2185,7 +2326,10 @@ impl App {
             }
             if save_extra {
                 match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
-                    Ok(_) => self.set_msg(i18n::t("高级配置已写回 Strata 运行配置，下次启动生效"), false),
+                    Ok(_) => {
+                        invalidate_strata_cfg_companions_cache(&cfg_path);
+                        self.set_msg(i18n::t("高级配置已写回 Strata 运行配置，下次启动生效"), false);
+                    }
                     Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                 }
             }
@@ -2303,7 +2447,10 @@ impl App {
                     }
                     if save_vis {
                         match script::save_strata_vision_to_config(&cfg_path, &self.strata_vision_cfg) {
-                            Ok(_) => self.set_msg(i18n::t("视觉配置已写回 Strata 运行配置，下次启动生效"), false),
+                            Ok(_) => {
+                                invalidate_strata_cfg_companions_cache(&cfg_path);
+                                self.set_msg(i18n::t("视觉配置已写回 Strata 运行配置，下次启动生效"), false);
+                            }
                             Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                         }
                     }

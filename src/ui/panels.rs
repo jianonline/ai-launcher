@@ -1148,6 +1148,7 @@ impl eframe::App for App {
                 let mut ctx_start_model: Option<String> = None;
                 let mut ctx_stop_model: Option<String> = None;
                 let mut ctx_pin_model: Option<String> = None;
+                let mut ctx_toggle_tag_model: Option<(String, String)> = None;
                 let mut ctx_relocate_model: Option<String> = None;
                 let mut ctx_tune_model: Option<String> = None;
                 let mut ctx_log_model: Option<String> = None;
@@ -1521,6 +1522,17 @@ impl eframe::App for App {
                                         ctx_pin_model = Some(m.name.clone());
                                         ui.close_menu();
                                     }
+                                    if !sidebar_custom_tags.is_empty() {
+                                        ui.menu_button(i18n::t("标签"), |ui| {
+                                            for (tag, _) in &sidebar_custom_tags {
+                                                let has = m.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+                                                if ui.selectable_label(has, format!("#{}", tag)).clicked() {
+                                                    ctx_toggle_tag_model = Some((m.name.clone(), tag.clone()));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                    }
                                     if !file_exists
                                         && ui
                                             .add_enabled(!side_picking && !active, egui::Button::new(i18n::t("重新定位")))
@@ -1737,6 +1749,28 @@ impl eframe::App for App {
                                     crate::tf!("已收藏置顶 {}", mname)
                                 } else {
                                     crate::tf!("已取消收藏 {}", mname)
+                                };
+                                self.set_msg(msg, false);
+                            }
+                        }
+                    }
+                    if let Some((mname, tag)) = ctx_toggle_tag_model {
+                        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == mname) {
+                            let removed = if let Some(pos) = entry.tags.iter().position(|t| t.eq_ignore_ascii_case(&tag)) {
+                                entry.tags.remove(pos);
+                                true
+                            } else {
+                                if entry.tags.len() < 10 {
+                                    entry.tags.push(tag.clone());
+                                }
+                                false
+                            };
+                            if self.save_models() {
+                                self.edit_key = None;
+                                let msg = if removed {
+                                    crate::tf!("已从 {} 移除标签 #{}", mname, tag)
+                                } else {
+                                    crate::tf!("已为 {} 添加标签 #{}", mname, tag)
                                 };
                                 self.set_msg(msg, false);
                             }
@@ -2536,6 +2570,27 @@ impl eframe::App for App {
                                             });
                                         }
                                     });
+                                    if exists {
+                                        let comps = strata_cfg_companions_cached(ui.ctx(), &cfg_path);
+                                        if !comps.is_empty() {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(egui::RichText::new(i18n::t("关联组件")).weak().size(11.5));
+                                                for (lbl, cpath, ok) in &comps {
+                                                    let disp_lbl = match lbl.as_str() {
+                                                        "模型" => i18n::t("模型"),
+                                                        "视觉" => i18n::t("视觉"),
+                                                        other => other,
+                                                    };
+                                                    let (chip_txt, chip_col) = if *ok {
+                                                        (format!("{} ✓", disp_lbl), egui::Color32::from_rgb(70, 200, 120))
+                                                    } else {
+                                                        (crate::tf!("⚠ {} 缺失", disp_lbl), theme::ERR)
+                                                    };
+                                                    theme::chip(ui, &chip_txt, chip_col).on_hover_text(cpath);
+                                                }
+                                            });
+                                        }
+                                    }
                                 } else {
                                     let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                                     ui.horizontal(|ui| {
@@ -3001,6 +3056,27 @@ impl eframe::App for App {
                                     .weak()
                                     .size(11.0),
                             );
+                        }
+                        if !meta.chat_template.is_empty() {
+                            egui::CollapsingHeader::new(i18n::t("查看聊天模板"))
+                                .id_salt(format!("chat_tpl_{}", m.name))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    if ui.small_button(i18n::t("复制模板")).clicked() {
+                                        ui.ctx().copy_text(meta.chat_template.clone());
+                                        self.set_msg(i18n::t("已复制聊天模板"), false);
+                                    }
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(format!("chat_tpl_scroll_{}", m.name))
+                                        .max_height(140.0)
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&meta.chat_template)
+                                                    .monospace()
+                                                    .size(11.0),
+                                            );
+                                        });
+                                });
                         }
                     }
                 }
@@ -3486,6 +3562,43 @@ impl eframe::App for App {
                                     }
                                 }
                             });
+                        }
+                        if model_file_exists {
+                            let comps = model_companions_cached(ui.ctx(), &self.edit_path);
+                            if !comps.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new(i18n::t("关联组件")).weak().size(11.5));
+                                    let ok_col = egui::Color32::from_rgb(70, 200, 120);
+                                    if let Some(p) = &comps.ple_gguf {
+                                        theme::chip(ui, "PLE ✓", ok_col).on_hover_text(p);
+                                        if is_strata && !self.m_edit.extra.contains("--ple-gguf")
+                                            && ui.small_button(i18n::t("写入 --ple-gguf")).clicked()
+                                        {
+                                            if !self.m_edit.extra.trim().is_empty() {
+                                                self.m_edit.extra.push(' ');
+                                            }
+                                            self.m_edit.extra.push_str(&format!("--ple-gguf \"{}\"", p));
+                                        }
+                                    }
+                                    if let Some(p) = &comps.mtp {
+                                        theme::chip(ui, "MTP ✓", ok_col).on_hover_text(p);
+                                    }
+                                    if let Some(p) = &comps.ngram {
+                                        theme::chip(ui, "N-gram ✓", ok_col).on_hover_text(p);
+                                        if is_strata && !self.m_edit.extra.contains("--ngram")
+                                            && ui.small_button(i18n::t("写入 --ngram")).clicked()
+                                        {
+                                            if !self.m_edit.extra.trim().is_empty() {
+                                                self.m_edit.extra.push(' ');
+                                            }
+                                            self.m_edit.extra.push_str(&format!("--ngram \"{}\"", p));
+                                        }
+                                    }
+                                    if let Some(p) = &comps.tokenizer {
+                                        theme::chip(ui, "Tokenizer ✓", ok_col).on_hover_text(p);
+                                    }
+                                });
+                            }
                         }
 
                         ui.separator();

@@ -21,10 +21,10 @@ pub(crate) fn is_supported_model_file(p: &std::path::Path) -> bool {
             .unwrap_or(false)
 }
 
-/// 判断路径是否是多模态视觉投影文件（`mmproj-*.gguf` 或 `.strata` 视觉分片），
+/// 判断路径是否是辅助伴随权重（视觉投影、Qwen4 PLE / MTP / N-gram），
 /// 拖拽或扫目录时自动跳过以免误当独立模型入库。
 pub(crate) fn is_mmproj_file(p: &std::path::Path) -> bool {
-    script::is_vision_projector_file(p)
+    script::is_auxiliary_model_file(p)
 }
 
 /// 判断路径是否是分片 GGUF 的非首片（如 `model-00002-of-00004.gguf`）。
@@ -2343,6 +2343,26 @@ impl App {
                             egui::RichText::new(i18n::t("未关联视觉文件")).weak()
                         };
                         ui.label(vision_text.size(11.0));
+
+                        // 同目录 Qwen4 / Strata 伴随组件（PLE / MTP / N-gram / Tokenizer）
+                        if file_exists {
+                            let comps = model_companions_cached(ui.ctx(), &m.path);
+                            if !comps.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    let comp_color = egui::Color32::from_rgb(130, 195, 255);
+                                    for (lbl, opt) in [
+                                        ("PLE ✓", comps.ple_gguf.as_deref()),
+                                        ("MTP ✓", comps.mtp.as_deref()),
+                                        ("N-gram ✓", comps.ngram.as_deref()),
+                                        ("Tokenizer ✓", comps.tokenizer.as_deref()),
+                                    ] {
+                                        if let Some(p) = opt {
+                                            theme::chip(ui, lbl, comp_color).on_hover_text(p);
+                                        }
+                                    }
+                                });
+                            }
+                        }
 
                         // 参数摘要（按引擎展示对应参数）
                         let p = &m.params;

@@ -606,6 +606,7 @@ pub(crate) fn invalidate_model_file_status_cache(path: &str) {
         g.remove(key);
     }
     invalidate_gguf_meta_cache(key);
+    invalidate_model_companions_cache(key);
     invalidate_file_exists_cache(key);
 }
 
@@ -872,6 +873,145 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
                 }
                 if let Ok(mut s) = flight.lock() {
                     s.remove(&p_owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
+}
+
+type ModelCompanionsCacheMap = std::collections::HashMap<String, (std::time::Instant, script::ModelCompanions)>;
+
+fn model_companions_cache_cell() -> &'static std::sync::Mutex<ModelCompanionsCacheMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<ModelCompanionsCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_model_companions_cache(path: &str) {
+    let key = path.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = model_companions_cache_cell().lock() {
+        g.remove(key);
+    }
+}
+
+/// 异步后台缓存同目录 Qwen4 / Strata 伴随组件（PLE、MTP、N-gram、Tokenizer，10 秒 TTL）。
+pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> script::ModelCompanions {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = model_path.trim();
+    if key.is_empty() {
+        return script::ModelCompanions::default();
+    }
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = model_companions_cache_cell();
+    let now = Instant::now();
+    let mut cached = script::ModelCompanions::default();
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((at, comp)) = g.get(key) {
+            cached = comp.clone();
+            if now.duration_since(*at) < Duration::from_secs(10) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(key.to_string()))
+            .unwrap_or(false);
+        if start {
+            let p_owned = key.to_string();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let comp = script::find_model_companions(&p_owned);
+                let ts = Instant::now();
+                if let Ok(mut g) = model_companions_cache_cell().lock() {
+                    if g.len() > 256 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                    }
+                    g.insert(p_owned.clone(), (ts, comp));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&p_owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
+}
+
+type StrataCfgCompanionsMap = std::collections::HashMap<String, (std::time::Instant, Vec<(String, String, bool)>)>;
+
+fn strata_cfg_companions_cell() -> &'static std::sync::Mutex<StrataCfgCompanionsMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<StrataCfgCompanionsMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_strata_cfg_companions_cache(cfg_path: &std::path::Path) {
+    let key = cfg_path.display().to_string();
+    if let Ok(mut g) = strata_cfg_companions_cell().lock() {
+        g.remove(&key);
+    }
+}
+
+/// 异步后台缓存 Strata 运行配置 JSON 中关联的组件与存在状态（10 秒 TTL），避免详情页每帧同步读盘。
+pub(crate) fn strata_cfg_companions_cached(
+    ctx: &egui::Context,
+    cfg_path: &std::path::Path,
+) -> Vec<(String, String, bool)> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = cfg_path.display().to_string();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = strata_cfg_companions_cell();
+    let now = Instant::now();
+    let mut cached: Vec<(String, String, bool)> = Vec::new();
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((at, list)) = g.get(&key) {
+            cached = list.clone();
+            if now.duration_since(*at) < Duration::from_secs(10) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(key.clone()))
+            .unwrap_or(false);
+        if start {
+            let p_owned = cfg_path.to_path_buf();
+            let k_owned = key.clone();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let list = script::load_strata_config_companions(&p_owned);
+                let ts = Instant::now();
+                if let Ok(mut g) = strata_cfg_companions_cell().lock() {
+                    if g.len() > 128 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                    }
+                    g.insert(k_owned.clone(), (ts, list));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&k_owned);
                 }
                 ctx2.request_repaint();
             });

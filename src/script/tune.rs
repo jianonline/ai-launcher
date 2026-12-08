@@ -1117,7 +1117,7 @@ fn set_group(groups: &mut Vec<Vec<String>>, flag: &str, value: Option<String>) {
 }
 
 /// UI 下拉框的 8k/16k… → 引擎要的 token 数。
-pub(super) fn ctx_label_tokens(v: &str) -> Option<String> {
+pub fn ctx_label_tokens(v: &str) -> Option<String> {
     let s = v.trim().to_ascii_lowercase();
     if s.is_empty() {
         return None;
@@ -1616,6 +1616,7 @@ pub struct StrataConfigExtra {
     pub ple_gguf: String,         // --ple-gguf（Qwen4 PLE 权重路径）
     pub qwen4_mtp: String,        // qwen4_mtp（Qwen4 MTP .strata 路径）
     pub qwen4_mtp_mode: String,   // qwen4_mtp_mode（"" / auto / on / off）
+    pub ngram: String,            // --ngram / ngram / qwen4_ngram（Qwen4 N-gram 预测表路径）
     pub thinking: String,         // thinking / ui_thinking_written（"" / on / off）
     pub effort: String,           // effort（"" / low / medium / high）
     pub tokenizer: String,        // tokenizer 目录路径
@@ -1657,6 +1658,10 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
             .and_then(|s| s.as_str())
             .unwrap_or("")
             .to_string(),
+        ngram: flag_value(&eff, "--ngram")
+            .or_else(|| v.get("ngram").and_then(|s| s.as_str()).map(str::to_string))
+            .or_else(|| v.get("qwen4_ngram").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_default(),
         thinking: v
             .get("thinking")
             .and_then(|s| s.as_str())
@@ -1673,6 +1678,67 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
             .unwrap_or("")
             .to_string(),
     })
+}
+
+/// 提取 Strata 运行配置中关联的全部模型与伴随组件（`(标签, 路径, 文件是否存在)`），供脚本详情页展示。
+pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{FEFF}')) else {
+        return Vec::new();
+    };
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Vec::new();
+    }
+    let args = json_arg_list(v.get("args"));
+    let user = json_arg_list(v.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let mut out: Vec<(String, String, bool)> = Vec::new();
+    let mut push = |label: &str, p: Option<String>| {
+        if let Some(s) = p {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let exists = Path::new(trimmed).exists();
+                out.push((label.to_string(), trimmed.to_string(), exists));
+            }
+        }
+    };
+    push(
+        "模型",
+        flag_value(&eff, "--model").or_else(|| flag_value(&eff, "--pack")),
+    );
+    push("PLE", flag_value(&eff, "--ple-gguf"));
+    push(
+        "MTP",
+        v.get("qwen4_mtp")
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
+    );
+    push(
+        "N-gram",
+        flag_value(&eff, "--ngram")
+            .or_else(|| v.get("ngram").and_then(|s| s.as_str()).map(str::to_string))
+            .or_else(|| v.get("qwen4_ngram").and_then(|s| s.as_str()).map(str::to_string)),
+    );
+    let vis_path = v
+        .get("vision")
+        .and_then(|o| o.get("mmproj"))
+        .and_then(|s| s.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            flag_value(&eff, "--vision")
+                .filter(|s| !s.eq_ignore_ascii_case("on") && !s.eq_ignore_ascii_case("off"))
+        });
+    push("视觉", vis_path);
+    push(
+        "Tokenizer",
+        v.get("tokenizer")
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
+    );
+    out
 }
 
 /// 将 Strata 运行配置中的资源、Qwen4 加载项与投机高级字段写回 JSON（CLI 项写入 user_args 覆盖层）。
@@ -1724,6 +1790,17 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
             );
         }
     }
+    let ng_trim = extra.ngram.trim();
+    for ng_key in ["ngram", "qwen4_ngram"] {
+        if ng_trim.is_empty() {
+            obj.remove(ng_key);
+        } else if obj.contains_key(ng_key) {
+            obj.insert(
+                ng_key.to_string(),
+                serde_json::Value::String(ng_trim.to_string()),
+            );
+        }
+    }
     let th_trim = extra.thinking.trim();
     if th_trim.is_empty() {
         obj.remove("ui_thinking_written");
@@ -1742,6 +1819,7 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         ("--expert-cache", &extra.expert_cache),
         ("--prefill", &extra.prefill),
         ("--ple-gguf", &extra.ple_gguf),
+        ("--ngram", &extra.ngram),
     ] {
         let trimmed = val.trim();
         if trimmed.is_empty() {
@@ -2436,9 +2514,10 @@ pub struct GgufMeta {
     /// MoE 模型总专家数与每 token 激活专家数（如 Qwen4 128 专家 / 8 激活）
     pub expert_count: u64,
     pub expert_used_count: u64,
-    /// GGUF 张量总数与是否内置聊天模板
+    /// GGUF 张量总数、是否内置聊天模板及模板正文（上限 64 KiB）
     pub tensor_count: u64,
     pub has_chat_template: bool,
+    pub chat_template: String,
 }
 
 impl GgufMeta {
@@ -2606,6 +2685,7 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
     let mut file_type: Option<u32> = None;
     let mut tokens_vocab: u64 = 0;
     let mut has_chat_template = false;
+    let mut chat_template = String::new();
     let mut nums: Vec<(String, u64)> = Vec::new();
     let mut floats: Vec<(String, f32)> = Vec::new();
     for _ in 0..kv_count {
@@ -2635,10 +2715,20 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
                         }
                     }
                     "general.license" => license = c.string()?,
-                    _ => {
-                        if key == "tokenizer.chat_template" {
-                            has_chat_template = true;
+                    "tokenizer.chat_template" => {
+                        has_chat_template = true;
+                        let n = c.u64()?;
+                        if n <= 65_536 {
+                            let mut b = vec![0u8; n as usize];
+                            c.take_exact(&mut b)?;
+                            chat_template = String::from_utf8_lossy(&b).to_string();
+                        } else if n <= 64 * 1024 * 1024 {
+                            c.skip_bytes(n)?;
+                        } else {
+                            return None;
                         }
+                    }
+                    _ => {
                         c.skip(8, 0)?;
                     }
                 }
@@ -2740,6 +2830,7 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
     }
     meta.tensor_count = tensor_count;
     meta.has_chat_template = has_chat_template;
+    meta.chat_template = chat_template;
     if meta.arch.is_empty()
         && meta.name.is_empty()
         && meta.block_count == 0
@@ -2933,7 +3024,7 @@ pub(super) fn estimate_ctx(model_path: &str, meta: &GgufMeta) -> String {
         .saturating_sub(3 * 1024 * 1024 * 1024);
     // 再打 85 折，避免刚好卡在边界上导致启动即 OOM
     let usable = usable * 85 / 100;
-    let mut ctx = (usable / kv) as u64;
+    let mut ctx = usable / kv;
     if meta.context_length > 0 {
         ctx = ctx.min(meta.context_length);
     }
@@ -2944,6 +3035,39 @@ pub(super) fn estimate_ctx(model_path: &str, meta: &GgufMeta) -> String {
     }
     ctx = pow.clamp(2048, 262144);
     ctx.to_string()
+}
+
+/// 实时估算模型推理显存占用（返回 `(权重含开销字节, KV缓存字节, 合计含运行缓冲字节)`）。
+///
+/// - `kv_quant`: `f16` / `bf16` (1.0×), `q8_0` / `int8` / `fp8` / `k8v8` (0.5×), `k8v4` (0.375×),
+///   `q5_0` / `q5_1` (0.34375×), `q4_0` / `q4_1` / `iq4_nl` (0.25×)；其余默认按 `f16` (1.0×)。
+/// - `kv_unified`: 开启统一 KV 池时按 1 份计算，关闭时乘以并发槽数 `parallel`。
+pub fn estimate_vram_usage(
+    weight_bytes: u64,
+    kv_bytes_per_token_f16: u64,
+    ctx_tokens: u64,
+    kv_quant: &str,
+    parallel: u64,
+    kv_unified: bool,
+) -> (u64, u64, u64) {
+    let weight_overhead = weight_bytes.saturating_add(weight_bytes / 10);
+    let (num, den): (u64, u64) = match kv_quant.trim().to_ascii_lowercase().as_str() {
+        "q8_0" | "int8" | "fp8" | "k8v8" => (1, 2),
+        "k8v4" => (3, 8),
+        "q5_0" | "q5_1" => (11, 32),
+        "q4_0" | "q4_1" | "iq4_nl" => (1, 4),
+        _ => (1, 1),
+    };
+    let slots = if kv_unified { 1 } else { parallel.max(1) };
+    let kv_raw = kv_bytes_per_token_f16
+        .saturating_mul(ctx_tokens)
+        .saturating_mul(slots);
+    let kv_bytes = kv_raw.saturating_mul(num) / den;
+    let compute_buf: u64 = if weight_bytes > 0 { 1024 * 1024 * 1024 } else { 0 };
+    let total = weight_overhead
+        .saturating_add(kv_bytes)
+        .saturating_add(compute_buf);
+    (weight_overhead, kv_bytes, total)
 }
 
 /// 对任意 .gguf 模型自动调优：跑 llama-bench 测 ngl/fa 组合，返回最优参数集。

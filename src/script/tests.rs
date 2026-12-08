@@ -2625,3 +2625,83 @@ fn test_read_gguf_meta_extended_attributes_and_file_type() {
     let _ = std::fs::remove_dir_all(&td);
 }
 
+#[test]
+fn test_qwen4_companions_auxiliary_filter_and_vram_estimate() {
+    assert!(is_auxiliary_model_file(Path::new("Qwen4-35B-A3B-PLE-Q8_0.gguf")));
+    assert!(is_auxiliary_model_file(Path::new("Qwen4-35B-A3B-MTP.strata")));
+    assert!(is_auxiliary_model_file(Path::new("Qwen4-35B-A3B-ngram-q8.gguf")));
+    assert!(is_auxiliary_model_file(Path::new("Qwen4-35B-A3B-ngrm.bin")));
+    assert!(!is_auxiliary_model_file(Path::new("Qwen4-35B-A3B-Balanced.strata")));
+    assert!(!is_auxiliary_model_file(Path::new("Qwen4-35B-A3B-Q4_K_M.gguf")));
+
+    let Some(td) = unit_tests::test_tmp_dir("qwen4_comp") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let main_m = td.join("Qwen4-35B-A3B-Balanced.strata");
+    let ple = td.join("Qwen4-35B-A3B-PLE-Q8_0.gguf");
+    let mtp = td.join("Qwen4-35B-A3B-MTP.strata");
+    let ngram = td.join("Qwen4-35B-A3B-ngrm-Q8.gguf");
+    let tok_dir = td.join("tokenizer");
+    std::fs::write(&main_m, b"x").unwrap();
+    std::fs::write(&ple, b"x").unwrap();
+    std::fs::write(&mtp, b"x").unwrap();
+    std::fs::write(&ngram, b"x").unwrap();
+    std::fs::create_dir_all(&tok_dir).unwrap();
+    std::fs::write(tok_dir.join("tokenizer.json"), b"{}").unwrap();
+
+    let comps = find_model_companions(&main_m.display().to_string());
+    assert!(!comps.is_empty());
+    assert_eq!(comps.ple_gguf.as_deref(), Some(ple.to_string_lossy().as_ref()));
+    assert_eq!(comps.mtp.as_deref(), Some(mtp.to_string_lossy().as_ref()));
+    assert_eq!(comps.ngram.as_deref(), Some(ngram.to_string_lossy().as_ref()));
+    assert_eq!(comps.tokenizer.as_deref(), Some(tok_dir.to_string_lossy().as_ref()));
+
+    // Strata JSON 配置中的 --ngram 往返与组件存在性检查
+    let cfg = td.join("strata-qwen4.json");
+    let missing_vis = td.join("missing-vision.strata");
+    let raw = serde_json::json!({
+        "args": [
+            "--model", main_m.display().to_string(),
+            "--ple-gguf", ple.display().to_string(),
+            "--ngram", ngram.display().to_string(),
+            "--vision", missing_vis.display().to_string()
+        ],
+        "qwen4_mtp": mtp.display().to_string(),
+        "tokenizer": tok_dir.display().to_string(),
+        "ui_vision_enabled": true
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let extra = load_strata_extra_from_config(&cfg).expect("应读取到 ngram");
+    assert_eq!(extra.ngram, ngram.display().to_string());
+    let mut extra2 = extra.clone();
+    extra2.ngram = ple.display().to_string();
+    save_strata_extra_to_config(&cfg, &extra2).unwrap();
+    assert_eq!(
+        load_strata_extra_from_config(&cfg).unwrap().ngram,
+        ple.display().to_string()
+    );
+
+    let list = load_strata_config_companions(&cfg);
+    assert!(list.iter().any(|(l, _, ok)| l == "模型" && *ok));
+    assert!(list.iter().any(|(l, _, ok)| l == "PLE" && *ok));
+    assert!(list.iter().any(|(l, _, ok)| l == "MTP" && *ok));
+    assert!(list.iter().any(|(l, _, ok)| l == "N-gram" && *ok));
+    assert!(list.iter().any(|(l, _, ok)| l == "视觉" && !*ok));
+    assert!(list.iter().any(|(l, _, ok)| l == "Tokenizer" && *ok));
+
+    // 实时显存预估：q8_0 KV 约 f16 一半，q4_0 约 1/4，kv_unified 共享槽位不倍增
+    let (w, kv_f16, tot_f16) = estimate_vram_usage(8_000_000_000, 131_072, 8192, "f16", 1, false);
+    let (_, kv_q8, _) = estimate_vram_usage(8_000_000_000, 131_072, 8192, "q8_0", 1, false);
+    let (_, kv_q4, _) = estimate_vram_usage(8_000_000_000, 131_072, 8192, "q4_0", 1, false);
+    let (_, kv_p4, _) = estimate_vram_usage(8_000_000_000, 131_072, 8192, "f16", 4, false);
+    let (_, kv_p4_uni, _) = estimate_vram_usage(8_000_000_000, 131_072, 8192, "f16", 4, true);
+    assert_eq!(w, 8_800_000_000);
+    assert!(tot_f16 > w + kv_f16);
+    assert!(kv_q8 < kv_f16 && kv_q4 < kv_q8);
+    assert_eq!(kv_p4, kv_f16 * 4);
+    assert_eq!(kv_p4_uni, kv_f16);
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+

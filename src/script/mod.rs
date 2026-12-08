@@ -1612,6 +1612,162 @@ pub fn find_mmproj(model_path: &str) -> Option<String> {
     find_all_mmproj(model_path).into_iter().next()
 }
 
+/// 判断文件是否为模型的伴随辅助权重（视觉投影、Qwen4 PLE、MTP、N-gram 等），
+/// 扫描/拖放模型目录时应跳过这些文件，避免误导入为独立对话模型。
+pub fn is_auxiliary_model_file(path: &Path) -> bool {
+    if is_vision_projector_file(path) {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    let stem = if let Some(s) = low.strip_suffix(".gguf") {
+        s
+    } else if let Some(s) = low.strip_suffix(".strata") {
+        s
+    } else if let Some(s) = low.strip_suffix(".bin") {
+        s
+    } else {
+        return false;
+    };
+    if stem.contains("n-gram") || stem.contains("n_gram") {
+        return true;
+    }
+    stem.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| matches!(t, "ple" | "mtp" | "ngram" | "ngrm"))
+}
+
+/// 模型同目录下自动探测到的 Qwen4 / Strata 伴随组件（PLE、MTP、N-gram、Tokenizer）。
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ModelCompanions {
+    pub ple_gguf: Option<String>,
+    pub mtp: Option<String>,
+    pub ngram: Option<String>,
+    pub tokenizer: Option<String>,
+}
+
+impl ModelCompanions {
+    pub fn is_empty(&self) -> bool {
+        self.ple_gguf.is_none()
+            && self.mtp.is_none()
+            && self.ngram.is_none()
+            && self.tokenizer.is_none()
+    }
+}
+
+/// 扫描模型同目录，按词元重合度自动关联 PLE（`*-PLE-*.gguf`）、MTP（`*-MTP.strata/.gguf`）、
+/// N-gram（`*ngram*`/`*ngrm*`）与 Tokenizer 目录。
+pub fn find_model_companions(model_path: &str) -> ModelCompanions {
+    let mut out = ModelCompanions::default();
+    let model = Path::new(model_path);
+    let Some(dir) = model.parent() else {
+        return out;
+    };
+    let model_name_low = model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let model_stem_low = model
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let model_tokens: std::collections::HashSet<&str> = model_stem_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .collect();
+    let strata_model = is_strata_file(model_path);
+
+    let tok_sub = dir.join("tokenizer");
+    if tok_sub.is_dir()
+        && (tok_sub.join("tokenizer.json").is_file()
+            || tok_sub.join("tokenizer_config.json").is_file())
+    {
+        out.tokenizer = Some(tok_sub.display().to_string());
+    } else if dir.join("tokenizer.json").is_file() {
+        out.tokenizer = Some(dir.display().to_string());
+    }
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut ple_cands: Vec<(usize, String, String)> = Vec::new();
+    let mut mtp_cands: Vec<(u8, usize, String, String)> = Vec::new();
+    let mut ngram_cands: Vec<(u8, usize, String, String)> = Vec::new();
+
+    for e in entries.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname_low = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname_low == model_name_low {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "gguf" | "strata" | "bin" | "ngram" | "dat") {
+            continue;
+        }
+        let cand_stem = p
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let tokens: Vec<&str> = cand_stem
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let overlap = tokens
+            .iter()
+            .filter(|t| t.len() >= 2 && model_tokens.contains(**t))
+            .count();
+        let path_str = p.display().to_string();
+
+        if ext == "gguf" && tokens.contains(&"ple") {
+            ple_cands.push((overlap, fname_low, path_str));
+        } else if matches!(ext.as_str(), "strata" | "gguf") && tokens.contains(&"mtp") {
+            let ext_rank: u8 = if strata_model == (ext == "strata") { 0 } else { 1 };
+            mtp_cands.push((ext_rank, overlap, fname_low, path_str));
+        } else if tokens.contains(&"ngram")
+            || tokens.contains(&"ngrm")
+            || cand_stem.contains("n-gram")
+            || cand_stem.contains("n_gram")
+        {
+            let ext_rank: u8 = if strata_model == (ext == "strata") { 0 } else { 1 };
+            ngram_cands.push((ext_rank, overlap, fname_low, path_str));
+        }
+    }
+
+    ple_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out.ple_gguf = ple_cands.into_iter().next().map(|(_, _, p)| p);
+
+    mtp_cands.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    out.mtp = mtp_cands.into_iter().next().map(|(_, _, _, p)| p);
+
+    ngram_cands.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    out.ngram = ngram_cands.into_iter().next().map(|(_, _, _, p)| p);
+
+    out
+}
+
 /// 从 strata 脚本内容里解析 `--model XXX`（`strata tune auto` 的 target）。
 ///
 /// 只认命令意义上的行（跳过 `rem` / `#` / `::` 注释），支持 `--model x`、`--model=x`

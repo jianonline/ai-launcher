@@ -5,6 +5,54 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.22] - 2026-12-07
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.3.21` GitHub Actions Clippy 编译错误 (`src/script/tune.rs`)**：移除 `estimate_ctx()` 中冗余的 `as u64` 类型转换（`clippy::unnecessary_cast`），通过 `cargo clippy --locked --all-targets -- -D warnings`。
+
+#### 新增与改进 (Added & Improved)
+- **Qwen4 / Strata 伴随组件（`PLE-Q8`、`MTP`、`N-gram`/`ngrm`、`Tokenizer`、`Vision`）全链路识别、防误入库与界面可视化 (`src/script/mod.rs`、`src/script/tune.rs`、`src/ui/helpers.rs`、`src/ui/library.rs`、`src/ui/tune.rs`、`src/ui/panels.rs`)**：
+  - 新增 `script::is_auxiliary_model_file()`（覆盖视觉投影与 `PLE` / `MTP` / `ngram` / `ngrm` 伴随权重）并接入目录扫描与拖拽过滤，避免把 Qwen4 辅助文件误当独立对话模型入库。
+  - 新增 `script::ModelCompanions`、`find_model_companions()` 与 10 秒 TTL 异步缓存 `model_companions_cached()`，自动探测模型同目录下的 `PLE`、`MTP`、`N-gram` 与 `Tokenizer` 组件，在模型库卡片与模型详情页展示带路径悬停的绿色组件徽标（Strata 模型详情页额外提供一键 **「写入 --ple-gguf」** / **「写入 --ngram」**）。
+  - 扩展 `StrataConfigExtra` 与 Strata 运行配置读写逻辑支持 `--ngram` / `ngram` / `qwen4_ngram`；Strata 调参页「高级参数」在检测到任意 Qwen4 组件时自动展开，并在 `qwen4_mtp` / `ple_gguf` / `ngram` / `tokenizer` 旁实时展示绿色 `✓` 或红色 `⚠ 缺失` 状态。
+  - 新增 `load_strata_config_companions()` 与异步缓存 `strata_cfg_companions_cached()`，在 Strata 脚本详情页「Strata 配置文件」下方直观列出已关联的 `模型`、`PLE`、`MTP`、`N-gram`、`视觉`、`Tokenizer` 组件及存在状态（保存视觉/高级配置时自动刷新缓存）。
+- **调参页实时显存与 KV 缓存交互预估 (`src/script/tune.rs`、`src/ui/tune.rs`)**：
+  - 新增 `estimate_vram_usage()` 并接入模型库 `llama.cpp` 调参页，随上下文 `ctx`、KV 量化（`f16`/`q8_0`/`q5_0`/`q4_0`）、并发槽 `parallel` 与统一共享 KV 池实时联动计算「权重 + KV + 运行缓冲」总显存占用，并对比本机显存/统一内存自动标绿/标黄/标红。
+- **GGUF 内置聊天模板预览与一键复制 (`src/script/tune.rs`、`src/ui/panels.rs`)**：
+  - 扩展 `read_gguf_meta()` 读取 `tokenizer.chat_template` 正文（上限 64 KiB），在模型详情页「GGUF 规格」下方新增可折叠 **「查看聊天模板」** 与 **「复制模板」** 按钮。
+- **侧边栏右键菜单快捷标签管理 (`src/ui/panels.rs`)**：
+  - 侧边栏模型右键菜单新增 **「标签」** 子菜单，无需切到详情页即可一键为模型勾选或取消已有自定义标签。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 17 条新增译文（共 1007 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 测试 (Testing)
+- 新增 `script::tests::test_qwen4_companions_auxiliary_filter_and_vram_estimate` 单元测试，覆盖 `is_auxiliary_model_file()`、`find_model_companions()`、`StrataConfigExtra.ngram` 往返读写、`load_strata_config_companions()` 及 `estimate_vram_usage()`。
+
+### English
+
+#### Fixed
+- **Fixed `v1.3.21` GitHub Actions Clippy error (`src/script/tune.rs`)**: Removed the redundant `as u64` cast in `estimate_ctx()` (`clippy::unnecessary_cast`) to pass `cargo clippy --locked --all-targets -- -D warnings`.
+
+#### Added & Improved
+- **Full Qwen4 / Strata companion file (`PLE-Q8`, `MTP`, `N-gram`/`ngrm`, `Tokenizer`, `Vision`) discovery & UI visibility (`src/script/mod.rs`, `src/script/tune.rs`, `src/ui/helpers.rs`, `src/ui/library.rs`, `src/ui/tune.rs`, `src/ui/panels.rs`)**:
+  - Added `script::is_auxiliary_model_file()` (covering vision projectors plus `PLE`, `MTP`, `ngram`, and `ngrm` weights) and wired it into folder/drop scanning so companion weights are never mis-imported as standalone chat models.
+  - Added `script::ModelCompanions`, `find_model_companions()`, and async 10s-TTL `model_companions_cached()` to detect sibling `PLE`, `MTP`, `N-gram`, and `Tokenizer` assets and display hoverable chips in Model Library cards and Model Detail (plus one-click **"Add --ple-gguf"** / **"Add --ngram"** buttons for Strata models).
+  - Extended `StrataConfigExtra` and Strata run-config load/save to support `--ngram` / `ngram` / `qwen4_ngram`; auto-expanded the Strata Advanced Config section whenever Qwen4 companions are present, with inline green `✓` / red `⚠ Missing` indicators beside `qwen4_mtp`, `ple_gguf`, `ngram`, and `tokenizer`.
+  - Added `load_strata_config_companions()` and async `strata_cfg_companions_cached()` to display all linked components (`Model`, `PLE`, `MTP`, `N-gram`, `Vision`, `Tokenizer`) and their on-disk status right below the Strata config path in Script Detail.
+- **Live interactive VRAM & KV cache estimation (`src/script/tune.rs`, `src/ui/tune.rs`)**:
+  - Added `estimate_vram_usage()` in the Model Library `llama.cpp` Tune tab, recalculating weights + KV cache + compute buffer live as `ctx`, KV quant, `parallel`, or `--kv-unified` changes, color-coded against local VRAM / Unified Memory.
+- **Built-in GGUF chat template preview & copy (`src/script/tune.rs`, `src/ui/panels.rs`)**:
+  - Populated `GgufMeta.chat_template` (up to 64 KiB) in `read_gguf_meta()` and added a collapsible **"View chat template"** viewer with **"Copy template"** in Model Detail.
+- **Sidebar right-click quick tag submenu (`src/ui/panels.rs`)**:
+  - Added a **"Tags"** submenu in the sidebar model context menu to toggle existing custom tags in one click.
+- **5-language i18n parity**: Synced all 17 new strings across `en`, `zh_tw`, `ja`, and `ko` (1007 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Testing
+- Added `script::tests::test_qwen4_companions_auxiliary_filter_and_vram_estimate` covering `is_auxiliary_model_file()`, `find_model_companions()`, `StrataConfigExtra.ngram` round-trip, `load_strata_config_companions()`, and `estimate_vram_usage()`.
+
+---
+
 ## [v1.3.21] - 2026-12-07
 
 ### 简体中文
