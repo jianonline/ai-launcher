@@ -724,7 +724,20 @@ pub(crate) fn file_size_cached(path: &str) -> u64 {
             }
         }
     }
-    let sz = std::fs::metadata(key).map_or(0, |m| m.len());
+    let sz = match std::fs::metadata(key) {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(m) if m.is_dir() => std::fs::read_dir(key)
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.metadata().ok())
+                    .filter(|em| em.is_file())
+                    .map(|em| em.len())
+                    .fold(0u64, u64::saturating_add)
+            })
+            .unwrap_or(0),
+        _ => 0,
+    };
     if let Ok(mut g) = cell.lock() {
         if g.len() > 256 {
             g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));
@@ -1100,6 +1113,28 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
             if let Some(cfg) = parent.and_then(|d| script::strata_run_config_path(&content, d)) {
                 if !cfg.is_file() {
                     return Some(crate::tf!("Strata 运行配置缺失：{}", cfg.display()));
+                }
+                let vis_enabled = script::load_strata_vision_from_config(&cfg)
+                    .map(|v| v.enabled)
+                    .unwrap_or(true);
+                let mtp_off = script::load_strata_extra_from_config(&cfg)
+                    .is_some_and(|e| e.qwen4_mtp_mode.eq_ignore_ascii_case("off"));
+                for (label, cpath, exists) in script::load_strata_config_companions(&cfg) {
+                    if exists {
+                        continue;
+                    }
+                    if label == "视觉" && !vis_enabled {
+                        continue;
+                    }
+                    if label == "MTP" && mtp_off {
+                        continue;
+                    }
+                    let disp = match label.as_str() {
+                        "模型" => i18n::t("模型"),
+                        "视觉" => i18n::t("视觉"),
+                        other => other,
+                    };
+                    return Some(crate::tf!("Strata 配置组件缺失（{}）：{}", disp, cpath));
                 }
             } else if let Some(mp) = script::extract_model_path_in(&content, parent) {
                 let low = mp.to_ascii_lowercase();
@@ -1574,7 +1609,55 @@ mod ps_tests {
 
 #[cfg(test)]
 mod helpers_tests {
-    use super::{check_gguf_shards, format_missing_shards, total_model_file_size};
+    use super::{check_gguf_shards, check_script_health, format_missing_shards, total_model_file_size};
+    use crate::script::ScriptKind;
+
+    #[test]
+    fn test_check_script_health_strata_json_companions() {
+        let base = std::env::temp_dir().join(format!("ai-launcher-strata-health-{}", std::process::id()));
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let model = base.join("model.gguf");
+        let _ = std::fs::write(&model, b"GGUF");
+        let cfg = base.join("strata-test.json");
+        let bat = base.join("01-strata.bat");
+        let _ = std::fs::write(
+            &bat,
+            format!("python server.py --engine strata --config \"{}\" --port 8080\r\n", cfg.display()),
+        );
+        let m_json = serde_json::to_string(&model.display().to_string()).unwrap();
+        let missing_mm = serde_json::to_string(&base.join("missing-mmproj.gguf").display().to_string()).unwrap();
+        let missing_mtp = serde_json::to_string(&base.join("missing-mtp").display().to_string()).unwrap();
+
+        // 视觉关闭 + MTP 关闭时，缺失的 mmproj 与 mtp 不应误报
+        let json_ok = format!(
+            r#"{{"args":["--native",{}],"ui_vision_enabled":false,"vision":{{"mmproj":{}}},"qwen4_mtp_mode":"off","qwen4_mtp":{}}}"#,
+            m_json, missing_mm, missing_mtp
+        );
+        let _ = std::fs::write(&cfg, json_ok);
+        assert!(check_script_health(&bat, ScriptKind::Strata).is_none());
+
+        // 开启视觉后，缺失的 mmproj 必须报失效
+        let json_bad_vis = format!(
+            r#"{{"args":["--native",{}],"ui_vision_enabled":true,"vision":{{"mmproj":{}}},"qwen4_mtp_mode":"off","qwen4_mtp":{}}}"#,
+            m_json, missing_mm, missing_mtp
+        );
+        let _ = std::fs::write(&cfg, json_bad_vis);
+        let err_vis = check_script_health(&bat, ScriptKind::Strata);
+        assert!(err_vis.is_some());
+
+        // MTP 模式为 auto 且路径缺失时必须报失效
+        let json_bad_mtp = format!(
+            r#"{{"args":["--native",{}],"ui_vision_enabled":false,"qwen4_mtp_mode":"auto","qwen4_mtp":{}}}"#,
+            m_json, missing_mtp
+        );
+        let _ = std::fs::write(&cfg, json_bad_mtp);
+        let err_mtp = check_script_health(&bat, ScriptKind::Strata);
+        assert!(err_mtp.is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn test_total_model_file_size_sharded_and_single() {

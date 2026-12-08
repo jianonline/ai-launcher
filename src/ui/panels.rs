@@ -449,6 +449,23 @@ impl eframe::App for App {
                         self.set_msg(i18n::t("模型库元数据均已是最新"), false);
                     }
                 }
+                BgUiResult::DuplicateCompanions(groups) => {
+                    if groups.is_empty() {
+                        self.dup_companions.clear();
+                        self.set_msg(i18n::t("未发现重复的伴随文件"), false);
+                    } else {
+                        let wasted: u64 = groups
+                            .iter()
+                            .map(|g| g.file_size.saturating_mul(g.paths.len().saturating_sub(1) as u64))
+                            .fold(0u64, u64::saturating_add);
+                        let n = groups.len();
+                        self.dup_companions = groups;
+                        self.set_msg(
+                            crate::tf!("发现 {} 组重复伴随文件，统一引用后可省 {}", n, fmt_bytes(wasted)),
+                            false,
+                        );
+                    }
+                }
                 BgUiResult::PickedModelRelocate { model_name, path: Some(new_path) } => {
                     let npath = new_path.display().to_string();
                     let fsz = total_model_file_size(&new_path);
@@ -529,6 +546,8 @@ impl eframe::App for App {
                         .iter_mut()
                         .find(|x| x.name == model_name)
                     {
+                        invalidate_file_exists_cache(&entry.mmproj);
+                        invalidate_file_exists_cache(&mm);
                         entry.mmproj = mm.clone();
                         if self.save_models() {
                             self.set_msg(crate::tf!("已为 {} 指定视觉文件：{}", model_name, mm), false);
@@ -647,6 +666,8 @@ impl eframe::App for App {
                         };
                         match res {
                             Ok(clean) => {
+                                invalidate_script_health_cache(&script_path);
+                                invalidate_strata_cfg_companions_cache(std::path::Path::new(&clean));
                                 self.strata_meta_path = None;
                                 self.strata_params_num = None;
                                 self.detail_strata_cfg_key = None;
@@ -1491,7 +1512,7 @@ impl eframe::App for App {
                     }
 
                     // 第二段：模型库模型（按解析出的实际引擎匹配「全部」「llama」「strata」筛选，支持自定义标签筛选，收藏置顶排前并透出微标）
-                    if !self.model_store.models.is_empty() {
+                    if !self.model_store.models.is_empty() && !self.sidebar_broken_only {
                         let mut models: Vec<(LlamaModel, super::library::ModelTags)> = self
                             .model_store
                             .models

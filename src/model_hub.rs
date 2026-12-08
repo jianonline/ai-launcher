@@ -561,10 +561,19 @@ pub(crate) fn expand_download_queue(
     queue
 }
 
-/// 扫描指定目录下残留的 `.gguf.part` / `.strata.part` 断点续传临时文件（最多 2 层，按路径去重）。
+/// 判断文件名是否为下载器或 Strata 准备阶段残留的未完成临时文件。
+fn is_temp_download_file(low: &str) -> bool {
+    low.ends_with(".gguf.part")
+        || low.ends_with(".strata.part")
+        || low.ends_with(".gguf.download")
+        || low.ends_with(".strata.download")
+        || low.ends_with(".bin.download")
+}
+
+/// 扫描指定目录下残留的 `.part` 与 Strata `.download` 断点临时文件（最多 4 层，按路径去重）。
 pub(crate) fn scan_part_files(dirs: &[PathBuf]) -> Vec<(PathBuf, u64)> {
     fn walk(dir: &Path, depth: usize, seen: &mut std::collections::HashSet<PathBuf>, out: &mut Vec<(PathBuf, u64)>) {
-        if depth > 2 || !dir.is_dir() {
+        if depth > 4 || !dir.is_dir() {
             return;
         }
         let Ok(rd) = std::fs::read_dir(dir) else {
@@ -574,7 +583,11 @@ pub(crate) fn scan_part_files(dirs: &[PathBuf]) -> Vec<(PathBuf, u64)> {
             let p = entry.path();
             if p.is_dir() {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if !name.starts_with('.') {
+                if !name.starts_with('.')
+                    && !name.eq_ignore_ascii_case("node_modules")
+                    && !name.eq_ignore_ascii_case("__pycache__")
+                    && !name.eq_ignore_ascii_case("target")
+                {
                     walk(&p, depth + 1, seen, out);
                 }
             } else if p.is_file() {
@@ -583,7 +596,7 @@ pub(crate) fn scan_part_files(dirs: &[PathBuf]) -> Vec<(PathBuf, u64)> {
                     .and_then(|n| n.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if (low.ends_with(".gguf.part") || low.ends_with(".strata.part")) && seen.insert(p.clone()) {
+                if is_temp_download_file(&low) && seen.insert(p.clone()) {
                     let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     out.push((p, sz));
                 }
@@ -941,24 +954,31 @@ mod hub_tests {
     fn test_part_files_scan_and_remove() {
         let base = std::env::temp_dir().join(format!("ai-launcher-part-test-{}", std::process::id()));
         let sub = base.join("sub");
-        if std::fs::create_dir_all(&sub).is_err() {
+        let strata_prep = base.join("qwen4").join("prepared").join("GSQ-RCO-IQ3_XXS");
+        if std::fs::create_dir_all(&sub).is_err() || std::fs::create_dir_all(&strata_prep).is_err() {
             return;
         }
         let p1 = base.join("a.gguf.part");
         let p2 = sub.join("b.strata.part");
+        let p3 = strata_prep.join("trunk40.gguf.download");
+        let p4 = strata_prep.join("experts.bin.download");
         let keep = base.join("c.gguf");
         let _ = std::fs::write(&p1, vec![0u8; 1024]);
         let _ = std::fs::write(&p2, vec![0u8; 2048]);
+        let _ = std::fs::write(&p3, vec![0u8; 4096]);
+        let _ = std::fs::write(&p4, vec![0u8; 512]);
         let _ = std::fs::write(&keep, b"GGUF");
 
         let found = scan_part_files(&[base.clone(), sub.clone()]);
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 4);
         let paths: Vec<PathBuf> = found.into_iter().map(|(p, _)| p).collect();
         let (cnt, freed) = remove_part_files(&paths);
-        assert_eq!(cnt, 2);
-        assert_eq!(freed, 3072);
+        assert_eq!(cnt, 4);
+        assert_eq!(freed, 7680);
         assert!(!p1.exists());
         assert!(!p2.exists());
+        assert!(!p3.exists());
+        assert!(!p4.exists());
         assert!(keep.exists());
 
         let _ = std::fs::remove_dir_all(&base);

@@ -5,6 +5,36 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.32] - 2026-12-08
+
+### 简体中文
+
+#### 新增与改进 (Added & Improved)
+- **Strata JSON 深度健康体检**：扩展 `check_script_health()` 自动校验 Strata 运行配置 JSON 内部启用的主模型、PLE、MTP（跳过 `qwen4_mtp_mode=off`）、DFlash2、N-gram、视觉（跳过 `ui_vision_enabled=false`）与 Tokenizer 路径，缺失组件同步在侧边栏「⚠ 失效脚本」、详情页告警横幅与启动前拦截中透出，并新增单元测试覆盖。
+- **`.part` 与 Strata `.download` 残留一键后台清理**：扩展断点扫描支持 4 层目录深度及 Strata 准备阶段残留的 `*.gguf.download` / `*.strata.download` / `*.bin.download` 文件（同时覆盖下载目录、常用模型目录与模型所在目录）；清理流程迁至后台线程不阻塞 UI，并在模型库工具栏新增直达「清理残留」入口。
+- **重复伴随文件检测与一键统一引用**：模型库新增「检测重复伴随」后台体检，按文件体积与首尾 64 KiB 内容指纹识别内容完全一致的重复视觉/伴随副本，展示可节省空间与涉及模型，支持一键「统一指向首个」更新全部模型引用（不静默删除磁盘文件）。
+- **模型库存储概览与筛选体验优化**：模型库顶部容量摘要新增「共享伴随 ×N」与「重复伴随 ×M · 可省 X」微标；侧边栏勾选「⚠ 失效脚本」时自动隐藏健康的模型库条目，聚焦待修复脚本。
+
+#### 修复 (Fixed)
+- **修复伴随目录体积误显示为 4 KB**：`file_size_cached()` 针对 `mtp-rt-blk40/` 等目录改为累加直接子文件真实字节数，不再错误显示目录 inode 大小。
+- **修复缓存未即时失效问题**：保存 Strata 视觉/高级配置、重新指定 Strata JSON 以及为模型选择新视觉文件后立即失效脚本健康缓存与文件存在性缓存。
+- **多语言同步**：补齐简体中文、繁体中文、英文、日文、韩文全部新增界面文案（1140 条，0 缺失、0 重复）。
+
+### English
+
+#### Added & Improved
+- **Deep Strata JSON Health Check**: Extended `check_script_health()` to validate active model, PLE, MTP (skipping `qwen4_mtp_mode=off`), DFlash2, N-gram, vision (skipping `ui_vision_enabled=false`), and Tokenizer paths inside Strata JSON configs, surfacing missing components in the sidebar broken-script filter, detail banner, and pre-launch guard.
+- **Background `.part` & Strata `.download` Leftover Cleanup**: Expanded leftover file scanning to depth 4 and added support for Strata `*.gguf.download`, `*.strata.download`, and `*.bin.download` files across download, registered, and model parent directories; moved scanning/cleanup to a background thread with a direct toolbar button.
+- **Duplicate Companion Detection & One-Click Unify**: Added background duplicate-companion detection using exact size + 64 KiB head/tail fingerprinting to identify identical redundant vision/companion files, display reclaimable space, and unify all model references to the canonical path in one click (without deleting files on disk).
+- **Model Library Summary & Filter Polish**: Added inline shared/duplicate companion badges to the Model Library storage summary and hid healthy Model Library items when the sidebar broken-scripts filter is active.
+
+#### Fixed
+- **Fixed Directory Size Display**: Updated `file_size_cached()` to sum direct child file sizes for directories like `mtp-rt-blk40/` instead of displaying a bogus 4 KB directory inode size.
+- **Fixed Stale Cache Invalidation**: Immediately invalidate script health and file-exists caches after saving Strata vision/extra configs, re-pointing Strata JSON, or picking a new mmproj file.
+- **i18n Sync**: Synchronized all 24 new UI strings across `en`, `zh_tw`, `ja`, and `ko` (1,140 entries total, 0 missing, 0 duplicates).
+
+---
+
 ## [v1.3.31] - 2026-12-08
 
 ### 简体中文

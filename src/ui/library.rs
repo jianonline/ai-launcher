@@ -998,6 +998,8 @@ impl App {
         let mut do_add_root_dir = false;
         let mut do_rescan_vision = false;
         let mut do_refresh_meta = false;
+        let mut do_detect_dups = false;
+        let mut do_clean_parts = false;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -1084,6 +1086,28 @@ impl App {
                     .clicked()
             {
                 do_refresh_meta = true;
+            }
+            if !self.model_store.models.is_empty()
+                && ui
+                    .add_enabled(
+                        !picking && !scanning && !bg_busy,
+                        egui::Button::new(i18n::t("检测重复伴随")),
+                    )
+                    .on_hover_text(i18n::t("后台比对各模型引用的视觉与伴随权重，识别内容完全一致的重复副本并支持一键统一引用"))
+                    .clicked()
+            {
+                do_detect_dups = true;
+            }
+            let hub_dl_now = self.hub_dl_busy.load(std::sync::atomic::Ordering::SeqCst);
+            if ui
+                .add_enabled(
+                    !hub_dl_now && !bg_busy,
+                    egui::Button::new(i18n::t("清理残留")),
+                )
+                .on_hover_text(i18n::t("后台扫描并清理下载目录与模型目录中残留的 .part 与 Strata .download 临时文件"))
+                .clicked()
+            {
+                do_clean_parts = true;
             }
             if scanning {
                 ui.spinner();
@@ -1172,7 +1196,7 @@ impl App {
             let mut do_hub_pick_dir = false;
             let mut do_hub_start_dl = false;
             let mut do_hub_cancel_dl = false;
-            let mut do_clean_parts = false;
+            let bg_busy_hub = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
             ui.group(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("在线下载模型")).strong().size(12.5));
@@ -1186,8 +1210,8 @@ impl App {
                     }
                     ui.checkbox(&mut self.hub_hf_mirror, "HF-Mirror");
                     if ui
-                        .add_enabled(!hub_downloading, egui::Button::new(i18n::t("清理断点 (.part)")).small())
-                        .on_hover_text(i18n::t("扫描并清理下载目录与常用模型目录中残留的 .gguf.part / .strata.part 临时文件"))
+                        .add_enabled(!hub_downloading && !bg_busy_hub, egui::Button::new(i18n::t("清理残留 (.part / .download)")).small())
+                        .on_hover_text(i18n::t("后台扫描并清理下载目录与模型目录中残留的 .part 与 Strata .download 临时文件"))
                         .clicked()
                     {
                         do_clean_parts = true;
@@ -1380,33 +1404,7 @@ impl App {
             if do_hub_cancel_dl {
                 self.hub_dl_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            if do_clean_parts {
-                let mut scan_dirs: Vec<std::path::PathBuf> = Vec::new();
-                let dl_dir = self.hub_download_dir.trim();
-                if !dl_dir.is_empty() {
-                    scan_dirs.push(std::path::PathBuf::from(dl_dir));
-                }
-                for d in &self.config.model_dirs {
-                    if !d.trim().is_empty() {
-                        scan_dirs.push(std::path::PathBuf::from(d));
-                    }
-                }
-                let found = crate::model_hub::scan_part_files(&scan_dirs);
-                if found.is_empty() {
-                    self.set_msg(i18n::t("未发现残留 .part 断点文件"), false);
-                } else {
-                    let paths: Vec<std::path::PathBuf> = found.into_iter().map(|(p, _)| p).collect();
-                    let (cnt, freed) = crate::model_hub::remove_part_files(&paths);
-                    if cnt > 0 {
-                        self.set_msg(
-                            crate::tf!("已清理 {} 个断点文件，释放 {}", cnt.to_string(), fmt_bytes(freed)),
-                            false,
-                        );
-                    } else {
-                        self.set_msg(i18n::t("断点文件清理失败，请检查文件占用或权限"), true);
-                    }
-                }
-            }
+
             if do_hub_fetch {
                 match crate::model_hub::parse_hub_input(&self.hub_input, self.hub_hf_mirror, self.hub_source) {
                     Ok(target) => {
@@ -1653,6 +1651,72 @@ impl App {
                 self.set_msg(i18n::t("正在后台刷新模型元数据…"), false);
             }
         }
+        if do_detect_dups {
+            let mut entries: Vec<(&'static str, String, String)> = Vec::new();
+            for m in &self.model_store.models {
+                if !m.mmproj.trim().is_empty() {
+                    entries.push(("视觉", m.mmproj.trim().to_string(), m.name.clone()));
+                }
+                if !m.params.shard.trim().is_empty() {
+                    entries.push(("--shard", m.params.shard.trim().to_string(), m.name.clone()));
+                }
+                if !m.params.ple_gguf.trim().is_empty() {
+                    entries.push(("PLE", m.params.ple_gguf.trim().to_string(), m.name.clone()));
+                }
+                if !m.params.ngram.trim().is_empty() {
+                    entries.push(("N-gram", m.params.ngram.trim().to_string(), m.name.clone()));
+                }
+            }
+            if self.spawn_bg_ui(ui.ctx(), move || {
+                BgUiResult::DuplicateCompanions(detect_duplicate_companions(entries))
+            }) {
+                self.set_msg(i18n::t("正在后台检测重复伴随文件…"), false);
+            }
+        }
+        if do_clean_parts {
+            let mut scan_dirs: Vec<std::path::PathBuf> = Vec::new();
+            let dl_dir = self.hub_download_dir.trim();
+            if !dl_dir.is_empty() {
+                scan_dirs.push(std::path::PathBuf::from(dl_dir));
+            }
+            for d in &self.config.model_dirs {
+                if !d.trim().is_empty() {
+                    scan_dirs.push(std::path::PathBuf::from(d));
+                }
+            }
+            for m in &self.model_store.models {
+                if let Some(parent) = std::path::Path::new(&m.path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        scan_dirs.push(parent.to_path_buf());
+                    }
+                }
+            }
+            if self.spawn_bg_ui(ui.ctx(), move || {
+                let found = crate::model_hub::scan_part_files(&scan_dirs);
+                if found.is_empty() {
+                    BgUiResult::Toast {
+                        msg: i18n::t("未发现残留 .part / .download 临时文件").to_string(),
+                        err: false,
+                    }
+                } else {
+                    let paths: Vec<std::path::PathBuf> = found.into_iter().map(|(p, _)| p).collect();
+                    let (cnt, freed) = crate::model_hub::remove_part_files(&paths);
+                    if cnt > 0 {
+                        BgUiResult::Toast {
+                            msg: crate::tf!("已清理 {} 个临时残留文件，释放 {}", cnt.to_string(), fmt_bytes(freed)),
+                            err: false,
+                        }
+                    } else {
+                        BgUiResult::Toast {
+                            msg: i18n::t("临时残留文件清理失败，请检查文件占用或权限").to_string(),
+                            err: true,
+                        }
+                    }
+                }
+            }) {
+                self.set_msg(i18n::t("正在后台扫描并清理残留临时文件…"), false);
+            }
+        }
         ui.add_space(6.0);
 
         if self.model_store.models.is_empty() {
@@ -1701,16 +1765,157 @@ impl App {
             })
             .collect();
         let (shared_list, shared_map) = collect_shared_companions(&self.model_store.models, &comps_all);
-        if total_bytes > 0 {
-            ui.label(
+        if total_bytes > 0 || !shared_list.is_empty() || !self.dup_companions.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                if total_bytes > 0 {
+                    ui.label(
+                        egui::RichText::new(crate::tf!(
+                            "共 {} 个模型 · 占用 {}",
+                            total_n,
+                            fmt_bytes(total_bytes)
+                        ))
+                        .weak()
+                        .size(11.5),
+                    );
+                }
+                if !shared_list.is_empty() {
+                    theme::chip(
+                        ui,
+                        &crate::tf!("共享伴随 ×{}", shared_list.len()),
+                        egui::Color32::from_rgb(80, 195, 220),
+                    );
+                }
+                if !self.dup_companions.is_empty() {
+                    let dup_wasted: u64 = self
+                        .dup_companions
+                        .iter()
+                        .map(|g| g.file_size.saturating_mul(g.paths.len().saturating_sub(1) as u64))
+                        .fold(0u64, u64::saturating_add);
+                    theme::chip(
+                        ui,
+                        &crate::tf!("重复伴随 ×{} · 可省 {}", self.dup_companions.len(), fmt_bytes(dup_wasted)),
+                        theme::WARN,
+                    );
+                }
+            });
+        }
+        if !self.dup_companions.is_empty() {
+            let mut reveal_dup: Option<std::path::PathBuf> = None;
+            let mut unify_idx: Option<usize> = None;
+            let dup_wasted: u64 = self
+                .dup_companions
+                .iter()
+                .map(|g| g.file_size.saturating_mul(g.paths.len().saturating_sub(1) as u64))
+                .fold(0u64, u64::saturating_add);
+            egui::CollapsingHeader::new(
                 egui::RichText::new(crate::tf!(
-                    "共 {} 个模型 · 占用 {}",
-                    total_n,
-                    fmt_bytes(total_bytes)
+                    "⚠ 重复伴随文件 ({} 组 · 可省 {})",
+                    self.dup_companions.len(),
+                    fmt_bytes(dup_wasted)
                 ))
-                .weak()
-                .size(11.5),
-            );
+                .color(theme::WARN),
+            )
+            .id_salt("library_dup_companions")
+            .default_open(true)
+            .show(ui, |ui| {
+                for (gi, g) in self.dup_companions.iter().enumerate() {
+                    ui.group(|ui| {
+                        let kind_lbl = if g.kind == "视觉" { i18n::t("视觉") } else { g.kind };
+                        let save_bytes = g.file_size.saturating_mul(g.paths.len().saturating_sub(1) as u64);
+                        ui.horizontal_wrapped(|ui| {
+                            theme::chip(ui, kind_lbl, theme::WARN);
+                            ui.label(
+                                egui::RichText::new(crate::tf!(
+                                    "{} × {} 份（可省 {}）",
+                                    fmt_bytes(g.file_size),
+                                    g.paths.len(),
+                                    fmt_bytes(save_bytes)
+                                ))
+                                .strong()
+                                .size(11.5),
+                            );
+                            ui.label(
+                                egui::RichText::new(crate::tf!("涉及模型：{}", g.models.join("、")))
+                                    .weak()
+                                    .size(11.0),
+                            );
+                            if ui
+                                .small_button(i18n::t("统一指向首个"))
+                                .on_hover_text(i18n::t("将组内所有模型引用统一改为首个保留路径（不会删除磁盘文件）"))
+                                .clicked()
+                            {
+                                unify_idx = Some(gi);
+                            }
+                        });
+                        for (pi, p) in g.paths.iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                if pi == 0 {
+                                    theme::chip(ui, i18n::t("保留"), egui::Color32::from_rgb(70, 200, 120));
+                                } else {
+                                    theme::chip(ui, i18n::t("重复"), th.text_weak);
+                                }
+                                ui.label(egui::RichText::new(p).monospace().size(11.0));
+                                if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                                    reveal_dup = Some(std::path::PathBuf::from(p));
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            if let Some(p) = reveal_dup {
+                match script::reveal_file(&p) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
+                }
+            }
+            if let Some(gi) = unify_idx {
+                if let Some(g) = self.dup_companions.get(gi).cloned() {
+                    if let Some(canonical) = g.paths.first() {
+                        let redundant = &g.paths[1..];
+                        let mut updated_models = 0usize;
+                        for m in self.model_store.models.iter_mut() {
+                            let mut touched = false;
+                            for field in [
+                                &mut m.mmproj,
+                                &mut m.params.shard,
+                                &mut m.params.ple_gguf,
+                                &mut m.params.ngram,
+                            ] {
+                                if !field.trim().is_empty()
+                                    && redundant.iter().any(|rp| same_model_path(field, rp))
+                                {
+                                    invalidate_file_exists_cache(field);
+                                    invalidate_file_exists_cache(canonical);
+                                    *field = canonical.clone();
+                                    touched = true;
+                                }
+                            }
+                            if touched {
+                                updated_models += 1;
+                            }
+                        }
+                        self.dup_companions.remove(gi);
+                        if updated_models > 0 && self.save_models() {
+                            self.edit_key = None;
+                            let cname = std::path::Path::new(canonical)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(canonical);
+                            self.set_msg(
+                                crate::tf!(
+                                    "已将 {} 个模型的伴随引用统一指向 {}（未删除原文件，可手动清理多余副本）",
+                                    updated_models,
+                                    cname
+                                ),
+                                false,
+                            );
+                        } else if updated_models == 0 {
+                            self.set_msg(i18n::t("没有需要更新的模型引用"), false);
+                        }
+                    }
+                }
+            }
         }
         if !shared_list.is_empty() {
             let mut reveal_shared: Option<std::path::PathBuf> = None;
@@ -2842,6 +3047,111 @@ fn fast_path_key(p: &str) -> String {
     }
 }
 
+/// 内容完全一致的重复伴随文件组（如不同目录下的 mmproj-BF16.gguf 与 mmproj-Qwen4-35B-A3B-BF16.gguf）。
+#[derive(Clone, Debug)]
+pub(crate) struct DuplicateCompanionGroup {
+    pub(crate) kind: &'static str,
+    pub(crate) file_size: u64,
+    pub(crate) paths: Vec<String>,
+    pub(crate) models: Vec<String>,
+}
+
+/// 读取文件头部 64 KiB + 尾部 64 KiB 作为轻量内容指纹（零新增依赖，毫秒级完成）。
+fn file_head_tail_fingerprint(p: &std::path::Path, size: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK: usize = 64 * 1024;
+    let mut f = std::fs::File::open(p).ok()?;
+    let head_len = size.min(CHUNK as u64) as usize;
+    let mut head = vec![0u8; head_len];
+    f.read_exact(&mut head).ok()?;
+    let tail = if size > CHUNK as u64 {
+        f.seek(SeekFrom::Start(size - CHUNK as u64)).ok()?;
+        let mut buf = vec![0u8; CHUNK];
+        f.read_exact(&mut buf).ok()?;
+        buf
+    } else {
+        Vec::new()
+    };
+    Some((head, tail))
+}
+
+/// 后台检测内容完全一致但路径不同的重复伴随文件组（按文件大小 + 首尾 64 KiB 指纹精确匹配）。
+pub(crate) fn detect_duplicate_companions(
+    entries: Vec<(&'static str, String, String)>,
+) -> Vec<DuplicateCompanionGroup> {
+    use std::collections::HashMap;
+    type UniqueEntry = (&'static str, String, Vec<String>);
+    let mut unique: HashMap<String, UniqueEntry> = HashMap::new();
+    for (kind, path, model_name) in entries {
+        let p = path.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let key = normalized_path_key(p);
+        let e = unique
+            .entry(key)
+            .or_insert_with(|| (kind, p.to_string(), Vec::new()));
+        if !e.2.iter().any(|n| n == &model_name) {
+            e.2.push(model_name);
+        }
+    }
+    let mut by_size: HashMap<u64, Vec<UniqueEntry>> = HashMap::new();
+    for (_, item) in unique {
+        let Ok(meta) = std::fs::metadata(&item.1) else {
+            continue;
+        };
+        if meta.is_file() && meta.len() > 0 {
+            by_size.entry(meta.len()).or_default().push(item);
+        }
+    }
+    let mut groups: Vec<DuplicateCompanionGroup> = Vec::new();
+    for (size, items) in by_size {
+        if items.len() < 2 {
+            continue;
+        }
+        let mut by_fp: HashMap<(Vec<u8>, Vec<u8>), Vec<UniqueEntry>> = HashMap::new();
+        for item in items {
+            if let Some(fp) = file_head_tail_fingerprint(std::path::Path::new(&item.1), size) {
+                by_fp.entry(fp).or_default().push(item);
+            }
+        }
+        for (_, mut dup_items) in by_fp {
+            if dup_items.len() < 2 {
+                continue;
+            }
+            dup_items.sort_by(|a, b| {
+                b.2.len()
+                    .cmp(&a.2.len())
+                    .then_with(|| a.1.len().cmp(&b.1.len()))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let kind = dup_items[0].0;
+            let mut paths = Vec::with_capacity(dup_items.len());
+            let mut models: Vec<String> = Vec::new();
+            for (_, p, ms) in dup_items {
+                paths.push(p);
+                for mn in ms {
+                    if !models.iter().any(|x| x == &mn) {
+                        models.push(mn);
+                    }
+                }
+            }
+            groups.push(DuplicateCompanionGroup {
+                kind,
+                file_size: size,
+                paths,
+                models,
+            });
+        }
+    }
+    groups.sort_by(|a, b| {
+        let wa = a.file_size.saturating_mul(a.paths.len().saturating_sub(1) as u64);
+        let wb = b.file_size.saturating_mul(b.paths.len().saturating_sub(1) as u64);
+        wb.cmp(&wa).then_with(|| a.paths.cmp(&b.paths))
+    });
+    groups
+}
+
 /// 被多个模型共享的伴随文件摘要（视觉 / MTP / DFlash2 / 分片 / PLE / N-gram）。
 struct SharedCompanion {
     kind: &'static str,
@@ -3273,6 +3583,36 @@ mod library_tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, "ollama/qwen2.5-7b");
         assert_eq!(got[0].1, blob);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_detect_duplicate_companions() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-dup-comp-{}",
+            std::process::id()
+        ));
+        let d1 = base.join("a");
+        let d2 = base.join("b");
+        if std::fs::create_dir_all(&d1).is_err() || std::fs::create_dir_all(&d2).is_err() {
+            return;
+        }
+        let f1 = d1.join("mmproj-BF16.gguf");
+        let f2 = d2.join("mmproj-Qwen4-BF16.gguf");
+        let f3 = d2.join("mmproj-diff.gguf");
+        let _ = std::fs::write(&f1, b"GGUF_IDENTICAL_PAYLOAD_12345");
+        let _ = std::fs::write(&f2, b"GGUF_IDENTICAL_PAYLOAD_12345");
+        let _ = std::fs::write(&f3, b"GGUF_DIFFERENT_PAYLOAD_99999");
+
+        let groups = detect_duplicate_companions(vec![
+            ("视觉", f1.display().to_string(), "ModelA".into()),
+            ("视觉", f2.display().to_string(), "ModelB".into()),
+            ("视觉", f3.display().to_string(), "ModelC".into()),
+        ]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].paths.len(), 2);
+        assert_eq!(groups[0].models.len(), 2);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

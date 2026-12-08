@@ -3229,6 +3229,7 @@ impl App {
                 match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
                     Ok(_) => {
                         invalidate_strata_cfg_companions_cache(&cfg_path);
+                        invalidate_script_health_cache(&s.path);
                         self.set_msg(i18n::t("高级配置已写回 Strata 运行配置，下次启动生效"), false);
                     }
                     Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
@@ -3350,6 +3351,7 @@ impl App {
                         match script::save_strata_vision_to_config(&cfg_path, &self.strata_vision_cfg) {
                             Ok(_) => {
                                 invalidate_strata_cfg_companions_cache(&cfg_path);
+                                invalidate_script_health_cache(&s.path);
                                 self.set_msg(i18n::t("视觉配置已写回 Strata 运行配置，下次启动生效"), false);
                             }
                             Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),

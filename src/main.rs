@@ -172,6 +172,7 @@ pub(crate) enum BgUiResult {
     },
     StartupSyncModels(Vec<ScannedModel>),
     RefreshedModelsMeta(Vec<(String, u64, String)>),
+    DuplicateCompanions(Vec<DuplicateCompanionGroup>),
     KilledExternalPid { pid: u32, port: String },
     PickedGgufForEdit {
         model_key: String,
@@ -471,6 +472,8 @@ struct App {
     confirm_batch_remove: Option<std::time::Instant>,
     /// 模型库「清理缺失」二次确认时间戳（6 秒窗口）
     confirm_prune_missing: Option<std::time::Instant>,
+    /// 模型库后台检测出的重复伴随文件组（内容完全一致但路径不同）
+    dup_companions: Vec<DuplicateCompanionGroup>,
     /// 后台模型目录扫描状态与已发现模型数
     import_scan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     import_scan_found: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -756,6 +759,7 @@ impl App {
             batch_tag_buf: String::new(),
             confirm_batch_remove: None,
             confirm_prune_missing: None,
+            dup_companions: Vec::new(),
             import_scan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             import_scan_found: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             show_hub_download: false,

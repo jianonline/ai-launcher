@@ -8,4 +8,4 @@ mod settings;
 mod tune;
 
 pub(crate) use helpers::*;
-pub(crate) use library::ScannedModel;
+pub(crate) use library::{DuplicateCompanionGroup, ScannedModel};
