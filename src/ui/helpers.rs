@@ -1106,7 +1106,7 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
     if !path.is_file() {
         return Some(i18n::t("脚本文件已缺失").to_string());
     }
-    let content = std::fs::read_to_string(path).unwrap_or_default();
+    let content = script::read_script_text(path).unwrap_or_default();
     let parent = path.parent();
     match kind {
         script::ScriptKind::Strata => {
@@ -1236,6 +1236,59 @@ pub(crate) fn script_health_cached(
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
                     g.insert(p_owned.clone(), (ts, res));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&p_owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
+}
+
+type InnerLogTailMap = std::collections::HashMap<String, (std::time::Instant, String)>;
+
+/// 异步后台缓存内层引擎日志尾部（5 秒 TTL），供 Strata 崩溃诊断横幅折叠预览而零 UI 阻塞。
+pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: usize) -> Option<String> {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = path.trim();
+    if key.is_empty() {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<InnerLogTailMap>> = OnceLock::new();
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let mut cached: Option<String> = None;
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((at, text)) = g.get(key) {
+            cached = Some(text.clone());
+            if now.duration_since(*at) < Duration::from_secs(5) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(key.to_string()))
+            .unwrap_or(false);
+        if start {
+            let p_owned = key.to_string();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let tail = script::read_tail_lines(std::path::Path::new(&p_owned), max_lines);
+                let ts = Instant::now();
+                if let Ok(mut g) = cell.lock() {
+                    if g.len() > 64 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                    }
+                    g.insert(p_owned.clone(), (ts, tail));
                 }
                 if let Ok(mut s) = flight.lock() {
                     s.remove(&p_owned);

@@ -72,8 +72,8 @@ impl App {
         ui.label(egui::RichText::new(crate::tf!("{} · 端口 {}", eng_label, mport)).weak());
         ui.add_space(8.0);
 
-        // 状态卡片（和脚本详情一致）
-        ui.horizontal(|ui| {
+        // 状态卡片（和脚本详情一致，窄窗自动换行防裁切）
+        ui.horizontal_wrapped(|ui| {
             let (state, sc) = if mrunning {
                 (i18n::t("运行中"), egui::Color32::from_rgb(70, 200, 120))
             } else if mloading {
@@ -126,7 +126,7 @@ impl App {
                 _ => dash.clone(),
             };
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 status_card(ui, i18n::t("预填速度"), &pv, egui::Color32::from_rgb(80, 200, 120));
                 status_card(ui, i18n::t("解码速度"), &ev, egui::Color32::from_rgb(80, 200, 120));
                 status_card(ui, i18n::t("上下文占用"), &occ, egui::Color32::from_rgb(120, 170, 255));
@@ -173,7 +173,7 @@ impl App {
             let da = if stats.draft_accept.is_empty() { &dash } else { &stats.draft_accept };
             let kv = if stats.kv_ctx.is_empty() { &dash } else { &stats.kv_ctx };
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 status_card(ui, i18n::t("预填速度"), pv, egui::Color32::from_rgb(80, 200, 120));
                 status_card(ui, i18n::t("解码速度"), ev, egui::Color32::from_rgb(80, 200, 120));
                 status_card(ui, i18n::t("草稿接受率"), da, egui::Color32::from_rgb(120, 170, 255));
@@ -568,6 +568,9 @@ impl App {
                     crate::ui::logs::show_log_scroll(ui, "model_log_launch", shown, self.log_wrap);
                 }
             } else {
+                if !self.log_cache.trim().is_empty() {
+                    self.render_strata_crash_banner(ui, "model_strata_crash");
+                }
                 let filtered = crate::ui::logs::filter_log_lines(
                     &self.log_cache,
                     self.log_level_filter,

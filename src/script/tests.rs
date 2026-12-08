@@ -1901,6 +1901,15 @@ fn test_strata_json_config_vision_and_gpu_roundtrip() {
     let extra_out = load_strata_extra_from_config(&cfg).unwrap();
     assert_eq!(extra_out, extra_in);
 
+    // 清空显存预留与资源档位后写回，应真正从 JSON 中移除对应字段
+    let mut extra_cleared = extra_in.clone();
+    extra_cleared.vram_reserve_mib.clear();
+    extra_cleared.resource_profile.clear();
+    save_strata_extra_to_config(&cfg, &extra_cleared).unwrap();
+    let extra_after_clear = load_strata_extra_from_config(&cfg).unwrap();
+    assert!(extra_after_clear.vram_reserve_mib.is_empty());
+    assert!(extra_after_clear.resource_profile.is_empty());
+
     // 关闭视觉应移除 --vision 标志
     let disabled = StrataVisionConfig {
         enabled: false,

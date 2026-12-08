@@ -1184,7 +1184,7 @@ pub fn take_script_log_note() -> Option<String> {
 /// 只读文件尾部（最多 64 KiB）再取最后 N 行。
 /// 原来 `read_to_string` 把整个日志读进内存：llama-server 跑久了日志能到
 /// 几十上百 MB，而 refresh 每 3 秒在主线程调一次，界面就会一顿一顿的。
-pub(super) fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
+pub fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,

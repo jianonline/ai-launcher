@@ -1988,7 +1988,10 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
     })?;
     let args_list = json_arg_list(obj.get("args"));
     let vr = extra.vram_reserve_mib.trim();
-    if !vr.is_empty() {
+    if vr.is_empty() {
+        obj.remove("vram_reserve_mib");
+        obj.remove("ui_reserve_applied");
+    } else {
         let n = vr
             .parse::<u64>()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -1998,7 +2001,9 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         }
     }
     let rp = extra.resource_profile.trim();
-    if !rp.is_empty() {
+    if rp.is_empty() {
+        obj.remove("ui_resource_profile");
+    } else {
         obj.insert(
             "ui_resource_profile".to_string(),
             serde_json::Value::String(rp.to_string()),
@@ -3570,8 +3575,6 @@ pub enum LlamaScenePreset {
     /// q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256 + 单并发
     CodeThink,
     /// 64k 上下文（若未填）+ q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发
-    /// v1.3.33 新增，单测已覆盖，UI 暂未接入
-    #[allow(dead_code)]
     Qwen4Rec,
     /// q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存
     MultiSlot,

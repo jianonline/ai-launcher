@@ -424,7 +424,12 @@ impl App {
         };
         let mut name = base_name.clone();
         let mut suffix = 2u32;
-        while self.model_store.models.iter().any(|x| x.name == name) {
+        while self
+            .model_store
+            .models
+            .iter()
+            .any(|x| x.name.eq_ignore_ascii_case(&name))
+        {
             name = format!("{} ({})", base_name, suffix);
             suffix += 1;
         }
@@ -441,7 +446,7 @@ impl App {
             name: name.clone(),
             path: mpath,
             mmproj,
-            port: s.port.clone(),
+            port: script::configured_port(s),
             params,
             tuned: Default::default(),
             note,

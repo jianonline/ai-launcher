@@ -58,10 +58,7 @@ impl App {
                         .on_hover_text(i18n::t("64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发"))
                         .clicked()
                     {
-                        if self.m_edit.ctx.trim().is_empty() {
-                            self.m_edit.ctx = "65536".to_string();
-                        }
-                        script::LlamaScenePreset::CodeThink.apply_to_model_params(&mut self.m_edit);
+                        script::LlamaScenePreset::Qwen4Rec.apply_to_model_params(&mut self.m_edit);
                         dirty = true;
                     }
                     if ui

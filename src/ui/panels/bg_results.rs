@@ -205,7 +205,7 @@ impl App {
                         let msg = if from_folder {
                             i18n::t("该目录（含 3 层子目录）下未找到可导入的 .gguf / .strata 模型文件")
                         } else {
-                            i18n::t("仅支持拖入 .gguf / .strata 模型文件（或文件夹）及 Strata 配置文件 (.json)")
+                            i18n::t("仅支持拖入 .gguf / .strata 模型文件（或文件夹）、Strata 配置 (.json) 及启动脚本 (.bat/.sh)")
                         };
                         self.set_msg(msg, true);
                     } else {

@@ -5,6 +5,42 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.35] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 Strata 高级配置清空 `vram_reserve_mib` 与 `ui_resource_profile` 写回不生效 (`src/script/tune.rs`)**：清空「显存预留」或将「资源档位」切回「引擎默认」保存时，现在会真正移除 JSON 中的 `vram_reserve_mib` / `ui_reserve_applied` / `ui_resource_profile`，不再残留旧值（并补充单元测试）。
+- **修复脚本「转入模型库」重名大小写覆盖与局域网端口串写 (`src/ui/panels/actions.rs`)**：重名避让改为不区分 ASCII 大小写（与 `ModelStore::upsert` 对齐），端口改读 `script::configured_port()`，开启局域网共享时不再把临时共享端口（如 `8090`）永久写进 `models.json`。
+- **修复 GBK/ANSI 脚本健康检查静默跳过 (`src/ui/helpers.rs`)**：`check_script_health()` 改用 `script::read_script_text()`，非 UTF-8 编码的 Windows `.bat` 脚本现可正常巡检失效引用。
+- **修复 Strata 自动调参 `.cmd`/`.bat` 大小写敏感与拖拽提示滞后 (`src/ui/tune/strata_config.rs`, `src/ui/panels/bg_results.rs`)**：`strata tune auto` 改为按小写匹配 `.cmd`/`.bat` 扩展名；同步更新拖拽扫描为空时的错误提示以包含 `.bat/.sh` 启动脚本。
+- **消除 `LlamaScenePreset::Qwen4Rec` 重复实现 (`src/script/tune.rs`, `src/ui/tune/model_llama.rs`, `src/ui/tune/llama_script.rs`)**：模型库与脚本 llama 调参页的「Qwen4 / 3.5 推荐」按钮统一接入 `LlamaScenePreset::Qwen4Rec`，移除 `#[allow(dead_code)]`。
+
+#### 新增与改进 (Added & Improved)
+- **Strata 崩溃诊断横幅升级并全覆盖模型库与脚本日志页 (`src/ui/logs.rs`, `src/ui/helpers.rs`, `src/ui/panels/model_detail.rs`, `src/script/metrics.rs`)**：
+  - 抽取统一 `render_strata_crash_banner()`，同时覆盖脚本运行中/加载中/历史日志与模型库日志页。
+  - 新增后台 5 秒 TTL 异步缓存 `inner_log_tail_cached()`，当 Strata 日志包含 `(see <path>)` 时，直接在启动器内提供 **「查看内层引擎日志尾部」** 折叠预览（最近 40 行）与一键 **「复制引擎日志」**，零 UI 线程阻塞。
+- **详情页状态卡与实时指标卡窄窗自适应换行 (`src/ui/panels/script_detail.rs`, `src/ui/panels/model_detail.rs`)**：将状态卡与速度/显存指标行改为 `horizontal_wrapped`，窄窗口或高缩放下不再向右裁切。
+- **中英文 i18n 100% 同步 (`src/i18n/en.rs`)**。
+
+### English
+
+#### Fixed
+- **Fixed clearing `vram_reserve_mib` and `ui_resource_profile` in Strata Advanced Config (`src/script/tune.rs`)**: Clearing VRAM Reserve or resetting Resource Profile to Engine Default now removes `vram_reserve_mib`, `ui_reserve_applied`, and `ui_resource_profile` from the JSON instead of leaving stale values (with unit test coverage).
+- **Fixed "Import to Library" case-insensitive name collision & LAN port leak (`src/ui/panels/actions.rs`)**: Deduplicated names case-insensitively to match `ModelStore::upsert()` and read `script::configured_port()` instead of the temporary LAN port.
+- **Fixed `check_script_health()` silently skipping GBK/ANSI scripts (`src/ui/helpers.rs`)**: Switched from `std::fs::read_to_string()` to `script::read_script_text()` so non-UTF-8 `.bat` scripts are validated properly.
+- **Fixed case-sensitive `.cmd`/`.bat` check in Strata auto-tune & stale drag-drop toast (`src/ui/tune/strata_config.rs`, `src/ui/panels/bg_results.rs`)**.
+- **Wired `LlamaScenePreset::Qwen4Rec` in both llama Tune tabs (`src/script/tune.rs`, `src/ui/tune/model_llama.rs`, `src/ui/tune/llama_script.rs`)**, removing the duplicate logic and `#[allow(dead_code)]`.
+
+#### Added & Improved
+- **Upgraded Strata crash diagnostic banner across Script & Model Log tabs (`src/ui/logs.rs`, `src/ui/helpers.rs`, `src/ui/panels/model_detail.rs`, `src/script/metrics.rs`)**:
+  - Unified `render_strata_crash_banner()` across live/loading/historical Script logs and Model Library logs.
+  - Added async 5s-TTL `inner_log_tail_cached()` with a collapsible **Preview Inner Engine Log Tail** (last 40 lines) and one-click **Copy Engine Log** right inside the launcher without blocking the UI thread.
+- **Responsive wrapping for Detail status & runtime metric cards (`src/ui/panels/script_detail.rs`, `src/ui/panels/model_detail.rs`)**: Switched card rows to `horizontal_wrapped` to prevent right-edge clipping on narrow windows.
+- **100% Simplified Chinese / English i18n sync (`src/i18n/en.rs`)**.
+
+---
+
 ## [v1.3.34] - 2026-12-08
 
 ### 简体中文

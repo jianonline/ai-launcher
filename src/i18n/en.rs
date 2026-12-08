@@ -1162,4 +1162,7 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("打开引擎日志", "Open Engine Log"),
     ("松开即可导入（支持 .gguf / .strata 模型、Strata .json 配置与 .bat/.sh 脚本）", "Drop to import (.gguf / .strata models, Strata .json configs, and .bat/.sh scripts)"),
     ("提示：strata launch 会自动识别同目录下的分片与伴随权重（PLE / MTP / N-gram）；如需手动覆盖 --ple-gguf 或 --ngram，请导入 Strata 运行配置 (.json)。", "Tip: strata launch automatically discovers sibling shards and companion weights (PLE / MTP / N-gram); to override --ple-gguf or --ngram manually, import a Strata run config (.json)."),
+    ("复制引擎日志", "Copy Engine Log"),
+    ("查看内层引擎日志尾部", "Preview Inner Engine Log Tail"),
+    ("已复制引擎日志尾部", "Copied inner engine log tail"),
 ];

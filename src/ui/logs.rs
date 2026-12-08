@@ -121,6 +121,78 @@ pub(crate) fn show_log_scroll(ui: &mut egui::Ui, id: &str, text: &str, wrap: boo
 }
 
 impl App {
+    /// 当日志中检测到 Strata 引擎异常退出时，渲染统一诊断横幅（含一键打开/复制与内层引擎日志尾部折叠预览）。
+    pub(crate) fn render_strata_crash_banner(&mut self, ui: &mut egui::Ui, id_salt: &str) {
+        let Some((reason, inner_log)) = extract_strata_crash_info(&self.log_cache) else {
+            return;
+        };
+        let inner_tail = inner_log
+            .as_deref()
+            .and_then(|lp| inner_log_tail_cached(ui.ctx(), lp, 40));
+        let mut open_lp: Option<String> = None;
+        let mut copy_inner: Option<String> = None;
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    theme::ERR,
+                    crate::tf!("⚠ 检测到引擎异常退出：{}", reason),
+                );
+                if let Some(ref lp) = inner_log {
+                    if ui
+                        .small_button(i18n::t("打开引擎日志"))
+                        .on_hover_text(lp)
+                        .clicked()
+                    {
+                        open_lp = Some(lp.clone());
+                    }
+                    if let Some(ref tail) = inner_tail {
+                        if !tail.trim().is_empty()
+                            && ui.small_button(i18n::t("复制引擎日志")).clicked()
+                        {
+                            copy_inner = Some(tail.clone());
+                        }
+                    }
+                }
+            });
+            if let Some(ref tail) = inner_tail {
+                if !tail.trim().is_empty() {
+                    egui::CollapsingHeader::new(i18n::t("查看内层引擎日志尾部"))
+                        .id_salt(id_salt)
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(format!("{}_scroll", id_salt))
+                                .max_height(160.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(tail.trim()).monospace().size(11.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                }
+            }
+        });
+        if let Some(lp) = open_lp {
+            let p = std::path::PathBuf::from(&lp);
+            match script::open_with_default_app(&p) {
+                Ok(m) => self.set_msg(m, false),
+                Err(_) => match script::reveal_file(&p) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
+                },
+            }
+        }
+        if let Some(txt) = copy_inner {
+            ui.ctx().copy_text(txt);
+            self.set_msg(i18n::t("已复制引擎日志尾部"), false);
+        }
+        ui.add_space(4.0);
+    }
+
     /// 日志/速度页：显示模型运行日志尾部（含速度信息）。
     pub(crate) fn log_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
         // 顶部固定一行：运行日志 / 操作记录 切换 + 级别筛选 + 关键词搜索 + 自动换行 + 复制全部 + 清空日志
@@ -242,6 +314,7 @@ impl App {
                 });
                 ui.separator();
             }
+            self.render_strata_crash_banner(ui, "script_strata_crash_live");
             let filtered = filter_log_lines(&self.log_cache, self.log_level_filter, &self.log_search);
             let log_text: &str = if self.log_cache.is_empty() {
                 i18n::t("（日志为空，模型可能还在初始化）")
@@ -258,33 +331,7 @@ impl App {
                     ui.label(egui::RichText::new(i18n::t("模型未运行，没有日志")).weak());
                 });
             } else {
-                if let Some((reason, inner_log)) = extract_strata_crash_info(&self.log_cache) {
-                    ui.group(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(
-                                theme::ERR,
-                                crate::tf!("⚠ 检测到引擎异常退出：{}", reason),
-                            );
-                            if let Some(lp) = inner_log {
-                                if ui
-                                    .small_button(i18n::t("打开引擎日志"))
-                                    .on_hover_text(&lp)
-                                    .clicked()
-                                {
-                                    let p = std::path::PathBuf::from(&lp);
-                                    match script::open_with_default_app(&p) {
-                                        Ok(m) => self.set_msg(m, false),
-                                        Err(_) => match script::reveal_file(&p) {
-                                            Ok(m) => self.set_msg(m, false),
-                                            Err(e) => self.set_msg(e, true),
-                                        },
-                                    }
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(4.0);
-                }
+                self.render_strata_crash_banner(ui, "script_strata_crash_hist");
                 ui.label(
                     egui::RichText::new(i18n::t("历史日志（模型未运行）"))
                         .weak()
