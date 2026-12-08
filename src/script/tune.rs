@@ -3566,6 +3566,8 @@ pub enum LlamaScenePreset {
     /// q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256 + 单并发
     CodeThink,
     /// 64k 上下文（若未填）+ q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发
+    /// v1.3.33 新增，单测已覆盖，UI 暂未接入
+    #[allow(dead_code)]
     Qwen4Rec,
     /// q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存
     MultiSlot,

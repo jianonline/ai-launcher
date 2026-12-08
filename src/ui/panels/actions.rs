@@ -30,7 +30,7 @@ impl App {
 
     /// 当目标端口正被未纳入本启动器管理的外部进程占用时，在详情页展示告警横幅；
     /// 若该外部进程是带 `--config <path.json>` 的 Strata 实例且文件存在，提供一键导入按钮。
-    fn external_port_banner(&mut self, ui: &mut egui::Ui, port: &str) {
+    pub(crate) fn external_port_banner(&mut self, ui: &mut egui::Ui, port: &str) {
         let port = port.trim();
         if port.is_empty() {
             return;
@@ -167,7 +167,7 @@ impl App {
     }
 
     /// 内置轻量「快速测试对话」抽屉：对运行中的 OpenAI 兼容端点发一条短请求，验收推理、耗时与速度。
-    fn quick_chat_drawer(
+    pub(crate) fn quick_chat_drawer(
         &mut self,
         ui: &mut egui::Ui,
         target_key: &str,
@@ -314,7 +314,7 @@ impl App {
     }
 
     /// 从 llama.cpp / Strata 脚本一键提取主模型、伴随文件与调优参数，转入模型库。
-    fn import_script_to_model_store(&mut self, s: &ModelScript) {
+    pub(crate) fn import_script_to_model_store(&mut self, s: &ModelScript) {
         let content = s.read_content();
         let cfg_path = s
             .path

@@ -18,6 +18,7 @@ pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 pub const IDLE: Color32 = Color32::from_rgb(156, 163, 175);
 
 /// 浅色 / 深色配色
+#[derive(Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
     pub bg: Color32,
