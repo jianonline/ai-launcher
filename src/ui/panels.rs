@@ -426,6 +426,7 @@ impl eframe::App for App {
                     let mut updated = 0usize;
                     for (name, fsz, arch) in items {
                         if let Some(m) = self.model_store.models.iter_mut().find(|x| x.name == name) {
+                            invalidate_gguf_meta_cache(&m.path);
                             let mut changed = false;
                             if fsz > 0 && m.file_size != fsz {
                                 m.file_size = fsz;
@@ -1092,7 +1093,47 @@ impl eframe::App for App {
                     },
                 );
                 ui.add_space(3.0);
+                // 自定义标签筛选行（仅当模型库中存在自定义标签时展示）
+                let mut sidebar_custom_tags: Vec<(String, usize)> = Vec::new();
+                for m in &self.model_store.models {
+                    for tag in &m.tags {
+                        if let Some(entry) = sidebar_custom_tags
+                            .iter_mut()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(tag))
+                        {
+                            entry.1 += 1;
+                        } else {
+                            sidebar_custom_tags.push((tag.clone(), 1));
+                        }
+                    }
+                }
+                sidebar_custom_tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                if !self.sidebar_tag_filter.is_empty()
+                    && !sidebar_custom_tags
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(&self.sidebar_tag_filter))
+                {
+                    self.sidebar_tag_filter.clear();
+                }
+                if !sidebar_custom_tags.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("标签")).weak().size(11.0));
+                        for (tag, cnt) in &sidebar_custom_tags {
+                            let active = self.sidebar_tag_filter.eq_ignore_ascii_case(tag);
+                            let lbl = format!("#{} ({})", tag, cnt);
+                            if theme::pill(ui, &lbl, active).clicked() {
+                                if active {
+                                    self.sidebar_tag_filter.clear();
+                                } else {
+                                    self.sidebar_tag_filter = tag.clone();
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
                 let search_q = self.sidebar_search.trim().to_ascii_lowercase();
+                let tag_filter_active = !self.sidebar_tag_filter.is_empty();
 
                 // 导入/删除按钮（右键菜单与顶部「删除选中」共用 delete_target）
                 let mut delete_target: Option<SelectedItem> = None;
@@ -1183,6 +1224,9 @@ impl eframe::App for App {
                     };
                     let mut shown_any = false;
                     for kind_opt in groups {
+                        if tag_filter_active {
+                            break;
+                        }
                         let rows: Vec<&script::ScriptView> = all_scripts
                             .iter()
                             .filter(|s| kind_opt.map(|k| s.kind == k).unwrap_or(true))
@@ -1327,7 +1371,7 @@ impl eframe::App for App {
                         }
                     }
 
-                    // 第二段：模型库模型（按解析出的实际引擎匹配「全部」「llama」「strata」筛选，收藏置顶排前并透出微标）
+                    // 第二段：模型库模型（按解析出的实际引擎匹配「全部」「llama」「strata」筛选，支持自定义标签筛选，收藏置顶排前并透出微标）
                     if !self.model_store.models.is_empty() {
                         let mut models: Vec<(LlamaModel, super::library::ModelTags)> = self
                             .model_store
@@ -1338,6 +1382,12 @@ impl eframe::App for App {
                                 Filter::Kind(ScriptKind::Llama) => script::resolve_engine(m) != "strata",
                                 Filter::Kind(ScriptKind::Strata) => script::resolve_engine(m) == "strata",
                                 _ => false,
+                            })
+                            .filter(|m| {
+                                !tag_filter_active
+                                    || m.tags
+                                        .iter()
+                                        .any(|t| t.eq_ignore_ascii_case(&self.sidebar_tag_filter))
                             })
                             .filter(|m| {
                                 if !self.sidebar_running_only {
@@ -1540,9 +1590,11 @@ impl eframe::App for App {
                         }
                     }
 
-                    if (!search_q.is_empty() || self.sidebar_running_only) && !shown_any {
+                    if (!search_q.is_empty() || self.sidebar_running_only || tag_filter_active) && !shown_any {
                         ui.add_space(14.0);
-                        let empty_tip = if self.sidebar_running_only && search_q.is_empty() {
+                        let empty_tip = if tag_filter_active && search_q.is_empty() && !self.sidebar_running_only {
+                            i18n::t("当前标签筛选下没有匹配的模型")
+                        } else if self.sidebar_running_only && search_q.is_empty() && !tag_filter_active {
                             i18n::t("当前没有正在运行的模型或脚本")
                         } else {
                             i18n::t("没有匹配的脚本或模型")
@@ -1552,6 +1604,12 @@ impl eframe::App for App {
                                 .size(12.0)
                                 .color(th.text_weak),
                         );
+                        if tag_filter_active {
+                            ui.add_space(4.0);
+                            if ui.small_button(i18n::t("清除标签筛选")).clicked() {
+                                self.sidebar_tag_filter.clear();
+                            }
+                        }
                     }
 
                     if let Some(p) = reveal_target {
@@ -1838,8 +1896,8 @@ impl eframe::App for App {
                         }
                     }
 
-                    // 当前筛选下既没有脚本也没有模型库条目时再提示，避免只放了模型库模型却误报为空
-                    if self.filter != Filter::All {
+                    // 当前筛选下既没有脚本也没有模型库条目时再提示，避免只放了模型库模型却误报为空（且与上方搜索/标签空态不重复）
+                    if self.filter != Filter::All && search_q.is_empty() && !self.sidebar_running_only && !tag_filter_active {
                         let n_scripts = self
                             .scripts
                             .iter()
@@ -2809,7 +2867,25 @@ impl eframe::App for App {
                             if !meta.arch.is_empty() {
                                 theme::chip(ui, &meta.arch, th.text_weak);
                             }
-                            theme::chip(ui, &crate::tf!("{} 层", meta.block_count), th.text_weak);
+                            if !meta.size_label.is_empty() {
+                                theme::chip(ui, &meta.size_label, egui::Color32::from_rgb(120, 170, 255));
+                            }
+                            if let Some(qname) = meta.quant_name() {
+                                theme::chip(ui, qname, egui::Color32::from_rgb(200, 160, 255));
+                            }
+                            if meta.block_count > 0 {
+                                theme::chip(ui, &crate::tf!("{} 层", meta.block_count), th.text_weak);
+                            }
+                            if meta.embedding_length > 0 {
+                                let r = theme::chip(ui, &format!("dim {}", meta.embedding_length), th.text_weak);
+                                if meta.feed_forward_length > 0 {
+                                    r.on_hover_text(crate::tf!(
+                                        "隐藏层维度 {} · FFN 维度 {}",
+                                        meta.embedding_length,
+                                        meta.feed_forward_length
+                                    ));
+                                }
+                            }
                             if meta.context_length > 0 {
                                 let ctx_lbl = if meta.context_length >= 1024 && meta.context_length % 1024 == 0 {
                                     format!("{}K", meta.context_length / 1024)
@@ -2818,13 +2894,73 @@ impl eframe::App for App {
                                 };
                                 theme::chip(ui, &crate::tf!("原生 ctx {}", ctx_lbl), th.text_weak);
                             }
-                            theme::chip(
-                                ui,
-                                &format!("Q {} / KV {}", meta.head_count, meta.head_count_kv),
-                                th.text_weak,
-                            );
-                            if meta.tensor_count > 0 {
-                                theme::chip(ui, &crate::tf!("{} 张量", meta.tensor_count), th.text_weak);
+                            if meta.head_count > 0 {
+                                let r = theme::chip(
+                                    ui,
+                                    &format!("Q {} / KV {}", meta.head_count, meta.head_count_kv),
+                                    th.text_weak,
+                                );
+                                if meta.key_length > 0 || meta.value_length > 0 {
+                                    r.on_hover_text(format!(
+                                        "head_dim K={} / V={}",
+                                        meta.key_length,
+                                        meta.value_length
+                                    ));
+                                }
+                            }
+                            let kv_per_k = meta.kv_bytes_per_token().saturating_mul(1024);
+                            if kv_per_k > 0 {
+                                let kv_str = fmt_bytes(kv_per_k);
+                                theme::chip(ui, &crate::tf!("KV/1K ≈ {}", kv_str), th.text_weak).on_hover_text(
+                                    crate::tf!(
+                                        "F16 KV 缓存理论开销：每 1024 token 约 {}（量化 KV 如 Q8_0/Q4_0 可减半或更低）",
+                                        kv_str
+                                    ),
+                                );
+                            }
+                            if meta.vocab_size > 0 {
+                                let v_lbl = if meta.vocab_size >= 1000 {
+                                    format!("{}K", (meta.vocab_size + 500) / 1000)
+                                } else {
+                                    meta.vocab_size.to_string()
+                                };
+                                theme::chip(ui, &crate::tf!("词表 {}", v_lbl), th.text_weak)
+                                    .on_hover_text(crate::tf!("词表大小：{} tokens", fmt_num(meta.vocab_size)));
+                            }
+                            if meta.rope_freq_base > 0.0 {
+                                let rope_lbl = if meta.rope_freq_base >= 1_000_000.0 {
+                                    let m_val = meta.rope_freq_base / 1_000_000.0;
+                                    if (m_val - m_val.round()).abs() < 0.01 {
+                                        format!("RoPE {}M", m_val.round() as u64)
+                                    } else {
+                                        format!("RoPE {:.1}M", m_val)
+                                    }
+                                } else if meta.rope_freq_base >= 1_000.0 {
+                                    let k_val = meta.rope_freq_base / 1_000.0;
+                                    if (k_val - k_val.round()).abs() < 0.01 {
+                                        format!("RoPE {}K", k_val.round() as u64)
+                                    } else {
+                                        format!("RoPE {:.1}K", k_val)
+                                    }
+                                } else {
+                                    format!("RoPE {:.0}", meta.rope_freq_base)
+                                };
+                                theme::chip(ui, &rope_lbl, th.text_weak);
+                            }
+                            if meta.full_attention_interval > 1 {
+                                theme::chip(
+                                    ui,
+                                    &crate::tf!("混合注意力 1/{}", meta.full_attention_interval),
+                                    th.text_weak,
+                                );
+                            }
+                            if meta.sliding_window > 0 {
+                                let sw_lbl = if meta.sliding_window >= 1024 && meta.sliding_window % 1024 == 0 {
+                                    format!("{}K", meta.sliding_window / 1024)
+                                } else {
+                                    meta.sliding_window.to_string()
+                                };
+                                theme::chip(ui, &crate::tf!("滑窗 {}", sw_lbl), th.text_weak);
                             }
                             if meta.expert_count > 0 {
                                 let moe_lbl = if meta.expert_used_count > 0 {
@@ -2833,6 +2969,9 @@ impl eframe::App for App {
                                     crate::tf!("MoE {} 专家", meta.expert_count)
                                 };
                                 theme::chip(ui, &moe_lbl, th.text_weak);
+                            }
+                            if meta.tensor_count > 0 {
+                                theme::chip(ui, &crate::tf!("{} 张量", meta.tensor_count), th.text_weak);
                             }
                             let tpl_lbl = if meta.has_chat_template {
                                 i18n::t("内置聊天模板 ✓")
@@ -2846,6 +2985,23 @@ impl eframe::App for App {
                             };
                             theme::chip(ui, tpl_lbl, tpl_color);
                         });
+                        let mut sub_parts: Vec<&str> = Vec::new();
+                        if !meta.name.trim().is_empty() {
+                            sub_parts.push(meta.name.trim());
+                        }
+                        if !meta.organization.trim().is_empty() {
+                            sub_parts.push(meta.organization.trim());
+                        }
+                        if !meta.license.trim().is_empty() {
+                            sub_parts.push(meta.license.trim());
+                        }
+                        if !sub_parts.is_empty() {
+                            ui.label(
+                                egui::RichText::new(sub_parts.join(" · "))
+                                    .weak()
+                                    .size(11.0),
+                            );
+                        }
                     }
                 }
 
@@ -3314,6 +3470,23 @@ impl eframe::App for App {
                                     .hint_text(i18n::t("如 主力, 翻译, 工作（逗号或空格分隔）")),
                             );
                         });
+                        if !m.tags.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for utag in &m.tags {
+                                    let active = self.sidebar_tag_filter.eq_ignore_ascii_case(utag);
+                                    if theme::pill(ui, &format!("#{}", utag), active)
+                                        .on_hover_text(i18n::t("点击筛选该标签"))
+                                        .clicked()
+                                    {
+                                        if active {
+                                            self.sidebar_tag_filter.clear();
+                                        } else {
+                                            self.sidebar_tag_filter = utag.clone();
+                                        }
+                                    }
+                                }
+                            });
+                        }
 
                         ui.separator();
                         let mut copy_from_peer: Option<(String, model_store::ModelParams)> = None;

@@ -605,6 +605,7 @@ pub(crate) fn invalidate_model_file_status_cache(path: &str) {
     if let Ok(mut g) = model_shard_status_cell().lock() {
         g.remove(key);
     }
+    invalidate_gguf_meta_cache(key);
     invalidate_file_exists_cache(key);
 }
 
@@ -812,18 +813,34 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
 
 type GgufMetaCacheMap = std::collections::HashMap<String, (std::time::Instant, Option<script::GgufMeta>)>;
 
+fn gguf_meta_cache_cell() -> &'static std::sync::Mutex<GgufMetaCacheMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<GgufMetaCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_gguf_meta_cache(path: &str) {
+    let key = path.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = gguf_meta_cache_cell().lock() {
+        g.remove(key);
+    }
+}
+
 /// 异步后台缓存 GGUF 头部元数据（30 秒 TTL），避免详情页每帧同步解析文件头。
 pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script::GgufMeta> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = path.trim();
     if key.is_empty() || script::is_strata_file(key) {
         return None;
     }
-    static CACHE: OnceLock<Mutex<GgufMetaCacheMap>> = OnceLock::new();
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cell = gguf_meta_cache_cell();
     let now = Instant::now();
     let mut cached: Option<script::GgufMeta> = None;
     let mut stale = true;

@@ -2361,21 +2361,78 @@ pub fn bench_optimize(s: &ModelScript, configured_llama_dir: &str) -> Option<Vec
 
 // ============ GGUF 头解析：算 KV cache 好定 ctx ============
 
-/// GGUF 头里挑出来的、算 KV cache 用得上的几个数。
+/// GGUF `general.file_type` 枚举值 → 人类可读量化名称（对齐 llama.cpp `LLAMA_FTYPE_*`）。
+pub fn gguf_file_type_name(ft: u32) -> Option<&'static str> {
+    Some(match ft {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
+        10 => "Q2_K",
+        11 => "Q3_K_S",
+        12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
+        15 => "Q4_K_M",
+        16 => "Q5_K_S",
+        17 => "Q5_K_M",
+        18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "MXFP4_MOE",
+        _ => return None,
+    })
+}
+
+/// GGUF 头里挑出来的模型规格与 KV cache 估算参数。
 #[derive(Clone, Default)]
 pub struct GgufMeta {
     /// general.architecture，比如 qwen4exp / qwen35 / qwen35moe / gemma4 / hy_v3
     pub arch: String,
+    /// general.name（模型官方名，导入 Ollama blob 或重命名后也能识别原名）
+    pub name: String,
+    /// general.size_label（参数规模标签，如 35B-A3B / 8B / 72B）
+    pub size_label: String,
+    /// general.file_type（GGUF 量化类型编号）
+    pub file_type: Option<u32>,
+    /// general.organization 或 general.author
+    pub organization: String,
+    /// general.license
+    pub license: String,
     pub block_count: u64,
     pub head_count: u64,
     pub head_count_kv: u64,
     pub embedding_length: u64,
+    pub feed_forward_length: u64,
     pub context_length: u64,
     /// 显式给的 key/value 维度（Qwen 这类会给，比 embedding/heads 更准）
     pub key_length: u64,
     pub value_length: u64,
     /// 混合注意力模型（Qwen3.5 这类）：每隔 N 层才有一层全注意力，只有这些层占 KV
     pub full_attention_interval: u64,
+    /// 滑动窗口注意力大小（如 Mistral / Gemma 的 sliding_window）
+    pub sliding_window: u64,
+    /// RoPE 旋转位置编码基频（`<arch>.rope.freq_base`）
+    pub rope_freq_base: f32,
+    /// 词表大小（优先取 `<arch>.vocab_size` 或 `tokenizer.ggml.tokens` 数组长度）
+    pub vocab_size: u64,
     /// MoE 模型总专家数与每 token 激活专家数（如 Qwen4 128 专家 / 8 激活）
     pub expert_count: u64,
     pub expert_used_count: u64,
@@ -2385,9 +2442,18 @@ pub struct GgufMeta {
 }
 
 impl GgufMeta {
+    /// 解析后的量化名称（来自 `general.file_type`）。
+    pub fn quant_name(&self) -> Option<&'static str> {
+        self.file_type.and_then(gguf_file_type_name)
+    }
+
     /// 每 token 的 KV cache 字节数（f16 存 K 和 V，各一份）。
     pub fn kv_bytes_per_token(&self) -> u64 {
-        if self.head_count_kv == 0 || self.head_count == 0 || self.embedding_length == 0 {
+        if self.block_count == 0
+            || self.head_count_kv == 0
+            || self.head_count == 0
+            || self.embedding_length == 0
+        {
             return 0;
         }
         let head_dim = self.embedding_length / self.head_count;
@@ -2420,15 +2486,40 @@ impl<R: std::io::Read + std::io::Seek> GgufReader<R> {
         let off = i64::try_from(n).ok()?;
         self.r.seek_relative(off).ok()
     }
+    fn u16(&mut self) -> Option<u16> {
+        let mut b = [0u8; 2];
+        self.take_exact(&mut b)?;
+        Some(u16::from_le_bytes(b))
+    }
     fn u32(&mut self) -> Option<u32> {
         let mut b = [0u8; 4];
         self.take_exact(&mut b)?;
         Some(u32::from_le_bytes(b))
     }
+    fn i32(&mut self) -> Option<i32> {
+        let mut b = [0u8; 4];
+        self.take_exact(&mut b)?;
+        Some(i32::from_le_bytes(b))
+    }
+    fn f32(&mut self) -> Option<f32> {
+        let mut b = [0u8; 4];
+        self.take_exact(&mut b)?;
+        Some(f32::from_le_bytes(b))
+    }
     fn u64(&mut self) -> Option<u64> {
         let mut b = [0u8; 8];
         self.take_exact(&mut b)?;
         Some(u64::from_le_bytes(b))
+    }
+    fn i64(&mut self) -> Option<i64> {
+        let mut b = [0u8; 8];
+        self.take_exact(&mut b)?;
+        Some(i64::from_le_bytes(b))
+    }
+    fn f64(&mut self) -> Option<f64> {
+        let mut b = [0u8; 8];
+        self.take_exact(&mut b)?;
+        Some(f64::from_le_bytes(b))
     }
     fn string(&mut self) -> Option<String> {
         let n = self.u64()?;
@@ -2488,7 +2579,7 @@ impl<R: std::io::Read + std::io::Seek> GgufReader<R> {
 
 /// 只流式读取 gguf 头部的 metadata（不加载权重，也不再预分配 64MB 缓冲）。失败返回 None。
 ///
-/// 注意 key 的前缀跟着 `general.architecture` 走：先收集数值 KV 再按 `<arch>.<字段>` 匹配，
+/// 注意 key 的前缀跟着 `general.architecture` 走：先收集数值/浮点 KV 再按 `<arch>.<字段>` 匹配，
 /// 即使 `general.architecture` 出现在后方也能正确读取。
 pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
     let f = std::fs::File::open(path).ok()?;
@@ -2508,31 +2599,59 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
     }
 
     let mut arch = String::new();
+    let mut general_name = String::new();
+    let mut size_label = String::new();
+    let mut organization = String::new();
+    let mut license = String::new();
+    let mut file_type: Option<u32> = None;
+    let mut tokens_vocab: u64 = 0;
     let mut has_chat_template = false;
     let mut nums: Vec<(String, u64)> = Vec::new();
+    let mut floats: Vec<(String, f32)> = Vec::new();
     for _ in 0..kv_count {
         let key = c.string()?;
         let ty = c.u32()?;
         let mut num: Option<u64> = None;
-        let mut text: Option<String> = None;
+        let mut flt: Option<f32> = None;
         let mut arr_max: Option<u64> = None;
         match ty {
+            2 => num = c.u16().map(|v| v as u64),
             4 => num = c.u32().map(|v| v as u64),
+            5 => num = c.i32().and_then(|v| u64::try_from(v).ok()),
+            6 => flt = c.f32().filter(|v| v.is_finite() && *v > 0.0),
             10 => num = c.u64(),
+            11 => num = c.i64().and_then(|v| u64::try_from(v).ok()),
+            12 => flt = c.f64().map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0),
             8 => {
-                if key == "general.architecture" {
-                    text = c.string();
-                } else {
-                    if key == "tokenizer.chat_template" {
-                        has_chat_template = true;
+                match key.as_str() {
+                    "general.architecture" => arch = c.string()?,
+                    "general.name" => general_name = c.string()?,
+                    "general.size_label" => size_label = c.string()?,
+                    "general.organization" => organization = c.string()?,
+                    "general.author" => {
+                        let a = c.string()?;
+                        if organization.is_empty() {
+                            organization = a;
+                        }
                     }
-                    c.skip(8, 0)?;
+                    "general.license" => license = c.string()?,
+                    _ => {
+                        if key == "tokenizer.chat_template" {
+                            has_chat_template = true;
+                        }
+                        c.skip(8, 0)?;
+                    }
                 }
+                continue;
             }
             9 => {
-                // head_count_kv / full_attention_interval 这类有时是每层一个值的数组，取最大值
+                // head_count_kv / full_attention_interval 这类有时是每层一个值的数组，取最大值；
+                // tokenizer.ggml.tokens 顺便记录数组长度作为词表大小，避免额外分配字符串内存。
                 let et = c.u32()?;
                 let n = c.u64()?;
+                if key == "tokenizer.ggml.tokens" && n > 0 {
+                    tokens_vocab = n;
+                }
                 if et == 4 && n <= 4096 {
                     for _ in 0..n {
                         let v = c.u32()? as u64;
@@ -2554,12 +2673,16 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
                 c.skip(ty, 0)?;
             }
         }
-        if key == "general.architecture" {
-            arch = text.unwrap_or_default();
+        if key == "general.file_type" {
+            if let Some(v) = num.and_then(|n| u32::try_from(n).ok()) {
+                file_type = Some(v);
+            }
             continue;
         }
         if let Some(v) = num.or(arr_max) {
             nums.push((key, v));
+        } else if let Some(v) = flt {
+            floats.push((key, v));
         }
     }
 
@@ -2582,19 +2705,46 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
             "attention.head_count" => meta.head_count = n,
             "attention.head_count_kv" => meta.head_count_kv = n,
             "embedding_length" => meta.embedding_length = n,
+            "feed_forward_length" => meta.feed_forward_length = n,
             "context_length" => meta.context_length = n,
             "attention.key_length" => meta.key_length = n,
             "attention.value_length" => meta.value_length = n,
             "full_attention_interval" => meta.full_attention_interval = n,
+            "attention.sliding_window" => meta.sliding_window = n,
+            "vocab_size" => meta.vocab_size = n,
             "expert_count" => meta.expert_count = n,
             "expert_used_count" => meta.expert_used_count = n,
             _ => {}
         }
     }
+    for (key, f) in floats {
+        let suffix = if prefix.is_empty() {
+            key.as_str()
+        } else if let Some(rest) = key.strip_prefix(&prefix) {
+            rest
+        } else {
+            continue;
+        };
+        if suffix == "rope.freq_base" {
+            meta.rope_freq_base = f;
+        }
+    }
     meta.arch = arch;
+    meta.name = general_name;
+    meta.size_label = size_label;
+    meta.file_type = file_type;
+    meta.organization = organization;
+    meta.license = license;
+    if meta.vocab_size == 0 {
+        meta.vocab_size = tokens_vocab;
+    }
     meta.tensor_count = tensor_count;
     meta.has_chat_template = has_chat_template;
-    if meta.block_count == 0 || meta.head_count == 0 {
+    if meta.arch.is_empty()
+        && meta.name.is_empty()
+        && meta.block_count == 0
+        && meta.head_count == 0
+    {
         return None;
     }
     // 老模型可能缺 head_count_kv，退化成 MHA
@@ -2764,10 +2914,10 @@ pub fn physical_cores() -> usize {
     })
 }
 
-/// 按显存余量估一个能塞下的 ctx（取 2 的幂，且不超过模型训练长度）。
+/// 按显存余量估一个能塞下的 ctx（取 2 的幂，且不超过模型训练长度；分片模型自动累计全部分片体积）。
 pub(super) fn estimate_ctx(model_path: &str, meta: &GgufMeta) -> String {
     let kv = meta.kv_bytes_per_token();
-    let file_size = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
+    let file_size = crate::ui::total_model_file_size(Path::new(model_path));
     let Some((used, total)) = vram_mb() else {
         return String::new();
     };

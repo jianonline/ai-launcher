@@ -2513,3 +2513,115 @@ fn test_read_gguf_meta_moe_and_chat_template() {
     let _ = std::fs::remove_dir_all(&td);
 }
 
+#[test]
+fn test_read_gguf_meta_extended_attributes_and_file_type() {
+    assert_eq!(gguf_file_type_name(15), Some("Q4_K_M"));
+    assert_eq!(gguf_file_type_name(30), Some("IQ4_XS"));
+    assert_eq!(gguf_file_type_name(32), Some("BF16"));
+    assert_eq!(gguf_file_type_name(38), Some("MXFP4_MOE"));
+    assert_eq!(gguf_file_type_name(9999), None);
+
+    let Some(td) = unit_tests::test_tmp_dir("gguf_ext") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let p = td.join("qwen3-ext.gguf");
+    let mut buf = Vec::new();
+    let push_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&291u64.to_le_bytes()); // n_tensors
+    buf.extend_from_slice(&13u64.to_le_bytes()); // n_kv
+
+    // 1. general.name
+    push_str(&mut buf, "general.name");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, "Qwen3-8B-Instruct");
+
+    // 2. general.architecture
+    push_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, "qwen3");
+
+    // 3. general.size_label
+    push_str(&mut buf, "general.size_label");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, "8B");
+
+    // 4. general.file_type = 15 (Q4_K_M)
+    push_str(&mut buf, "general.file_type");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&15u32.to_le_bytes());
+
+    // 5. general.organization
+    push_str(&mut buf, "general.organization");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, "Qwen");
+
+    // 6. general.license
+    push_str(&mut buf, "general.license");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, "apache-2.0");
+
+    // 7. qwen3.block_count = 36 (i32)
+    push_str(&mut buf, "qwen3.block_count");
+    buf.extend_from_slice(&5u32.to_le_bytes());
+    buf.extend_from_slice(&36i32.to_le_bytes());
+
+    // 8. qwen3.attention.head_count = 32
+    push_str(&mut buf, "qwen3.attention.head_count");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&32u32.to_le_bytes());
+
+    // 9. qwen3.embedding_length = 4096
+    push_str(&mut buf, "qwen3.embedding_length");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&4096u32.to_le_bytes());
+
+    // 10. qwen3.feed_forward_length = 12288
+    push_str(&mut buf, "qwen3.feed_forward_length");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&12288u32.to_le_bytes());
+
+    // 11. qwen3.rope.freq_base = 1_000_000.0 (f32)
+    push_str(&mut buf, "qwen3.rope.freq_base");
+    buf.extend_from_slice(&6u32.to_le_bytes());
+    buf.extend_from_slice(&1_000_000.0f32.to_le_bytes());
+
+    // 12. qwen3.attention.sliding_window = 4096
+    push_str(&mut buf, "qwen3.attention.sliding_window");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&4096u32.to_le_bytes());
+
+    // 13. tokenizer.ggml.tokens = ["a", "b", "c"] (array of 3 strings)
+    push_str(&mut buf, "tokenizer.ggml.tokens");
+    buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+    buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+    buf.extend_from_slice(&3u64.to_le_bytes()); // len = 3
+    push_str(&mut buf, "a");
+    push_str(&mut buf, "b");
+    push_str(&mut buf, "c");
+
+    std::fs::write(&p, &buf).unwrap();
+    let meta = read_gguf_meta(&p.display().to_string()).expect("应解析出完整 GGUF 扩展属性");
+    assert_eq!(meta.name, "Qwen3-8B-Instruct");
+    assert_eq!(meta.arch, "qwen3");
+    assert_eq!(meta.size_label, "8B");
+    assert_eq!(meta.quant_name(), Some("Q4_K_M"));
+    assert_eq!(meta.organization, "Qwen");
+    assert_eq!(meta.license, "apache-2.0");
+    assert_eq!(meta.block_count, 36);
+    assert_eq!(meta.head_count, 32);
+    assert_eq!(meta.embedding_length, 4096);
+    assert_eq!(meta.feed_forward_length, 12288);
+    assert!((meta.rope_freq_base - 1_000_000.0).abs() < 1.0);
+    assert_eq!(meta.sliding_window, 4096);
+    assert_eq!(meta.vocab_size, 3);
+    assert_eq!(meta.tensor_count, 291);
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+

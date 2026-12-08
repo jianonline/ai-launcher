@@ -2235,11 +2235,35 @@ impl App {
                             if !tags.family.is_empty() {
                                 theme::chip(ui, &tags.family, th.text_weak);
                             }
-                            if !tags.size_tag.is_empty() {
-                                theme::chip(ui, &tags.size_tag, th.text_weak);
+                            let gguf_fallback = if (tags.size_tag.is_empty() || tags.quant.is_empty())
+                                && file_exists
+                                && !script::is_strata_file(&m.path)
+                            {
+                                gguf_meta_cached(ui.ctx(), &m.path)
+                            } else {
+                                None
+                            };
+                            let eff_size_tag = if !tags.size_tag.is_empty() {
+                                tags.size_tag.as_str()
+                            } else {
+                                gguf_fallback
+                                    .as_ref()
+                                    .map(|g| g.size_label.as_str())
+                                    .unwrap_or("")
+                            };
+                            let eff_quant = if !tags.quant.is_empty() {
+                                tags.quant.as_str()
+                            } else {
+                                gguf_fallback
+                                    .as_ref()
+                                    .and_then(|g| g.quant_name())
+                                    .unwrap_or("")
+                            };
+                            if !eff_size_tag.is_empty() {
+                                theme::chip(ui, eff_size_tag, th.text_weak);
                             }
-                            if !tags.quant.is_empty() {
-                                theme::chip(ui, &tags.quant, th.text_weak);
+                            if !eff_quant.is_empty() {
+                                theme::chip(ui, eff_quant, th.text_weak);
                             }
                             if eff_size > 0 {
                                 theme::chip(ui, &fmt_bytes(eff_size), th.text_weak);

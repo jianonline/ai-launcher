@@ -421,10 +421,11 @@ struct App {
     edit_mmproj: String,
     edit_note: String,
     edit_tags: String,
-    /// 左侧边栏快速搜索词、聚焦触发（Cmd/Ctrl+F）与「仅看运行中」开关
+    /// 左侧边栏快速搜索词、聚焦触发（Cmd/Ctrl+F）、「仅看运行中」与自定义标签筛选
     sidebar_search: String,
     sidebar_search_focus: bool,
     sidebar_running_only: bool,
+    sidebar_tag_filter: String,
     /// 外部占用端口一键结束进程的二次确认状态（6 秒内再点确认）
     confirm_kill_pid: Option<(u32, std::time::Instant)>,
     /// 模型库页搜索词、分类筛选（0=全部 / 1=llama.cpp / 2=Strata / 3=视觉 / 4=代码 / 5=推理 / 6=收藏 / 7=文件缺失）、自定义标签筛选与排序（0=默认置顶 / 1=名称 / 2=最近使用 / 3=文件大小 / 4=引擎）
@@ -706,6 +707,7 @@ impl App {
             sidebar_search: String::new(),
             sidebar_search_focus: false,
             sidebar_running_only: false,
+            sidebar_tag_filter: String::new(),
             confirm_kill_pid: None,
             library_search: String::new(),
             library_filter: 0,

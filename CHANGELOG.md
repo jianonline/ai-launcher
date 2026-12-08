@@ -5,6 +5,50 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.21] - 2026-12-07
+
+### 简体中文
+
+#### 新增与改进 (Added & Improved)
+- **全面加强 GGUF 模型属性读取与可视化展示 (`src/script/tune.rs`、`src/ui/panels.rs`、`src/ui/library.rs`)**：
+  - 扩展 `GgufMeta` 与 `read_gguf_meta()` 单遍流式解析能力，补齐 `u16` / `i32` / `i64` / `f32` / `f64` 读取器，新增提取 `general.name`（官方模型名）、`general.size_label`（参数规模标签，如 `35B-A3B` / `8B`）、`general.file_type`（新增 `gguf_file_type_name()` 完整映射 llama.cpp `LLAMA_FTYPE_*` 至 `Q4_K_M` / `IQ4_XS` / `BF16` / `MXFP4_MOE` 等量化名）、`general.organization` / `general.author`、`general.license`、`feed_forward_length`、`attention.sliding_window`、`rope.freq_base` 及 `vocab_size`（支持按 `tokenizer.ggml.tokens` 数组长度零分配回退读取）。
+  - 模型详情页「GGUF 规格」区域升级展示参数规模、量化精度、隐藏层维度 `dim`（悬停查看 FFN 维度）、`Q/KV` 注意力头（悬停查看显式 `head_dim`）、**理论 `KV/1K` 缓存开销**（F16 每 1024 token 估算值及量化说明）、词表大小、RoPE 基频、混合注意力间隔（`1/N`）、滑窗大小、MoE 专家数、张量数与聊天模板状态，并在下方补充官方名 / 机构 / 协议元信息行。
+  - 模型库列表卡片在文件名未包含参数规模或量化后缀时（如 Ollama `sha256-*` blob 或重命名 GGUF），自动回退读取 `gguf_meta_cached()` 补全规模与量化徽标。
+- **左侧边栏支持按自定义标签筛选 (`src/main.rs`、`src/ui/panels.rs`)**：
+  - 当模型库存在自定义标签时，左侧边栏搜索栏下方自动聚合展示 `#标签 (N)` 筛选胶囊（按使用频次降序），点击一键切换过滤左侧模型列表，并在空态提供「清除标签筛选」快捷按钮。
+  - 模型详情页「自定义标签」下方同步展示当前模型的可点击 `#标签` 胶囊，点击即可联动左侧边栏快速按同标签筛选模型。
+- **多语言全量同步**：4 份译文表（`en` / `zh_tw` / `ja` / `ko`）同步补齐 10 条新增译文（共 990 条，0 重复、0 缺失、0 占位符错配）。
+
+#### 修复 (Fixed)
+- **修复分片 GGUF 自动调优上下文严重高估 (`src/script/tune.rs`)**：`estimate_ctx()` 改用 `crate::ui::total_model_file_size()` 累加全部分片体积，替代原先仅按首片 `std::fs::metadata().len()` 估算，避免多片大模型自动调优推算出超出显存的 `-c` 导致 OOM。
+- **修复模型重新定位、修改路径与刷新元数据后 GGUF 规格缓存残留 (`src/ui/helpers.rs`、`src/ui/panels.rs`)**：新增 `invalidate_gguf_meta_cache()` 并接入 `invalidate_model_file_status_cache()` 与 `BgUiResult::RefreshedModelsMeta`，确保路径变更或元数据刷新后立即重读最新 GGUF 头部。
+- **修复左侧边栏在非「全部」筛选下叠加搜索/标签过滤时重复显示空态提示 (`src/ui/panels.rs`)**。
+
+#### 测试 (Testing)
+- 新增 `script::tests::test_read_gguf_meta_extended_attributes_and_file_type` 单元测试，覆盖 `gguf_file_type_name()` 与全部新增 GGUF 扩展属性及 `tokenizer.ggml.tokens` 数组长度解析。
+
+### English
+
+#### Added & Improved
+- **Expanded GGUF model attribute reading & display (`src/script/tune.rs`, `src/ui/panels.rs`, `src/ui/library.rs`)**:
+  - Extended `GgufMeta` and `read_gguf_meta()` with `u16`/`i32`/`i64`/`f32`/`f64` readers to extract `general.name`, `general.size_label`, `general.file_type` (mapped via `gguf_file_type_name()` covering all `LLAMA_FTYPE_*` quantization types including `Q4_K_M`, `IQ4_XS`, `BF16`, and `MXFP4_MOE`), `general.organization`/`general.author`, `general.license`, `feed_forward_length`, `attention.sliding_window`, `rope.freq_base`, and `vocab_size` (with zero-allocation fallback to `tokenizer.ggml.tokens` array length).
+  - Upgraded Model Detail's "GGUF Specs" row to display size label, quantization, hidden dim (with FFN dim tooltip), Q/KV heads (with explicit `head_dim` tooltip), theoretical **F16 `KV/1K` cache cost**, vocab size, RoPE freq base, hybrid attention interval (`1/N`), sliding window, MoE experts, tensor count, chat template status, plus a secondary `name · organization · license` metadata line.
+  - Added `gguf_meta_cached()` fallback on Model Library cards so models without size/quant tags in their filenames (e.g. Ollama `sha256-*` blobs or renamed GGUFs) still display accurate size and quantization chips.
+- **Left sidebar custom tag filtering (`src/main.rs`, `src/ui/panels.rs`)**:
+  - Aggregated custom `#tag (N)` filter pills below the sidebar search bar whenever models have custom tags, filtering the sidebar model list with one click and showing a "Clear tag filter" action when empty.
+  - Added clickable `#tag` pills under "Custom tags" in Model Detail to toggle the sidebar tag filter directly.
+- **5-language i18n parity**: Synced all 10 new strings across `en`, `zh_tw`, `ja`, and `ko` (990 entries, 0 duplicates, 0 missing, 0 placeholder mismatches).
+
+#### Fixed
+- **Fixed sharded GGUF context overestimation in auto-tune (`src/script/tune.rs`)**: Updated `estimate_ctx()` to use `crate::ui::total_model_file_size()` instead of single-shard `std::fs::metadata().len()`, preventing OOM context estimates on multi-shard models.
+- **Fixed stale GGUF header cache after relocation, path edits, or metadata refresh (`src/ui/helpers.rs`, `src/ui/panels.rs`)**: Added `invalidate_gguf_meta_cache()` wired into `invalidate_model_file_status_cache()` and `BgUiResult::RefreshedModelsMeta`.
+- **Fixed duplicate sidebar empty-state notices (`src/ui/panels.rs`)** when combining engine filters with search, running-only, or tag filters.
+
+#### Testing
+- Added `script::tests::test_read_gguf_meta_extended_attributes_and_file_type` covering `gguf_file_type_name()` and all new GGUF header attributes.
+
+---
+
 ## [v1.3.20] - 2026-12-07
 
 ### 简体中文
