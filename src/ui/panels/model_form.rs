@@ -431,12 +431,7 @@ impl App {
                         let ok_col = egui::Color32::from_rgb(70, 200, 120);
                         if let Some(p) = &comps.ple_gguf {
                             theme::chip(ui, "PLE ✓", ok_col).on_hover_text(p);
-                            if is_strata && self.m_edit.ple_gguf.trim().is_empty()
-                                && ui.small_button(i18n::t("写入 --ple-gguf")).clicked()
-                            {
-                                self.m_edit.ple_gguf = p.clone();
-                                self.set_msg(i18n::t("已填入 --ple-gguf（点「保存修改」生效）"), false);
-                            } else if !is_strata && self.m_edit.shard.trim().is_empty()
+                            if !is_strata && self.m_edit.shard.trim().is_empty()
                                 && ui.small_button(i18n::t("设为 --shard")).clicked()
                             {
                                 self.m_edit.shard = p.clone();
@@ -448,12 +443,7 @@ impl App {
                         }
                         if let Some(p) = &comps.ngram {
                             theme::chip(ui, "N-gram ✓", ok_col).on_hover_text(p);
-                            if is_strata && self.m_edit.ngram.trim().is_empty()
-                                && ui.small_button(i18n::t("写入 --ngram")).clicked()
-                            {
-                                self.m_edit.ngram = p.clone();
-                                self.set_msg(i18n::t("已填入 --ngram（点「保存修改」生效）"), false);
-                            } else if !is_strata && self.m_edit.shard.trim().is_empty()
+                            if !is_strata && self.m_edit.shard.trim().is_empty()
                                 && ui.small_button(i18n::t("设为 --shard")).clicked()
                             {
                                 self.m_edit.shard = p.clone();

@@ -36,6 +36,11 @@ pub(crate) fn filter_log_lines(text: &str, level: u8, keyword: &str) -> String {
             || low.contains("cuda error")
             || low.contains("exception")
             || low.contains("traceback")
+            || low.contains("enginedied")
+            || low.contains("access violation")
+            || low.contains("0xc000")
+            || low.contains("is not a strata")
+            || low.contains("exit code")
     };
     let mut out = String::new();
     for line in text.lines() {
@@ -55,6 +60,40 @@ pub(crate) fn filter_log_lines(text: &str, level: u8, keyword: &str) -> String {
         }
     }
     out
+}
+
+/// 从 Strata 运行日志中提取引擎崩溃摘要与内层引擎日志路径（如 `EngineDied: ... (see C:\...\strata-*.log)`）。
+pub(crate) fn extract_strata_crash_info(log: &str) -> Option<(String, Option<String>)> {
+    let mut summary_parts: Vec<String> = Vec::new();
+    let mut inner_log: Option<String> = None;
+    for raw in log.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if let Some(pos) = low.find("enginedied:") {
+            let msg = line[pos..].trim().to_string();
+            if let Some(see_idx) = low.find("(see ") {
+                let after = &line[see_idx + 5..];
+                if let Some(end) = after.find(')') {
+                    let cand = after[..end].trim();
+                    if !cand.is_empty() {
+                        inner_log = Some(cand.to_string());
+                    }
+                }
+            }
+            summary_parts.push(msg);
+        } else if low.contains("exit code 0x") || low.contains("access violation") || low.contains("is not a strata launch option") {
+            summary_parts.push(line.to_string());
+        }
+    }
+    if summary_parts.is_empty() {
+        None
+    } else {
+        summary_parts.dedup();
+        Some((summary_parts.join(" · "), inner_log))
+    }
 }
 
 /// 渲染等宽日志文本：支持自动换行（纵向滚动）与不换行（双向滚动）。
@@ -219,6 +258,33 @@ impl App {
                     ui.label(egui::RichText::new(i18n::t("模型未运行，没有日志")).weak());
                 });
             } else {
+                if let Some((reason, inner_log)) = extract_strata_crash_info(&self.log_cache) {
+                    ui.group(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                theme::ERR,
+                                crate::tf!("⚠ 检测到引擎异常退出：{}", reason),
+                            );
+                            if let Some(lp) = inner_log {
+                                if ui
+                                    .small_button(i18n::t("打开引擎日志"))
+                                    .on_hover_text(&lp)
+                                    .clicked()
+                                {
+                                    let p = std::path::PathBuf::from(&lp);
+                                    match script::open_with_default_app(&p) {
+                                        Ok(m) => self.set_msg(m, false),
+                                        Err(_) => match script::reveal_file(&p) {
+                                            Ok(m) => self.set_msg(m, false),
+                                            Err(e) => self.set_msg(e, true),
+                                        },
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
                 ui.label(
                     egui::RichText::new(i18n::t("历史日志（模型未运行）"))
                         .weak()
@@ -630,7 +696,7 @@ impl App {
 
 #[cfg(test)]
 mod log_filter_tests {
-    use super::filter_log_lines;
+    use super::{extract_strata_crash_info, filter_log_lines};
 
     #[test]
     fn test_filter_log_lines_levels() {
@@ -644,5 +710,13 @@ mod log_filter_tests {
         assert_eq!(filter_log_lines(log, 0, "8080"), "INFO server listening on 8080");
         assert_eq!(filter_log_lines(log, 1, "cuda"), "ERROR CUDA out of memory");
         assert_eq!(filter_log_lines(log, 2, "kv cache"), "");
+
+        let crash = "serve.server_parts.engines.EngineDied: the engine exited before it was ready (see C:\\Strata\\install\\strata-qwen4.log)\nthe engine process ended: exit code 0xC0000005: access violation\n";
+        assert!(filter_log_lines(crash, 2, "").contains("EngineDied"));
+        assert!(filter_log_lines(crash, 2, "").contains("0xC0000005"));
+        let (summary, inner) = extract_strata_crash_info(crash).expect("应提取 Strata 崩溃信息");
+        assert!(summary.contains("EngineDied"));
+        assert!(summary.contains("0xC0000005"));
+        assert_eq!(inner.as_deref(), Some("C:\\Strata\\install\\strata-qwen4.log"));
     }
 }

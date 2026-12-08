@@ -1,6 +1,6 @@
 //! 模型库 Strata 引擎调参页。
 
-use super::{companion_missing_warn, param_label, render_vram_estimate_row};
+use super::{param_label, render_vram_estimate_row};
 use crate::*;
 
 impl App {
@@ -33,7 +33,6 @@ impl App {
                     self.m_edit = m.params.clone();
                 }
                 let mut dirty = false;
-                let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
 
                 // 常用场景一键预设
                 ui.horizontal_wrapped(|ui| {
@@ -237,7 +236,6 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(i18n::t("草稿与多卡 / KV 策略")).strong());
                 ui.add_space(4.0);
-                let mut pick_strata_comp: Option<u8> = None;
                 egui::Grid::new("strata_model_adv_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
@@ -434,60 +432,6 @@ impl App {
                         });
                         ui.end_row();
 
-                        param_label(
-                            ui,
-                            i18n::t("PLE 权重 (--ple-gguf)"),
-                            i18n::t("Qwen4 Per-Layer Embeddings 伴随权重文件（*-PLE-*.gguf），直启 Strata 时自动附带"),
-                        );
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.m_edit.ple_gguf)
-                                        .desired_width((ui.available_width() - 140.0).clamp(150.0, 320.0))
-                                        .hint_text(i18n::t("可选，*-PLE-*.gguf 路径")),
-                                );
-                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    dirty = true;
-                                }
-                                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
-                                    pick_strata_comp = Some(0);
-                                }
-                                if !self.m_edit.ple_gguf.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
-                                    self.m_edit.ple_gguf.clear();
-                                    dirty = true;
-                                }
-                            });
-                            companion_missing_warn(ui, &self.m_edit.ple_gguf);
-                        });
-                        ui.end_row();
-
-                        param_label(
-                            ui,
-                            i18n::t("N-gram 权重 (--ngram)"),
-                            i18n::t("Qwen4 N-gram 词表/加速权重文件（*-ngram* / *-ngrm*），直启 Strata 时自动附带"),
-                        );
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.m_edit.ngram)
-                                        .desired_width((ui.available_width() - 140.0).clamp(150.0, 320.0))
-                                        .hint_text(i18n::t("可选，*-ngram* / *-ngrm* 路径")),
-                                );
-                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    dirty = true;
-                                }
-                                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
-                                    pick_strata_comp = Some(1);
-                                }
-                                if !self.m_edit.ngram.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
-                                    self.m_edit.ngram.clear();
-                                    dirty = true;
-                                }
-                            });
-                            companion_missing_warn(ui, &self.m_edit.ngram);
-                        });
-                        ui.end_row();
-
                         ui.label("API Key (--api-key)");
                         ui.horizontal(|ui| {
                             let r = ui.add_enabled(
@@ -506,14 +450,13 @@ impl App {
                         });
                         ui.end_row();
                     });
-                if let Some(field) = pick_strata_comp {
-                    let model_name = m.name.clone();
-                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedModelCompanion {
-                        model_name,
-                        field,
-                        path: pick_mmproj_file(),
-                    });
-                }
+                ui.label(
+                    egui::RichText::new(i18n::t(
+                        "提示：strata launch 会自动识别同目录下的分片与伴随权重（PLE / MTP / N-gram）；如需手动覆盖 --ple-gguf 或 --ngram，请导入 Strata 运行配置 (.json)。",
+                    ))
+                    .weak()
+                    .size(11.0),
+                );
 
                 ui.add_space(8.0);
                 ui.separator();

@@ -311,6 +311,9 @@ pub fn start_script(
     // 共享时改端口，调参时把 @comfy_args 追加到启动行。
     let mut extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
     let mut strata_cfg_based = false;
+    let mut strata_has_open = false;
+    #[cfg(target_os = "windows")]
+    let mut strata_cfg_dir: Option<std::path::PathBuf> = None;
     // Strata 的视觉开关：@vision 非空且不是 auto 时追加 --vision <值>（off/on/gpu/cpu）。
     // 默认（不配置）交给 strata 自己判断：模型能读图、引擎有 picture reader 就自动开。
     if s.kind == ScriptKind::Strata {
@@ -318,8 +321,20 @@ pub fn start_script(
         // 它的图片开关在运行配置里，server.py 不认 `--vision <值>`，硬塞会让它启动即退。
         let content = s.read_content();
         let script_dir = s.path.parent().unwrap_or_else(|| std::path::Path::new("."));
-        let config_based = strata_run_config_path(&content, script_dir).is_some();
+        let cfg_path = strata_run_config_path(&content, script_dir);
+        let config_based = cfg_path.is_some();
         strata_cfg_based = config_based;
+        if config_based {
+            strata_has_open = content.lines().any(|l| {
+                !is_script_comment_line(l) && l.to_ascii_lowercase().contains("--open")
+            });
+            #[cfg(target_os = "windows")]
+            {
+                strata_cfg_dir = cfg_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            }
+        }
         if !config_based {
             if let Some(v) = read_meta(&s.path, "@vision") {
                 let v = v.trim().to_string();
@@ -364,8 +379,8 @@ pub fn start_script(
         .filter(|np| !np.is_empty() && np != &s.port);
     let is_lan_override = override_port.is_some();
     // 导入的 Strata 脚本会自己开浏览器（server.py 不认 AI_OPEN_BROWSER）；
-    // 启动器里关了「启动后自动打开浏览器」就在副本里摘掉 --open。
-    let strip_open = strata_cfg_based && !paths.open_browser;
+    // 仅当脚本确实含 --open 且用户关闭自动开浏览器时才生成副本摘掉 --open，避免无谓拷贝到 .lan/。
+    let strip_open = strata_cfg_based && strata_has_open && !paths.open_browser;
     let launch_path = if is_lan_override || !extra_args.trim().is_empty() || strip_open {
         let np = override_port.unwrap_or_else(|| s.port.clone());
         match make_port_override_script(s, &np, &extra_args, strip_open) {
@@ -398,24 +413,27 @@ pub fn start_script(
         } else {
             crate::proc::hidden(crate::proc::sys_tool("cmd"))
         };
-        // 显式给 cmd 定工作目录：按引擎类型匹配各自目录，避免 Strata/SD 误用 llama.cpp 目录。
-        let want_cwd = match s.kind {
-            ScriptKind::Sd => if paths.comfy.is_empty() { None } else { Some(paths.comfy.clone()) },
-            ScriptKind::Strata => if paths.strata.is_empty() { None } else { Some(paths.strata.clone()) },
-            ScriptKind::Diffusers => if paths.sd.is_empty() { None } else { Some(paths.sd.clone()) },
-            ScriptKind::Llama => if paths.llama.is_empty() { None } else { Some(paths.llama.clone()) },
+        // 显式给 cmd 定工作目录：导入的 Strata run-*.bat 优先沿用其 --config JSON 所在目录
+        // （与直接双击 run-*.bat 一致），避免强行切到 paths.strata 导致相对路径或工作目录偏差。
+        let want_cwd: Option<std::path::PathBuf> = match s.kind {
+            ScriptKind::Sd => if paths.comfy.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.comfy)) },
+            ScriptKind::Strata => strata_cfg_dir
+                .filter(|d| d.is_dir())
+                .or_else(|| if paths.strata.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.strata)) }),
+            ScriptKind::Diffusers => if paths.sd.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.sd)) },
+            ScriptKind::Llama => if paths.llama.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.llama)) },
         };
-        if let Some(d) = want_cwd {
-            let p = std::path::PathBuf::from(&d);
+        if let Some(p) = want_cwd {
             if p.is_dir() {
                 cmd.current_dir(p);
             }
         }
         // 脚本里可以用 %LAN_HOST% 决定监听地址（局域网共享开关）
         cmd.env("LAN_HOST", lan_host());
-        // 让 llama-server 默认暴露 Prometheus /metrics（--metrics 的环境变量形式），
-        // 用量统计 tab 靠它读 token 累计；不支持 metrics 的引擎会忽略这个变量。
-        cmd.env("LLAMA_ARG_ENDPOINT_METRICS", "1");
+        // 仅对 llama.cpp 注入 LLAMA_ARG_ENDPOINT_METRICS=1，避免向 Strata / ComfyUI 泄漏无关环境变量。
+        if s.kind == ScriptKind::Llama {
+            cmd.env("LLAMA_ARG_ENDPOINT_METRICS", "1");
+        }
         // 脚本里的 start "" "http://..." 只在 AI_OPEN_BROWSER=1 时才执行
         cmd.env(
             "AI_OPEN_BROWSER",
@@ -423,14 +441,14 @@ pub fn start_script(
         );
         if let Some(_bash) = bash {
             cmd.arg(&launch_path);
-            // .sh 脚本认 LLAMA / SD / WORK
-            if !paths.llama.is_empty() {
+            // 按脚本类型精准注入对应路径变量，不污染其它引擎环境
+            if s.kind == ScriptKind::Llama && !paths.llama.is_empty() {
                 cmd.env("LLAMA", &paths.llama);
             }
-            if !paths.sd.is_empty() {
+            if s.kind == ScriptKind::Diffusers && !paths.sd.is_empty() {
                 cmd.env("SD", &paths.sd);
             }
-            if !paths.comfy.is_empty() {
+            if s.kind == ScriptKind::Sd && !paths.comfy.is_empty() {
                 cmd.env("WORK", &paths.comfy);
             }
         } else {
@@ -438,13 +456,13 @@ pub fn start_script(
             // 中文乱码的真正原因是 bat 行尾全角标点（UTF-8 尾字节撞 GBK 前导字节吞 CR），
             // 已在 scripts/llama/*.bat 里把 echo 行尾统一成半角。
             cmd.args(["/c"]).arg(&launch_path);
-            if !paths.llama.is_empty() {
+            if s.kind == ScriptKind::Llama && !paths.llama.is_empty() {
                 cmd.env("LLAMA_DIR", &paths.llama);
             }
-            if !paths.sd.is_empty() {
+            if s.kind == ScriptKind::Diffusers && !paths.sd.is_empty() {
                 cmd.env("SD_DIR", &paths.sd);
             }
-            if !paths.comfy.is_empty() {
+            if s.kind == ScriptKind::Sd && !paths.comfy.is_empty() {
                 cmd.env("WORK_DIR", &paths.comfy);
             }
         }
@@ -570,7 +588,6 @@ pub fn start_script(
         let mut cmd = detached_cmd("bash");
         cmd
             .env("LAN_HOST", lan_host())
-            .env("LLAMA_ARG_ENDPOINT_METRICS", "1")
             .env(
                 "AI_OPEN_BROWSER",
                 if paths.open_browser { "1" } else { "0" },
@@ -580,13 +597,16 @@ pub fn start_script(
             .stdin(std::process::Stdio::null())
             .stdout(stdout_io)
             .stderr(stderr_io);
-        if !paths.llama.is_empty() {
-            cmd.env("LLAMA", &paths.llama);
+        if s.kind == ScriptKind::Llama {
+            cmd.env("LLAMA_ARG_ENDPOINT_METRICS", "1");
+            if !paths.llama.is_empty() {
+                cmd.env("LLAMA", &paths.llama);
+            }
         }
-        if !paths.sd.is_empty() {
+        if s.kind == ScriptKind::Diffusers && !paths.sd.is_empty() {
             cmd.env("SD", &paths.sd);
         }
-        if !paths.comfy.is_empty() {
+        if s.kind == ScriptKind::Sd && !paths.comfy.is_empty() {
             cmd.env("WORK", &paths.comfy);
         }
         cmd.spawn()
@@ -595,14 +615,28 @@ pub fn start_script(
     match out {
         Ok(mut child) => {
             // 起完等一小会儿：脚本里 cd / %WRAP% 失败会在毫秒级退出。
-            // 这时若照报「已启动」就是在骗人，把退出码直接说出来。
+            // 这时若照报「已启动」就是在骗人，把退出码和日志尾行直接说出来。
             std::thread::sleep(std::time::Duration::from_millis(350));
             let early = child.try_wait();
             if let Ok(Some(st)) = early {
                 trace(&format!("[exit] 350ms 内已退出 code={:?}", st.code()));
+                let tail = read_tail_lines(&s.log_actual_path(), 4);
+                let last = tail
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_default();
+                if last.is_empty() {
+                    return Err(crate::tf!(
+                        "启动后立刻退出（退出码 {}），脚本没跑起来",
+                        st.code().unwrap_or(-1),
+                    ));
+                }
                 return Err(crate::tf!(
-                    "启动后立刻退出（退出码 {}），脚本没跑起来",
+                    "启动后立刻退出（退出码 {}）：{}",
                     st.code().unwrap_or(-1),
+                    last
                 ));
             }
             trace("[pass] 350ms 后仍存活");
@@ -1376,8 +1410,8 @@ pub(super) fn build_strata_direct_args(
     push_opt(&mut args, "--draft", &m.params.draft);
     push_opt(&mut args, "--draft-vocab", &m.params.draft_vocab);
     push_opt(&mut args, "--mtp", &m.params.mtp);
-    push_opt(&mut args, "--ple-gguf", &m.params.ple_gguf);
-    push_opt(&mut args, "--ngram", &m.params.ngram);
+    // 注意：`strata launch` CLI 不支持 --ple-gguf / --ngram（它们是底层引擎 strata-*.json 参数），
+    // 传给 strata launch 会直接报错退出；Strata 会自动发现同目录伴随文件与分片。
     push_opt(&mut args, "--split-engine", &m.params.split_engine);
     push_opt(&mut args, "--gpu", &m.params.gpu);
 
@@ -1456,14 +1490,6 @@ pub fn start_strata_direct(
     if !mm.is_empty() && !std::path::Path::new(mm).is_file() {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
     }
-    let ple = m.params.ple_gguf.trim();
-    if !ple.is_empty() && !std::path::Path::new(ple).is_file() {
-        return Err(crate::tf!("PLE 权重文件不存在：{}（请在调参页清除或重新选择）", ple));
-    }
-    let ng = m.params.ngram.trim();
-    if !ng.is_empty() && !std::path::Path::new(ng).is_file() {
-        return Err(crate::tf!("N-gram 权重文件不存在：{}（请在调参页清除或重新选择）", ng));
-    }
 
     let port = port_override
         .map(|p| p.trim())
@@ -1512,7 +1538,7 @@ pub fn start_strata_direct(
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let low = strata_bin.to_ascii_lowercase();
-        if low.ends_with(".cmd") || low.ends_with(".bat") {
+        let mut c = if low.ends_with(".cmd") || low.ends_with(".bat") {
             let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
             c.arg("/c").arg(strata_bin).args(&launch_args);
             c
@@ -1520,7 +1546,9 @@ pub fn start_strata_direct(
             let mut c = crate::proc::hidden(strata_bin);
             c.args(&launch_args);
             c
-        }
+        };
+        c.stdin(std::process::Stdio::null());
+        c
     };
     #[cfg(not(target_os = "windows"))]
     let mut cmd = {

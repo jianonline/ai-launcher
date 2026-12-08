@@ -361,7 +361,11 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
     let compiled: Vec<Regex> = aliases
         .iter()
         .filter_map(|flag| {
-            let pat = format!(r#"(^|[\s(])({})(\s+|=)("[^"]*"|'[^']*'|\S+)?"#, regex::escape(flag));
+            // 同时兼容未加引号（--config old.json）与 Strata run-*.bat 的逐参数引号写法（"--config" "old.json"）
+            let pat = format!(
+                r#"(^|[\s(])(["']?{}["']?)(\s+|=)("[^"]*"|'[^']*'|\S+)?"#,
+                regex::escape(flag)
+            );
             Regex::new(&pat).ok()
         })
         .collect();

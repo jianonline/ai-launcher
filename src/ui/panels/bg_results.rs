@@ -57,90 +57,14 @@ impl App {
                             }
                             Err(e) => self.set_msg(e, true),
                         }
-                    } else if let Some(orig_name) = src.file_name().and_then(|n| n.to_str()) {
-                        // 判定优先级：@kind 注释 > 内容特征（--engine strata 等）> 来源路径 > Llama 兜底
-                        let kind = script::read_meta(&src, "@kind")
-                            .as_deref()
-                            .map(script::ScriptKind::from_str)
-                            .or_else(|| {
-                                script::read_script_text(&src)
-                                    .and_then(|c| script::detect_kind_from_content(&c))
-                            })
-                            .or_else(|| script::detect_kind_from_path(&src))
-                            .unwrap_or(script::ScriptKind::Llama);
-                        let root = script::scripts_dir();
-                        let dir = root.join(script::kind_dir(kind));
-                        // 确保文件名带 NN- 前缀，否则 scan_scripts 不会识别
-                        let has_num_prefix = orig_name.len() >= 3
-                            && orig_name.as_bytes()[0].is_ascii_digit()
-                            && orig_name.as_bytes()[1].is_ascii_digit()
-                            && orig_name.as_bytes()[2] == b'-';
-                        let mut target_name = if has_num_prefix {
-                            orig_name.to_string()
-                        } else {
-                            let used: std::collections::HashSet<u32> = self
-                                .scripts
-                                .iter()
-                                .filter(|s| s.kind == kind)
-                                .filter_map(|s| s.num.parse::<u32>().ok())
-                                .collect();
-                            let next = (1u32..=99).find(|n| !used.contains(n)).unwrap_or(99);
-                            format!("{:02}-{}", next, orig_name)
-                        };
-                        let mut dst = dir.join(&target_name);
-                        // 防止自拷贝（Linux 下 fs::copy(p, p) 会 O_TRUNC 清空成 0 字节）
-                        let same_file = match (std::fs::canonicalize(&src), std::fs::canonicalize(&dst)) {
-                            (Ok(a), Ok(b)) => a == b,
-                            _ => src == dst,
-                        };
-                        if same_file {
-                            self.set_msg(i18n::t("该脚本已在脚本目录中，无需重复导入"), false);
-                            self.refresh();
-                        } else {
-                            // 若目标目录已有同名脚本，自动追加序号避免静默覆盖
-                            if dst.exists() {
-                                let stem = std::path::Path::new(&target_name)
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("script");
-                                let ext = std::path::Path::new(&target_name)
-                                    .extension()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("");
-                                for n in 2usize..=999 {
-                                    let cand = if ext.is_empty() {
-                                        format!("{}-{}", stem, n)
-                                    } else {
-                                        format!("{}-{}.{}", stem, n, ext)
-                                    };
-                                    let p = dir.join(&cand);
-                                    if !p.exists() {
-                                        target_name = cand;
-                                        dst = p;
-                                        break;
-                                    }
-                                }
-                            }
-                            let copied = std::fs::create_dir_all(&dir).and_then(|_| {
-                                let raw_bytes = std::fs::read(&src)?;
-                                if let (Ok(text), Some(src_dir)) = (std::str::from_utf8(&raw_bytes), src.parent()) {
-                                    let fixed = script::absolutize_imported_script_paths(text, src_dir);
-                                    crate::config::atomic_write(&dst, fixed.as_bytes()).map(|_| fixed.len() as u64)
-                                } else {
-                                    std::fs::copy(&src, &dst)
-                                }
-                            });
-                            if let Err(e) = copied {
-                                self.set_msg(crate::tf!("导入失败（目标目录 {}）：{}", dir.display(), e), true);
-                            } else {
-                                #[cfg(not(target_os = "windows"))]
-                                let _ = std::fs::set_permissions(
-                                    &dst,
-                                    std::os::unix::fs::PermissionsExt::from_mode(0o755),
-                                );
-                                self.set_msg(crate::tf!("已导入 {}（{}）", target_name, dir.display()), false);
+                    } else {
+                        match self.import_script_file(&src) {
+                            Ok((dst, msg)) => {
+                                self.selected = Some(SelectedItem::Script(dst));
+                                self.set_msg(msg, false);
                                 self.refresh();
                             }
+                            Err(e) => self.set_msg(e, true),
                         }
                     }
                 }
@@ -529,32 +453,7 @@ impl App {
                     }
                 }
                 BgUiResult::PickedShardForScript { path: None, .. } => {}
-                BgUiResult::PickedModelCompanion { model_name, field, path: Some(p) } => {
-                    let ps = p.display().to_string();
-                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
-                        if field == 0 {
-                            invalidate_file_exists_cache(&entry.params.ple_gguf);
-                            entry.params.ple_gguf = ps.clone();
-                        } else {
-                            invalidate_file_exists_cache(&entry.params.ngram);
-                            entry.params.ngram = ps.clone();
-                        }
-                        invalidate_file_exists_cache(&ps);
-                    }
-                    let mkey = format!("m:{}", model_name);
-                    if self.edit_key.as_deref() == Some(mkey.as_str()) {
-                        if field == 0 {
-                            self.m_edit.ple_gguf = ps.clone();
-                        } else {
-                            self.m_edit.ngram = ps.clone();
-                        }
-                    }
-                    if self.save_models() {
-                        let lbl = if field == 0 { "--ple-gguf" } else { "--ngram" };
-                        self.set_msg(crate::tf!("已为 {} 设置 {}", model_name, lbl), false);
-                    }
-                }
-                BgUiResult::PickedModelCompanion { path: None, .. } => {}
+
                 BgUiResult::PickedStrataExtraFile { cfg_path, field, path: Some(p) } => {
                     if self.strata_cfg_path.as_ref() == Some(&cfg_path) {
                         let ps = p.display().to_string();
@@ -940,5 +839,98 @@ impl App {
             }
             self.engine_job = job;
         }
+    }
+
+    /// 将外部 `.bat` / `.sh` 启动脚本导入 `scripts/<kind>/` 目录（供「导入脚本」与全局拖放共用）。
+    pub(super) fn import_script_file(
+        &mut self,
+        src: &std::path::Path,
+    ) -> Result<(std::path::PathBuf, String), String> {
+        let Some(orig_name) = src.file_name().and_then(|n| n.to_str()) else {
+            return Err(i18n::t("没有选择文件（或读取到的路径无效）").to_string());
+        };
+        // 判定优先级：@kind 注释 > 内容特征（--engine strata 等）> 来源路径 > Llama 兜底
+        let kind = script::read_meta(src, "@kind")
+            .as_deref()
+            .map(script::ScriptKind::from_str)
+            .or_else(|| {
+                script::read_script_text(src)
+                    .and_then(|c| script::detect_kind_from_content(&c))
+            })
+            .or_else(|| script::detect_kind_from_path(src))
+            .unwrap_or(script::ScriptKind::Llama);
+        let root = script::scripts_dir();
+        let dir = root.join(script::kind_dir(kind));
+        let has_num_prefix = orig_name.len() >= 3
+            && orig_name.as_bytes()[0].is_ascii_digit()
+            && orig_name.as_bytes()[1].is_ascii_digit()
+            && orig_name.as_bytes()[2] == b'-';
+        let mut target_name = if has_num_prefix {
+            orig_name.to_string()
+        } else {
+            let used: std::collections::HashSet<u32> = self
+                .scripts
+                .iter()
+                .filter(|s| s.kind == kind)
+                .filter_map(|s| s.num.parse::<u32>().ok())
+                .collect();
+            let next = (1u32..=99).find(|n| !used.contains(n)).unwrap_or(99);
+            format!("{:02}-{}", next, orig_name)
+        };
+        let mut dst = dir.join(&target_name);
+        let same_file = match (std::fs::canonicalize(src), std::fs::canonicalize(&dst)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => src == dst,
+        };
+        if same_file {
+            return Ok((
+                dst,
+                i18n::t("该脚本已在脚本目录中，无需重复导入").to_string(),
+            ));
+        }
+        if dst.exists() {
+            let stem = std::path::Path::new(&target_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("script");
+            let ext = std::path::Path::new(&target_name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            for n in 2usize..=999 {
+                let cand = if ext.is_empty() {
+                    format!("{}-{}", stem, n)
+                } else {
+                    format!("{}-{}.{}", stem, n, ext)
+                };
+                let p = dir.join(&cand);
+                if !p.exists() {
+                    target_name = cand;
+                    dst = p;
+                    break;
+                }
+            }
+        }
+        let copied = std::fs::create_dir_all(&dir).and_then(|_| {
+            let raw_bytes = std::fs::read(src)?;
+            if let (Ok(text), Some(src_dir)) = (std::str::from_utf8(&raw_bytes), src.parent()) {
+                let fixed = script::absolutize_imported_script_paths(text, src_dir);
+                crate::config::atomic_write(&dst, fixed.as_bytes()).map(|_| fixed.len() as u64)
+            } else {
+                std::fs::copy(src, &dst)
+            }
+        });
+        if let Err(e) = copied {
+            return Err(crate::tf!("导入失败（目标目录 {}）：{}", dir.display(), e));
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = std::fs::set_permissions(
+            &dst,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        );
+        Ok((
+            dst,
+            crate::tf!("已导入 {}（{}）", target_name, dir.display()),
+        ))
     }
 }

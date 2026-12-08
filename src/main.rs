@@ -208,12 +208,6 @@ pub(crate) enum BgUiResult {
         script_key: String,
         path: Option<std::path::PathBuf>,
     },
-    PickedModelCompanion {
-        model_name: String,
-        /// 0 = ple_gguf, 1 = ngram
-        field: u8,
-        path: Option<std::path::PathBuf>,
-    },
     PickedStrataExtraFile {
         cfg_path: std::path::PathBuf,
         /// 0 = qwen4_mtp, 1 = ple_gguf, 2 = ngram, 3 = dflash
@@ -1843,26 +1837,7 @@ impl App {
             );
             return;
         }
-        if eng == "strata" {
-            let ple = m.params.ple_gguf.trim();
-            if !ple.is_empty() && !std::path::Path::new(ple).is_file() {
-                invalidate_file_exists_cache(ple);
-                self.set_msg(
-                    crate::tf!("启动失败：PLE 权重文件不存在（{}），请在调参页更新或清除", ple),
-                    true,
-                );
-                return;
-            }
-            let ng = m.params.ngram.trim();
-            if !ng.is_empty() && !std::path::Path::new(ng).is_file() {
-                invalidate_file_exists_cache(ng);
-                self.set_msg(
-                    crate::tf!("启动失败：N-gram 权重文件不存在（{}），请在调参页更新或清除", ng),
-                    true,
-                );
-                return;
-            }
-        } else {
+        if eng != "strata" {
             let sh = m.params.shard.trim();
             if !sh.is_empty() && !std::path::Path::new(sh).is_file() {
                 invalidate_file_exists_cache(sh);

@@ -5,6 +5,42 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.34] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复模型库直启 Strata 报 `--ngram is not a strata launch option` (`src/script/launch.rs`, `src/main.rs`, `src/ui/tune/model_strata.rs`, `src/ui/panels/model_form.rs`)**：`--ple-gguf` 与 `--ngram` 是底层 `strata-q4-lite` JSON `args` 参数而非 `strata launch` CLI 选项；移除 `build_strata_direct_args()` 误传及对应无效 UI 按钮/输入框，改为清晰提示 `strata launch` 会自动发现同目录分片与伴随权重，手动覆盖请导入 Strata `.json` 运行配置。
+- **修复拖入/运行 Strata `run-*.bat` 脚本在启动器内启动异常 (`src/script/launch.rs`, `src/script/tune.rs`)**：
+  - 按引擎类型严格隔离注入环境变量（不再向 Strata 进程泄漏 `LLAMA_ARG_ENDPOINT_METRICS=1` / `LLAMA_DIR` / `LLAMA`）。
+  - 对 `--config` 型 Strata 脚本在 Windows 上将工作目录（`current_dir`）设为 `--config` JSON 所在目录（与直接双击 `run-*.bat` 一致），不再强行覆盖为 `paths.strata`。
+  - 仅在脚本非注释行实际包含 `--open` 时才生成 `.lan/` 剥离副本，并补齐 Windows `start_strata_direct()` 的 `Stdio::null()`。
+  - 修复 `replace_flag_non_comment()` 正则未兼容逐参数加引号写法（`"--config" "old.json"`），使导入路径绝对化与「重新指定 JSON」对 Strata `run-*.bat` 生效。
+  - 脚本启动后 350ms 内秒退时自动附带日志末尾报错行，告别笼统的「脚本没跑起来」。
+
+#### 新增与改进 (Added & Improved)
+- **支持直接拖拽 `.bat` / `.sh` 启动脚本到窗口导入 (`src/ui/panels/mod.rs`, `src/ui/panels/bg_results.rs`)**：复用统一 `import_script_file()` 逻辑，拖入脚本自动归类、绝对化路径并选中跳转详情页。
+- **日志页新增 Strata 引擎崩溃诊断横幅与一键「打开引擎日志」 (`src/ui/logs.rs`)**：自动提取 `EngineDied` / `0xC0000005` / `access violation` / `is not a strata launch option` 报错摘要及 `(see <path>)` 指向的内层引擎日志路径，支持一键定位真实 `strata-*.log` 排查原因，并扩充 `ERROR` 级别日志筛选关键词。
+- **同步更新单元测试与中英文 i18n (`src/script/tests.rs`, `src/ui/logs.rs`, `src/i18n/en.rs`)**。
+
+### English
+
+#### Fixed
+- **Fixed `strata: '--ngram' is not a strata launch option` on Model Library direct launch (`src/script/launch.rs`, `src/main.rs`, `src/ui/tune/model_strata.rs`, `src/ui/panels/model_form.rs`)**: `--ple-gguf` and `--ngram` are internal `strata-q4-lite` JSON `args` rather than `strata launch` CLI flags; stopped emitting them in `build_strata_direct_args()` and removed misleading direct-launch UI fields/buttons in favor of a clear hint to use Strata `.json` run configs for manual overrides.
+- **Fixed imported Strata `run-*.bat` scripts failing inside the launcher (`src/script/launch.rs`, `src/script/tune.rs`)**:
+  - Scoped injected environment variables strictly per engine kind so `LLAMA_ARG_ENDPOINT_METRICS=1`, `LLAMA_DIR`, and `LLAMA` no longer leak into Strata processes.
+  - Set Windows `current_dir` for `--config`-based Strata scripts to the `--config` JSON parent directory (matching double-clicking `run-*.bat`) instead of overriding with `paths.strata`.
+  - Avoided creating unnecessary `.lan/` copies when the script does not contain `--open`, and attached `Stdio::null()` on Windows `start_strata_direct()`.
+  - Fixed `replace_flag_non_comment()` to match per-argument quoted flags (`"--config" "old.json"`), fixing path absolutization and "Relink JSON" for Strata `run-*.bat` files.
+  - Surfaced the last non-empty log line on 350ms early-exit errors.
+
+#### Added & Improved
+- **Drag-and-drop `.bat` / `.sh` launch script import (`src/ui/panels/mod.rs`, `src/ui/panels/bg_results.rs`)**: Unified script import via `import_script_file()` so dropped scripts are auto-categorized, path-absolutized, and opened in Detail.
+- **Strata crash diagnostic banner & one-click "Open Engine Log" (`src/ui/logs.rs`)**: Automatically extracts `EngineDied` / `0xC0000005` / `access violation` / `is not a strata launch option` errors and `(see <path>)` inner engine log paths with a one-click reveal button, plus expanded `ERROR` log filter keywords.
+- **Updated unit tests and synced Simplified Chinese / English i18n (`src/script/tests.rs`, `src/ui/logs.rs`, `src/i18n/en.rs`)**.
+
+---
+
 ## [v1.3.33] - 2026-12-08
 
 ### 简体中文

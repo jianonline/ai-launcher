@@ -1921,11 +1921,15 @@ fn test_strata_json_config_vision_and_gpu_roundtrip() {
         .any(|x| x.as_str() == Some("--vision"));
     assert!(!has_v, "关闭视觉后应移除 args 中的 --vision");
 
-    // 替换脚本中 --config 指向的 JSON 路径
+    // 替换脚本中 --config 指向的 JSON 路径（含 Strata run-*.bat 的逐参数引号写法）
     let bat = "python serve\\server.py --engine strata --config \"C:\\old\\a.json\" --port 8080\r\n";
     let bat2 = update_strata_run_config_path(bat, r"D:\New Dir\strata-new.json");
     assert!(bat2.contains(r#"--config "D:\New Dir\strata-new.json""#));
     assert!(bat2.contains("--port 8080"));
+    let qbat = "\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--config\" \"C:\\old\\a.json\" \"--port\" \"8080\"\r\n";
+    let qbat2 = update_strata_run_config_path(qbat, r"D:\New Dir\strata-new.json");
+    assert!(qbat2.contains(r#""--config" "D:\New Dir\strata-new.json""#), "{qbat2}");
+    assert!(qbat2.contains(r#""--port" "8080""#), "{qbat2}");
 
     let _ = std::fs::remove_dir_all(&td);
 }
@@ -2779,11 +2783,11 @@ fn test_direct_args_shard_mtp_and_strata_companions() {
         path: "E:/models/Qwen4.strata".into(),
         ..Default::default()
     };
+    // strata launch CLI 不接受 --ple-gguf / --ngram，即使旧 models.json 里存了路径也不能透传
     ms.params.ple_gguf = "E:/models/Qwen4-PLE-Q8_0.gguf".into();
     ms.params.ngram = "E:/models/ngram/Qwen4-ngram-Q8_0.gguf".into();
     let sargs = launch::build_strata_direct_args(&ms, "8081", false);
-    assert!(sargs.windows(2).any(|w| w == ["--ple-gguf", "E:/models/Qwen4-PLE-Q8_0.gguf"]));
-    assert!(sargs.windows(2).any(|w| w == ["--ngram", "E:/models/ngram/Qwen4-ngram-Q8_0.gguf"]));
+    assert!(!sargs.iter().any(|a| a == "--ple-gguf" || a == "--ngram"), "{sargs:?}");
 }
 
 #[test]

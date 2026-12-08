@@ -524,7 +524,7 @@ impl App {
     }
 
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
-        // 全局拖拽导入：支持 .gguf / .strata 模型文件（或文件夹）以及 Strata 运行配置 .json
+        // 全局拖拽导入：支持 .gguf / .strata 模型文件（或文件夹）、Strata 运行配置 .json 及 .bat/.sh 脚本
         let raw_dropped: Vec<std::path::PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -534,20 +534,41 @@ impl App {
         });
         if !raw_dropped.is_empty() {
             let mut strata_jsons: Vec<std::path::PathBuf> = Vec::new();
+            let mut script_files: Vec<std::path::PathBuf> = Vec::new();
             let mut other_paths: Vec<std::path::PathBuf> = Vec::new();
             for p in raw_dropped {
                 if script::is_strata_json_config(&p) {
                     strata_jsons.push(p);
+                } else if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            script::script_exts()
+                                .iter()
+                                .any(|ext| ext.eq_ignore_ascii_case(e))
+                        })
+                {
+                    script_files.push(p);
                 } else {
                     other_paths.push(p);
                 }
             }
             let mut imported_strata: Vec<std::path::PathBuf> = Vec::new();
+            let mut imported_scripts: Vec<(std::path::PathBuf, String)> = Vec::new();
             let mut strata_err: Option<String> = None;
             for jp in strata_jsons {
                 match script::import_strata_json_config(&jp, &self.scripts, &self.config.strata_path) {
                     Ok(dst) => {
                         imported_strata.push(dst);
+                        self.refresh();
+                    }
+                    Err(e) => strata_err = Some(e),
+                }
+            }
+            for sp in script_files {
+                match self.import_script_file(&sp) {
+                    Ok((dst, msg)) => {
+                        imported_scripts.push((dst, msg));
                         self.refresh();
                     }
                     Err(e) => strata_err = Some(e),
@@ -564,15 +585,19 @@ impl App {
                 self.strata_meta_path = None;
                 self.strata_params_num = None;
                 self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
+            } else if let Some((last, msg)) = imported_scripts.last().cloned() {
+                self.selected = Some(SelectedItem::Script(last));
+                self.tab = Tab::Detail;
+                self.set_msg(msg, false);
             }
             if !other_paths.is_empty() {
                 self.spawn_import_scan(ctx, other_paths, false);
-            } else if imported_strata.is_empty() {
+            } else if imported_strata.is_empty() && imported_scripts.is_empty() {
                 if let Some(e) = strata_err {
                     self.set_msg(e, true);
                 } else {
                     self.set_msg(
-                        i18n::t("仅支持拖入 .gguf / .strata 模型文件（或文件夹）及 Strata 配置文件 (.json)"),
+                        i18n::t("仅支持拖入 .gguf / .strata 模型文件（或文件夹）、Strata 配置 (.json) 及启动脚本 (.bat/.sh)"),
                         true,
                     );
                 }
@@ -597,7 +622,7 @@ impl App {
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                i18n::t("松开即可导入（支持 .gguf / .strata 模型与 Strata .json 配置）"),
+                i18n::t("松开即可导入（支持 .gguf / .strata 模型、Strata .json 配置与 .bat/.sh 脚本）"),
                 egui::FontId::proportional(20.0),
                 egui::Color32::WHITE,
             );

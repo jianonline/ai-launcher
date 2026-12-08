@@ -1156,4 +1156,10 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("永久删除已勾选的 .part / .download 临时文件，请确认没有其它窗口正在下载", "Permanently delete checked .part / .download temp files; make sure no other window is downloading"),
     ("确认清理选中 ({} · {})", "Clean selected ({} · {})"),
     ("确认清理选中 ({})", "Clean selected ({})"),
+    ("⚠ 检测到引擎异常退出：{}", "⚠ Engine exited unexpectedly: {}"),
+    ("仅支持拖入 .gguf / .strata 模型文件（或文件夹）、Strata 配置 (.json) 及启动脚本 (.bat/.sh)", "Only .gguf / .strata model files (or folders), Strata configs (.json), and launch scripts (.bat/.sh) are supported"),
+    ("启动后立刻退出（退出码 {}）：{}", "Exited immediately after launch (exit code {}): {}"),
+    ("打开引擎日志", "Open Engine Log"),
+    ("松开即可导入（支持 .gguf / .strata 模型、Strata .json 配置与 .bat/.sh 脚本）", "Drop to import (.gguf / .strata models, Strata .json configs, and .bat/.sh scripts)"),
+    ("提示：strata launch 会自动识别同目录下的分片与伴随权重（PLE / MTP / N-gram）；如需手动覆盖 --ple-gguf 或 --ngram，请导入 Strata 运行配置 (.json)。", "Tip: strata launch automatically discovers sibling shards and companion weights (PLE / MTP / N-gram); to override --ple-gguf or --ngram manually, import a Strata run config (.json)."),
 ];
