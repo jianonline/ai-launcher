@@ -5,6 +5,40 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.37] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复拖入 Strata `.json` 配置后启动或底栏误显示/串台为 `llamacpp` 的多项根因 (`src/ui/panels/script_detail.rs`, `src/ui/panels/sidebar_actions.rs`, `src/ui/panels/mod.rs`, `src/script/process.rs`)**：
+  - 详情页与侧边栏右键「▶ 启动」在后台停掉同组旧脚本时，改为把被停掉的同组脚本 key 回传主线程（不再传空 `Vec::new()`），彻底清理 `self.launching` 中残留的旧 `llama` 加载态。
+  - 底部 `runbar` 不再按脚本目录字母顺序盲取第一条活跃脚本（`llama` 排在 `strata` 前导致底栏误显 `llamacpp`），改为优先展示最近启动（`last_launch`）与当前选中的活跃脚本。
+  - 加固 `match_model_in_procs()` 对非 Strata 模型库条目的判定，强制校验监听进程确为 `llama-server`，防止同端口运行的 Strata 进程被误认成 `llamacpp` 模型库运行中。
+- **修复同端口切换引擎误报端口占用与重入顺序 (`src/script/launch.rs`)**：将 `start_script()` 的 `launch_pid_alive` / `launch_in_flight` 防重入检查前置到清场之前（避免连点误停同组健康服务）；在停掉同组脚本或模型库直启服务后增加最多 600ms 端口释放轮询，避免从 `llama` 切换到同端口 `Strata` 时误报端口被占用。
+- **增强 Strata 0.2.29 `server.py` 与 Python 入口探测 (`src/script/tune.rs`)**：`resolve_strata_server_entry()` 补齐 `control/serve/server.py`、`terminal/serve/server.py`、`components/control/<ver>`（按版本号降序）及 `.venv` / `venv` Python 路径回退查找。
+- **修复 Strata 0.2.29 GSQ-RCO 脚本「转入模型库」误存 `--pack` 目录 (`src/script/tune.rs`, `src/ui/panels/actions.rs`)**：新增 `strata_primary_model_file_from_config()`，优先提取 `own_gguf_files.shard1` / `--model` / `--native` 真实模型文件而非 `--pack` 目录。
+
+#### 改进 (Improved)
+- **脚本与模型详情页操作栏窄窗自适应换行 (`src/ui/panels/script_detail.rs`, `src/ui/panels/model_detail.rs`)**：将操作按钮行、端口行、脚本路径行、`Strata 配置文件` 路径与按钮行及分类胶囊行统一改为 `horizontal_wrapped`，窄窗口下长路径与按钮不再裁切。
+- **新增回归单元测试 (`src/script/tests.rs`)**：新增 `test_v1337_llama_proc_kind_strata_entry_and_primary_model`。
+
+### English
+
+#### Fixed
+- **Fixed multiple root causes behind dropped Strata `.json` launches showing/conflicting with `llamacpp` (`src/ui/panels/script_detail.rs`, `src/ui/panels/sidebar_actions.rs`, `src/ui/panels/mod.rs`, `src/script/process.rs`)**:
+  - Propagated stopped same-group script keys back to the UI thread from Detail and Sidebar Start actions (instead of `Vec::new()`) so stale `llama` entries are removed from `self.launching`.
+  - Updated the bottom `runbar` to prioritize `last_launch` and the currently selected active script rather than picking the first active script alphabetically (`llama` before `strata`).
+  - Required `proc_matches_kind(..., ScriptKind::Llama)` in `match_model_in_procs()` so a Strata process listening on the same port can never falsely mark a `llama` Model Library entry as running.
+- **Fixed same-port engine-switch races & re-entry order in `start_script()` (`src/script/launch.rs`)**: Moved `launch_pid_alive` / `launch_in_flight` guards ahead of stopping peer scripts, and added bounded port-release polling (up to 600ms) after stopping same-group services before checking port conflicts.
+- **Enhanced Strata 0.2.29 `server.py` & Python resolution (`src/script/tune.rs`)**: Extended `resolve_strata_server_entry()` to check `control/serve/server.py`, `terminal/serve/server.py`, numerically sorted `components/control/<ver>`, and `.venv` / `venv` Python executables.
+- **Fixed "Import to Library" saving `--pack` directory for Strata 0.2.29 GSQ-RCO configs (`src/script/tune.rs`, `src/ui/panels/actions.rs`)**: Added `strata_primary_model_file_from_config()` preferring real model files (`own_gguf_files.shard1`, `--model`, `--native`) over `--pack` directories.
+
+#### Improved
+- **Responsive wrapping in Script & Model Detail (`src/ui/panels/script_detail.rs`, `src/ui/panels/model_detail.rs`)**: Switched action toolbars, port row, script/config path rows, and category pills to `horizontal_wrapped`.
+- **Added unit tests (`src/script/tests.rs`)**: Added `test_v1337_llama_proc_kind_strata_entry_and_primary_model`.
+
+---
+
 ## [v1.3.36] - 2026-12-08
 
 ### 简体中文

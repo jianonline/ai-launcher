@@ -101,6 +101,18 @@ impl App {
                     self.set_msg(crate::tf!("启动失败：{}", reason), true);
                 } else if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     let tkey = script::script_key(&s);
+                    let group = script::kind_group(s.kind);
+                    let stopped_keys: Vec<String> = self
+                        .scripts
+                        .iter()
+                        .filter(|o| {
+                            let ok = script::script_key(o);
+                            ok != tkey
+                                && (o.running || o.loading || self.launching.contains(&ok))
+                                && script::kind_group(o.kind) == group
+                        })
+                        .map(script::script_key)
+                        .collect();
                     let all_scripts = self.scripts.clone();
                     let paths2 = script::LaunchPaths {
                         llama: side_llama_dir.clone(),
@@ -123,7 +135,7 @@ impl App {
                         if let Ok(mut g) = slot.lock() {
                             *g = Some(BgActionResult::StartScript {
                                 tkey,
-                                stopped: Vec::new(),
+                                stopped: stopped_keys,
                                 msg,
                                 failed,
                             });

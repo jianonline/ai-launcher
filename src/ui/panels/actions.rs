@@ -322,10 +322,12 @@ impl App {
             .and_then(|d| script::strata_run_config_path(&content, d));
         let model_path = script::extract_model_path_in(&content, s.path.parent()).or_else(|| {
             cfg_path.as_deref().and_then(|cp| {
-                script::load_strata_config_companions(cp)
-                    .into_iter()
-                    .find(|(lbl, _, _)| lbl == "模型" || lbl == "主模型")
-                    .map(|(_, p, _)| p)
+                script::strata_primary_model_file_from_config(cp).or_else(|| {
+                    script::load_strata_config_companions(cp)
+                        .into_iter()
+                        .find(|(lbl, _, _)| lbl == "模型" || lbl == "主模型")
+                        .map(|(_, p, _)| p)
+                })
             })
         });
         let Some(mpath) = model_path.filter(|p| !p.trim().is_empty()) else {

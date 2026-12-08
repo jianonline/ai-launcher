@@ -304,21 +304,45 @@ impl App {
                     .frame(egui::Frame::none())
                     .show_inside(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if let Some(s) = self.scripts.iter().find(|s| s.running || s.loading) {
-                                let kind = match s.kind {
-                                    script::ScriptKind::Llama => "llamacpp",
-                                    script::ScriptKind::Strata => "strata",
-                                    script::ScriptKind::Sd => "sd",
-                                    script::ScriptKind::Diffusers => "diffusers",
+                            let active_script_info: Option<(&'static str, String)> = {
+                                let sel_path = match &self.selected {
+                                    Some(SelectedItem::Script(p)) => Some(p.as_path()),
+                                    _ => None,
                                 };
-                                let label = egui::RichText::new(format!("{} | {}", kind, s.name))
+                                self.last_launch
+                                    .as_ref()
+                                    .and_then(|(k, _)| {
+                                        self.scripts
+                                            .iter()
+                                            .find(|s| (s.running || s.loading) && script::script_key(s) == *k)
+                                    })
+                                    .or_else(|| {
+                                        sel_path.and_then(|p| {
+                                            self.scripts
+                                                .iter()
+                                                .find(|s| s.path == p && (s.running || s.loading))
+                                        })
+                                    })
+                                    .or_else(|| self.scripts.iter().find(|s| s.running || s.loading))
+                                    .map(|s| {
+                                        let kind = match s.kind {
+                                            script::ScriptKind::Llama => "llamacpp",
+                                            script::ScriptKind::Strata => "strata",
+                                            script::ScriptKind::Sd => "sd",
+                                            script::ScriptKind::Diffusers => "diffusers",
+                                        };
+                                        (kind, s.name.clone())
+                                    })
+                            };
+                            if let Some((kind, sname)) = active_script_info {
+                                let label = egui::RichText::new(format!("{} | {}", kind, sname))
                                     .size(15.0)
                                     .color(th.text);
                                 let resp = ui
                                     .add(egui::Label::new(label).sense(egui::Sense::click()))
                                     .on_hover_text(i18n::t("点击复制模型名"));
                                 if resp.clicked() {
-                                    ui.ctx().copy_text(s.name.clone());
+                                    ui.ctx().copy_text(sname);
                                     self.set_msg(i18n::t("已复制模型名"), false);
                                 }
                             } else if let Some(m) = running_models_now.first() {

@@ -224,6 +224,18 @@ pub fn start_script(
     let _ = take_script_log_note();
     let group = kind_group(s.kind);
     let skey = script_key(s);
+    // 防重入：同一脚本还在「启动中/运行中」时先拦截，避免连点把同组其它脚本误停掉再返回
+    if launch_pid_alive(&skey) {
+        return Ok(crate::tf!(
+            "{} 号已经在启动或运行中，要重来请先点「停止」",
+            s.num
+        ));
+    }
+    if launch_in_flight(&skey) {
+        trace("[exit] in_flight -> Ok(正在启动中)");
+        return Ok(crate::tf!("{} 号正在启动中，请稍候…", s.num));
+    }
+
     let mut stopped = Vec::new();
     for other in all {
         if script_key(other) != skey
@@ -239,17 +251,6 @@ pub fn start_script(
         kill_owned_model_pids();
     }
 
-    // 同一脚本还在「启动中/运行中」就别再起第二份：ComfyUI 冷启动要 20~30 秒，
-    // 用户等不及再点一次会拉起第二个 python，它和第一个抢 ComfyUI 自己的
-    // user/comfyui.log，两秒后报「启动后立刻退出（退出码 1）」，界面反而变回「已停止」。
-    let skey = script_key(s);
-    if launch_pid_alive(&skey) {
-        return Ok(crate::tf!(
-            "{} 号已经在启动或运行中，要重来请先点「停止」",
-            s.num
-        ));
-    }
-
     // 端口冲突提醒：同组已经停了，端口还占着就是别的程序在用。
     // 注意要检查「实际要启动的端口」——局域网共享时是共享端口，不是脚本里的原端口。
     let want_port = port_override
@@ -262,6 +263,15 @@ pub fn start_script(
         want_port,
         port_override
     ));
+    // 刚停掉同组脚本或模型库直启服务时，短暂轮询等待系统释放 socket，避免切换引擎误报端口占用
+    if !stopped.is_empty() || group == 0 {
+        for _ in 0..6 {
+            if !port_listening_fresh(want_port) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     if port_listening_fresh(want_port) {
         trace(&format!("[exit] 端口 {} 已被占用 -> Err", want_port));
         return Err(format!(
@@ -271,14 +281,6 @@ pub fn start_script(
         ));
     }
 
-    // 连点保护：从 cmd 拉起到 python 监听有 1~3 秒（ComfyUI 冷启动更久），
-    // 这期间端口还没 listen、进程指纹也对不上，界面会显示成未启动；
-    // 用户再点一次就会起第二个实例抢同一个端口，第二个必崩 → 「提示已启动却没起来」。
-    let skey = script_key(s);
-    if launch_in_flight(&skey) {
-        trace("[exit] in_flight -> Ok(正在启动中)");
-        return Ok(crate::tf!("{} 号正在启动中，请稍候…", s.num));
-    }
     mark_launch(&skey);
     // 任意早退/失败分支（含 350ms 早退、生成副本失败、spawn 失败）离开时自动清掉 mark，
     // 避免失败后 4 秒挡重试、90 秒假「加载中」。

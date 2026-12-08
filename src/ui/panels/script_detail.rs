@@ -144,7 +144,7 @@ impl App {
         };
         *switch_paths = Some(paths.clone());
         let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if s.running || s.loading {
                 if ui
                     .add_enabled(!action_busy, egui::Button::new(i18n::t("停止")).min_size(egui::vec2(110.0, 40.0)))
@@ -190,6 +190,18 @@ impl App {
                 {
                     let s2 = s.clone();
                     let tkey = script::script_key(&s);
+                    let group = script::kind_group(s.kind);
+                    let stopped_keys: Vec<String> = self
+                        .scripts
+                        .iter()
+                        .filter(|o| {
+                            let ok = script::script_key(o);
+                            ok != tkey
+                                && (o.running || o.loading || self.launching.contains(&ok))
+                                && script::kind_group(o.kind) == group
+                        })
+                        .map(script::script_key)
+                        .collect();
                     let all_scripts = self.scripts.clone();
                     let paths2 = paths.clone();
                     let lan_port = self.lan_port_for(s.kind);
@@ -210,7 +222,7 @@ impl App {
                         if let Ok(mut g) = slot.lock() {
                             *g = Some(BgActionResult::StartScript {
                                 tkey,
-                                stopped: Vec::new(),
+                                stopped: stopped_keys,
                                 msg,
                                 failed,
                             });
@@ -320,7 +332,7 @@ impl App {
                         self.edit_script_port_key = Some(port_key);
                         self.edit_script_port = script::configured_port(&s);
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("端口")).weak());
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.edit_script_port)
@@ -393,7 +405,7 @@ impl App {
                     }
 
                     for (k, v) in s.details() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new(k).weak());
                             ui.monospace(v);
                         });
@@ -413,11 +425,11 @@ impl App {
                         if let Some(cfg_path) = self.detail_strata_cfg_path.clone() {
                             let exists = self.detail_strata_cfg_exists;
                             let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new(i18n::t("Strata 配置文件")).weak());
                                 ui.monospace(cfg_path.display().to_string());
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if exists {
                                     if ui.small_button(i18n::t("打开所在位置")).clicked() {
                                         match script::reveal_file(&cfg_path) {
@@ -493,7 +505,7 @@ impl App {
                     // 分类：点一下即写 @kind 并把脚本挪进对应子目录（运行/加载中锁定）
                     ui.separator();
                     let kind_locked = s.running || s.loading;
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("分类")).weak());
                         for k in [
                             script::ScriptKind::Llama,

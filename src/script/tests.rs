@@ -2964,3 +2964,62 @@ fn test_scene_presets_and_param_sync_roundtrip() {
     assert_eq!(model.params.reasoning, "on");
     assert!(model.params.jinja);
 }
+
+#[test]
+fn test_v1337_llama_proc_kind_strata_entry_and_primary_model() {
+    // 1. match_model_in_procs：llama 模型遇到同端口运行的 Strata 进程时不得误判为 llamacpp 运行中
+    let llama_m = crate::model_store::LlamaModel {
+        name: "Qwen4-GSQ".to_string(),
+        path: r"E:\Moden\models\Qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf".to_string(),
+        engine: "llama".to_string(),
+        ..Default::default()
+    };
+    let strata_proc = "500|python.exe|python.exe serve/server.py --engine strata --config strata-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf.json --port 8080\n";
+    assert!(
+        !super::process::match_model_in_procs(&llama_m, 500, strata_proc, false),
+        "非 llama-server 进程即使命令行包含同名 gguf 也不得把 llama 模型标为运行中"
+    );
+
+    // 2. strata_primary_model_file_from_config：优先选取 own_gguf_files.shard1 而非 --pack 目录
+    let Some(td) = unit_tests::test_tmp_dir("v1337_strata_primary") else {
+        return;
+    };
+    let pack_dir = td.join("packs").join("qwen4");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    let shard1 = td.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+    std::fs::write(&shard1, b"GGUF").unwrap();
+    let cfg = td.join("strata-gsq.json");
+    let raw = serde_json::json!({
+        "args": ["--pack", pack_dir.display().to_string(), "--kv", "int8"],
+        "own_gguf_files": {
+            "shard1": shard1.display().to_string()
+        }
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let primary = strata_primary_model_file_from_config(&cfg).expect("应提取到真实模型文件");
+    assert_eq!(primary, shard1.display().to_string());
+
+    // 3. resolve_strata_server_entry：支持从 control/serve/server.py 与 .venv 查找入口
+    let strata_root = td.join("Strata");
+    let ctrl_serve = strata_root.join("control").join("serve");
+    std::fs::create_dir_all(&ctrl_serve).unwrap();
+    let server_py = ctrl_serve.join("server.py");
+    std::fs::write(&server_py, b"# server").unwrap();
+    let venv_py = if cfg!(windows) {
+        strata_root.join(".venv").join("Scripts").join("python.exe")
+    } else {
+        strata_root.join(".venv").join("bin").join("python3")
+    };
+    std::fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
+    std::fs::write(&venv_py, b"py").unwrap();
+
+    let (wd, py, srv) = super::tune::resolve_strata_server_entry(
+        &strata_root.display().to_string(),
+        "",
+    );
+    assert_eq!(wd, strata_root.join("control").display().to_string());
+    assert_eq!(srv, server_py.display().to_string());
+    assert_eq!(py, venv_py.display().to_string());
+
+    let _ = std::fs::remove_dir_all(td);
+}

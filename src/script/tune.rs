@@ -1972,6 +1972,44 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
     out
 }
 
+/// 从 Strata 运行配置中提取最适合「转入模型库」的主模型文件路径（优先真实 `.gguf`/`.strata` 文件，避免误取 `--pack` 目录）。
+pub fn strata_primary_model_file_from_config(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).ok()?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return None;
+    }
+    let args = json_arg_list(v.get("args"));
+    let user = json_arg_list(v.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let own_shard1 = v
+        .get("own_gguf_files")
+        .and_then(|o| o.get("shard1"))
+        .and_then(|s| s.as_str())
+        .map(str::to_string);
+    let candidates = [
+        own_shard1,
+        flag_value(&eff, "--model"),
+        flag_value(&eff, "--native"),
+        flag_value(&eff, "--pack"),
+    ];
+    let looks_model_file = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.ends_with(".gguf") || low.ends_with(".strata") || Path::new(s).is_file()
+    };
+    for cand in candidates.iter().flatten() {
+        let t = cand.trim();
+        if !t.is_empty() && looks_model_file(t) {
+            return Some(t.to_string());
+        }
+    }
+    candidates
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+}
+
 /// 将 Strata 运行配置中的资源、Qwen4 加载项与投机高级字段写回 JSON（CLI 项写入 user_args 覆盖层）。
 pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> std::io::Result<()> {
     let raw = std::fs::read_to_string(path)?;
@@ -2460,7 +2498,7 @@ pub fn is_strata_json_config(path: &Path) -> bool {
 }
 
 /// 根据 Strata 运行配置的 `cwd` 与设置页路径，解析出 `(work_dir, python, server_py)`。
-fn resolve_strata_server_entry(cwd: &str, strata_hint: &str) -> (String, String, String) {
+pub(super) fn resolve_strata_server_entry(cwd: &str, strata_hint: &str) -> (String, String, String) {
     let cwd_trim = cwd.trim();
     let hint_trim = strata_hint.trim();
     let mut work_dir = if !cwd_trim.is_empty() {
@@ -2479,30 +2517,79 @@ fn resolve_strata_server_entry(cwd: &str, strata_hint: &str) -> (String, String,
     } else {
         format!("serve{}server.py", sep)
     };
-    // 若 cwd 下找不到 serve/server.py，再尝试在 strata_hint 目录及其 components/control 下找
-    if !Path::new(&server_py).is_file() && !hint_trim.is_empty() {
-        let direct = Path::new(hint_trim).join("serve").join("server.py");
-        if direct.is_file() {
-            work_dir = hint_trim.to_string();
-            server_py = direct.display().to_string();
-        } else {
-            let ctrl = Path::new(hint_trim).join("components").join("control");
-            if let Ok(rd) = std::fs::read_dir(&ctrl) {
-                let mut vers: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-                vers.sort();
-                for ver_dir in vers.into_iter().rev() {
-                    let cand = ver_dir.join("serve").join("server.py");
-                    if cand.is_file() {
-                        work_dir = ver_dir.display().to_string();
-                        server_py = cand.display().to_string();
-                        break;
+    // 若 cwd 下找不到 serve/server.py，依次探测 cwd/control、cwd/terminal、strata_hint 及其 components/control
+    if !Path::new(&server_py).is_file() {
+        let mut dir_cands: Vec<PathBuf> = Vec::new();
+        if !cwd_trim.is_empty() {
+            let cwd_p = Path::new(cwd_trim);
+            dir_cands.push(cwd_p.join("control"));
+            dir_cands.push(cwd_p.join("terminal"));
+        }
+        if !hint_trim.is_empty() {
+            let hp = Path::new(hint_trim);
+            dir_cands.push(hp.to_path_buf());
+            dir_cands.push(hp.join("control"));
+            dir_cands.push(hp.join("terminal"));
+        }
+        let mut found = false;
+        for base in dir_cands {
+            let cand = base.join("serve").join("server.py");
+            if cand.is_file() {
+                work_dir = base.display().to_string();
+                server_py = cand.display().to_string();
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            let mut ctrl_roots: Vec<PathBuf> = Vec::new();
+            if !hint_trim.is_empty() {
+                ctrl_roots.push(Path::new(hint_trim).join("components").join("control"));
+            }
+            if let Some(comp_dir) = crate::system::strata_components_dir_with_hint(
+                if hint_trim.is_empty() { None } else { Some(hint_trim) },
+            ) {
+                let c = comp_dir.join("control");
+                if !ctrl_roots.contains(&c) {
+                    ctrl_roots.push(c);
+                }
+            }
+            for ctrl in ctrl_roots {
+                if let Ok(rd) = std::fs::read_dir(ctrl) {
+                    let mut vers: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+                    vers.sort_by(|a, b| {
+                        let key = |p: &Path| -> Vec<u32> {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("")
+                                .split('.')
+                                .map(|s| s.parse::<u32>().unwrap_or(0))
+                                .collect()
+                        };
+                        key(b).cmp(&key(a))
+                    });
+                    for ver_dir in vers {
+                        let cand = ver_dir.join("serve").join("server.py");
+                        if cand.is_file() {
+                            work_dir = ver_dir.display().to_string();
+                            server_py = cand.display().to_string();
+                            found = true;
+                            break;
+                        }
                     }
+                }
+                if found {
+                    break;
                 }
             }
         }
     }
-    // 查找 Strata 自带嵌入式 Python，找不到则回退系统 python/python3
-    let py_rel = if cfg!(windows) { "python\\python.exe" } else { "python/bin/python3" };
+    // 查找 Strata 自带嵌入式 Python / .venv，找不到则回退系统 python/python3
+    let py_rels: &[&str] = if cfg!(windows) {
+        &["python\\python.exe", ".venv\\Scripts\\python.exe", "venv\\Scripts\\python.exe"]
+    } else {
+        &["python/bin/python3", "python/bin/python", ".venv/bin/python3", ".venv/bin/python", "venv/bin/python3"]
+    };
     let mut python = if cfg!(windows) { "python".to_string() } else { "python3".to_string() };
     let mut probe_bases: Vec<PathBuf> = Vec::new();
     if !work_dir.is_empty() {
@@ -2519,13 +2606,17 @@ fn resolve_strata_server_entry(cwd: &str, strata_hint: &str) -> (String, String,
         }
     }
     if !hint_trim.is_empty() {
-        probe_bases.push(PathBuf::from(hint_trim));
+        let hp = PathBuf::from(hint_trim);
+        probe_bases.push(hp.clone());
+        probe_bases.push(hp.join("control"));
     }
-    for base in probe_bases {
-        let cand = base.join(py_rel);
-        if cand.is_file() {
-            python = cand.display().to_string();
-            break;
+    'find_py: for base in probe_bases {
+        for rel in py_rels {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                python = cand.display().to_string();
+                break 'find_py;
+            }
         }
     }
     (work_dir, python, server_py)

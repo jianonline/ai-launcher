@@ -388,7 +388,7 @@ impl App {
         let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
         let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
         let can_start = model_file_exists && (is_strata || !llama_dir.is_empty());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if can_start
                 && !mactive
                 && ui

@@ -1362,6 +1362,10 @@ pub(super) fn match_model_in_procs(
         return false;
     }
     if let Some(line) = pid_line {
+        let (pname, cmd) = split_proc_line(line);
+        if !proc_matches_kind(pname, cmd, ScriptKind::Llama) {
+            return false;
+        }
         return line
             .to_ascii_lowercase()
             .contains(&name.to_ascii_lowercase());
