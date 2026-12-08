@@ -2469,7 +2469,7 @@ fn test_read_gguf_meta_moe_and_chat_template() {
     buf.extend_from_slice(b"GGUF");
     buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
     buf.extend_from_slice(&0u64.to_le_bytes()); // n_tensors = 0
-    buf.extend_from_slice(&5u64.to_le_bytes()); // n_kv = 5
+    buf.extend_from_slice(&6u64.to_le_bytes()); // n_kv = 6
 
     // 1. general.architecture = "qwen4moe"
     push_str(&mut buf, "general.architecture");
@@ -2481,17 +2481,22 @@ fn test_read_gguf_meta_moe_and_chat_template() {
     buf.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
     buf.extend_from_slice(&48u32.to_le_bytes());
 
-    // 3. qwen4moe.expert_count = 128
+    // 3. qwen4moe.attention.head_count = 32
+    push_str(&mut buf, "qwen4moe.attention.head_count");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&32u32.to_le_bytes());
+
+    // 4. qwen4moe.expert_count = 128
     push_str(&mut buf, "qwen4moe.expert_count");
     buf.extend_from_slice(&4u32.to_le_bytes());
     buf.extend_from_slice(&128u32.to_le_bytes());
 
-    // 4. qwen4moe.expert_used_count = 8
+    // 5. qwen4moe.expert_used_count = 8
     push_str(&mut buf, "qwen4moe.expert_used_count");
     buf.extend_from_slice(&4u32.to_le_bytes());
     buf.extend_from_slice(&8u32.to_le_bytes());
 
-    // 5. tokenizer.chat_template
+    // 6. tokenizer.chat_template
     push_str(&mut buf, "tokenizer.chat_template");
     buf.extend_from_slice(&8u32.to_le_bytes());
     push_str(&mut buf, "{% for m in messages %}{% endfor %}");
@@ -2500,6 +2505,7 @@ fn test_read_gguf_meta_moe_and_chat_template() {
     let meta = read_gguf_meta(&p.display().to_string()).expect("应解析出 GGUF MoE 元数据");
     assert_eq!(meta.arch, "qwen4moe");
     assert_eq!(meta.block_count, 48);
+    assert_eq!(meta.head_count, 32);
     assert_eq!(meta.expert_count, 128);
     assert_eq!(meta.expert_used_count, 8);
     assert!(meta.has_chat_template);

@@ -1422,15 +1422,15 @@ impl App {
                 }
             }
             if do_hub_start_dl {
-                let vis_opt = if self.hub_selected_vision.trim().is_empty() {
+                let vis_selected = if self.hub_selected_vision.trim().is_empty() {
                     None
                 } else {
-                    Some(self.hub_selected_vision.as_str())
+                    Some(self.hub_selected_vision.clone())
                 };
                 let queue = crate::model_hub::expand_download_queue(
                     &self.hub_repo_files,
                     &self.hub_selected_model,
-                    vis_opt,
+                    vis_selected.as_deref(),
                 );
                 let raw_dir = self.hub_download_dir.trim().to_string();
                 let eff_dir = if !raw_dir.is_empty() {
@@ -1464,7 +1464,6 @@ impl App {
                     let cancel = self.hub_dl_cancel.clone();
                     let prog = self.hub_dl_progress.clone();
                     let results = self.bg_ui_results.clone();
-                    let vis_selected = vis_opt.map(str::to_string);
                     let ctx2 = ui.ctx().clone();
                     self.set_msg(i18n::t("已开始后台断点续传下载…"), false);
                     std::thread::spawn(move || {

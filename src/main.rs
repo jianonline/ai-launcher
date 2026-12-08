@@ -569,6 +569,14 @@ impl App {
         let proxy_synced = cfg0.proxy.clone();
         let lan_port_chat_buf = cfg0.lan_port_chat.clone();
         let lan_port_draw_buf = cfg0.lan_port_draw.clone();
+        let hub_download_dir = if !cfg0.hub_download_dir.trim().is_empty() {
+            cfg0.hub_download_dir.clone()
+        } else {
+            script::scripts_dir()
+                .parent()
+                .map(|p| p.join("models").display().to_string())
+                .unwrap_or_default()
+        };
         let launch_log = script::load_ops_log(cfg0.log_retention_days);
         Self {
             scripts_view: scripts.iter().map(script::ScriptView::of).collect(),
@@ -722,14 +730,7 @@ impl App {
             hub_repo_files: Vec::new(),
             hub_selected_model: String::new(),
             hub_selected_vision: String::new(),
-            hub_download_dir: if !cfg0.hub_download_dir.trim().is_empty() {
-                cfg0.hub_download_dir.clone()
-            } else {
-                script::scripts_dir()
-                    .parent()
-                    .map(|p| p.join("models").display().to_string())
-                    .unwrap_or_default()
-            },
+            hub_download_dir,
             hub_dl_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hub_dl_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hub_dl_progress: std::sync::Arc::new(std::sync::Mutex::new(
