@@ -2008,7 +2008,9 @@ impl App {
             let mut do_batch_clear_tags = false;
             let mut batch_engine: Option<&'static str> = None;
             let mut do_batch_repack_ports = false;
+            let mut batch_apply_preset: Option<model_store::TunePreset> = None;
             let mut do_batch_remove = false;
+            let presets_snap: Vec<model_store::TunePreset> = self.model_store.presets.clone();
             ui.group(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -2069,6 +2071,17 @@ impl App {
                         .clicked()
                     {
                         do_batch_repack_ports = true;
+                    }
+                    if sel_n > 0 && !presets_snap.is_empty() {
+                        ui.menu_button(i18n::t("批量套用预设"), |ui| {
+                            for pr in &presets_snap {
+                                let eng_lbl = if pr.engine == "strata" { "Strata" } else { "llama" };
+                                if ui.button(format!("{} [{}]", pr.name, eng_lbl)).clicked() {
+                                    batch_apply_preset = Some(pr.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                     }
                     let confirming_rem = self.confirm_batch_remove.is_some();
                     let rem_btn = if confirming_rem {
@@ -2193,6 +2206,48 @@ impl App {
                 if updated > 0 && self.save_models() {
                     self.edit_key = None;
                     self.set_msg(crate::tf!("已为 {} 个模型重排端口", updated), false);
+                }
+            }
+            if let Some(preset) = batch_apply_preset {
+                let mut applied = 0usize;
+                let mut skipped = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if !self.library_selected.contains(&m.name) {
+                        continue;
+                    }
+                    let eng = script::resolve_engine(m);
+                    if eng != preset.engine {
+                        skipped += 1;
+                        continue;
+                    }
+                    let mut np = preset.params.clone();
+                    if np.shard.trim().is_empty() {
+                        np.shard = m.params.shard.clone();
+                    }
+                    if np.ple_gguf.trim().is_empty() {
+                        np.ple_gguf = m.params.ple_gguf.clone();
+                    }
+                    if np.ngram.trim().is_empty() {
+                        np.ngram = m.params.ngram.clone();
+                    }
+                    m.params = np;
+                    applied += 1;
+                }
+                if applied > 0 && self.save_models() {
+                    self.edit_key = None;
+                    let msg = if skipped > 0 {
+                        crate::tf!(
+                            "已为 {} 个模型套用预设「{}」（跳过 {} 个不同引擎模型）",
+                            applied,
+                            preset.name,
+                            skipped
+                        )
+                    } else {
+                        crate::tf!("已为 {} 个模型套用预设「{}」", applied, preset.name)
+                    };
+                    self.set_msg(msg, false);
+                } else if applied == 0 {
+                    self.set_msg(i18n::t("所选模型与该预设的引擎不匹配"), true);
                 }
             }
             if do_batch_remove {

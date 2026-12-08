@@ -2993,15 +2993,33 @@ impl eframe::App for App {
                     if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
                         if !st.missing.is_empty() {
                             ui.add_space(4.0);
-                            ui.colored_label(
-                                theme::ERR,
-                                crate::tf!(
-                                    "⚠ 分片模型不完整（{}/{}），缺少分片：{}",
-                                    st.present,
-                                    st.total,
-                                    format_missing_shards(&st.missing)
-                                ),
-                            );
+                            if st.missing.len() == 1 && model_has_external_shard(&m) {
+                                ui.horizontal_wrapped(|ui| {
+                                    theme::chip(
+                                        ui,
+                                        i18n::t("--shard 已挂载 ✓"),
+                                        egui::Color32::from_rgb(70, 200, 120),
+                                    )
+                                    .on_hover_text(&m.params.shard);
+                                    ui.label(
+                                        egui::RichText::new(i18n::t(
+                                            "已用 --shard 替代缺失分片，无需手动硬链接 00002",
+                                        ))
+                                        .weak()
+                                        .size(11.5),
+                                    );
+                                });
+                            } else {
+                                ui.colored_label(
+                                    theme::ERR,
+                                    crate::tf!(
+                                        "⚠ 分片模型不完整（{}/{}），缺少分片：{}",
+                                        st.present,
+                                        st.total,
+                                        format_missing_shards(&st.missing)
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -3523,9 +3541,9 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new(i18n::t("端口")).weak());
                             ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0));
                         });
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new(i18n::t("模型路径")).weak());
-                            let path_w = ui.available_width().clamp(180.0, 520.0);
+                            let path_w = (ui.available_width() - 160.0).clamp(160.0, 440.0);
                             ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(path_w));
                             let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                             if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
@@ -3534,6 +3552,16 @@ impl eframe::App for App {
                                     model_key,
                                     path: pick_gguf_file(),
                                 });
+                            }
+                            let p_trim = self.edit_path.trim().to_string();
+                            if ui
+                                .add_enabled(!p_trim.is_empty(), egui::Button::new(i18n::t("打开所在位置")))
+                                .clicked()
+                            {
+                                match script::reveal_file(std::path::Path::new(&p_trim)) {
+                                    Ok(msg) => self.set_msg(msg, false),
+                                    Err(e) => self.set_msg(e, true),
+                                }
                             }
                         });
                         ui.horizontal(|ui| {
@@ -3845,7 +3873,11 @@ impl eframe::App for App {
                                 });
                             }
                         });
-                        if let Some((pname, pparams)) = copy_from_peer {
+                        if let Some((pname, mut pparams)) = copy_from_peer {
+                            // 保留当前模型自身的伴随文件路径，避免跨模型串用 --shard / --ple-gguf / --ngram
+                            pparams.shard = self.m_edit.shard.clone();
+                            pparams.ple_gguf = self.m_edit.ple_gguf.clone();
+                            pparams.ngram = self.m_edit.ngram.clone();
                             self.m_edit = pparams;
                             self.set_msg(
                                 crate::tf!("已从 {} 复制参数到编辑区（点「保存修改」生效）", pname),

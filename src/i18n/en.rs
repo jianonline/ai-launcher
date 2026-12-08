@@ -1076,4 +1076,8 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("扫描模型同目录及 ngram/ 子目录自动填入 --shard 与视觉文件", "Scan the model directory and ngram/ subdirectories to auto-fill --shard and vision files"),
     ("未发现可自动绑定的 ngram / 视觉文件", "No ngram or vision files found to auto-bind"),
     ("自动扫描", "Auto-Scan"),
+    ("批量套用预设", "Apply Preset"),
+    ("已为 {} 个模型套用预设「{}」", "Applied to {} model(s) using preset \"{}\""),
+    ("已为 {} 个模型套用预设「{}」（跳过 {} 个不同引擎模型）", "Applied to {} model(s) using preset \"{}\" (skipped {} with different engine)"),
+    ("所选模型与该预设的引擎不匹配", "Selected models do not match this preset's engine"),
 ];

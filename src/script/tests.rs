@@ -2781,7 +2781,7 @@ fn test_direct_args_shard_mtp_and_strata_companions() {
     };
     ms.params.ple_gguf = "E:/models/Qwen4-PLE-Q8_0.gguf".into();
     ms.params.ngram = "E:/models/ngram/Qwen4-ngram-Q8_0.gguf".into();
-    let sargs = launch::build_strata_direct_args(&ms, "8081");
+    let sargs = launch::build_strata_direct_args(&ms, "8081", false);
     assert!(sargs.windows(2).any(|w| w == ["--ple-gguf", "E:/models/Qwen4-PLE-Q8_0.gguf"]));
     assert!(sargs.windows(2).any(|w| w == ["--ngram", "E:/models/ngram/Qwen4-ngram-Q8_0.gguf"]));
 }

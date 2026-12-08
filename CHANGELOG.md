@@ -5,6 +5,44 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.26] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.3.25` GitHub Actions 编译错误 (`src/script/tests.rs`)**：
+  - `test_direct_args_shard_mtp_and_strata_companions` 中 `launch::build_strata_direct_args(&ms, "8081")` 补齐第 3 参数 `false`（`lan` 标志），修复三平台测试编译 `E0061` 报错。
+- **修复模型详情页顶部仍对已挂载 `--shard` 的 Qwen4 分片模型误报红色缺分片 (`src/ui/panels.rs`)**：
+  - 详情页顶部摘要在 `missing.len() == 1 && model_has_external_shard(&m)` 时改为显示绿色 **`--shard 已挂载 ✓`** 与说明文字，与模型库卡片和下方 `--shard` 区保持一致。
+- **修复「复制参数自…」跨模型串用伴随文件路径 (`src/ui/panels.rs`)**：
+  - 使用模型详情页「复制参数自…」从同引擎其它模型复制参数时，自动保留当前模型自身的 `shard`、`ple_gguf`、`ngram` 路径，防止把 Qwen4 的伴随分片路径误复制到其它模型导致加载失败。
+
+#### 新增与改进 (Added & Improved)
+- **模型库批量操作新增「批量套用预设」 (`src/ui/library.rs`)**：
+  - 在模型库「批量操作」工具栏新增 **「批量套用预设」** 菜单，可一键将已保存的自定义预设批量套用到全部已勾选的同引擎模型（自动跳过不同引擎模型并保留每个模型各自的 `--shard` / `--ple-gguf` / `--ngram` 伴随路径）。
+- **模型详情页路径行新增一键「打开所在位置」 (`src/ui/panels.rs`)**：
+  - 在模型详情页「模型路径」旁新增 **「打开所在位置」** 按钮，点击即可在系统文件管理器中高亮定位主模型文件，方便检查同目录 `ngram/` 或 `mmproj` 布局。
+- **四语言 i18n 100% 同步 (`src/i18n/{en,zh_tw,ja,ko}.rs`)**（1079 条零缺失、零重复、零占位符错配）。
+
+### English
+
+#### Fixed
+- **Fixed `v1.3.25` GitHub Actions compile error (`src/script/tests.rs`)**:
+  - Passed the missing 3rd `lan: bool` argument (`false`) to `launch::build_strata_direct_args(&ms, "8081", false)` in `test_direct_args_shard_mtp_and_strata_companions` (`E0061`).
+- **Fixed false red missing-shard banner at the top of Model Detail when `--shard` is mounted (`src/ui/panels.rs`)**:
+  - Displays a green **`--shard mounted ✓`** chip instead of the red incomplete-shard warning when `missing.len() == 1 && model_has_external_shard(&m)`.
+- **Fixed "Copy params from..." leaking companion file paths across models (`src/ui/panels.rs`)**:
+  - Preserved the current model's own `shard`, `ple_gguf`, and `ngram` paths when copying parameters from a peer model.
+
+#### Added & Improved
+- **Batch "Apply Preset" in Model Library (`src/ui/library.rs`)**:
+  - Added an **Apply Preset** menu to the Model Library batch toolbar to apply any saved custom preset across all checked same-engine models while preserving each model's own companion paths (`shard` / `ple_gguf` / `ngram`).
+- **One-click "Reveal in file manager" on Model Detail path row (`src/ui/panels.rs`)**:
+  - Added a **Reveal in file manager** button next to the Model Path input for quick inspection of sibling `ngram/` and `mmproj` files.
+- **100% 4-language i18n parity (`src/i18n/{en,zh_tw,ja,ko}.rs`)** (1079 keys).
+
+---
+
 ## [v1.3.25] - 2026-12-08
 
 ### 简体中文
