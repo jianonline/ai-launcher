@@ -1749,7 +1749,10 @@ impl App {
                     }
                 });
             if let Some(p) = reveal_shared {
-                reveal_in_file_manager(&p);
+                match script::reveal_file(&p) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
+                }
             }
         }
 

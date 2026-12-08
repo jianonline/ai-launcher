@@ -1113,4 +1113,8 @@ pub(super) static ZH_TW: &[(&str, &str)] = &[
     ("可选，*dflash2* 权重路径", "可選，*dflash2* 權重路徑"),
     ("点击切换仅看失效脚本", "點擊切換僅看失效腳本"),
     ("被 {} 个模型共享：{}", "被 {} 個模型共用：{}"),
+    ("Qwen4 多步预测草稿模式（auto 自动 / on 开启 / off 关闭）及步数 qwen4_mtp_spec（推荐 3）", "Qwen4 多步預測草稿模式（auto 自動 / on 開啟 / off 關閉）及步數 qwen4_mtp_spec（推薦 3）"),
+    ("Qwen4 MTP 草稿权重文件（*-MTP.strata）或运行时目录（如 mtp-rt-blk40）路径", "Qwen4 MTP 草稿權重檔案（*-MTP.strata）或執行時目錄（如 mtp-rt-blk40）路徑"),
+    ("可选，*-MTP.strata 或 mtp-rt-* 目录", "可選，*-MTP.strata 或 mtp-rt-* 目錄"),
+    ("选目录…", "選目錄…"),
 ];

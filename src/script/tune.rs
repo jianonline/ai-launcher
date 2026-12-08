@@ -1749,7 +1749,7 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
             *vis_val = serde_json::Value::Object(serde_json::Map::new());
         }
         if let Some(vis_obj) = vis_val.as_object_mut() {
-            vis_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
+            vis_obj.insert("mmproj".to_string(), serde_json::Value::String(mm.clone()));
             vis_obj.insert("gpu".to_string(), serde_json::Value::Bool(cfg.gpu));
             if let Ok(n) = cfg.max_tokens.trim().parse::<u64>() {
                 if n > 0 {
@@ -1760,6 +1760,12 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
                 if n > 0 {
                     vis_obj.insert("threads".to_string(), serde_json::Value::from(n));
                 }
+            }
+        }
+        // Strata 0.2.29 GSQ-RCO 等配置同时在 own_gguf_files.mmproj 记录视觉路径：同步更新以免 Strata 重复下载 mmproj-BF16.gguf
+        if !mm.is_empty() {
+            if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
+                own_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
             }
         }
         // 同步 --vision 标志：开启时确保 args/user_args 中存在，关闭时整组移除以免残留值 token
@@ -1806,7 +1812,7 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
 /// Strata 运行配置（strata-*.json）的原生资源、Qwen4 加载项与投机高级字段。
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct StrataConfigExtra {
-    pub vram_reserve_mib: String, // vram_reserve_mib（显存预留 MiB）
+    pub vram_reserve_mib: String, // vram_reserve_mib / --vram-reserve-mib（显存预留 MiB）
     pub resource_profile: String, // ui_resource_profile（"" / performance / balanced / memory）
     pub spec: String,             // --spec（投机步数，如 4 / 6）
     pub spec_min_p: String,       // --spec-min-p（MTP 投机最小概率阈值，如 0.5）
@@ -1814,10 +1820,11 @@ pub struct StrataConfigExtra {
     pub draft_conf: String,       // --draft-conf（DFlash2 草稿置信阈值，如 0.35）
     pub draft_cap: String,        // --draft-cap（DFlash2 窗口上限，默认 6）
     pub expert_cache: String,     // --expert-cache（auto / on / off / 数值）
-    pub prefill: String,          // --prefill（auto 等）
+    pub prefill: String,          // --prefill（auto / 4096 等）
     pub ple_gguf: String,         // --ple-gguf（Qwen4 PLE 权重路径）
-    pub qwen4_mtp: String,        // qwen4_mtp（Qwen4 官方新版 MTP .strata 路径）
+    pub qwen4_mtp: String,        // qwen4_mtp（Qwen4 官方新版 MTP .strata 文件或 mtp-rt-* 目录）
     pub qwen4_mtp_mode: String,   // qwen4_mtp_mode（"" / auto / on / off）
+    pub qwen4_mtp_spec: String,   // qwen4_mtp_spec（Qwen4 MTP 投机步数，如 3）
     pub ngram: String,            // --ngram / ngram / qwen4_ngram（Qwen4 N-gram 预测表路径）
     pub thinking: String,         // thinking / ui_thinking_written（"" / on / off）
     pub effort: String,           // effort（"" / low / medium / high）
@@ -1839,6 +1846,7 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
             .get("vram_reserve_mib")
             .and_then(|x| x.as_u64())
             .map(|n| n.to_string())
+            .or_else(|| flag_value(&eff, "--vram-reserve-mib"))
             .unwrap_or_default(),
         resource_profile: v
             .get("ui_resource_profile")
@@ -1863,6 +1871,11 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
             .and_then(|s| s.as_str())
             .unwrap_or("")
             .to_string(),
+        qwen4_mtp_spec: v
+            .get("qwen4_mtp_spec")
+            .and_then(|x| x.as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
         ngram: flag_value(&eff, "--ngram")
             .or_else(|| v.get("ngram").and_then(|s| s.as_str()).map(str::to_string))
             .or_else(|| v.get("qwen4_ngram").and_then(|s| s.as_str()).map(str::to_string))
@@ -1911,7 +1924,15 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
     };
     push(
         "模型",
-        flag_value(&eff, "--model").or_else(|| flag_value(&eff, "--pack")),
+        flag_value(&eff, "--model")
+            .or_else(|| flag_value(&eff, "--pack"))
+            .or_else(|| flag_value(&eff, "--native"))
+            .or_else(|| {
+                v.get("own_gguf_files")
+                    .and_then(|o| o.get("shard1"))
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            }),
     );
     push("PLE", flag_value(&eff, "--ple-gguf"));
     push(
@@ -1961,6 +1982,7 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
     let obj = v.as_object_mut().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
     })?;
+    let args_list = json_arg_list(obj.get("args"));
     let vr = extra.vram_reserve_mib.trim();
     if !vr.is_empty() {
         let n = vr
@@ -1996,6 +2018,15 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
             );
         }
     }
+    let mtp_spec_trim = extra.qwen4_mtp_spec.trim();
+    if mtp_spec_trim.is_empty() {
+        obj.remove("qwen4_mtp_spec");
+    } else {
+        let n = mtp_spec_trim
+            .parse::<u64>()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        obj.insert("qwen4_mtp_spec".to_string(), serde_json::Value::from(n));
+    }
     let ng_trim = extra.ngram.trim();
     for ng_key in ["ngram", "qwen4_ngram"] {
         if ng_trim.is_empty() {
@@ -2019,6 +2050,14 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
 
     let user = json_arg_list(obj.get("user_args"));
     let mut groups = arg_groups(&user);
+    // 若原配置使用 CLI `--vram-reserve-mib`（如 Strata 0.2.29 GSQ-RCO），同步写入 user_args 覆盖层
+    if !vr.is_empty()
+        && (flag_present(&args_list, "--vram-reserve-mib") || flag_present(&user, "--vram-reserve-mib"))
+    {
+        set_group(&mut groups, "--vram-reserve-mib", Some(vr.to_string()));
+    } else if vr.is_empty() {
+        set_group(&mut groups, "--vram-reserve-mib", None);
+    }
     for (flag, val) in [
         ("--spec", &extra.spec),
         ("--spec-min-p", &extra.spec_min_p),

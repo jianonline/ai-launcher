@@ -2792,6 +2792,7 @@ impl App {
             let mut save_extra = false;
             let mut reset_extra = false;
             let mut pick_extra_file: Option<u8> = None;
+            let mut pick_extra_mtp_dir = false;
             let mut pick_extra_tok_dir = false;
             let mut auto_scan_extra = false;
             let picking_extra = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
@@ -2928,7 +2929,7 @@ impl App {
                             param_label(
                                 ui,
                                 i18n::t("Qwen4 MTP 模式 (qwen4_mtp_mode)"),
-                                i18n::t("Qwen4 多步预测草稿模式（auto 自动 / on 开启 / off 关闭）"),
+                                i18n::t("Qwen4 多步预测草稿模式（auto 自动 / on 开启 / off 关闭）及步数 qwen4_mtp_spec（推荐 3）"),
                             );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
@@ -2941,22 +2942,32 @@ impl App {
                                         self.strata_extra_cfg.qwen4_mtp_mode = v.to_string();
                                     }
                                 }
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("qwen4_mtp_spec").weak().size(11.0));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.qwen4_mtp_spec)
+                                        .desired_width(48.0)
+                                        .hint_text("3"),
+                                );
                             });
                             ui.end_row();
 
                             param_label(
                                 ui,
                                 i18n::t("Qwen4 MTP 文件 (qwen4_mtp)"),
-                                i18n::t("Qwen4 MTP 草稿权重文件（*-MTP.strata）路径"),
+                                i18n::t("Qwen4 MTP 草稿权重文件（*-MTP.strata）或运行时目录（如 mtp-rt-blk40）路径"),
                             );
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.strata_extra_cfg.qwen4_mtp)
-                                        .desired_width((ui.available_width() - 170.0).clamp(140.0, 300.0))
-                                        .hint_text(i18n::t("可选，*-MTP.strata 路径")),
+                                        .desired_width((ui.available_width() - 230.0).clamp(130.0, 280.0))
+                                        .hint_text(i18n::t("可选，*-MTP.strata 或 mtp-rt-* 目录")),
                                 );
                                 if ui.add_enabled(!picking_extra, egui::Button::new(i18n::t("浏览…"))).clicked() {
                                     pick_extra_file = Some(0);
+                                }
+                                if ui.add_enabled(!picking_extra, egui::Button::new(i18n::t("选目录…"))).clicked() {
+                                    pick_extra_mtp_dir = true;
                                 }
                                 if !self.strata_extra_cfg.qwen4_mtp.trim().is_empty()
                                     && ui.button(i18n::t("清除")).clicked()
@@ -2965,7 +2976,7 @@ impl App {
                                 }
                                 let p = self.strata_extra_cfg.qwen4_mtp.trim();
                                 if !p.is_empty() {
-                                    if file_exists_cached(p) {
+                                    if path_exists_cached(p) {
                                         ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
                                     } else {
                                         ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
@@ -3105,12 +3116,10 @@ impl App {
                                 }
                                 let p = self.strata_extra_cfg.tokenizer.trim();
                                 if !p.is_empty() {
-                                    if let Some((_, _, ok)) = cfg_comps.iter().find(|(lbl, cp, _)| lbl == "Tokenizer" && cp == p) {
-                                        if *ok {
-                                            ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
-                                        } else {
-                                            ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
-                                        }
+                                    if path_exists_cached(p) {
+                                        ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                    } else {
+                                        ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
                                     }
                                 }
                             });
@@ -3139,6 +3148,14 @@ impl App {
                     cfg_path: cp,
                     field,
                     path: pick_mmproj_file(),
+                });
+            }
+            if pick_extra_mtp_dir {
+                let cp = cfg_path.clone();
+                self.spawn_picker(ui.ctx(), move || BgUiResult::PickedStrataExtraFile {
+                    cfg_path: cp,
+                    field: 0,
+                    path: pick_directory(),
                 });
             }
             if pick_extra_tok_dir {

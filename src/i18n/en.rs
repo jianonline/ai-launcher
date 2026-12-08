@@ -1113,4 +1113,8 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("可选，*dflash2* 权重路径", "Optional, *dflash2* weights path"),
     ("点击切换仅看失效脚本", "Click to toggle showing broken scripts only"),
     ("被 {} 个模型共享：{}", "Shared by {} models: {}"),
+    ("Qwen4 多步预测草稿模式（auto 自动 / on 开启 / off 关闭）及步数 qwen4_mtp_spec（推荐 3）", "Qwen4 multi-token prediction draft mode (auto / on / off) and step count qwen4_mtp_spec (recommended: 3)"),
+    ("Qwen4 MTP 草稿权重文件（*-MTP.strata）或运行时目录（如 mtp-rt-blk40）路径", "Path to Qwen4 MTP draft weight file (*-MTP.strata) or runtime directory (e.g. mtp-rt-blk40)"),
+    ("可选，*-MTP.strata 或 mtp-rt-* 目录", "Optional, *-MTP.strata or mtp-rt-* directory"),
+    ("选目录…", "Folder..."),
 ];

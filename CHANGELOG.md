@@ -5,6 +5,38 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.31] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.3.30` 全平台 GitHub Actions 编译失败 (`src/ui/library.rs`)**：将共享伴随文件面板误调用的未定义函数 `reveal_in_file_manager` 修正为 `script::reveal_file` 并反馈状态提示。
+- **修复 Strata 0.2.29 目录式 MTP (`mtp-rt-blk40/`) 被误报「⚠ 缺失」 (`src/ui/helpers.rs`, `src/ui/tune.rs`)**：新增兼容文件与目录的 `path_exists_cached()`，用于校验 `qwen4_mtp` 与 `tokenizer` 路径，真实存在的 `mtp-rt-blk40/` 目录不再误显红色告警。
+
+#### 新增与改进 (Added & Improved)
+- **深度适配 Strata 0.2.29 GSQ-RCO 实际配置格式 (`src/script/tune.rs`, `src/ui/tune.rs`)**：
+  - `save_strata_vision_to_config` 在保存 `vision.mmproj` 时同步更新 `own_gguf_files.mmproj`，防止用户已指定自定义视觉文件（如 `mmproj-Qwen4-35B-A3B-BF16.gguf`）后 Strata 仍重复下载 `mmproj-BF16.gguf`。
+  - `StrataConfigExtra` 与 Strata 运行配置高级参数区新增 **`qwen4_mtp_spec`**（MTP 投机步数，默认提示 `3`），`vram_reserve_mib` 兼容读写 CLI `--vram-reserve-mib` 并同步写入 `user_args`；`load_strata_config_companions` 补齐 `--native` 与 `own_gguf_files.shard1` 主模型识别。
+  - `qwen4_mtp` 行新增 **「选目录…」** 按钮，同时支持选择 `.strata` 文件或 `mtp-rt-*` 运行时目录。
+- **伴随扫描与目录过滤增强 (`src/script/mod.rs`)**：`find_model_companions` 自动识别 `mtp-rt-*` 运行时 MTP 目录（校验含 `experts.bin`/`dense.bin`/`draft_vocab.bin`）；`is_auxiliary_model_file` 跳过 Strata `prepared/` 下的 `trunk40-*.gguf` 内部拆分文件，避免扫目录误当独立模型入库。
+- **四语言 i18n 100% 同步 (`src/i18n/{en,zh_tw,ja,ko}.rs`)**（1116 条零缺失、零重复、零占位符错配）及新增 `test_strata_0229_gsq_rco_config_and_mtp_rt_dir` 单元测试。
+
+### English
+
+#### Fixed
+- **Fixed `v1.3.30` cross-platform GitHub Actions build failure (`src/ui/library.rs`)**: Replaced undefined `reveal_in_file_manager` with `script::reveal_file` in the shared companions panel.
+- **Fixed false-positive missing warning on Strata 0.2.29 directory-based MTP (`mtp-rt-blk40/`) (`src/ui/helpers.rs`, `src/ui/tune.rs`)**: Added `path_exists_cached()` (checking files and directories) for `qwen4_mtp` and `tokenizer`.
+
+#### Added & Improved
+- **Full adaptation to real Strata 0.2.29 GSQ-RCO JSON configs (`src/script/tune.rs`, `src/ui/tune.rs`)**:
+  - `save_strata_vision_to_config` now also syncs `own_gguf_files.mmproj` when present so Strata does not re-download `mmproj-BF16.gguf` after pointing vision to an existing file.
+  - Added `qwen4_mtp_spec` support in `StrataConfigExtra` and UI, synced `--vram-reserve-mib` in `user_args`, and added `--native` / `own_gguf_files.shard1` fallback in `load_strata_config_companions`.
+  - Added a **Folder...** picker button next to `qwen4_mtp` to select either `.strata` files or `mtp-rt-*` directories.
+- **Companion & scan improvements (`src/script/mod.rs`)**: Auto-detect `mtp-rt-*` runtime MTP directories in `find_model_companions` and skip Strata internal `trunk40-*.gguf` files in `is_auxiliary_model_file`.
+- **100% 4-language i18n sync (`src/i18n/{en,zh_tw,ja,ko}.rs`)** (1116 keys) and added `test_strata_0229_gsq_rco_config_and_mtp_rt_dir`.
+
+---
+
 ## [v1.3.30] - 2026-12-08
 
 ### 简体中文

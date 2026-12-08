@@ -2830,4 +2830,79 @@ fn test_parse_quick_chat_json_ok_and_error() {
     assert!(err.contains("model is still loading"));
 }
 
+#[test]
+fn test_strata_0229_gsq_rco_config_and_mtp_rt_dir() {
+    assert!(is_auxiliary_model_file(Path::new("trunk40-GSQ-RCO-IQ3_XXS.gguf")));
+    assert!(!is_auxiliary_model_file(Path::new("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")));
 
+    let Some(td) = unit_tests::test_tmp_dir("strata_0229_gsq") else {
+        return;
+    };
+    let mtp_dir = td.join("mtp-rt-blk40");
+    std::fs::create_dir_all(&mtp_dir).unwrap();
+    std::fs::write(mtp_dir.join("experts.bin"), b"x").unwrap();
+    let trunk = td.join("trunk40-GSQ-RCO-IQ3_XXS.gguf");
+    std::fs::write(&trunk, b"x").unwrap();
+
+    let comps = find_model_companions(&trunk.display().to_string());
+    assert_eq!(comps.mtp.as_deref(), Some(mtp_dir.to_string_lossy().as_ref()));
+
+    let cfg = td.join("strata-qwen4-gsq.json");
+    let raw = serde_json::json!({
+        "exe": "component:strata-q4-lite",
+        "arch": "qwen4exp_q4_lite",
+        "model_name": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+        "args": [
+            "--pack",
+            "--native", trunk.display().to_string(),
+            "--kv", "int8",
+            "--vision",
+            "--vram-reserve-mib", "512"
+        ],
+        "user_args": ["--vram-reserve-mib", "512"],
+        "own_gguf_files": {
+            "shard1": trunk.display().to_string(),
+            "mmproj": "E:\\Moden\\models\\Qwen4\\mmproj-BF16.gguf"
+        },
+        "vision": {
+            "exe": "strata-vision.exe",
+            "mmproj": "E:\\Moden\\models\\Qwen4\\mmproj-BF16.gguf",
+            "gpu": false
+        },
+        "qwen4_mtp": mtp_dir.display().to_string(),
+        "qwen4_mtp_mode": "auto",
+        "qwen4_mtp_spec": 3
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let extra = load_strata_extra_from_config(&cfg).unwrap();
+    assert_eq!(extra.vram_reserve_mib, "512");
+    assert_eq!(extra.qwen4_mtp_spec, "3");
+    assert_eq!(extra.qwen4_mtp, mtp_dir.display().to_string());
+
+    let mut extra2 = extra.clone();
+    extra2.vram_reserve_mib = "1024".to_string();
+    extra2.qwen4_mtp_spec = "4".to_string();
+    save_strata_extra_to_config(&cfg, &extra2).unwrap();
+    let v1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v1["qwen4_mtp_spec"], 4);
+    assert!(v1["user_args"].as_array().unwrap().iter().any(|x| x.as_str() == Some("1024")));
+
+    let vis = StrataVisionConfig {
+        enabled: true,
+        mmproj: r"E:\Moden\models\Qwen4\mmproj-Qwen4-35B-A3B-BF16.gguf".to_string(),
+        gpu: false,
+        max_tokens: "300".to_string(),
+        threads: "12".to_string(),
+    };
+    save_strata_vision_to_config(&cfg, &vis).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v2["vision"]["mmproj"], r"E:\Moden\models\Qwen4\mmproj-Qwen4-35B-A3B-BF16.gguf");
+    assert_eq!(v2["own_gguf_files"]["mmproj"], r"E:\Moden\models\Qwen4\mmproj-Qwen4-35B-A3B-BF16.gguf");
+
+    let clist = load_strata_config_companions(&cfg);
+    assert!(clist.iter().any(|(l, _, ok)| l == "模型" && *ok));
+    assert!(clist.iter().any(|(l, _, ok)| l == "MTP" && *ok));
+
+    let _ = std::fs::remove_dir_all(&td);
+}

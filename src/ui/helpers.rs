@@ -518,6 +518,35 @@ pub(crate) fn invalidate_file_exists_cache(path: &str) {
     }
 }
 
+/// 带 4 秒 TTL 的路径存在性检查缓存（同时兼容文件与目录，如 Strata 0.2.29 的 `mtp-rt-blk40/` 与 `tokenizer/` 目录）。
+pub(crate) fn path_exists_cached(path: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = path.trim();
+    if key.is_empty() {
+        return false;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(g) = cell.lock() {
+        if let Some((at, exists)) = g.get(key) {
+            if now.duration_since(*at) < Duration::from_secs(4) {
+                return *exists;
+            }
+        }
+    }
+    let exists = std::path::Path::new(key).exists();
+    if let Ok(mut g) = cell.lock() {
+        if g.len() >= 512 {
+            g.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(4));
+        }
+        g.insert(key.to_string(), (now, exists));
+    }
+    exists
+}
+
 type ModelFileStatusMap = std::collections::HashMap<String, (std::time::Instant, bool, u64)>;
 
 /// 异步后台缓存模型文件的存在性与字节大小（10 秒 TTL），避免侧边栏/模型库在 NAS 或机械盘上每帧同步 stat。

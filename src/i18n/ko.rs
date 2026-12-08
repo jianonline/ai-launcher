@@ -1113,4 +1113,8 @@ pub(super) static KO: &[(&str, &str)] = &[
     ("可选，*dflash2* 权重路径", "선택 사항, *dflash2* 가중치 경로"),
     ("点击切换仅看失效脚本", "클릭하여 깨진 스크립트만 보기 전환"),
     ("被 {} 个模型共享：{}", "{}개 모델에서 공유: {}"),
+    ("Qwen4 多步预测草稿模式（auto 自动 / on 开启 / off 关闭）及步数 qwen4_mtp_spec（推荐 3）", "Qwen4 다중 토큰 예측 드래프트 모드(auto / on / off) 및 스텝 수 qwen4_mtp_spec(권장: 3)"),
+    ("Qwen4 MTP 草稿权重文件（*-MTP.strata）或运行时目录（如 mtp-rt-blk40）路径", "Qwen4 MTP 드래프트 가중치 파일(*-MTP.strata) 또는 런타임 디렉터리(예: mtp-rt-blk40) 경로"),
+    ("可选，*-MTP.strata 或 mtp-rt-* 目录", "선택 사항, *-MTP.strata 또는 mtp-rt-* 디렉터리"),
+    ("选目录…", "폴더…"),
 ];

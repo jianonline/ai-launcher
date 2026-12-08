@@ -1113,4 +1113,8 @@ pub(super) static JA: &[(&str, &str)] = &[
     ("可选，*dflash2* 权重路径", "任意、*dflash2* 重みパス"),
     ("点击切换仅看失效脚本", "クリックして無効なスクリプトのみ表示を切替"),
     ("被 {} 个模型共享：{}", "{} 個のモデルで共有：{}"),
+    ("Qwen4 多步预测草稿模式（auto 自动 / on 开启 / off 关闭）及步数 qwen4_mtp_spec（推荐 3）", "Qwen4 マルチトークン予測ドラフトモード（auto / on / off）とステップ数 qwen4_mtp_spec（推奨: 3）"),
+    ("Qwen4 MTP 草稿权重文件（*-MTP.strata）或运行时目录（如 mtp-rt-blk40）路径", "Qwen4 MTP ドラフト重みファイル（*-MTP.strata）またはランタイムディレクトリ（mtp-rt-blk40 等）のパス"),
+    ("可选，*-MTP.strata 或 mtp-rt-* 目录", "任意、*-MTP.strata または mtp-rt-* ディレクトリ"),
+    ("选目录…", "フォルダ…"),
 ];

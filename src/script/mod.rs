@@ -1634,6 +1634,12 @@ pub fn is_auxiliary_model_file(path: &Path) -> bool {
     if stem.contains("n-gram") || stem.contains("n_gram") {
         return true;
     }
+    // 跳过 Strata prepared/ 目录下的内部拆分 trunk 文件（如 trunk40-GSQ-RCO-IQ3_XXS.gguf）
+    if let Some(rest) = stem.strip_prefix("trunk") {
+        if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
     stem.split(|c: char| !c.is_ascii_alphanumeric())
         .any(|t| matches!(t, "ple" | "mtp" | "ngram" | "ngrm" | "dflash" | "dflash2"))
 }
@@ -1658,7 +1664,7 @@ impl ModelCompanions {
     }
 }
 
-/// 扫描模型同目录，按词元重合度自动关联 PLE（`*-PLE-*.gguf`）、MTP（`*-MTP.strata/.gguf`）、
+/// 扫描模型同目录，按词元重合度自动关联 PLE（`*-PLE-*.gguf`）、MTP（`*-MTP.strata/.gguf` 或 `mtp-rt-*` 目录）、
 /// N-gram（`*ngram*`/`*ngrm*`）与 Tokenizer 目录。
 pub fn find_model_companions(model_path: &str) -> ModelCompanions {
     let mut out = ModelCompanions::default();
@@ -1696,6 +1702,7 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
         return out;
     };
     let mut scan_files: Vec<PathBuf> = Vec::new();
+    let mut mtp_dir_cands: Vec<(String, String)> = Vec::new();
     for e in entries.flatten() {
         let p = e.path();
         if p.is_file() {
@@ -1706,7 +1713,14 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if matches!(sub.as_str(), "ngram" | "ngrm" | "ple" | "mtp" | "dflash" | "dflash2" | "draft" | "companions") {
+            // Strata 0.2.29+ 运行时目录式 MTP（如 prepared/GSQ-RCO-IQ3_XXS/mtp-rt-blk40/）
+            if sub.starts_with("mtp-rt")
+                && (p.join("experts.bin").is_file()
+                    || p.join("dense.bin").is_file()
+                    || p.join("draft_vocab.bin").is_file())
+            {
+                mtp_dir_cands.push((sub, p.display().to_string()));
+            } else if matches!(sub.as_str(), "ngram" | "ngrm" | "ple" | "mtp" | "dflash" | "dflash2" | "draft" | "companions") {
                 if let Ok(sub_rd) = std::fs::read_dir(p) {
                     for se in sub_rd.flatten() {
                         let sp = se.path();
@@ -1794,12 +1808,17 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
     ple_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     out.ple_gguf = ple_cands.into_iter().next().map(|(_, _, p)| p);
 
+    mtp_dir_cands.sort_by(|a, b| a.0.cmp(&b.0));
     mtp_cands.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    out.mtp = mtp_cands.into_iter().next().map(|(_, _, _, p)| p);
+    out.mtp = mtp_dir_cands
+        .into_iter()
+        .next()
+        .map(|(_, p)| p)
+        .or_else(|| mtp_cands.into_iter().next().map(|(_, _, _, p)| p));
 
     dflash_cands.sort_by(|a, b| {
         a.0.cmp(&b.0)
