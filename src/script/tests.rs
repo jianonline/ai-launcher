@@ -2705,3 +2705,110 @@ fn test_qwen4_companions_auxiliary_filter_and_vram_estimate() {
     let _ = std::fs::remove_dir_all(&td);
 }
 
+#[test]
+fn test_qwen4_llama_bat_var_expansion_shard_and_mtp() {
+    let bat = "@echo off\r\n\
+set \"LLAMA=D:\\llama-b12977\"\r\n\
+set \"MODEL=E:\\Moden\\models\\Qwen4-35B-A3B-GSQ-RCO\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf\"\r\n\
+set \"NGRAM=E:\\Moden\\models\\Qwen4-35B-A3B-GSQ-RCO\\ngram\\Qwen4-35B-A3B-ngram-Q8_0.gguf\"\r\n\
+set \"MMPROJ=E:\\Moden\\models\\Qwen4-35B-A3B-GSQ-RCO\\mmproj-Qwen4-35B-A3B-BF16.gguf\"\r\n\
+\"%LLAMA%\\llama-server.exe\" ^\r\n\
+  -m \"%MODEL%\" --shard \"%NGRAM%\" --mmproj \"%MMPROJ%\" ^\r\n\
+  -c 131072 -ngl 99 -ctk q8_0 -ctv q8_0 -b 2048 -ub 256 ^\r\n\
+  --spec-type draft-mtp --spec-draft-n-max 3 ^\r\n\
+  --host 127.0.0.1 --port 8080\r\n";
+
+    let tp = TuneParams::from_content(bat);
+    assert_eq!(tp.vision, "on");
+    assert_eq!(
+        tp.mmproj,
+        r"E:\Moden\models\Qwen4-35B-A3B-GSQ-RCO\mmproj-Qwen4-35B-A3B-BF16.gguf"
+    );
+    assert_eq!(
+        tp.shard,
+        r"E:\Moden\models\Qwen4-35B-A3B-GSQ-RCO\ngram\Qwen4-35B-A3B-ngram-Q8_0.gguf"
+    );
+    assert_eq!(tp.spec_type, "draft-mtp");
+    assert_eq!(tp.spec_draft_n_max, "3");
+    assert_eq!(tp.ctx, "131072");
+
+    // 未改 mmproj/shard 时保留 %MMPROJ% / %NGRAM% 变量引用不被硬编码覆盖
+    let unchanged = apply_tune(bat, &tp);
+    assert!(unchanged.contains("--mmproj \"%MMPROJ%\""));
+    assert!(unchanged.contains("--shard \"%NGRAM%\""));
+
+    // 修改 mmproj 路径与投机步数：更新 set "MMPROJ=..." 定义并写回 --spec-draft-n-max
+    let mut tp2 = tp.clone();
+    tp2.mmproj = r"E:\Other\mmproj-v2.gguf".into();
+    tp2.spec_draft_n_max = "4".into();
+    let updated = apply_tune(bat, &tp2);
+    assert!(updated.contains("set \"MMPROJ=E:\\Other\\mmproj-v2.gguf\""));
+    assert!(updated.contains("--mmproj \"%MMPROJ%\""));
+    assert!(updated.contains("--spec-draft-n-max 4"));
+    assert_eq!(TuneParams::from_content(&updated).mmproj, r"E:\Other\mmproj-v2.gguf");
+}
+
+#[test]
+fn test_direct_args_shard_mtp_and_strata_companions() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4".into(),
+        path: "E:/models/Qwen4-00001-of-00002.gguf".into(),
+        ..Default::default()
+    };
+    m.params.shard = "E:/models/ngram/Qwen4-ngram-Q8_0.gguf".into();
+    m.params.spec_type = "draft-mtp".into();
+    m.params.spec_draft_n_max = "3".into();
+    let args = launch::build_llama_direct_args(&m, "8080");
+    assert!(args.windows(2).any(|w| w == ["--shard", "E:/models/ngram/Qwen4-ngram-Q8_0.gguf"]));
+    assert!(args.windows(2).any(|w| w == ["--spec-type", "draft-mtp"]));
+    assert!(args.windows(2).any(|w| w == ["--spec-draft-n-max", "3"]));
+
+    let mut ms = crate::model_store::LlamaModel {
+        name: "Qwen4-Strata".into(),
+        path: "E:/models/Qwen4.strata".into(),
+        ..Default::default()
+    };
+    ms.params.ple_gguf = "E:/models/Qwen4-PLE-Q8_0.gguf".into();
+    ms.params.ngram = "E:/models/ngram/Qwen4-ngram-Q8_0.gguf".into();
+    let sargs = launch::build_strata_direct_args(&ms, "8081");
+    assert!(sargs.windows(2).any(|w| w == ["--ple-gguf", "E:/models/Qwen4-PLE-Q8_0.gguf"]));
+    assert!(sargs.windows(2).any(|w| w == ["--ngram", "E:/models/ngram/Qwen4-ngram-Q8_0.gguf"]));
+}
+
+#[test]
+fn test_find_companions_in_ngram_subdir() {
+    let td = std::env::temp_dir().join(format!(
+        "ai_launcher_ngram_sub_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let ngram_dir = td.join("ngram");
+    std::fs::create_dir_all(&ngram_dir).unwrap();
+    let main_gguf = td.join("Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf");
+    let ngram_gguf = ngram_dir.join("Qwen4-35B-A3B-ngram-Q8_0.gguf");
+    std::fs::write(&main_gguf, b"main").unwrap();
+    std::fs::write(&ngram_gguf, b"ngram").unwrap();
+    let comps = find_model_companions(&main_gguf);
+    assert_eq!(comps.ngram.as_deref(), Some(ngram_gguf.as_path()));
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_parse_quick_chat_json_ok_and_error() {
+    let ok_body = r#"{"choices":[{"message":{"content":"你好！","reasoning_content":"先打招呼"}}],"usage":{"completion_tokens":12},"timings":{"predicted_per_second":84.5}}"#;
+    let rep = parse_quick_chat_json(ok_body, 320).unwrap();
+    assert_eq!(rep.content, "你好！");
+    assert_eq!(rep.reasoning, "先打招呼");
+    assert_eq!(rep.elapsed_ms, 320);
+    assert_eq!(rep.completion_tokens, 12);
+    assert_eq!(rep.tps, Some(84.5));
+
+    let err_body = r#"{"error":{"message":"model is still loading"}}"#;
+    let err = parse_quick_chat_json(err_body, 50).unwrap_err();
+    assert!(err.contains("model is still loading"));
+}
+
+

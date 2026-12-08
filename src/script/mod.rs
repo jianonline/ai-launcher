@@ -859,7 +859,7 @@ fn extract_var(content: &str, var: &str) -> Option<String> {
 
 fn extract_model_files(content: &str) -> Vec<String> {
     let mut files = Vec::new();
-    for key in ["MODEL", "MMPROJ", "MTP", "DIFFUSION", "LLM", "VAE", "LORA_FILE"] {
+    for key in ["MODEL", "MMPROJ", "NGRAM", "SHARD", "PLE", "MTP", "DIFFUSION", "LLM", "VAE", "LORA_FILE"] {
         if let Some(v) = extract_var(content, key) {
             if let Some(name) = Path::new(&v).file_name().and_then(|n| n.to_str()) {
                 let low = name.to_ascii_lowercase();
@@ -1693,15 +1693,34 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
     };
+    let mut scan_files: Vec<PathBuf> = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_file() {
+            scan_files.push(p);
+        } else if p.is_dir() {
+            let sub = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(sub.as_str(), "ngram" | "ngrm" | "ple" | "mtp" | "companions") {
+                if let Ok(sub_rd) = std::fs::read_dir(&p) {
+                    for se in sub_rd.flatten() {
+                        let sp = se.path();
+                        if sp.is_file() {
+                            scan_files.push(sp);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut ple_cands: Vec<(usize, String, String)> = Vec::new();
     let mut mtp_cands: Vec<(u8, usize, String, String)> = Vec::new();
     let mut ngram_cands: Vec<(u8, usize, String, String)> = Vec::new();
 
-    for e in entries.flatten() {
-        let p = e.path();
-        if !p.is_file() {
-            continue;
-        }
+    for p in scan_files {
         let fname_low = p
             .file_name()
             .and_then(|n| n.to_str())

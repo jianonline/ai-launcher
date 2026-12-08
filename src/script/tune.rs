@@ -31,6 +31,9 @@ pub struct TuneParams {
     pub reasoning_effort: String, // --reasoning-effort minimal/low/medium/high/xhigh/max
     pub vision: String,           // --mmproj 有无
     pub mmproj: String,           // --mmproj 视觉文件路径
+    pub shard: String,            // --shard 伴随分片 / Qwen4 N-gram 权重路径
+    pub spec_type: String,        // --spec-type (draft-mtp / ngram-simple / ...)
+    pub spec_draft_n_max: String, // --spec-draft-n-max
     pub jinja: bool,              // --jinja
     pub no_mmap: bool,            // --no-mmap
     pub mlock: bool,              // --mlock
@@ -38,8 +41,13 @@ pub struct TuneParams {
 }
 
 impl TuneParams {
-    /// 从脚本内容解析当前参数值（跳过注释行，同时兼容单行命令与多行续行脚本）。
+    /// 从脚本内容解析当前参数值（跳过注释行，同时兼容单行命令与多行续行脚本，并展开 %VAR% / $VAR 变量）。
     pub fn from_content(content: &str) -> Self {
+        Self::from_content_in(content, None)
+    }
+
+    /// 从脚本内容解析当前参数值（带脚本所在目录，用于展开 `%~dp0` 等相对变量）。
+    pub fn from_content_in(content: &str, script_dir: Option<&Path>) -> Self {
         let non_comment_lines: Vec<Vec<String>> = content
             .lines()
             .filter(|l| !is_script_comment(l))
@@ -155,6 +163,18 @@ impl TuneParams {
                 }
             }
         }
+        if !mmproj.is_empty() {
+            mmproj = expand_script_vars(&mmproj, content, script_dir);
+        }
+        let mut shard = get_flag(&["--shard"]);
+        if shard == "on" {
+            shard.clear();
+        }
+        if !shard.is_empty() {
+            shard = expand_script_vars(&shard, content, script_dir);
+        }
+        let spec_type = get_flag(&["--spec-type"]);
+        let spec_draft_n_max = get_num(&["--spec-draft-n-max", "--draft-max"]);
         let vision = if has_mmproj { "on".to_string() } else { "off".to_string() };
         let jinja = has_bool(&["--jinja"]);
         let no_mmap = has_bool(&["--no-mmap"]);
@@ -187,12 +207,137 @@ impl TuneParams {
             reasoning_effort,
             vision,
             mmproj,
+            shard,
+            spec_type,
+            spec_draft_n_max,
             jinja,
             no_mmap,
             mlock,
             no_warmup,
         }
     }
+}
+
+/// 若 token 是纯粹的脚本变量引用（如 `%MMPROJ%`、`$MMPROJ`、`${MMPROJ}`），提取其变量名。
+fn extract_pure_var_ref(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_matches('"').trim_matches('\'');
+    if s.starts_with('%') && s.ends_with('%') && s.len() > 2 {
+        let k = &s[1..s.len() - 1];
+        if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(k.to_string());
+        }
+    }
+    if s.starts_with("${") && s.ends_with('}') && s.len() > 3 {
+        let k = &s[2..s.len() - 1];
+        if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(k.to_string());
+        }
+    }
+    if let Some(k) = s.strip_prefix('$') {
+        if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(k.to_string());
+        }
+    }
+    None
+}
+
+/// 读取非注释行中某个命令行标志的原始未展开取值（如 `--mmproj "%MMPROJ%"` 返回 `%MMPROJ%`）。
+fn raw_flag_value_non_comment(content: &str, flag: &str) -> Option<String> {
+    for line in content.lines() {
+        if is_script_comment(line) {
+            continue;
+        }
+        let toks = split_cmd_tokens(line);
+        for (i, tok) in toks.iter().enumerate() {
+            if tok == flag {
+                if let Some(v) = toks.get(i + 1) {
+                    if !v.is_empty() && !v.starts_with('-') && v != "^" && v != "\\" {
+                        return Some(v.clone());
+                    }
+                }
+            } else if let Some(rest) = tok.strip_prefix(&format!("{}=", flag)) {
+                let v = rest.trim_matches('"').trim_matches('\'');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 更新脚本中非注释行的变量赋值（`set "VAR=..."` / `set VAR=...` / `export VAR=...` / `VAR=...`）。
+fn update_script_var_def(content: &str, var_name: &str, new_val: &str) -> (String, bool) {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let target_low = var_name.to_ascii_lowercase();
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if replaced || is_script_comment(line) {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let lead_len = line.len() - line.trim_start().len();
+        let lead = &line[..lead_len];
+        let trimmed = &line[lead_len..];
+        let low = trimmed.to_ascii_lowercase();
+        let updated = if low.starts_with("set ") || low.starts_with("set\t") {
+            let rest = trimmed[3..].trim_start();
+            if rest.starts_with('/') {
+                None
+            } else {
+                let quoted = rest.starts_with('"');
+                let inner = rest.trim_start_matches('"');
+                inner.split_once('=').and_then(|(k, _)| {
+                    if k.trim().to_ascii_lowercase() == target_low {
+                        let kw = &trimmed[..3];
+                        if quoted || new_val.contains(char::is_whitespace) {
+                            Some(format!("{}{} \"{}={}\"", lead, kw, k.trim(), new_val))
+                        } else {
+                            Some(format!("{}{} {}={}", lead, kw, k.trim(), new_val))
+                        }
+                    } else {
+                        None
+                    }
+                })
+            }
+        } else if low.starts_with("export ") || low.starts_with("export\t") {
+            let rest = trimmed[6..].trim_start();
+            rest.split_once('=').and_then(|(k, _)| {
+                if k.trim().to_ascii_lowercase() == target_low {
+                    Some(format!("{}export {}=\"{}\"", lead, k.trim(), new_val))
+                } else {
+                    None
+                }
+            })
+        } else {
+            trimmed.split_once('=').and_then(|(k, _)| {
+                let kt = k.trim();
+                if !kt.is_empty()
+                    && kt.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && kt.to_ascii_lowercase() == target_low
+                {
+                    Some(format!("{}{}=\"{}\"", lead, kt, new_val))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(new_line) = updated {
+            out_lines.push(new_line);
+            replaced = true;
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    let mut out = out_lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    (out, replaced)
 }
 
 pub(crate) fn is_script_comment(line: &str) -> bool {
@@ -388,6 +533,8 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         (&["--reasoning-format"], &p.reasoning_format, true),
         (&["--reasoning-budget"], &p.reasoning_budget, false),
         (&["--reasoning-effort"], &p.reasoning_effort, true),
+        (&["--spec-type"], &p.spec_type, true),
+        (&["--spec-draft-n-max", "--draft-max"], &p.spec_draft_n_max, false),
     ];
 
     for (aliases, val, remove_when_empty) in specs {
@@ -502,11 +649,61 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
             out.push_str(nl);
         }
         if !mm_formatted.is_empty() {
-            let (next, hit) = replace_flag_non_comment(&out, &["--mmproj"], &mm_formatted);
+            let mut handled = false;
+            if let Some(raw_mm) = raw_flag_value_non_comment(&out, "--mmproj") {
+                if let Some(vname) = extract_pure_var_ref(&raw_mm) {
+                    if expand_script_vars(&raw_mm, &out, None) == mm_trimmed {
+                        handled = true;
+                    } else {
+                        let (next, ok) = update_script_var_def(&out, &vname, mm_trimmed);
+                        if ok {
+                            out = next;
+                            handled = true;
+                        }
+                    }
+                }
+            }
+            if !handled {
+                let (next, hit) = replace_flag_non_comment(&out, &["--mmproj"], &mm_formatted);
+                if hit {
+                    out = next;
+                } else {
+                    out = insert_llama_flag(&out, &format!("--mmproj {}", mm_formatted));
+                }
+            }
+        }
+    }
+
+    // --shard 伴随分片 / Qwen4 N-gram 权重路径
+    let sh_trimmed = p.shard.trim();
+    if sh_trimmed.is_empty() {
+        out = remove_kv_flag_non_comment(&out, "--shard");
+    } else {
+        let sh_formatted = if sh_trimmed.contains(char::is_whitespace) && !sh_trimmed.starts_with('"') {
+            format!("\"{}\"", sh_trimmed)
+        } else {
+            sh_trimmed.to_string()
+        };
+        let mut handled = false;
+        if let Some(raw_sh) = raw_flag_value_non_comment(&out, "--shard") {
+            if let Some(vname) = extract_pure_var_ref(&raw_sh) {
+                if expand_script_vars(&raw_sh, &out, None) == sh_trimmed {
+                    handled = true;
+                } else {
+                    let (next, ok) = update_script_var_def(&out, &vname, sh_trimmed);
+                    if ok {
+                        out = next;
+                        handled = true;
+                    }
+                }
+            }
+        }
+        if !handled {
+            let (next, hit) = replace_flag_non_comment(&out, &["--shard"], &sh_formatted);
             if hit {
                 out = next;
             } else {
-                out = insert_llama_flag(&out, &format!("--mmproj {}", mm_formatted));
+                out = insert_llama_flag(&out, &format!("--shard {}", sh_formatted));
             }
         }
     }
@@ -1979,6 +2176,7 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
         (&["--config"], false),
         (&["--model-path", "--model", "-m"], true),
         (&["--mmproj"], true),
+        (&["--shard"], true),
     ];
     for (aliases, require_exists) in flag_targets.drain(..) {
         let mut found_raw: Option<String> = None;
@@ -2048,7 +2246,7 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
             }
             // 2b. 变量赋值行：MODEL / MMPROJ / BIN / SERVER / LLAMA_DIR
             if replaced_line.is_none() {
-                for key in ["MODEL", "MMPROJ", "BIN", "SERVER", "LLAMA_DIR"] {
+                for key in ["MODEL", "MMPROJ", "NGRAM", "SHARD", "PLE", "BIN", "SERVER", "LLAMA_DIR"] {
                     let key_eq = format!("{}=", key);
                     if low.starts_with("set ") || low.starts_with("set\t") {
                         let rest = trimmed[3..].trim();

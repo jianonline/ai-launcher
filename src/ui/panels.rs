@@ -551,6 +551,76 @@ impl eframe::App for App {
                     }
                 }
                 BgUiResult::PickedMmprojForStrataCfg { path: None, .. } => {}
+                BgUiResult::PickedShardForModel { model_name, path: Some(p) } => {
+                    let ps = p.display().to_string();
+                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
+                        invalidate_file_exists_cache(&entry.params.shard);
+                        invalidate_file_exists_cache(&ps);
+                        entry.params.shard = ps.clone();
+                    }
+                    let mkey = format!("m:{}", model_name);
+                    if self.edit_key.as_deref() == Some(mkey.as_str()) {
+                        self.m_edit.shard = ps.clone();
+                    }
+                    if self.save_models() {
+                        self.set_msg(crate::tf!("已为 {} 设置 --shard 伴随分片", model_name), false);
+                    }
+                }
+                BgUiResult::PickedShardForModel { path: None, .. } => {}
+                BgUiResult::PickedShardForScript { script_key, path: Some(p) } => {
+                    if self.tune_num.as_deref() == Some(script_key.as_str()) {
+                        let tp = self.tune_params.get_or_insert_with(TuneParams::default);
+                        tp.shard = p.display().to_string();
+                    }
+                }
+                BgUiResult::PickedShardForScript { path: None, .. } => {}
+                BgUiResult::PickedModelCompanion { model_name, field, path: Some(p) } => {
+                    let ps = p.display().to_string();
+                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
+                        if field == 0 {
+                            invalidate_file_exists_cache(&entry.params.ple_gguf);
+                            entry.params.ple_gguf = ps.clone();
+                        } else {
+                            invalidate_file_exists_cache(&entry.params.ngram);
+                            entry.params.ngram = ps.clone();
+                        }
+                        invalidate_file_exists_cache(&ps);
+                    }
+                    let mkey = format!("m:{}", model_name);
+                    if self.edit_key.as_deref() == Some(mkey.as_str()) {
+                        if field == 0 {
+                            self.m_edit.ple_gguf = ps.clone();
+                        } else {
+                            self.m_edit.ngram = ps.clone();
+                        }
+                    }
+                    if self.save_models() {
+                        let lbl = if field == 0 { "--ple-gguf" } else { "--ngram" };
+                        self.set_msg(crate::tf!("已为 {} 设置 {}", model_name, lbl), false);
+                    }
+                }
+                BgUiResult::PickedModelCompanion { path: None, .. } => {}
+                BgUiResult::PickedStrataExtraFile { cfg_path, field, path: Some(p) } => {
+                    if self.strata_cfg_path.as_ref() == Some(&cfg_path) {
+                        let ps = p.display().to_string();
+                        match field {
+                            0 => self.strata_extra_cfg.qwen4_mtp = ps,
+                            1 => self.strata_extra_cfg.ple_gguf = ps,
+                            _ => self.strata_extra_cfg.ngram = ps,
+                        }
+                    }
+                }
+                BgUiResult::PickedStrataExtraFile { path: None, .. } => {}
+                BgUiResult::PickedStrataTokenizerDir { cfg_path, dir: Some(d) } => {
+                    if self.strata_cfg_path.as_ref() == Some(&cfg_path) {
+                        self.strata_extra_cfg.tokenizer = d.display().to_string();
+                    }
+                }
+                BgUiResult::PickedStrataTokenizerDir { dir: None, .. } => {}
+                BgUiResult::QuickChatDone { target_key, res } => {
+                    self.quick_chat_busy = false;
+                    self.quick_chat_result = Some((target_key, res));
+                }
                 BgUiResult::PickedStrataJsonForScript { script_path, path: Some(new_json) } => {
                     if !script::is_strata_json_config(&new_json) {
                         self.set_msg(i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）"), true);
@@ -2683,6 +2753,15 @@ impl eframe::App for App {
                                     Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                                 }
                             }
+                            if s.running && matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata) {
+                                let strata_opt = if s.kind == ScriptKind::Strata {
+                                    Some(UsageStrata::Script(s.clone()))
+                                } else {
+                                    None
+                                };
+                                let qkey = format!("s:{}", script::script_key(&s));
+                                self.quick_chat_drawer(ui, &qkey, &s.port, strata_opt);
+                            }
                         });
                     }
                     Tab::Tune => {
@@ -3571,13 +3650,16 @@ impl eframe::App for App {
                                     let ok_col = egui::Color32::from_rgb(70, 200, 120);
                                     if let Some(p) = &comps.ple_gguf {
                                         theme::chip(ui, "PLE ✓", ok_col).on_hover_text(p);
-                                        if is_strata && !self.m_edit.extra.contains("--ple-gguf")
+                                        if is_strata && self.m_edit.ple_gguf.trim().is_empty()
                                             && ui.small_button(i18n::t("写入 --ple-gguf")).clicked()
                                         {
-                                            if !self.m_edit.extra.trim().is_empty() {
-                                                self.m_edit.extra.push(' ');
-                                            }
-                                            self.m_edit.extra.push_str(&format!("--ple-gguf \"{}\"", p));
+                                            self.m_edit.ple_gguf = p.clone();
+                                            self.set_msg(i18n::t("已填入 --ple-gguf（点「保存修改」生效）"), false);
+                                        } else if !is_strata && self.m_edit.shard.trim().is_empty()
+                                            && ui.small_button(i18n::t("设为 --shard")).clicked()
+                                        {
+                                            self.m_edit.shard = p.clone();
+                                            self.set_msg(i18n::t("已填入 --shard（点「保存修改」生效）"), false);
                                         }
                                     }
                                     if let Some(p) = &comps.mtp {
@@ -3585,13 +3667,16 @@ impl eframe::App for App {
                                     }
                                     if let Some(p) = &comps.ngram {
                                         theme::chip(ui, "N-gram ✓", ok_col).on_hover_text(p);
-                                        if is_strata && !self.m_edit.extra.contains("--ngram")
+                                        if is_strata && self.m_edit.ngram.trim().is_empty()
                                             && ui.small_button(i18n::t("写入 --ngram")).clicked()
                                         {
-                                            if !self.m_edit.extra.trim().is_empty() {
-                                                self.m_edit.extra.push(' ');
-                                            }
-                                            self.m_edit.extra.push_str(&format!("--ngram \"{}\"", p));
+                                            self.m_edit.ngram = p.clone();
+                                            self.set_msg(i18n::t("已填入 --ngram（点「保存修改」生效）"), false);
+                                        } else if !is_strata && self.m_edit.shard.trim().is_empty()
+                                            && ui.small_button(i18n::t("设为 --shard")).clicked()
+                                        {
+                                            self.m_edit.shard = p.clone();
+                                            self.set_msg(i18n::t("已填入 --shard（点「保存修改」生效）"), false);
                                         }
                                     }
                                     if let Some(p) = &comps.tokenizer {
@@ -3636,6 +3721,14 @@ impl eframe::App for App {
                                 crate::tf!("已从 {} 复制参数到编辑区（点「保存修改」生效）", pname),
                                 false,
                             );
+                        }
+                        if self.custom_presets_bar(ui, if is_strata { "strata" } else { "llama" }) {
+                            if let Some(entry) =
+                                self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                            {
+                                entry.params = self.m_edit.clone();
+                            }
+                            self.save_models();
                         }
                         egui::Grid::new("model_param_grid")
                             .num_columns(3)
@@ -3690,6 +3783,9 @@ impl eframe::App for App {
                                 let npath = self.edit_path.trim().to_string();
                                 let nmmproj = self.edit_mmproj.trim().to_string();
                                 let nnote = self.edit_note.clone();
+                                self.m_edit.shard = self.m_edit.shard.trim().to_string();
+                                self.m_edit.ple_gguf = self.m_edit.ple_gguf.trim().to_string();
+                                self.m_edit.ngram = self.m_edit.ngram.trim().to_string();
                                 let nparams = self.m_edit.clone();
                                 if let Some(entry) =
                                     self.model_store.models.iter_mut().find(|x| x.name == m.name)
@@ -3738,6 +3834,18 @@ impl eframe::App for App {
                                     self.set_msg(crate::tf!("{} 已保存", m.name), false);
                                 }
                             }
+                        }
+                        if mrunning {
+                            let strata_opt = if is_strata {
+                                Some(UsageStrata::ModelPreset {
+                                    cache_id: format!("m:{}", m.name),
+                                    preset: script::strata_model_preset(&m),
+                                })
+                            } else {
+                                None
+                            };
+                            let qkey = format!("m:{}", m.name);
+                            self.quick_chat_drawer(ui, &qkey, &mport, strata_opt);
                         }
                     });
                 }
@@ -4074,6 +4182,120 @@ impl App {
                 }
                 Err(e) => self.set_msg(e, true),
             }
+        }
+    }
+
+    /// 内置轻量「快速测试对话」抽屉：对运行中的 OpenAI 兼容端点发一条短请求，验收推理、耗时与速度。
+    fn quick_chat_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        target_key: &str,
+        port: &str,
+        strata_target: Option<UsageStrata>,
+    ) {
+        ui.add_space(6.0);
+        ui.separator();
+        let mut send_now = false;
+        egui::CollapsingHeader::new(i18n::t("快速测试对话"))
+            .id_salt(format!("quick_chat_{}", target_key))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(i18n::t(
+                        "向当前运行中的 /v1/chat/completions 发一条轻量请求，快速验收推理是否正常（无需打开外部客户端）",
+                    ))
+                    .weak()
+                    .size(11.0),
+                );
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.quick_chat_prompt)
+                            .desired_width((ui.available_width() - 100.0).clamp(160.0, 420.0))
+                            .hint_text(i18n::t("输入一句测试提示词…")),
+                    );
+                    let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let can_send = !self.quick_chat_busy && !self.quick_chat_prompt.trim().is_empty();
+                    if ui.add_enabled(can_send, egui::Button::new(i18n::t("发送测试"))).clicked()
+                        || (enter && can_send)
+                    {
+                        send_now = true;
+                    }
+                    if self.quick_chat_busy {
+                        ui.spinner();
+                    }
+                });
+                if let Some((rk, res)) = &self.quick_chat_result {
+                    if rk == target_key {
+                        ui.add_space(4.0);
+                        match res {
+                            Ok(rep) => {
+                                let meta = if let Some(tps) = rep.tps {
+                                    crate::tf!(
+                                        "耗时 {} ms · 输出 {} tokens · {} t/s",
+                                        rep.elapsed_ms,
+                                        rep.completion_tokens,
+                                        format!("{:.1}", tps)
+                                    )
+                                } else if rep.completion_tokens > 0 {
+                                    crate::tf!(
+                                        "耗时 {} ms · 输出 {} tokens",
+                                        rep.elapsed_ms,
+                                        rep.completion_tokens
+                                    )
+                                } else {
+                                    crate::tf!("耗时 {} ms", rep.elapsed_ms)
+                                };
+                                ui.colored_label(egui::Color32::from_rgb(70, 200, 120), meta);
+                                if !rep.reasoning.trim().is_empty() {
+                                    egui::CollapsingHeader::new(i18n::t("思考过程"))
+                                        .id_salt(format!("quick_chat_reason_{}", target_key))
+                                        .default_open(false)
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(rep.reasoning.trim())
+                                                    .weak()
+                                                    .size(11.5),
+                                            );
+                                        });
+                                }
+                                let reply_txt = if rep.content.trim().is_empty() {
+                                    i18n::t("（无正文输出）")
+                                } else {
+                                    rep.content.trim()
+                                };
+                                ui.label(reply_txt);
+                            }
+                            Err(err) => {
+                                ui.colored_label(theme::ERR, err);
+                            }
+                        }
+                    }
+                }
+            });
+        if send_now && !self.quick_chat_busy {
+            self.quick_chat_busy = true;
+            let prompt = self.quick_chat_prompt.trim().to_string();
+            let port_owned = port.to_string();
+            let tk = target_key.to_string();
+            let results = self.bg_ui_results.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let bearer = match strata_target {
+                    Some(UsageStrata::Script(sc)) => script::resolve_strata_api_key(&sc),
+                    Some(UsageStrata::ModelPreset { cache_id, preset }) => {
+                        script::resolve_strata_preset_key(&cache_id, &preset)
+                    }
+                    None => None,
+                };
+                let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref());
+                if let Ok(mut g) = results.lock() {
+                    g.push(BgUiResult::QuickChatDone {
+                        target_key: tk,
+                        res,
+                    });
+                }
+                ctx.request_repaint();
+            });
         }
     }
 }

@@ -667,6 +667,15 @@ pub(crate) fn check_gguf_shards(p: &std::path::Path) -> Option<GgufShardStatus> 
     })
 }
 
+/// 判断模型是否已通过 `--shard`（结构化字段或额外参数）挂载外部伴随分片（如 Qwen4 的 ngram/PLE 表）。
+pub(crate) fn model_has_external_shard(m: &model_store::LlamaModel) -> bool {
+    !m.params.shard.trim().is_empty()
+        || m.params
+            .extra
+            .split_whitespace()
+            .any(|t| t == "--shard" || t.starts_with("--shard="))
+}
+
 /// 格式化缺失分片编号列表（如 `00002, 00004`），超过 4 个时折叠显示。
 pub(crate) fn format_missing_shards(missing: &[u32]) -> String {
     let mut parts: Vec<String> = missing.iter().take(4).map(|n| format!("{:05}", n)).collect();

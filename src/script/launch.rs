@@ -717,6 +717,10 @@ pub(super) fn build_llama_direct_args(
     let mut args: Vec<String> = Vec::new();
     args.push("-m".into());
     args.push(model.path.clone());
+    if !model.params.shard.trim().is_empty() {
+        args.push("--shard".into());
+        args.push(model.params.shard.trim().to_string());
+    }
     if !model.mmproj.is_empty() {
         args.push("--mmproj".into());
         args.push(model.mmproj.clone());
@@ -804,6 +808,14 @@ pub(super) fn build_llama_direct_args(
     if !p.cache_reuse.trim().is_empty() {
         args.push("--cache-reuse".into());
         args.push(p.cache_reuse.trim().to_string());
+    }
+    if !p.spec_type.trim().is_empty() {
+        args.push("--spec-type".into());
+        args.push(p.spec_type.trim().to_string());
+    }
+    if !p.spec_draft_n_max.trim().is_empty() {
+        args.push("--spec-draft-n-max".into());
+        args.push(p.spec_draft_n_max.trim().to_string());
     }
     match p.kv_unified.trim() {
         "on" => args.push("--kv-unified".into()),
@@ -1151,6 +1163,10 @@ pub fn start_llama_direct(
     if !std::path::Path::new(&model.path).is_file() {
         return Err(crate::tf!("模型文件不存在：{}", model.path));
     }
+    let shard = model.params.shard.trim();
+    if !shard.is_empty() && !std::path::Path::new(shard).is_file() {
+        return Err(crate::tf!("伴随分片文件不存在：{}（请在详情页清除或重新选择）", shard));
+    }
     let mm = model.mmproj.trim();
     if !mm.is_empty() && !std::path::Path::new(mm).is_file() {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
@@ -1359,6 +1375,8 @@ pub(super) fn build_strata_direct_args(
     push_opt(&mut args, "--draft", &m.params.draft);
     push_opt(&mut args, "--draft-vocab", &m.params.draft_vocab);
     push_opt(&mut args, "--mtp", &m.params.mtp);
+    push_opt(&mut args, "--ple-gguf", &m.params.ple_gguf);
+    push_opt(&mut args, "--ngram", &m.params.ngram);
     push_opt(&mut args, "--split-engine", &m.params.split_engine);
     push_opt(&mut args, "--gpu", &m.params.gpu);
 
@@ -1436,6 +1454,14 @@ pub fn start_strata_direct(
     let mm = m.mmproj.trim();
     if !mm.is_empty() && !std::path::Path::new(mm).is_file() {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
+    }
+    let ple = m.params.ple_gguf.trim();
+    if !ple.is_empty() && !std::path::Path::new(ple).is_file() {
+        return Err(crate::tf!("PLE 权重文件不存在：{}（请在调参页清除或重新选择）", ple));
+    }
+    let ng = m.params.ngram.trim();
+    if !ng.is_empty() && !std::path::Path::new(ng).is_file() {
+        return Err(crate::tf!("N-gram 权重文件不存在：{}（请在调参页清除或重新选择）", ng));
     }
 
     let port = port_override

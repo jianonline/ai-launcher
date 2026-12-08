@@ -8,6 +8,9 @@ pub(crate) struct ScannedModel {
     pub path: std::path::PathBuf,
     pub arch: String,
     pub mmproj: String,
+    pub shard: String,
+    pub ple_gguf: String,
+    pub ngram: String,
     pub file_size: u64,
     pub display_name: Option<String>,
 }
@@ -153,6 +156,14 @@ pub(crate) fn probe_scanned_model(path: std::path::PathBuf) -> ScannedModel {
     let file_size = total_model_file_size(&path);
     let is_strata_ext = script::is_strata_file(&path_str);
     let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
+    let comps = script::find_model_companions(&path_str);
+    let ple_gguf = comps.ple_gguf.unwrap_or_default();
+    let ngram = comps.ngram.unwrap_or_default();
+    let shard = if !is_strata_ext {
+        ngram.clone()
+    } else {
+        String::new()
+    };
     let arch = if is_strata_ext {
         String::new()
     } else {
@@ -164,6 +175,9 @@ pub(crate) fn probe_scanned_model(path: std::path::PathBuf) -> ScannedModel {
         path,
         arch,
         mmproj,
+        shard,
+        ple_gguf,
+        ngram,
         file_size,
         display_name: None,
     }
@@ -849,12 +863,19 @@ impl App {
             {
                 port += 1;
             }
+            let mut params = model_store::ModelParams::default();
+            if is_strata {
+                params.ple_gguf = item.ple_gguf;
+                params.ngram = item.ngram;
+            } else {
+                params.shard = item.shard;
+            }
             let model = LlamaModel {
                 name: name.clone(),
                 path: path_str.clone(),
                 mmproj: item.mmproj,
                 port: port.to_string(),
-                params: Default::default(),
+                params,
                 tuned: Default::default(),
                 note: String::new(),
                 engine: String::new(),
@@ -2290,15 +2311,24 @@ impl App {
                                 theme::chip(ui, i18n::t("⚠ 文件缺失"), theme::ERR);
                             } else if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
                                 if !st.missing.is_empty() {
-                                    theme::chip(
-                                        ui,
-                                        &crate::tf!("⚠ 缺分片 ({}/{})", st.present, st.total),
-                                        theme::ERR,
-                                    )
-                                    .on_hover_text(crate::tf!(
-                                        "缺少分片：{}",
-                                        format_missing_shards(&st.missing)
-                                    ));
+                                    if st.missing.len() == 1 && model_has_external_shard(m) {
+                                        theme::chip(
+                                            ui,
+                                            i18n::t("--shard 已挂载 ✓"),
+                                            egui::Color32::from_rgb(80, 200, 120),
+                                        )
+                                        .on_hover_text(&m.params.shard);
+                                    } else {
+                                        theme::chip(
+                                            ui,
+                                            &crate::tf!("⚠ 缺分片 ({}/{})", st.present, st.total),
+                                            theme::ERR,
+                                        )
+                                        .on_hover_text(crate::tf!(
+                                            "缺少分片：{}",
+                                            format_missing_shards(&st.missing)
+                                        ));
+                                    }
                                 }
                             }
                             if mrunning {
@@ -2378,13 +2408,20 @@ impl App {
                             }
                             s
                         } else {
-                            format!(
+                            let mut s = format!(
                                 "ngl={} fa={} ctx={} threads={}",
                                 if p.ngl.is_empty() { "-" } else { &p.ngl },
                                 if p.fa.is_empty() { "-" } else { &p.fa },
                                 if p.ctx.is_empty() { "-" } else { &p.ctx },
                                 if p.threads.is_empty() { "-" } else { &p.threads },
-                            )
+                            );
+                            if !p.shard.trim().is_empty() {
+                                s.push_str(" --shard");
+                            }
+                            if !p.spec_type.trim().is_empty() {
+                                s.push_str(&format!(" spec={}", p.spec_type.trim()));
+                            }
+                            s
                         };
                         ui.label(egui::RichText::new(summary).weak().size(11.0));
 

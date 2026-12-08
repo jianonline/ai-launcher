@@ -193,6 +193,34 @@ pub(crate) enum BgUiResult {
         script_path: std::path::PathBuf,
         path: Option<std::path::PathBuf>,
     },
+    PickedShardForModel {
+        model_name: String,
+        path: Option<std::path::PathBuf>,
+    },
+    PickedShardForScript {
+        script_key: String,
+        path: Option<std::path::PathBuf>,
+    },
+    PickedModelCompanion {
+        model_name: String,
+        /// 0 = ple_gguf, 1 = ngram
+        field: u8,
+        path: Option<std::path::PathBuf>,
+    },
+    PickedStrataExtraFile {
+        cfg_path: std::path::PathBuf,
+        /// 0 = qwen4_mtp, 1 = ple_gguf, 2 = ngram
+        field: u8,
+        path: Option<std::path::PathBuf>,
+    },
+    PickedStrataTokenizerDir {
+        cfg_path: std::path::PathBuf,
+        dir: Option<std::path::PathBuf>,
+    },
+    QuickChatDone {
+        target_key: String,
+        res: Result<script::QuickChatReply, String>,
+    },
     PickedBackupExport(Option<std::path::PathBuf>),
     PickedBackupImport(Option<std::path::PathBuf>),
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
@@ -474,6 +502,12 @@ struct App {
     last_click: Option<(SelectedItem, std::time::Instant)>,
     /// 模型详情页的参数编辑缓冲
     m_edit: model_store::ModelParams,
+    /// 轻量对话测试（烟雾测试）状态
+    quick_chat_prompt: String,
+    quick_chat_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    quick_chat_result: Option<(String, Result<script::QuickChatReply, String>)>,
+    /// 自定义调参预设名称输入缓冲
+    preset_name_buf: String,
     llama_ver: Option<(String, String)>,
     sd_ver: Option<(String, String)>,
     comfy_ver: Option<(String, String)>,
@@ -745,6 +779,10 @@ impl App {
             edit_focus: false,
             last_click: None,
             m_edit: model_store::ModelParams::default(),
+            quick_chat_prompt: i18n::t("你好，请用一句话介绍一下你自己。").to_string(),
+            quick_chat_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            quick_chat_result: None,
+            preset_name_buf: String::new(),
             llama_ver: None,
             sd_ver: None,
             comfy_ver: None,
@@ -1742,7 +1780,8 @@ impl App {
             return;
         }
         if let Some(st) = check_gguf_shards(mpath) {
-            if !st.missing.is_empty() {
+            let shard_covered = st.missing.len() == 1 && model_has_external_shard(&m);
+            if !st.missing.is_empty() && !shard_covered {
                 invalidate_model_file_status_cache(&m.path);
                 self.set_msg(
                     crate::tf!(

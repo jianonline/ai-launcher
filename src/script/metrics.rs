@@ -703,6 +703,203 @@ fn split_prometheus_metric_line(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// 供快速对话测试使用的 Strata API Key 解析包装。
+pub fn resolve_strata_api_key(s: &ModelScript) -> Option<String> {
+    strata_api_key_cached(s, false)
+}
+
+/// 供模型库直启 Strata 快速对话测试使用的 preset API Key 解析包装。
+pub fn resolve_strata_preset_key(cache_id: &str, preset: &str) -> Option<String> {
+    strata_api_key_by_preset_cached(cache_id, preset, false)
+}
+
+/// 轻量对话测试（烟雾测试）的返回结果。
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct QuickChatReply {
+    pub content: String,
+    pub reasoning: String,
+    pub elapsed_ms: u64,
+    pub completion_tokens: u64,
+    pub tps: Option<f64>,
+}
+
+/// 解析 OpenAI `/v1/chat/completions` JSON 响应体（纯函数，便于单测）。
+pub fn parse_quick_chat_json(body: &str, elapsed_ms: u64) -> Result<QuickChatReply, String> {
+    let slice = match (body.find('{'), body.rfind('}')) {
+        (Some(a), Some(b)) if a < b => &body[a..=b],
+        _ => body.trim(),
+    };
+    let v: serde_json::Value = serde_json::from_str(slice)
+        .map_err(|e| crate::tf!("响应 JSON 解析失败：{}", e))?;
+    if let Some(err) = v.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        return Err(msg);
+    }
+    let msg = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"));
+    let content = msg
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let reasoning = msg
+        .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let completion_tokens = v
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(|n| n.as_u64())
+        .or_else(|| v.get("timings").and_then(|t| t.get("predicted_n")).and_then(|n| n.as_u64()))
+        .unwrap_or(0);
+    let tps = v
+        .get("timings")
+        .and_then(|t| t.get("predicted_per_second"))
+        .and_then(|n| n.as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .or_else(|| {
+            if completion_tokens > 0 && elapsed_ms > 0 {
+                Some(completion_tokens as f64 / (elapsed_ms as f64 / 1000.0))
+            } else {
+                None
+            }
+        });
+    if content.is_empty() && reasoning.is_empty() {
+        return Err(crate::i18n::t("模型返回了空内容").to_string());
+    }
+    Ok(QuickChatReply {
+        content,
+        reasoning,
+        elapsed_ms,
+        completion_tokens,
+        tps,
+    })
+}
+
+/// 向本机运行中的 OpenAI 兼容服务发一次轻量 `/v1/chat/completions` 烟雾测试（非流式，30 秒读超时）。
+pub fn quick_chat_test(port: &str, prompt: &str, bearer: Option<&str>) -> Result<QuickChatReply, String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let p = port.trim();
+    let sock: SocketAddr = format!("127.0.0.1:{}", p)
+        .parse()
+        .map_err(|_| crate::tf!("无效端口：{}", p))?;
+    let t0 = Instant::now();
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
+        .map_err(|e| crate::tf!("连接 127.0.0.1:{} 失败：{}", p, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let payload = serde_json::json!({
+        "model": "local",
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 128,
+        "temperature": 0.2,
+        "stream": false
+    })
+    .to_string();
+    let fallback_key = port_api_key(p);
+    let eff_bearer = bearer
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or(fallback_key.as_deref());
+    let auth_hdr = match eff_bearer
+        .map(|k| k.trim().replace(['\r', '\n'], ""))
+        .filter(|k| !k.is_empty())
+    {
+        Some(k) => format!("Authorization: Bearer {}\r\n", k),
+        None => String::new(),
+    };
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
+        p,
+        payload.len(),
+        auth_hdr,
+        payload
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| crate::tf!("发送请求失败：{}", e))?;
+
+    const MAX_RESP_BYTES: usize = 2 * 1024 * 1024;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total: Option<usize> = None;
+    let mut is_chunked = false;
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remain = MAX_RESP_BYTES.saturating_sub(buf.len());
+                if remain == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n.min(remain)]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let header = String::from_utf8_lossy(&buf[..pos]);
+                        for line in header.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    if let Ok(len) = v.trim().parse::<usize>() {
+                                        expected_total = Some((pos + 4).saturating_add(len));
+                                    }
+                                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                                    && v.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if buf.len() >= MAX_RESP_BYTES {
+                    break;
+                }
+                if expected_total.is_some_and(|total| buf.len() >= total) {
+                    break;
+                }
+                if is_chunked && header_end.is_some_and(|hend| chunked_body_complete(&buf[hend..])) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let text = String::from_utf8_lossy(&buf);
+    let Some((hdr, raw_body)) = text.split_once("\r\n\r\n") else {
+        return Err(crate::i18n::t("服务端未返回有效 HTTP 响应（可能仍在加载或已超时）").to_string());
+    };
+    let status_line = hdr.lines().next().unwrap_or("");
+    let body = if is_chunked {
+        decode_chunked_body(raw_body)
+    } else {
+        raw_body.to_string()
+    };
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        if let Err(e) = parse_quick_chat_json(&body, elapsed_ms) {
+            return Err(format!("{} — {}", status_line.trim(), e));
+        }
+        return Err(crate::tf!("请求失败：{}", status_line.trim()));
+    }
+    parse_quick_chat_json(&body, elapsed_ms)
+}
+
 /// 解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体。
 fn decode_chunked_body(raw: &str) -> String {
     let bytes = raw.as_bytes();

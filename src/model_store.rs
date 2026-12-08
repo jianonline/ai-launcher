@@ -117,6 +117,15 @@ pub struct ModelParams {
     /// KV 缓存类型：llama.cpp (-ctk/-ctv: f16/q8_0/q4_0)；Strata (--kv: int8/q4_0/k8v4/fp8/k8v8/fp16)；空=引擎默认
     #[serde(deserialize_with = "string_or_number")]
     pub kv: String,
+    /// llama.cpp 专用：伴随分片 / Qwen4 N-gram 权重 (--shard)
+    #[serde(deserialize_with = "string_or_number")]
+    pub shard: String,
+    /// llama.cpp 专用：投机解码类型（如 draft-mtp / ngram-simple / ngram-map-k / ngram-mod / none）(--spec-type)
+    #[serde(deserialize_with = "string_or_number")]
+    pub spec_type: String,
+    /// llama.cpp 专用：投机解码最大草稿步数（如 3 / 4 / 8）(--spec-draft-n-max)
+    #[serde(deserialize_with = "string_or_number")]
+    pub spec_draft_n_max: String,
     /// llama.cpp 专用：物理批大小 (-ub / --ubatch-size)
     #[serde(deserialize_with = "string_or_number")]
     pub ubatch: String,
@@ -231,13 +240,34 @@ pub struct ModelParams {
     /// Strata 专用：自动调参允许尝试轻微改变措辞的加速项 (--tune-allow-small)
     #[serde(deserialize_with = "bool_or_false")]
     pub tune_allow_small: bool,
+    /// Strata 专用：Qwen4 PLE 权重路径 (--ple-gguf)
+    #[serde(deserialize_with = "string_or_number")]
+    pub ple_gguf: String,
+    /// Strata 专用：Qwen4 N-gram 权重路径 (--ngram)
+    #[serde(deserialize_with = "string_or_number")]
+    pub ngram: String,
 }
 
-/// 模型库（多个 llama 模型）。
+/// 用户自定义调参预设（持久化在 models.json，可跨模型一键套用）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TunePreset {
+    #[serde(deserialize_with = "string_or_number")]
+    pub name: String,
+    /// 适用引擎："llama" 或 "strata"
+    #[serde(deserialize_with = "string_or_number")]
+    pub engine: String,
+    #[serde(deserialize_with = "params_or_default")]
+    pub params: ModelParams,
+}
+
+/// 模型库（多个 llama / Strata 模型及自定义调参预设）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelStore {
     #[serde(default)]
     pub models: Vec<LlamaModel>,
+    #[serde(default)]
+    pub presets: Vec<TunePreset>,
 }
 
 impl ModelStore {
@@ -321,14 +351,33 @@ impl ModelStore {
             false
         }
     }
+
+    /// 新增或更新自定义调参预设（按 engine + name 不区分大小写去重）。
+    pub fn upsert_preset(&mut self, preset: TunePreset) {
+        if let Some(existing) = self.presets.iter_mut().find(|p| {
+            p.engine.eq_ignore_ascii_case(&preset.engine)
+                && p.name.eq_ignore_ascii_case(&preset.name)
+        }) {
+            *existing = preset;
+        } else {
+            self.presets.push(preset);
+        }
+    }
+
+    /// 删除指定引擎下的自定义预设。
+    pub fn remove_preset(&mut self, engine: &str, name: &str) {
+        self.presets.retain(|p| {
+            !(p.engine.eq_ignore_ascii_case(engine) && p.name.eq_ignore_ascii_case(name))
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// ModelParams 全部 46 个 JSON key（旧 33 项 + 新版 llama.cpp / Strata 13 项）。
-    const PARAM_KEYS: [&str; 46] = [
+    /// ModelParams 全部 49 个 JSON key（含 shard / ple_gguf / ngram）。
+    const PARAM_KEYS: [&str; 51] = [
         "ctx",
         "ngl",
         "fa",
@@ -337,6 +386,9 @@ mod tests {
         "parallel",
         "extra",
         "kv",
+        "shard",
+        "spec_type",
+        "spec_draft_n_max",
         "ubatch",
         "n_cpu_moe",
         "fit",
@@ -375,6 +427,8 @@ mod tests {
         "kv_prealloc",
         "kv_offload",
         "tune_allow_small",
+        "ple_gguf",
+        "ngram",
     ];
 
     #[test]
@@ -446,5 +500,36 @@ mod tests {
         let text = serde_json::to_string_pretty(&store).unwrap();
         let back: ModelStore = serde_json::from_str(&text).unwrap();
         assert_eq!(back, store);
+    }
+
+    #[test]
+    fn test_custom_presets_crud_and_backwards_compat() {
+        let legacy_json = r#"{"models":[]}"#;
+        let mut store: ModelStore = serde_json::from_str(legacy_json).unwrap();
+        assert!(store.presets.is_empty());
+
+        let mut p1 = ModelParams::default();
+        p1.ctx = "131072".into();
+        p1.spec_type = "draft-mtp".into();
+        store.upsert_preset(TunePreset {
+            name: "Qwen4-128K".into(),
+            engine: "llama".into(),
+            params: p1.clone(),
+        });
+        assert_eq!(store.presets.len(), 1);
+        assert_eq!(store.presets[0].params.spec_type, "draft-mtp");
+
+        let mut p2 = p1;
+        p2.spec_draft_n_max = "3".into();
+        store.upsert_preset(TunePreset {
+            name: "qwen4-128k".into(),
+            engine: "llama".into(),
+            params: p2,
+        });
+        assert_eq!(store.presets.len(), 1, "同名不区分大小写应覆盖而非重复");
+        assert_eq!(store.presets[0].params.spec_draft_n_max, "3");
+
+        assert!(store.remove_preset("llama", "Qwen4-128K"));
+        assert!(store.presets.is_empty());
     }
 }

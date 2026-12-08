@@ -5,6 +5,58 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.23] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `.bat`/`.sh` 脚本中 `%MMPROJ%` / `%NGRAM%` 等变量引用在调参页识别错误的问题 (`src/script/tune.rs`、`src/ui/tune.rs`)**：
+  - `TuneParams::from_content()` 新增 `from_content_in(content, script_dir)`，解析 `--mmproj` 与 `--shard` 时自动调用 `expand_script_vars()` 展开 `set "MMPROJ=..."` / `set "NGRAM=..."` / `export` 与 `%~dp0` 变量，不再显示字面量 `%MMPROJ%` 并误报「视觉文件不存在」。
+  - `apply_tune()` 写回 `--mmproj` / `--shard` 时具备变量感知能力：路径未改动时保留脚本原有的 `"%MMPROJ%"` / `"%NGRAM%"` 引用不被硬编码覆盖；路径改动时优先原地更新对应的 `set "VAR=..."` 变量定义。
+- **修复 Qwen4 `00001-of-00002` + `--shard` N-gram 伴随分片误判缺分片拦截启动的问题 (`src/ui/helpers.rs`、`src/main.rs`、`src/ui/library.rs`)**：
+  - 当模型仅缺 1 个标准分片且已配置有效 `--shard` 伴随分片时，不再拦截启动，并在模型库卡片中以绿色 `--shard 已挂载 ✓` 替代红色缺分片告警。
+
+#### 新增与改进 (Added & Improved)
+- **完整补齐 `llama.cpp` 对 Qwen4 的全链路支持（`--shard` + `ngram/` 子目录扫描 + MTP 投机解码）(`src/model_store.rs`、`src/script/mod.rs`、`src/script/launch.rs`、`src/script/tune.rs`、`src/ui/library.rs`、`src/ui/tune.rs`、`src/ui/panels.rs`)**：
+  - `find_model_companions()` 扩展扫描 `ngram/`、`ngrm/`、`ple/`、`mtp/`、`companions/` 一级子目录；扫描入库时自动为 `llama.cpp` 模型绑定 `--shard`（指向 `ngram/*.gguf`），为 Strata 模型自动绑定 `--ple-gguf` / `--ngram`。
+  - `ModelParams`、`TuneParams`、`build_llama_direct_args()`、`apply_tune()` 与调参页全链路新增 **`--shard`**（伴随分片 / N-gram 权重）、**`--spec-type`**（支持 `draft-mtp` / `ngram-simple` / `ngram-map-k` / `ngram-mod` / `none`）与 **`--spec-draft-n-max`**（投机步数，Qwen4 `draft-mtp` 推荐 `3`）；模型详情页「关联组件」提供一键 **「设为 --shard」**。
+- **Strata 高级配置伴随文件选择器与一键自动补全 (`src/ui/tune.rs`、`src/ui/panels.rs`、`src/main.rs`)**：
+  - 为 Strata 调参页「高级参数」中的 `qwen4_mtp`、`ple_gguf`、`ngram` 与 `tokenizer` 补齐图形化 **「浏览…」** / **「清除」** 按钮，并新增一键 **「自动扫描补全」**，自动扫描主模型目录及子目录填入未设置的组件路径。
+- **Strata 直启伴随权重与双引擎实时显存预估 (`src/model_store.rs`、`src/script/launch.rs`、`src/ui/tune.rs`)**：
+  - 模型库 Strata 直启参数 `ModelParams` 新增 `ple_gguf` 与 `ngram` 字段（支持浏览/清除与启动前存在性校验，直启自动拼接 `--ple-gguf` / `--ngram`）。
+  - 将实时显存与 KV 缓存交互预估扩展至 **Strata 模型调参页**（GGUF 精确计算，`.strata` 按权重 + 经验 KV 估算）与 **`llama.cpp` 脚本调参页**（10 秒 TTL 缓存主模型路径，零每帧读盘）。
+- **内置轻量「快速测试对话」烟雾测试抽屉 (`src/script/metrics.rs`、`src/ui/panels.rs`、`src/main.rs`)**：
+  - 在运行中的 `llama.cpp` / Strata 脚本详情页与模型详情页新增可折叠 **「快速测试对话」** 面板，通过零依赖原生 TCP HTTP/1.1 直连 `/v1/chat/completions`（自动携带 Strata Bearer Key），实时展示耗时、输出 token 数、生成速度（t/s）、可折叠思考过程与正文回复。
+- **模型库用户自定义调参预设 (`src/model_store.rs`、`src/ui/tune.rs`、`src/ui/panels.rs`)**：
+  - `models.json` 新增向后兼容的 `presets` 字段，在模型调参页与模型详情页新增 **「自定义预设」** 工具栏，支持按引擎保存命名预设（自动剥离模型专属伴随路径以防误串）、一键套用与删除。
+- **四语言 i18n 100% 同步 (`src/i18n/{en,zh_tw,ja,ko}.rs`)** 与新增单元测试 (`src/script/tests.rs`、`src/model_store.rs`)。
+
+### English
+
+#### Fixed
+- **Fixed `%MMPROJ%` / `%NGRAM%` batch variable expansion in `.bat`/`.sh` script parsing (`src/script/tune.rs`, `src/ui/tune.rs`)**:
+  - Added `TuneParams::from_content_in(content, script_dir)` so `--mmproj` and `--shard` values expand script variables (`set "MMPROJ=..."`, `set "NGRAM=..."`, `export`, `%~dp0`) instead of showing literal `%MMPROJ%` and triggering false missing-file warnings.
+  - Made `apply_tune()` variable-aware for `--mmproj` and `--shard`: preserves `%VAR%` references when unchanged and updates the `set "VAR=..."` definition in place when modified.
+- **Fixed false missing-shard launch block for Qwen4 `00001-of-00002` + `--shard` setups (`src/ui/helpers.rs`, `src/main.rs`, `src/ui/library.rs`)**:
+  - Models missing 1 shard with a valid `--shard` companion file are no longer blocked at launch and display a green `--shard mounted ✓` badge in the Model Library.
+
+#### Added & Improved
+- **Full `llama.cpp` Qwen4 support (`--shard`, `ngram/` subdirectory discovery, and MTP speculative decoding)**:
+  - `find_model_companions()` now scans `ngram/`, `ngrm/`, `ple/`, `mtp/`, and `companions/` subdirectories and auto-binds `--shard` (for `llama.cpp`) or `--ple-gguf` / `--ngram` (for Strata) during library scan.
+  - Added first-class `--shard`, `--spec-type` (`draft-mtp`, `ngram-simple`, `ngram-map-k`, `ngram-mod`, `none`), and `--spec-draft-n-max` support across `ModelParams`, `TuneParams`, direct launch args, script write-back, and Tune UI, plus one-click **Set as --shard** in Model Detail.
+- **Strata Advanced Config companion pickers & one-click Auto-Scan & Fill**:
+  - Added graphical **Browse…** / **Clear** buttons for `qwen4_mtp`, `ple_gguf`, `ngram`, and `tokenizer` in Strata Script Tune, plus an **Auto-Scan & Fill** button.
+- **Strata direct-launch companion weights & expanded live VRAM estimation**:
+  - Added `ple_gguf` and `ngram` fields to `ModelParams` with pre-launch validation and automatic `--ple-gguf` / `--ngram` emission on Strata direct launch.
+  - Extended interactive live VRAM estimation to Strata Model Tune and `llama.cpp` Script Tune.
+- **Built-in lightweight "Quick Chat Test" drawer (`src/script/metrics.rs`, `src/ui/panels.rs`)**:
+  - Added a collapsible smoke-test drawer on running `llama.cpp` / Strata detail views sending a zero-dependency TCP HTTP/1.1 request to `/v1/chat/completions` (auto-attaching Strata Bearer keys) and displaying latency, tokens, tok/s, collapsible reasoning, and reply.
+- **Model Library custom tune presets (`src/model_store.rs`, `src/ui/tune.rs`, `src/ui/panels.rs`)**:
+  - Added backwards-compatible `presets` storage in `models.json` with Save / Apply / Delete controls per engine while preserving model-specific companion paths.
+- **100% 4-language i18n parity (`src/i18n/{en,zh_tw,ja,ko}.rs`)** and expanded unit tests (`src/script/tests.rs`, `src/model_store.rs`).
+
+---
+
 ## [v1.3.22] - 2026-12-07
 
 ### 简体中文
