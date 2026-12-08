@@ -1635,14 +1635,15 @@ pub fn is_auxiliary_model_file(path: &Path) -> bool {
         return true;
     }
     stem.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|t| matches!(t, "ple" | "mtp" | "ngram" | "ngrm"))
+        .any(|t| matches!(t, "ple" | "mtp" | "ngram" | "ngrm" | "dflash" | "dflash2"))
 }
 
-/// 模型同目录下自动探测到的 Qwen4 / Strata 伴随组件（PLE、MTP、N-gram、Tokenizer）。
+/// 模型同目录下自动探测到的 Qwen4 / Strata 伴随组件（PLE、MTP、DFlash2、N-gram、Tokenizer）。
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct ModelCompanions {
     pub ple_gguf: Option<String>,
     pub mtp: Option<String>,
+    pub dflash: Option<String>,
     pub ngram: Option<String>,
     pub tokenizer: Option<String>,
 }
@@ -1651,6 +1652,7 @@ impl ModelCompanions {
     pub fn is_empty(&self) -> bool {
         self.ple_gguf.is_none()
             && self.mtp.is_none()
+            && self.dflash.is_none()
             && self.ngram.is_none()
             && self.tokenizer.is_none()
     }
@@ -1704,7 +1706,7 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if matches!(sub.as_str(), "ngram" | "ngrm" | "ple" | "mtp" | "companions") {
+            if matches!(sub.as_str(), "ngram" | "ngrm" | "ple" | "mtp" | "dflash" | "dflash2" | "draft" | "companions") {
                 if let Ok(sub_rd) = std::fs::read_dir(p) {
                     for se in sub_rd.flatten() {
                         let sp = se.path();
@@ -1734,6 +1736,7 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
     }
     let mut ple_cands: Vec<(usize, String, String)> = Vec::new();
     let mut mtp_cands: Vec<(u8, usize, String, String)> = Vec::new();
+    let mut dflash_cands: Vec<(u8, usize, String, String)> = Vec::new();
     let mut ngram_cands: Vec<(u8, usize, String, String)> = Vec::new();
 
     for p in scan_files {
@@ -1773,6 +1776,11 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
         } else if matches!(ext.as_str(), "strata" | "gguf") && tokens.contains(&"mtp") {
             let ext_rank: u8 = if strata_model == (ext == "strata") { 0 } else { 1 };
             mtp_cands.push((ext_rank, overlap, fname_low, path_str));
+        } else if matches!(ext.as_str(), "strata" | "gguf")
+            && (tokens.contains(&"dflash") || tokens.contains(&"dflash2") || cand_stem.contains("dflash"))
+        {
+            let ext_rank: u8 = if strata_model == (ext == "strata") { 0 } else { 1 };
+            dflash_cands.push((ext_rank, overlap, fname_low, path_str));
         } else if tokens.contains(&"ngram")
             || tokens.contains(&"ngrm")
             || cand_stem.contains("n-gram")
@@ -1792,6 +1800,13 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
             .then_with(|| a.2.cmp(&b.2))
     });
     out.mtp = mtp_cands.into_iter().next().map(|(_, _, _, p)| p);
+
+    dflash_cands.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    out.dflash = dflash_cands.into_iter().next().map(|(_, _, _, p)| p);
 
     ngram_cands.sort_by(|a, b| {
         a.0.cmp(&b.0)

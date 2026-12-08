@@ -1540,12 +1540,14 @@ pub fn save_strata_params_to_config(
         }
     }
 
-    // 顶层 drafting 字段（Qwen4 qwen4exp_q4_lite 等运行配置原生支持）
+    // 顶层 drafting 字段（Strata 0.2.29+ Qwen4 等运行配置原生支持 mtp / dflash2 / auto / off）
     let is_qwen4 = obj
         .get("arch")
         .and_then(|a| a.as_str())
         .is_some_and(|a| a.eq_ignore_ascii_case("qwen4exp_q4_lite"));
-    let supports_top_drafting = is_qwen4 || obj.contains_key("drafting");
+    let supports_top_drafting = is_qwen4
+        || obj.contains_key("drafting")
+        || matches!(p.drafting.trim(), "dflash2" | "mtp" | "auto" | "off");
     if supports_top_drafting {
         let dr = p.drafting.trim();
         if dr.is_empty() {
@@ -1806,12 +1808,15 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
 pub struct StrataConfigExtra {
     pub vram_reserve_mib: String, // vram_reserve_mib（显存预留 MiB）
     pub resource_profile: String, // ui_resource_profile（"" / performance / balanced / memory）
-    pub spec: String,             // --spec（投机步数，如 4）
-    pub spec_min_p: String,       // --spec-min-p（投机最小概率阈值，如 0.5）
+    pub spec: String,             // --spec（投机步数，如 4 / 6）
+    pub spec_min_p: String,       // --spec-min-p（MTP 投机最小概率阈值，如 0.5）
+    pub dflash: String,           // --dflash（Strata 0.2.29+ DFlash2 草稿模型路径）
+    pub draft_conf: String,       // --draft-conf（DFlash2 草稿置信阈值，如 0.35）
+    pub draft_cap: String,        // --draft-cap（DFlash2 窗口上限，默认 6）
     pub expert_cache: String,     // --expert-cache（auto / on / off / 数值）
     pub prefill: String,          // --prefill（auto 等）
     pub ple_gguf: String,         // --ple-gguf（Qwen4 PLE 权重路径）
-    pub qwen4_mtp: String,        // qwen4_mtp（Qwen4 MTP .strata 路径）
+    pub qwen4_mtp: String,        // qwen4_mtp（Qwen4 官方新版 MTP .strata 路径）
     pub qwen4_mtp_mode: String,   // qwen4_mtp_mode（"" / auto / on / off）
     pub ngram: String,            // --ngram / ngram / qwen4_ngram（Qwen4 N-gram 预测表路径）
     pub thinking: String,         // thinking / ui_thinking_written（"" / on / off）
@@ -1842,6 +1847,9 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
             .to_string(),
         spec: flag_value(&eff, "--spec").unwrap_or_default(),
         spec_min_p: flag_value(&eff, "--spec-min-p").unwrap_or_default(),
+        dflash: flag_value(&eff, "--dflash").unwrap_or_default(),
+        draft_conf: flag_value(&eff, "--draft-conf").unwrap_or_default(),
+        draft_cap: flag_value(&eff, "--draft-cap").unwrap_or_default(),
         expert_cache: flag_value(&eff, "--expert-cache").unwrap_or_default(),
         prefill: flag_value(&eff, "--prefill").unwrap_or_default(),
         ple_gguf: flag_value(&eff, "--ple-gguf").unwrap_or_default(),
@@ -1912,6 +1920,7 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
             .and_then(|s| s.as_str())
             .map(str::to_string),
     );
+    push("DFlash2", flag_value(&eff, "--dflash"));
     push(
         "N-gram",
         flag_value(&eff, "--ngram")
@@ -2013,6 +2022,9 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
     for (flag, val) in [
         ("--spec", &extra.spec),
         ("--spec-min-p", &extra.spec_min_p),
+        ("--dflash", &extra.dflash),
+        ("--draft-conf", &extra.draft_conf),
+        ("--draft-cap", &extra.draft_cap),
         ("--expert-cache", &extra.expert_cache),
         ("--prefill", &extra.prefill),
         ("--ple-gguf", &extra.ple_gguf),

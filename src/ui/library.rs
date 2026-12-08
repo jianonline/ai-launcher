@@ -1687,6 +1687,20 @@ impl App {
             .filter(|(exists, _)| *exists)
             .map(|(_, sz)| *sz)
             .sum();
+        let comps_all: Vec<script::ModelCompanions> = self
+            .model_store
+            .models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                if status_all[i].0 {
+                    model_companions_cached(ui.ctx(), &m.path)
+                } else {
+                    script::ModelCompanions::default()
+                }
+            })
+            .collect();
+        let (shared_list, shared_map) = collect_shared_companions(&self.model_store.models, &comps_all);
         if total_bytes > 0 {
             ui.label(
                 egui::RichText::new(crate::tf!(
@@ -1697,6 +1711,46 @@ impl App {
                 .weak()
                 .size(11.5),
             );
+        }
+        if !shared_list.is_empty() {
+            let mut reveal_shared: Option<std::path::PathBuf> = None;
+            egui::CollapsingHeader::new(crate::tf!("共享伴随文件 ({})", shared_list.len()))
+                .id_salt("library_shared_companions")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for sc in &shared_list {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::chip(ui, sc.kind, egui::Color32::from_rgb(80, 195, 220));
+                            let fname = std::path::Path::new(&sc.path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&sc.path);
+                            let sz = file_size_cached(&sc.path);
+                            let name_txt = if sz > 0 {
+                                format!("{} ({})", fname, fmt_bytes(sz))
+                            } else {
+                                fname.to_string()
+                            };
+                            ui.label(egui::RichText::new(name_txt).strong().size(11.5))
+                                .on_hover_text(&sc.path);
+                            ui.label(
+                                egui::RichText::new(crate::tf!(
+                                    "被 {} 个模型共享：{}",
+                                    sc.models.len(),
+                                    sc.models.join("、")
+                                ))
+                                .weak()
+                                .size(11.0),
+                            );
+                            if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                                reveal_shared = Some(std::path::PathBuf::from(&sc.path));
+                            }
+                        });
+                    }
+                });
+            if let Some(p) = reveal_shared {
+                reveal_in_file_manager(&p);
+            }
         }
 
         // 自动分类筛选栏 + 搜索框
@@ -2467,22 +2521,56 @@ impl App {
                         } else {
                             egui::RichText::new(i18n::t("未关联视觉文件")).weak()
                         };
-                        ui.label(vision_text.size(11.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(vision_text.size(11.0));
+                            if !m.mmproj.trim().is_empty() {
+                                let vk = fast_path_key(&m.mmproj);
+                                if let Some(sharers) = shared_map.get(&vk) {
+                                    theme::chip(
+                                        ui,
+                                        &crate::tf!("共享 ×{}", sharers.len()),
+                                        egui::Color32::from_rgb(80, 195, 220),
+                                    )
+                                    .on_hover_text(crate::tf!(
+                                        "被 {} 个模型共享：{}",
+                                        sharers.len(),
+                                        sharers.join("、")
+                                    ));
+                                }
+                            }
+                        });
 
-                        // 同目录 Qwen4 / Strata 伴随组件（PLE / MTP / N-gram / Tokenizer）
+                        // 同目录 Qwen4 / Strata 伴随组件（PLE / MTP / DFlash2 / N-gram / Tokenizer）
                         if file_exists {
-                            let comps = model_companions_cached(ui.ctx(), &m.path);
+                            let comps = &comps_all[idx];
                             if !comps.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
                                     let comp_color = egui::Color32::from_rgb(130, 195, 255);
                                     for (lbl, opt) in [
                                         ("PLE ✓", comps.ple_gguf.as_deref()),
                                         ("MTP ✓", comps.mtp.as_deref()),
+                                        ("DFlash2 ✓", comps.dflash.as_deref()),
                                         ("N-gram ✓", comps.ngram.as_deref()),
                                         ("Tokenizer ✓", comps.tokenizer.as_deref()),
                                     ] {
                                         if let Some(p) = opt {
-                                            theme::chip(ui, lbl, comp_color).on_hover_text(p);
+                                            let key = fast_path_key(p);
+                                            if let Some(sharers) = shared_map.get(&key) {
+                                                let chip_lbl = format!("{} ×{}", lbl, sharers.len());
+                                                let tip = format!(
+                                                    "{}\n{}",
+                                                    p,
+                                                    crate::tf!(
+                                                        "被 {} 个模型共享：{}",
+                                                        sharers.len(),
+                                                        sharers.join("、")
+                                                    )
+                                                );
+                                                theme::chip(ui, &chip_lbl, egui::Color32::from_rgb(80, 195, 220))
+                                                    .on_hover_text(tip);
+                                            } else {
+                                                theme::chip(ui, lbl, comp_color).on_hover_text(p);
+                                            }
                                         }
                                     }
                                 });
@@ -2733,6 +2821,85 @@ impl App {
             }
         }
     }
+}
+
+/// 零磁盘 IO 的路径归一化键（供 UI 每帧统计共享伴随文件使用，避免 `canonicalize` 阻塞界面）。
+fn fast_path_key(p: &str) -> String {
+    let s = p.trim();
+    let cleaned = s
+        .strip_prefix(r"\\?\")
+        .unwrap_or(s)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    if cfg!(any(target_os = "windows", target_os = "macos")) {
+        cleaned.to_ascii_lowercase()
+    } else {
+        cleaned
+    }
+}
+
+/// 被多个模型共享的伴随文件摘要（视觉 / MTP / DFlash2 / 分片 / PLE / N-gram）。
+struct SharedCompanion {
+    kind: &'static str,
+    path: String,
+    models: Vec<String>,
+}
+
+/// 统计被 2 个及以上模型共享的伴随文件，返回 `(共享列表, 归一化路径 -> 共享模型名列表)`。
+fn collect_shared_companions(
+    models: &[LlamaModel],
+    comps_all: &[script::ModelCompanions],
+) -> (Vec<SharedCompanion>, std::collections::HashMap<String, Vec<String>>) {
+    use std::collections::HashMap;
+    let mut groups: HashMap<String, (&'static str, String, Vec<String>)> = HashMap::new();
+    let mut record = |kind: &'static str, raw_path: &str, model_name: &str| {
+        let p = raw_path.trim();
+        if p.is_empty() {
+            return;
+        }
+        let key = fast_path_key(p);
+        let entry = groups
+            .entry(key)
+            .or_insert_with(|| (kind, p.to_string(), Vec::new()));
+        if !entry.2.iter().any(|n| n == model_name) {
+            entry.2.push(model_name.to_string());
+        }
+    };
+    for (idx, m) in models.iter().enumerate() {
+        record(i18n::t("视觉"), &m.mmproj, &m.name);
+        record("--shard", &m.params.shard, &m.name);
+        record("PLE", &m.params.ple_gguf, &m.name);
+        record("N-gram", &m.params.ngram, &m.name);
+        if let Some(c) = comps_all.get(idx) {
+            if let Some(ref p) = c.mtp {
+                record("MTP", p, &m.name);
+            }
+            if let Some(ref p) = c.dflash {
+                record("DFlash2", p, &m.name);
+            }
+            if let Some(ref p) = c.ple_gguf {
+                record("PLE", p, &m.name);
+            }
+            if let Some(ref p) = c.ngram {
+                record("N-gram", p, &m.name);
+            }
+        }
+    }
+    let mut list: Vec<SharedCompanion> = Vec::new();
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for (key, (kind, path, names)) in groups {
+        if names.len() >= 2 {
+            map.insert(key, names.clone());
+            list.push(SharedCompanion {
+                kind,
+                path,
+                models: names,
+            });
+        }
+    }
+    list.sort_by(|a, b| b.models.len().cmp(&a.models.len()).then_with(|| a.path.cmp(&b.path)));
+    (list, map)
 }
 
 /// 重扫单个模型同目录及子目录的视觉与伴随权重（mmproj / --shard / --ple-gguf / --ngram），

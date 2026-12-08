@@ -5,6 +5,38 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.30] - 2026-12-08
+
+### 简体中文
+
+#### 新增与改进 (Added & Improved)
+- **跟进 Strata 0.2.29（适配阿里 Qwen 官方新版 MTP 草稿层与可选 DFlash2 投机采样器） (`src/script/mod.rs`, `src/script/tune.rs`, `src/ui/tune.rs`, `src/ui/panels.rs`)**：
+  - `is_auxiliary_model_file` 与 `find_model_companions` 新增识别 `dflash` / `dflash2` 草稿模型权重（含 `dflash/`、`dflash2/`、`draft/` 子目录），导入文件夹时自动跳过避免误当主模型入库。
+  - `StrataConfigExtra` 与 Strata 运行配置高级参数区新增 **`--dflash`**（DFlash2 草稿权重路径，支持浏览/清除/存在性校验/自动扫描补全）、**`--draft-conf`**（置信阈值，推荐 `0.35`）与 **`--draft-cap`**（草稿窗口上限，默认 `6`），顶层 `drafting` 支持任意 Strata 配置直接写入 `mtp` / `dflash2` / `auto` / `off`。
+  - 模型库与脚本调参页的 Strata 场景预设更新 **「Qwen4-35B 推荐」**（阿里官方新版 MTP）并新增 **「Qwen4 DFlash2 加速」** 一键预设。
+- **多模型共享伴随文件可视化（视觉 / MTP / DFlash2 / 分片 / PLE / N-gram） (`src/ui/library.rs`)**：
+  - 模型库顶部新增可折叠 **「共享伴随文件 (N)」** 面板，汇总列出所有被 2 个及以上模型共用的视觉、MTP、DFlash2、`--shard`、PLE 与 N-gram 文件（含类型微标、体积、共享模型清单与一键「打开所在位置」）。
+  - 每张模型卡片的视觉行与伴随组件徽标旁自动标注 **`共享 ×N`**（悬停显示全部共享模型名），并采用零磁盘 IO 路径归一化（`fast_path_key`）避免界面卡顿。
+- **侧边栏一键筛选失效脚本 (`src/main.rs`, `src/ui/panels.rs`)**：
+  - 左侧边栏 **`⚠ 失效脚本 (N)`** 升级为可点击筛选开关，点击即可切换「仅看失效脚本」，失效项归零时自动退出筛选。
+- **四语言 i18n 100% 同步 (`src/i18n/{en,zh_tw,ja,ko}.rs`)**（1112 条零缺失、零重复、零占位符错配）。
+
+### English
+
+#### Added & Improved
+- **Strata 0.2.29 support (official Qwen new MTP draft layer & opt-in DFlash2 speculative sampler) (`src/script/mod.rs`, `src/script/tune.rs`, `src/ui/tune.rs`, `src/ui/panels.rs`)**:
+  - Extended `is_auxiliary_model_file` and `find_model_companions` to recognize `dflash` / `dflash2` draft weights (including `dflash/`, `dflash2/`, `draft/` subdirectories) so folder scans never import them as standalone models.
+  - Added `--dflash`, `--draft-conf` (recommended `0.35`), and `--draft-cap` (default `6`) to `StrataConfigExtra` and the Strata runtime config UI (with Browse, Clear, existence check, and Auto-scan fill); top-level `drafting` now supports `mtp` / `dflash2` / `auto` / `off` cleanly.
+  - Updated **Qwen4-35B Recommended** preset to official MTP and added a **Qwen4 DFlash2 Boost** preset in both Model Library and Script Tuning tabs.
+- **Multi-model shared companion file visibility (Vision / MTP / DFlash2 / Shard / PLE / N-gram) (`src/ui/library.rs`)**:
+  - Added a collapsible **Shared Companion Files (N)** summary panel in the Model Library listing every companion file referenced by 2+ models with type chip, size, sharing model list, and Reveal in File Manager button.
+  - Added **`Shared ×N`** badges on model cards next to shared vision and companion chips using zero-IO path normalization (`fast_path_key`).
+- **One-click broken-script filter in sidebar (`src/main.rs`, `src/ui/panels.rs`)**:
+  - Upgraded **`⚠ Broken Scripts (N)`** to an interactive filter pill that toggles showing broken scripts only.
+- **100% 4-language i18n sync (`src/i18n/{en,zh_tw,ja,ko}.rs`)** (1112 keys, zero missing/duplicates/placeholder mismatches).
+
+---
+
 ## [v1.3.29] - 2026-12-08
 
 ### 简体中文

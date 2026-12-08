@@ -713,12 +713,23 @@ impl App {
                         }
                         if ui
                             .small_button(i18n::t("Qwen4-35B 推荐"))
-                            .on_hover_text(i18n::t("64k 上下文 + int8 KV + 自动预测草稿 + 单并发"))
+                            .on_hover_text(i18n::t("64k 上下文 + int8 KV + 阿里官方新版 MTP 草稿 + 单并发"))
                             .clicked()
                         {
                             self.m_edit.ctx = "64k".to_string();
                             self.m_edit.kv = "int8".to_string();
-                            self.m_edit.drafting = "auto".to_string();
+                            self.m_edit.drafting = "mtp".to_string();
+                            self.m_edit.parallel = "1".to_string();
+                            dirty = true;
+                        }
+                        if ui
+                            .small_button(i18n::t("Qwen4 DFlash2 加速"))
+                            .on_hover_text(i18n::t("Strata 0.2.29+ 可选 DFlash2 投机采样器（RTX 20+ 约占 0.8GB）：64k + int8 KV + dflash2"))
+                            .clicked()
+                        {
+                            self.m_edit.ctx = "64k".to_string();
+                            self.m_edit.kv = "int8".to_string();
+                            self.m_edit.drafting = "dflash2".to_string();
                             self.m_edit.parallel = "1".to_string();
                             dirty = true;
                         }
@@ -2338,12 +2349,22 @@ impl App {
             }
             if ui
                 .small_button(i18n::t("Qwen4-35B 推荐"))
-                .on_hover_text(i18n::t("64k 上下文 + int8 KV + 自动预测草稿 + 单并发"))
+                .on_hover_text(i18n::t("64k 上下文 + int8 KV + 阿里官方新版 MTP 草稿 + 单并发"))
                 .clicked()
             {
                 p.context = "64k".to_string();
                 p.kv = "int8".to_string();
-                p.drafting = "auto".to_string();
+                p.drafting = "mtp".to_string();
+                p.parallel = "1".to_string();
+            }
+            if ui
+                .small_button(i18n::t("Qwen4 DFlash2 加速"))
+                .on_hover_text(i18n::t("Strata 0.2.29+ 可选 DFlash2 投机采样器（RTX 20+ 约占 0.8GB）：64k + int8 KV + dflash2"))
+                .clicked()
+            {
+                p.context = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "dflash2".to_string();
                 p.parallel = "1".to_string();
             }
             if ui
@@ -2776,6 +2797,7 @@ impl App {
             let picking_extra = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
             let has_qwen4_extra = !self.strata_extra_cfg.ple_gguf.trim().is_empty()
                 || !self.strata_extra_cfg.qwen4_mtp.trim().is_empty()
+                || !self.strata_extra_cfg.dflash.trim().is_empty()
                 || !self.strata_extra_cfg.ngram.trim().is_empty()
                 || !self.strata_extra_cfg.tokenizer.trim().is_empty();
             let cfg_comps = strata_cfg_companions_cached(ui.ctx(), &cfg_path);
@@ -3014,6 +3036,56 @@ impl App {
 
                             param_label(
                                 ui,
+                                i18n::t("DFlash2 权重 (--dflash)"),
+                                i18n::t("Strata 0.2.29+ 可选 DFlash2 投机草稿模型（如 Qwen4-35B-A3B-Dflash2）路径"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.dflash)
+                                        .desired_width((ui.available_width() - 170.0).clamp(140.0, 300.0))
+                                        .hint_text(i18n::t("可选，*dflash2* 权重路径")),
+                                );
+                                if ui.add_enabled(!picking_extra, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                    pick_extra_file = Some(3);
+                                }
+                                if !self.strata_extra_cfg.dflash.trim().is_empty()
+                                    && ui.button(i18n::t("清除")).clicked()
+                                {
+                                    self.strata_extra_cfg.dflash.clear();
+                                }
+                                let p = self.strata_extra_cfg.dflash.trim();
+                                if !p.is_empty() {
+                                    if file_exists_cached(p) {
+                                        ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                    } else {
+                                        ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("DFlash2 置信阈值 / 窗口上限"),
+                                i18n::t("--draft-conf 推荐 0.35；--draft-cap 为单步最大草稿窗口（默认 6）"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.draft_conf)
+                                        .desired_width(80.0)
+                                        .hint_text("0.35"),
+                                );
+                                ui.label(egui::RichText::new("--draft-cap").weak().size(11.0));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.draft_cap)
+                                        .desired_width(70.0)
+                                        .hint_text("6"),
+                                );
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
                                 i18n::t("Tokenizer 目录 (tokenizer)"),
                                 i18n::t("Qwen4 等 Strata 包外置分词器目录路径"),
                             );
@@ -3100,6 +3172,12 @@ impl App {
                     if self.strata_extra_cfg.ple_gguf.trim().is_empty() {
                         if let Some(v) = comps.ple_gguf {
                             self.strata_extra_cfg.ple_gguf = v;
+                            filled += 1;
+                        }
+                    }
+                    if self.strata_extra_cfg.dflash.trim().is_empty() {
+                        if let Some(v) = comps.dflash {
+                            self.strata_extra_cfg.dflash = v;
                             filled += 1;
                         }
                     }

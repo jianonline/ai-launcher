@@ -209,7 +209,7 @@ pub(crate) enum BgUiResult {
     },
     PickedStrataExtraFile {
         cfg_path: std::path::PathBuf,
-        /// 0 = qwen4_mtp, 1 = ple_gguf, 2 = ngram
+        /// 0 = qwen4_mtp, 1 = ple_gguf, 2 = ngram, 3 = dflash
         field: u8,
         path: Option<std::path::PathBuf>,
     },
@@ -453,6 +453,7 @@ struct App {
     sidebar_search: String,
     sidebar_search_focus: bool,
     sidebar_running_only: bool,
+    sidebar_broken_only: bool,
     sidebar_tag_filter: String,
     /// 外部占用端口一键结束进程的二次确认状态（6 秒内再点确认）
     confirm_kill_pid: Option<(u32, std::time::Instant)>,
@@ -742,6 +743,7 @@ impl App {
             sidebar_search: String::new(),
             sidebar_search_focus: false,
             sidebar_running_only: false,
+            sidebar_broken_only: false,
             sidebar_tag_filter: String::new(),
             confirm_kill_pid: None,
             library_search: String::new(),

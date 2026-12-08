@@ -606,7 +606,8 @@ impl eframe::App for App {
                         match field {
                             0 => self.strata_extra_cfg.qwen4_mtp = ps,
                             1 => self.strata_extra_cfg.ple_gguf = ps,
-                            _ => self.strata_extra_cfg.ngram = ps,
+                            2 => self.strata_extra_cfg.ngram = ps,
+                            _ => self.strata_extra_cfg.dflash = ps,
                         }
                     }
                 }
@@ -1287,14 +1288,22 @@ impl eframe::App for App {
                                 .map(|r| format!("{} — {}", s.name, r))
                         })
                         .collect();
-                    if !broken_scripts.is_empty() {
+                    if broken_scripts.is_empty() {
+                        self.sidebar_broken_only = false;
+                    } else {
                         ui.horizontal_wrapped(|ui| {
-                            theme::chip(
-                                ui,
-                                &crate::tf!("⚠ 失效脚本 ({})", broken_scripts.len()),
-                                theme::ERR,
-                            )
-                            .on_hover_text(broken_scripts.join("\n"));
+                            let lbl = crate::tf!("⚠ 失效脚本 ({})", broken_scripts.len());
+                            let tip = format!(
+                                "{}\n\n{}",
+                                i18n::t("点击切换仅看失效脚本"),
+                                broken_scripts.join("\n")
+                            );
+                            if theme::pill(ui, &lbl, self.sidebar_broken_only)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                self.sidebar_broken_only = !self.sidebar_broken_only;
+                            }
                         });
                         ui.add_space(2.0);
                     }
@@ -1325,6 +1334,12 @@ impl eframe::App for App {
                                 _ => true,
                             })
                             .filter(|s| !self.sidebar_running_only || s.running || s.loading)
+                            .filter(|s| {
+                                !self.sidebar_broken_only
+                                    || (!s.running
+                                        && !s.loading
+                                        && script_health_cached(ctx, &s.path, s.kind).is_some())
+                            })
                             .filter(|s| {
                                 search_q.is_empty()
                                     || s.name.to_ascii_lowercase().contains(&search_q)
