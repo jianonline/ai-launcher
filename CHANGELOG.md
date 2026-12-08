@@ -5,6 +5,30 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.36] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.3.35` 全平台 GitHub Actions 编译失败 (`E0603`, `src/script/mod.rs`)**：移除第 21 行多余的私有导入 `use metrics::read_tail_lines;`，解决其遮蔽 `pub use metrics::*;` 导致 `src/ui/helpers.rs` 调用 `script::read_tail_lines()` 报错 `function import 'read_tail_lines' is private` 的问题。
+- **修复设置页 GitHub Token 未裁剪首尾空白及 Token / 代理输入框不支持回车保存 (`src/ui/settings.rs`)**：保存 GitHub Token 时自动 `.trim()`（防止粘贴带空格或换行导致 `Authorization: Bearer` 鉴权失败）；为 GitHub Token、HuggingFace Token 与下载代理输入框补齐 `Enter` 回车直接保存并提示。
+- **修复在线下载「保存目录」手动输入不持久化与下载中可误改 (`src/ui/library.rs`)**：下载进行中自动锁定保存目录输入框，失焦或回车时立即持久化手动编辑的 `hub_download_dir` 到 `config.json`。
+
+#### 改进 (Improved)
+- **设置页全面窄窗自适应换行 (`src/ui/settings.rs`)**：将「基本 / 引擎 / 网络 / 关于」四个分区中含长路径、长提示文案与多按钮组合的行（含引擎路径卡片、Strata 引擎目录、出图目录、局域网端口与防火墙操作行、Token/代理行、界面诊断行）统一改为 `horizontal_wrapped`，窄窗口或高缩放下不再向右裁切。
+
+### English
+
+#### Fixed
+- **Fixed `v1.3.35` cross-platform GitHub Actions build failure (`E0603`, `src/script/mod.rs`)**: Removed the redundant private `use metrics::read_tail_lines;` import that shadowed `pub use metrics::*;` and caused `error[E0603]: function import 'read_tail_lines' is private` in `src/ui/helpers.rs`.
+- **Fixed untrimmed GitHub Token & missing Enter-to-save in Settings -> Network (`src/ui/settings.rs`)**: Trimmed leading/trailing whitespace when saving `github_token`, and added Enter-key save support for GitHub Token, HuggingFace Token, and Download Proxy inputs.
+- **Fixed manual Model Hub download directory edits not persisting (`src/ui/library.rs`)**: Persisted manually edited `hub_download_dir` to `config.json` on blur/Enter and disabled editing while a download is actively running.
+
+#### Improved
+- **Responsive wrapping across Settings (`src/ui/settings.rs`)**: Switched rows with long paths, hints, and multi-button toolbars across General, Engines, Network, and About to `horizontal_wrapped` to prevent right-edge clipping on narrow windows.
+
+---
+
 ## [v1.3.35] - 2026-12-08
 
 ### 简体中文

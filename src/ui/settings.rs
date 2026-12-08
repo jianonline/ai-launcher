@@ -116,7 +116,7 @@ impl App {
             theme::apply(ui.ctx());
             let _ = self.save_config();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut top = self.config.always_on_top;
             if ui.checkbox(&mut top, i18n::t("窗口置顶")).changed() {
                 self.config.always_on_top = top;
@@ -128,7 +128,7 @@ impl App {
                     .size(11.0),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut ob = self.config.open_browser;
             if ui
                 .checkbox(&mut ob, i18n::t("启动后自动打开浏览器"))
@@ -143,7 +143,7 @@ impl App {
                     .size(11.0),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut acu = self.config.auto_check_update;
             if ui
                 .checkbox(&mut acu, i18n::t("启动时自动检查新版本"))
@@ -158,7 +158,7 @@ impl App {
                     .size(11.0),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut au = self.config.auto_update;
             if ui
                 .checkbox(&mut au, i18n::t("检测到新版本时自动下载"))
@@ -173,7 +173,7 @@ impl App {
                     .size(11.0),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let mut asd = self.config.auto_sync_model_dirs;
             if ui
                 .checkbox(&mut asd, i18n::t("启动时自动同步常用模型目录"))
@@ -189,7 +189,7 @@ impl App {
             );
         });
         // ---- 日志保留 ----
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(i18n::t("日志保留（天）"));
             let resp = ui.add(egui::TextEdit::singleline(&mut self.log_days_buf).desired_width(60.0));
             let commit = resp.lost_focus()
@@ -278,7 +278,7 @@ impl App {
             );
         } else {
             for it in self.path_issues.clone() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(it.file.clone()).size(12.0));
                     ui.label(egui::RichText::new(it.engine.clone()).weak().size(11.0));
                     ui.label(
@@ -330,7 +330,7 @@ impl App {
     fn settings_engines(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new(i18n::t("数据目录")).strong());
         let data_dir = script::scripts_dir();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(data_dir.display().to_string()).weak().size(12.0));
             if ui.small_button(i18n::t("打开")).clicked() {
                 match script::open_folder(&data_dir.display().to_string()) {
@@ -463,7 +463,7 @@ impl App {
             } else {
                 path.clone()
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("  路径：")).weak());
                 ui.monospace(&cur);
             });
@@ -479,7 +479,7 @@ impl App {
                 1 => !need_sd,
                 _ => !need_comfy,
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("  版本：")).weak());
                 if !cur_ver.is_empty() {
                     ui.label(egui::RichText::new(&cur_ver).color(egui::Color32::from_rgb(80, 200, 120)));
@@ -522,7 +522,7 @@ impl App {
 
         // ---- 出图目录（可自定义；留空就用 ComfyUI 自己的 output）----
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("出图目录")).strong());
             ui.label(
                 egui::RichText::new(i18n::t("ComfyUI 生成的图片放这里；留空 = 用 ComfyUI 自带的 output"))
@@ -530,7 +530,7 @@ impl App {
             );
         });
         let resolved_out = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("  当前：")).weak());
             if resolved_out.is_empty() {
                 ui.label(egui::RichText::new(i18n::t("（先设置 ComfyUI 目录）")).weak());
@@ -549,7 +549,7 @@ impl App {
             let mut do_save = false;
             let mut do_pick = false;
             let mut do_clear = false;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("  自定义：")).weak());
                 let w = (ui.available_width() - 160.0).clamp(180.0, 520.0);
                 let resp = ui.add_sized([w, 24.0], egui::TextEdit::singleline(&mut self.output_path_buf));
@@ -773,7 +773,7 @@ impl App {
                     }
                 });
                 // 第三行：路径
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_space(22.0);
                     ui.monospace(
                         egui::RichText::new(&e.path)
@@ -784,7 +784,7 @@ impl App {
                 ui.add_space(5.0);
             }
             // 给后续下载的引擎留位置：说明目录规则
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_space(12.0);
                 ui.label(
                     egui::RichText::new(i18n::t(
@@ -965,7 +965,7 @@ impl App {
         } else {
             i18n::t("（未指定，也未检测到）").to_string()
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("  路径：")).weak());
             ui.monospace(&strata_cur);
         });
@@ -1051,7 +1051,7 @@ impl App {
             .rounding(10.0)
             .inner_margin(egui::Margin::symmetric(14.0, 12.0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("llama.cpp").size(13.5).strong());
                     if cur_tag.is_empty() {
                         ui.colored_label(warn, i18n::t("未找到"));
@@ -1061,7 +1061,7 @@ impl App {
                     }
                 });
                 ui.add_space(5.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let llama_hover = if cfg!(target_os = "windows") {
                         i18n::t("拉取最新带 Windows CUDA 二进制的 pre-release，下到 llamacpp\\")
                     } else {
@@ -1097,7 +1097,7 @@ impl App {
             .rounding(10.0)
             .inner_margin(egui::Margin::symmetric(14.0, 12.0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("Strata").size(13.5).strong());
                     if strata_ok {
                         // 没手动指定路径时，显示实际找到的引擎本体，别显示空串
@@ -1115,7 +1115,7 @@ impl App {
                     }
                 });
                 ui.add_space(5.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let strata_btn_label = if cfg!(target_os = "windows") {
                         i18n::t("下载并装到程序目录")
                     } else {
@@ -1264,7 +1264,7 @@ impl App {
                 .weak()
                 .size(11.0),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("对话端口")).weak());
             let r_chat = ui.add(
                 egui::TextEdit::singleline(&mut self.lan_port_chat_buf).desired_width(64.0),
@@ -1354,16 +1354,19 @@ impl App {
         ui.add_space(10.0);
 
         // GitHub token：只在自带 feed 不可用、退回 GitHub API 时才用得上
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("GitHub token：")).weak());
             let gw = (ui.available_width() - 150.0).clamp(160.0, 320.0);
-            ui.add_sized(
+            let resp = ui.add_sized(
                 [gw, 22.0],
                 egui::TextEdit::singleline(&mut self.config.github_token)
                     .password(true)
                     .hint_text(i18n::t("可选，留空则只用 Strata 自带 feed")),
             );
-            if ui.button(i18n::t("保存")).clicked() {
+            let enter_save = (resp.lost_focus() || resp.has_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button(i18n::t("保存")).clicked() || enter_save {
+                self.config.github_token = self.config.github_token.trim().to_string();
                 engine::set_github_token(&self.config.github_token);
                 if self.save_config() {
                     self.set_msg(i18n::t("GitHub token 已保存"), false);
@@ -1387,16 +1390,18 @@ impl App {
 
         ui.add_space(6.0);
         // HuggingFace Token：用于拉取/下载受限（Gated）或私有仓库模型（如 Llama / Gemma）
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("HuggingFace Token：")).weak());
             let hw = (ui.available_width() - 150.0).clamp(160.0, 320.0);
-            ui.add_sized(
+            let resp = ui.add_sized(
                 [hw, 22.0],
                 egui::TextEdit::singleline(&mut self.config.hf_token)
                     .password(true)
                     .hint_text(i18n::t("可选，用于访问 HuggingFace 受限 (Gated) 或私有仓库")),
             );
-            if ui.button(i18n::t("保存")).clicked() {
+            let enter_save = (resp.lost_focus() || resp.has_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button(i18n::t("保存")).clicked() || enter_save {
                 self.config.hf_token = self.config.hf_token.trim().to_string();
                 if self.save_config() {
                     self.set_msg(i18n::t("HuggingFace Token 已保存"), false);
@@ -1433,15 +1438,19 @@ impl App {
         let mut commit_proxy = false;
         let mut proxy_save_btn = false;
         let mut run_proxy_test = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("  代理：")).weak());
             let pw = (ui.available_width() - 140.0).clamp(160.0, 320.0);
             let resp = ui.add_sized(
                 [pw, 22.0],
                 egui::TextEdit::singleline(&mut self.proxy_buf).hint_text("http://127.0.0.1:7890"),
             );
-            if resp.lost_focus() {
+            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if resp.lost_focus() || (resp.has_focus() && enter_pressed) {
                 commit_proxy = true;
+                if enter_pressed {
+                    proxy_save_btn = true;
+                }
             }
             if ui.button(i18n::t("保存")).clicked() {
                 commit_proxy = true;
@@ -1552,13 +1561,13 @@ impl App {
 
         // ---- 界面诊断 ----
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("界面")).strong());
             ui.label(
                 egui::RichText::new(i18n::t("渲染耗时；正常 <20ms，超过 50ms 拖动就会发顿")).weak(),
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("  上一帧：")).weak());
             let ms = self.frame_ms;
             let color = if ms > 50.0 {

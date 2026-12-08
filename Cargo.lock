@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "ai-launcher"
-version = "1.3.35"
+version = "1.3.36"
 dependencies = [
  "eframe",
  "egui",

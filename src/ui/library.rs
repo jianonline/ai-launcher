@@ -1256,7 +1256,20 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("保存目录")).weak().size(11.5));
                     let dir_w = ui.available_width().clamp(180.0, 380.0);
-                    ui.add(egui::TextEdit::singleline(&mut self.hub_download_dir).desired_width(dir_w));
+                    let dir_resp = ui.add_enabled(
+                        !hub_downloading,
+                        egui::TextEdit::singleline(&mut self.hub_download_dir).desired_width(dir_w),
+                    );
+                    let commit_dir = dir_resp.lost_focus()
+                        || (dir_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if commit_dir {
+                        let trimmed = self.hub_download_dir.trim().to_string();
+                        if trimmed != self.config.hub_download_dir {
+                            self.config.hub_download_dir = trimmed.clone();
+                            self.hub_download_dir = trimmed;
+                            let _ = self.save_config();
+                        }
+                    }
                     if ui
                         .add_enabled(!picking && !hub_downloading, egui::Button::new(i18n::t("浏览…")).small())
                         .clicked()
