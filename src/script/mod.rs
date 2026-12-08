@@ -1716,6 +1716,22 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
             }
         }
     }
+    // 兼容 HuggingFace 仓库把量化权重放子文件夹、ngram/ 放仓库根目录的布局
+    if let Some(parent) = dir.parent() {
+        for sub_name in ["ngram", "ngrm"] {
+            let p = parent.join(sub_name);
+            if p.is_dir() {
+                if let Ok(sub_rd) = std::fs::read_dir(&p) {
+                    for se in sub_rd.flatten() {
+                        let sp = se.path();
+                        if sp.is_file() {
+                            scan_files.push(sp);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut ple_cands: Vec<(usize, String, String)> = Vec::new();
     let mut mtp_cands: Vec<(u8, usize, String, String)> = Vec::new();
     let mut ngram_cands: Vec<(u8, usize, String, String)> = Vec::new();

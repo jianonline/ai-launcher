@@ -787,7 +787,12 @@ pub fn parse_quick_chat_json(body: &str, elapsed_ms: u64) -> Result<QuickChatRep
 }
 
 /// 向本机运行中的 OpenAI 兼容服务发一次轻量 `/v1/chat/completions` 烟雾测试（非流式，30 秒读超时）。
-pub fn quick_chat_test(port: &str, prompt: &str, bearer: Option<&str>) -> Result<QuickChatReply, String> {
+pub fn quick_chat_test(
+    port: &str,
+    prompt: &str,
+    bearer: Option<&str>,
+    max_tokens: u32,
+) -> Result<QuickChatReply, String> {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration, Instant};
@@ -802,10 +807,11 @@ pub fn quick_chat_test(port: &str, prompt: &str, bearer: Option<&str>) -> Result
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
+    let max_tok = max_tokens.clamp(16, 1024);
     let payload = serde_json::json!({
         "model": "local",
         "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 128,
+        "max_tokens": max_tok,
         "temperature": 0.2,
         "stream": false
     })

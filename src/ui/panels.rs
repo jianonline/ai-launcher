@@ -2747,12 +2747,24 @@ impl eframe::App for App {
                                         .desired_width(note_w),
                                 );
                             });
-                            if ui.button(i18n::t("保存备注")).clicked() {
-                                match script::set_meta(&s.path, "@note", &self.edit_note) {
-                                    Ok(_) => self.set_msg(i18n::t("备注已保存"), false),
-                                    Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                            ui.horizontal(|ui| {
+                                if ui.button(i18n::t("保存备注")).clicked() {
+                                    match script::set_meta(&s.path, "@note", &self.edit_note) {
+                                        Ok(_) => self.set_msg(i18n::t("备注已保存"), false),
+                                        Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                                    }
                                 }
-                            }
+                                if matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata)
+                                    && ui
+                                        .button(i18n::t("转入模型库"))
+                                        .on_hover_text(i18n::t(
+                                            "提取脚本中的主模型、视觉、--shard 与调优参数，一键导入为模型库条目",
+                                        ))
+                                        .clicked()
+                                {
+                                    self.import_script_to_model_store(&s);
+                                }
+                            });
                             if s.running && matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata) {
                                 let strata_opt = if s.kind == ScriptKind::Strata {
                                     Some(UsageStrata::Script(s.clone()))
@@ -3615,6 +3627,91 @@ impl eframe::App for App {
                                 }
                             });
                         }
+                        if !is_strata {
+                            let picking_sh = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(i18n::t("伴随分片 / N-gram (--shard)")).weak())
+                                    .on_hover_text(i18n::t(
+                                        "Qwen4 等模型的附加分片或 N-gram GGUF 文件路径（如 ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf），可保留原名不必改名成 00002",
+                                    ));
+                                let sh_w = ui.available_width().clamp(180.0, 430.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.shard)
+                                        .desired_width(sh_w)
+                                        .hint_text(i18n::t("可选，如 ngram/*-ngram-*.gguf")),
+                                );
+                                if ui.add_enabled(!picking_sh, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                    let model_name = m.name.clone();
+                                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedShardForModel {
+                                        model_name,
+                                        path: pick_mmproj_file(),
+                                    });
+                                }
+                                if !self.m_edit.shard.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                                    self.m_edit.shard.clear();
+                                }
+                            });
+                            let sh_check = self.m_edit.shard.trim().to_string();
+                            if !sh_check.is_empty() && !file_exists_cached(&sh_check) {
+                                ui.colored_label(
+                                    theme::ERR,
+                                    i18n::t("⚠ 伴随文件不存在（可能已被移动或删除）"),
+                                );
+                            }
+                            if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
+                                if !st.missing.is_empty() {
+                                    let has_ext_sh = model_has_external_shard(&m) || !sh_check.is_empty();
+                                    if st.missing.len() == 1 && has_ext_sh {
+                                        ui.horizontal_wrapped(|ui| {
+                                            theme::chip(
+                                                ui,
+                                                i18n::t("--shard 已挂载 ✓"),
+                                                egui::Color32::from_rgb(70, 200, 120),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(i18n::t(
+                                                    "已用 --shard 替代缺失分片，无需手动硬链接 00002",
+                                                ))
+                                                .weak()
+                                                .size(11.5),
+                                            );
+                                        });
+                                    } else if st.missing.len() == 1 {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.colored_label(
+                                                theme::WARN,
+                                                crate::tf!(
+                                                    "⚠ 缺少分片 {}：若为 Qwen4 N-gram 等外部伴随分片，可直接指定 --shard，无需硬链接",
+                                                    format_missing_shards(&st.missing)
+                                                ),
+                                            );
+                                            if ui
+                                                .add_enabled(!picking_sh, egui::Button::new(i18n::t("指定 --shard…")).small())
+                                                .clicked()
+                                            {
+                                                let model_name = m.name.clone();
+                                                self.spawn_picker(ui.ctx(), move || {
+                                                    BgUiResult::PickedShardForModel {
+                                                        model_name,
+                                                        path: pick_mmproj_file(),
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    } else {
+                                        ui.colored_label(
+                                            theme::ERR,
+                                            crate::tf!(
+                                                "⚠ 缺少分片：{}（{}/{}）",
+                                                format_missing_shards(&st.missing),
+                                                st.present,
+                                                st.total
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
 
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(i18n::t("自定义标签")).weak());
@@ -4196,6 +4293,8 @@ impl App {
         ui.add_space(6.0);
         ui.separator();
         let mut send_now = false;
+        let mut clear_res = false;
+        let mut copy_reply: Option<String> = None;
         egui::CollapsingHeader::new(i18n::t("快速测试对话"))
             .id_salt(format!("quick_chat_{}", target_key))
             .default_open(false)
@@ -4207,6 +4306,14 @@ impl App {
                     .weak()
                     .size(11.0),
                 );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("max_tokens").weak().size(11.0));
+                    for n in [64u32, 128, 256] {
+                        if theme::pill(ui, &n.to_string(), self.quick_chat_max_tokens == n).clicked() {
+                            self.quick_chat_max_tokens = n;
+                        }
+                    }
+                });
                 ui.horizontal(|ui| {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_chat_prompt)
@@ -4245,7 +4352,17 @@ impl App {
                                 } else {
                                     crate::tf!("耗时 {} ms", rep.elapsed_ms)
                                 };
-                                ui.colored_label(egui::Color32::from_rgb(70, 200, 120), meta);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(egui::Color32::from_rgb(70, 200, 120), meta);
+                                    if !rep.content.trim().is_empty()
+                                        && ui.small_button(i18n::t("复制回复")).clicked()
+                                    {
+                                        copy_reply = Some(rep.content.trim().to_string());
+                                    }
+                                    if ui.small_button(i18n::t("清空")).clicked() {
+                                        clear_res = true;
+                                    }
+                                });
                                 if !rep.reasoning.trim().is_empty() {
                                     egui::CollapsingHeader::new(i18n::t("思考过程"))
                                         .id_salt(format!("quick_chat_reason_{}", target_key))
@@ -4266,15 +4383,28 @@ impl App {
                                 ui.label(reply_txt);
                             }
                             Err(err) => {
-                                ui.colored_label(theme::ERR, err);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(theme::ERR, err);
+                                    if ui.small_button(i18n::t("清空")).clicked() {
+                                        clear_res = true;
+                                    }
+                                });
                             }
                         }
                     }
                 }
             });
+        if let Some(txt) = copy_reply {
+            ui.ctx().copy_text(txt);
+            self.set_msg(i18n::t("已复制测试回复"), false);
+        }
+        if clear_res {
+            self.quick_chat_result = None;
+        }
         if send_now && !self.quick_chat_busy {
             self.quick_chat_busy = true;
             let prompt = self.quick_chat_prompt.trim().to_string();
+            let max_tok = self.quick_chat_max_tokens;
             let port_owned = port.to_string();
             let tk = target_key.to_string();
             let results = self.bg_ui_results.clone();
@@ -4287,7 +4417,7 @@ impl App {
                     }
                     None => None,
                 };
-                let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref());
+                let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref(), max_tok);
                 if let Ok(mut g) = results.lock() {
                     g.push(BgUiResult::QuickChatDone {
                         target_key: tk,
@@ -4296,6 +4426,145 @@ impl App {
                 }
                 ctx.request_repaint();
             });
+        }
+    }
+
+    /// 从 llama.cpp / Strata 脚本一键提取主模型、伴随文件与调优参数，转入模型库。
+    fn import_script_to_model_store(&mut self, s: &ModelScript) {
+        let content = s.read_content();
+        let cfg_path = s
+            .path
+            .parent()
+            .and_then(|d| script::strata_run_config_path(&content, d));
+        let model_path = script::extract_model_path_in(&content, s.path.parent()).or_else(|| {
+            cfg_path.as_deref().and_then(|cp| {
+                script::load_strata_config_companions(cp)
+                    .into_iter()
+                    .find(|(lbl, _, _)| lbl == "模型" || lbl == "主模型")
+                    .map(|(_, p, _)| p)
+            })
+        });
+        let Some(mpath) = model_path.filter(|p| !p.trim().is_empty()) else {
+            self.set_msg(i18n::t("脚本中未找到主模型文件路径，无法转入模型库"), true);
+            return;
+        };
+        let is_strata = s.kind == ScriptKind::Strata;
+        let mut params = model_store::ModelParams::default();
+        let mut mmproj = String::new();
+        if is_strata {
+            let sp = cfg_path
+                .as_deref()
+                .and_then(script::load_strata_params_from_config)
+                .unwrap_or_else(|| script::StrataTuneParams::from_content(&content));
+            params.ctx = sp.context;
+            params.parallel = sp.parallel;
+            params.kv = sp.kv;
+            params.drafting = sp.drafting;
+            params.draft = sp.draft;
+            params.draft_vocab = sp.draft_vocab;
+            params.mtp = sp.mtp;
+            params.split_engine = sp.split_engine;
+            params.gpu = sp.gpu;
+            params.kv_offload = sp.kv_offload;
+            params.kv_resident = sp.kv_resident;
+            params.idle_unload = sp.idle_unload;
+            params.turbo = sp.turbo;
+            params.fast_kernels = sp.fast_kernels;
+            params.deterministic = sp.deterministic;
+            params.kv_prealloc = sp.kv_prealloc;
+            params.lazy_load = sp.lazy_load;
+            params.no_api_key = sp.no_api_key;
+            params.tune_allow_small = sp.tune_allow_small;
+            if let Some(ref cp) = cfg_path {
+                if let Some(ex) = script::load_strata_extra_from_config(cp) {
+                    params.ple_gguf = ex.ple_gguf;
+                    params.ngram = ex.ngram;
+                }
+                if let Some(vc) = script::load_strata_vision_from_config(cp) {
+                    mmproj = vc.mmproj;
+                }
+            }
+        } else {
+            let tp = TuneParams::from_content_in(&content, s.path.parent());
+            params.ctx = tp.ctx;
+            params.kv = tp.kv;
+            params.fa = tp.fa;
+            params.ngl = tp.ngl;
+            params.threads = tp.threads;
+            params.batch = tp.batch;
+            params.ubatch = tp.ubatch;
+            params.parallel = tp.parallel;
+            params.n_cpu_moe = tp.n_cpu_moe;
+            params.fit = tp.fit;
+            params.fit_target = tp.fit_target;
+            params.fit_ctx = tp.fit_ctx;
+            params.cache_ram = tp.cache_ram;
+            params.cache_reuse = tp.cache_reuse;
+            params.kv_unified = tp.kv_unified;
+            params.context_shift = tp.context_shift;
+            params.split_mode = tp.split_mode;
+            params.main_gpu = tp.main_gpu;
+            params.api_key = tp.api_key;
+            params.reasoning = tp.think;
+            params.reasoning_format = tp.reasoning_format;
+            params.reasoning_budget = tp.reasoning_budget;
+            params.reasoning_effort = tp.reasoning_effort;
+            params.shard = tp.shard;
+            params.spec_type = tp.spec_type;
+            params.spec_draft_n_max = tp.spec_draft_n_max;
+            params.jinja = tp.jinja;
+            params.no_mmap = tp.no_mmap;
+            params.mlock = tp.mlock;
+            params.no_warmup = tp.no_warmup;
+            if tp.vision != "off" {
+                mmproj = tp.mmproj;
+            }
+        }
+        let base_name = if s.name.trim().is_empty() {
+            std::path::Path::new(&mpath)
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .unwrap_or("Model")
+                .to_string()
+        } else {
+            s.name.trim().to_string()
+        };
+        let mut name = base_name.clone();
+        let mut suffix = 2u32;
+        while self.model_store.models.iter().any(|x| x.name == name) {
+            name = format!("{} ({})", base_name, suffix);
+            suffix += 1;
+        }
+        let file_size = total_model_file_size(std::path::Path::new(&mpath));
+        let arch = if script::is_strata_file(&mpath) {
+            String::new()
+        } else {
+            script::read_gguf_meta(&mpath)
+                .map(|g| g.arch)
+                .unwrap_or_default()
+        };
+        let note = script::read_meta(&s.path, "@note").unwrap_or_default();
+        let model = model_store::LlamaModel {
+            name: name.clone(),
+            path: mpath,
+            mmproj,
+            port: s.port.clone(),
+            params,
+            tuned: Default::default(),
+            note,
+            engine: if is_strata { "strata".into() } else { "llama".into() },
+            arch,
+            pinned: false,
+            last_used: 0,
+            file_size,
+            tags: Vec::new(),
+        };
+        self.model_store.upsert(model);
+        if self.save_models() {
+            self.selected = Some(SelectedItem::Model(name.clone()));
+            self.edit_key = None;
+            self.tab = Tab::Detail;
+            self.set_msg(crate::tf!("已将「{}」转入模型库", name), false);
         }
     }
 }

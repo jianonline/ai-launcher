@@ -504,7 +504,8 @@ struct App {
     m_edit: model_store::ModelParams,
     /// 轻量对话测试（烟雾测试）状态
     quick_chat_prompt: String,
-    quick_chat_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    quick_chat_busy: bool,
+    quick_chat_max_tokens: u32,
     quick_chat_result: Option<(String, Result<script::QuickChatReply, String>)>,
     /// 自定义调参预设名称输入缓冲
     preset_name_buf: String,
@@ -780,7 +781,8 @@ impl App {
             last_click: None,
             m_edit: model_store::ModelParams::default(),
             quick_chat_prompt: i18n::t("你好，请用一句话介绍一下你自己。").to_string(),
-            quick_chat_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            quick_chat_busy: false,
+            quick_chat_max_tokens: 128,
             quick_chat_result: None,
             preset_name_buf: String::new(),
             llama_ver: None,

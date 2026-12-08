@@ -364,11 +364,13 @@ impl ModelStore {
         }
     }
 
-    /// 删除指定引擎下的自定义预设。
-    pub fn remove_preset(&mut self, engine: &str, name: &str) {
+    /// 删除指定引擎下的自定义预设（返回是否实际删除）。
+    pub fn remove_preset(&mut self, engine: &str, name: &str) -> bool {
+        let before = self.presets.len();
         self.presets.retain(|p| {
             !(p.engine.eq_ignore_ascii_case(engine) && p.name.eq_ignore_ascii_case(name))
         });
+        self.presets.len() < before
     }
 }
 

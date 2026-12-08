@@ -563,8 +563,11 @@ impl App {
                             } else {
                                 self.m_edit.kv.trim()
                             };
+                            let comp_sz = file_size_cached(&self.edit_mmproj)
+                                .saturating_add(file_size_cached(&self.m_edit.ple_gguf))
+                                .saturating_add(file_size_cached(&self.m_edit.ngram));
                             let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
-                                eff_sz,
+                                eff_sz.saturating_add(comp_sz),
                                 kv_per_tok,
                                 ctx_tokens,
                                 kv_eff,
@@ -1237,8 +1240,16 @@ impl App {
                                 .unwrap_or(1)
                                 .max(1);
                             let kv_unified = self.m_edit.kv_unified.trim().eq_ignore_ascii_case("on");
+                            let mtp_extra = if self.m_edit.spec_type.trim().eq_ignore_ascii_case("draft-mtp") {
+                                520 * 1024 * 1024
+                            } else {
+                                0
+                            };
+                            let comp_sz = file_size_cached(&self.edit_mmproj)
+                                .saturating_add(file_size_cached(&self.m_edit.shard))
+                                .saturating_add(mtp_extra);
                             let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
-                                eff_sz,
+                                eff_sz.saturating_add(comp_sz),
                                 kv_per_tok,
                                 ctx_tokens,
                                 &self.m_edit.kv,
@@ -2759,29 +2770,29 @@ impl App {
                         }
                     });
                 if let Some(mp) = primary_path {
-                    let comps = script::find_model_companions(std::path::Path::new(&mp));
+                    let comps = script::find_model_companions(&mp);
                     let mut filled = 0usize;
                     if self.strata_extra_cfg.qwen4_mtp.trim().is_empty() {
-                        if let Some(v) = comps.qwen4_mtp {
-                            self.strata_extra_cfg.qwen4_mtp = v.display().to_string();
+                        if let Some(v) = comps.mtp {
+                            self.strata_extra_cfg.qwen4_mtp = v;
                             filled += 1;
                         }
                     }
                     if self.strata_extra_cfg.ple_gguf.trim().is_empty() {
                         if let Some(v) = comps.ple_gguf {
-                            self.strata_extra_cfg.ple_gguf = v.display().to_string();
+                            self.strata_extra_cfg.ple_gguf = v;
                             filled += 1;
                         }
                     }
                     if self.strata_extra_cfg.ngram.trim().is_empty() {
                         if let Some(v) = comps.ngram {
-                            self.strata_extra_cfg.ngram = v.display().to_string();
+                            self.strata_extra_cfg.ngram = v;
                             filled += 1;
                         }
                     }
                     if self.strata_extra_cfg.tokenizer.trim().is_empty() {
-                        if let Some(v) = comps.tokenizer_dir {
-                            self.strata_extra_cfg.tokenizer = v.display().to_string();
+                        if let Some(v) = comps.tokenizer {
+                            self.strata_extra_cfg.tokenizer = v;
                             filled += 1;
                         }
                     }
@@ -3368,8 +3379,33 @@ impl App {
                         });
                     let parallel = par_raw.trim().parse::<u64>().unwrap_or(1).max(1);
                     let kv_unified = uni_raw.trim().eq_ignore_ascii_case("on");
+                    let spec_raw = if params.spec_type.trim().is_empty() {
+                        origin.spec_type.as_str()
+                    } else {
+                        params.spec_type.as_str()
+                    };
+                    let mtp_extra = if spec_raw.trim().eq_ignore_ascii_case("draft-mtp") {
+                        520 * 1024 * 1024
+                    } else {
+                        0
+                    };
+                    let mm_raw = if params.vision == "off" {
+                        ""
+                    } else if !params.mmproj.trim().is_empty() {
+                        params.mmproj.as_str()
+                    } else {
+                        origin.mmproj.as_str()
+                    };
+                    let sh_raw = if !params.shard.trim().is_empty() {
+                        params.shard.as_str()
+                    } else {
+                        origin.shard.as_str()
+                    };
+                    let comp_sz = file_size_cached(mm_raw)
+                        .saturating_add(file_size_cached(sh_raw))
+                        .saturating_add(mtp_extra);
                     let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
-                        eff_sz,
+                        eff_sz.saturating_add(comp_sz),
                         kv_per_tok,
                         ctx_tokens,
                         kv_raw,

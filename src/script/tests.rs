@@ -2737,14 +2737,25 @@ set \"MMPROJ=E:\\Moden\\models\\Qwen4-35B-A3B-GSQ-RCO\\mmproj-Qwen4-35B-A3B-BF16
     assert!(unchanged.contains("--mmproj \"%MMPROJ%\""));
     assert!(unchanged.contains("--shard \"%NGRAM%\""));
 
-    // 修改 mmproj 路径与投机步数：更新 set "MMPROJ=..." 定义并写回 --spec-draft-n-max
+    // 修改 mmproj 路径、投机步数，并新增原本不存在的 --jinja / --cache-reuse 256（验证多行 ^ 续行插入不破坏 cmd 续行）
     let mut tp2 = tp.clone();
     tp2.mmproj = r"E:\Other\mmproj-v2.gguf".into();
     tp2.spec_draft_n_max = "4".into();
+    tp2.jinja = true;
+    tp2.cache_reuse = "256".into();
     let updated = apply_tune(bat, &tp2);
     assert!(updated.contains("set \"MMPROJ=E:\\Other\\mmproj-v2.gguf\""));
     assert!(updated.contains("--mmproj \"%MMPROJ%\""));
     assert!(updated.contains("--spec-draft-n-max 4"));
+    assert!(updated.contains("--jinja"));
+    assert!(updated.contains("--cache-reuse 256"));
+    // 确认续行符 ^ 仍在行尾而非被参数挤到中间
+    for line in updated.lines() {
+        let t = line.trim_end();
+        if t.contains('^') {
+            assert!(t.ends_with('^'), "续行符 ^ 必须保持在行尾: {}", t);
+        }
+    }
     assert_eq!(TuneParams::from_content(&updated).mmproj, r"E:\Other\mmproj-v2.gguf");
 }
 
@@ -2786,13 +2797,21 @@ fn test_find_companions_in_ngram_subdir() {
             .unwrap_or(0)
     ));
     let ngram_dir = td.join("ngram");
+    let quant_dir = td.join("IQ3_XXS");
     std::fs::create_dir_all(&ngram_dir).unwrap();
+    std::fs::create_dir_all(&quant_dir).unwrap();
     let main_gguf = td.join("Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf");
+    let sub_gguf = quant_dir.join("Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf");
     let ngram_gguf = ngram_dir.join("Qwen4-35B-A3B-ngram-Q8_0.gguf");
     std::fs::write(&main_gguf, b"main").unwrap();
+    std::fs::write(&sub_gguf, b"main").unwrap();
     std::fs::write(&ngram_gguf, b"ngram").unwrap();
-    let comps = find_model_companions(&main_gguf);
-    assert_eq!(comps.ngram.as_deref(), Some(ngram_gguf.as_path()));
+    let expected = ngram_gguf.display().to_string();
+    let comps = find_model_companions(&main_gguf.display().to_string());
+    assert_eq!(comps.ngram.as_deref(), Some(expected.as_str()));
+    // 量化权重在子目录、ngram/ 在父目录的 HuggingFace 仓库布局同样应自动发现
+    let comps_parent = find_model_companions(&sub_gguf.display().to_string());
+    assert_eq!(comps_parent.ngram.as_deref(), Some(expected.as_str()));
     let _ = std::fs::remove_dir_all(&td);
 }
 

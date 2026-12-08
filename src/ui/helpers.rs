@@ -676,6 +676,35 @@ pub(crate) fn model_has_external_shard(m: &model_store::LlamaModel) -> bool {
             .any(|t| t == "--shard" || t.starts_with("--shard="))
 }
 
+/// 缓存单个文件的字节大小（10 秒 TTL），供显存估算计入 `--mmproj` / `--shard` / `--ple-gguf` / `--ngram` 体积。
+pub(crate) fn file_size_cached(path: &str) -> u64 {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = path.trim();
+    if key.is_empty() {
+        return 0;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, u64)>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(g) = cell.lock() {
+        if let Some(&(at, sz)) = g.get(key) {
+            if now.duration_since(at) < Duration::from_secs(10) {
+                return sz;
+            }
+        }
+    }
+    let sz = std::fs::metadata(key).map(|m| m.len()).unwrap_or(0);
+    if let Ok(mut g) = cell.lock() {
+        if g.len() > 256 {
+            g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));
+        }
+        g.insert(key.to_string(), (now, sz));
+    }
+    sz
+}
+
 /// 格式化缺失分片编号列表（如 `00002, 00004`），超过 4 个时折叠显示。
 pub(crate) fn format_missing_shards(missing: &[u32]) -> String {
     let mut parts: Vec<String> = missing.iter().take(4).map(|n| format!("{:05}", n)).collect();

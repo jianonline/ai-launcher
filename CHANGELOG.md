@@ -5,6 +5,52 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.24] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复 `v1.3.23` GitHub Actions 编译错误（4 处）**：
+  - `src/model_store.rs`：`ModelStore::remove_preset()` 返回值类型修正为 `bool`（原返回 `()` 导致调用处与单测类型不匹配）。
+  - `src/main.rs`：`App.quick_chat_busy` 字段类型修正为 `bool`（原声明为 `Arc<AtomicBool>` 与 `panels.rs` 的布尔读写不匹配）。
+  - `src/ui/tune.rs`：修复 Strata 高级配置「自动扫描补全」调用 `script::find_model_companions(&mp)` 的参数类型与字段名（`comps.mtp` / `comps.tokenizer`，均为 `Option<String>`）。
+  - `src/script/tests.rs`：修复 `test_find_companions_in_ngram_subdir` 传参为 `&str` 并对齐 `Option<&str>` 断言。
+
+#### 新增与改进 (Added & Improved)
+- **模型详情页右侧直设 `--shard` 与 Qwen4 N-gram 缺失分片引导 (`src/ui/panels.rs`、`src/script/mod.rs`)**：
+  - 在模型详情页「视觉文件 (mmproj)」下方直接新增 **「伴随分片 / N-gram (--shard)」** 输入框、**「浏览…」** 与 **「清除」** 按钮；同时实时展示分片状态：若为 `00001-of-00002` 仅缺 1 个分片（如 HuggingFace `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF` 的 N-gram 分片），直接给出琥珀色提示与一键 **「指定 --shard…」** 按钮，挂载后显示绿色 **`--shard 已挂载 ✓`**，无需手动硬链接 `00002`。
+  - `find_model_companions()` 扩展兼容父目录 `ngram/` / `ngrm/` 布局（适配 HuggingFace 仓库把量化权重放在子目录、把 `ngram/` 放在仓库根目录的目录结构）。
+- **脚本详情页一键「转入模型库」(`src/ui/panels.rs`)**：
+  - 为 `llama.cpp` 与 Strata 脚本新增 **「转入模型库」** 按钮，自动提取脚本中的主模型路径、视觉文件、`--shard`、`--spec-type` / `--spec-draft-n-max`、`--ple-gguf` / `--ngram` 及全部调优参数并导入 `models.json`，直接切换至新建的模型库条目。
+- **实时显存预估计入伴随文件与 MTP 显存 (`src/ui/helpers.rs`、`src/ui/tune.rs`)**：
+  - 新增 10 秒 TTL 缓存 `file_size_cached()`，在 llama.cpp / Strata 模型调参页与 llama.cpp 脚本调参页的实时显存预估中自动计入已挂载的 `--mmproj`、`--shard`、`--ple-gguf`、`--ngram` 体积及 `draft-mtp`（约 520 MiB）。
+- **快速测试对话体验增强 (`src/script/metrics.rs`、`src/ui/panels.rs`)**：
+  - 新增 `max_tokens` 档位切换（`64` / `128` / `256`）以及 **「复制回复」** / **「清空」** 快捷按钮。
+- **单元测试与多行续行回归覆盖 (`src/script/tests.rs`)**：
+  - 新增多行 `^` 续行 `.bat` 追加 `--jinja` / `--cache-reuse 256` 续行符完整性断言，以及父目录 `ngram/` 自动发现单测。
+
+### English
+
+#### Fixed
+- **Fixed 4 `v1.3.23` GitHub Actions compilation errors**:
+  - `src/model_store.rs`: Changed `ModelStore::remove_preset()` return type to `bool`.
+  - `src/main.rs`: Changed `App.quick_chat_busy` from `Arc<AtomicBool>` to `bool` to match UI-thread usage in `src/ui/panels.rs`.
+  - `src/ui/tune.rs`: Fixed `auto_scan_extra` to pass `&str` to `script::find_model_companions(&mp)` and use `comps.mtp` / `comps.tokenizer`.
+  - `src/script/tests.rs`: Fixed `test_find_companions_in_ngram_subdir` argument and assertion types.
+
+#### Added & Improved
+- **Direct `--shard` picker & missing-shard guidance in right-hand Model Detail (`src/ui/panels.rs`, `src/script/mod.rs`)**:
+  - Added a dedicated **Companion Shard / N-gram (--shard)** row with **Browse…** / **Clear** directly below `mmproj` in Model Detail, plus live shard-status guidance with a one-click **Pick --shard…** button when 1 shard (e.g. `00002` in `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`) is missing—no manual hardlink required.
+  - Extended `find_model_companions()` to also check parent-level `ngram/` / `ngrm/` directories for HuggingFace repo layouts with quantized weights in subfolders.
+- **One-click "Import to Library" on Script Detail (`src/ui/panels.rs`)**:
+  - Extracts primary model path, `mmproj`, `--shard`, `--spec-type`, `--spec-draft-n-max`, `--ple-gguf` / `--ngram`, and tuning parameters from `llama.cpp` / Strata scripts directly into `models.json`.
+- **Companion & MTP VRAM included in live VRAM estimation (`src/ui/helpers.rs`, `src/ui/tune.rs`)**:
+  - Added 10s-TTL `file_size_cached()` so live VRAM estimates include mounted `mmproj`, `--shard`, `--ple-gguf`, `--ngram`, and `draft-mtp` (~520 MiB).
+- **Quick Chat Test polish (`src/script/metrics.rs`, `src/ui/panels.rs`)**:
+  - Added `max_tokens` selector (`64` / `128` / `256`) and **Copy Reply** / **Clear** buttons.
+
+---
+
 ## [v1.3.23] - 2026-12-08
 
 ### 简体中文
