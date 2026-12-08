@@ -721,9 +721,10 @@ pub(super) fn build_llama_direct_args(
         args.push("--shard".into());
         args.push(model.params.shard.trim().to_string());
     }
-    if !model.mmproj.is_empty() {
+    let mm = model.mmproj.trim();
+    if !mm.is_empty() {
         args.push("--mmproj".into());
-        args.push(model.mmproj.clone());
+        args.push(mm.to_string());
     }
     args.push("--port".into());
     args.push(port.to_string());

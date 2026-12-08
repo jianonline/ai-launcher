@@ -1085,4 +1085,11 @@ pub(super) static EN: &[(&str, &str)] = &[
     ("批量重扫伴随", "Batch Rescan Companions"),
     ("点击一键套用该自定义预设（保留当前脚本的视觉与伴随文件路径）", "Click to apply this custom preset (preserves current script's vision and companion file paths)"),
     ("点击一键套用该自定义预设（需点「保存启动参数」生效）", "Click to apply this custom preset (click 'Save Launch Params' to take effect)"),
+    ("同步到模型库", "Sync to Model Library"),
+    ("启动失败：N-gram 权重文件不存在（{}），请在调参页更新或清除", "Launch failed: N-gram weight file not found ({}). Update or clear it in the Tune tab"),
+    ("启动失败：PLE 权重文件不存在（{}），请在调参页更新或清除", "Launch failed: PLE weight file not found ({}). Update or clear it in the Tune tab"),
+    ("启动失败：伴随分片 (--shard) 不存在（{}），请在详情页更新或清除", "Launch failed: Companion shard (--shard) not found ({}). Update or clear it in the Detail tab"),
+    ("启动失败：视觉文件不存在（{}），请在详情页更换或清除", "Launch failed: Vision file not found ({}). Replace or clear it in the Detail tab"),
+    ("将当前调参写回模型库中的同名模型「{}」", "Write current tuning parameters back to matching Model Library entry '{}'"),
+    ("已将参数同步到模型库：{}", "Synced parameters to Model Library: {}"),
 ];

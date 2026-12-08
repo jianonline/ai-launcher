@@ -5,6 +5,40 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.28] - 2026-12-08
+
+### 简体中文
+
+#### 修复 (Fixed)
+- **修复伴随文件失效时启动先停掉健康运行模型的问题 (`src/main.rs`)**：
+  - 在 `spawn_model_start` 停止其它同组运行中模型前，新增对已配置 `--mmproj`、`--shard`（llama.cpp）、`--ple-gguf` 与 `--ngram`（Strata）路径的存在性预检；若伴随文件已移动或删除，直接拦截启动并给出明确修复指引，不再误停当前正常运行的模型。
+- **修复 llama.cpp 直启参数未裁剪 `--mmproj` 首尾空白 (`src/script/launch.rs`)**：
+  - `build_llama_direct_args` 对 `model.mmproj` 执行 `.trim()` 后再写入命令行参数，防止粘贴路径带空格/换行导致加载失败。
+
+#### 新增与改进 (Added & Improved)
+- **脚本调参页支持直接「存为预设」 (`src/ui/tune.rs`)**：
+  - `llama.cpp` 与 `Strata` 脚本调参页的「自定义预设」栏均新增 **「存为预设」** 菜单，可直接把当前脚本调好的参数保存为可跨模型复用的自定义预设（自动剥离视觉与伴随分片路径），与模型库共享预设列表。
+- **llama.cpp 脚本调参页新增一键「同步到模型库」 (`src/ui/tune.rs`)**：
+  - 当脚本内主模型路径与模型库中已有模型匹配时，调参页底部自动显示 **「同步到模型库」** 按钮，可一键把脚本中调好的参数（含 `--shard` 与已启用的 `--mmproj`）回写到模型库条目，打通脚本与模型库的参数闭环。
+- **四语言 i18n 100% 同步 (`src/i18n/{en,zh_tw,ja,ko}.rs`)**（1091 条零缺失、零重复、零占位符错配）。
+
+### English
+
+#### Fixed
+- **Prevented stopping healthy running models when companion files are missing (`src/main.rs`)**:
+  - Added pre-launch file existence checks in `spawn_model_start` for configured `--mmproj`, `--shard` (llama.cpp), `--ple-gguf`, and `--ngram` (Strata) paths before stopping any running models, returning actionable error messages immediately.
+- **Trimmed whitespace on `--mmproj` path in `build_llama_direct_args` (`src/script/launch.rs`)**:
+  - Ensured leading/trailing whitespace in `model.mmproj` is trimmed before passing to `llama-server`.
+
+#### Added & Improved
+- **Save-as-Preset directly from Script Tuning tabs (`src/ui/tune.rs`)**:
+  - Both `llama.cpp` and `Strata` script tuning tabs now include a **Save as Preset** menu to persist current script parameters as reusable cross-model custom presets (stripping vision/companion paths) shared with the Model Library.
+- **One-click Sync to Model Library in llama.cpp Script Tuning (`src/ui/tune.rs`)**:
+  - When a script's model path matches an entry in the Model Library, a **Sync to Model Library** button appears to write tuned parameters (including `--shard` and active `--mmproj`) back to the library entry.
+- **100% 4-language i18n sync (`src/i18n/{en,zh_tw,ja,ko}.rs`)** (1091 keys, zero missing/duplicates/placeholder mismatches).
+
+---
+
 ## [v1.3.27] - 2026-12-08
 
 ### 简体中文

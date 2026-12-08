@@ -1797,6 +1797,50 @@ impl App {
                 return;
             }
         }
+        let eng = script::resolve_engine(&m);
+        // 启动前预检已配置的视觉与伴随权重文件是否存在，避免先停掉其它健康运行中的模型后再报错退出
+        let mm_path = m.mmproj.trim();
+        if !mm_path.is_empty()
+            && (eng != "strata" || m.params.vision.trim() != "off")
+            && !std::path::Path::new(mm_path).is_file()
+        {
+            invalidate_file_exists_cache(mm_path);
+            self.set_msg(
+                crate::tf!("启动失败：视觉文件不存在（{}），请在详情页更换或清除", mm_path),
+                true,
+            );
+            return;
+        }
+        if eng == "strata" {
+            let ple = m.params.ple_gguf.trim();
+            if !ple.is_empty() && !std::path::Path::new(ple).is_file() {
+                invalidate_file_exists_cache(ple);
+                self.set_msg(
+                    crate::tf!("启动失败：PLE 权重文件不存在（{}），请在调参页更新或清除", ple),
+                    true,
+                );
+                return;
+            }
+            let ng = m.params.ngram.trim();
+            if !ng.is_empty() && !std::path::Path::new(ng).is_file() {
+                invalidate_file_exists_cache(ng);
+                self.set_msg(
+                    crate::tf!("启动失败：N-gram 权重文件不存在（{}），请在调参页更新或清除", ng),
+                    true,
+                );
+                return;
+            }
+        } else {
+            let sh = m.params.shard.trim();
+            if !sh.is_empty() && !std::path::Path::new(sh).is_file() {
+                invalidate_file_exists_cache(sh);
+                self.set_msg(
+                    crate::tf!("启动失败：伴随分片 (--shard) 不存在（{}），请在详情页更新或清除", sh),
+                    true,
+                );
+                return;
+            }
+        }
         if self.switch_busy.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1814,7 +1858,6 @@ impl App {
             }
             let _ = self.model_store.save();
         }
-        let eng = script::resolve_engine(&m);
         let mut sb = if eng == "strata" {
             self.strata_slot
                 .lock()

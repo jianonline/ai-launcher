@@ -136,6 +136,112 @@ fn apply_model_preset_to_strata(
     params.tune_allow_small = p.tune_allow_small;
 }
 
+/// 将 llama.cpp 脚本调参表单转为可跨模型复用的自定义预设（剥离视觉与伴随分片路径）。
+fn tune_params_to_model_params(p: &TuneParams) -> model_store::ModelParams {
+    model_store::ModelParams {
+        ctx: p.ctx.trim().to_string(),
+        kv: p.kv.trim().to_string(),
+        fa: p.fa.trim().to_string(),
+        ngl: p.ngl.trim().to_string(),
+        threads: p.threads.trim().to_string(),
+        batch: p.batch.trim().to_string(),
+        ubatch: p.ubatch.trim().to_string(),
+        parallel: p.parallel.trim().to_string(),
+        n_cpu_moe: p.n_cpu_moe.trim().to_string(),
+        fit: p.fit.trim().to_string(),
+        fit_target: p.fit_target.trim().to_string(),
+        fit_ctx: p.fit_ctx.trim().to_string(),
+        cache_ram: p.cache_ram.trim().to_string(),
+        cache_reuse: p.cache_reuse.trim().to_string(),
+        kv_unified: p.kv_unified.trim().to_string(),
+        context_shift: p.context_shift.trim().to_string(),
+        split_mode: p.split_mode.trim().to_string(),
+        main_gpu: p.main_gpu.trim().to_string(),
+        api_key: p.api_key.trim().to_string(),
+        reasoning: p.think.trim().to_string(),
+        reasoning_format: p.reasoning_format.trim().to_string(),
+        reasoning_budget: p.reasoning_budget.trim().to_string(),
+        reasoning_effort: p.reasoning_effort.trim().to_string(),
+        spec_type: p.spec_type.trim().to_string(),
+        spec_draft_n_max: p.spec_draft_n_max.trim().to_string(),
+        jinja: p.jinja,
+        no_mmap: p.no_mmap,
+        mlock: p.mlock,
+        no_warmup: p.no_warmup,
+        ..Default::default()
+    }
+}
+
+/// 将 Strata 脚本启动参数表单转为可跨模型复用的自定义预设。
+fn strata_params_to_model_params(p: &script::StrataTuneParams) -> model_store::ModelParams {
+    model_store::ModelParams {
+        ctx: p.context.trim().to_string(),
+        parallel: p.parallel.trim().to_string(),
+        kv: p.kv.trim().to_string(),
+        drafting: p.drafting.trim().to_string(),
+        draft: p.draft.trim().to_string(),
+        draft_vocab: p.draft_vocab.trim().to_string(),
+        mtp: p.mtp.trim().to_string(),
+        split_engine: p.split_engine.trim().to_string(),
+        gpu: p.gpu.trim().to_string(),
+        idle_unload: p.idle_unload.trim().to_string(),
+        kv_resident: p.kv_resident.trim().to_string(),
+        no_api_key: p.no_api_key,
+        lazy_load: p.lazy_load,
+        turbo: p.turbo.trim().to_string(),
+        fast_kernels: p.fast_kernels,
+        deterministic: p.deterministic,
+        kv_prealloc: p.kv_prealloc,
+        kv_offload: p.kv_offload.trim().to_string(),
+        tune_allow_small: p.tune_allow_small,
+        ..Default::default()
+    }
+}
+
+/// 将 llama.cpp 脚本调参表单回写到模型库中的同名/同路径模型条目。
+fn sync_tune_params_to_model(entry: &mut model_store::LlamaModel, tp: &TuneParams) {
+    for (dst, src) in [
+        (&mut entry.params.ctx, &tp.ctx),
+        (&mut entry.params.kv, &tp.kv),
+        (&mut entry.params.fa, &tp.fa),
+        (&mut entry.params.ngl, &tp.ngl),
+        (&mut entry.params.threads, &tp.threads),
+        (&mut entry.params.batch, &tp.batch),
+        (&mut entry.params.ubatch, &tp.ubatch),
+        (&mut entry.params.parallel, &tp.parallel),
+        (&mut entry.params.n_cpu_moe, &tp.n_cpu_moe),
+        (&mut entry.params.fit, &tp.fit),
+        (&mut entry.params.fit_target, &tp.fit_target),
+        (&mut entry.params.fit_ctx, &tp.fit_ctx),
+        (&mut entry.params.cache_ram, &tp.cache_ram),
+        (&mut entry.params.cache_reuse, &tp.cache_reuse),
+        (&mut entry.params.kv_unified, &tp.kv_unified),
+        (&mut entry.params.context_shift, &tp.context_shift),
+        (&mut entry.params.split_mode, &tp.split_mode),
+        (&mut entry.params.main_gpu, &tp.main_gpu),
+        (&mut entry.params.api_key, &tp.api_key),
+        (&mut entry.params.reasoning, &tp.think),
+        (&mut entry.params.reasoning_format, &tp.reasoning_format),
+        (&mut entry.params.reasoning_budget, &tp.reasoning_budget),
+        (&mut entry.params.reasoning_effort, &tp.reasoning_effort),
+        (&mut entry.params.spec_type, &tp.spec_type),
+        (&mut entry.params.spec_draft_n_max, &tp.spec_draft_n_max),
+        (&mut entry.params.shard, &tp.shard),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    entry.params.jinja = tp.jinja;
+    entry.params.no_mmap = tp.no_mmap;
+    entry.params.mlock = tp.mlock;
+    entry.params.no_warmup = tp.no_warmup;
+    if tp.vision != "off" && !tp.mmproj.trim().is_empty() {
+        entry.mmproj = tp.mmproj.trim().to_string();
+    }
+}
+
 impl App {
     /// 模型库自定义调参预设栏（按引擎过滤）：支持一键套用、删除、将当前参数另存为命名预设。
     /// 返回 true 表示当前 `self.m_edit` 已被套用并需要落盘。
@@ -2130,6 +2236,7 @@ impl App {
             .map(|pr| (pr.name.clone(), pr.params.clone()))
             .collect();
         let mut strata_pending_msg: Option<(String, bool)> = None;
+        let mut save_strata_preset: Option<(String, script::StrataTuneParams)> = None;
         let p = self.strata_params.get_or_insert_with(Default::default);
         ui.add_space(4.0);
         ui.separator();
@@ -2185,21 +2292,36 @@ impl App {
                 p.kv_offload = "auto".to_string();
             }
         });
-        if !custom_strata_presets.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
-                for (pname, pparams) in &custom_strata_presets {
-                    if ui
-                        .small_button(pname)
-                        .on_hover_text(i18n::t("点击一键套用该自定义预设（需点「保存启动参数」生效）"))
-                        .clicked()
-                    {
-                        apply_model_preset_to_strata(p, pparams);
-                        strata_pending_msg = Some((crate::tf!("已套用自定义预设：{}", pname), false));
-                    }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
+            for (pname, pparams) in &custom_strata_presets {
+                if ui
+                    .small_button(pname)
+                    .on_hover_text(i18n::t("点击一键套用该自定义预设（需点「保存启动参数」生效）"))
+                    .clicked()
+                {
+                    apply_model_preset_to_strata(p, pparams);
+                    strata_pending_msg = Some((crate::tf!("已套用自定义预设：{}", pname), false));
+                }
+            }
+            ui.menu_button(i18n::t("存为预设"), |ui| {
+                ui.set_min_width(200.0);
+                ui.label(egui::RichText::new(i18n::t("将当前参数保存为可复用预设")).weak().size(11.0));
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.preset_name_buf)
+                        .hint_text(i18n::t("输入预设名称，如 35B-128K"))
+                        .desired_width(180.0),
+                );
+                let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let trimmed = self.preset_name_buf.trim().to_string();
+                if ui.add_enabled(!trimmed.is_empty(), egui::Button::new(i18n::t("保存预设"))).clicked()
+                    || (enter && !trimmed.is_empty())
+                {
+                    save_strata_preset = Some((trimmed, p.clone()));
+                    ui.close_menu();
                 }
             });
-        }
+        });
         ui.add_space(4.0);
         let ctx_label = if p.context.is_empty() {
             i18n::t("引擎默认").to_string()
@@ -2540,6 +2662,17 @@ impl App {
         });
         if strata_reset {
             self.strata_params_num = None;
+        }
+        if let Some((name, sp)) = save_strata_preset {
+            self.model_store.upsert_preset(model_store::TunePreset {
+                name: name.clone(),
+                engine: "strata".to_string(),
+                params: strata_params_to_model_params(&sp),
+            });
+            self.preset_name_buf.clear();
+            if self.save_models() {
+                strata_pending_msg = Some((crate::tf!("已保存自定义预设：{}", name), false));
+            }
         }
         if let Some((msg, err)) = strata_pending_msg {
             self.set_msg(msg, err);
@@ -3382,7 +3515,16 @@ impl App {
             .filter(|pr| pr.engine == "llama")
             .map(|pr| (pr.name.clone(), pr.params.clone()))
             .collect();
+        let linked_model_name: Option<String> = script_model_path_cached(s).and_then(|mp| {
+            self.model_store
+                .models
+                .iter()
+                .find(|m| super::library::same_model_path(&m.path, &mp))
+                .map(|m| m.name.clone())
+        });
         let mut tune_pending_msg: Option<(String, bool)> = None;
+        let mut save_llama_preset: Option<(String, TuneParams)> = None;
+        let mut sync_to_model: Option<(String, TuneParams)> = None;
         let params = self.tune_params.get_or_insert_with(TuneParams::default);
         let origin = self.tune_origin.clone().unwrap_or_default();
 
@@ -3442,21 +3584,36 @@ impl App {
                 params.cache_ram = "8192".to_string();
             }
         });
-        if !custom_llama_presets.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
-                for (pname, pparams) in &custom_llama_presets {
-                    if ui
-                        .small_button(pname)
-                        .on_hover_text(i18n::t("点击一键套用该自定义预设（保留当前脚本的视觉与伴随文件路径）"))
-                        .clicked()
-                    {
-                        apply_model_preset_to_tune(params, pparams);
-                        tune_pending_msg = Some((crate::tf!("已套用自定义预设：{}", pname), false));
-                    }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
+            for (pname, pparams) in &custom_llama_presets {
+                if ui
+                    .small_button(pname)
+                    .on_hover_text(i18n::t("点击一键套用该自定义预设（保留当前脚本的视觉与伴随文件路径）"))
+                    .clicked()
+                {
+                    apply_model_preset_to_tune(params, pparams);
+                    tune_pending_msg = Some((crate::tf!("已套用自定义预设：{}", pname), false));
+                }
+            }
+            ui.menu_button(i18n::t("存为预设"), |ui| {
+                ui.set_min_width(200.0);
+                ui.label(egui::RichText::new(i18n::t("将当前参数保存为可复用预设")).weak().size(11.0));
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.preset_name_buf)
+                        .hint_text(i18n::t("输入预设名称，如 35B-128K"))
+                        .desired_width(180.0),
+                );
+                let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let trimmed = self.preset_name_buf.trim().to_string();
+                if ui.add_enabled(!trimmed.is_empty(), egui::Button::new(i18n::t("保存预设"))).clicked()
+                    || (enter && !trimmed.is_empty())
+                {
+                    save_llama_preset = Some((trimmed, params.clone()));
+                    ui.close_menu();
                 }
             });
-        }
+        });
         ui.add_space(4.0);
 
         // 实时显存预估（基于脚本内解析出的主 GGUF 与当前调优参数）
@@ -3943,6 +4100,15 @@ impl App {
             if ui.button(i18n::t("还原")).clicked() {
                 tune_reset = true;
             }
+            if let Some(ref mname) = linked_model_name {
+                if ui
+                    .button(i18n::t("同步到模型库"))
+                    .on_hover_text(crate::tf!("将当前调参写回模型库中的同名模型「{}」", mname))
+                    .clicked()
+                {
+                    sync_to_model = Some((mname.clone(), params.clone()));
+                }
+            }
         });
         ui.label(egui::RichText::new(i18n::t("注意：vision/fa 等开关改动后，需重启模型才生效")).weak());
 
@@ -4021,6 +4187,37 @@ impl App {
         }
         if tune_reset {
             self.tune_num = None;
+        }
+        if let Some((name, tp)) = save_llama_preset {
+            self.model_store.upsert_preset(model_store::TunePreset {
+                name: name.clone(),
+                engine: "llama".to_string(),
+                params: tune_params_to_model_params(&tp),
+            });
+            self.preset_name_buf.clear();
+            if self.save_models() {
+                tune_pending_msg = Some((crate::tf!("已保存自定义预设：{}", name), false));
+            }
+        }
+        if let Some((mname, tp)) = sync_to_model {
+            let trimmed_key = tp.api_key.trim();
+            if !script::valid_api_key(trimmed_key) {
+                tune_pending_msg = Some((
+                    i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
+                    true,
+                ));
+            } else if let Some(entry) = self
+                .model_store
+                .models
+                .iter_mut()
+                .find(|x| x.name == mname)
+            {
+                sync_tune_params_to_model(entry, &tp);
+                if self.save_models() {
+                    self.edit_key = None;
+                    tune_pending_msg = Some((crate::tf!("已将参数同步到模型库：{}", mname), false));
+                }
+            }
         }
         if let Some((msg, err)) = tune_pending_msg {
             self.set_msg(msg, err);
