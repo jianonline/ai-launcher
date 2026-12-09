@@ -1,6 +1,7 @@
 //! 模型与脚本进程停止、端口残留清理与模型日志读写。
 
 use super::*;
+#[cfg(target_os = "windows")]
 use super::script_run::lan_copy_filename;
 
 /// 停止直接启动的模型（先按记录 PID 杀进程树，再按该模型实际监听端口精准兜底——
