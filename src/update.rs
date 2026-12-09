@@ -91,23 +91,29 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<b
         return Ok(false);
     }
 
+    // 按文件大小动态缩放 SHA256 超时：小文件 30s，每增加 1GB 加 15s，最高 600s（防止慢盘校验 GB 级更新包/大模型误超时）
+    let size_gb = std::fs::metadata(path)
+        .map(|m| m.len() / 1_073_741_824)
+        .unwrap_or(0);
+    let timeout = Duration::from_secs((30u64.saturating_add(size_gb.saturating_mul(15))).clamp(30, 600));
+
     #[cfg(target_os = "windows")]
     let (ok, out) = {
         let mut cmd = hidden(sys_tool("certutil"));
         cmd.args(["-hashfile", &path.to_string_lossy(), "SHA256"]);
-        crate::system::run_cmd_timeout(cmd, Duration::from_secs(30), false)
+        crate::system::run_cmd_timeout(cmd, timeout, false)
     };
     #[cfg(target_os = "macos")]
     let (ok, out) = {
         let mut cmd = hidden(sys_tool("shasum"));
         cmd.args(["-a", "256"]).arg(path);
-        crate::system::run_cmd_timeout(cmd, Duration::from_secs(30), false)
+        crate::system::run_cmd_timeout(cmd, timeout, false)
     };
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let (ok, out) = {
         let mut cmd = hidden(sys_tool("sha256sum"));
         cmd.arg(path);
-        crate::system::run_cmd_timeout(cmd, Duration::from_secs(30), false)
+        crate::system::run_cmd_timeout(cmd, timeout, false)
     };
 
     if !ok {
@@ -262,9 +268,10 @@ pub(crate) fn build_windows_update_script(pid: u32, tmp_s: &str, exe_s: &str) ->
          }} catch {{ \
            if ($replaced -and $moved -and (Test-Path -LiteralPath $bak)) {{ \
              Remove-Item -Force -LiteralPath '{exe}' -ErrorAction SilentlyContinue; \
-             Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue; \
-             Start-Process -FilePath '{exe}' -ErrorAction SilentlyContinue \
-           }} \
+             Move-Item -Force -LiteralPath $bak -Destination '{exe}' -ErrorAction SilentlyContinue \
+           }}; \
+           Start-Sleep -Milliseconds 500; \
+           Start-Process -FilePath '{exe}' -ErrorAction SilentlyContinue \
          }}",
         pid = pid,
         tmp = tmp_s.replace('\'', "''"),
@@ -439,12 +446,12 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let ps = build_windows_update_script(pid, &tmp_s, &exe_s);
-        let _ = hidden(sys_tool("powershell"))
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        let mut cmd = hidden(sys_tool("powershell"));
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
+            .stderr(std::process::Stdio::null());
+        crate::proc::spawn_and_reap(&mut cmd)?;
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -456,7 +463,7 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .process_group(0);
-        let _ = cmd.spawn()?;
+        crate::proc::spawn_and_reap(&mut cmd)?;
     }
     Ok(())
 }

@@ -291,13 +291,24 @@ fn kill_recorded_port_owner(key: &str) {
 
 /// 仅停止本启动器「模型库直启」拉起的进程（key 以 `m:` 开头），不碰任何外部进程。
 pub fn kill_owned_model_pids() {
+    kill_owned_model_pids_except(&[]);
+}
+
+/// 清理本启动器拉起的模型库进程，但跳过 `keep_names` 中的常驻小模型（忽略大小写）。
+pub fn kill_owned_model_pids_except(keep_names: &[String]) {
     let (pids, snap) = launch_pids()
         .lock()
         .ok()
         .map(|mut g| {
             let keys: Vec<String> = g
                 .keys()
-                .filter(|k| k.starts_with("m:"))
+                .filter(|k| {
+                    if let Some(mname) = k.strip_prefix("m:") {
+                        !keep_names.iter().any(|keep| keep.eq_ignore_ascii_case(mname))
+                    } else {
+                        false
+                    }
+                })
                 .cloned()
                 .collect();
             let mut out = Vec::new();

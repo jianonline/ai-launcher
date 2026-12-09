@@ -616,6 +616,11 @@ impl App {
             }
         });
 
+        if mrunning && self.telemetry_history.len() >= 2 {
+            ui.add_space(6.0);
+            self.telemetry_history.draw_card(ui, th);
+        }
+
         if !model_file_exists && !mactive {
             let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
             ui.add_space(6.0);
@@ -785,10 +790,24 @@ impl App {
         // 同模型 llama.cpp vs Strata 双引擎实测对比卡
         let llama_bench = m.llama_profile.as_ref().and_then(|p| p.bench.as_ref()).cloned();
         let strata_bench = m.strata_profile.as_ref().and_then(|p| p.bench.as_ref()).cloned();
+        let ab_busy = self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let ab_status_txt = if ab_busy {
+            self.ab_bench_status
+                .lock()
+                .ok()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let chat_busy = self
+            .quick_chat_busy
+            .load(std::sync::atomic::Ordering::SeqCst);
         if !script::is_strata_file(&m.path)
-            && (mrunning || llama_bench.is_some() || strata_bench.is_some())
+            && (mrunning || ab_busy || llama_bench.is_some() || strata_bench.is_some() || (model_file_exists && !llama_dir.is_empty()))
         {
             let mut run_std_bench = false;
+            let mut run_auto_ab = false;
             let mut save_live_bench = false;
             ui.add_space(6.0);
             ui.group(|ui| {
@@ -796,13 +815,28 @@ impl App {
                     ui.label(egui::RichText::new(i18n::t("双引擎实测对比")).strong().size(12.0));
                     let fmt_bench = |lbl: &str, b: Option<&model_store::EngineBench>| -> String {
                         match b {
-                            Some(x) if x.pp_tps > 0.0 => crate::tf!(
-                                "{}：解码 {} t/s · 预填 {} t/s",
-                                lbl,
-                                format!("{:.1}", x.tg_tps),
-                                format!("{:.1}", x.pp_tps)
-                            ),
-                            Some(x) => crate::tf!("{}：解码 {} t/s", lbl, format!("{:.1}", x.tg_tps)),
+                            Some(x) => {
+                                let mut s = if x.pp_tps > 0.0 {
+                                    crate::tf!(
+                                        "{}：解码 {} t/s · 预填 {} t/s",
+                                        lbl,
+                                        format!("{:.1}", x.tg_tps),
+                                        format!("{:.1}", x.pp_tps)
+                                    )
+                                } else {
+                                    crate::tf!("{}：解码 {} t/s", lbl, format!("{:.1}", x.tg_tps))
+                                };
+                                if x.ttft_ms > 0 {
+                                    s.push_str(&crate::tf!(" · TTFT {}ms", x.ttft_ms));
+                                }
+                                if x.peak_vram_gb > 0.0 {
+                                    s.push_str(&crate::tf!(
+                                        " · 显存 {}G",
+                                        format!("{:.1}", x.peak_vram_gb)
+                                    ));
+                                }
+                                s
+                            }
                             None => crate::tf!("{}：未测", lbl),
                         }
                     };
@@ -839,7 +873,7 @@ impl App {
                     if mrunning {
                         if ui
                             .add_enabled(
-                                !self.quick_chat_busy,
+                                !chat_busy && !ab_busy,
                                 egui::Button::new(i18n::t("⚡ 一键测速")).small(),
                             )
                             .on_hover_text(i18n::t(
@@ -857,12 +891,171 @@ impl App {
                         {
                             save_live_bench = true;
                         }
-                        if self.quick_chat_busy {
+                        if chat_busy {
                             ui.spinner();
+                        }
+                    }
+                    if model_file_exists && !llama_dir.is_empty() {
+                        if ui
+                            .add_enabled(
+                                !mactive && !action_busy && !ab_busy && !chat_busy,
+                                egui::Button::new(i18n::t("🏁 自动双引擎对比")).small(),
+                            )
+                            .on_hover_text(i18n::t(
+                                "全自动依次启动 llama.cpp 与 Strata 跑同一条流式测试，记录 TTFT / 预填 / 解码 / 峰值显存并生成对比",
+                            ))
+                            .clicked()
+                        {
+                            run_auto_ab = true;
+                        }
+                        if ab_busy {
+                            ui.spinner();
+                            if !ab_status_txt.is_empty() {
+                                ui.label(egui::RichText::new(&ab_status_txt).weak().size(11.0));
+                            }
                         }
                     }
                 });
             });
+            if run_auto_ab
+                && !self
+                    .ab_bench_busy
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let m_clone = m.clone();
+                let llama_dir_bg = llama_dir.clone();
+                let strata_bin_bg = self.strata_bin_cached();
+                let busy = self.ab_bench_busy.clone();
+                let st_slot = self.ab_bench_status.clone();
+                let results = self.bg_ui_results.clone();
+                let ctx2 = ui.ctx().clone();
+                let prompt = i18n::t("请用约100字简要介绍大语言模型推理中的 KV Cache 原理。").to_string();
+                let set_st = |slot: &std::sync::Arc<std::sync::Mutex<String>>, msg: String, c: &egui::Context| {
+                    if let Ok(mut g) = slot.lock() {
+                        *g = msg;
+                    }
+                    c.request_repaint();
+                };
+                set_st(&st_slot, i18n::t("正在启动 llama.cpp…").to_string(), &ctx2);
+                self.set_msg(crate::tf!("开始对 {} 执行全自动双引擎对比…", m.name), false);
+                std::thread::spawn(move || {
+                    let _guard = proc::BusyGuard::new(busy);
+                    let run_one = |engine: &str, base: &LlamaModel| -> Result<model_store::EngineBench, String> {
+                        let mut m_eng = base.clone();
+                        if m_eng.switch_engine(engine) == model_store::EngineSwitchResult::RejectedStrataOnly {
+                            return Err(i18n::t(".strata 格式模型仅支持 Strata 引擎").to_string());
+                        }
+                        let is_s = engine == "strata";
+                        let port = if !m_eng.port.trim().is_empty() {
+                            m_eng.port.trim().to_string()
+                        } else {
+                            script::model_default_port(&m_eng).to_string()
+                        };
+                        if let Ok(mut g) = st_slot.lock() {
+                            *g = if is_s {
+                                i18n::t("正在启动 Strata…").to_string()
+                            } else {
+                                i18n::t("正在启动 llama.cpp…").to_string()
+                            };
+                        }
+                        ctx2.request_repaint();
+                        if is_s {
+                            script::start_strata_direct(&strata_bin_bg, &m_eng, Some(&port))?;
+                        } else {
+                            script::start_llama_direct(&llama_dir_bg, &m_eng, Some(&port))?;
+                        }
+                        // 等待端口就绪（最长 90 秒；3 秒后若子进程已提前退出则快速失败）
+                        let mkey = format!("m:{}", m_eng.name);
+                        let started_at = std::time::Instant::now();
+                        let deadline = started_at + std::time::Duration::from_secs(90);
+                        let mut ready = false;
+                        let mut exited_early = false;
+                        while std::time::Instant::now() < deadline {
+                            if script::port_listening_fresh(&port) {
+                                // 再探一下 /v1/models 确认加载完毕
+                                if let Ok(mut s) = std::net::TcpStream::connect_timeout(
+                                    &format!("127.0.0.1:{}", port)
+                                        .parse()
+                                        .unwrap_or_else(|_| "127.0.0.1:8090".parse().unwrap()),
+                                    std::time::Duration::from_millis(400),
+                                ) {
+                                    use std::io::{Read, Write};
+                                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(600)));
+                                    let _ = s.write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                                    let mut buf = [0u8; 128];
+                                    if let Ok(n) = s.read(&mut buf) {
+                                        let h = String::from_utf8_lossy(&buf[..n]);
+                                        if h.contains(" 200 ") || h.contains(" 401 ") || h.contains(" 403 ") {
+                                            ready = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if started_at.elapsed() >= std::time::Duration::from_secs(3)
+                                && !script::launch_pid_alive(&mkey)
+                                && !script::launch_in_flight(&mkey)
+                                && !script::port_listening_fresh(&port)
+                            {
+                                exited_early = true;
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                        }
+                        if !ready {
+                            script::kill_owned_model_pids();
+                            if exited_early {
+                                return Err(crate::tf!("{} 启动后异常退出", engine));
+                            }
+                            return Err(crate::tf!("{} 启动超时（90秒）", engine));
+                        }
+                        if let Ok(mut g) = st_slot.lock() {
+                            *g = if is_s {
+                                i18n::t("正在测速 Strata…").to_string()
+                            } else {
+                                i18n::t("正在测速 llama.cpp…").to_string()
+                            };
+                        }
+                        ctx2.request_repaint();
+                        let bearer = if is_s {
+                            let k = script::global_strata_api_key();
+                            if k.is_empty() { None } else { Some(k) }
+                        } else {
+                            None
+                        };
+                        let res = script::quick_chat_bench_stream(&port, &prompt, bearer.as_deref(), 128);
+                        let sys_st = system::SystemStatus::probe();
+                        let (peak_vram, _) =
+                            crate::ui::panels::telemetry_chart::parse_vram_pair(&sys_st.vram);
+                        let _ = script::stop_llama_direct(&m_eng);
+                        script::kill_owned_model_pids();
+                        std::thread::sleep(std::time::Duration::from_millis(600));
+                        let r = res?;
+                        Ok(model_store::EngineBench {
+                            pp_tps: r.pp_tps,
+                            tg_tps: r.tg_tps,
+                            ttft_ms: r.ttft_ms,
+                            peak_vram_gb: f64::from(peak_vram),
+                            ctx: m_eng.params.ctx.clone(),
+                            measured_at: 0,
+                        })
+                    };
+
+                    let llama_res = run_one("llama", &m_clone);
+                    let strata_res = run_one("strata", &m_clone);
+                    if let Ok(mut g) = st_slot.lock() {
+                        g.clear();
+                    }
+                    if let Ok(mut g) = results.lock() {
+                        g.push(BgUiResult::AbBenchDone {
+                            model_name: m_clone.name,
+                            llama: llama_res,
+                            strata: strata_res,
+                        });
+                    }
+                    ctx2.request_repaint();
+                });
+            }
             if save_live_bench {
                 if let Some((pp, tg)) = live_speed {
                     if let Some(entry) =
@@ -883,8 +1076,12 @@ impl App {
                     }
                 }
             }
-            if run_std_bench && !self.quick_chat_busy {
-                self.quick_chat_busy = true;
+            if run_std_bench
+                && !self
+                    .quick_chat_busy
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let busy_q = self.quick_chat_busy.clone();
                 let prompt = i18n::t("请用约100字简要介绍大语言模型推理中的 KV Cache 原理。").to_string();
                 let port_owned = mport.clone();
                 let tk = format!("m:{}", m.name);
@@ -899,6 +1096,7 @@ impl App {
                 let results = self.bg_ui_results.clone();
                 let ctx2 = ui.ctx().clone();
                 std::thread::spawn(move || {
+                    let _guard = proc::BusyGuard::new(busy_q);
                     let bearer = match strata_target {
                         Some(UsageStrata::ModelPreset { cache_id, preset }) => {
                             script::port_api_key_for(&port_owned)

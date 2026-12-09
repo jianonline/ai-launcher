@@ -916,10 +916,46 @@ pub fn parse_quick_chat_json(body: &str, elapsed_ms: u64) -> Result<QuickChatRep
     })
 }
 
+/// 零依赖标准 Base64 编码（用于多模态视觉图片 `data:image/...;base64,...` 测试）。
+pub(crate) fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 /// 向本机运行中的 OpenAI 兼容服务发一次轻量 `/v1/chat/completions` 烟雾测试（非流式，30 秒读超时）。
 pub fn quick_chat_test(
     port: &str,
     prompt: &str,
+    bearer: Option<&str>,
+    max_tokens: u32,
+) -> Result<QuickChatReply, String> {
+    quick_chat_messages_test(port, &[], prompt, None, bearer, max_tokens)
+}
+
+/// 多轮对话 + 可选视觉图片（OpenAI `image_url` base64）测试请求。
+pub fn quick_chat_messages_test(
+    port: &str,
+    history: &[(String, String)],
+    prompt: &str,
+    image_path: Option<&std::path::Path>,
     bearer: Option<&str>,
     max_tokens: u32,
 ) -> Result<QuickChatReply, String> {
@@ -931,16 +967,53 @@ pub fn quick_chat_test(
     let sock: SocketAddr = format!("127.0.0.1:{}", p)
         .parse()
         .map_err(|_| crate::tf!("无效端口：{}", p))?;
+
+    let mut messages: Vec<serde_json::Value> = Vec::with_capacity(history.len() * 2 + 1);
+    for (u, a) in history {
+        messages.push(serde_json::json!({"role": "user", "content": u}));
+        messages.push(serde_json::json!({"role": "assistant", "content": a}));
+    }
+    if let Some(img_p) = image_path {
+        let meta = std::fs::metadata(img_p)
+            .map_err(|e| crate::tf!("读取测试图片失败：{}", e))?;
+        if meta.len() > 8 * 1024 * 1024 {
+            return Err(crate::i18n::t("测试图片不能超过 8 MB").to_string());
+        }
+        let bytes = std::fs::read(img_p)
+            .map_err(|e| crate::tf!("读取测试图片失败：{}", e))?;
+        let ext = img_p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "image/jpeg",
+        };
+        let data_url = format!("data:{};base64,{}", mime, base64_encode(&bytes));
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": data_url}}
+            ]
+        }));
+    } else {
+        messages.push(serde_json::json!({"role": "user", "content": prompt}));
+    }
+
     let t0 = Instant::now();
     let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
         .map_err(|e| crate::tf!("连接 127.0.0.1:{} 失败：{}", p, e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let max_tok = max_tokens.clamp(16, 1024);
     let payload = serde_json::json!({
         "model": "local",
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "max_tokens": max_tok,
         "temperature": 0.2,
         "stream": false
@@ -1034,6 +1107,176 @@ pub fn quick_chat_test(
         return Err(crate::tf!("请求失败：{}", status_line.trim()));
     }
     parse_quick_chat_json(&body, elapsed_ms)
+}
+
+/// 流式测速结果（用于自动双引擎 A/B 对比，精确记录 TTFT / 预填 / 解码速度）。
+#[derive(Clone, Debug, Default)]
+pub struct StreamBenchResult {
+    pub ttft_ms: u64,
+    pub pp_tps: f64,
+    pub tg_tps: f64,
+}
+
+/// 解析单条 SSE `data: {...}` 行，返回 `(是否产生新输出 token, 可选 pp_tps, 可选 tg_tps, 可选 completion_tokens)`。
+pub(crate) fn parse_sse_bench_line(line: &str) -> (bool, Option<f64>, Option<f64>, Option<u32>) {
+    let trimmed = line.trim();
+    let Some(json_str) = trimmed.strip_prefix("data:").map(str::trim) else {
+        return (false, None, None, None);
+    };
+    if json_str.is_empty() || json_str == "[DONE]" {
+        return (false, None, None, None);
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return (false, None, None, None);
+    };
+    let has_delta = v
+        .pointer("/choices/0/delta/content")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| !s.is_empty())
+        || v.pointer("/choices/0/delta/reasoning_content")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| !s.is_empty());
+    let pp = v
+        .pointer("/timings/prompt_per_second")
+        .and_then(|x| x.as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0);
+    let tg = v
+        .pointer("/timings/predicted_per_second")
+        .and_then(|x| x.as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0);
+    let comp = v
+        .pointer("/usage/completion_tokens")
+        .and_then(|x| x.as_u64())
+        .map(|n| n as u32);
+    (has_delta, pp, tg, comp)
+}
+
+/// 以 SSE 流式方式发起标准测速请求，精确记录首字延迟（TTFT）、预填速度与解码速度。
+pub fn quick_chat_bench_stream(
+    port: &str,
+    prompt: &str,
+    bearer: Option<&str>,
+    max_tokens: u32,
+) -> Result<StreamBenchResult, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::{Duration, Instant};
+
+    let p = port.trim();
+    let sock: SocketAddr = format!("127.0.0.1:{}", p)
+        .parse()
+        .map_err(|_| crate::tf!("无效端口：{}", p))?;
+    let t0 = Instant::now();
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))
+        .map_err(|e| crate::tf!("连接 127.0.0.1:{} 失败：{}", p, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let max_tok = max_tokens.clamp(16, 512);
+    let payload = serde_json::json!({
+        "model": "local",
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tok,
+        "temperature": 0.1,
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    })
+    .to_string();
+    let fallback_key = port_api_key(p);
+    let eff_bearer = bearer
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or(fallback_key.as_deref());
+    let auth_hdr = match eff_bearer
+        .map(|k| k.trim().replace(['\r', '\n'], ""))
+        .filter(|k| !k.is_empty())
+    {
+        Some(k) => format!("Authorization: Bearer {}\r\n", k),
+        None => String::new(),
+    };
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
+        p,
+        payload.len(),
+        auth_hdr,
+        payload
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| crate::tf!("发送请求失败：{}", e))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| crate::tf!("读取响应失败：{}", e))?;
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        return Err(crate::tf!("请求失败：{}", status_line.trim()));
+    }
+    // 跳过响应头
+    loop {
+        let mut h = String::new();
+        match reader.read_line(&mut h) {
+            Ok(0) => break,
+            Ok(_) if h.trim().is_empty() => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    let mut ttft_ms: Option<u64> = None;
+    let mut first_tok_at: Option<Instant> = None;
+    let mut delta_chunks: u32 = 0;
+    let mut pp_tps: f64 = 0.0;
+    let mut tg_tps: f64 = 0.0;
+    let mut comp_tokens: u32 = 0;
+
+    let mut line = String::new();
+    while let Ok(n) = reader.read_line(&mut line) {
+        if n == 0 {
+            break;
+        }
+        let (has_delta, pp, tg, comp) = parse_sse_bench_line(&line);
+        if has_delta {
+            if ttft_ms.is_none() {
+                let now = Instant::now();
+                ttft_ms = Some(now.duration_since(t0).as_millis() as u64);
+                first_tok_at = Some(now);
+            }
+            delta_chunks = delta_chunks.saturating_add(1);
+        }
+        if let Some(v) = pp {
+            pp_tps = v;
+        }
+        if let Some(v) = tg {
+            tg_tps = v;
+        }
+        if let Some(c) = comp {
+            comp_tokens = c;
+        }
+        if line.trim() == "data: [DONE]" {
+            break;
+        }
+        line.clear();
+    }
+
+    let tokens = if comp_tokens > 0 { comp_tokens } else { delta_chunks };
+    if tg_tps <= 0.0 && tokens > 1 {
+        let gen_secs = first_tok_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+        if gen_secs > 0.05 {
+            tg_tps = (tokens as f64) / gen_secs;
+        }
+    }
+    if tg_tps <= 0.0 {
+        return Err(crate::i18n::t("服务端未返回有效流式输出").to_string());
+    }
+    Ok(StreamBenchResult {
+        ttft_ms: ttft_ms.unwrap_or(0),
+        pp_tps,
+        tg_tps,
+    })
 }
 
 /// 解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体。
@@ -1374,23 +1617,22 @@ fn strata_cmd_from_env() -> Option<std::path::PathBuf> {
     None
 }
 
-/// 构造跨平台的 Strata CLI 调用命令：`.cmd`/`.bat` 走 `cmd /c`，其余直接执行。
-fn strata_cli_command(cmd: &std::path::Path) -> std::process::Command {
-    let is_batch = cmd
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-        .unwrap_or(false);
-    if is_batch {
-        // 注意：不能把整条命令拼成一个带引号的字符串塞进 cmd /c——Windows 会对
-        // 含引号的参数做 MSVCRT 转义（\"），而 cmd 不认反斜杠转义，会把 \" 当命令名。
-        // 分开传参，让 Rust 只给真正含空格的 strata.cmd 路径加引号。
-        let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
-        c.arg("/c").arg(cmd);
-        c
-    } else {
-        crate::proc::hidden(cmd)
+/// 构造跨平台的 Strata CLI 调用命令：Windows `.cmd`/`.bat` 走 `win_cmd_batch` 防 `cmd /c` 剥引号，其余直接执行。
+fn strata_cli_command(cmd: &std::path::Path, args: &[&str]) -> std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        let is_batch = cmd
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            .unwrap_or(false);
+        if is_batch {
+            return crate::proc::win_cmd_batch(&cmd.to_string_lossy(), args);
+        }
     }
+    let mut c = crate::proc::hidden(cmd);
+    c.args(args);
+    c
 }
 
 fn strata_preset_from_script(s: &ModelScript) -> Option<String> {
@@ -1409,8 +1651,7 @@ pub fn strata_api_key_for_preset(preset: &str) -> Option<String> {
         return None;
     }
     let cmd = strata_cmd_from_env()?;
-    let mut c = strata_cli_command(&cmd);
-    c.args(["launch", "--show-key", "--preset"]).arg(preset);
+    let c = strata_cli_command(&cmd, &["launch", "--show-key", "--preset", preset]);
     let (ok, stdout) = crate::system::run_cmd_timeout(
         c,
         std::time::Duration::from_secs(10),
@@ -1449,14 +1690,35 @@ pub(super) fn parse_strata_telemetry_json(body: &str) -> Option<StrataSnapshot> 
         return None;
     }
     Some(StrataSnapshot {
-        prefill_tok_s: snap["rates"]["prefill_tok_s"].as_f64(),
-        answer_tok_s: snap["rates"]["answer_tok_s"].as_f64(),
-        context: snap["model"]["context"].as_u64(),
-        active: snap["work"]["active"].as_u64(),
-        slots: snap["work"]["slots_effective"].as_u64(),
-        held_tokens: snap["work"]["slots"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(|x| x["held_tokens"].as_u64()).sum()),
+        prefill_tok_s: snap
+            .get("rates")
+            .and_then(|r| r.get("prefill_tok_s"))
+            .and_then(|x| x.as_f64()),
+        answer_tok_s: snap
+            .get("rates")
+            .and_then(|r| r.get("answer_tok_s"))
+            .and_then(|x| x.as_f64()),
+        context: snap
+            .get("model")
+            .and_then(|m| m.get("context"))
+            .and_then(|x| x.as_u64()),
+        active: snap
+            .get("work")
+            .and_then(|w| w.get("active"))
+            .and_then(|x| x.as_u64()),
+        slots: snap
+            .get("work")
+            .and_then(|w| w.get("slots_effective"))
+            .and_then(|x| x.as_u64()),
+        held_tokens: snap
+            .get("work")
+            .and_then(|w| w.get("slots"))
+            .and_then(|s| s.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.get("held_tokens").and_then(|v| v.as_u64()))
+                    .sum()
+            }),
     })
 }
 
@@ -1724,6 +1986,51 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
         eval_speed,
         draft_accept,
         kv_ctx,
+    }
+}
+
+#[cfg(test)]
+mod sse_bench_tests {
+    use super::parse_sse_bench_line;
+
+    #[test]
+    fn test_parse_sse_bench_line_variants() {
+        let (has, pp, tg, comp) = parse_sse_bench_line(
+            r#"data: {"choices":[{"delta":{"content":"你好"}}]}"#,
+        );
+        assert!(has);
+        assert_eq!(pp, None);
+        assert_eq!(tg, None);
+        assert_eq!(comp, None);
+
+        let (has2, pp2, tg2, comp2) = parse_sse_bench_line(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"思考"}}],"timings":{"prompt_per_second":1234.5,"predicted_per_second":210.4},"usage":{"completion_tokens":88}}"#,
+        );
+        assert!(has2);
+        assert_eq!(pp2, Some(1234.5));
+        assert_eq!(tg2, Some(210.4));
+        assert_eq!(comp2, Some(88));
+
+        let (has3, _, _, _) = parse_sse_bench_line("data: [DONE]");
+        assert!(!has3);
+    }
+
+    #[test]
+    fn test_base64_encode() {
+        assert_eq!(super::base64_encode(b""), "");
+        assert_eq!(super::base64_encode(b"f"), "Zg==");
+        assert_eq!(super::base64_encode(b"fo"), "Zm8=");
+        assert_eq!(super::base64_encode(b"foo"), "Zm9v");
+        assert_eq!(super::base64_encode(b"hello!"), "aGVsbG8h");
+    }
+
+    #[test]
+    fn test_parse_strata_telemetry_non_object_fields_no_panic() {
+        let bad = r#"{"rates":null,"model":"oops","work":123}"#;
+        let snap = super::parse_strata_telemetry_json(bad).unwrap();
+        assert_eq!(snap.prefill_tok_s, None);
+        assert_eq!(snap.context, None);
+        assert_eq!(snap.active, None);
     }
 }
 

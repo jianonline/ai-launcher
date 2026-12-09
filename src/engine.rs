@@ -246,6 +246,35 @@ pub fn llama_tag_of(dir: &str) -> String {
     String::new()
 }
 
+/// 带 5 秒内存缓存的 `llama_tag_of`，供设置页每帧展示而不触发同步读盘。
+pub fn llama_tag_of_cached(dir: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let key = dir.trim();
+    if key.is_empty() {
+        return String::new();
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(g) = cell.lock() {
+        if let Some((at, tag)) = g.get(key) {
+            if now.duration_since(*at) < Duration::from_secs(5) {
+                return tag.clone();
+            }
+        }
+    }
+    let tag = llama_tag_of(key);
+    if let Ok(mut g) = cell.lock() {
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert(key.to_string(), (now, tag.clone()));
+    }
+    tag
+}
+
 /// 扫描指定根目录（如 `llamacpp/`）下所有已保存的 llama.cpp 版本（固定槽位优先，兼容旧版目录）。
 pub fn list_llama_versions_in(root: &std::path::Path) -> Vec<LlamaInstalledVersion> {
     let mut out = Vec::new();
@@ -472,8 +501,8 @@ fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
         cmd.env("AI_LAUNCHER_GH_TOKEN", gh_token);
     }
     cmd.creation_flags(CREATE_NO_WINDOW);
-    // 不 wait：让它在后台跑，Child 掉了进程也继续
-    let _ = cmd.spawn()?;
+    // 不阻塞当前线程：后台运行并由跨平台 helper 回收
+    crate::proc::spawn_and_reap(&mut cmd)?;
     Ok(())
 }
 
@@ -1324,7 +1353,7 @@ fn run_unix_script(script: &PathBuf) -> std::io::Result<()> {
     } else {
         cmd.env("AI_LAUNCHER_GH_TOKEN", gh_token);
     }
-    let _ = cmd.spawn()?;
+    crate::proc::spawn_and_reap(&mut cmd)?;
     Ok(())
 }
 

@@ -562,6 +562,23 @@ impl App {
                         match crate::update::current_exe() {
                             Some(exe) => match crate::update::spawn_helper(tmp, &exe) {
                                 Ok(()) => {
+                                    // std::process::exit(0) 不会触发 App::drop，退出前必须先停掉路由与全部模型子进程，防止孤儿进程继续占显存与端口
+                                    self.router.stop();
+                                    let active: Vec<ModelScript> = self
+                                        .scripts
+                                        .iter()
+                                        .filter(|s| s.running || s.loading)
+                                        .cloned()
+                                        .collect();
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    std::thread::spawn(move || {
+                                        for s in &active {
+                                            let _ = script::stop_script(s);
+                                        }
+                                        script::kill_all_owned_pids();
+                                        let _ = tx.send(());
+                                    });
+                                    let _ = rx.recv_timeout(std::time::Duration::from_secs(4));
                                     script::flush_usage();
                                     std::process::exit(0);
                                 }

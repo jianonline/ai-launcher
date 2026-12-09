@@ -615,7 +615,7 @@ impl App {
             if reset_extra {
                 self.strata_extra_cfg = script::load_strata_extra_from_config(&cfg_path).unwrap_or_default();
             }
-            if self.strata_extra_cfg != self.strata_extra_saved {
+            if self.strata_extra_cfg != self.strata_extra_saved && self.autosave_ready(ui.ctx()) {
                 match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
                     Ok(_) => {
                         self.strata_extra_saved = self.strata_extra_cfg.clone();
@@ -750,7 +750,9 @@ impl App {
                             path: pick_mmproj_file(),
                         });
                     }
-                    if self.strata_vision_cfg != self.strata_vision_saved {
+                    if self.strata_vision_cfg != self.strata_vision_saved
+                        && self.autosave_ready(ui.ctx())
+                    {
                         match script::save_strata_vision_to_config(&cfg_path, &self.strata_vision_cfg) {
                             Ok(_) => {
                                 self.strata_vision_saved = self.strata_vision_cfg.clone();
@@ -963,15 +965,34 @@ impl App {
                         let _guard = proc::BusyGuard::new(busy_flag);
                         let started = std::time::Instant::now();
                         let low_bin = bin2.to_ascii_lowercase();
-                        let mut cmd = if low_bin.ends_with(".cmd") || low_bin.ends_with(".bat") {
-                            let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
-                            c.arg("/c").arg(&bin2);
-                            c
-                        } else {
-                            crate::proc::hidden(&bin2)
+                        let is_batch = low_bin.ends_with(".cmd") || low_bin.ends_with(".bat");
+                        let has_cmd_meta = |s: &str| {
+                            s.chars()
+                                .any(|c| matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '\r' | '\n'))
                         };
-                        cmd.args(&args)
-                            .stdin(std::process::Stdio::null())
+                        if is_batch && (has_cmd_meta(&bin2) || args.iter().any(|a| has_cmd_meta(a))) {
+                            let msg = i18n::t("引擎或模型路径包含 cmd 特殊字符（&|^%<>），已拒绝通过 .bat 启动").to_string();
+                            if let Ok(mut d) = done.lock() {
+                                *d = Some((skey2, false, msg));
+                            }
+                            ctx.request_repaint();
+                            return;
+                        }
+                        #[cfg(target_os = "windows")]
+                        let mut cmd = if is_batch {
+                            crate::proc::win_cmd_batch(&bin2, &args)
+                        } else {
+                            let mut c = crate::proc::hidden(&bin2);
+                            c.args(&args);
+                            c
+                        };
+                        #[cfg(not(target_os = "windows"))]
+                        let mut cmd = {
+                            let mut c = crate::proc::hidden(&bin2);
+                            c.args(&args);
+                            c
+                        };
+                        cmd.stdin(std::process::Stdio::null())
                             .stdout(std::process::Stdio::piped())
                             .stderr(std::process::Stdio::piped());
                         let (ok, summary) = match cmd.spawn() {

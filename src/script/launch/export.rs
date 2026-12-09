@@ -75,7 +75,9 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             }
         }
     }
-    let next_num = (1u32..=99).find(|n| !used.contains(n)).unwrap_or(99);
+    let Some(next_num) = (1u32..=99).find(|n| !used.contains(n)) else {
+        return Err(crate::i18n::t("脚本编号 01~99 已全部占满，请先清理不需要的旧脚本").to_string());
+    };
     let safe_raw: String = model
         .name
         .chars()
@@ -106,6 +108,12 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     } else {
         model.port.trim().to_string()
     };
+    let name_clean: String = model
+        .name
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    let name_clean = name_clean.trim().to_string();
     let note_clean: String = model
         .note
         .chars()
@@ -117,7 +125,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     if is_win {
         lines.push("@echo off".to_string());
         lines.push(format!("rem @kind {}", kind.meta_token()));
-        lines.push(format!("rem @name {}", model.name.trim()));
+        lines.push(format!("rem @name {}", name_clean));
         lines.push(format!("rem @port {}", port));
         if !note_clean.is_empty() {
             lines.push(format!("rem @note {}", note_clean));
@@ -127,7 +135,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     } else {
         lines.push("#!/usr/bin/env bash".to_string());
         lines.push(format!("# @kind {}", kind.meta_token()));
-        lines.push(format!("# @name {}", model.name.trim()));
+        lines.push(format!("# @name {}", name_clean));
         lines.push(format!("# @port {}", port));
         if !note_clean.is_empty() {
             lines.push(format!("# @note {}", note_clean));
@@ -268,7 +276,9 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                     llama_bin_dir.trim()
                 ));
             }
-            lines.push(format!("\"%LLAMA_DIR%\\llama-server.exe\" {}", joined_args));
+            // LLAMA_DIR 为空时回退 PATH 中的 llama-server.exe，避免拼出 "\llama-server.exe" 必败
+            lines.push("if \"%LLAMA_DIR%\"==\"\" (set \"LLAMA_EXE=llama-server.exe\") else (set \"LLAMA_EXE=%LLAMA_DIR%\\llama-server.exe\")".to_string());
+            lines.push(format!("\"%LLAMA_EXE%\" {}", joined_args));
         } else {
             let fallback_dir = llama_bin_dir.trim();
             if fallback_dir.is_empty() {

@@ -74,14 +74,9 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
                 continue;
             }
             if first_kept {
-                out.push_str(&line[0..ws_start]);
-                // Keep leading whitespace of line start (or before first token).
-                let lead_ws = &line[ws_start..tok_start];
-                if tokens[0].0 == 0 && !drop_flags[0] {
-                    out.push_str(lead_ws);
-                } else if tokens[0].0 == 0 && !line[..tokens[0].1].is_empty() {
-                    out.push_str(&line[..tokens[0].1]);
-                }
+                // 仅保留行首缩进空白（tokens[0].1 是行首空白长度），绝不把行首被剥离的 flag 原样拼回
+                let indent_end = tokens.first().map(|t| t.1).unwrap_or(0);
+                out.push_str(&line[0..indent_end]);
                 first_kept = false;
             } else {
                 out.push_str(&line[ws_start..tok_start]);

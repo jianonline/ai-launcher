@@ -69,6 +69,33 @@ impl App {
                         script::LlamaScenePreset::MultiSlot.apply_to_model_params(&mut self.m_edit);
                         dirty = true;
                     }
+                    let (_, total_vram) =
+                        crate::ui::panels::telemetry_chart::parse_vram_pair(&self.status.vram);
+                    if total_vram > 0.0
+                        && ui
+                            .small_button(crate::tf!("✨ 按本机 {}G 显存配参", format!("{:.0}", total_vram)))
+                            .on_hover_text(i18n::t("根据本机显存与模型权重大小，一键填入最优安全的 ctx / KV / ngl / MoE 卸载参数"))
+                            .clicked()
+                    {
+                        let meta = gguf_meta_cached(ui.ctx(), &m.path);
+                        let eff_sz = model_file_status_cached(ui.ctx(), &m.path)
+                            .map(|(_, sz)| sz)
+                            .filter(|&sz| sz > 0)
+                            .unwrap_or(m.file_size);
+                        let (gpu_weight, _) =
+                            estimate_gpu_weight_bytes(m, &self.m_edit, eff_sz, file_size_cached);
+                        let (rec, desc) = recommend_optimal_params(
+                            &self.m_edit,
+                            gpu_weight,
+                            !m.mmproj.trim().is_empty(),
+                            meta.as_ref(),
+                            f64::from(total_vram),
+                            false,
+                        );
+                        self.m_edit = rec;
+                        dirty = true;
+                        self.set_msg(crate::tf!("已按本机显存推荐配参：{}", desc), false);
+                    }
                 });
                 if self.custom_presets_bar(ui, "llama") {
                     dirty = true;
@@ -818,7 +845,7 @@ impl App {
                             self.m_edit.api_key = m.params.api_key.clone();
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                         }
-                    } else {
+                    } else if self.autosave_ready(ui.ctx()) {
                         if let Some(entry) =
                             self.model_store.models.iter_mut().find(|x| x.name == m.name)
                         {

@@ -18,6 +18,7 @@ impl App {
         if self.strata_meta_path.as_ref() != Some(&s.path) {
             self.strata_meta_path = Some(s.path.clone());
             let content = s.read_content();
+            self.strata_has_launch = script::has_launch_line(&content);
             self.strata_vision_cache = script::read_meta(&s.path, "@vision").unwrap_or_default();
             let key = script::read_meta(&s.path, "@api_key").unwrap_or_default();
             self.strata_api_key_buf = key.clone();
@@ -486,8 +487,7 @@ impl App {
         });
         ui.add_space(4.0);
         let mut strata_reset = false;
-        let can_write_script_launch =
-            self.strata_cfg_path.is_some() || script::has_launch_line(&s.read_content());
+        let can_write_script_launch = self.strata_cfg_path.is_some() || self.strata_has_launch;
         ui.horizontal_wrapped(|ui| {
             if ui.button(i18n::t("还原")).clicked() {
                 strata_reset = true;
@@ -517,7 +517,9 @@ impl App {
         if strata_reset {
             self.strata_params_num = None;
             invalidate_script_health_cache(&s.path);
-        } else if self.strata_params_saved.as_ref() != Some(&p_snapshot) {
+        } else if self.strata_params_saved.as_ref() != Some(&p_snapshot)
+            && self.autosave_ready(ui.ctx())
+        {
             if let Some(cfg) = self.strata_cfg_path.clone() {
                 match script::save_strata_params_to_config(&cfg, &p_snapshot) {
                     Ok(_) => {

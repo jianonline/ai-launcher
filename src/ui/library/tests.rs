@@ -265,4 +265,60 @@ mod library_tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_strata_config_drift_detect_and_autofix() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-drift-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let g = base.join("Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf");
+        let cfg = base.join("strata-qwen4-35b-a3b.json");
+        std::fs::write(&g, b"GGUF_FAKE").unwrap();
+        let initial_json = serde_json::json!({
+            "args": [
+                "--native", g.display().to_string(),
+                "--max-context", "131072",
+                "--kv-cache-type", "int8"
+            ],
+            "args_written": [
+                "--native", g.display().to_string(),
+                "--max-context", "131072",
+                "--kv-cache-type", "int8"
+            ],
+            "port": 8190
+        });
+        std::fs::write(&cfg, serde_json::to_string_pretty(&initial_json).unwrap()).unwrap();
+
+        let models = [LlamaModel {
+            name: "Qwen4-Drift".into(),
+            path: g.display().to_string(),
+            engine: "strata".into(),
+            port: "8190".into(),
+            params: crate::model_store::ModelParams {
+                ctx: "256k".into(),
+                kv: "q4_0".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let drift = detect_strata_config_drift(&models[0], &cfg).expect("应检出 StrataConfigDrift");
+        assert_eq!(drift.kind, ModelHealthKind::StrataConfigDrift);
+        assert!(drift.auto_fixable);
+
+        let sp = crate::script::model_params_to_strata_params(&models[0].params);
+        crate::script::save_strata_params_to_config(&cfg, &sp).unwrap();
+
+        let after = detect_strata_config_drift(&models[0], &cfg);
+        assert!(
+            after.is_none(),
+            "写回关联 JSON 后不应再有配置漂移：{:?}",
+            after
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

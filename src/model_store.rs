@@ -57,10 +57,24 @@ fn params_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ModelPara
 pub struct EngineBench {
     pub pp_tps: f64,
     pub tg_tps: f64,
+    /// 首字延迟（毫秒），0 表示未记录
+    #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "u64_or_zero")]
+    pub ttft_ms: u64,
+    /// 测速期间记录的峰值显存（GB），0.0 表示未记录
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub peak_vram_gb: f64,
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "string_or_number")]
     pub ctx: String,
     #[serde(default, deserialize_with = "u64_or_zero")]
     pub measured_at: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v <= 0.0
 }
 
 /// 单引擎（llama.cpp / Strata）独立的端口、参数与最近测速快照。
@@ -301,6 +315,17 @@ impl LlamaModel {
 
     /// 记录指定引擎的实测 prefill / decode 速度（保留该引擎独立参数与端口）。
     pub fn record_engine_bench(&mut self, engine: &str, pp_tps: f64, tg_tps: f64) {
+        self.record_engine_bench_full(engine, pp_tps, tg_tps, 0, 0.0);
+    }
+
+    pub fn record_engine_bench_full(
+        &mut self,
+        engine: &str,
+        pp_tps: f64,
+        tg_tps: f64,
+        ttft_ms: u64,
+        peak_vram_gb: f64,
+    ) {
         if !tg_tps.is_finite() || tg_tps <= 0.0 {
             return;
         }
@@ -338,6 +363,12 @@ impl LlamaModel {
                 0.0
             },
             tg_tps,
+            ttft_ms,
+            peak_vram_gb: if peak_vram_gb.is_finite() && peak_vram_gb > 0.0 {
+                peak_vram_gb
+            } else {
+                0.0
+            },
             ctx: ctx_s,
             measured_at: now,
         });
@@ -723,6 +754,9 @@ pub struct ModelStore {
     pub presets: Vec<TunePreset>,
 }
 
+static MODELS_LOAD_IO_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl ModelStore {
     pub fn store_path() -> PathBuf {
         let dir = crate::script::scripts_dir();
@@ -733,8 +767,9 @@ impl ModelStore {
 
     pub fn load() -> Self {
         let path = Self::store_path();
-        match std::fs::read_to_string(&path) {
+        match crate::config::read_to_string_retry(&path) {
             Ok(content) => {
+                MODELS_LOAD_IO_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
                 let clean = content.trim_start_matches('\u{FEFF}');
                 // 顶层形状检查（与旧逻辑一致）：有 "models" 数组才交给 serde
                 // 解析（元素内部由宽松 helper 逐字段回落），否则按损坏文件备份。
@@ -758,15 +793,23 @@ impl ModelStore {
                     crate::config::backup_corrupt_file(&path);
                 }
             }
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                crate::config::backup_corrupt_file(&path);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                MODELS_LOAD_IO_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            Err(_) => {}
+            Err(_) => {
+                MODELS_LOAD_IO_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         ModelStore::default()
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        if MODELS_LOAD_IO_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "models.json 启动读取失败（可能被占用），已阻止空库覆盖以保护原模型库，请重启应用重试",
+            ));
+        }
         let path = Self::store_path();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -1204,5 +1247,30 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         let back: LlamaModel = serde_json::from_str(&json).unwrap();
         assert_eq!(back.strata_profile.as_ref().unwrap().bench.as_ref().unwrap().pp_tps, 1400.0);
+    }
+
+    #[test]
+    fn test_engine_bench_ttft_and_vram_roundtrip_and_legacy() {
+        let mut m = LlamaModel {
+            name: "Qwen4-AB".into(),
+            path: "E:/models/Qwen4.gguf".into(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+        m.record_engine_bench_full("strata", 1520.0, 214.8, 185, 17.6);
+        let b = m.strata_profile.as_ref().unwrap().bench.as_ref().unwrap();
+        assert_eq!(b.ttft_ms, 185);
+        assert!((b.peak_vram_gb - 17.6).abs() < 0.01);
+
+        let json = serde_json::to_string(&m).unwrap();
+        let back: LlamaModel = serde_json::from_str(&json).unwrap();
+        let bb = back.strata_profile.as_ref().unwrap().bench.as_ref().unwrap();
+        assert_eq!(bb.ttft_ms, 185);
+        assert!((bb.peak_vram_gb - 17.6).abs() < 0.01);
+
+        // 旧版 JSON 缺少 ttft_ms / peak_vram_gb 时平滑回落 0
+        let legacy: EngineBench = serde_json::from_str(r#"{"pp_tps":500.0,"tg_tps":95.2}"#).unwrap();
+        assert_eq!(legacy.ttft_ms, 0);
+        assert_eq!(legacy.peak_vram_gb, 0.0);
     }
 }

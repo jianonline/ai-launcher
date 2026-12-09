@@ -1,0 +1,341 @@
+//! GGUF 分片检查、显存权重估算与模型总大小计算。
+
+use crate::*;
+
+/// 解析分片 GGUF 文件名：`*-<idx>-of-<total>.gguf`，返回 `(prefix, idx, total, width, ext)`。
+pub(crate) fn parse_gguf_shard_parts(name: &str) -> Option<(String, u32, u32, usize, String)> {
+    let low = name.to_ascii_lowercase();
+    let ext_idx = low.rfind(".gguf")?;
+    if ext_idx + 5 != low.len() {
+        return None;
+    }
+    let stem = &name[..ext_idx];
+    let stem_low = &low[..ext_idx];
+    // 不区分大小写定位 `-of-`（兼容 `-Of-` / `-OF-` 等混合大小写），再从原 name 切片保留大小写
+    let of_pos = stem_low.rfind("-of-")?;
+    let before_of = &stem[..of_pos];
+    let total_str = &stem[of_pos + 4..];
+    if total_str.is_empty() || !total_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (prefix, idx_str) = before_of.rsplit_once('-')?;
+    if idx_str.is_empty() || !idx_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let idx = idx_str.parse::<u32>().ok()?;
+    let total = total_str.parse::<u32>().ok()?;
+    if total <= 1 || total > 1024 {
+        return None;
+    }
+    let width = idx_str.len().max(total_str.len());
+    let ext = name[ext_idx..].to_string();
+    Some((prefix.to_string(), idx, total, width, ext))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GgufShardStatus {
+    pub(crate) total: u32,
+    pub(crate) present: u32,
+    pub(crate) missing: Vec<u32>,
+}
+
+/// 检查分片 GGUF（`*-00001-of-0000N.gguf`）同目录下 1..=N 全部分片是否完整。
+pub(crate) fn check_gguf_shards(p: &std::path::Path) -> Option<GgufShardStatus> {
+    let name = p.file_name().and_then(|n| n.to_str())?;
+    let (prefix, _, total, width, ext) = parse_gguf_shard_parts(name)?;
+    let dir = p.parent()?;
+    let mut present = 0u32;
+    let mut missing = Vec::new();
+    for i in 1..=total {
+        let shard_name = format!("{}-{:0width$}-of-{:0width$}{}", prefix, i, total, ext, width = width);
+        if dir.join(shard_name).is_file() {
+            present += 1;
+        } else {
+            missing.push(i);
+        }
+    }
+    Some(GgufShardStatus {
+        total,
+        present,
+        missing,
+    })
+}
+
+/// 判断模型是否已通过 `--shard`（结构化字段或额外参数）挂载外部伴随分片（如 Qwen4 的 ngram/PLE 表）。
+pub(crate) fn model_has_external_shard(m: &model_store::LlamaModel) -> bool {
+    !m.params.shard.trim().is_empty()
+        || m.params
+            .extra
+            .split_whitespace()
+            .any(|t| t == "--shard" || t.starts_with("--shard="))
+}
+
+/// 文件名是否属于「常驻内存的查表类伴随文件」（N-gram 预测表 / PLE 逐层嵌入表），这类文件不占显存。
+pub(crate) fn is_ram_table_companion_path(path: &str) -> bool {
+    let name = std::path::Path::new(path.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name.contains("ngram") || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "ple")
+}
+
+/// 估算真正占 GPU 显存的权重字节与常驻主机内存的查表字节：`(gpu_weight_bytes, host_ram_table_bytes)`。
+/// 双分片 Qwen4 这类模型的第 2 分片（PLE / N-gram 表）与 `--ple-gguf` / `--ngram` / `--shard` 均只放内存，
+/// 不再被重复累加为显存。`params` 传入当前生效（或编辑中）的参数。
+pub(crate) fn estimate_gpu_weight_bytes(
+    m: &model_store::LlamaModel,
+    params: &model_store::ModelParams,
+    total_disk_bytes: u64,
+    file_size_of: impl Fn(&str) -> u64,
+) -> (u64, u64) {
+    let mut gpu_w = total_disk_bytes;
+    let mut ram_tbl = 0u64;
+    let mut shard1_norm = String::new();
+    let mut shard2_norm = String::new();
+    if let Some(fname) = std::path::Path::new(&m.path).file_name().and_then(|n| n.to_str()) {
+        if let Some((prefix, _, total, width, ext)) = parse_gguf_shard_parts(fname) {
+            if total == 2 {
+                if let Some(dir) = std::path::Path::new(&m.path).parent() {
+                    let mk = |i: u32| {
+                        dir.join(format!("{}-{:0width$}-of-{:0width$}{}", prefix, i, total, ext, width = width))
+                            .to_string_lossy()
+                            .to_string()
+                    };
+                    let (p1, p2) = (mk(1), mk(2));
+                    let (s1, s2) = (file_size_of(&p1), file_size_of(&p2));
+                    shard1_norm = script::norm_path_cmp(&p1);
+                    shard2_norm = script::norm_path_cmp(&p2);
+                    if s1 > 0 && s2 > 0 {
+                        let arch = m.arch.to_ascii_lowercase();
+                        let named_ram = [&params.ple_gguf, &params.ngram]
+                            .iter()
+                            .any(|p| !p.trim().is_empty() && script::norm_path_cmp(p) == shard2_norm)
+                            || (!params.ngram.trim().is_empty() && file_size_of(&params.ngram) == s2)
+                            || (is_ram_table_companion_path(&params.shard)
+                                && file_size_of(&params.shard) == s2);
+                        let family_ram = (m.is_qwen4_like() || arch.contains("qwen3.8") || arch.contains("gemma4"))
+                            && s2 > s1;
+                        if named_ram || family_ram {
+                            gpu_w = s1;
+                            ram_tbl = s2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 累加所有互不重复的常驻内存表伴随文件（如 ple_gguf + ngram 为不同文件时累加；
+    // 若 shard2 已作为内存表计入，跳过与 shard2 同路径或同大小的镜像副本避免重复翻倍）
+    let shard2_ram_sz = ram_tbl;
+    let mut counted_ram: Vec<String> = Vec::new();
+    if ram_tbl > 0 && !shard2_norm.is_empty() {
+        counted_ram.push(shard2_norm.clone());
+    }
+    for p in [&params.ple_gguf, &params.ngram] {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            let np = script::norm_path_cmp(trimmed);
+            let sz = file_size_of(trimmed);
+            let is_shard2_mirror = shard2_ram_sz > 0 && sz == shard2_ram_sz;
+            if !is_shard2_mirror && !counted_ram.contains(&np) {
+                counted_ram.push(np);
+                ram_tbl = ram_tbl.saturating_add(sz);
+            }
+        }
+    }
+    let sh = params.shard.trim();
+    if !sh.is_empty() {
+        if is_ram_table_companion_path(sh) {
+            let np = script::norm_path_cmp(sh);
+            let sz = file_size_of(sh);
+            let is_shard2_mirror = shard2_ram_sz > 0 && sz == shard2_ram_sz;
+            if !is_shard2_mirror && !counted_ram.contains(&np) {
+                counted_ram.push(np);
+                ram_tbl = ram_tbl.saturating_add(sz);
+            }
+        } else {
+            let n = script::norm_path_cmp(sh);
+            if n != shard1_norm && n != shard2_norm {
+                gpu_w = gpu_w.saturating_add(file_size_of(sh));
+            }
+        }
+    }
+    (gpu_w, ram_tbl)
+}
+
+/// `--n-cpu-moe N`：前 N 层专家权重放内存，按 MoE 专家约占 78% 权重折算显存权重。
+pub(crate) fn apply_moe_cpu_offload_weight(gpu_weight_bytes: u64, n_cpu_moe: &str, block_count: u64) -> u64 {
+    let n = n_cpu_moe.trim().parse::<u64>().unwrap_or(0);
+    if n == 0 || block_count == 0 {
+        return gpu_weight_bytes;
+    }
+    let ratio = (n.min(block_count) as f64 / block_count as f64) * 0.78;
+    (gpu_weight_bytes as f64 * (1.0 - ratio)) as u64
+}
+
+/// Strata `kv-resident`：只有常驻 token 的 KV 占显存，其余流式放内存。
+pub(crate) fn effective_kv_vram_tokens(is_strata: bool, ctx_tokens: u64, kv_resident: &str) -> u64 {
+    if !is_strata {
+        return ctx_tokens;
+    }
+    let r = script::ctx_label_tokens(kv_resident)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| kv_resident.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if r > 0 && r < ctx_tokens {
+        r
+    } else {
+        ctx_tokens
+    }
+}
+
+
+/// 格式化缺失分片编号列表（如 `00002, 00004`），超过 4 个时折叠显示。
+pub(crate) fn format_missing_shards(missing: &[u32]) -> String {
+    let mut parts: Vec<String> = missing.iter().take(4).map(|n| format!("{:05}", n)).collect();
+    if missing.len() > 4 {
+        parts.push(format!("+{}…", missing.len() - 4));
+    }
+    parts.join(", ")
+}
+
+
+/// 计算模型文件的总字节数：对于分片 GGUF（如 `model-00001-of-00004.gguf`），自动累加同目录全部 `00001..=NNNNN` 分片大小。
+pub(crate) fn total_model_file_size(p: &std::path::Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(p) else {
+        return 0;
+    };
+    if !meta.is_file() {
+        return 0;
+    }
+    let single = meta.len();
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return single;
+    };
+    let Some((prefix, _, total, width, ext)) = parse_gguf_shard_parts(name) else {
+        return single;
+    };
+    let Some(dir) = p.parent() else {
+        return single;
+    };
+    let mut sum = 0u64;
+    for i in 1..=total {
+        let shard_name = format!("{}-{:0width$}-of-{:0width$}{}", prefix, i, total, ext, width = width);
+        let shard_path = dir.join(shard_name);
+        if let Ok(sm) = std::fs::metadata(&shard_path) {
+            if sm.is_file() {
+                sum = sum.saturating_add(sm.len());
+            }
+        }
+    }
+    if sum > 0 { sum } else { single }
+}
+
+/// 根据本机总显存、模型 GGUF 元数据与目标引擎（llama.cpp / Strata），一键推荐最优安全参数组合。
+/// 保留用户已填写的非显存项（API Key / 思考 / 伴生路径 / extra），仅优化上下文、KV 精度、卸载与并发。
+pub(crate) fn recommend_optimal_params(
+    base: &model_store::ModelParams,
+    model_size_bytes: u64,
+    has_mmproj: bool,
+    meta: Option<&script::GgufMeta>,
+    total_vram_gb: f64,
+    is_strata: bool,
+) -> (model_store::ModelParams, String) {
+    let mut p = base.clone();
+    let total_gb = total_vram_gb.max(4.0);
+    let usable_gb = (total_gb - 1.6).max(2.0);
+    let weight_gb = (model_size_bytes as f64) / 1_073_741_824.0;
+    let vis_gb = if has_mmproj && !p.vision.trim().eq_ignore_ascii_case("off") {
+        0.9
+    } else {
+        0.0
+    };
+    let is_moe = meta.is_some_and(|m| m.expert_count >= 16);
+    let headroom_gb = usable_gb - weight_gb - vis_gb;
+
+    let summary = if is_strata {
+        p.parallel = "1".to_string();
+        if p.drafting.trim().is_empty() {
+            p.drafting = "auto".to_string();
+        }
+        if is_moe && p.turbo.trim().is_empty() {
+            p.turbo = "turbo".to_string();
+        }
+        if headroom_gb >= 6.0 {
+            p.ctx = "128k".to_string();
+            p.kv = "int8".to_string();
+            p.kv_offload = "auto".to_string();
+            p.kv_resident.clear();
+            crate::tf!("128K + int8 KV + 自动卸载（适配 {}G 显存）", format!("{:.0}", total_gb))
+        } else if headroom_gb >= 2.5 {
+            p.ctx = "64k".to_string();
+            p.kv = "q4_0".to_string();
+            p.kv_offload = "auto".to_string();
+            p.kv_resident.clear();
+            crate::tf!("64K + q4_0 KV + 自动卸载（适配 {}G 显存）", format!("{:.0}", total_gb))
+        } else {
+            p.ctx = "32k".to_string();
+            p.kv = "q4_0".to_string();
+            p.kv_offload = "auto".to_string();
+            p.kv_resident = "8k".to_string();
+            if has_mmproj {
+                p.vision = "cpu".to_string();
+            }
+            crate::tf!("32K + q4_0 KV + 8K 常驻显存（适配 {}G 显存）", format!("{:.0}", total_gb))
+        }
+    } else {
+        p.ngl = "99".to_string();
+        p.fa = "on".to_string();
+        p.parallel = "1".to_string();
+        if !has_mmproj && p.cache_reuse.trim().is_empty() {
+            p.cache_reuse = "256".to_string();
+        }
+        if headroom_gb >= 5.0 {
+            p.ctx = "131072".to_string();
+            p.kv = "q8_0".to_string();
+            p.fit = "off".to_string();
+            p.n_cpu_moe.clear();
+            crate::tf!("128K + q8_0 KV + ngl=99（适配 {}G 显存）", format!("{:.0}", total_gb))
+        } else if headroom_gb >= 1.8 {
+            p.ctx = "65536".to_string();
+            p.kv = "q4_0".to_string();
+            p.fit = "on".to_string();
+            p.n_cpu_moe.clear();
+            crate::tf!("64K + q4_0 KV + --fit（适配 {}G 显存）", format!("{:.0}", total_gb))
+        } else {
+            p.ctx = "32768".to_string();
+            p.kv = "q4_0".to_string();
+            p.fit = "on".to_string();
+            if has_mmproj {
+                p.vision = "cpu".to_string();
+            }
+            if is_moe {
+                if let Some(m) = meta {
+                    if m.block_count > 2 && weight_gb > usable_gb * 0.78 {
+                        let excess = (weight_gb - usable_gb * 0.78) / weight_gb.max(0.1);
+                        let max_offload = (m.block_count - 2).max(1) as f64;
+                        let layers = ((m.block_count as f64) * (excess / 0.80))
+                            .ceil()
+                            .clamp(1.0, max_offload) as u64;
+                        p.n_cpu_moe = layers.to_string();
+                    }
+                }
+            }
+            if !p.n_cpu_moe.is_empty() {
+                crate::tf!(
+                    "32K + q4_0 KV + --fit + n-cpu-moe={}（适配 {}G 显存）",
+                    p.n_cpu_moe,
+                    format!("{:.0}", total_gb)
+                )
+            } else {
+                crate::tf!("32K + q4_0 KV + --fit（适配 {}G 显存）", format!("{:.0}", total_gb))
+            }
+        }
+    };
+
+    (p, summary)
+}
+
+
+

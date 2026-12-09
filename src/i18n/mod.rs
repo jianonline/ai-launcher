@@ -61,7 +61,7 @@ pub fn lang_dir() -> PathBuf {
 
 fn is_builtin_zh_code(code: &str) -> bool {
     let norm = code.trim().to_ascii_lowercase().replace('_', "-");
-    norm.is_empty() || norm == "zh" || norm == "chinese" || norm.starts_with("zh-")
+    matches!(norm.as_str(), "" | "zh" | "zh-cn" | "zh-hans" | "chinese")
 }
 
 /// 解析单个语言 JSON 文件（要求 `{ ... }` 顶层对象；跳过 `_` 保留元字段与 `{}` 占位符数不匹配的条目）。

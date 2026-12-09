@@ -292,6 +292,10 @@ pub fn detect_llama_download_backend() -> LlamaDownloadBackend {
                 LlamaDownloadBackend::NvidiaCuda12
             };
         }
+        // nvidia-smi 成功退出但未能解析版本号时（如输出格式变动），默认回落 CUDA 12，绝不静默下成 CPU-only 包
+        if nv_head.to_ascii_lowercase().contains("nvidia") {
+            return LlamaDownloadBackend::NvidiaCuda12;
+        }
     }
 
     // 2. AMD HIP / ROCm

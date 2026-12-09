@@ -350,9 +350,7 @@ fn run_wrapped(cmd: &[String]) -> i32 {
     let mut command = {
         let low0 = cmd[0].to_ascii_lowercase();
         if low0.ends_with(".cmd") || low0.ends_with(".bat") {
-            let mut c = Command::new(crate::proc::sys_tool("cmd"));
-            c.arg("/c").args(cmd);
-            c
+            crate::proc::win_cmd_batch(&cmd[0], &cmd[1..])
         } else {
             let mut c = Command::new(&cmd[0]);
             c.args(&cmd[1..]);
@@ -361,8 +359,11 @@ fn run_wrapped(cmd: &[String]) -> i32 {
     };
     #[cfg(not(windows))]
     let mut command = {
+        use std::os::unix::process::CommandExt;
         let mut c = Command::new(&cmd[0]);
         c.args(&cmd[1..]);
+        // 独立进程组，子进程退出时可整组收掉残留孙进程，防止继承 stdout/stderr 管道导致读线程永不 EOF
+        c.process_group(0);
         c
     };
     command
@@ -439,14 +440,23 @@ fn run_wrapped(cmd: &[String]) -> i32 {
         }
     }
 
-    // 子进程已退出：在 join 读线程前先终止 Job 内可能残留的孙进程，
-    // 防止孙进程继承 stdout/stderr 管道句柄导致 read() 永不 EOF 而与 JobGuard Drop 形成自锁。
+    // 子进程已退出：在 join 读线程前先终止进程树内可能残留的孙进程，
+    // 防止孙进程继承 stdout/stderr 管道句柄导致 read() 永不 EOF 而永久挂起。
     #[cfg(windows)]
     {
         if let Some(ref jg) = _job_guard {
             jg.terminate();
         }
         drop(_job_guard);
+    }
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        if pgid > 1 {
+            let _ = crate::proc::hidden("kill")
+                .args(["-TERM", "--", &format!("-{}", pgid)])
+                .status();
+        }
     }
 
     for h in handles {

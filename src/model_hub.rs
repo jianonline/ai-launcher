@@ -237,28 +237,36 @@ pub(crate) fn percent_decode(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
-/// 将 `owner/repo` 转换为安全的本地子目录名，隔离不同仓库的同名 `mmproj-F16.gguf`。
+/// 将 `owner/repo` 转换为安全的本地子目录名，保留 `owner` 段以彻底隔离不同发布者的同名仓库（如 `orgA/X-GGUF` vs `orgB/X-GGUF`）。
 pub(crate) fn safe_repo_subdir(repo_id: &str) -> String {
-    let raw = repo_id
+    let segs: Vec<String> = repo_id
         .trim()
-        .rsplit('/')
-        .next()
-        .unwrap_or(repo_id.trim());
-    let clean: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '-'
+        .split(['/', '\\'])
+        .filter_map(|seg| {
+            let clean: String = seg
+                .chars()
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    {
+                        '-'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let trimmed = clean.trim_matches(|c: char| c == '.' || c == '-' || c.is_whitespace());
+            if trimmed.is_empty() {
+                None
             } else {
-                c
+                Some(trimmed.to_string())
             }
         })
         .collect();
-    let trimmed = clean.trim_matches(|c: char| c == '.' || c == '-' || c.is_whitespace());
-    if trimmed.is_empty() {
+    if segs.is_empty() {
         "hub-model".to_string()
     } else {
-        trimmed.to_string()
+        segs.join("--")
     }
 }
 
@@ -650,11 +658,21 @@ pub(crate) fn download_file_resumable(
     if dest.is_file() {
         let cur_sz = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
         if expected_size == 0 || cur_sz == expected_size {
-            if let Ok(mut g) = progress.lock() {
-                g.current_done = cur_sz;
-                g.total_done = completed_before.saturating_add(cur_sz);
+            // 若上游提供了 SHA256，对已有文件也校验一次；哈希不匹配则删除坏文件继续重下，避免放过同大小损坏文件
+            let mut reuse_ok = true;
+            if let Some(digest) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+                if crate::update::verify_file_sha256(dest, digest).is_err() {
+                    let _ = std::fs::remove_file(dest);
+                    reuse_ok = false;
+                }
             }
-            return Ok(dest.to_path_buf());
+            if reuse_ok {
+                if let Ok(mut g) = progress.lock() {
+                    g.current_done = cur_sz;
+                    g.total_done = completed_before.saturating_add(cur_sz);
+                }
+                return Ok(dest.to_path_buf());
+            }
         }
     }
     if let Some(parent) = dest.parent() {
@@ -991,8 +1009,9 @@ mod hub_tests {
         assert_eq!(percent_decode("plain-model_Q4_K_M.gguf"), "plain-model_Q4_K_M.gguf");
         assert_eq!(percent_decode("bad%ZZescape"), "bad%ZZescape");
 
-        assert_eq!(safe_repo_subdir("unsloth/Qwen3.5-35B-A3B-GGUF"), "Qwen3.5-35B-A3B-GGUF");
-        assert_eq!(safe_repo_subdir("org/bad:name*repo?"), "bad-name-repo");
+        assert_eq!(safe_repo_subdir("unsloth/Qwen3.5-35B-A3B-GGUF"), "unsloth--Qwen3.5-35B-A3B-GGUF");
+        assert_ne!(safe_repo_subdir("orgA/X-GGUF"), safe_repo_subdir("orgB/X-GGUF"));
+        assert_eq!(safe_repo_subdir("org/bad:name*repo?"), "org--bad-name-repo");
         assert_eq!(safe_repo_subdir("///..."), "hub-model");
 
         let digest = "a".repeat(64);

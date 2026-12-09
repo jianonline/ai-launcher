@@ -627,7 +627,7 @@ impl App {
                 path: pick_mmproj_file(),
             });
         }
-        if self.tune_saved.as_ref() != Some(&params_snapshot) {
+        if self.tune_saved.as_ref() != Some(&params_snapshot) && self.autosave_ready(ui.ctx()) {
             let trimmed_key = params_snapshot.api_key.trim();
             if script::valid_api_key(trimmed_key) {
                 let content = s.read_content();
@@ -639,7 +639,6 @@ impl App {
                             invalidate_script_health_cache(&s.path);
                         }
                         Err(e) => {
-                            self.tune_saved = Some(params_snapshot);
                             tune_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
                         }
                     }

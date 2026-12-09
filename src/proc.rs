@@ -23,6 +23,55 @@ pub fn hidden<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     cmd
 }
 
+/// 组装 Windows `cmd /c` 执行 `.cmd` / `.bat` 时的完整外层双引号参数串：
+/// `cmd /c` 见到两个及以上双引号时会剥掉最外层首尾引号，因此把整条 `"batch" "arg1" ...`
+/// 再套一层外层引号，确保含空格的批处理路径与模型路径都不会被拆坏。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn format_win_cmd_batch_arg<S: AsRef<str>>(batch: &str, args: &[S]) -> String {
+    let quote = |s: &str| {
+        let escaped = s.replace('"', "\"\"");
+        if escaped.is_empty() || escaped.chars().any(|c| c.is_whitespace() || matches!(c, '&' | '|' | '^' | '<' | '>' | '(' | ')')) {
+            format!("\"{}\"", escaped)
+        } else {
+            escaped
+        }
+    };
+    let mut inner = format!("\"{}\"", batch.replace('"', "\"\""));
+    for a in args {
+        inner.push(' ');
+        inner.push_str(&quote(a.as_ref()));
+    }
+    format!("\"{}\"", inner)
+}
+
+/// 构造 Windows 上安全执行 `.cmd` / `.bat` 的无黑框 `Command`（通过 `raw_arg` 绕过 Rust 自动转义与 `cmd /c` 剥引号冲突）。
+#[cfg(target_os = "windows")]
+pub fn win_cmd_batch<S: AsRef<str>>(batch: &str, args: &[S]) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = hidden(sys_tool("cmd"));
+    cmd.raw_arg("/c")
+        .raw_arg(format_win_cmd_batch_arg(batch, args));
+    cmd
+}
+
+/// 启动后台短生命周期子进程并在非 Windows 平台上起一个极轻回收线程 `wait()`，
+/// 避免长期驻留的 GUI 进程在 Linux/macOS 上不断累积僵尸进程。
+pub fn spawn_and_reap(cmd: &mut Command) -> std::io::Result<()> {
+    let child = cmd.spawn()?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut child = child;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        drop(child);
+    }
+    Ok(())
+}
+
 /// Windows 上把系统内置工具裸名解析为 `System32` 下的绝对路径，
 /// 避免 GUI 进程在精简 PATH（缺少 System32）环境下静默找不到 `powershell`/`netstat`/`netsh`/`reg`/`rundll32`。
 pub fn sys_tool(name: &str) -> String {
@@ -72,5 +121,37 @@ impl StaticBusyGuard {
 impl Drop for StaticBusyGuard {
     fn drop(&mut self) {
         self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod proc_tests {
+    use super::format_win_cmd_batch_arg;
+
+    #[test]
+    fn test_format_win_cmd_batch_arg_double_wraps_spaced_paths() {
+        let s = format_win_cmd_batch_arg(
+            r"C:\Program Files\Strata\strata.cmd",
+            &["launch", "--model-path", r"E:\My Models\Qwen4.gguf"],
+        );
+        assert!(s.starts_with("\"\"C:\\Program Files\\Strata\\strata.cmd\""));
+        assert!(s.ends_with("\"E:\\My Models\\Qwen4.gguf\"\""));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_win_cmd_batch_executes_spaced_dir_and_spaced_arg() {
+        let dir = std::env::temp_dir().join(format!("ai launcher space {}", std::process::id()));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let bat = dir.join("my strata.cmd");
+        std::fs::write(&bat, "@echo off\r\necho ARG=%~2\r\n").unwrap();
+        let mut cmd = super::win_cmd_batch(&bat.to_string_lossy(), &["--model-path", r"E:\My Models\Q4.gguf"]);
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "cmd /c 应成功退出，stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains(r"ARG=E:\My Models\Q4.gguf"), "实际输出：{}", stdout);
     }
 }

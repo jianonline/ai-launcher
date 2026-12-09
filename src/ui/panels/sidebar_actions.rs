@@ -461,9 +461,11 @@ impl App {
             }
         }
 
-        if del_models > 0 {
-            let _ = self.save_models();
-        }
+        let models_save_ok = if del_models > 0 {
+            self.save_models()
+        } else {
+            true
+        };
         if del_scripts > 0 {
             self.refresh();
         }
@@ -474,7 +476,9 @@ impl App {
         }
 
         let total = del_scripts + del_models;
-        if total > 0 {
+        if !models_save_ok {
+            // save_models 已设置失败提示，不覆盖为误导性的成功文案
+        } else if total > 0 {
             let mut msg = crate::tf!("已批量删除 {} 项（脚本 {}、模型 {}）", total, del_scripts, del_models);
             if skipped > 0 {
                 msg.push_str(&crate::tf!("，跳过 {} 项运行/调优中", skipped));

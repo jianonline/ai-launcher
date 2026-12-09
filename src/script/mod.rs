@@ -19,6 +19,7 @@ pub use tune::*;
 // 供兄弟子模块（及测试）共享的内部辅助函数
 use comfy::inject_extra_args;
 #[cfg(not(target_os = "windows"))]
+#[allow(unused_imports)]
 use process::port_pid;
 #[cfg(test)]
 use metrics::{
@@ -780,21 +781,34 @@ fn strip_meta_key<'a>(rest: &'a str, key: &str) -> Option<&'a str> {
     }
 }
 
+fn strip_comment_prefix(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('#') {
+            s = rest.trim_start();
+        } else if let Some(rest) = s.strip_prefix("::") {
+            s = rest.trim_start();
+        } else if s.len() >= 4
+            && s.as_bytes()[..3].eq_ignore_ascii_case(b"rem")
+            && s.as_bytes()[3].is_ascii_whitespace()
+        {
+            s = s[4..].trim_start();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 fn parse_meta(content: &str, key: &str) -> Option<String> {
     for line in content.lines() {
-        let mut line = line.trim();
-        // .bat 注释前缀：rem / REM / ::，语义等同 .sh 的 #
-        if let Some(rest) = line
-            .strip_prefix("rem ")
-            .or_else(|| line.strip_prefix("REM "))
-            .or_else(|| line.strip_prefix("Rem "))
-        {
-            line = rest.trim();
-        } else if let Some(rest) = line.strip_prefix("::") {
-            line = rest.trim();
+        let trimmed = line.trim();
+        let rest = strip_comment_prefix(trimmed);
+        // 元数据行必须以注释前缀开头（# / rem / REM / ::）
+        if rest.len() == trimmed.len() {
+            continue;
         }
-        let line = line.trim_start_matches('#').trim();
-        if let Some(v) = strip_meta_key(line, key) {
+        if let Some(v) = strip_meta_key(rest, key) {
             return Some(v.to_string());
         }
     }
@@ -898,8 +912,11 @@ fn extract_var(content: &str, var: &str) -> Option<String> {
         {
             continue;
         }
-        // .bat: set "VAR=value" / set VAR=value
-        if line.starts_with("set ") || line.starts_with("SET ") {
+        // .bat: set "VAR=value" / set VAR=value（兼容空格或制表符分隔，按字节切片避免非 ASCII 越界）
+        if line.len() >= 4
+            && line.as_bytes()[..3].eq_ignore_ascii_case(b"set")
+            && line.as_bytes()[3].is_ascii_whitespace()
+        {
             let rest = line[4..].trim();
             let rest = rest.trim_start_matches('"');
             if let Some(stripped) = rest.strip_prefix(var) {
@@ -910,8 +927,16 @@ fn extract_var(content: &str, var: &str) -> Option<String> {
                 }
             }
         }
-        // .sh: VAR=value
-        if let Some(rest) = line.strip_prefix(var) {
+        // .sh: VAR=value 或 export VAR=value
+        let sh_line = if line.len() >= 7
+            && line.as_bytes()[..6].eq_ignore_ascii_case(b"export")
+            && line.as_bytes()[6].is_ascii_whitespace()
+        {
+            line[7..].trim_start()
+        } else {
+            line
+        };
+        if let Some(rest) = sh_line.strip_prefix(var) {
             if let Some(v) = rest.strip_prefix('=') {
                 let v = v.trim().trim_matches('"').trim_matches('\'');
                 return Some(v.to_string());
@@ -1188,13 +1213,9 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
     let mut replaced = false;
     for line in lines.iter_mut() {
-        let mut rest = line.trim();
-        for pre in ["#", "rem ", "REM ", "Rem ", "::"] {
-            if let Some(r) = rest.strip_prefix(pre) {
-                rest = r.trim_start();
-            }
-        }
-        if strip_meta_key(rest, key).is_some() {
+        let trimmed = line.trim();
+        let rest = strip_comment_prefix(trimmed);
+        if rest.len() < trimmed.len() && strip_meta_key(rest, key).is_some() {
             *line = new_line.clone();
             replaced = true;
             break;
@@ -1992,15 +2013,23 @@ pub fn run_strata_cli(bin: &str, args: &[&str]) -> String {
     if bin.is_empty() {
         return String::new();
     }
-    let low = bin.to_ascii_lowercase();
-    let mut cmd = if low.ends_with(".cmd") || low.ends_with(".bat") {
-        let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
-        c.arg("/c").arg(bin);
-        c
-    } else {
-        crate::proc::hidden(bin)
+    #[cfg(target_os = "windows")]
+    let cmd = {
+        let low = bin.to_ascii_lowercase();
+        if low.ends_with(".cmd") || low.ends_with(".bat") {
+            crate::proc::win_cmd_batch(bin, args)
+        } else {
+            let mut c = crate::proc::hidden(bin);
+            c.args(args);
+            c
+        }
     };
-    cmd.args(args);
+    #[cfg(not(target_os = "windows"))]
+    let cmd = {
+        let mut c = crate::proc::hidden(bin);
+        c.args(args);
+        c
+    };
     let (_ok, out) = crate::system::run_cmd_timeout(
         cmd,
         std::time::Duration::from_secs(30),

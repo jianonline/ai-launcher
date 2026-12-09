@@ -174,8 +174,7 @@ impl App {
             });
         });
         if let Some(name) = del_preset {
-            if self.model_store.remove_preset(engine, &name) {
-                self.save_models();
+            if self.model_store.remove_preset(engine, &name) && self.save_models() {
                 self.set_msg(crate::tf!("已删除预设：{}", name), false);
             }
         }

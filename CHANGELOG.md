@@ -5,6 +5,64 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.0] - 2026-12-09
+
+### 简体中文
+
+#### 新增与重大升级 (Added & Major Features)
+- **统一模型路由代理 + 原生 Anthropic `/v1/messages` 协议转译 (`src/router.rs`, `src/router_anthropic.rs`)**：
+  - 提供单端口 OpenAI 兼容统一入口（`/v1/models`、`/v1/*`），支持请求按模型名自动按需拉起/切换后端、空闲自动卸载、常驻小模型（如 Embedding / Rerank）共存，并记录最近 50 条调用历史（耗时、状态码、模型与路径）。
+  - 原生支持 **Anthropic Messages API (`/v1/messages`)** 协议双向转译（含 SSE 流式事件、`thinking` 思考块、多模态视觉图片、Tool Call 工具调用与 `Claude Code` 环境变量一键复制），无需额外代理即可直连 Claude Code 等 Anthropic 客户端。
+  - 支持 **`@档位` 后缀动态切换预设**（如 `Qwen4@longctx`、`Qwen4@fast`），自动应用对应调参档位并按需切换后端。
+  - 完整处理 HTTP `Expect: 100-continue`、Chunked 传输解码防溢出保护及全局固定 Strata API Key 透传。
+- **自动双引擎 A/B 性能对比 & 60 秒 GPU 实时曲线 (`src/ui/panels/actions.rs`, `src/ui/panels/telemetry_chart.rs`)**：
+  - 新增「🏁 自动双引擎对比」，按各引擎当前参数一键依次在 `llama.cpp` 与 `Strata` 下跑流式测速，自动记录首字延迟（TTFT）、解码速度（tok/s）与峰值显存并生成对比报告，异常退出快速失败并保留已完成侧数据。
+  - 模型详情页新增原生 `egui::Painter` 绘制的 60 秒实时 GPU 显存 / 温度 / 解码速度趋势图，零额外依赖。
+- **Windows 系统托盘 & 单实例唤醒 (`src/tray.rs`, `src/main.rs`)**：
+  - 新增原生 Windows 系统托盘图标、右键菜单、关闭最小化到托盘选项、`TaskbarCreated` 资源管理器重启重建图标以及单实例自动唤醒已有窗口。
+- **智能调参、快捷对话升级与一键体检增强 (`src/ui/helpers/vram.rs`, `src/ui/panels/model_detail.rs`, `src/ui/library/health.rs`)**：
+  - 新增「✨ 按本机显存配参」按本机 GPU 显存与模型结构（含 Qwen4 GSQ-RCO 多分片与 PLE/NGram 辅助文件去重）自动推荐上下文与 KV 量化；调参页面改为实时自动保存且双引擎通用参数双向同步。
+  - 新增常用客户端一键接入卡片（CherryStudio / Cursor / Cline / Claude Code / curl）。
+  - 快捷测速对话升级支持多轮上下文与拖放图片进行多模态视觉验证（零依赖 Base64 编码）。
+  - 「一键体检」新增 `models.json` 与关联 `strata-*.json` 参数漂移检测与一键修复；`llama.cpp` 引擎版本管理升级为固定 `latest` 目录 + 最多保留 3 份历史版本供手动切换/清理。
+- **代码架构模块化重构**：
+  - 拆解超大文件：`src/ui/settings.rs` 拆分为 `src/ui/settings/{mod,basic,engines,network,about}.rs`，`src/ui/helpers.rs` 拆分为 `src/ui/helpers/{mod,dialogs,vram,cache,fonts}.rs`。
+
+#### 安全与稳定性修复 (Fixed)
+- **多轮深度审计全面修复（50+ 项）**：
+  - **命令行与脚本安全**：统一所有 Windows `cmd /c` 调用至 `proc::win_cmd_batch`（防空格、`&`、`(`、`^` 注入与转义错误）；补齐导出脚本 Windows `LLAMA_EXE` PATH 回退；修复 UTF-8 多字节字符（如中文注释/变量名）在脚本解析中的字节边界切片 panic。
+  - **进程与端口治理**：加固 `stop.rs` 引擎归属校验（防误杀无关进程）与 Unix 侧 `script_has_stop_handler`；修复后台安装/更新子进程僵尸累积（统一 `proc::spawn_and_reap`）；Unix 侧 `wrap.rs` / `system/mod.rs` 引入进程组回收，防止孙进程持有管道导致挂起。
+  - **网络与协议边界**：修复 `try_decode_chunked_bytes` 超大十六进制 chunk 长度溢出 panic；修复 SSE 流式工具调用空名称分片异常；补齐 `model_hub.rs` 仓库子目录隔离（保留 `owner` 防重名覆盖）及断点续传命中已有文件时的 SHA-256 校验；放宽慢盘大文件校验超时并修复 Windows 自更新失败后的自动拉起逻辑。
+  - **数据完整性与渲染性能**：修复 `Config` / `ModelStore` 在 Windows 文件短暂被占用时误判损坏并清空配置的问题（区分 IO 错误与 JSON 解析失败并支持重试）；修复 Qwen4 GSQ-RCO 等多分片模型显存估算严重偏高及 `vram.rs` 区间 `clamp` panic；修复 `strata_cfg.rs` 整数乘法溢出；修复托盘线程关闭竞态；优化详情页与关于页缓存渲染帧耗时。
+
+### English
+
+#### Added & Major Features
+- **Unified Model Router Proxy + Native Anthropic `/v1/messages` Translation (`src/router.rs`, `src/router_anthropic.rs`)**:
+  - Single-port OpenAI-compatible router (`/v1/models`, `/v1/*`) with on-demand model startup/switching, idle auto-unload, resident small-model coexistence (e.g. embedding/rerank), and a 50-entry request history log.
+  - Native **Anthropic Messages API (`/v1/messages`)** translation (SSE streaming, thinking blocks, vision images, tool calls, plus one-click Claude Code env export) allowing direct connection from Claude Code and other Anthropic clients.
+  - Dynamic **`@preset` suffix routing** (e.g., `Qwen4@longctx`, `Qwen4@fast`) to apply parameter presets per request.
+  - Proper handling of `Expect: 100-continue`, overflow-safe chunked decoding, and global fixed Strata API key forwarding.
+- **Automated Dual-Engine A/B Benchmark & 60s Live GPU Telemetry Chart (`src/ui/panels/actions.rs`, `src/ui/panels/telemetry_chart.rs`)**:
+  - One-click dual-engine benchmark comparing `llama.cpp` vs `Strata` with streaming TTFT, decode tok/s, peak VRAM, fail-fast exit handling, and partial result preservation.
+  - Native `egui::Painter` 60-second GPU VRAM / temperature / decode tok/s sparkline in Model Detail.
+- **Windows System Tray & Single-Instance Activation (`src/tray.rs`, `src/main.rs`)**:
+  - Native Windows tray icon, context menu, close-to-tray option, `TaskbarCreated` recovery, and single-instance wake-up.
+- **VRAM-Aware Auto-Tuning, Multi-Turn Vision Chat & Health Check Upgrades**:
+  - One-click VRAM-based parameter recommendation with accurate multi-shard / Qwen4 GSQ-RCO VRAM estimation; auto-saving tune controls with cross-engine shared parameter sync.
+  - One-click client setup cards (CherryStudio / Cursor / Cline / Claude Code / curl), multi-turn + drag-and-drop vision test chat, `models.json` ↔ `strata-*.json` drift detection in Health Check, and fixed `latest` + up-to-3 retained `llama.cpp` engine versions.
+- **Modular Refactoring**:
+  - Split `src/ui/settings.rs` into `src/ui/settings/{mod,basic,engines,network,about}.rs` and `src/ui/helpers.rs` into `src/ui/helpers/{mod,dialogs,vram,cache,fonts}.rs`.
+
+#### Fixed
+- **50+ stability, security, and edge-case fixes from deep audits**:
+  - Unified Windows `cmd /c` invocations via `proc::win_cmd_batch`, added Windows `LLAMA_EXE` PATH fallback in exported scripts, and fixed UTF-8 slicing panics in script parsing.
+  - Hardened engine process ownership checks in `stop.rs`, added Unix process-group cleanup in `wrap.rs`/`system/mod.rs`, and prevented zombie accumulation via `proc::spawn_and_reap`.
+  - Guarded `try_decode_chunked_bytes` against length overflow, fixed empty-name streaming tool-call chunks, isolated `model_hub.rs` repo subdirs by `owner/repo` with SHA-256 verification on existing files, scaled slow-disk checksum timeouts, and fixed Windows self-updater fallback relaunch.
+  - Prevented transient file-lock IO errors from resetting `Config` / `ModelStore`, fixed Qwen4 GSQ-RCO VRAM over-estimation and `clamp` panic, fixed `strata_cfg.rs` checked multiplication, eliminated tray shutdown race, and reduced UI frame latency.
+
+---
+
 ## [v1.3.38] - 2026-12-09
 
 ### 简体中文

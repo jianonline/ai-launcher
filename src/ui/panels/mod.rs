@@ -9,6 +9,7 @@ mod model_form;
 mod script_detail;
 mod sidebar;
 mod sidebar_actions;
+pub(crate) mod telemetry_chart;
 
 pub(super) struct CentralActionState {
     pub(super) switch_paths: Option<script::LaunchPaths>,
@@ -20,6 +21,79 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_t0 = std::time::Instant::now();
         let _probe = FrameProbe(frame_t0, "update");
+        // 处理系统托盘指令与关闭最小化到托盘
+        while let Some(cmd) = self.tray.try_recv() {
+            match cmd {
+                tray::TrayCmd::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                tray::TrayCmd::StopAll => {
+                    if !self
+                        .switch_busy
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let scripts_snap = self.scripts.clone();
+                        let models_snap: Vec<LlamaModel> = self
+                            .model_store
+                            .models
+                            .iter()
+                            .filter(|m| {
+                                let (r, l, _) = self.model_state(m);
+                                r || l
+                            })
+                            .cloned()
+                            .collect();
+                        let busy = self.switch_busy.clone();
+                        let slot = self.switch_result.clone();
+                        let ctx2 = ctx.clone();
+                        self.set_msg(i18n::t("正在停止全部运行中的模型…"), false);
+                        std::thread::spawn(move || {
+                            let _guard = proc::BusyGuard::new(busy);
+                            let mut n = 0usize;
+                            for s in &scripts_snap {
+                                if s.running || s.loading {
+                                    let _ = script::stop_script(s);
+                                    n += 1;
+                                }
+                            }
+                            for m in &models_snap {
+                                let _ = script::stop_llama_direct(m);
+                                n += 1;
+                            }
+                            script::kill_owned_model_pids();
+                            let msg = if n == 0 {
+                                i18n::t("没有正在运行的模型").to_string()
+                            } else {
+                                crate::tf!("已停止 {} 个运行中的模型", n)
+                            };
+                            if let Ok(mut g) = slot.lock() {
+                                *g = Some(BgActionResult::Stop {
+                                    keys: Vec::new(),
+                                    msg,
+                                    reset_tab: false,
+                                });
+                            }
+                            ctx2.request_repaint();
+                        });
+                    }
+                }
+                tray::TrayCmd::Quit => {
+                    self.tray_force_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if cfg!(target_os = "windows")
+            && self.config.close_to_tray
+            && !self.tray_force_quit
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         if self.applied_top != self.config.always_on_top {
             self.applied_top = self.config.always_on_top;
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -67,8 +141,13 @@ impl eframe::App for App {
             }
             warm_up_fonts(ctx, &names);
         }
+        if !self.router_strata_synced && !self.strata_bin_cached().is_empty() {
+            self.router_strata_synced = true;
+            self.sync_router();
+        }
         if !self.startup_probed {
             self.startup_probed = true;
+            self.sync_router();
             self.spawn_proc_probe(ctx);
             self.spawn_status_probe(ctx);
             self.spawn_scan(ctx);
@@ -110,6 +189,25 @@ impl eframe::App for App {
             .swap(false, std::sync::atomic::Ordering::SeqCst);
         if probe_ready || scan_ready {
             self.refresh_from_bg(scan_ready);
+            if self.last_telemetry_at.elapsed() >= std::time::Duration::from_secs(2) {
+                self.last_telemetry_at = std::time::Instant::now();
+                let live_tps = self
+                    .llama_stats_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .and_then(|(_, m)| telemetry_chart::parse_first_f32(&m.eval_speed))
+                    })
+                    .or_else(|| {
+                        self.strata_cache
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().and_then(|(_, s)| s.answer_tok_s.map(|v| v as f32)))
+                    })
+                    .unwrap_or(0.0);
+                self.telemetry_history.push_from_status(&self.status, live_tps);
+            }
         }
 
         // 按活跃/空闲间隔触发后台探测（由 probe_dirty 驱动 refresh，避免同步重刷）
@@ -177,6 +275,32 @@ impl App {
                         gpu_chip.on_hover_text(i18n::t(
                             "GPU 利用率（NVIDIA 低功耗 P8 空闲时按频率折算；非 N 卡自动回落 AMD/Intel 性能计数器）",
                         ));
+                    }
+                    let rst = self.router.status();
+                    if rst.running {
+                        ui.add_space(4.0);
+                        let lbl = if let Some(sw) = &rst.switching_to {
+                            crate::tf!("路由 :{} 切换 {}…", rst.port, sw)
+                        } else if let Some(act) = &rst.active_model {
+                            crate::tf!("路由 :{} · {}", rst.port, act)
+                        } else {
+                            crate::tf!("路由 :{}", rst.port)
+                        };
+                        let rbtn = egui::Button::new(
+                            egui::RichText::new(lbl)
+                                .size(11.0)
+                                .color(theme::OK),
+                        )
+                        .rounding(egui::Rounding::same(10.0));
+                        if ui
+                            .add(rbtn)
+                            .on_hover_text(i18n::t("内置 OpenAI 统一路由运行中，点击复制接口地址"))
+                            .clicked()
+                        {
+                            let url = format!("http://127.0.0.1:{}/v1", rst.port);
+                            ui.ctx().copy_text(url.clone());
+                            self.set_msg(crate::tf!("已复制统一路由地址：{}", url), false);
+                        }
                     }
                     if let Some((_, ver)) = self.update_ready.clone() {
                         ui.add_space(6.0);
@@ -561,10 +685,22 @@ impl App {
         if !raw_dropped.is_empty() {
             let mut strata_jsons: Vec<std::path::PathBuf> = Vec::new();
             let mut script_files: Vec<std::path::PathBuf> = Vec::new();
+            let mut image_files: Vec<std::path::PathBuf> = Vec::new();
             let mut other_paths: Vec<std::path::PathBuf> = Vec::new();
             for p in raw_dropped {
                 if script::is_strata_json_config(&p) {
                     strata_jsons.push(p);
+                } else if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "png" | "jpg" | "jpeg" | "webp" | "gif"
+                            )
+                        })
+                {
+                    image_files.push(p);
                 } else if p.is_file()
                     && p.extension()
                         .and_then(|e| e.to_str())
@@ -578,6 +714,20 @@ impl App {
                 } else {
                     other_paths.push(p);
                 }
+            }
+            if let Some(img) = image_files.into_iter().next() {
+                let fname = img
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("image")
+                    .to_string();
+                self.quick_chat_image = Some(img);
+                if self.quick_chat_prompt.trim().is_empty()
+                    || self.quick_chat_prompt == i18n::t("你好，请用一句话介绍一下你自己。")
+                {
+                    self.quick_chat_prompt = i18n::t("请简要描述这张图片里的内容。").to_string();
+                }
+                self.set_msg(crate::tf!("已挂载视觉测试图片：{}（请在快速对话测试中点发送）", fname), false);
             }
             let mut imported_strata: Vec<std::path::PathBuf> = Vec::new();
             let mut imported_scripts: Vec<(std::path::PathBuf, String)> = Vec::new();

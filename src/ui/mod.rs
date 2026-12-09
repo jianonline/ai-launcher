@@ -3,7 +3,7 @@
 mod helpers;
 pub(crate) mod library;
 mod logs;
-mod panels;
+pub(crate) mod panels;
 mod settings;
 mod tune;
 

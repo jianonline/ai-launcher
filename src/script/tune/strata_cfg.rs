@@ -151,7 +151,11 @@ pub fn ctx_label_tokens(v: &str) -> Option<String> {
     } else {
         (s.as_str(), 1)
     };
-    num.trim().parse::<u64>().ok().map(|n| (n * mult).to_string())
+    num.trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .map(|v| v.to_string())
 }
 
 fn ctx_tokens_label(v: &str) -> String {
@@ -462,6 +466,9 @@ pub fn save_strata_params_to_config(
         || obj.contains_key("drafting")
         || matches!(p.drafting.trim(), "dflash2" | "mtp" | "auto" | "off");
     if supports_top_drafting {
+        // 同步清除 user_args / args 中的旧 CLI `--drafting`，防止 load 时优先读到旧 CLI 值
+        set_group(&mut groups, "--drafting", None);
+        clear_base(&mut base_groups, &mut base_changed, "--drafting");
         let dr = p.drafting.trim();
         if dr.is_empty() {
             obj.remove("drafting");
@@ -580,6 +587,27 @@ pub fn set_strata_config_port(path: &Path, port: &str) -> std::io::Result<()> {
         .parse::<u64>()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     v["port"] = serde_json::Value::from(n);
+    // 若 args / user_args 里显式带有旧 `--port <old>`，一并同步改写，避免读取时 CLI 优先返回旧端口
+    if let Some(obj) = v.as_object_mut() {
+        let port_str = n.to_string();
+        for key in ["args", "user_args"] {
+            if let Some(arr) = obj.get_mut(key).and_then(|x| x.as_array_mut()) {
+                let mut i = 0usize;
+                while i < arr.len() {
+                    if let Some(s) = arr[i].as_str() {
+                        if s == "--port" && i + 1 < arr.len() {
+                            arr[i + 1] = serde_json::Value::String(port_str.clone());
+                            i += 2;
+                            continue;
+                        } else if s.starts_with("--port=") {
+                            arr[i] = serde_json::Value::String(format!("--port={}", port_str));
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
     let out = serde_json::to_string_pretty(&v)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     crate::config::atomic_write(path, format!("{}\n", out).as_bytes())

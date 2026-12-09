@@ -12,6 +12,7 @@ pub enum ModelHealthKind {
     MissingCompanion,
     PortConflict,
     VramOverflow,
+    StrataConfigDrift,
 }
 
 impl ModelHealthKind {
@@ -23,15 +24,18 @@ impl ModelHealthKind {
             Self::MissingCompanion => i18n::t("伴随失效"),
             Self::PortConflict => i18n::t("端口冲突"),
             Self::VramOverflow => i18n::t("显存超限"),
+            Self::StrataConfigDrift => i18n::t("配置漂移"),
         }
     }
 
     pub fn color(self) -> egui::Color32 {
         match self {
             Self::MissingModelFile | Self::StrataEngineMismatch => theme::ERR,
-            Self::VramOverflow | Self::EmptyNgl | Self::MissingCompanion | Self::PortConflict => {
-                theme::WARN
-            }
+            Self::VramOverflow
+            | Self::EmptyNgl
+            | Self::MissingCompanion
+            | Self::PortConflict
+            | Self::StrataConfigDrift => theme::WARN,
         }
     }
 }
@@ -139,6 +143,65 @@ fn file_size_on_disk(raw: &str) -> u64 {
     std::fs::metadata(t).map(|m| m.len()).unwrap_or(0)
 }
 
+/// 对比模型库参数与关联 `strata-*.json` 是否发生漂移（ctx / kv / kv-resident / drafting / parallel）。
+pub(super) fn detect_strata_config_drift(
+    m: &LlamaModel,
+    cfg_path: &Path,
+) -> Option<ModelHealthIssue> {
+    let sp = script::load_strata_params_from_config(cfg_path)?;
+    let mut diffs: Vec<&str> = Vec::new();
+    let norm_ctx = |s: &str| {
+        script::ctx_label_tokens(s).unwrap_or_else(|| s.trim().to_ascii_lowercase())
+    };
+    if !m.params.ctx.trim().is_empty()
+        && !sp.context.trim().is_empty()
+        && norm_ctx(&m.params.ctx) != norm_ctx(&sp.context)
+    {
+        diffs.push("ctx");
+    }
+    if !m.params.kv.trim().is_empty()
+        && !sp.kv.trim().is_empty()
+        && !m.params.kv.trim().eq_ignore_ascii_case(sp.kv.trim())
+    {
+        diffs.push("kv");
+    }
+    if !m.params.kv_resident.trim().is_empty()
+        && !sp.kv_resident.trim().is_empty()
+        && m.params.kv_resident.trim() != sp.kv_resident.trim()
+    {
+        diffs.push("kv-resident");
+    }
+    if !m.params.drafting.trim().is_empty()
+        && !sp.drafting.trim().is_empty()
+        && !m.params.drafting.trim().eq_ignore_ascii_case(sp.drafting.trim())
+    {
+        diffs.push("drafting");
+    }
+    if !m.params.parallel.trim().is_empty()
+        && !sp.parallel.trim().is_empty()
+        && m.params.parallel.trim() != sp.parallel.trim()
+    {
+        diffs.push("parallel");
+    }
+    if diffs.is_empty() {
+        return None;
+    }
+    let fname = cfg_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("strata.json");
+    Some(ModelHealthIssue {
+        model_name: m.name.clone(),
+        kind: ModelHealthKind::StrataConfigDrift,
+        summary: crate::tf!(
+            "与关联配置 {} 参数不一致（{}），修复将以模型库参数写回 JSON",
+            fname,
+            diffs.join(" / ")
+        ),
+        auto_fixable: true,
+    })
+}
+
 /// 扫描模型库所有条目的常见配置/文件/显存/端口异常，返回问题清单。
 pub fn audit_models(
     models: &[LlamaModel],
@@ -238,6 +301,14 @@ pub fn audit_models(
                             auto_fixable: true,
                         });
                     }
+                }
+            }
+        }
+
+        if eng == "strata" && model_exists {
+            if let Some(cfg_path) = script::find_installed_strata_config_for_model(&m.path, "") {
+                if let Some(iss) = detect_strata_config_drift(m, &cfg_path) {
+                    issues.push(iss);
                 }
             }
         }
@@ -382,6 +453,16 @@ pub fn auto_fix_model_issue(
                     } else {
                         "65536".to_string()
                     };
+                    changed = true;
+                }
+            }
+        }
+        ModelHealthKind::StrataConfigDrift => {
+            if let Some(cfg_path) = script::find_installed_strata_config_for_model(&m.path, "") {
+                let sp = script::model_params_to_strata_params(&m.params);
+                if script::save_strata_params_to_config(&cfg_path, &sp).is_ok() {
+                    invalidate_strata_cfg_companions_cache(&cfg_path);
+                    invalidate_matched_strata_cfg_cache();
                     changed = true;
                 }
             }

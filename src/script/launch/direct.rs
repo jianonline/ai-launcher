@@ -251,6 +251,35 @@ pub fn start_llama_direct(
     model: &crate::model_store::LlamaModel,
     port_override: Option<&str>,
 ) -> Result<String, String> {
+    start_llama_direct_inner(llama_bin_dir, model, port_override, true, &[])
+}
+
+/// 启动 llama.cpp 主大模型，但保留指定常驻小模型进程不杀。
+pub fn start_llama_direct_keeping(
+    llama_bin_dir: &str,
+    model: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+    keep_residents: &[String],
+) -> Result<String, String> {
+    start_llama_direct_inner(llama_bin_dir, model, port_override, true, keep_residents)
+}
+
+/// 常驻小模型直启：不清理当前已运行的主大模型进程，让小模型（如 Embedding / Rerank）在独立端口并存。
+pub fn start_llama_direct_resident(
+    llama_bin_dir: &str,
+    model: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> Result<String, String> {
+    start_llama_direct_inner(llama_bin_dir, model, port_override, false, &[])
+}
+
+fn start_llama_direct_inner(
+    llama_bin_dir: &str,
+    model: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+    kill_others: bool,
+    keep_residents: &[String],
+) -> Result<String, String> {
     let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
     let server = std::path::Path::new(llama_bin_dir).join(exe);
@@ -266,15 +295,18 @@ pub fn start_llama_direct(
         return Err(crate::tf!("伴随分片文件不存在：{}（请在详情页清除或重新选择）", shard));
     }
     let mm = model.mmproj.trim();
-    if !mm.is_empty() && !std::path::Path::new(mm).is_file() {
+    if !mm.is_empty()
+        && !model.params.vision.trim().eq_ignore_ascii_case("off")
+        && !std::path::Path::new(mm).is_file()
+    {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
     }
 
     // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
     let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
         Some(p) => p.to_string(),
-        None if model.port.is_empty() => model_default_port(model).to_string(),
-        None => model.port.clone(),
+        None if model.port.trim().is_empty() => model_default_port(model).to_string(),
+        None => model.port.trim().to_string(),
     };
     let p = &model.params;
     let args = build_llama_direct_args(model, &port);
@@ -290,8 +322,10 @@ pub fn start_llama_direct(
     if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
         return Ok(crate::tf!("{} 正在启动或运行中，要重来请先点「停止」", model.name));
     }
-    // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程
-    kill_owned_model_pids();
+    // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程；常驻小模型模式不杀主模型
+    if kill_others {
+        kill_owned_model_pids_except(keep_residents);
+    }
     // 跨平台统一实时检查端口冲突（杀掉旧进程后短暂等待端口释放，避免切换模型误报占用）
     for _ in 0..5 {
         if !port_listening_fresh(&port) {
@@ -925,6 +959,19 @@ pub fn start_strata_direct(
     m: &crate::model_store::LlamaModel,
     port_override: Option<&str>,
 ) -> Result<String, String> {
+    start_strata_direct_with_override(strata_bin, m, port_override, &[], false)
+}
+
+/// 启动 Strata 主大模型，但保留指定常驻小模型进程不杀；
+/// 当 `override_cfg_params == true`（如统一路由 `@longctx`/`@fast` 切档位）且命中本机 `strata-*.json` 时，
+/// 复制为临时 JSON 并写入 `m.params` 覆盖值后启动，不改动原安装目录配置文件。
+pub fn start_strata_direct_with_override(
+    strata_bin: &str,
+    m: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+    keep_residents: &[String],
+    override_cfg_params: bool,
+) -> Result<String, String> {
     let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     let matched_cfg = find_installed_strata_config_for_model(&m.path, strata_bin)
         .and_then(|cfg_path| resolve_installed_strata_entry(&cfg_path).map(|entry| (cfg_path, entry)));
@@ -940,7 +987,10 @@ pub fn start_strata_direct(
         return Err(crate::tf!("模型文件不存在：{}", m.path));
     }
     let mm = m.mmproj.trim();
-    if !mm.is_empty() && !std::path::Path::new(mm).is_file() {
+    if !mm.is_empty()
+        && !m.params.vision.trim().eq_ignore_ascii_case("off")
+        && !std::path::Path::new(mm).is_file()
+    {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
     }
 
@@ -961,8 +1011,8 @@ pub fn start_strata_direct(
     if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
         return Ok(crate::tf!("{} 正在启动或运行中，要重来请先点「停止」", m.name));
     }
-    // 同组互斥：先清理本启动器拉起的模型库进程，再轮询等待端口释放后做冲突检查
-    kill_owned_model_pids();
+    // 同组互斥：先清理本启动器拉起的非常驻模型库进程，再轮询等待端口释放后做冲突检查
+    kill_owned_model_pids_except(keep_residents);
     for _ in 0..6 {
         if !port_listening_fresh(&port) {
             break;
@@ -990,9 +1040,37 @@ pub fn start_strata_direct(
     let json_api_key: Option<String>;
     let mut cmd = if let Some((cfg_path, (work_dir, python, server_py, jkey))) = matched_cfg {
         json_api_key = jkey;
+        let eff_cfg_path = if override_cfg_params {
+            let safe_name: String = m
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .take(40)
+                .collect();
+            // 附加 FNV-1a 哈希，防止纯中文模型名全被清洗成 `___` 导致临时文件碰撞
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in m.name.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let tmp_cfg = std::env::temp_dir().join(format!(
+                "ai-launcher-strata-preset-{}-{:08x}.json",
+                safe_name,
+                h as u32
+            ));
+            if std::fs::copy(&cfg_path, &tmp_cfg).is_ok() {
+                let sp = super::tune::model_params_to_strata_params(&m.params);
+                let _ = super::tune::save_strata_params_to_config(&tmp_cfg, &sp);
+                tmp_cfg
+            } else {
+                cfg_path.clone()
+            }
+        } else {
+            cfg_path.clone()
+        };
         let server_args = build_strata_config_server_args(
             &server_py,
-            &cfg_path,
+            &eff_cfg_path,
             &port,
             lan_host(),
             m,
@@ -1017,9 +1095,7 @@ pub fn start_strata_direct(
         let c = {
             let low = strata_bin.to_ascii_lowercase();
             let mut c = if low.ends_with(".cmd") || low.ends_with(".bat") {
-                let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
-                c.arg("/c").arg(strata_bin).args(&launch_args);
-                c
+                crate::proc::win_cmd_batch(strata_bin, &launch_args)
             } else {
                 let mut c = crate::proc::hidden(strata_bin);
                 c.args(&launch_args);

@@ -455,10 +455,41 @@ impl App {
                     }
                 }
                 BgUiResult::PickedStrataTokenizerDir { dir: None, .. } => {}
+                BgUiResult::PickedChatImage(img) => {
+                    if let Some(p) = img {
+                        let fname = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        self.quick_chat_image = Some(p);
+                        if self.quick_chat_prompt.trim().is_empty()
+                            || self.quick_chat_prompt == i18n::t("你好，请用一句话介绍一下你自己。")
+                        {
+                            self.quick_chat_prompt = i18n::t("请简要描述这张图片里的内容。").to_string();
+                        }
+                        self.set_msg(crate::tf!("已挂载视觉测试图片：{}", fname), false);
+                    }
+                }
                 BgUiResult::QuickChatDone { target_key, res } => {
-                    self.quick_chat_busy = false;
-                    if let Some(mname) = target_key.strip_prefix("m:") {
-                        if let Ok(ref rep) = res {
+                    self.quick_chat_busy
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(ref rep) = res {
+                        let pending = std::mem::take(&mut self.quick_chat_pending_prompt);
+                        if !pending.is_empty() {
+                            if self.quick_chat_history.0 != target_key {
+                                self.quick_chat_history = (target_key.clone(), Vec::new());
+                            }
+                            self.quick_chat_history
+                                .1
+                                .push((pending, rep.content.trim().to_string()));
+                            if self.quick_chat_history.1.len() > 10 {
+                                self.quick_chat_history.1.remove(0);
+                            }
+                            self.quick_chat_image = None;
+                            self.quick_chat_prompt.clear();
+                        }
+                        if let Some(mname) = target_key.strip_prefix("m:") {
                             if let Some(tg) = rep.tps.filter(|x| x.is_finite() && *x > 0.0) {
                                 if let Some(entry) =
                                     self.model_store.models.iter_mut().find(|x| x.name == mname)
@@ -473,8 +504,80 @@ impl App {
                                 let _ = self.save_models();
                             }
                         }
+                    } else {
+                        self.quick_chat_pending_prompt.clear();
                     }
                     self.quick_chat_result = Some((target_key, res));
+                }
+                BgUiResult::AbBenchDone {
+                    model_name,
+                    llama,
+                    strata,
+                } => {
+                    if let Some(entry) =
+                        self.model_store.models.iter_mut().find(|x| x.name == model_name)
+                    {
+                        if let Ok(ref lb) = llama {
+                            entry.record_engine_bench_full(
+                                "llama",
+                                lb.pp_tps,
+                                lb.tg_tps,
+                                lb.ttft_ms,
+                                lb.peak_vram_gb,
+                            );
+                        }
+                        if let Ok(ref sb) = strata {
+                            entry.record_engine_bench_full(
+                                "strata",
+                                sb.pp_tps,
+                                sb.tg_tps,
+                                sb.ttft_ms,
+                                sb.peak_vram_gb,
+                            );
+                        }
+                    }
+                    if llama.is_ok() || strata.is_ok() {
+                        let _ = self.save_models();
+                    }
+                    match (&llama, &strata) {
+                        (Ok(lb), Ok(sb)) => {
+                            self.set_msg(
+                                crate::tf!(
+                                    "双引擎 A/B 对比完成：llama {} t/s vs Strata {} t/s",
+                                    format!("{:.1}", lb.tg_tps),
+                                    format!("{:.1}", sb.tg_tps)
+                                ),
+                                false,
+                            );
+                        }
+                        (Ok(lb), Err(e)) => {
+                            self.set_msg(
+                                crate::tf!(
+                                    "已保存 llama.cpp 成绩（{} t/s），但 Strata 测速失败：{}",
+                                    format!("{:.1}", lb.tg_tps),
+                                    e
+                                ),
+                                true,
+                            );
+                        }
+                        (Err(e), Ok(sb)) => {
+                            self.set_msg(
+                                crate::tf!(
+                                    "已保存 Strata 成绩（{} t/s），但 llama.cpp 测速失败：{}",
+                                    format!("{:.1}", sb.tg_tps),
+                                    e
+                                ),
+                                true,
+                            );
+                        }
+                        (Err(e1), Err(e2)) => {
+                            self.set_msg(
+                                crate::tf!("双引擎对比均失败：llama ({}) / Strata ({})", e1, e2),
+                                true,
+                            );
+                        }
+                    }
+                    self.refresh();
                 }
                 BgUiResult::PickedStrataJsonForScript { script_path, path: Some(new_json) } => {
                     if !script::is_strata_json_config(&new_json) {
@@ -521,6 +624,29 @@ impl App {
                     }
                 }
                 BgUiResult::PickedBackupExport(None) => {}
+                BgUiResult::LlamaVersionDeleted {
+                    label,
+                    was_active,
+                    res,
+                } => match res {
+                    Ok(updated_list) => {
+                        if was_active {
+                            if let Some(next) = updated_list.first() {
+                                self.config.llama_path = next.path.display().to_string();
+                            } else {
+                                self.config.llama_path.clear();
+                            }
+                            self.llama_ver = None;
+                            let _ = self.save_config();
+                            self.sync_path_env_files();
+                        }
+                        if let Ok(mut g) = self.llama_versions.lock() {
+                            *g = Some(updated_list);
+                        }
+                        self.set_msg(crate::tf!("已删除 llama.cpp 版本 {}", label), false);
+                    }
+                    Err(e) => self.set_msg(e, true),
+                },
                 BgUiResult::PickedBackupImport(Some(src)) => {
                     match config::import_backup(&src) {
                         Ok(bak) => {
@@ -557,6 +683,10 @@ impl App {
                             self.log_days_buf = self.config.log_retention_days.to_string();
                             self.output_path_buf = self.config.output_path.clone();
                             self.output_path_synced = self.config.output_path.clone();
+                            self.github_token_buf = self.config.github_token.clone();
+                            self.hf_token_buf = self.config.hf_token.clone();
+                            self.router_port_buf = self.config.router_port.clone();
+                            self.router_idle_buf = self.config.router_idle_unload_min.to_string();
                             self.proxy_buf = self.config.proxy.clone();
                             self.proxy_synced = self.config.proxy.clone();
                             self.lan_port_chat_buf = self.config.lan_port_chat.clone();
@@ -780,6 +910,7 @@ impl App {
                     msg,
                     reset_tab,
                 } => {
+                    self.router.clear_active();
                     if keys.is_empty() {
                         self.launching.clear();
                         self.last_launch = None;

@@ -263,19 +263,90 @@ impl App {
             .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(i18n::t(
-                        "向当前运行中的 /v1/chat/completions 发一条轻量请求，快速验收推理是否正常（无需打开外部客户端）",
+                        "支持多轮上下文测试与视觉图片验证（可直接拖入 .png/.jpg 图片验证 mmproj 是否生效）",
                     ))
                     .weak()
                     .size(11.0),
                 );
+                let mut clear_history = false;
+                let mut pick_img = false;
+                let mut clear_img = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("max_tokens").weak().size(11.0));
-                    for n in [64u32, 128, 256] {
+                    for n in [64u32, 128, 256, 512] {
                         if theme::pill(ui, &n.to_string(), self.quick_chat_max_tokens == n).clicked() {
                             self.quick_chat_max_tokens = n;
                         }
                     }
+                    ui.add_space(6.0);
+                    let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    let chat_busy = self
+                        .quick_chat_busy
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    if ui
+                        .add_enabled(!picking && !chat_busy, egui::Button::new(i18n::t("🖼 附带图片")).small())
+                        .on_hover_text(i18n::t("选择本地图片（或直接拖拽到窗口）测试多模态视觉推理"))
+                        .clicked()
+                    {
+                        pick_img = true;
+                    }
+                    if let Some(ref img_p) = self.quick_chat_image {
+                        let fname = img_p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image");
+                        theme::chip(ui, &crate::tf!("图片：{}", fname), egui::Color32::from_rgb(120, 170, 255));
+                        if ui.small_button("×").on_hover_text(i18n::t("移除测试图片")).clicked() {
+                            clear_img = true;
+                        }
+                    }
+                    if self.quick_chat_history.0 == target_key && !self.quick_chat_history.1.is_empty() {
+                        ui.label(
+                            egui::RichText::new(crate::tf!("已累积 {} 轮", self.quick_chat_history.1.len()))
+                                .weak()
+                                .size(11.0),
+                        );
+                        if ui.small_button(i18n::t("清空对话")).clicked() {
+                            clear_history = true;
+                        }
+                    }
                 });
+                if clear_img {
+                    self.quick_chat_image = None;
+                }
+                if clear_history {
+                    self.quick_chat_history = (target_key.to_string(), Vec::new());
+                    clear_res = true;
+                }
+                if pick_img && !self.picker_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let busy = self.picker_busy.clone();
+                    let results = self.bg_ui_results.clone();
+                    let ctx2 = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let _guard = proc::BusyGuard::new(busy);
+                        let p = pick_image_file();
+                        if let Ok(mut g) = results.lock() {
+                            g.push(BgUiResult::PickedChatImage(p));
+                        }
+                        ctx2.request_repaint();
+                    });
+                }
+                if self.quick_chat_history.0 == target_key && self.quick_chat_history.1.len() > 1 {
+                    egui::CollapsingHeader::new(crate::tf!(
+                        "历史对话（{} 轮）",
+                        self.quick_chat_history.1.len().saturating_sub(1)
+                    ))
+                    .id_salt(format!("quick_chat_hist_{}", target_key))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let hist_len = self.quick_chat_history.1.len();
+                        for (u, a) in &self.quick_chat_history.1[..hist_len.saturating_sub(1)] {
+                            ui.label(egui::RichText::new(format!("Q: {}", u)).weak().size(11.5));
+                            ui.label(egui::RichText::new(format!("A: {}", a)).size(11.5));
+                            ui.add_space(2.0);
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_chat_prompt)
@@ -283,13 +354,16 @@ impl App {
                             .hint_text(i18n::t("输入一句测试提示词…")),
                     );
                     let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let can_send = !self.quick_chat_busy && !self.quick_chat_prompt.trim().is_empty();
+                    let chat_busy = self
+                        .quick_chat_busy
+                        .load(std::sync::atomic::Ordering::SeqCst);
+                    let can_send = !chat_busy && !self.quick_chat_prompt.trim().is_empty();
                     if ui.add_enabled(can_send, egui::Button::new(i18n::t("发送测试"))).clicked()
                         || (enter && can_send)
                     {
                         send_now = true;
                     }
-                    if self.quick_chat_busy {
+                    if chat_busy {
                         ui.spinner();
                     }
                 });
@@ -363,15 +437,27 @@ impl App {
         if clear_res {
             self.quick_chat_result = None;
         }
-        if send_now && !self.quick_chat_busy {
-            self.quick_chat_busy = true;
+        if send_now
+            && !self
+                .quick_chat_busy
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let busy_q = self.quick_chat_busy.clone();
             let prompt = self.quick_chat_prompt.trim().to_string();
+            self.quick_chat_pending_prompt = prompt.clone();
+            let hist = if self.quick_chat_history.0 == target_key {
+                self.quick_chat_history.1.clone()
+            } else {
+                Vec::new()
+            };
+            let img_opt = self.quick_chat_image.clone();
             let max_tok = self.quick_chat_max_tokens;
             let port_owned = port.to_string();
             let tk = target_key.to_string();
             let results = self.bg_ui_results.clone();
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
+                let _guard = proc::BusyGuard::new(busy_q);
                 let bearer = match strata_target {
                     Some(UsageStrata::Script(sc)) => {
                         script::resolve_strata_api_key(&sc)
@@ -383,7 +469,14 @@ impl App {
                     }
                     None => None,
                 };
-                let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref(), max_tok);
+                let res = script::quick_chat_messages_test(
+                    &port_owned,
+                    &hist,
+                    &prompt,
+                    img_opt.as_deref(),
+                    bearer.as_deref(),
+                    max_tok,
+                );
                 if let Ok(mut g) = results.lock() {
                     g.push(BgUiResult::QuickChatDone {
                         target_key: tk,

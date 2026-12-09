@@ -54,8 +54,15 @@ impl App {
                                 .size(11.5),
                             )
                             .on_hover_text(cfg_path.display().to_string());
+                            ui.checkbox(
+                                &mut self.strata_auto_sync_json,
+                                i18n::t("改参自动写回关联 JSON"),
+                            )
+                            .on_hover_text(i18n::t(
+                                "开启后修改下方 Strata 参数会自动同步到该 JSON，确保下次直启真正生效",
+                            ));
                             if ui
-                                .small_button(i18n::t("将当前参数写入关联 JSON"))
+                                .small_button(i18n::t("立即写入关联 JSON"))
                                 .clicked()
                             {
                                 write_json = true;
@@ -103,6 +110,11 @@ impl App {
                                     self.strata_extra_cfg =
                                         script::load_strata_extra_from_config(cfg_path)
                                             .unwrap_or_default();
+                                    self.strata_extra_saved = self.strata_extra_cfg.clone();
+                                    self.strata_vision_cfg =
+                                        script::load_strata_vision_from_config(cfg_path)
+                                            .unwrap_or_default();
+                                    self.strata_vision_saved = self.strata_vision_cfg.clone();
                                     self.set_msg(
                                         crate::tf!("已从 {} 重新读取 Strata 参数", cfg_name),
                                         false,
@@ -116,6 +128,33 @@ impl App {
 
                 // 常用场景一键预设
                 ui.horizontal_wrapped(|ui| {
+                    let (_, total_vram) =
+                        crate::ui::panels::telemetry_chart::parse_vram_pair(&self.status.vram);
+                    if total_vram > 0.0
+                        && ui
+                            .small_button(crate::tf!("✨ 按本机 {}G 显存配参", format!("{:.0}", total_vram)))
+                            .on_hover_text(i18n::t("根据本机显存与模型权重大小，一键填入最优安全的 Strata ctx / KV / 卸载参数"))
+                            .clicked()
+                    {
+                        let meta = gguf_meta_cached(ui.ctx(), &m.path);
+                        let eff_sz = model_file_status_cached(ui.ctx(), &m.path)
+                            .map(|(_, sz)| sz)
+                            .filter(|&sz| sz > 0)
+                            .unwrap_or(m.file_size);
+                        let (gpu_weight, _) =
+                            estimate_gpu_weight_bytes(m, &self.m_edit, eff_sz, file_size_cached);
+                        let (rec, desc) = recommend_optimal_params(
+                            &self.m_edit,
+                            gpu_weight,
+                            !m.mmproj.trim().is_empty(),
+                            meta.as_ref(),
+                            f64::from(total_vram),
+                            true,
+                        );
+                        self.m_edit = rec;
+                        dirty = true;
+                        self.set_msg(crate::tf!("已按本机显存推荐配参：{}", desc), false);
+                    }
                     ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
                     if ui
                         .small_button(i18n::t("超长上下文省显存"))
@@ -735,13 +774,22 @@ impl App {
                             self.m_edit.api_key = m.params.api_key.clone();
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                         }
-                    } else {
+                    } else if self.autosave_ready(ui.ctx()) {
+                        let synced_params = candidate.clone();
                         if let Some(entry) =
                             self.model_store.models.iter_mut().find(|x| x.name == m.name)
                         {
                             entry.params = candidate;
                         }
-                        self.save_models();
+                        if self.save_models() && self.strata_auto_sync_json {
+                            if let Some(ref cfg_path) = matched_cfg {
+                                let sp = script::model_params_to_strata_params(&synced_params);
+                                if script::save_strata_params_to_config(cfg_path, &sp).is_ok() {
+                                    invalidate_strata_cfg_companions_cache(cfg_path);
+                                    invalidate_matched_strata_cfg_cache();
+                                }
+                            }
+                        }
                     }
                 }
             });

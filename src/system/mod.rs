@@ -45,9 +45,16 @@ pub(super) fn run_strata_cmd(bin: &str, args: &[&str]) -> String {
     {
         let low = bin.to_ascii_lowercase();
         if low.ends_with(".cmd") || low.ends_with(".bat") {
-            let mut v: Vec<&str> = vec!["/c", bin];
-            v.extend_from_slice(args);
-            return run_stdout(&crate::proc::sys_tool("cmd"), &v);
+            // 拒绝含 cmd 元字符的路径/参数，防范 cmd /c 重解析拆分命令
+            let has_meta = |s: &str| {
+                s.chars()
+                    .any(|c| matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '\r' | '\n'))
+            };
+            if has_meta(bin) || args.iter().any(|a| has_meta(a)) {
+                return String::new();
+            }
+            let c = crate::proc::win_cmd_batch(bin, args);
+            return run_cmd_timeout(c, std::time::Duration::from_secs(15), false).1;
         }
     }
     run_stdout(bin, args)
@@ -78,6 +85,16 @@ fn kill_timed_out_child(child: &mut std::process::Child) {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        // run_cmd_timeout_stdin 在 Unix 上已设 process_group(0)，直接向整个进程组发 SIGKILL 整树清理，
+        // 避免孙进程继承 stdout/stderr 管道句柄导致读线程永久挂起。
+        if pid > 1 {
+            let _ = crate::proc::hidden("kill")
+                .args(["-KILL", "--", &format!("-{}", pid)])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
         let _ = crate::proc::hidden("pkill")
             .args(["-KILL", "-P", &pid.to_string()])
             .stdin(std::process::Stdio::null())
@@ -120,6 +137,11 @@ pub(crate) fn run_cmd_timeout_stdin(
     } else {
         Stdio::null()
     });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let Ok(mut child) = cmd.spawn() else {
         return (false, String::new());
     };
@@ -182,10 +204,17 @@ pub(crate) fn run_cmd_timeout_stdin(
         }
     }
     if timed_out {
-        // 仍然把读线程收一次（进程已被杀，通常立刻 EOF），不让线程白留。
-        let _ = read_all(out_rx);
-        let _ = read_all(err_rx);
-        return (false, String::new());
+        // 进程树已整组强杀，回收读线程并保留已读到的部分输出（调用方靠 ok=false 判定超时）
+        let mut partial = read_all(out_rx).unwrap_or_default();
+        if let Some(err_txt) = read_all(err_rx) {
+            if !err_txt.is_empty() {
+                if !partial.is_empty() && !partial.ends_with('\n') {
+                    partial.push('\n');
+                }
+                partial.push_str(&err_txt);
+            }
+        }
+        return (false, partial);
     }
     let mut text = read_all(out_rx).unwrap_or_default();
     if let Some(err_txt) = read_all(err_rx) {

@@ -4,39 +4,142 @@ use super::*;
 #[cfg(target_os = "windows")]
 use super::script_run::lan_copy_filename;
 
+/// 校验某进程是否属于本启动器可安全停止的本地 AI 推理引擎（防止按端口兜底时误杀 nginx / node / 数据库等外部服务）。
+pub(crate) fn is_killable_engine_proc(
+    proc_name: &str,
+    cmdline: &str,
+    expected_model_stem: Option<&str>,
+) -> bool {
+    let name = proc_name.trim().to_ascii_lowercase();
+    let cmd = cmdline.trim().to_ascii_lowercase();
+
+    // 1. 若已知期望模型文件名且命令行明确加载了另一个不同的模型文件，则拒绝误杀
+    if let Some(stem) = expected_model_stem.map(str::trim).filter(|s| s.len() >= 3) {
+        let stem_lc = stem.to_ascii_lowercase();
+        let has_model_ext = cmd.contains(".gguf") || cmd.contains(".strata");
+        if has_model_ext && !cmd.contains(&stem_lc) {
+            return false;
+        }
+    }
+
+    // 2. 专有推理引擎二进制名：直接放行
+    if name.starts_with("llama-server")
+        || name.starts_with("llama_server")
+        || name.starts_with("strata")
+        || name.starts_with("sd-server")
+        || name.starts_with("ai-launcher")
+    {
+        return true;
+    }
+
+    // 3. 通用运行时（python / cmd / bash / sh / 空名）：必须命令行命中明确的 AI 引擎指纹才放行
+    let is_generic = name.is_empty()
+        || name.starts_with("python")
+        || name == "cmd.exe"
+        || name == "cmd"
+        || name == "bash"
+        || name == "bash.exe"
+        || name == "sh";
+    if is_generic {
+        return cmd.contains("llama-server")
+            || cmd.contains("strata")
+            || cmd.contains("server.py")
+            || cmd.contains("comfyui")
+            || cmd.contains("main.py")
+            || cmd.contains(".gguf")
+            || cmd.contains(".strata")
+            || cmd.contains("--wrap");
+    }
+
+    // 4. 其它非引擎进程名（如 nginx / node / postgres / java / explorer 等）一律不杀
+    false
+}
+
+/// 从 `system::all_processes()` 快照中提取指定 PID 的完整命令行。
+fn find_cmdline_for_pid(procs_snap: &str, pid: u32) -> String {
+    let pid_str = pid.to_string();
+    for line in procs_snap.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(&pid_str) {
+            if let Some(after) = rest.strip_prefix('|') {
+                // Windows: PID|Name|CommandLine
+                return after
+                    .split_once('|')
+                    .map(|(_, c)| c.to_string())
+                    .unwrap_or_default();
+            } else if rest.starts_with(char::is_whitespace) {
+                // Unix: PID Name CommandLine
+                return rest.trim_start().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// 判断 Unix shell 脚本是否真正实现了 `--stop` 参数分支（而非仅在 echo/printf 帮助文本里提到 `--stop`）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn script_has_stop_handler(content: &str) -> bool {
+    for raw in content.lines() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') || !t.contains("--stop") {
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        // 跳过纯打印/提示语句
+        if low.starts_with("echo ")
+            || low.starts_with("printf ")
+            || low.starts_with("echo\t")
+            || low.starts_with("printf\t")
+        {
+            continue;
+        }
+        // 必须像真正的分支判断：case 模式 (`--stop)` / `|--stop`) 或条件判断 (`if` / `[` / `[[` / `==` / `=`)
+        let is_case_arm = t.contains("--stop)")
+            || t.contains("--stop|")
+            || t.contains("|--stop")
+            || t.contains("| --stop");
+        let is_cond = (t.starts_with("if ")
+            || t.starts_with("elif ")
+            || t.starts_with("[ ")
+            || t.starts_with("[[ "))
+            && (t.contains("=") || t.contains("=="));
+        if is_case_arm || is_cond {
+            return true;
+        }
+    }
+    false
+}
+
 /// 停止直接启动的模型（先按记录 PID 杀进程树，再按该模型实际监听端口精准兜底——
-/// 特别是 Strata 直启记录的是 cmd.exe PID，cmd 退出后子服务仍监听端口，必须按端口再清一次）。
+/// 特别是 Strata 直启记录的是 cmd.exe PID，cmd 退出后子服务仍监听端口，必须按端口再清一次；
+/// 杀前强制校验进程归属，绝不误杀恰好占用该端口的外部无关服务）。
 pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     flush_usage();
     let mkey = format!("m:{}", model.name);
     let port = port_override_for(&mkey).unwrap_or_else(|| {
-        if model.port.is_empty() {
+        if model.port.trim().is_empty() {
             model_default_port(model).to_string()
         } else {
-            model.port.clone()
+            model.port.trim().to_string()
         }
     });
+    let model_stem = std::path::Path::new(&model.path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
     let _ = kill_launch_pid(&mkey);
     clear_launch_mark(&mkey);
     clear_port_override(&mkey);
     metrics::set_port_api_key(&port, "");
-    #[cfg(target_os = "windows")]
-    {
-        // 不管 kill_launch_pid 是否命中记录，只要该端口上还有监听进程（例如 Strata cmd 退出后残留的子服务），
-        // 都按端口精确杀掉其进程树，绝不按镜像名全局强杀外部进程。
-        if let Some((pid, _)) = port_proc(&port) {
+    if let Some((pid, pname)) = port_proc(&port) {
+        let snap = crate::system::all_processes();
+        let cmdline = find_cmdline_for_pid(&snap, pid);
+        if is_killable_engine_proc(&pname, &cmdline, model_stem.as_deref()) {
             kill_pid_tree(pid);
         }
-        invalidate_port_cache();
-        crate::tf!("已停止 {}", model.name)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(pid_str) = port_pid(&port) {
-            if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                kill_pid_tree(pid);
-            }
-        } else {
+    } else {
+        #[cfg(not(target_os = "windows"))]
+        {
             let mut pk = crate::proc::hidden("pkill");
             pk.args([
                 "-f",
@@ -44,9 +147,9 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
             ]);
             let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
         }
-        invalidate_port_cache();
-        crate::tf!("已停止 {}", model.name)
     }
+    invalidate_port_cache();
+    crate::tf!("已停止 {}", model.name)
 }
 
 /// 直接启动模型的日志路径（统一落盘到应用数据目录，避免污染 macOS / Linux 用户主目录）。
@@ -98,8 +201,13 @@ pub fn stop_script(s: &ModelScript) -> String {
         if !script_path.is_empty() || !port.is_empty() {
             let ps = "$ids=@(); \
 $p=$env:AI_STOP_PORT; $sp=$env:AI_STOP_SP; $lan=$env:AI_STOP_LAN; \
-if ($p) { $ids += (Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue).OwningProcess }; \
 $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; \
+if ($p) { \
+  $portPids = (Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue).OwningProcess; \
+  if ($portPids) { \
+    $ids += ($procs | Where-Object { $portPids -contains $_.ProcessId -and $_.ProcessId -ne $PID -and (($_.Name -match '^(llama-server|llama_server|strata|sd-server|ai-launcher)') -or ($_.CommandLine -and $_.CommandLine -match '(llama-server|strata|server\\.py|comfyui|main\\.py|\\.gguf|\\.strata|--wrap)')) }).ProcessId \
+  } \
+}; \
 if ($sp -or $lan) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^(cmd|conhost|bash|sh|pythonw?|llama-server|strata|sd-server|sd|ai-launcher)' -and $_.CommandLine -and (($sp -and $_.CommandLine.IndexOf($sp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($lan -and $_.CommandLine.IndexOf($lan, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }).ProcessId }; \
 if ($p) { $pr = '(^|\\s)--port(\\s+|=)' + [regex]::Escape($p) + '(\\s|$)'; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine -match '[/\\\\]main\\.py(\\s|\"|$)' -and $_.CommandLine -match $pr }).ProcessId }; \
 $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }";
@@ -141,17 +249,16 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
         // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
         // 所以先按「实际监听的端口」把进程收掉。
         let port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
-        if let Some(pid) = port_pid(&port) {
-            if let Ok(p) = pid.trim().parse::<u32>() {
+        if let Some((p, pname)) = port_proc(&port) {
+            let snap = crate::system::all_processes();
+            let cmdline = find_cmdline_for_pid(&snap, p);
+            if is_killable_engine_proc(&pname, &cmdline, None) {
                 kill_pid_tree(p);
                 killed = true;
             }
         }
-        // 仅在脚本非注释正文确实实现了 --stop 处理时才调用，避免把普通启动脚本重新拉起并阻塞
-        let has_stop_handler = s.read_content().lines().any(|l| {
-            let t = l.trim();
-            !t.is_empty() && !t.starts_with('#') && t.contains("--stop")
-        });
+        // 仅在脚本非注释正文确实实现了 --stop 分支处理时才调用，避免把含 echo --stop 的普通启动脚本重新拉起
+        let has_stop_handler = script_has_stop_handler(&s.read_content());
         if has_stop_handler {
             let mut stop_cmd = crate::proc::hidden("bash");
             stop_cmd.arg(&s.path).arg("--stop");
@@ -185,6 +292,33 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
         metrics::set_port_api_key(&port, "");
         invalidate_port_cache();
         crate::tf!("已停止 {} 号", script_display_no(s))
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::{is_killable_engine_proc, script_has_stop_handler};
+
+    #[test]
+    fn test_is_killable_engine_proc_protects_external_services() {
+        assert!(is_killable_engine_proc("llama-server.exe", "llama-server.exe -m qwen4.gguf", Some("qwen4")));
+        assert!(is_killable_engine_proc("python.exe", "python.exe serve/server.py --engine strata", None));
+        assert!(!is_killable_engine_proc("python.exe", "python.exe -m http.server 8090", None));
+        assert!(!is_killable_engine_proc("nginx.exe", "nginx.exe -c conf", None));
+        assert!(!is_killable_engine_proc("node.exe", "node server.js", None));
+        assert!(!is_killable_engine_proc("llama-server.exe", "llama-server.exe -m gemma.gguf", Some("qwen4")));
+    }
+
+    #[test]
+    fn test_script_has_stop_handler_ignores_echo_usage() {
+        let doc_only = "#!/usr/bin/env bash\necho \"Usage: $0 --stop\"\nllama-server -m a.gguf\n";
+        assert!(!script_has_stop_handler(doc_only));
+
+        let real_case = "#!/usr/bin/env bash\ncase \"$1\" in\n  --stop) killall llama-server; exit 0 ;;\nesac\n";
+        assert!(script_has_stop_handler(real_case));
+
+        let real_if = "#!/usr/bin/env bash\nif [ \"$1\" = \"--stop\" ]; then exit 0; fi\n";
+        assert!(script_has_stop_handler(real_if));
     }
 }
 

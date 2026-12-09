@@ -59,16 +59,14 @@ pub fn ensure_comfy_script(
     }
     let dir = scripts_dir().join(kind_dir(ScriptKind::Sd));
     std::fs::create_dir_all(&dir)?;
-    // 编号优先用 20（出图类惯例），被占就往后找
+    // 编号优先用 20（出图类惯例），被占就往后找；20..=99 全占满时不覆盖 99 号脚本
     let used: Vec<String> = all.iter().map(|s| s.num.clone()).collect();
-    let mut num = String::from("99");
-    for n in 20..=99 {
-        let c = format!("{:02}", n);
-        if !used.iter().any(|u| u == &c) {
-            num = c;
-            break;
-        }
-    }
+    let Some(num) = (20..=99)
+        .map(|n| format!("{:02}", n))
+        .find(|c| !used.iter().any(|u| u == c))
+    else {
+        return Ok(None);
+    };
     let file = if cfg!(windows) {
         format!("{}-出图-ComfyUI.bat", num)
     } else {
@@ -354,9 +352,13 @@ fn split_cmd_trailing_suffix(line: &str) -> (&str, &str) {
         } else if b == b'\'' && !in_double {
             in_single = !in_single;
         } else if !in_single && !in_double {
-            // 识别 2>&1 / 1>&2 / >> / > / 单独的后台 &
+            // 识别 2>&1 / 1>&2 / &> / >> / > / 单独的后台 &
             let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
-            if prev_ws && (b == b'>' || (b == b'&' && i + 1 == bytes.len())) {
+            if prev_ws
+                && (b == b'>'
+                    || (b == b'&'
+                        && (i + 1 == bytes.len() || bytes.get(i + 1) == Some(&b'>'))))
+            {
                 redir_pos = Some(i);
                 break;
             }

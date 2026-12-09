@@ -60,11 +60,31 @@ impl TuneParams {
 
     /// 从脚本内容解析当前参数值（带脚本所在目录，用于展开 `%~dp0` 等相对变量）。
     pub fn from_content_in(content: &str, script_dir: Option<&Path>) -> Self {
-        let non_comment_lines: Vec<Vec<String>> = content
-            .lines()
-            .filter(|l| !is_script_comment(l))
-            .map(split_cmd_tokens)
-            .collect();
+        // 先合并行尾续行符（cmd `^` / bash `\`），避免 flag 在行尾而值在下一行被误读为 "on"
+        let mut non_comment_lines: Vec<Vec<String>> = Vec::new();
+        let mut cur_toks: Vec<String> = Vec::new();
+        for raw_line in content.lines() {
+            if is_script_comment(raw_line) {
+                if !cur_toks.is_empty() {
+                    non_comment_lines.push(std::mem::take(&mut cur_toks));
+                }
+                continue;
+            }
+            let mut toks = split_cmd_tokens(raw_line);
+            let continues = toks
+                .last()
+                .is_some_and(|t| t == "^" || t == "\\");
+            if continues {
+                toks.pop();
+            }
+            cur_toks.extend(toks);
+            if !continues && !cur_toks.is_empty() {
+                non_comment_lines.push(std::mem::take(&mut cur_toks));
+            }
+        }
+        if !cur_toks.is_empty() {
+            non_comment_lines.push(cur_toks);
+        }
         let get_flag = |flags: &[&str]| -> String {
             for toks in &non_comment_lines {
                 for (i, tok) in toks.iter().enumerate() {
@@ -97,7 +117,15 @@ impl TuneParams {
             String::new()
         };
         let get_num = |flags: &[&str]| -> String {
-            get_flag(flags).trim_matches(|c: char| !c.is_ascii_digit() && c != '-').to_string()
+            let raw = get_flag(flags);
+            let s = raw.trim().trim_matches('"').trim_matches('\'');
+            // 仅接受纯整数（含可选负号）；带非数字尾缀（如 "64k"）判无效返回空，绝不截尾成 "64"
+            let digits = s.strip_prefix('-').unwrap_or(s);
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                s.to_string()
+            } else {
+                String::new()
+            }
         };
         let has_bool = |flags: &[&str]| -> bool {
             non_comment_lines

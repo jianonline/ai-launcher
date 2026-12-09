@@ -486,15 +486,20 @@ pub fn lan_ips() -> Vec<String> {
 pub fn open_firewall(port_range: &str) -> (bool, String) {
     #[cfg(target_os = "windows")]
     {
-        // 先删同名旧规则，避免反复点击堆积多条重复的 ai-launcher-lan 规则
+        // 先尝试原地更新现有规则（不先删后加，避免非管理员失败时把旧规则白删掉）
         let netsh = crate::proc::sys_tool("netsh");
-        let mut del = crate::proc::hidden(&netsh);
-        del.args([
-            "advfirewall", "firewall", "delete", "rule", "name=ai-launcher-lan",
-        ]);
-        let _ = run_cmd_timeout(del, std::time::Duration::from_secs(10), true);
-
         let port = format!("localport={}", port_range);
+        let mut set_cmd = crate::proc::hidden(&netsh);
+        set_cmd.args([
+            "advfirewall", "firewall", "set", "rule",
+            "name=ai-launcher-lan", "new",
+            "dir=in", "action=allow", "protocol=TCP", &port, "profile=private,domain",
+        ]);
+        let (set_ok, _) = run_cmd_timeout(set_cmd, std::time::Duration::from_secs(10), true);
+        if set_ok {
+            return (true, crate::tf!("已放行 TCP {}（规则名 ai-launcher-lan）", port_range));
+        }
+
         let mut cmd = crate::proc::hidden(&netsh);
         cmd.args([
             "advfirewall", "firewall", "add", "rule",

@@ -185,7 +185,7 @@ pub(super) fn read_vram() -> String {
     let mut sum_used = 0.0_f64;
     let mut sum_total = 0.0_f64;
     let mut cards = 0usize;
-    let mut has_total = false;
+    let mut total_cards = 0usize;
     for card in 0..8 {
         let used_path = format!("/sys/class/drm/card{}/device/mem_info_vram_used", card);
         let total_path = format!("/sys/class/drm/card{}/device/mem_info_vram_total", card);
@@ -196,7 +196,7 @@ pub(super) fn read_vram() -> String {
                 if let Ok(total) = std::fs::read_to_string(&total_path) {
                     if let Ok(total) = total.trim().parse::<f64>() {
                         sum_total += total / 1073741824.0;
-                        has_total = true;
+                        total_cards += 1;
                     }
                 }
             }
@@ -205,7 +205,8 @@ pub(super) fn read_vram() -> String {
     if cards == 0 {
         return "?".to_string();
     }
-    if has_total {
+    // 仅当全部计数卡都读出 total 时才聚合展示总量，避免多卡缺 total 时总量严重偏小
+    if total_cards == cards {
         if cards > 1 {
             format!("{:.1} / {:.1} GB ({}x)", sum_used, sum_total, cards)
         } else {

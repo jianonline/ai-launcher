@@ -727,7 +727,10 @@ fn strata_archs_cell() -> &'static std::sync::RwLock<Option<Vec<String>>> {
 }
 
 /// 清空 Strata 架构与可执行文件缓存（在安装 Strata 或修改 Strata 目录后调用，触发重新探测）。
+static STRATA_ARCHS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn invalidate_strata_archs_cache() {
+    STRATA_ARCHS_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut g) = strata_archs_cell().write() {
         *g = None;
     }
@@ -736,11 +739,14 @@ pub fn invalidate_strata_archs_cache() {
     }
 }
 
-/// 同步探测 Strata 支持的架构清单并写入进程缓存（供后台线程直接调用，避免先缓存基线值）。
+/// 同步探测 Strata 支持的架构清单并写入进程缓存（带 generation 校验，防止在飞旧探测覆盖失效后的新缓存）。
 pub fn probe_strata_supported_archs_sync() -> Vec<String> {
+    let gen0 = STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let v = compute_strata_supported_archs();
-    if let Ok(mut g) = strata_archs_cell().write() {
-        *g = Some(v.clone());
+    if STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen0 {
+        if let Ok(mut g) = strata_archs_cell().write() {
+            *g = Some(v.clone());
+        }
     }
     v
 }

@@ -12,9 +12,12 @@ mod i18n;
 mod model_hub;
 mod model_store;
 mod proc;
+mod router;
+mod router_anthropic;
 mod script;
 mod system;
 mod theme;
+mod tray;
 mod update;
 mod ui;
 mod wrap;
@@ -56,9 +59,13 @@ fn main() -> eframe::Result {
         std::process::exit(code);
     }
     // 单实例：同一时间只允许一个 GUI 实例，避免两个窗口各自刷新状态、互相打架。
+    // 若已有实例藏在系统托盘里，主动唤醒它再退出，避免用户误以为点不开程序。
     let _instance_lock = match acquire_instance_lock() {
         Some(f) => f,
-        None => return Ok(()),
+        None => {
+            tray::wake_existing_instance();
+            return Ok(());
+        }
     };
     // 垂直同步默认开；拖动窗口发顿的话可以用 AI_LAUNCHER_VSYNC=0 关掉试试（会撕裂但更跟手）
     let vsync = std::env::var("AI_LAUNCHER_VSYNC")
@@ -220,8 +227,19 @@ pub(crate) enum BgUiResult {
         target_key: String,
         res: Result<script::QuickChatReply, String>,
     },
+    PickedChatImage(Option<std::path::PathBuf>),
+    AbBenchDone {
+        model_name: String,
+        llama: Result<model_store::EngineBench, String>,
+        strata: Result<model_store::EngineBench, String>,
+    },
     PickedBackupExport(Option<std::path::PathBuf>),
     PickedBackupImport(Option<std::path::PathBuf>),
+    LlamaVersionDeleted {
+        label: String,
+        was_active: bool,
+        res: Result<Vec<engine::LlamaInstalledVersion>, String>,
+    },
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
     AppUpdate { info: Option<system::AppUpdateInfo>, manual: bool },
     UpdateDownload {
@@ -307,6 +325,10 @@ struct App {
     /// Strata 调参页：缓存当前脚本的 model / @vision / @api_key（避免每帧读盘与逐字写盘）
     strata_meta_path: Option<std::path::PathBuf>,
     strata_model_cache: String,
+    strata_has_launch: bool,
+    strata_auto_sync_json: bool,
+    /// 调参/详情页文本框自动保存防抖计时器（打字防抖 350ms，点击药丸/复选框/失焦立即落盘）
+    tune_autosave_at: Option<std::time::Instant>,
     strata_vision_cache: String,
     strata_api_key_buf: String,
     strata_api_key_saved: String,
@@ -512,6 +534,20 @@ struct App {
     hub_dl_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     hub_dl_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     hub_dl_progress: std::sync::Arc<std::sync::Mutex<model_hub::HubDownloadProgress>>,
+    /// Windows 系统托盘常驻句柄与强制退出标记
+    tray: tray::TrayHandle,
+    tray_force_quit: bool,
+    /// 60 秒硬件与推理吞吐实时折线图采样缓冲
+    telemetry_history: crate::ui::panels::telemetry_chart::TelemetryHistory,
+    last_telemetry_at: std::time::Instant,
+    /// 自动双引擎 A/B 测速状态
+    ab_bench_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ab_bench_status: std::sync::Arc<std::sync::Mutex<String>>,
+    /// 统一 API 路由代理句柄与设置输入缓冲
+    router: router::RouterHandle,
+    router_port_buf: String,
+    router_idle_buf: String,
+    router_strata_synced: bool,
     /// 脚本详情页「端口」独立输入缓冲（跨帧持久，解决每帧重置无法输入）
     edit_script_port_key: Option<String>,
     edit_script_port: String,
@@ -525,11 +561,17 @@ struct App {
     last_click: Option<(SelectedItem, std::time::Instant)>,
     /// 模型详情页的参数编辑缓冲
     m_edit: model_store::ModelParams,
-    /// 轻量对话测试（烟雾测试）状态
+    /// 轻量对话测试（多轮 + 视觉图片验证）状态
     quick_chat_prompt: String,
-    quick_chat_busy: bool,
+    quick_chat_pending_prompt: String,
+    quick_chat_history: (String, Vec<(String, String)>),
+    quick_chat_image: Option<std::path::PathBuf>,
+    quick_chat_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quick_chat_max_tokens: u32,
     quick_chat_result: Option<(String, Result<script::QuickChatReply, String>)>,
+    /// GitHub / HuggingFace Token 独立输入缓冲（避免输入一半被其它设置项顺带保存）
+    github_token_buf: String,
+    hf_token_buf: String,
     /// 自定义调参预设名称输入缓冲
     preset_name_buf: String,
     llama_ver: Option<(String, String)>,
@@ -635,8 +677,12 @@ impl App {
         let lan_port_chat_buf = cfg0.lan_port_chat.clone();
         let lan_port_strata_buf = cfg0.lan_port_strata.clone();
         let lan_port_draw_buf = cfg0.lan_port_draw.clone();
+        let router_port_buf = cfg0.router_port.clone();
+        let router_idle_buf = cfg0.router_idle_unload_min.to_string();
         let strata_api_key_cfg_buf = cfg0.strata_api_key.clone();
         let strata_api_key_cfg_synced = cfg0.strata_api_key.clone();
+        let github_token_buf = cfg0.github_token.clone();
+        let hf_token_buf = cfg0.hf_token.clone();
         let hub_download_dir = if !cfg0.hub_download_dir.trim().is_empty() {
             cfg0.hub_download_dir.clone()
         } else {
@@ -680,6 +726,9 @@ impl App {
             strata_plan_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_meta_path: None,
             strata_model_cache: String::new(),
+            strata_has_launch: false,
+            strata_auto_sync_json: true,
+            tune_autosave_at: None,
             strata_vision_cache: String::new(),
             strata_api_key_buf: String::new(),
             strata_api_key_saved: String::new(),
@@ -822,6 +871,16 @@ impl App {
             hub_dl_progress: std::sync::Arc::new(std::sync::Mutex::new(
                 model_hub::HubDownloadProgress::default(),
             )),
+            tray: tray::TrayHandle::start(cc.egui_ctx.clone()),
+            tray_force_quit: false,
+            telemetry_history: crate::ui::panels::telemetry_chart::TelemetryHistory::default(),
+            last_telemetry_at: std::time::Instant::now() - std::time::Duration::from_secs(5),
+            ab_bench_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ab_bench_status: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+            router: router::RouterHandle::new(),
+            router_port_buf,
+            router_idle_buf,
+            router_strata_synced: false,
             edit_script_port_key: None,
             edit_script_port: String::new(),
             editing: None,
@@ -830,9 +889,14 @@ impl App {
             last_click: None,
             m_edit: model_store::ModelParams::default(),
             quick_chat_prompt: i18n::t("你好，请用一句话介绍一下你自己。").to_string(),
-            quick_chat_busy: false,
+            quick_chat_pending_prompt: String::new(),
+            quick_chat_history: (String::new(), Vec::new()),
+            quick_chat_image: None,
+            quick_chat_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             quick_chat_max_tokens: 128,
             quick_chat_result: None,
+            github_token_buf,
+            hf_token_buf,
             preset_name_buf: String::new(),
             llama_ver: None,
             llama_versions: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -885,6 +949,25 @@ impl App {
 
     /// strata 的指标（预填/解码/上下文/槽位）直接通过本机 HTTP `GET /v1/telemetry` 拉取（零子进程），
     /// 放后台并带退避冷却，避免加载期或未就绪时频繁重试。
+    /// 同步模型库快照与配置到内置 OpenAI 统一路由代理，并按开关启动/停止监听。
+    pub(crate) fn sync_router(&mut self) {
+        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+        let strata_bin = self.strata_bin_cached();
+        self.router.sync_snapshot(
+            self.model_store.models.clone(),
+            self.model_store.presets.clone(),
+            llama_dir,
+            strata_bin,
+            self.config.router_idle_unload_min,
+            self.config.router_resident_models.clone(),
+        );
+        self.router.reconcile(
+            self.config.router_enabled,
+            &self.config.router_port,
+            self.config.lan_share,
+        );
+    }
+
     fn spawn_strata_probe(&mut self, ctx: &egui::Context, s: &script::ModelScript) {
         use std::sync::atomic::Ordering;
         let skey = script::script_key(s);
@@ -1323,7 +1406,28 @@ impl App {
             self.set_msg(crate::tf!("保存配置失败：{}", e), true);
             false
         } else {
+            self.sync_router();
             true
+        }
+    }
+
+    /// 判断自动保存是否应立即落盘：点击控件/失焦/回车立即存，键盘连续输入防抖 350ms 避免逐字刷盘。
+    pub(crate) fn autosave_ready(&mut self, ctx: &egui::Context) -> bool {
+        let typing = ctx.wants_keyboard_input();
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        if !typing || enter {
+            self.tune_autosave_at = None;
+            return true;
+        }
+        let now = std::time::Instant::now();
+        let since = *self.tune_autosave_at.get_or_insert(now);
+        let wait = std::time::Duration::from_millis(350);
+        if now.duration_since(since) >= wait {
+            self.tune_autosave_at = None;
+            true
+        } else {
+            ctx.request_repaint_after(wait.saturating_sub(now.duration_since(since)));
+            false
         }
     }
 
@@ -1333,6 +1437,7 @@ impl App {
             self.set_msg(crate::tf!("保存失败：{}", e), true);
             false
         } else {
+            self.sync_router();
             true
         }
     }
@@ -1603,6 +1708,7 @@ impl App {
             let n = match r.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             };
             for &b in &buf[..n] {
@@ -2014,7 +2120,8 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        // 关窗口时只收掉由本启动器拉起的脚本与模型进程树，并统一施加 ~2 秒总预算避免退出卡死。
+        self.router.stop();
+        // 关窗口时只收掉由本启动器拉起的脚本与模型进程树，并统一施加 ~5 秒总预算避免退出卡死。
         let active: Vec<ModelScript> = self
             .scripts
             .iter()
@@ -2029,7 +2136,7 @@ impl Drop for App {
             script::kill_all_owned_pids();
             let _ = tx.send(());
         });
-        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
         script::flush_usage();
     }
 }

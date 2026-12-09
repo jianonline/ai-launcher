@@ -114,11 +114,15 @@ impl App {
                         }
                     }
                 }
-                if fixed > 0 && self.save_models() {
-                    self.edit_key = None;
-                    do_re_audit = true;
-                    self.set_msg(crate::tf!("已自动修复 {} 项体检问题", fixed), false);
-                } else if fixed == 0 {
+                if fixed > 0 {
+                    if self.save_models() {
+                        self.edit_key = None;
+                        do_re_audit = true;
+                        self.set_msg(crate::tf!("已自动修复 {} 项体检问题", fixed), false);
+                    } else {
+                        do_re_audit = true;
+                    }
+                } else {
                     self.set_msg(i18n::t("选定项暂无可自动变更的字段（运行中模型不会自动换端口）"), false);
                 }
             }
@@ -369,8 +373,10 @@ impl App {
                             self.strata_params_num = None;
                             self.detail_strata_cfg_key = None;
                         }
-                        self.dup_companions.remove(gi);
                         let models_saved = updated_models == 0 || self.save_models();
+                        if models_saved {
+                            self.dup_companions.remove(gi);
+                        }
                         if (updated_models > 0 || updated_cfgs > 0) && models_saved {
                             if updated_models > 0 {
                                 self.edit_key = None;

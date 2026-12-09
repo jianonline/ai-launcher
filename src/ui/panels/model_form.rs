@@ -59,6 +59,28 @@ impl App {
                     self.set_msg(crate::tf!("已复制 {}", api_url), false);
                 }
             });
+            let connect_key = if is_strata {
+                let gk = self.config.strata_api_key.trim();
+                if !gk.is_empty() {
+                    Some(gk.to_string())
+                } else {
+                    script::port_api_key_for(mport)
+                }
+            } else if !m.params.api_key.trim().is_empty() {
+                Some(m.params.api_key.trim().to_string())
+            } else {
+                None
+            };
+            if let Some((txt, msg)) = draw_client_connect_card(
+                ui,
+                &format!("connect_{}", m.name),
+                &api_url,
+                &m.name,
+                connect_key.as_deref(),
+            ) {
+                ui.ctx().copy_text(txt);
+                self.set_msg(msg, false);
+            }
             if self.config.lan_share {
                 if let Some(ip) = self.lan_ips.first() {
                     let lp = self
@@ -737,32 +759,58 @@ impl App {
             );
 
             ui.add_space(8.0);
-            if ui.button(i18n::t("保存修改")).clicked() {
-                let np = self.edit_port.trim().to_string();
-                let port_ok = np.is_empty() || np.parse::<u16>().is_ok_and(|n| n > 0);
+            let manual_save = ui
+                .horizontal(|ui| {
+                    let clicked = ui.button(i18n::t("保存修改")).clicked();
+                    ui.label(
+                        egui::RichText::new(i18n::t("端口、备注、标签与常用参数修改后自动保存"))
+                            .weak()
+                            .size(11.0),
+                    );
+                    clicked
+                })
+                .inner;
+            let np = self.edit_port.trim().to_string();
+            let port_ok = np.is_empty() || np.parse::<u16>().is_ok_and(|n| n > 0);
+            let npath = self.edit_path.trim().to_string();
+            let nmmproj = self.edit_mmproj.trim().to_string();
+            let ntags = crate::ui::library::parse_tags_input(&self.edit_tags);
+            let mut nparams = self.m_edit.clone();
+            nparams.shard = nparams.shard.trim().to_string();
+            nparams.ple_gguf = nparams.ple_gguf.trim().to_string();
+            nparams.ngram = nparams.ngram.trim().to_string();
+            let eff_old_port = if m.port.is_empty() {
+                script::model_default_port(m).to_string()
+            } else {
+                m.port.clone()
+            };
+            let non_path_changed = np != eff_old_port
+                || nmmproj != m.mmproj
+                || self.edit_note != m.note
+                || ntags != m.tags
+                || nparams != m.params;
+            let do_auto_save = !manual_save && non_path_changed && port_ok && self.autosave_ready(ui.ctx());
+            if manual_save || do_auto_save {
                 if !port_ok {
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                 } else {
-                    let npath = self.edit_path.trim().to_string();
-                    let nmmproj = self.edit_mmproj.trim().to_string();
                     let nnote = self.edit_note.clone();
-                    self.m_edit.shard = self.m_edit.shard.trim().to_string();
-                    self.m_edit.ple_gguf = self.m_edit.ple_gguf.trim().to_string();
-                    self.m_edit.ngram = self.m_edit.ngram.trim().to_string();
-                    let nparams = self.m_edit.clone();
                     if let Some(entry) =
                         self.model_store.models.iter_mut().find(|x| x.name == m.name)
                     {
-                        let path_changed = entry.path != npath;
+                        let path_changed = manual_save && entry.path != npath;
                         let mmproj_edited = entry.mmproj != nmmproj;
                         let old_path = entry.path.clone();
                         let old_mmproj = entry.mmproj.clone();
-                        entry.port = np.clone();
-                        entry.path = npath.clone();
+                        if np != eff_old_port || manual_save {
+                            entry.port = np.clone();
+                        }
+                        if manual_save {
+                            entry.path = npath.clone();
+                        }
                         entry.mmproj = nmmproj.clone();
-                        entry.note = nnote.clone();
-                        entry.tags = crate::ui::library::parse_tags_input(&self.edit_tags);
-                        // m_edit 完整承载当前参数（含调参页开关与「复制参数自…」导入的值）
+                        entry.note = nnote;
+                        entry.tags = ntags;
                         entry.params = nparams;
                         if mmproj_edited {
                             invalidate_file_exists_cache(&old_mmproj);
@@ -792,7 +840,7 @@ impl App {
                             }
                         }
                     }
-                    if self.save_models() {
+                    if self.save_models() && manual_save {
                         self.edit_key = None;
                         self.set_msg(crate::tf!("{} 已保存", m.name), false);
                     }

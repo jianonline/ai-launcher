@@ -52,6 +52,19 @@ fn de_lan_port<'de, D: serde::Deserializer<'de>>(
     })
 }
 
+/// 统一路由端口：非字符串或空串回落 "8000"。
+fn de_router_port<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    de_lan_port(d, "8000")
+}
+
+/// 非负 u32 字段：非数字回落 0。
+fn de_u32_zero<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_u64()
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        .unwrap_or(0))
+}
+
 /// 日志保留天数：数字按 u32 截断（溢出取 u32::MAX），非数字回落 3。
 fn de_log_retention_days<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     Ok(serde_json::Value::deserialize(d)?
@@ -152,6 +165,21 @@ pub struct Config {
     /// 模型库在线下载默认保存目录（空 = 自动使用默认 models 目录）
     #[serde(deserialize_with = "de_string")]
     pub hub_download_dir: String,
+    /// 启用内置 OpenAI 兼容统一路由代理（固定端口按 `model` 字段自动冷启/热切换模型）
+    #[serde(deserialize_with = "de_bool_false")]
+    pub router_enabled: bool,
+    /// 内置统一路由代理监听端口（默认 8000）
+    #[serde(deserialize_with = "de_router_port")]
+    pub router_port: String,
+    /// 统一路由空闲自动卸载分钟数（0 = 不自动卸载）
+    #[serde(deserialize_with = "de_u32_zero")]
+    pub router_idle_unload_min: u32,
+    /// 统一路由常驻小模型名称列表（如 Embedding / Rerank，不与主大模型互斥切换）
+    #[serde(deserialize_with = "de_string_vec")]
+    pub router_resident_models: Vec<String>,
+    /// 关闭主窗口时最小化到系统托盘（仅 Windows 生效，后台保持模型与路由运行）
+    #[serde(deserialize_with = "de_bool_false")]
+    pub close_to_tray: bool,
 }
 
 impl Default for Config {
@@ -182,8 +210,32 @@ impl Default for Config {
             model_dirs: Vec::new(),
             auto_sync_model_dirs: false,
             hub_download_dir: String::new(),
+            router_enabled: false,
+            router_port: "8000".to_string(),
+            router_idle_unload_min: 0,
+            router_resident_models: Vec::new(),
+            close_to_tray: false,
         }
     }
+}
+
+static CONFIG_LOAD_IO_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 带短暂退避重试的文本读取：对抗 Windows 上杀软/索引器临时占用造成的 sharing violation。
+pub fn read_to_string_retry(path: &std::path::Path) -> std::io::Result<String> {
+    let mut last_err: Option<std::io::Error> = None;
+    for delay_ms in [0u64, 80, 160, 320] {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        match std::fs::read_to_string(path) {
+            Ok(s) => return Ok(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("read failed")))
 }
 
 impl Config {
@@ -195,11 +247,14 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from("config.json"))
     }
 
-    /// 从 config.json 加载；若文件损坏则自动备份为 `.corrupt.<ts>` 再回落默认，避免下次保存永久覆盖丢失数据。
+    /// 从 config.json 加载；仅当 JSON 内容损坏时备份为 `.corrupt.<ts>`。
+    /// 若遇到非 NotFound 的 IO 错误（如杀软占用），退避重试后仍失败则保留原文件并置只读保护锁，
+    /// 绝不把临时 IO 错当损坏文件、避免后续 save() 用默认配置覆盖用户原配置。
     pub fn load() -> Self {
         let path = Self::config_path();
-        match std::fs::read_to_string(&path) {
+        match read_to_string_retry(&path) {
             Ok(content) => {
+                CONFIG_LOAD_IO_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
                 let clean = content.trim_start_matches('\u{FEFF}');
                 if let Ok(cfg) = serde_json::from_str::<Config>(clean) {
                     return cfg;
@@ -208,16 +263,24 @@ impl Config {
                     backup_corrupt_file(&path);
                 }
             }
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                backup_corrupt_file(&path);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                CONFIG_LOAD_IO_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            Err(_) => {}
+            Err(_) => {
+                CONFIG_LOAD_IO_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
         Config::default()
     }
 
-    /// 保存到 config.json。
+    /// 保存到 config.json。若启动时因 IO 错误未能读入原文件，拒绝用默认配置静默覆盖。
     pub fn save(&self) -> std::io::Result<()> {
+        if CONFIG_LOAD_IO_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config.json 启动读取失败（可能被占用），已阻止覆盖保存以保护原配置，请重启应用重试",
+            ));
+        }
         let path = Self::config_path();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
@@ -399,7 +462,7 @@ mod tests {
     use super::*;
 
     /// Config 全部 24 个 JSON key（旧 22 项 + strata_api_key + lan_port_strata）。
-    const SAVE_KEYS: [&str; 24] = [
+    const SAVE_KEYS: [&str; 29] = [
         "llama_path",
         "sd_path",
         "comfy_path",
@@ -424,6 +487,11 @@ mod tests {
         "model_dirs",
         "auto_sync_model_dirs",
         "hub_download_dir",
+        "router_enabled",
+        "router_port",
+        "router_idle_unload_min",
+        "router_resident_models",
+        "close_to_tray",
     ];
 
     #[test]
