@@ -1401,6 +1401,7 @@ pub fn convert_script_to_strata_config(
         });
     let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
     let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
+    let _ = repair_stale_strata_config_cwd(cfg_json, &work_dir);
     let abs_json = std::fs::canonicalize(cfg_json)
         .unwrap_or_else(|_| cfg_json.to_path_buf())
         .display()
@@ -1815,6 +1816,41 @@ pub(in crate::script) fn resolve_strata_server_entry(cwd: &str, strata_hint: &st
     (work_dir, python, server_py)
 }
 
+/// 若 Strata 运行配置 JSON 里的 `cwd` 指向已被 Strata 升级删掉的旧目录，
+/// 且当前已解析到有效的 `valid_work_dir`，自动写回新目录避免 `server.py` 报 WinError 267 (`NotADirectoryError`)。
+pub(in crate::script) fn repair_stale_strata_config_cwd(
+    cfg_path: &Path,
+    valid_work_dir: &str,
+) -> bool {
+    let wd_trim = valid_work_dir.trim();
+    if wd_trim.is_empty() || !Path::new(wd_trim).is_dir() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(mut v) = parse_json_str(&raw) else {
+        return false;
+    };
+    let Some(old_cwd) = v.get("cwd").and_then(|s| s.as_str()).map(str::trim) else {
+        return false;
+    };
+    if old_cwd.is_empty() || Path::new(old_cwd).is_dir() {
+        return false;
+    }
+    let Some(obj) = v.as_object_mut() else {
+        return false;
+    };
+    obj.insert(
+        "cwd".to_string(),
+        serde_json::Value::String(wd_trim.to_string()),
+    );
+    let Ok(out) = serde_json::to_string_pretty(&v) else {
+        return false;
+    };
+    crate::config::atomic_write(cfg_path, format!("{}\n", out).as_bytes()).is_ok()
+}
+
 /// 将 Strata 运行配置 JSON（如 `strata-iq3_xxs.json`）导入为 `scripts/strata/` 下的启动包装脚本。
 /// 保留原 JSON 的全部参数（--pack / --ple-gguf / --mtp / vision 等），并无缝接入启动器的端口、参数与视觉编辑。
 pub fn import_strata_json_config(
@@ -1848,6 +1884,7 @@ pub fn import_strata_json_config(
         .unwrap_or_else(|| "8080".to_string());
     let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
     let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
+    let _ = repair_stale_strata_config_cwd(src, &work_dir);
 
     // 获取规范化的绝对路径（Windows 下去掉 \\?\ 前缀，避免 cmd/python 不认）
     let abs_json = std::fs::canonicalize(src)

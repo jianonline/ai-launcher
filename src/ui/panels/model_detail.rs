@@ -964,10 +964,11 @@ impl App {
                         } else {
                             script::start_llama_direct(&llama_dir_bg, &m_eng, Some(&port))?;
                         }
-                        // 等待端口就绪（最长 90 秒；3 秒后若子进程已提前退出则快速失败）
+                        // 等待端口就绪（llama 最长 90 秒、Strata 最长 180 秒；3 秒后若子进程已提前退出则快速失败并提取日志末尾报错）
                         let mkey = format!("m:{}", m_eng.name);
+                        let timeout_secs: u64 = if is_s { 180 } else { 90 };
                         let started_at = std::time::Instant::now();
-                        let deadline = started_at + std::time::Duration::from_secs(90);
+                        let deadline = started_at + std::time::Duration::from_secs(timeout_secs);
                         let mut ready = false;
                         let mut exited_early = false;
                         while std::time::Instant::now() < deadline {
@@ -1005,9 +1006,22 @@ impl App {
                         if !ready {
                             script::kill_owned_model_pids();
                             if exited_early {
+                                let tail = script::read_model_log_tail(&m_eng, 8);
+                                let brief: String = tail
+                                    .lines()
+                                    .rev()
+                                    .map(str::trim)
+                                    .find(|l| !l.is_empty())
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(140)
+                                    .collect();
+                                if !brief.is_empty() {
+                                    return Err(crate::tf!("{} 启动后异常退出：{}", engine, brief));
+                                }
                                 return Err(crate::tf!("{} 启动后异常退出", engine));
                             }
-                            return Err(crate::tf!("{} 启动超时（90秒）", engine));
+                            return Err(crate::tf!("{} 启动超时（{}秒）", engine, timeout_secs));
                         }
                         if let Ok(mut g) = st_slot.lock() {
                             *g = if is_s {
@@ -1019,9 +1033,13 @@ impl App {
                         ctx2.request_repaint();
                         let bearer = if is_s {
                             let k = script::global_strata_api_key();
-                            if k.is_empty() { None } else { Some(k) }
+                            if !k.trim().is_empty() {
+                                Some(k)
+                            } else {
+                                script::port_api_key_for(&port)
+                            }
                         } else {
-                            None
+                            script::port_api_key_for(&port)
                         };
                         let res = script::quick_chat_bench_stream(&port, &prompt, bearer.as_deref(), 128);
                         let sys_st = system::SystemStatus::probe();

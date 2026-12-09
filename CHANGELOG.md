@@ -5,6 +5,34 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.1] - 2026-12-09
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **修复 `llama.cpp` 启动/导出传入 `.strata` 视觉文件导致秒退 (`src/script/launch/direct.rs`)**：
+  - `build_llama_direct_args` 与 `start_llama_direct_inner` 自动跳过 `.strata` 扩展名的视觉文件（如 `Inkling-2-Mini-Vision-v2.strata`），避免 `llama-server` 因不认识 `'STRA'` 文件头报错退出，同时不影响 `.gguf` `mmproj` 的正常传递与脚本导出。
+- **修复 Strata 升级后旧运行配置 `cwd` 目录失效导致 `WinError 267` (`src/script/tune/strata_cfg.rs`, `src/script/launch/direct.rs`, `src/script/launch/script_run.rs`)**：
+  - 同模型匹配到多份 `strata-*.json`（如旧 `custom` 配置与新标准配置共存）时，优先选用 `cwd` 目录仍存活的配置。
+  - 新增 `repair_stale_strata_config_cwd`：在转换、导入以及脚本/模型库启动时自动把已失效的旧版 `cwd` 写回当前有效控制目录（原 JSON 只读时自动回退至临时修复副本），彻底消除 `server.py` 启动报 `NotADirectoryError: [WinError 267]` 的问题。
+- **增强自动双引擎 A/B 对比报错诊断与超时健壮性 (`src/ui/panels/model_detail.rs`, `lang/en.json`)**：
+  - 早退失败时自动截取当前模型日志末尾关键报错行展示，避免第二引擎覆盖共用日志后丢失第一引擎失败原因。
+  - `bearer` 鉴权补齐 `port_api_key_for(&port)` 回退（修复配置了 API Key 的 `llama.cpp` / Strata 测速鉴权）；将 Strata 等待超时放宽至 `180` 秒（llama 保持 `90` 秒）。
+
+### English
+
+#### Fixed & Improved
+- **Skip `.strata` vision files when launching/exporting with `llama.cpp` (`src/script/launch/direct.rs`)**:
+  - `build_llama_direct_args` and `start_llama_direct_inner` now ignore `.strata` vision files (e.g. `Inkling-2-Mini-Vision-v2.strata`) so `llama-server` does not exit with `invalid magic characters: 'STRA'`, while keeping `.gguf` `mmproj` handling intact.
+- **Prefer live-`cwd` Strata configs and auto-heal stale `cwd` paths (`src/script/tune/strata_cfg.rs`, `src/script/launch/direct.rs`, `src/script/launch/script_run.rs`)**:
+  - When multiple `strata-*.json` configs match the same model, prefer the config whose `cwd` directory still exists.
+  - Added `repair_stale_strata_config_cwd` to rewrite deleted old control-version `cwd` paths back to the active control directory during import, script launch, and direct launch (falling back to a temp copy if the original JSON is read-only), preventing `NotADirectoryError: [WinError 267]`.
+- **Improve automated dual-engine benchmark diagnostics and timeouts (`src/ui/panels/model_detail.rs`, `lang/en.json`)**:
+  - Capture the trailing error line from the model log before returning early-exit failures so diagnostics are preserved across sequential runs.
+  - Added `port_api_key_for(&port)` fallback for benchmark bearer auth and increased the Strata startup timeout to `180s` (keeping `90s` for llama).
+
+---
+
 ## [v1.4.0] - 2026-12-09
 
 ### 简体中文

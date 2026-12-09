@@ -814,3 +814,29 @@ fn test_qwen4_rec_preset_sets_ngl_and_mtp() {
     assert_eq!(p.cache_reuse, "256");
     assert_eq!(p.parallel, "1");
 }
+
+#[test]
+fn test_llama_direct_args_skips_strata_vision_file() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "Inkling-2-Mini-UD-Q4_K_XL".into(),
+        path: "E:/Moden/models/inkling/Inkling-2-Mini-UD-Q4_K_XL.gguf".into(),
+        mmproj: "E:/Moden/models/inkling/Inkling-2-Mini-Vision-v2.strata".into(),
+        ..Default::default()
+    };
+    m.params.vision = "cpu".into();
+    let args_strata_mm = super::build_llama_direct_args(&m, "8093");
+    assert!(
+        !args_strata_mm.iter().any(|a| a == "--mmproj" || a == "--no-mmproj-offload"),
+        ".strata 视觉文件不得传给 llama-server：{args_strata_mm:?}"
+    );
+
+    m.mmproj = "E:/Moden/models/inkling/mmproj-F16.gguf".into();
+    let args_gguf_mm = super::build_llama_direct_args(&m, "8093");
+    assert!(
+        args_gguf_mm
+            .windows(2)
+            .any(|w| w == ["--mmproj", "E:/Moden/models/inkling/mmproj-F16.gguf"]),
+        ".gguf 视觉文件仍应传入 llama-server：{args_gguf_mm:?}"
+    );
+    assert!(args_gguf_mm.iter().any(|a| a == "--no-mmproj-offload"));
+}

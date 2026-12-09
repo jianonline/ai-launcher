@@ -428,6 +428,18 @@ pub fn start_script(
         let config_based = strata_cfg_path.is_some();
         strata_cfg_based = config_based;
         if config_based {
+            if let Some(ref cp) = strata_cfg_path {
+                if let Ok(raw) = std::fs::read_to_string(cp) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                        raw.trim_start_matches('\u{FEFF}'),
+                    ) {
+                        let cfg_cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
+                        let (work_dir, _, _) =
+                            super::tune::resolve_strata_server_entry(cfg_cwd, &paths.strata);
+                        let _ = super::tune::repair_stale_strata_config_cwd(cp, &work_dir);
+                    }
+                }
+            }
             strata_has_open = content.lines().any(|l| {
                 !is_script_comment_line(l) && l.to_ascii_lowercase().contains("--open")
             });

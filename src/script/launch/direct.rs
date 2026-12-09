@@ -48,7 +48,8 @@ pub(in crate::script) fn build_llama_direct_args(
     }
     let mm = model.mmproj.trim();
     let vis_mode = model.params.vision.trim().to_ascii_lowercase();
-    if !mm.is_empty() && vis_mode != "off" {
+    // `.strata` 视觉文件仅 Strata 引擎可读取，传给 llama-server 会报 invalid magic ('STRA') 导致启动即退
+    if !mm.is_empty() && vis_mode != "off" && !is_strata_file(mm) {
         args.push("--mmproj".into());
         args.push(mm.to_string());
         if vis_mode == "cpu" {
@@ -297,6 +298,7 @@ fn start_llama_direct_inner(
     let mm = model.mmproj.trim();
     if !mm.is_empty()
         && !model.params.vision.trim().eq_ignore_ascii_case("off")
+        && !is_strata_file(mm)
         && !std::path::Path::new(mm).is_file()
     {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
@@ -647,7 +649,23 @@ fn strata_config_matches_model_path_uncached(cfg_path: &Path, mp_trim: &str) -> 
     false
 }
 
+/// 检查 Strata 运行配置 JSON 的 `cwd` 是否有效（缺少或为空视为无需指定，非空且目录存在为有效，指向已删除旧版本目录为无效）。
+fn strata_config_cwd_is_valid(cfg_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{FEFF}'))
+    else {
+        return false;
+    };
+    match v.get("cwd").and_then(|s| s.as_str()).map(str::trim) {
+        Some(cwd) if !cwd.is_empty() => Path::new(cwd).is_dir(),
+        _ => true,
+    }
+}
+
 /// 在给定目录清单里查找与 `model_path` 匹配的已安装 `strata-*.json` 运行配置。
+/// 若同一模型命中多份配置，优先返回 `cwd` 目录仍存在的一份；若均已过期再回退第一份匹配供后续自愈。
 pub(in crate::script) fn find_installed_strata_config_in_dirs(
     model_path: &str,
     dirs: &[PathBuf],
@@ -656,6 +674,7 @@ pub(in crate::script) fn find_installed_strata_config_in_dirs(
         return None;
     }
 
+    let mut fallback: Option<PathBuf> = None;
     for dir in dirs {
         if !dir.is_dir() {
             continue;
@@ -680,11 +699,16 @@ pub(in crate::script) fn find_installed_strata_config_in_dirs(
 
         for cfg in candidates {
             if strata_config_matches_model_path(&cfg, model_path) {
-                return Some(cfg);
+                if strata_config_cwd_is_valid(&cfg) {
+                    return Some(cfg);
+                }
+                if fallback.is_none() {
+                    fallback = Some(cfg);
+                }
             }
         }
     }
-    None
+    fallback
 }
 
 pub fn find_installed_strata_config_for_model(
@@ -1040,7 +1064,7 @@ pub fn start_strata_direct_with_override(
     let json_api_key: Option<String>;
     let mut cmd = if let Some((cfg_path, (work_dir, python, server_py, jkey))) = matched_cfg {
         json_api_key = jkey;
-        let eff_cfg_path = if override_cfg_params {
+        let safe_tmp_tag = || -> (String, u32) {
             let safe_name: String = m
                 .name
                 .chars()
@@ -1053,10 +1077,13 @@ pub fn start_strata_direct_with_override(
                 h ^= u64::from(*b);
                 h = h.wrapping_mul(0x100000001b3);
             }
+            (safe_name, h as u32)
+        };
+        let mut eff_cfg_path = if override_cfg_params {
+            let (safe_name, h32) = safe_tmp_tag();
             let tmp_cfg = std::env::temp_dir().join(format!(
                 "ai-launcher-strata-preset-{}-{:08x}.json",
-                safe_name,
-                h as u32
+                safe_name, h32
             ));
             if std::fs::copy(&cfg_path, &tmp_cfg).is_ok() {
                 let sp = super::tune::model_params_to_strata_params(&m.params);
@@ -1068,6 +1095,23 @@ pub fn start_strata_direct_with_override(
         } else {
             cfg_path.clone()
         };
+        if super::tune::repair_stale_strata_config_cwd(&eff_cfg_path, &work_dir)
+            && eff_cfg_path == cfg_path
+        {
+            invalidate_strata_config_match_cache();
+        }
+        // 原配置若因只读或权限未能写回导致 cwd 依然无效，复制到临时 JSON 再修复 cwd 后启动
+        if !override_cfg_params && eff_cfg_path == cfg_path && !strata_config_cwd_is_valid(&eff_cfg_path) {
+            let (safe_name, h32) = safe_tmp_tag();
+            let tmp_cfg = std::env::temp_dir().join(format!(
+                "ai-launcher-strata-cwd-{}-{:08x}.json",
+                safe_name, h32
+            ));
+            if std::fs::copy(&cfg_path, &tmp_cfg).is_ok() {
+                let _ = super::tune::repair_stale_strata_config_cwd(&tmp_cfg, &work_dir);
+                eff_cfg_path = tmp_cfg;
+            }
+        }
         let server_args = build_strata_config_server_args(
             &server_py,
             &eff_cfg_path,

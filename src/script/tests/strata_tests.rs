@@ -1541,3 +1541,75 @@ fn test_strata_direct_args_thinking_and_effort() {
     assert!(args.windows(2).any(|w| w == ["--effort", "high"]), "{args:?}");
     assert!(!args.iter().any(|a| a == "--ple-gguf" || a == "--ngram" || a == "--expert-profile"));
 }
+
+#[test]
+fn test_strata_config_prefers_live_cwd_and_repairs_stale_cwd() {
+    let Some(td) = test_tmp_dir("strata_cwd_heal") else {
+        return;
+    };
+    let install_dir = td.join("install");
+    let model_dir = td.join("models");
+    let live_ctrl = td.join("control_0_1_75_2");
+    let stale_ctrl = td.join("control_0_1_74_4_deleted");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::create_dir_all(&live_ctrl).unwrap();
+
+    let model_file = model_dir.join("Inkling-2-Mini-UD-Q4_K_XL.gguf");
+    std::fs::write(&model_file, b"GGUF").unwrap();
+
+    // 字母序更靠前但 cwd 已被删掉的 custom JSON
+    let stale_cfg = install_dir.join("strata-inkling-2-mini-custom-ud-q4-k-xl.json");
+    let stale_json = serde_json::json!({
+        "args": ["--native", model_file.display().to_string()],
+        "cwd": stale_ctrl.display().to_string(),
+        "model_name": "inkling-custom"
+    });
+    std::fs::write(&stale_cfg, serde_json::to_string_pretty(&stale_json).unwrap()).unwrap();
+
+    // 字母序较后但 cwd 目录实际存在的 JSON
+    let live_cfg = install_dir.join("strata-inkling-2-mini-ud-q4_k_xl.json");
+    let live_json = serde_json::json!({
+        "args": ["--native", model_file.display().to_string()],
+        "cwd": live_ctrl.display().to_string(),
+        "model_name": "inkling-std"
+    });
+    std::fs::write(&live_cfg, serde_json::to_string_pretty(&live_json).unwrap()).unwrap();
+
+    let picked = launch::find_installed_strata_config_in_dirs(
+        &model_file.display().to_string(),
+        std::slice::from_ref(&install_dir),
+    );
+    assert_eq!(
+        picked.as_deref(),
+        Some(live_cfg.as_path()),
+        "同模型存在多份 strata JSON 时，应优先选择 cwd 目录存活的那一份"
+    );
+
+    // 删掉 live_cfg 后应能回退选到 stale_cfg 并通过自愈 helper 修复 cwd
+    std::fs::remove_file(&live_cfg).unwrap();
+    let fallback = launch::find_installed_strata_config_in_dirs(
+        &model_file.display().to_string(),
+        std::slice::from_ref(&install_dir),
+    );
+    assert_eq!(fallback.as_deref(), Some(stale_cfg.as_path()));
+
+    assert!(
+        tune::repair_stale_strata_config_cwd(&stale_cfg, &live_ctrl.display().to_string()),
+        "stale cwd 应被修复写回有效目录"
+    );
+    let repaired: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&stale_cfg).unwrap()).unwrap();
+    assert_eq!(
+        repaired.get("cwd").and_then(|v| v.as_str()),
+        Some(live_ctrl.display().to_string().as_str())
+    );
+
+    // 已是有效目录时幂等返回 false
+    assert!(
+        !tune::repair_stale_strata_config_cwd(&stale_cfg, &live_ctrl.display().to_string()),
+        "cwd 目录已存在时不应重复重写"
+    );
+
+    let _ = std::fs::remove_dir_all(&td);
+}
