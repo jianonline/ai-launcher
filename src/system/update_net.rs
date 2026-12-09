@@ -1,0 +1,523 @@
+//! 下载代理检测、GitHub/Feed 版本更新检查、局域网 IP 与防火墙规则。
+
+use super::*;
+
+/// 测一下下载代理通不通：走代理（或直连）HEAD 一下 GitHub API。
+/// 应在后台线程调用；返回 `(是否成功, 展示文案)`。
+pub fn test_proxy(proxy: &str) -> (bool, String) {
+    let p = proxy.trim();
+    if !p.is_empty() {
+        let valid_scheme = p.starts_with("http://")
+            || p.starts_with("https://")
+            || p.starts_with("socks5://")
+            || p.starts_with("socks5h://");
+        if !valid_scheme || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return (
+                false,
+                crate::i18n::t("代理地址格式无效（示例：http://127.0.0.1:7890）").to_string(),
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if p.starts_with("socks5://") || p.starts_with("socks5h://") {
+            return (
+                false,
+                crate::i18n::t("Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://").to_string(),
+            );
+        }
+        // 通过环境变量传递代理地址，彻底消除引号/Unicode 弯引号注入；强制 UTF-8 输出避免中文乱码
+        let ps = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
+try { \
+  $ht = @{ Uri='https://api.github.com'; Method='Head'; TimeoutSec=8; UseBasicParsing=$true }; \
+  if ($env:AI_LAUNCHER_TEST_PROXY) { $ht['Proxy'] = $env:AI_LAUNCHER_TEST_PROXY }; \
+  $r = Invoke-WebRequest @ht; \
+  Write-Output ('OK:' + [int]$r.StatusCode) \
+} catch { Write-Output ('ERR:' + $_.Exception.Message) }";
+        let mut cmd = crate::proc::hidden(crate::proc::sys_tool("powershell"));
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            ps,
+        ]);
+        if p.is_empty() {
+            cmd.env_remove("AI_LAUNCHER_TEST_PROXY");
+        } else {
+            cmd.env("AI_LAUNCHER_TEST_PROXY", p);
+        }
+        let (_, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(12), true);
+        let t = out.trim();
+        if let Some(code) = t.strip_prefix("OK:") {
+            let msg = if p.is_empty() {
+                crate::tf!("直连可用（HTTP {}）", code.trim())
+            } else {
+                crate::tf!("代理可用（HTTP {}）", code.trim())
+            };
+            return (true, msg);
+        }
+        let err = t.strip_prefix("ERR:").unwrap_or(t).trim();
+        let msg = if err.is_empty() {
+            crate::i18n::t("代理测试超时或无输出").to_string()
+        } else if p.is_empty() {
+            crate::tf!("直连失败：{}", err)
+        } else {
+            crate::tf!("代理失败：{}", err)
+        };
+        (false, msg)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = crate::proc::hidden("curl");
+        cmd.args([
+            "-sS",
+            "-I",
+            "-o",
+            "/dev/null",
+            "-w",
+            "OK:%{http_code}",
+            "--max-time",
+            "8",
+        ]);
+        if !p.is_empty() {
+            cmd.args(["-x", p]);
+        }
+        cmd.arg("https://api.github.com");
+        let (ok, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(12), true);
+        let t = out.trim();
+        if ok {
+            if let Some(code) = t.strip_prefix("OK:") {
+                let c = code.trim();
+                if !c.is_empty() && c != "000" {
+                    let msg = if p.is_empty() {
+                        crate::tf!("直连可用（HTTP {}）", c)
+                    } else {
+                        crate::tf!("代理可用（HTTP {}）", c)
+                    };
+                    return (true, msg);
+                }
+            }
+        }
+        let err = t.strip_prefix("OK:000").unwrap_or(t).trim();
+        let msg = if err.is_empty() {
+            crate::i18n::t("代理测试超时或无输出").to_string()
+        } else if p.is_empty() {
+            crate::tf!("直连失败：{}", err)
+        } else {
+            crate::tf!("代理失败：{}", err)
+        };
+        (false, msg)
+    }
+}
+
+/// 检测 Strata 最新版本。
+///
+/// 主路径是问 strata 自己的签名 feed（`strata update --check --output json`）：
+/// 免 API key、不受匿名调用限流影响，而且报的正是「这台机器该装什么」。
+/// 只有 strata 不在时才退回 GitHub API（可传 token 提高限额）。
+pub fn check_strata_latest(token: Option<&str>, hint: Option<&str>) -> Option<StrataLatest> {
+    check_strata_latest_feed(hint).or_else(|| check_strata_latest_github(token))
+}
+
+/// 走 strata 自带的签名 feed。返回 None 表示 strata 不可用或输出不是预期 JSON。
+fn check_strata_latest_feed(hint: Option<&str>) -> Option<StrataLatest> {
+    let info = StrataInfo::probe_with_hint(hint);
+    if info.bin.is_empty() {
+        return None;
+    }
+    let out = run_strata_cmd(&info.bin, &["update", "--check", "--output", "json"]);
+    if !out.contains("\"schema_version\"") || !out.contains("\"offered\"") {
+        return None;
+    }
+
+    let engine_installed = json_path_str(&out, &["\"engine\"", "\"installed\"", "\"version\""])
+        .unwrap_or_default();
+    let engine_offered =
+        json_path_str(&out, &["\"engine\"", "\"offered\"", "\"version\""]).unwrap_or_default();
+    let control_installed =
+        json_path_str(&out, &["\"control\"", "\"installed\""]).unwrap_or_default();
+    let control_offered = json_path_str(&out, &["\"control\"", "\"offered\""]).unwrap_or_default();
+    let app_offered = json_path_str(&out, &["\"app\"", "\"offered\""]).unwrap_or_default();
+    let feed_sequence = json_path_num(&out, "\"sequence\"").unwrap_or(0);
+
+    if engine_offered.is_empty() && app_offered.is_empty() {
+        return None;
+    }
+
+    Some(StrataLatest {
+        engine_installed,
+        engine_offered,
+        control_installed,
+        control_offered,
+        app_offered,
+        feed_sequence,
+        via: "strata feed".to_string(),
+    })
+}
+
+/// 通用 GitHub JSON GET 请求（自动带上可选 Token 与下载代理）。
+fn fetch_github_json(url: &str, token: Option<&str>) -> Option<String> {
+    let tok = token
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+        .collect::<String>();
+    let proxy = crate::engine::current_proxy();
+
+    #[cfg(target_os = "windows")]
+    let body = {
+        let ps = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $h = @{{'User-Agent'='ai-launcher'}}; \
+             if ($env:AI_LAUNCHER_GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:AI_LAUNCHER_GH_TOKEN }}; \
+             $ht = @{{ Uri='{}'; Headers=$h; TimeoutSec=12 }}; \
+             if ($env:AI_LAUNCHER_PROXY) {{ $ht['Proxy'] = $env:AI_LAUNCHER_PROXY }}; \
+             try {{ (Invoke-RestMethod @ht) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
+            url
+        );
+        let mut cmd = crate::proc::hidden(crate::proc::sys_tool("powershell"));
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
+        if tok.is_empty() {
+            cmd.env_remove("AI_LAUNCHER_GH_TOKEN");
+        } else {
+            cmd.env("AI_LAUNCHER_GH_TOKEN", &tok);
+        }
+        if proxy.is_empty() {
+            cmd.env_remove("AI_LAUNCHER_PROXY");
+        } else {
+            cmd.env("AI_LAUNCHER_PROXY", &proxy);
+        }
+        let (ok, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(15), false);
+        if !ok {
+            return None;
+        }
+        out
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let body = {
+        let mut c = crate::proc::hidden("curl");
+        c.args(["-sL", "--max-time", "12", "-H", "User-Agent: ai-launcher"]);
+        if !proxy.is_empty() {
+            c.args(["-x", &proxy]);
+        }
+        if !tok.is_empty() {
+            // 经 stdin (--config -) 传递 Authorization，避免 token 暴露在 /proc/<pid>/cmdline
+            c.args(["--config", "-"]);
+            c.arg(url);
+            let cfg_line = format!("header = \"Authorization: Bearer {}\"\n", tok);
+            let (ok, out) = run_cmd_timeout_stdin(
+                c,
+                std::time::Duration::from_secs(15),
+                false,
+                Some(cfg_line.as_bytes()),
+            );
+            if !ok {
+                return None;
+            }
+            out
+        } else {
+            c.arg(url);
+            let (ok, out) = run_cmd_timeout(c, std::time::Duration::from_secs(15), false);
+            if !ok {
+                return None;
+            }
+            out
+        }
+    };
+
+    Some(body)
+}
+
+/// 备用：GitHub releases/latest API。匿名调用有 60 次/小时的限流，
+/// 撞上了就什么都拿不到——这正是之前「检测最新版一直没动静」的原因。
+fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
+    let body = fetch_github_json(
+        "https://api.github.com/repos/Niko1221/Strata/releases/latest",
+        token,
+    )?;
+    let tag = extract_json_string(&body, "tag_name")?;
+    let version = tag.trim_start_matches('v').to_string();
+    Some(StrataLatest {
+        app_offered: version,
+        via: "github api".to_string(),
+        ..Default::default()
+    })
+}
+
+/// 本程序（ai-launcher）最新版本信息。
+#[derive(Clone, Debug)]
+pub struct AppUpdateInfo {
+    pub latest: String,
+    pub url: String,
+    /// 对应平台的下载资产（Windows: ai-launcher.exe；Linux: ai-launcher），无匹配或未发布平台为 None。
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_size: Option<u64>,
+    pub asset_digest: Option<String>,
+}
+
+/// 语义版本号比较：`latest` 严格大于 `current` 时返回 `true`。
+pub fn is_newer_version(latest: &str, current: &str) -> bool {
+    let a = version_sort_key(latest);
+    let b = version_sort_key(current);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let va = *a.get(i).unwrap_or(&0);
+        let vb = *b.get(i).unwrap_or(&0);
+        if va != vb {
+            return va > vb;
+        }
+    }
+    false
+}
+
+const APP_REPO: &str = "jianonline/ai-launcher";
+
+/// 当前平台的发布资产名（仅 CI 实际发布自更新二进制的平台返回 Some，其余平台返回 None 走浏览器兜底）。
+pub fn platform_asset_name() -> Option<&'static str> {
+    if cfg!(target_os = "windows") {
+        Some("ai-launcher.exe")
+    } else if cfg!(target_os = "linux") {
+        Some("ai-launcher")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("ai-launcher-macos-arm64.zip")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("ai-launcher-macos-x64.zip")
+    } else {
+        None
+    }
+}
+
+/// 从 release JSON 里挑选当前平台的资产（不匹配时回落 None，让上层用浏览器兜底）。
+pub(super) fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, Option<String>, Option<u64>, Option<String>) {
+    let Some(want) = platform_asset_name() else {
+        return (None, None, None, None);
+    };
+    let assets = match body.get("assets").and_then(|a| a.as_array()) {
+        Some(a) => a,
+        None => return (None, None, None, None),
+    };
+    for asset in assets {
+        let name = asset.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        if name != want {
+            continue;
+        }
+        let url = asset
+            .get("browser_download_url")
+            .and_then(|u| u.as_str())
+            .map(str::to_string);
+        let size = asset.get("size").and_then(|s| s.as_u64());
+        let digest = asset
+            .get("digest")
+            .and_then(|d| d.as_str())
+            .map(str::to_string);
+        if url.is_some() {
+            return (Some(name.to_string()), url, size, digest);
+        }
+    }
+    (None, None, None, None)
+}
+
+/// 检测 ai-launcher 本身在 GitHub Releases 上的最新版本（后台线程调用）。
+pub fn check_app_latest(token: Option<&str>) -> Option<AppUpdateInfo> {
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", APP_REPO);
+    let body = fetch_github_json(&api_url, token)?;
+    let root = parse_json_value(&body)?;
+    let tag = root.get("tag_name").and_then(|t| t.as_str())?;
+    let latest = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    if latest.is_empty() {
+        return None;
+    }
+    let fallback_url = format!("https://github.com/{}/releases/latest", APP_REPO);
+    let url = root
+        .get("html_url")
+        .and_then(|u| u.as_str())
+        .filter(|s| s.starts_with("https://github.com/"))
+        .map(str::to_string)
+        .unwrap_or(fallback_url);
+    let (asset_name, asset_url, asset_size, asset_digest) = pick_platform_asset(&root);
+    Some(AppUpdateInfo {
+        latest,
+        url,
+        asset_name,
+        asset_url,
+        asset_size,
+        asset_digest,
+    })
+}
+
+/// 从可能带杂项前后缀的文本中解析 JSON 对象（优先整段解析，失败时截取最外层 `{...}`）。
+pub(super) fn parse_json_value(json: &str) -> Option<serde_json::Value> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+        return Some(v);
+    }
+    let a = json.find('{')?;
+    let b = json.rfind('}')?;
+    if a < b {
+        serde_json::from_str::<serde_json::Value>(&json[a..=b]).ok()
+    } else {
+        None
+    }
+}
+
+pub(super) fn find_json_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(hit) = map.get(key) {
+                return Some(hit);
+            }
+            for child in map.values() {
+                if let Some(hit) = find_json_key(child, key) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(arr) => {
+            for child in arr {
+                if let Some(hit) = find_json_key(child, key) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// 按 anchors 路径在 JSON 中逐层取值（兼容带引号的旧调用形式，如 `"\"engine\""`），返回字符串值。
+pub(super) fn json_path_str(json: &str, anchors: &[&str]) -> Option<String> {
+    let root = parse_json_value(json)?;
+    let mut cur = &root;
+    for needle in anchors {
+        let key = needle.trim().trim_matches('"');
+        cur = cur.get(key)?;
+    }
+    cur.as_str().map(str::to_string)
+}
+
+/// 在 JSON 中递归查找指定 key（兼容带引号形式）并返回 u64（feed 序号用）。
+pub(super) fn json_path_num(json: &str, needle: &str) -> Option<u64> {
+    let root = parse_json_value(json)?;
+    let key = needle.trim().trim_matches('"');
+    find_json_key(&root, key)?.as_u64()
+}
+
+/// 从 JSON 文本里提取某个字符串字段的值（使用 serde_json，正确处理转义引号等字符）。
+pub(super) fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let root = parse_json_value(json)?;
+    find_json_key(&root, key)?.as_str().map(str::to_string)
+}
+
+
+/// 解析 macOS `ifconfig` 输出中的非回环、非 169.254 IPv4 地址。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn parse_ifconfig_ipv4(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim_start();
+        let Some(rest) = t.strip_prefix("inet ") else {
+            continue;
+        };
+        let Some(tok) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if let Ok(ip) = tok.parse::<std::net::Ipv4Addr>() {
+            let oct = ip.octets();
+            if oct[0] == 127 || (oct[0] == 169 && oct[1] == 254) {
+                continue;
+            }
+            let ip_s = ip.to_string();
+            if !out.contains(&ip_s) {
+                out.push(ip_s);
+            }
+        }
+    }
+    out
+}
+
+/// 本机局域网 IPv4 地址（去掉回环和 169.254 自动地址）。
+pub fn lan_ips() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let raw = run_stdout("ifconfig", &[]);
+        parse_ifconfig_ipv4(&raw)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(target_os = "windows")]
+        let raw = run_stdout(
+            &crate::proc::sys_tool("powershell"),
+            &[
+                "-NoProfile",
+                "-Command",
+                "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | ForEach-Object { $_.IPAddress }",
+            ],
+        );
+        #[cfg(not(target_os = "windows"))]
+        let raw = run_stdout("hostname", &["-I"]);
+        let mut out: Vec<String> = Vec::new();
+        for s in raw.split_whitespace() {
+            if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+                let oct = ip.octets();
+                if oct[0] == 127 || (oct[0] == 169 && oct[1] == 254) {
+                    continue;
+                }
+                let ip_s = ip.to_string();
+                if !out.contains(&ip_s) {
+                    out.push(ip_s);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 让 Windows 防火墙放行一段端口（局域网共享用）。返回 `(是否成功, 提示文案)`。
+pub fn open_firewall(port_range: &str) -> (bool, String) {
+    #[cfg(target_os = "windows")]
+    {
+        // 先删同名旧规则，避免反复点击堆积多条重复的 ai-launcher-lan 规则
+        let netsh = crate::proc::sys_tool("netsh");
+        let mut del = crate::proc::hidden(&netsh);
+        del.args([
+            "advfirewall", "firewall", "delete", "rule", "name=ai-launcher-lan",
+        ]);
+        let _ = run_cmd_timeout(del, std::time::Duration::from_secs(10), true);
+
+        let port = format!("localport={}", port_range);
+        let mut cmd = crate::proc::hidden(&netsh);
+        cmd.args([
+            "advfirewall", "firewall", "add", "rule",
+            "name=ai-launcher-lan", "dir=in", "action=allow",
+            "protocol=TCP", &port, "profile=private,domain",
+        ]);
+        // 直接以退出码判定成败，避免中文 Windows GBK 编码「确定」按 UTF-8 解码成乱码导致恒报失败
+        let (ok, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(15), true);
+        if ok {
+            (true, crate::tf!("已放行 TCP {}（规则名 ai-launcher-lan）", port_range))
+        } else {
+            (false, crate::tf!("放行防火墙失败（可能需要在管理员权限下运行）：{}", out.trim()))
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = port_range;
+        (true, crate::i18n::t("macOS 请在「系统设置 → 网络 → 防火墙」中放行应用").to_string())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = port_range;
+        (true, crate::i18n::t("非 Windows 平台无需此操作，请自行检查 ufw/firewalld 规则").to_string())
+    }
+}
+

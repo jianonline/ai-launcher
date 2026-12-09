@@ -109,18 +109,20 @@ impl App {
             .filter(|pr| pr.engine == "strata")
             .map(|pr| (pr.name.clone(), pr.params.clone()))
             .collect();
-        let linked_strata_model: Option<String> = if model.trim().is_empty() {
-            None
-        } else {
-            self.model_store
-                .models
-                .iter()
-                .find(|m| {
-                    crate::ui::library::same_model_path(&m.path, &model)
-                        || m.name.eq_ignore_ascii_case(model.trim())
-                })
-                .map(|m| m.name.clone())
-        };
+        let linked_strata_model: Option<String> = self
+            .find_linked_model_for_script(ui.ctx(), s)
+            .map(|m| m.name.clone())
+            .or_else(|| {
+                if model.trim().is_empty() {
+                    None
+                } else {
+                    self.model_store
+                        .models
+                        .iter()
+                        .find(|m| m.name.eq_ignore_ascii_case(model.trim()))
+                        .map(|m| m.name.clone())
+                }
+            });
         let mut strata_pending_msg: Option<(String, bool)> = None;
         let mut save_strata_preset: Option<(String, script::StrataTuneParams)> = None;
         let mut sync_strata_to_model: Option<(String, script::StrataTuneParams)> = None;
@@ -246,7 +248,7 @@ impl App {
                     .selected_text(ctx_label)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut p.context, String::new(), i18n::t("引擎默认"));
-                        for v in ["8k", "16k", "32k", "64k", "128k", "256k", "512k"] {
+                        for v in ["8k", "16k", "32k", "64k", "96k", "128k", "192k", "256k", "512k"] {
                             ui.selectable_value(&mut p.context, v.to_string(), v);
                         }
                     });

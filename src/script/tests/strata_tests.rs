@@ -1,0 +1,1543 @@
+//! Strata 配置解析、Qwen4 加载项、多引擎系列识别与 API Key 隔离单元测试。
+
+#[allow(unused_imports)]
+use super::super::*;
+#[allow(unused_imports)]
+use super::super::{launch, metrics, process, tune};
+use super::test_tmp_dir;
+
+
+// ============ 导入的 Strata 脚本（server.py + --config 运行配置）============
+
+/// Strata 生成的 run-*.bat 把每个参数单独加引号：`"--port" "8080"`。
+/// 以前只认裸 token，解析不出端口 → 详情页显示默认 8192，状态永远不变绿。
+#[test]
+fn test_parse_port_quoted_strata_bat() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "title Strata x\r\n",
+        "\"C:\\py\\python.exe\" \"C:\\app\\serve\\server.py\" \"--engine\" \"strata\" ",
+        "\"--config\" \"x.json\" \"--port\" \"8080\" \"--open\"\r\n",
+    );
+    assert_eq!(parse_port(bat).as_deref(), Some("8080"));
+    assert_eq!(parse_port("foo --port=8292"), Some("8292".to_string()));
+    assert_eq!(parse_port("foo --port 8192"), Some("8192".to_string()));
+    // @port 元数据优先于命令行
+    assert_eq!(parse_port("rem @port 9999\nfoo.exe --port 8080"), Some("9999".to_string()));
+}
+
+#[test]
+fn test_update_port_quoted_strata_bat() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--port\" \"8080\" \"--open\"\r\n",
+    );
+    let out = update_port(bat, "9000");
+    assert!(out.contains("\"--port\" \"9000\""), "端口没改到：{out}");
+    assert!(out.contains("\"--open\""), "其余参数不能丢：{out}");
+    assert!(out.contains("\r\n"), "CRLF 不能被打断");
+    // 原写法 `--port 8080` 也照旧支持
+    assert!(update_port("foo --port 8080", "9000").contains("--port 9000"));
+}
+
+#[test]
+fn test_rewrite_port_text_quoted_strata_bat() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "\"py.exe\" \"serve\\server.py\" \"--port\" \"8080\" \"--open\"\r\n",
+    );
+    let out = launch::rewrite_port_text(bat, "8080", "8091");
+    assert!(out.contains("\"--port\" \"8091\""), "端口没改到：{out}");
+    assert!(!out.contains("8080"), "旧端口不能残留：{out}");
+}
+
+#[test]
+fn test_inject_extra_args_server_py() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "\"py.exe\" \"C:\\x\\serve\\server.py\" \"--engine\" \"strata\" \"--port\" \"8080\" \"--open\"\r\n",
+        "if errorlevel 1 pause\r\n",
+    );
+    let out = super::comfy::inject_extra_args(bat, "--api-key abc");
+    assert!(
+        out.contains("\"--open\" --api-key abc"),
+        "额外参数应追加在启动行末尾：{out}"
+    );
+    // 注释行不能动
+    assert!(out.contains("@echo off"));
+}
+
+#[test]
+fn test_strata_run_config_params_roundtrip() {
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!(
+        "ai-launcher-strata-cfg-{}-{}",
+        std::process::id(),
+        tag
+    ));
+    let _ = std::fs::remove_dir_all(&td);
+    if std::fs::create_dir_all(&td).is_err() {
+        return;
+    }
+    let cfg = td.join("run-x.json");
+    let cfg_json = r#"{
+  "args": ["--native", "m.gguf", "--max-context", "32768", "--draft", "off"],
+  "args_written": ["--native", "m.gguf", "--max-context", "32768", "--draft", "off"],
+  "port": 8080,
+  "parallel": 1
+}"#;
+    std::fs::write(&cfg, cfg_json).unwrap();
+    let bat = td.join("run-x.bat");
+    let bat_text = format!(
+        "@echo off\r\n\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--config\" \"{}\" \"--port\" \"8080\"\r\n",
+        cfg.display()
+    );
+    std::fs::write(&bat, &bat_text).unwrap();
+
+    // --config 路径解析（绝对路径原样返回）
+    let content = std::fs::read_to_string(&bat).unwrap();
+    assert_eq!(
+        strata_run_config_path(&content, &td),
+        Some(cfg.clone()),
+        "应从导入脚本里找到运行配置"
+    );
+
+    // 读：UI 字段来自配置的实际引擎参数
+    let loaded = load_strata_params_from_config(&cfg).expect("应能读运行配置");
+    assert_eq!(loaded.context, "32k");
+    assert_eq!(loaded.draft, "off");
+
+    // 写：上下文 / 并行写进 user_args，KV 没有对应 flag → 明确报告不支持
+    let mut set = loaded.clone();
+    set.context = "128k".to_string();
+    set.parallel = "8".to_string();
+    set.kv = "int8".to_string();
+    let ignored = save_strata_params_to_config(&cfg, &set).expect("应能写运行配置");
+    assert!(
+        ignored.iter().any(|s| s.contains("KV")),
+        "配置里没有 --kv/--kv-dtype 时不能瞎猜：{ignored:?}"
+    );
+
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v["args"][2], "--max-context", "引擎原始参数不能被改坏");
+    assert_eq!(v["args"][3], "32768");
+    let user = v["user_args"].as_array().expect("user_args 必须是数组");
+    let flat: Vec<&str> = user.iter().filter_map(|x| x.as_str()).collect();
+    assert!(flat.contains(&"--max-context"), "user_args：{flat:?}");
+    assert!(flat.contains(&"131072"), "32k→128k 要换成 token 数：{flat:?}");
+    assert!(flat.contains(&"--parallel"), "user_args：{flat:?}");
+
+    // 再读：新值生效
+    let loaded2 = load_strata_params_from_config(&cfg).unwrap();
+    assert_eq!(loaded2.context, "128k");
+    assert_eq!(loaded2.parallel, "8");
+
+    // 清空上下文 → 撤掉覆盖，回落到配置里的引擎参数
+    let mut clear = loaded2.clone();
+    clear.context = String::new();
+    clear.draft = String::new();
+    let _ = save_strata_params_to_config(&cfg, &clear).unwrap();
+    let loaded3 = load_strata_params_from_config(&cfg).unwrap();
+    assert_eq!(loaded3.context, "32k", "清空应回落到 args 里的值");
+
+    // 端口同步
+    set_strata_config_port(&cfg, "9000").unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v2["port"], serde_json::Value::from(9000u64));
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_strata_run_config_path_with_spaces() {
+    // 安装路径带空格（C:\Program Files\Strata）时，引号内的空格不能被拆开
+    let content = concat!(
+        "@echo off\r\n",
+        "\"C:\\Program Files\\Strata\\python.exe\" \"C:\\Program Files\\Strata\\serve\\server.py\" ",
+        "\"--engine\" \"strata\" \"--config\" \"C:\\Program Files\\Strata\\install\\run x.json\" \"--port\" \"8080\"\r\n",
+    );
+    // Windows 上它是绝对路径，Linux 上会按脚本目录拼接；两边都必须保住引号里的空格
+    let p = strata_run_config_path(content, Path::new("/unused")).expect("应识别 --config");
+    let flat = p.to_string_lossy().replace('\\', "/");
+    assert!(
+        flat.ends_with("Program Files/Strata/install/run x.json"),
+        "带空格的路径不能被拆断：{flat}"
+    );
+    // 普通写法也认
+    let content2 = "\"--config=run.json\"\r\n";
+    assert_eq!(
+        strata_run_config_path(content2, Path::new("/tmp/x")),
+        Some(PathBuf::from("/tmp/x/run.json"))
+    );
+}
+
+#[test]
+fn test_detect_kind_engine_equals_form() {
+    assert_eq!(
+        detect_kind_from_content("python serve/server.py --engine=\"strata\" --config x.json"),
+        Some(ScriptKind::Strata)
+    );
+}
+
+#[test]
+fn test_strip_open_flag() {
+    let bat = concat!(
+        "@echo off\r\n",
+        "rem --open 注释里不要动\r\n",
+        "\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--port\" \"8080\" \"--open\"\r\n",
+    );
+    let out = launch::strip_open_flag(bat);
+    assert!(out.contains("rem --open 注释里不要动"), "注释不能动：{out}");
+    assert!(!out.contains("--port\" \"8080\" \"--open\""), "{out}");
+    assert!(out.contains("\"--port\" \"8080\""), "其它参数要保留：{out}");
+    assert!(out.contains("\r\n"), "CRLF 不能被打断");
+    // 不写引号的 --open 也要去掉
+    let out2 = launch::strip_open_flag("python server.py --port 8080 --open --x 1\n");
+    assert!(!out2.contains("--open"), "{out2}");
+    assert!(out2.contains("--x 1"));
+}
+
+#[test]
+fn test_strata_config_ctx_flag_follows_arch() {
+    // Qwen4 的 .strata 构建只认 --max-ctx，GGUF 构建认 --max-context：
+    // 配置里本来没有上下文 flag 时不能一律写 --max-context（引擎会拒绝并起不来）。
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!("ai-launcher-ctxflag-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&td);
+    if std::fs::create_dir_all(&td).is_err() {
+        return;
+    }
+    for (model, want) in [
+        ("m.strata", "--max-ctx"),
+        ("m.gguf", "--max-context"),
+    ] {
+        let cfg = td.join(format!("{model}.json"));
+        std::fs::write(
+            &cfg,
+            format!(
+                r#"{{"arch":"qwen4exp_q4_lite","model_name":"qwen4-35b-a3b","args":["--native","{model}"],"port":8080}}"#
+            ),
+        )
+        .unwrap();
+        let p = StrataTuneParams {
+            context: "64k".to_string(),
+            ..Default::default()
+        };
+        save_strata_params_to_config(&cfg, &p).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let user: Vec<&str> = v["user_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x.as_str())
+            .collect();
+        assert_eq!(user, vec![want, "65536"], "{model} 的上下文 flag 写错了");
+        assert_eq!(
+            load_strata_params_from_config(&cfg).unwrap().context,
+            "64k",
+            "{model} 读回上下文失败"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_strata_config_rejects_non_run_config() {
+    // --config 指向的 JSON 不一定是 Strata 运行配置：没有 args 数组就不许改
+    let tag = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let td = std::env::temp_dir().join(format!("ai-launcher-notcfg-{}-{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&td);
+    if std::fs::create_dir_all(&td).is_err() {
+        return;
+    }
+    let f = td.join("other.json");
+    std::fs::write(&f, r#"{"hello":"world"}"#).unwrap();
+    let p = StrataTuneParams {
+        context: "32k".to_string(),
+        ..Default::default()
+    };
+    assert!(save_strata_params_to_config(&f, &p).is_err(), "不该改非运行配置");
+    assert!(set_strata_config_port(&f, "9000").is_err());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), r#"{"hello":"world"}"#);
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_strata_modern_params_launch_and_config() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4".to_string(),
+        path: "/models/qwen4.gguf".to_string(),
+        ..Default::default()
+    };
+    m.params.gpu = "0,1".to_string();
+    m.params.idle_unload = "60".to_string();
+    m.params.kv_resident = "32768".to_string();
+    m.params.lazy_load = true;
+    m.params.api_key = "sk-custom-123".to_string();
+
+    let args = launch::build_strata_direct_args(&m, "8192", false);
+    let joined = args.join(" ");
+    assert!(joined.contains("--gpu 0,1"), "{joined}");
+    assert!(joined.contains("--api-key sk-custom-123"), "{joined}");
+    assert!(!joined.contains("--no-api-key"), "{joined}");
+    assert!(joined.contains("--set lazy-load=1"), "{joined}");
+    assert!(joined.contains("--set idle-unload=60"), "{joined}");
+    assert!(joined.contains("--set kv-resident=32768"), "{joined}");
+
+    // no_api_key 优先于 api_key
+    m.params.no_api_key = true;
+    let args2 = launch::build_strata_direct_args(&m, "8192", false);
+    let joined2 = args2.join(" ");
+    assert!(joined2.contains("--no-api-key"), "{joined2}");
+    assert!(!joined2.contains("--api-key sk-custom-123"), "{joined2}");
+
+    // 脚本回写往返
+    let script = "@echo off\r\n\"%STRATA%\" launch --model qwen4 --context 128k\r\n";
+    let sp = StrataTuneParams {
+        context: "128k".to_string(),
+        gpu: "0,1".to_string(),
+        idle_unload: "45".to_string(),
+        kv_resident: "32768".to_string(),
+        no_api_key: true,
+        lazy_load: true,
+        ..Default::default()
+    };
+    let written = apply_strata_tune(script, &sp);
+    let reparsed = StrataTuneParams::from_content(&written);
+    assert_eq!(reparsed, sp);
+}
+
+#[test]
+fn test_strata_json_config_vision_and_gpu_roundtrip() {
+    let Some(td) = test_tmp_dir("strata_json_cfg") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let cfg = td.join("strata-iq3_xxs.json");
+    let raw = r#"{
+  "exe": "component:strata-engine",
+  "args": [
+    "--pack", "E:\\Moden\\packs\\iq3_xxs",
+    "--max-context", "131072",
+    "--kv", "int8",
+    "--kv-resident", "32768",
+    "--vision"
+  ],
+  "cwd": "C:\\Users\\HERMIT\\AppData\\Local\\Strata\\components\\control\\0.1.75.2",
+  "model_name": "qwen3.8-flash-next-iq3_xxs",
+  "port": 8080,
+  "gpu": 0,
+  "vision": {
+    "exe": "strata-vision.exe",
+    "mmproj": "E:\\Moden\\models\\mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+    "model": "E:\\Moden\\models\\model.gguf",
+    "gpu": false,
+    "max_tokens": 300,
+    "threads": 12
+  },
+  "ui_vision_enabled": true
+}"#;
+    std::fs::write(&cfg, raw).unwrap();
+    assert!(is_strata_json_config(&cfg), "应识别为 Strata 运行配置 JSON");
+
+    // 读取参数与视觉配置
+    let params = load_strata_params_from_config(&cfg).expect("应能读取 Strata 参数");
+    assert_eq!(params.context, "128k");
+    assert_eq!(params.kv, "int8");
+    assert_eq!(params.kv_resident, "32768");
+    assert_eq!(params.gpu, "0");
+
+    let vis = load_strata_vision_from_config(&cfg).expect("应能读取视觉配置");
+    assert!(vis.enabled);
+    assert!(!vis.gpu);
+    assert_eq!(vis.mmproj, r"E:\Moden\models\mmproj-Qwen3.8-Flash-Next-BF16.gguf");
+    assert_eq!(vis.max_tokens, "300");
+    assert_eq!(vis.threads, "12");
+
+    // 更换任意目录的 mmproj 并切到 GPU，确认不丢 exe 等原有字段且正确保存 max_tokens/threads
+    let updated = StrataVisionConfig {
+        enabled: true,
+        mmproj: r"D:\Vision\custom-mmproj.gguf".to_string(),
+        gpu: true,
+        max_tokens: "512".to_string(),
+        threads: "8".to_string(),
+    };
+    save_strata_vision_to_config(&cfg, &updated).unwrap();
+    let vis2 = load_strata_vision_from_config(&cfg).unwrap();
+    assert_eq!(vis2, updated);
+    let saved_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(saved_json["vision"]["exe"], "strata-vision.exe");
+    assert_eq!(saved_json["vision"]["max_tokens"], 512);
+    assert_eq!(saved_json["vision"]["threads"], 8);
+
+    // 高级资源与投机配置往返读写
+    let extra_in = StrataConfigExtra {
+        vram_reserve_mib: "2048".to_string(),
+        resource_profile: "performance".to_string(),
+        spec: "4".to_string(),
+        spec_min_p: "0.5".to_string(),
+        expert_cache: "auto".to_string(),
+        prefill: "auto".to_string(),
+        pack: r"E:\Moden\packs\iq3_xxs".to_string(),
+        ..Default::default()
+    };
+    save_strata_extra_to_config(&cfg, &extra_in).unwrap();
+    let extra_out = load_strata_extra_from_config(&cfg).unwrap();
+    assert_eq!(extra_out, extra_in);
+
+    // 清空显存预留与资源档位后写回，应真正从 JSON 中移除对应字段
+    let mut extra_cleared = extra_in.clone();
+    extra_cleared.vram_reserve_mib.clear();
+    extra_cleared.resource_profile.clear();
+    save_strata_extra_to_config(&cfg, &extra_cleared).unwrap();
+    let extra_after_clear = load_strata_extra_from_config(&cfg).unwrap();
+    assert!(extra_after_clear.vram_reserve_mib.is_empty());
+    assert!(extra_after_clear.resource_profile.is_empty());
+
+    // 关闭视觉应移除 --vision 标志
+    let disabled = StrataVisionConfig {
+        enabled: false,
+        mmproj: updated.mmproj.clone(),
+        gpu: false,
+        max_tokens: updated.max_tokens.clone(),
+        threads: updated.threads.clone(),
+    };
+    save_strata_vision_to_config(&cfg, &disabled).unwrap();
+    let vis3 = load_strata_vision_from_config(&cfg).unwrap();
+    assert!(!vis3.enabled);
+    let saved_json2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    let has_v = saved_json2["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x.as_str() == Some("--vision"));
+    assert!(!has_v, "关闭视觉后应移除 args 中的 --vision");
+
+    // 替换脚本中 --config 指向的 JSON 路径（含 Strata run-*.bat 的逐参数引号写法）
+    let bat = "python serve\\server.py --engine strata --config \"C:\\old\\a.json\" --port 8080\r\n";
+    let bat2 = update_strata_run_config_path(bat, r"D:\New Dir\strata-new.json");
+    assert!(bat2.contains(r#"--config "D:\New Dir\strata-new.json""#));
+    assert!(bat2.contains("--port 8080"));
+    let qbat = "\"py.exe\" \"serve\\server.py\" \"--engine\" \"strata\" \"--config\" \"C:\\old\\a.json\" \"--port\" \"8080\"\r\n";
+    let qbat2 = update_strata_run_config_path(qbat, r"D:\New Dir\strata-new.json");
+    assert!(qbat2.contains(r#""--config" "D:\New Dir\strata-new.json""#), "{qbat2}");
+    assert!(qbat2.contains(r#""--port" "8080""#), "{qbat2}");
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_qwen4_strata_config_vision_drafting_and_extra_roundtrip() {
+    let Some(td) = test_tmp_dir("qwen4_strata_cfg") else {
+        eprintln!("skip: 临时目录不可用");
+        return;
+    };
+    let cfg = td.join("strata-qwen4-35b-a3b-balanced.json");
+    let raw = r#"{
+  "exe": "component:strata-q4-lite/strata-q4-lite",
+  "args": [
+    "--model", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Balanced.strata",
+    "--ple-gguf", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-PLE-Q8_0.gguf",
+    "--max-ctx", "65536",
+    "--kv", "int8",
+    "--vision", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Vision.strata"
+  ],
+  "cwd": "C:\\Users\\HERMIT\\AppData\\Local\\Strata\\components\\control\\0.1.75.2",
+  "tokenizer": "E:\\Moden\\packs\\qwen4-35b-a3b-balanced\\tokenizer",
+  "model_name": "qwen4-35b-a3b-balanced",
+  "arch": "qwen4exp_q4_lite",
+  "port": 8080,
+  "drafting": "off",
+  "effort": "high",
+  "thinking": "on",
+  "ui_thinking_written": "on",
+  "qwen4_mtp": "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-MTP.strata",
+  "qwen4_mtp_mode": "auto",
+  "gpu": 0,
+  "ui_resource_profile": "performance",
+  "ui_vision_enabled": true,
+  "ui_vision_device": "yes",
+  "args_written": [
+    "--model", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Balanced.strata",
+    "--ple-gguf", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-PLE-Q8_0.gguf",
+    "--max-ctx", "65536",
+    "--kv", "int8",
+    "--vision", "E:\\Moden\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Vision.strata"
+  ]
+}"#;
+    std::fs::write(&cfg, raw).unwrap();
+
+    // 1. 读取启动参数（含顶层 drafting）
+    let mut params = load_strata_params_from_config(&cfg).expect("应能读取 Qwen4 配置");
+    assert_eq!(params.context, "64k");
+    assert_eq!(params.kv, "int8");
+    assert_eq!(params.drafting, "off");
+    assert_eq!(params.gpu, "0");
+
+    // 修改 drafting 为 auto，确认不报 ignored 且写回顶层
+    params.drafting = "auto".to_string();
+    let ignored = save_strata_params_to_config(&cfg, &params).unwrap();
+    assert!(!ignored.iter().any(|x| x.contains("drafting")), "{ignored:?}");
+    let v1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v1["drafting"], "auto");
+
+    // 2. 读取与保存 Qwen4 视觉（--vision <path> + ui_vision_device）
+    let vis = load_strata_vision_from_config(&cfg).expect("应能读取 Qwen4 视觉");
+    assert!(vis.enabled);
+    assert!(vis.gpu);
+    assert_eq!(vis.mmproj, r"E:\Moden\models\qwen4-35b-a3b\Qwen4-35B-A3B-Vision.strata");
+
+    // 关闭视觉：必须同时移除 args 与 args_written 中的 --vision 与路径，不能留下孤立路径
+    let vis_off = StrataVisionConfig {
+        enabled: false,
+        mmproj: vis.mmproj.clone(),
+        gpu: false,
+        ..Default::default()
+    };
+    save_strata_vision_to_config(&cfg, &vis_off).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v2["ui_vision_enabled"], false);
+    assert_eq!(v2["ui_vision_device"], "no");
+    assert!(v2.get("vision").is_none(), "Qwen4 不应凭空新建 vision 对象");
+    let args2: Vec<&str> = v2["args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(!args2.contains(&"--vision"), "{args2:?}");
+    assert!(
+        !args2.iter().any(|a| a.contains("Vision.strata")),
+        "关闭视觉后不得残留孤立 Vision.strata 路径: {args2:?}"
+    );
+
+    // 重新开启并切 CPU
+    let vis_cpu = StrataVisionConfig {
+        enabled: true,
+        mmproj: r"D:\New\Vision.strata".to_string(),
+        gpu: false,
+        ..Default::default()
+    };
+    save_strata_vision_to_config(&cfg, &vis_cpu).unwrap();
+    let vis_re = load_strata_vision_from_config(&cfg).unwrap();
+    assert!(vis_re.enabled);
+    assert!(!vis_re.gpu);
+    assert_eq!(vis_re.mmproj, r"D:\New\Vision.strata");
+
+    // 3. Qwen4 专属高级字段读写往返
+    let mut extra = load_strata_extra_from_config(&cfg).expect("应能读取 Qwen4 高级配置");
+    assert_eq!(extra.ple_gguf, r"E:\Moden\models\qwen4-35b-a3b\Qwen4-35B-A3B-PLE-Q8_0.gguf");
+    assert_eq!(extra.qwen4_mtp, r"E:\Moden\models\qwen4-35b-a3b\Qwen4-35B-A3B-MTP.strata");
+    assert_eq!(extra.qwen4_mtp_mode, "auto");
+    assert_eq!(extra.thinking, "on");
+    assert_eq!(extra.effort, "high");
+    assert_eq!(extra.tokenizer, r"E:\Moden\packs\qwen4-35b-a3b-balanced\tokenizer");
+
+    extra.thinking = "off".to_string();
+    extra.effort = "medium".to_string();
+    extra.qwen4_mtp_mode = "on".to_string();
+    save_strata_extra_to_config(&cfg, &extra).unwrap();
+    let v3: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v3["thinking"], "off");
+    assert_eq!(v3["ui_thinking_written"], "off");
+    assert_eq!(v3["effort"], "medium");
+    assert_eq!(v3["qwen4_mtp_mode"], "on");
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_strata_0229_gsq_rco_config_and_mtp_rt_dir() {
+    assert!(is_auxiliary_model_file(Path::new("trunk40-GSQ-RCO-IQ3_XXS.gguf")));
+    assert!(!is_auxiliary_model_file(Path::new("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")));
+
+    let Some(td) = test_tmp_dir("strata_0229_gsq") else {
+        return;
+    };
+    let mtp_dir = td.join("mtp-rt-blk40");
+    std::fs::create_dir_all(&mtp_dir).unwrap();
+    std::fs::write(mtp_dir.join("experts.bin"), b"x").unwrap();
+    let trunk = td.join("trunk40-GSQ-RCO-IQ3_XXS.gguf");
+    std::fs::write(&trunk, b"x").unwrap();
+
+    let comps = find_model_companions(&trunk.display().to_string());
+    assert_eq!(comps.mtp.as_deref(), Some(mtp_dir.to_string_lossy().as_ref()));
+
+    let cfg = td.join("strata-qwen4-gsq.json");
+    let raw = serde_json::json!({
+        "exe": "component:strata-q4-lite",
+        "arch": "qwen4exp_q4_lite",
+        "model_name": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+        "args": [
+            "--pack",
+            "--native", trunk.display().to_string(),
+            "--kv", "int8",
+            "--vision",
+            "--vram-reserve-mib", "512"
+        ],
+        "user_args": ["--vram-reserve-mib", "512"],
+        "own_gguf_files": {
+            "shard1": trunk.display().to_string(),
+            "mmproj": "E:\\Moden\\models\\Qwen4\\mmproj-BF16.gguf"
+        },
+        "vision": {
+            "exe": "strata-vision.exe",
+            "mmproj": "E:\\Moden\\models\\Qwen4\\mmproj-BF16.gguf",
+            "gpu": false
+        },
+        "qwen4_mtp": mtp_dir.display().to_string(),
+        "qwen4_mtp_mode": "auto",
+        "qwen4_mtp_spec": 3
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let extra = load_strata_extra_from_config(&cfg).unwrap();
+    assert_eq!(extra.vram_reserve_mib, "512");
+    assert_eq!(extra.qwen4_mtp_spec, "3");
+    assert_eq!(extra.qwen4_mtp, mtp_dir.display().to_string());
+
+    let mut extra2 = extra.clone();
+    extra2.vram_reserve_mib = "1024".to_string();
+    extra2.qwen4_mtp_spec = "4".to_string();
+    save_strata_extra_to_config(&cfg, &extra2).unwrap();
+    let v1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v1["qwen4_mtp_spec"], 4);
+    assert!(v1["user_args"].as_array().unwrap().iter().any(|x| x.as_str() == Some("1024")));
+
+    let vis = StrataVisionConfig {
+        enabled: true,
+        mmproj: r"E:\Moden\models\Qwen4\mmproj-Qwen4-35B-A3B-BF16.gguf".to_string(),
+        gpu: false,
+        max_tokens: "300".to_string(),
+        threads: "12".to_string(),
+    };
+    save_strata_vision_to_config(&cfg, &vis).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v2["vision"]["mmproj"], r"E:\Moden\models\Qwen4\mmproj-Qwen4-35B-A3B-BF16.gguf");
+    assert_eq!(v2["own_gguf_files"]["mmproj"], r"E:\Moden\models\Qwen4\mmproj-Qwen4-35B-A3B-BF16.gguf");
+
+    let clist = load_strata_config_companions(&cfg);
+    assert!(clist.iter().any(|(l, _, ok)| l == "模型" && *ok));
+    assert!(clist.iter().any(|(l, _, ok)| l == "MTP" && *ok));
+
+    // 验证 repoint_strata_config_companion 能跨字段统一视觉路径并同步 own_gguf_files.mmproj
+    let unified = r"E:\Moden\shared\mmproj-Qwen4-Unified-BF16.gguf";
+    let changed = repoint_strata_config_companion(
+        &cfg,
+        &[r"E:\Moden\models\Qwen4\mmproj-Qwen4-35B-A3B-BF16.gguf".to_string()],
+        unified,
+        |a, b| a.eq_ignore_ascii_case(b),
+    )
+    .unwrap();
+    assert!(changed);
+    let v3: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v3["vision"]["mmproj"], unified);
+    assert_eq!(v3["own_gguf_files"]["mmproj"], unified);
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_v1337_llama_proc_kind_strata_entry_and_primary_model() {
+    // 1. match_model_in_procs：llama 模型遇到同端口运行的 Strata 进程时不得误判为 llamacpp 运行中
+    let llama_m = crate::model_store::LlamaModel {
+        name: "Qwen4-GSQ".to_string(),
+        path: r"E:\Moden\models\Qwen4\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf".to_string(),
+        engine: "llama".to_string(),
+        ..Default::default()
+    };
+    let strata_proc = "500|python.exe|python.exe serve/server.py --engine strata --config strata-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.gguf.json --port 8080\n";
+    assert!(
+        !process::match_model_in_procs(&llama_m, 500, strata_proc, false),
+        "非 llama-server 进程即使命令行包含同名 gguf 也不得把 llama 模型标为运行中"
+    );
+
+    // 2. strata_primary_model_file_from_config：优先选取 own_gguf_files.shard1 而非 --pack 目录
+    let Some(td) = test_tmp_dir("v1337_strata_primary") else {
+        return;
+    };
+    let pack_dir = td.join("packs").join("qwen4");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    let shard1 = td.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+    std::fs::write(&shard1, b"GGUF").unwrap();
+    let cfg = td.join("strata-gsq.json");
+    let raw = serde_json::json!({
+        "args": ["--pack", pack_dir.display().to_string(), "--kv", "int8"],
+        "own_gguf_files": {
+            "shard1": shard1.display().to_string()
+        }
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let primary = strata_primary_model_file_from_config(&cfg).expect("应提取到真实模型文件");
+    assert_eq!(primary, shard1.display().to_string());
+
+    // 3. resolve_strata_server_entry：支持从 control/serve/server.py 与 .venv 查找入口
+    let strata_root = td.join("Strata");
+    let ctrl_serve = strata_root.join("control").join("serve");
+    std::fs::create_dir_all(&ctrl_serve).unwrap();
+    let server_py = ctrl_serve.join("server.py");
+    std::fs::write(&server_py, b"# server").unwrap();
+    let venv_py = if cfg!(windows) {
+        strata_root.join(".venv").join("Scripts").join("python.exe")
+    } else {
+        strata_root.join(".venv").join("bin").join("python3")
+    };
+    std::fs::create_dir_all(venv_py.parent().unwrap()).unwrap();
+    std::fs::write(&venv_py, b"py").unwrap();
+
+    let (wd, py, srv) = tune::resolve_strata_server_entry(
+        &strata_root.display().to_string(),
+        "",
+    );
+    assert_eq!(wd, strata_root.join("control").display().to_string());
+    assert_eq!(srv, server_py.display().to_string());
+    assert_eq!(py, venv_py.display().to_string());
+
+    let _ = std::fs::remove_dir_all(td);
+}
+
+#[test]
+fn test_infer_strata_family_model_qwen4_gguf() {
+    let mk = |path: &str, name: &str, arch: &str| crate::model_store::LlamaModel {
+        name: name.to_string(),
+        path: path.to_string(),
+        arch: arch.to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        launch::infer_strata_family_model(&mk(
+            r"E:\Moden\models\Qwen4-35B-A3B-GSQ-RCO\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-GSQ-RCO",
+            "qwen4exp"
+        )),
+        Some(("qwen4-35b-a3b", "GSQ-RCO-IQ3_XXS"))
+    );
+    assert_eq!(
+        launch::infer_strata_family_model(&mk(
+            "/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "Qwen4 UD-Q4_K_XL",
+            "qwen4exp"
+        )),
+        Some(("qwen4-35b-a3b", "UD-Q4_K_XL"))
+    );
+    // .strata 容器与非 Qwen4 GGUF 不注入
+    assert_eq!(
+        launch::infer_strata_family_model(&mk(
+            "/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS.strata",
+            "Qwen4-35B-A3B-GSQ-RCO",
+            ""
+        )),
+        None
+    );
+    assert_eq!(
+        launch::infer_strata_family_model(&mk(
+            "/models/Qwen3-8B-Q4_K_M.gguf",
+            "Qwen3-8B",
+            "qwen3"
+        )),
+        None
+    );
+}
+
+#[test]
+fn test_find_installed_strata_config_and_server_args() {
+    let Some(td) = test_tmp_dir("installed_strata_cfg") else {
+        return;
+    };
+    let install_dir = td.join("install");
+    let model_dir = td.join("models").join("Qwen4-35B-A3B-GSQ-RCO");
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let shard1 = model_dir.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+    let other_quant = model_dir.join("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf");
+    std::fs::write(&shard1, b"GGUF").unwrap();
+    std::fs::write(&other_quant, b"GGUF").unwrap();
+
+    let cfg = install_dir.join("strata-qwen4-35b-a3b-gsq-rco-iq3_xxs.json");
+    let json = serde_json::json!({
+        "args": ["--pack", "E:/packs/iq3", "--batch", "1"],
+        "own_gguf_dir": model_dir.display().to_string(),
+        "own_gguf_files": {
+            "shard1": shard1.display().to_string()
+        }
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+    // 精确命中 shard1
+    let found = launch::find_installed_strata_config_in_dirs(
+        &shard1.display().to_string(),
+        std::slice::from_ref(&install_dir),
+    );
+    assert_eq!(found.as_deref(), Some(cfg.as_path()));
+
+    // 同目录不同量化文件名不得误匹配
+    let not_found = launch::find_installed_strata_config_in_dirs(
+        &other_quant.display().to_string(),
+        std::slice::from_ref(&install_dir),
+    );
+    assert!(not_found.is_none());
+
+    // 全局固定 Key 覆盖 --no-api-key 与模型单条 key，且不传 --parallel
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4".into(),
+        path: shard1.display().to_string(),
+        ..Default::default()
+    };
+    m.params.no_api_key = true;
+    m.params.api_key = "per-model-key".into();
+    m.params.parallel = "4".into();
+    let args_global = launch::build_strata_config_server_args(
+        "serve/server.py",
+        &cfg,
+        "8192",
+        "127.0.0.1",
+        &m,
+        "fixed-global-key",
+    );
+    assert!(args_global.windows(2).any(|w| w == ["--api-key", "fixed-global-key"]));
+    assert!(!args_global.iter().any(|a| a == "--no-api-key" || a == "--parallel"));
+
+    // 未设全局 Key 时尊重 --no-api-key
+    let args_no_key = launch::build_strata_config_server_args(
+        "serve/server.py",
+        &cfg,
+        "8192",
+        "127.0.0.1",
+        &m,
+        "",
+    );
+    assert!(args_no_key.iter().any(|a| a == "--no-api-key"));
+    assert!(!args_no_key.iter().any(|a| a == "--api-key"));
+
+    let _ = std::fs::remove_dir_all(td);
+}
+
+#[test]
+fn test_global_strata_api_key_direct_args_and_strip_flags() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4-35B-A3B-GSQ-RCO".into(),
+        path: r"E:\Moden\models\Qwen4-35B-A3B-GSQ-RCO\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".into(),
+        arch: "qwen4exp".into(),
+        ..Default::default()
+    };
+    m.params.no_api_key = true;
+    m.params.api_key = "model-key".into();
+    m.params.extra = "--no-api-key --api-key=extra-key --api-key extra2 --set foo=1".into();
+
+    let args = launch::build_strata_direct_args_with_key(&m, "8192", false, "global-key-123");
+    assert!(args.windows(2).any(|w| w == ["--family", "qwen4-35b-a3b"]));
+    assert!(args.windows(2).any(|w| w == ["--model", "GSQ-RCO-IQ3_XXS"]));
+    assert!(args.windows(2).any(|w| w == ["--api-key", "global-key-123"]));
+    assert!(!args.iter().any(|a| a == "--no-api-key" || a == "extra-key" || a == "extra2" || a == "model-key"));
+    assert!(args.windows(2).any(|w| w == ["--set", "foo=1"]));
+
+    // strip_api_key_flags 保留注释与 CRLF，清理各种形式的旧 key 参数
+    let bat = concat!(
+        "@echo off\r\n",
+        "rem @api_key keep-meta\r\n",
+        "python serve\\server.py \"--engine\" \"strata\" \"--api-key\" \"old\" --no-api-key --api-key=bar --port 8080\r\n",
+    );
+    let stripped = launch::strip_api_key_flags(bat);
+    assert!(stripped.contains("\r\n"));
+    assert!(stripped.contains("rem @api_key keep-meta\r\n"));
+    assert!(!stripped.contains("--no-api-key"));
+    assert!(!stripped.contains("old"));
+    assert!(!stripped.contains("--api-key=bar"));
+    assert!(stripped.ends_with("--port 8080\r\n"));
+}
+
+#[test]
+fn test_parse_strata_telemetry_json_direct_and_wrapped() {
+    // 1. 直接来自 GET /v1/telemetry 的顶层 JSON
+    let direct = r#"{
+        "schema_version": 1,
+        "source": "server-v1",
+        "model": { "context": 131072 },
+        "rates": { "prefill_tok_s": 1420.5, "answer_tok_s": 187.25 },
+        "work": {
+            "active": 1,
+            "slots_effective": 2,
+            "slots": [
+                { "slot": 0, "held_tokens": 1396 },
+                { "slot": 1, "held_tokens": 512 }
+            ]
+        }
+    }"#;
+    let s1 = parse_strata_telemetry_json(direct).expect("应能解析直出 /v1/telemetry");
+    assert_eq!(s1.prefill_tok_s, Some(1420.5));
+    assert_eq!(s1.answer_tok_s, Some(187.25));
+    assert_eq!(s1.context, Some(131072));
+    assert_eq!(s1.active, Some(1));
+    assert_eq!(s1.slots, Some(2));
+    assert_eq!(s1.held_tokens, Some(1908));
+
+    // 2. 兼容 {"snapshot": {...}} 包装格式
+    let wrapped = format!(r#"{{"ok": true, "snapshot": {}}}"#, direct);
+    let s2 = parse_strata_telemetry_json(&wrapped).expect("应兼容 snapshot 包装");
+    assert_eq!(s2.context, Some(131072));
+    assert_eq!(s2.held_tokens, Some(1908));
+
+    // 3. 非 telemetry JSON（如错误页 / 鉴权失败）应返回 None
+    assert!(parse_strata_telemetry_json(r#"{"error":{"message":"unauthorized"}}"#).is_none());
+    assert!(parse_strata_telemetry_json("not json").is_none());
+}
+
+#[test]
+fn test_strata_run_bat_lan_host_injection() {
+    let raw = "@echo off\r\n\"C:\\Strata\\python.exe\" \"C:\\Strata\\serve\\server.py\" \"--engine\" \"strata\" \"--config\" \"C:\\Strata\\strata.json\" \"--port\" \"8080\" \"--open\"\r\nif errorlevel 1 pause\r\n";
+    let no_open = launch::strip_open_flag(raw);
+    let port_sw = launch::rewrite_port_text(&no_open, "8080", "8190");
+    let out = inject_extra_args(&port_sw, "--host 0.0.0.0 --api-key sk-test");
+    assert!(out.contains("\"--port\" \"8190\""), "端口应改成 8190：{out}");
+    assert!(out.contains("--host 0.0.0.0"), "应追加 --host 0.0.0.0：{out}");
+    assert!(out.contains("--api-key sk-test"), "应追加 --api-key：{out}");
+    assert!(!out.contains("--open"), "应剥离 --open：{out}");
+    assert!(out.contains("if errorlevel 1 pause\r\n"), "不应误改后续批处理行：{out}");
+}
+
+#[test]
+fn test_identify_strata_series_all_engines() {
+    use tune::{identify_strata_config, identify_strata_series_from_fields};
+
+    let q4_gguf = identify_strata_series_from_fields(
+        "qwen4exp",
+        "",
+        "Qwen4-35B-A3B-GSQ-RCO",
+        r"E:\models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    )
+    .unwrap();
+    assert_eq!(q4_gguf.series, "Qwen4-35B-A3B");
+    assert_eq!(q4_gguf.component, "strata-q4-lite");
+    assert_eq!(q4_gguf.shape, "q4_lite");
+    assert_eq!(q4_gguf.cli_family, Some("qwen4-35b-a3b"));
+    assert_eq!(q4_gguf.cli_build, Some("GSQ-RCO-IQ3_XXS"));
+
+    let ink = identify_strata_series_from_fields(
+        "inkling2_loop",
+        "component:strata-inkling",
+        "Inkling-2-Mini",
+        r"D:\models\Inkling-2-Mini-SQv2-20.strata",
+    )
+    .unwrap();
+    assert_eq!(ink.series, "Inkling-2-Mini");
+    assert_eq!(ink.component, "strata-inkling");
+    assert_eq!(ink.shape, "inkling2");
+    assert_eq!(ink.cli_build, Some("SQ-20"));
+
+    let hy4 = identify_strata_series_from_fields(
+        "hy4flash",
+        "component:strata-hy4",
+        "Hy4-Flash-SQ-64",
+        r"D:\models\Hy4-Flash-SQ-64.strata",
+    )
+    .unwrap();
+    assert_eq!(hy4.series, "Hy4-Flash");
+    assert_eq!(hy4.component, "strata-hy4");
+    assert_eq!(hy4.cli_build, Some("SQ-64"));
+
+    let ling = identify_strata_series_from_fields(
+        "ling32",
+        "component:strata-ling32",
+        "Ling-3.2-Air",
+        r"D:\models\Ling-3.2-Air-SQ-96.strata",
+    )
+    .unwrap();
+    assert_eq!(ling.series, "Ling-3.2-Air");
+    assert_eq!(ling.component, "strata-ling32");
+    assert_eq!(ling.cli_build, Some("SQ-96"));
+
+    let ds = identify_strata_series_from_fields("dsv41", "component:strata-dsv41", "DeepSeek-V4.1", "").unwrap();
+    assert_eq!(ds.series, "DeepSeek-V4.1");
+    assert_eq!(ds.component, "strata-dsv41");
+
+    let q36 = identify_strata_series_from_fields("qwen35moe", "", "Qwen3.6-35B-A3B", "").unwrap();
+    assert_eq!(q36.series, "Qwen3.6-35B-A3B");
+    assert_eq!(q36.component, "strata-engine");
+
+    let sw = identify_strata_series_from_fields("qwen4exp", "", "Swift-1.5-Qwen3.8-Flash-Next", "").unwrap();
+    assert_eq!(sw.series, "Swift 1.5");
+    assert_eq!(sw.component, "strata-engine");
+
+    // 验证通过 strata-*.json 运行配置识别
+    let td = std::env::temp_dir().join(format!("ai_launcher_series_cfg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+    let cfg = td.join("strata-qwen4-35b-a3b-compact.json");
+    std::fs::write(
+        &cfg,
+        r#"{"arch":"qwen4exp_q4_lite","exe":"component:strata-q4-lite","family":"qwen4-35b-a3b","model":"Compact"}"#,
+    )
+    .unwrap();
+    let from_cfg = identify_strata_config(&cfg).expect("应能从 JSON 识别 q4_lite 系列");
+    assert_eq!(from_cfg.series, "Qwen4-35B-A3B");
+    assert_eq!(from_cfg.component, "strata-q4-lite");
+    assert_eq!(from_cfg.cli_build, Some("Compact"));
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_lan_copy_filename_isolates_categories() {
+    let td = std::env::temp_dir().join(format!("ai_launcher_lan_iso_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&td);
+    let llama_dir = td.join("scripts").join("llama");
+    let strata_dir = td.join("scripts").join("strata");
+    let lan_dir = td.join("scripts").join(".lan");
+    std::fs::create_dir_all(&llama_dir).unwrap();
+    std::fs::create_dir_all(&strata_dir).unwrap();
+    std::fs::create_dir_all(&lan_dir).unwrap();
+
+    let p_llama = llama_dir.join("01-same.bat");
+    let p_strata = strata_dir.join("01-same.bat");
+    std::fs::write(&p_llama, "@echo off\r\nset \"PORT=8092\"\r\n\"%LLAMA_DIR%\\llama-server.exe\" --port %PORT%\r\n").unwrap();
+    std::fs::write(&p_strata, "@echo off\r\npython serve\\server.py --engine strata --port 8080\r\n").unwrap();
+
+    let s_llama = ModelScript {
+        num: "01".into(),
+        name: "same".into(),
+        kind: ScriptKind::Llama,
+        port: "8092".into(),
+        path: p_llama.clone(),
+        running: false,
+        loading: false,
+        model_files: Vec::new(),
+        primary_model_path: None,
+        strata_config: None,
+        strata_model: None,
+        strata_series: None,
+    };
+    let s_strata = ModelScript {
+        num: "01".into(),
+        name: "same".into(),
+        kind: ScriptKind::Strata,
+        port: "8080".into(),
+        path: p_strata.clone(),
+        running: false,
+        loading: false,
+        model_files: Vec::new(),
+        primary_model_path: None,
+        strata_config: None,
+        strata_model: None,
+        strata_series: None,
+    };
+
+    assert_eq!(launch::lan_copy_filename(&s_llama), "llama__01-same.bat");
+    assert_eq!(launch::lan_copy_filename(&s_strata), "strata__01-same.bat");
+
+    let c1 = launch::make_port_override_script_in(&lan_dir, &s_llama, "8090", "", false).unwrap();
+    let c2 = launch::make_port_override_script_in(&lan_dir, &s_strata, "8190", "--host 0.0.0.0", false).unwrap();
+    assert_ne!(c1, c2);
+    assert!(c1.is_file() && c2.is_file());
+    assert!(std::fs::read_to_string(&c1).unwrap().contains("8090"));
+    assert!(std::fs::read_to_string(&c2).unwrap().contains("8190"));
+
+    // 遗留无前缀孤儿文件应被清掉，两条带前缀的活跃副本应保留
+    let orphan = lan_dir.join("01-same.bat");
+    std::fs::write(&orphan, "stale").unwrap();
+    let removed = launch::cleanup_stale_lan_copies_in(&lan_dir, &[s_llama, s_strata]);
+    assert_eq!(removed, 1);
+    assert!(!orphan.exists());
+    assert!(c1.is_file() && c2.is_file());
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_strata_config_bom_and_equals_flag_and_clear_base_args() {
+    let Some(td) = test_tmp_dir("strata_bom_eq") else {
+        return;
+    };
+    let cfg = td.join("strata-inkling.json");
+    let json_body = r#"{
+  "exe": "component:strata-inkling",
+  "arch": "inkling2",
+  "model_name": "inkling-2-mini",
+  "args": [
+    "--model", "E:\\Moden\\Inkling-2-Mini.strata",
+    "--max-context=131072",
+    "--turbo",
+    "--kv-offload=auto",
+    "--vision", "gpu"
+  ],
+  "idle_unload_minutes": 30,
+  "port": 8080
+}"#;
+    std::fs::write(&cfg, format!("\u{FEFF}{}", json_body)).unwrap();
+
+    let p = load_strata_params_from_config(&cfg).expect("BOM JSON 应能读取");
+    assert_eq!(p.context, "128k");
+    assert_eq!(p.turbo, "turbo");
+    assert_eq!(p.kv_offload, "auto");
+    assert_eq!(p.idle_unload, "30");
+
+    let vis = load_strata_vision_from_config(&cfg).expect("视觉应能读取");
+    assert!(vis.mmproj.is_empty(), "--vision gpu 关键字不能当成文件路径");
+
+    let mut upd = p.clone();
+    upd.kv = "fp8".to_string();
+    upd.idle_unload = "45".to_string();
+    upd.turbo.clear();
+    upd.kv_offload.clear();
+    let ignored = save_strata_params_to_config(&cfg, &upd).unwrap();
+    assert!(ignored.is_empty(), "已知 inkling2 架构与 idle_unload 不应报不支持：{ignored:?}");
+
+    let reloaded = load_strata_params_from_config(&cfg).unwrap();
+    assert_eq!(reloaded.kv, "fp8");
+    assert_eq!(reloaded.idle_unload, "45");
+    assert!(reloaded.turbo.is_empty(), "清空 turbo 后重读应为空");
+    assert!(reloaded.kv_offload.is_empty(), "清空 kv_offload 后重读应为空");
+
+    let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(raw["idle_unload_minutes"], 45);
+    let user: Vec<&str> = raw["user_args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(user.contains(&"--kv-dtype") && user.contains(&"fp8"), "{user:?}");
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_qwen4_gsq_rco_full_loading_items_and_companions() {
+    let Some(td) = test_tmp_dir("qwen4_gsq_full") else {
+        return;
+    };
+    let pack = td.join("pack");
+    let tok = pack.join("tokenizer");
+    let mdir = td.join("models");
+    let mtp_dir = mdir.join("mtp-rt-blk40");
+    std::fs::create_dir_all(&tok).unwrap();
+    std::fs::create_dir_all(&mtp_dir).unwrap();
+    std::fs::write(tok.join("tokenizer.json"), b"{}").unwrap();
+    std::fs::write(mtp_dir.join("experts.bin"), b"e").unwrap();
+
+    let shard1 = mdir.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+    let shard2 = mdir.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf");
+    let trunk = mdir.join("trunk40-GSQ-RCO-IQ3_XXS.gguf");
+    let expert_prof = mdir.join("expert-profile-40x256.bin");
+    let mmproj = mdir.join("mmproj-BF16.gguf");
+    for f in [&shard1, &shard2, &trunk, &expert_prof, &mmproj] {
+        std::fs::write(f, b"data").unwrap();
+    }
+
+    let cfg = td.join("strata-qwen4-gsq.json");
+    let raw = serde_json::json!({
+        "exe": "component:strata-q4-lite",
+        "arch": "qwen4exp_q4_lite",
+        "model_name": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+        "shape_title": "Qwen Qwen4-35B-A3B",
+        "args": [
+            "--pack", pack.display().to_string(),
+            "--native", trunk.display().to_string(),
+            "--native-dense-gguf", trunk.display().to_string(),
+            "--ple-gguf", shard2.display().to_string(),
+            "--expert-profile", expert_prof.display().to_string(),
+            "--max-context", "131072",
+            "--kv", "int8",
+            "--vision",
+            "--vram-reserve-mib", "512"
+        ],
+        "tokenizer": tok.display().to_string(),
+        "own_gguf_dir": mdir.display().to_string(),
+        "own_gguf_files": {
+            "shard1": shard1.display().to_string(),
+            "shard2": shard2.display().to_string(),
+            "mmproj": mmproj.display().to_string()
+        },
+        "vision": {
+            "exe": "strata-vision.exe",
+            "mmproj": mmproj.display().to_string(),
+            "gpu": false
+        },
+        "ui_vision_enabled": true,
+        "ui_vision_device": "cpu",
+        "qwen4_mtp": mtp_dir.display().to_string(),
+        "qwen4_mtp_mode": "auto",
+        "qwen4_mtp_spec": 3,
+        "env": {
+            "STRATA_ROUTE_TAIL_SKIP": "0"
+        },
+        "user_args": ["--vram-reserve-mib", "512"]
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let extra = load_strata_extra_from_config(&cfg).expect("应读取全部 Qwen4 加载项");
+    assert_eq!(extra.pack, pack.display().to_string());
+    assert_eq!(extra.native_gguf, trunk.display().to_string());
+    assert_eq!(extra.native_dense_gguf, trunk.display().to_string());
+    assert_eq!(extra.expert_profile, expert_prof.display().to_string());
+    assert_eq!(extra.ple_gguf, shard2.display().to_string());
+    assert_eq!(extra.qwen4_mtp, mtp_dir.display().to_string());
+    assert!(!extra.mtp_uses_cli_flag);
+    assert_eq!(extra.env_vars, "STRATA_ROUTE_TAIL_SKIP=0");
+
+    // 无变化写回不应把 args 中的结构参数重复塞入 user_args
+    save_strata_extra_to_config(&cfg, &extra).unwrap();
+    let v1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    let ua1: Vec<&str> = v1["user_args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(!ua1.contains(&"--pack") && !ua1.contains(&"--native") && !ua1.contains(&"--expert-profile"), "{ua1:?}");
+
+    // 确认 companions 的「模型」优先 shard1 且列出 Pack/Native/PLE/Expert/MTP/视觉/Tokenizer
+    let comps = load_strata_config_companions(&cfg);
+    let model_comp = comps.iter().find(|(l, _, _)| l == "模型").unwrap();
+    assert_eq!(model_comp.1, shard1.display().to_string());
+    for expected_lbl in ["模型", "Pack", "Native", "PLE", "Expert", "MTP", "视觉", "Tokenizer"] {
+        assert!(comps.iter().any(|(l, _, ok)| l == expected_lbl && *ok), "缺少 {expected_lbl}：{comps:?}");
+    }
+
+    // 修改 env 并清空 expert_profile
+    let mut extra2 = extra.clone();
+    extra2.expert_profile.clear();
+    extra2.env_vars = "STRATA_HC_Q8=0\nSTRATA_ROUTE_TAIL_SKIP=1".to_string();
+    save_strata_extra_to_config(&cfg, &extra2).unwrap();
+    let extra_re = load_strata_extra_from_config(&cfg).unwrap();
+    assert!(extra_re.expert_profile.is_empty());
+    assert_eq!(extra_re.env_vars, "STRATA_HC_Q8=0\nSTRATA_ROUTE_TAIL_SKIP=1");
+
+    // 识别真实 Qwen4 JSON 系列（model_name + shape_title + --native）
+    let si = tune::identify_strata_config(&cfg).expect("应能识别 Qwen4 系列");
+    assert_eq!(si.series, "Qwen4-35B-A3B");
+    assert_eq!(si.component, "strata-q4-lite");
+    assert_eq!(si.cli_build, Some("GSQ-RCO-IQ3_XXS"));
+
+    // 另一份 strata-engine + CLI `--mtp` 配置：确认 mtp_uses_cli_flag 生效且写回 --mtp
+    let cfg2 = td.join("strata-iq3_s.json");
+    let raw2 = serde_json::json!({
+        "exe": "component:strata-engine",
+        "model_name": "qwen3.8-flash-next-iq3_s",
+        "args": [
+            "--pack", pack.display().to_string(),
+            "--native", mdir.join("Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf").display().to_string(),
+            "--mtp", mtp_dir.display().to_string(),
+            "--max-context", "262144",
+            "--kv", "int8"
+        ]
+    });
+    std::fs::write(&cfg2, serde_json::to_string_pretty(&raw2).unwrap()).unwrap();
+    let mut ex2 = load_strata_extra_from_config(&cfg2).unwrap();
+    assert!(ex2.mtp_uses_cli_flag);
+    assert_eq!(ex2.qwen4_mtp, mtp_dir.display().to_string());
+    ex2.qwen4_mtp = "E:\\Moden\\mtp\\rt2".to_string();
+    save_strata_extra_to_config(&cfg2, &ex2).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg2).unwrap()).unwrap();
+    assert!(v2.get("qwen4_mtp").is_none(), "strata-engine 配置应写 --mtp 而非 qwen4_mtp");
+    let ua2: Vec<&str> = v2["user_args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(ua2.contains(&"--mtp") && ua2.contains(&"E:\\Moden\\mtp\\rt2"), "{ua2:?}");
+    let si2 = tune::identify_strata_config(&cfg2).expect("应识别 Qwen3.8-Flash-Next");
+    assert_eq!(si2.series, "Qwen3.8-Flash-Next");
+    assert_eq!(si2.component, "strata-engine");
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+
+#[test]
+fn test_find_companions_expert_profile_and_parent_mmproj() {
+    let Some(td) = test_tmp_dir("comp_expert_parent_mm") else {
+        return;
+    };
+    let sub = td.join("qwen38-flash-next-orca");
+    std::fs::create_dir_all(&sub).unwrap();
+    let main_gguf = sub.join("Qwen3.8-Flash-Next-Uncensored-IQ3_XXS-00001-of-00002.gguf");
+    let expert_bin = sub.join("expert-profile-40x256.bin");
+    let parent_match_mm = td.join("mmproj-Qwen3.8-Flash-Next-BF16.gguf");
+    let parent_other_mm = td.join("mmproj-Unrelated-Model-F16.gguf");
+    for p in [&main_gguf, &expert_bin, &parent_match_mm, &parent_other_mm] {
+        std::fs::write(p, b"x").unwrap();
+    }
+
+    let comps = find_model_companions(&main_gguf.display().to_string());
+    assert_eq!(
+        comps.expert_profile.as_deref(),
+        Some(expert_bin.to_string_lossy().as_ref()),
+        "应自动发现 expert-profile-*.bin"
+    );
+
+    let all_mm = find_all_mmproj(&main_gguf.display().to_string());
+    assert_eq!(
+        all_mm,
+        vec![parent_match_mm.display().to_string()],
+        "父目录共享 mmproj 仅高词元重合时应匹配，无关 mmproj 不应误匹配"
+    );
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_script_matches_model_by_path_shard_and_strata_json() {
+    let Some(td) = test_tmp_dir("same_model_match") else {
+        return;
+    };
+    let mdir = td.join("Qwen4-35B-A3B-GSQ-RCO");
+    let strata_dir = td.join("Strata");
+    std::fs::create_dir_all(&mdir).unwrap();
+    std::fs::create_dir_all(&strata_dir).unwrap();
+
+    let shard1 = mdir.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+    let shard2 = mdir.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf");
+    let trunk = mdir.join("trunk40-GSQ-RCO-IQ3_XXS.gguf");
+    std::fs::write(&shard1, b"x").unwrap();
+    std::fs::write(&shard2, b"x").unwrap();
+    std::fs::write(&trunk, b"x").unwrap();
+
+    let cfg = strata_dir.join("strata-qwen4-35b-a3b-gsq-rco-iq3_xxs.json");
+    let raw_cfg = serde_json::json!({
+        "exe": "component:strata-q4-lite",
+        "model_name": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+        "own_gguf_dir": mdir.display().to_string(),
+        "own_gguf_files": {
+            "shard1": shard1.display().to_string(),
+            "shard2": shard2.display().to_string()
+        },
+        "args": ["--native", trunk.display().to_string(), "--port", "8080"]
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw_cfg).unwrap()).unwrap();
+
+    // 1. 直接路径 & 多分片归一化匹配
+    assert!(paths_same_model(
+        &shard1.to_string_lossy().replace('\\', "/"),
+        &shard2.display().to_string(),
+    ));
+
+    // 2. 模型库条目使用 shard1，Strata 脚本通过 --config 关联同一个 strata-qwen4-*.json（哪怕其 --native 指向 trunk40）
+    let model = crate::model_store::LlamaModel {
+        name: "Qwen4-GSQ".into(),
+        path: shard1.display().to_string(),
+        engine: "strata".into(),
+        ..Default::default()
+    };
+    let s_json = ModelScript {
+        num: "02".into(),
+        name: "qwen4".into(),
+        kind: ScriptKind::Strata,
+        port: "8080".into(),
+        path: td.join("02-qwen4.bat"),
+        running: false,
+        loading: false,
+        model_files: Vec::new(),
+        primary_model_path: Some(trunk.display().to_string()),
+        strata_config: Some(cfg.display().to_string()),
+        strata_model: None,
+        strata_series: None,
+    };
+    assert!(script_matches_model(&s_json, &model, Some(&cfg)));
+    assert!(script_matches_model(&s_json, &model, None));
+
+    // 3. Llama 脚本使用 shard2，模型库使用 shard1 -> 也应判定为同一模型
+    let s_llama = ModelScript {
+        num: "01".into(),
+        name: "llama-qwen4".into(),
+        kind: ScriptKind::Llama,
+        port: "8092".into(),
+        path: td.join("01-qwen4.bat"),
+        running: false,
+        loading: false,
+        model_files: Vec::new(),
+        primary_model_path: Some(shard2.display().to_string()),
+        strata_config: None,
+        strata_model: None,
+        strata_series: None,
+    };
+    assert!(script_matches_model(&s_llama, &model, None));
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_scan_scripts_populates_strata_json_model_file_and_invalidates_on_json_edit() {
+    let Some(td) = test_tmp_dir("scan_strata_cache") else {
+        return;
+    };
+    let strata_sub = td.join("strata");
+    let mdir = td.join("models");
+    std::fs::create_dir_all(&strata_sub).unwrap();
+    std::fs::create_dir_all(&mdir).unwrap();
+
+    let trunk_a = mdir.join("trunk40-A.gguf");
+    let trunk_b = mdir.join("trunk40-B-updated.gguf");
+    std::fs::write(&trunk_a, b"a").unwrap();
+    std::fs::write(&trunk_b, b"b").unwrap();
+
+    let cfg = strata_sub.join("strata-test.json");
+    let bat_ext = if cfg!(windows) { "bat" } else { "sh" };
+    let bat = strata_sub.join(format!("01-test.{}", bat_ext));
+
+    std::fs::write(
+        &cfg,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "exe": "strata",
+            "model_name": "qwen4-test",
+            "port": 8199,
+            "args": ["--native", trunk_a.display().to_string()]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // intentionally omit --port / @port from script to verify Strata JSON port fallback
+    let script_body = if cfg!(windows) {
+        format!(
+            "@echo off\r\nrem @kind strata\r\n\"py.exe\" \"serve\\server.py\" --engine strata --config \"{}\"\r\n",
+            cfg.display()
+        )
+    } else {
+        format!(
+            "#!/usr/bin/env bash\n# @kind strata\npython3 serve/server.py --engine strata --config \"{}\"\n",
+            cfg.display()
+        )
+    };
+    std::fs::write(&bat, &script_body).unwrap();
+
+    let first = scan_scripts_in(&td);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].port, "8199");
+    assert_eq!(
+        first[0].primary_model_path.as_deref(),
+        Some(trunk_a.to_string_lossy().as_ref())
+    );
+    assert!(first[0]
+        .model_files
+        .iter()
+        .any(|f| f == "trunk40-A.gguf"));
+
+    // Modify JSON file (different size/content) WITHOUT touching the script file
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(
+        &cfg,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "exe": "strata",
+            "model_name": "qwen4-test",
+            "port": 8288,
+            "args": ["--native", trunk_b.display().to_string(), "--max-context", "65536"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let second = scan_scripts_in(&td);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].port, "8288", "修改关联 JSON 后应自动失效缓存并读到新端口");
+    assert_eq!(
+        second[0].primary_model_path.as_deref(),
+        Some(trunk_b.to_string_lossy().as_ref()),
+        "修改关联 JSON 后应自动更新 primary_model_path"
+    );
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_find_existing_script_for_strata_json_prevents_duplicates() {
+    let Some(td) = test_tmp_dir("dedup_strata_json") else {
+        return;
+    };
+    let cfg = td.join("strata-dup.json");
+    std::fs::write(&cfg, r#"{"args": []}"#).unwrap();
+
+    let scripts = vec![ModelScript {
+        num: "03".into(),
+        name: "dup-model".into(),
+        kind: ScriptKind::Strata,
+        port: "8190".into(),
+        path: td.join("03-dup.bat"),
+        running: false,
+        loading: false,
+        model_files: Vec::new(),
+        primary_model_path: None,
+        strata_config: Some(cfg.display().to_string()),
+        strata_model: None,
+        strata_series: None,
+    }];
+
+    let via_relative_dot = td.join(".").join("strata-dup.json");
+    let found = find_existing_script_for_strata_json(&scripts, &via_relative_dot)
+        .expect("同一 canonical JSON 应命中已导入脚本");
+    assert_eq!(found.num, "03");
+
+    let other_cfg = td.join("strata-other.json");
+    std::fs::write(&other_cfg, r#"{"args": []}"#).unwrap();
+    assert!(find_existing_script_for_strata_json(&scripts, &other_cfg).is_none());
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_match_model_in_procs_strata_json_after_restart() {
+    let Some(td) = test_tmp_dir("strata_proc_restart") else {
+        return;
+    };
+    let cfg = td.join("strata-qwen4-gsq.json");
+    let trunk = td.join("trunk40-GSQ-RCO-IQ3_XXS.gguf");
+    std::fs::write(&trunk, b"x").unwrap();
+    std::fs::write(
+        &cfg,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "exe": "component:strata-q4-lite",
+            "args": ["--native", trunk.display().to_string()]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let model = crate::model_store::LlamaModel {
+        name: "Qwen4-35B-A3B".into(),
+        path: td
+            .join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf")
+            .display()
+            .to_string(),
+        engine: "strata".into(),
+        ..Default::default()
+    };
+
+    let procs = format!(
+        "777|python.exe|\"py.exe\" \"serve\\server.py\" --engine strata --config \"{}\" --port 8190\n",
+        cfg.display()
+    );
+    assert!(
+        process::match_model_in_procs_with_cfg(&model, 777, &procs, false, Some(&cfg)),
+        "重启后即使 owned_by_launcher=false 且 CLI 仅含 strata-*.json，也应识别模型库条目在运行"
+    );
+
+    let other_procs = "778|python.exe|\"py.exe\" \"serve\\server.py\" --engine strata --config \"D:\\other\\strata-other.json\" --port 8190\n";
+    assert!(
+        !process::match_model_in_procs_with_cfg(&model, 778, other_procs, false, Some(&cfg)),
+        "不同的 strata JSON 不得误点亮当前模型"
+    );
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_strata_direct_args_thinking_and_effort() {
+    let m = crate::model_store::LlamaModel {
+        name: "Qwen4-Direct".into(),
+        path: r"E:\Moden\Qwen4\Qwen4-35B-A3B-IQ4_XS.gguf".into(),
+        port: "8192".into(),
+        engine: "strata".into(),
+        params: crate::model_store::ModelParams {
+            reasoning: "off".into(),
+            reasoning_effort: "high".into(),
+            ple_gguf: r"E:\Moden\Qwen4\ple.gguf".into(),
+            ngram: r"E:\Moden\Qwen4\ngram.bin".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let args = launch::build_strata_direct_args_with_key(&m, "8192", false, "secret");
+    assert!(args.windows(2).any(|w| w == ["--thinking", "off"]), "{args:?}");
+    assert!(args.windows(2).any(|w| w == ["--effort", "high"]), "{args:?}");
+    assert!(!args.iter().any(|a| a == "--ple-gguf" || a == "--ngram" || a == "--expert-profile"));
+}

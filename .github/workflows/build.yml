@@ -205,5 +205,6 @@ jobs:
             artifacts/ai-launcher-windows/ai-launcher.exe
             artifacts/ai-launcher-macos-arm64/ai-launcher-macos-arm64.zip
             artifacts/ai-launcher-macos-x64/ai-launcher-macos-x64.zip
+            lang/en.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

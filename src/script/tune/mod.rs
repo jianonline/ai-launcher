@@ -1,0 +1,1616 @@
+//! llama.cpp / Strata 调参、基准测试、配置读写与 GGUF 解析。
+
+use super::*;
+use std::path::Path;
+
+mod gguf;
+mod strata_cfg;
+mod strata_series;
+
+pub use gguf::*;
+pub use strata_cfg::*;
+pub use strata_series::*;
+
+#[cfg(test)]
+pub(super) use gguf::{estimate_ctx, parse_bench_tg};
+pub(super) use strata_cfg::resolve_strata_server_entry;
+
+/// 调参参数（对齐最新 llama-server 常用参数与加速开关）。只针对 llama.cpp 组。
+#[derive(Clone, Default)]
+pub struct TuneParams {
+    pub ctx: String,              // -c / --ctx-size
+    pub kv: String,               // -ctk/-ctv
+    pub fa: String,               // -fa auto/on/off
+    pub ngl: String,              // -ngl
+    pub threads: String,          // -t
+    pub batch: String,            // -b
+    pub ubatch: String,           // -ub / --ubatch-size
+    pub parallel: String,         // -np
+    pub n_cpu_moe: String,        // --n-cpu-moe
+    pub fit: String,              // -fit / --fit on/off
+    pub fit_target: String,       // -fitt / --fit-target
+    pub fit_ctx: String,          // -fitc / --fit-ctx
+    pub cache_ram: String,        // -cram / --cache-ram
+    pub cache_reuse: String,      // --cache-reuse
+    pub kv_unified: String,       // "" | "on" (--kv-unified) | "off" (--no-kv-unified)
+    pub context_shift: String,    // "" | "on" (--context-shift) | "off" (--no-context-shift)
+    pub split_mode: String,       // -sm / --split-mode
+    pub main_gpu: String,         // -mg / --main-gpu
+    pub api_key: String,          // --api-key
+    pub think: String,            // --reasoning on/off/auto 或 -rea
+    pub reasoning_format: String, // --reasoning-format auto/deepseek/deepseek-legacy/none
+    pub reasoning_budget: String, // --reasoning-budget -1/0/N
+    pub reasoning_effort: String, // --reasoning-effort minimal/low/medium/high/xhigh/max
+    pub vision: String,           // --mmproj 有无
+    pub mmproj: String,           // --mmproj 视觉文件路径
+    pub shard: String,            // --shard 伴随分片 / Qwen4 N-gram 权重路径
+    pub spec_type: String,        // --spec-type (draft-mtp / ngram-simple / ...)
+    pub spec_draft_n_max: String, // --spec-draft-n-max
+    pub jinja: bool,              // --jinja
+    pub no_mmap: bool,            // --no-mmap
+    pub mlock: bool,              // --mlock
+    pub no_warmup: bool,          // --no-warmup
+}
+
+impl TuneParams {
+    /// 从脚本内容解析当前参数值（跳过注释行，同时兼容单行命令与多行续行脚本，并展开 %VAR% / $VAR 变量）。
+    pub fn from_content(content: &str) -> Self {
+        Self::from_content_in(content, None)
+    }
+
+    /// 从脚本内容解析当前参数值（带脚本所在目录，用于展开 `%~dp0` 等相对变量）。
+    pub fn from_content_in(content: &str, script_dir: Option<&Path>) -> Self {
+        let non_comment_lines: Vec<Vec<String>> = content
+            .lines()
+            .filter(|l| !is_script_comment(l))
+            .map(split_cmd_tokens)
+            .collect();
+        let get_flag = |flags: &[&str]| -> String {
+            for toks in &non_comment_lines {
+                for (i, tok) in toks.iter().enumerate() {
+                    for f in flags {
+                        if tok == f {
+                            let next = toks.get(i + 1).map(|s| s.as_str()).unwrap_or("");
+                            // 负数值（如 `--cache-ram -1`、`--reasoning-budget -1`）是有效取值，不是下一个开关
+                            let is_neg_num = next
+                                .strip_prefix('-')
+                                .and_then(|r| r.chars().next())
+                                .is_some_and(|c| c.is_ascii_digit());
+                            if next.is_empty()
+                                || next == "^"
+                                || next == "\\"
+                                || (next.starts_with('-') && !is_neg_num)
+                            {
+                                return "on".to_string();
+                            }
+                            return next.to_string();
+                        }
+                        if let Some(rest) = tok.strip_prefix(&format!("{}=", f)) {
+                            let v = rest.trim_matches('"').trim_matches('\'');
+                            if !v.is_empty() {
+                                return v.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            String::new()
+        };
+        let get_num = |flags: &[&str]| -> String {
+            get_flag(flags).trim_matches(|c: char| !c.is_ascii_digit() && c != '-').to_string()
+        };
+        let has_bool = |flags: &[&str]| -> bool {
+            non_comment_lines
+                .iter()
+                .any(|toks| toks.iter().any(|t| flags.iter().any(|f| t == f)))
+        };
+
+        let ctx = get_num(&["--ctx-size", "-c"]);
+        let kv = get_flag(&["-ctk", "-ctv", "--cache-type-k"]);
+        let fa = get_flag(&["-fa", "--flash-attn"]);
+        let ngl = get_num(&["-ngl", "--gpu-layers"]);
+        let threads = get_num(&["-t", "--threads"]);
+        let batch = get_num(&["-b", "--batch-size"]);
+        let ubatch = get_num(&["-ub", "--ubatch-size"]);
+        let parallel = get_num(&["-np", "--parallel"]);
+        let n_cpu_moe = get_num(&["--n-cpu-moe"]);
+        let fit = get_flag(&["--fit", "-fit"]);
+        let fit_target = get_flag(&["--fit-target", "-fitt"]);
+        let fit_ctx = get_num(&["--fit-ctx", "-fitc"]);
+        let cache_ram = get_num(&["--cache-ram", "-cram"]);
+        let cache_reuse = get_num(&["--cache-reuse"]);
+        let kv_unified = if has_bool(&["--no-kv-unified", "-no-kvu"]) {
+            "off".to_string()
+        } else if has_bool(&["--kv-unified", "-kvu"]) {
+            "on".to_string()
+        } else {
+            String::new()
+        };
+        let context_shift = if has_bool(&["--no-context-shift"]) {
+            "off".to_string()
+        } else if has_bool(&["--context-shift"]) {
+            "on".to_string()
+        } else {
+            String::new()
+        };
+        let split_mode = get_flag(&["--split-mode", "-sm"]);
+        let main_gpu = get_num(&["--main-gpu", "-mg"]);
+        let api_key = get_flag(&["--api-key"]);
+        let think = get_flag(&["--reasoning", "-rea"]);
+        let reasoning_format = get_flag(&["--reasoning-format"]);
+        let reasoning_budget = get_num(&["--reasoning-budget"]);
+        let reasoning_effort = get_flag(&["--reasoning-effort"]);
+        let has_mmproj = non_comment_lines
+            .iter()
+            .any(|toks| toks.iter().any(|t| t == "--mmproj" || t.starts_with("--mmproj=")));
+        let mut mmproj = get_flag(&["--mmproj"]);
+        if mmproj == "on" {
+            mmproj.clear();
+        }
+        // 即使被注释掉了，也把原 --mmproj 路径读出来，方便用户在界面上查看/重新启用
+        if mmproj.is_empty() {
+            for line in content.lines() {
+                if !is_script_comment(line) {
+                    continue;
+                }
+                let toks = split_cmd_tokens(line);
+                for (i, tok) in toks.iter().enumerate() {
+                    if tok == "--mmproj" {
+                        if let Some(v) = toks.get(i + 1) {
+                            if !v.is_empty() && !v.starts_with('-') && v != "^" && v != "\\" {
+                                mmproj = v.clone();
+                                break;
+                            }
+                        }
+                    } else if let Some(rest) = tok.strip_prefix("--mmproj=") {
+                        let v = rest.trim_matches('"').trim_matches('\'');
+                        if !v.is_empty() {
+                            mmproj = v.to_string();
+                            break;
+                        }
+                    }
+                }
+                if !mmproj.is_empty() {
+                    break;
+                }
+            }
+        }
+        if !mmproj.is_empty() {
+            mmproj = expand_script_vars(&mmproj, content, script_dir);
+        }
+        let mut shard = get_flag(&["--shard"]);
+        if shard == "on" {
+            shard.clear();
+        }
+        if !shard.is_empty() {
+            shard = expand_script_vars(&shard, content, script_dir);
+        }
+        let spec_type = get_flag(&["--spec-type"]);
+        let spec_draft_n_max = get_num(&["--spec-draft-n-max", "--draft-max"]);
+        let vision = if has_mmproj { "on".to_string() } else { "off".to_string() };
+        let jinja = has_bool(&["--jinja"]);
+        let no_mmap = has_bool(&["--no-mmap"]);
+        let mlock = has_bool(&["--mlock"]);
+        let no_warmup = has_bool(&["--no-warmup"]);
+
+        TuneParams {
+            ctx,
+            kv,
+            fa,
+            ngl,
+            threads,
+            batch,
+            ubatch,
+            parallel,
+            n_cpu_moe,
+            fit,
+            fit_target,
+            fit_ctx,
+            cache_ram,
+            cache_reuse,
+            kv_unified,
+            context_shift,
+            split_mode,
+            main_gpu,
+            api_key,
+            think,
+            reasoning_format,
+            reasoning_budget,
+            reasoning_effort,
+            vision,
+            mmproj,
+            shard,
+            spec_type,
+            spec_draft_n_max,
+            jinja,
+            no_mmap,
+            mlock,
+            no_warmup,
+        }
+    }
+}
+
+/// 若 token 是纯粹的脚本变量引用（如 `%MMPROJ%`、`$MMPROJ`、`${MMPROJ}`），提取其变量名。
+fn extract_pure_var_ref(raw: &str) -> Option<String> {
+    let s = raw.trim().trim_matches('"').trim_matches('\'');
+    if s.starts_with('%') && s.ends_with('%') && s.len() > 2 {
+        let k = &s[1..s.len() - 1];
+        if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(k.to_string());
+        }
+    }
+    if s.starts_with("${") && s.ends_with('}') && s.len() > 3 {
+        let k = &s[2..s.len() - 1];
+        if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(k.to_string());
+        }
+    }
+    if let Some(k) = s.strip_prefix('$') {
+        if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Some(k.to_string());
+        }
+    }
+    None
+}
+
+/// 读取非注释行中某个命令行标志的原始未展开取值（如 `--mmproj "%MMPROJ%"` 返回 `%MMPROJ%`）。
+fn raw_flag_value_non_comment(content: &str, flag: &str) -> Option<String> {
+    for line in content.lines() {
+        if is_script_comment(line) {
+            continue;
+        }
+        let toks = split_cmd_tokens(line);
+        for (i, tok) in toks.iter().enumerate() {
+            if tok == flag {
+                if let Some(v) = toks.get(i + 1) {
+                    if !v.is_empty() && !v.starts_with('-') && v != "^" && v != "\\" {
+                        return Some(v.clone());
+                    }
+                }
+            } else if let Some(rest) = tok.strip_prefix(&format!("{}=", flag)) {
+                let v = rest.trim_matches('"').trim_matches('\'');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 更新脚本中非注释行的变量赋值（`set "VAR=..."` / `set VAR=...` / `export VAR=...` / `VAR=...`）。
+fn update_script_var_def(content: &str, var_name: &str, new_val: &str) -> (String, bool) {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let target_low = var_name.to_ascii_lowercase();
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if replaced || is_script_comment(line) {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let lead_len = line.len() - line.trim_start().len();
+        let lead = &line[..lead_len];
+        let trimmed = &line[lead_len..];
+        let low = trimmed.to_ascii_lowercase();
+        let updated = if low.starts_with("set ") || low.starts_with("set\t") {
+            let rest = trimmed[3..].trim_start();
+            if rest.starts_with('/') {
+                None
+            } else {
+                let quoted = rest.starts_with('"');
+                let inner = rest.trim_start_matches('"');
+                inner.split_once('=').and_then(|(k, _)| {
+                    if k.trim().to_ascii_lowercase() == target_low {
+                        let kw = &trimmed[..3];
+                        if quoted || new_val.contains(char::is_whitespace) {
+                            Some(format!("{}{} \"{}={}\"", lead, kw, k.trim(), new_val))
+                        } else {
+                            Some(format!("{}{} {}={}", lead, kw, k.trim(), new_val))
+                        }
+                    } else {
+                        None
+                    }
+                })
+            }
+        } else if low.starts_with("export ") || low.starts_with("export\t") {
+            let rest = trimmed[6..].trim_start();
+            rest.split_once('=').and_then(|(k, _)| {
+                if k.trim().to_ascii_lowercase() == target_low {
+                    Some(format!("{}export {}=\"{}\"", lead, k.trim(), new_val))
+                } else {
+                    None
+                }
+            })
+        } else {
+            trimmed.split_once('=').and_then(|(k, _)| {
+                let kt = k.trim();
+                if !kt.is_empty()
+                    && kt.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && kt.to_ascii_lowercase() == target_low
+                {
+                    Some(format!("{}{}=\"{}\"", lead, kt, new_val))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(new_line) = updated {
+            out_lines.push(new_line);
+            replaced = true;
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    let mut out = out_lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    (out, replaced)
+}
+
+pub(crate) fn is_script_comment(line: &str) -> bool {
+    let t = line.trim_start();
+    let low = t.to_ascii_lowercase();
+    t.starts_with('#')
+        || t.starts_with("::")
+        || low == "rem"
+        || low.starts_with("rem ")
+        || low.starts_with("rem\t")
+}
+
+/// 在非注释行上替换指定参数及其取值（兼容别名、前导边界与 `$` 字面量 `NoExpand`）。
+/// 正则预先在循环外编译一次，避免对每行 × 每个别名重复编译。
+fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (String, bool) {
+    use regex::Regex;
+    let v = val.trim();
+    if v.is_empty() {
+        return (content.to_string(), false);
+    }
+    let compiled: Vec<Regex> = aliases
+        .iter()
+        .filter_map(|flag| {
+            // 同时兼容未加引号（--config old.json）与 Strata run-*.bat 的逐参数引号写法（"--config" "old.json"）
+            let pat = format!(
+                r#"(^|[\s(])(["']?{}["']?)(\s+|=)("[^"]*"|'[^']*'|\S+)?"#,
+                regex::escape(flag)
+            );
+            Regex::new(&pat).ok()
+        })
+        .collect();
+    if compiled.is_empty() {
+        return (content.to_string(), false);
+    }
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        if replaced || is_script_comment(line) {
+            out_lines.push(line.to_string());
+            continue;
+        }
+        let mut cur = line.to_string();
+        for re in &compiled {
+            if let Some(m) = re.captures(&cur) {
+                if let (Some(full), Some(flag_m)) = (m.get(0), m.get(2)) {
+                    let lead = m.get(1).map(|x| x.as_str()).unwrap_or("");
+                    let matched_flag = flag_m.as_str();
+                    let sep = m.get(3).map(|x| x.as_str()).unwrap_or("");
+                    let next_val = m.get(4).map(|x| x.as_str()).unwrap_or("");
+                    let is_next_flag = !sep.contains('=')
+                        && next_val.starts_with('-')
+                        && !next_val
+                            .trim_start_matches('-')
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit());
+                    let end = if is_next_flag { flag_m.end() } else { full.end() };
+                    let rep = format!("{}{} {}", lead, matched_flag, v);
+                    cur.replace_range(full.start()..end, &rep);
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        out_lines.push(cur);
+    }
+    let mut out = out_lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    (out, replaced)
+}
+
+/// 校验 API Key 是否安全（禁止空格、引号与 shell 元字符，防止破坏脚本命令行）。
+pub fn valid_api_key(s: &str) -> bool {
+    !s.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '$' | '`' | '%'
+            )
+    })
+}
+
+/// 判断一行是否是批处理/Shell 的变量赋值行（如 `set "BIN=...llama-server.exe"` 或 `BIN=/.../llama-server`）。
+fn is_var_assign_line(line: &str) -> bool {
+    let t = line.trim_start();
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("set ") || low.starts_with("set\t") || low.starts_with("export ") || low.starts_with("export\t") {
+        return true;
+    }
+    if let Some(first_tok) = t.split_whitespace().next() {
+        if let Some((lhs, _)) = first_tok.split_once('=') {
+            if !lhs.is_empty() && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 把参数片段追加到命令行末尾（保留行尾续行符 `^` / `\` 与输出重定向）。
+fn append_snippet_to_cmd_line(line: &str, snippet: &str) -> String {
+    let trimmed = line.trim_end();
+    if let Some(body) = trimmed.strip_suffix('^') {
+        format!("{} {} ^", body.trim_end(), snippet)
+    } else if let Some(body) = trimmed.strip_suffix('\\') {
+        format!("{} {} \\", body.trim_end(), snippet)
+    } else if let Some(pos) = trimmed
+        .find(" >")
+        .or_else(|| trimmed.find(" 1>"))
+        .or_else(|| trimmed.find(" 2>"))
+    {
+        format!(
+            "{} {} {}",
+            trimmed[..pos].trim_end(),
+            snippet,
+            trimmed[pos..].trim_start()
+        )
+    } else {
+        format!("{} {}", trimmed, snippet)
+    }
+}
+
+/// 把参数片段追加到第一个非注释、非变量赋值的 `llama-server` 命令行（保留行尾续行符 `^` / `\` 与输出重定向）。
+/// 若外部导入脚本通过 `%BIN%` 等变量调用可执行文件，回退到首个包含 `-m` / `--model` / `--port` 的命令行。
+fn insert_llama_flag(content: &str, snippet: &str) -> String {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let raw_lines: Vec<String> = content
+        .lines()
+        .map(|l| l.trim_end_matches('\r').to_string())
+        .collect();
+    let target_idx = raw_lines
+        .iter()
+        .position(|line| {
+            !is_script_comment(line)
+                && !is_var_assign_line(line)
+                && line.to_ascii_lowercase().contains("llama-server")
+        })
+        .or_else(|| {
+            raw_lines.iter().position(|line| {
+                if is_script_comment(line) || is_var_assign_line(line) {
+                    return false;
+                }
+                let toks = split_cmd_tokens(line);
+                toks.iter().any(|t| {
+                    t == "-m"
+                        || t == "--model"
+                        || t == "--port"
+                        || t.starts_with("--model=")
+                        || t.starts_with("--port=")
+                })
+            })
+        });
+    let mut lines = raw_lines;
+    if let Some(idx) = target_idx {
+        lines[idx] = append_snippet_to_cmd_line(&lines[idx], snippet);
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// 把调参结果写回脚本（只改 llama.cpp 组，跳过注释行、支持短/长别名，脚本里不存在的参数自动追加到 llama-server 行）。
+/// 返回新的脚本内容。
+pub fn apply_tune(content: &str, p: &TuneParams) -> String {
+    let mut out = content.to_string();
+
+    // 带「引擎默认」选项的开关：留空时主动移除脚本里已有旧参数；文本框字段留空则保留脚本原值。
+    let specs: &[(&[&str], &str, bool)] = &[
+        (&["--ctx-size", "-c"], &p.ctx, false),
+        (&["-ctk", "--cache-type-k"], &p.kv, false),
+        (&["-ctv", "--cache-type-v"], &p.kv, false),
+        (&["-fa", "--flash-attn"], &p.fa, true),
+        (&["-ngl", "--gpu-layers"], &p.ngl, false),
+        (&["-t", "--threads"], &p.threads, false),
+        (&["-b", "--batch-size"], &p.batch, false),
+        (&["-ub", "--ubatch-size"], &p.ubatch, false),
+        (&["-np", "--parallel"], &p.parallel, false),
+        (&["--n-cpu-moe"], &p.n_cpu_moe, false),
+        (&["--fit", "-fit"], &p.fit, true),
+        (&["--fit-target", "-fitt"], &p.fit_target, false),
+        (&["--fit-ctx", "-fitc"], &p.fit_ctx, false),
+        (&["--cache-ram", "-cram"], &p.cache_ram, false),
+        (&["--cache-reuse"], &p.cache_reuse, false),
+        (&["--split-mode", "-sm"], &p.split_mode, false),
+        (&["--main-gpu", "-mg"], &p.main_gpu, false),
+        (&["--api-key"], &p.api_key, false),
+        (&["--reasoning", "-rea"], &p.think, true),
+        (&["--reasoning-format"], &p.reasoning_format, true),
+        (&["--reasoning-budget"], &p.reasoning_budget, false),
+        (&["--reasoning-effort"], &p.reasoning_effort, true),
+        (&["--spec-type"], &p.spec_type, true),
+        (&["--spec-draft-n-max", "--draft-max"], &p.spec_draft_n_max, false),
+    ];
+
+    for (aliases, val, remove_when_empty) in specs {
+        let v = val.trim();
+        if v.is_empty() {
+            if *remove_when_empty {
+                for flag in *aliases {
+                    out = remove_kv_flag_non_comment(&out, flag);
+                }
+            }
+            continue;
+        }
+        let (next, hit) = replace_flag_non_comment(&out, aliases, v);
+        if hit {
+            out = next;
+        } else {
+            out = insert_llama_flag(&out, &format!("{} {}", aliases[0], v));
+        }
+    }
+
+    // 三态正/反布尔开关：留空清理旧开关，on/off 写入对应正反 flag
+    for (on_flags, off_flags, val) in [
+        (
+            &["--kv-unified", "-kvu"][..],
+            &["--no-kv-unified", "-no-kvu"][..],
+            p.kv_unified.trim(),
+        ),
+        (
+            &["--context-shift"][..],
+            &["--no-context-shift"][..],
+            p.context_shift.trim(),
+        ),
+    ] {
+        for f in on_flags.iter().chain(off_flags.iter()) {
+            out = remove_bool_flag_non_comment(&out, f);
+        }
+        match val {
+            "on" => out = insert_llama_flag(&out, on_flags[0]),
+            "off" => out = insert_llama_flag(&out, off_flags[0]),
+            _ => {}
+        }
+    }
+
+    // 独立布尔开关：先清旧再按需追加，避免重复堆积
+    for (flag, enabled) in [
+        ("--jinja", p.jinja),
+        ("--no-mmap", p.no_mmap),
+        ("--mlock", p.mlock),
+        ("--no-warmup", p.no_warmup),
+    ] {
+        out = remove_bool_flag_non_comment(&out, flag);
+        if enabled {
+            out = insert_llama_flag(&out, flag);
+        }
+    }
+
+    // vision 开关与自定义 --mmproj 路径：off 时注释/移除 --mmproj；on 时取消注释并写入指定路径
+    let is_bat = out.contains("\r\n") || out.to_ascii_lowercase().contains("@echo off");
+    let nl = if out.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_nl = out.ends_with('\n');
+    let mm_trimmed = p.mmproj.trim();
+    let mm_formatted = if mm_trimmed.is_empty() {
+        String::new()
+    } else if mm_trimmed.contains(char::is_whitespace) && !mm_trimmed.starts_with('"') {
+        format!("\"{}\"", mm_trimmed)
+    } else {
+        mm_trimmed.to_string()
+    };
+    if p.vision == "off" {
+        let prefix = if is_bat { "rem " } else { "# " };
+        let lines: Vec<String> = out
+            .lines()
+            .map(|raw| {
+                let line = raw.trim_end_matches('\r');
+                let t = line.trim_start();
+                if !is_script_comment(line) && (t.starts_with("--mmproj ") || t.starts_with("--mmproj=")) {
+                    format!("{}{}", prefix, line)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        out = lines.join(nl);
+        if trailing_nl {
+            out.push_str(nl);
+        }
+        // 若 --mmproj 内联在 llama-server 行上，一并移除
+        out = remove_kv_flag_non_comment(&out, "--mmproj");
+    } else if p.vision == "on" || !mm_formatted.is_empty() {
+        let lines: Vec<String> = out
+            .lines()
+            .map(|raw| {
+                let line = raw.trim_end_matches('\r');
+                let t = line.trim_start();
+                let uncommented = t
+                    .strip_prefix("rem ")
+                    .or_else(|| t.strip_prefix("REM "))
+                    .or_else(|| t.strip_prefix("Rem "))
+                    .or_else(|| t.strip_prefix("# "))
+                    .or_else(|| t.strip_prefix('#'));
+                if let Some(rest) = uncommented {
+                    let rt = rest.trim_start();
+                    if rt.starts_with("--mmproj ") || rt.starts_with("--mmproj=") {
+                        return rest.to_string();
+                    }
+                }
+                line.to_string()
+            })
+            .collect();
+        out = lines.join(nl);
+        if trailing_nl {
+            out.push_str(nl);
+        }
+        if !mm_formatted.is_empty() {
+            let mut handled = false;
+            if let Some(raw_mm) = raw_flag_value_non_comment(&out, "--mmproj") {
+                if let Some(vname) = extract_pure_var_ref(&raw_mm) {
+                    if expand_script_vars(&raw_mm, &out, None) == mm_trimmed {
+                        handled = true;
+                    } else {
+                        let (next, ok) = update_script_var_def(&out, &vname, mm_trimmed);
+                        if ok {
+                            out = next;
+                            handled = true;
+                        }
+                    }
+                }
+            }
+            if !handled {
+                let (next, hit) = replace_flag_non_comment(&out, &["--mmproj"], &mm_formatted);
+                if hit {
+                    out = next;
+                } else {
+                    out = insert_llama_flag(&out, &format!("--mmproj {}", mm_formatted));
+                }
+            }
+        }
+    }
+
+    // --shard 伴随分片 / Qwen4 N-gram 权重路径
+    let sh_trimmed = p.shard.trim();
+    if sh_trimmed.is_empty() {
+        out = remove_kv_flag_non_comment(&out, "--shard");
+    } else {
+        let sh_formatted = if sh_trimmed.contains(char::is_whitespace) && !sh_trimmed.starts_with('"') {
+            format!("\"{}\"", sh_trimmed)
+        } else {
+            sh_trimmed.to_string()
+        };
+        let mut handled = false;
+        if let Some(raw_sh) = raw_flag_value_non_comment(&out, "--shard") {
+            if let Some(vname) = extract_pure_var_ref(&raw_sh) {
+                if expand_script_vars(&raw_sh, &out, None) == sh_trimmed {
+                    handled = true;
+                } else {
+                    let (next, ok) = update_script_var_def(&out, &vname, sh_trimmed);
+                    if ok {
+                        out = next;
+                        handled = true;
+                    }
+                }
+            }
+        }
+        if !handled {
+            let (next, hit) = replace_flag_non_comment(&out, &["--shard"], &sh_formatted);
+            if hit {
+                out = next;
+            } else {
+                out = insert_llama_flag(&out, &format!("--shard {}", sh_formatted));
+            }
+        }
+    }
+
+    out
+}
+
+/// Strata 引擎启动前可改的参数（对齐新版 Strata `strata launch` 与运行配置的全部常用参数与开关）。
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct StrataTuneParams {
+    pub context: String,        // --context 8k..512k（空=引擎默认）
+    pub parallel: String,       // --parallel 1..64（空=引擎按显卡决定）
+    pub kv: String,             // --kv int8/q4_0/k8v4/fp8/k8v8/fp16（空=引擎默认）
+    pub drafting: String,       // --drafting auto/mtp/dflash2/dfly/off（空=引擎默认）
+    pub draft: String,          // --draft on/off（Inkling-2-Mini DFlash 2 强制开关）
+    pub draft_vocab: String,    // --draft-vocab cjk/en/cyrillic/fr/latin/arabic
+    pub mtp: String,            // --mtp on/off
+    pub split_engine: String,   // --split-engine auto/on/off
+    pub gpu: String,            // --gpu 0 / 0,1（指定 GPU 设备）
+    pub idle_unload: String,    // --set idle-unload=<分钟>（空闲自动卸载）
+    pub kv_resident: String,    // --set kv-resident=<tokens>（流式 KV 常驻显存）
+    pub no_api_key: bool,       // --no-api-key（显式无鉴权启动）
+    pub lazy_load: bool,        // --set lazy-load=1 / lazy_load（按需延迟加载）
+    pub turbo: String,          // "" | "turbo" (--turbo) | "turbo-max" (--turbo-max)
+    pub fast_kernels: bool,     // --fast-kernels（Inkling R9700 快速核）
+    pub deterministic: bool,    // --deterministic（Qwen 确定性输出）
+    pub kv_prealloc: bool,      // --set STRATA_INK_KV_PREALLOC=1（启动时预分配全部 KV）
+    pub kv_offload: String,     // --set kv-offload=auto|on|off（空=默认）
+    pub tune_allow_small: bool, // --tune-allow-small（调参允许轻微改措辞项）
+}
+
+impl StrataTuneParams {
+    pub fn from_content(content: &str) -> Self {
+        let tokens_of = |line: &str| -> Vec<String> { split_cmd_tokens(line) };
+        let get_val = |flag: &str| -> String {
+            let eq_prefix = format!("{}=", flag);
+            for line in content.lines() {
+                if is_script_comment(line) {
+                    continue;
+                }
+                let toks = tokens_of(line);
+                for (i, tok) in toks.iter().enumerate() {
+                    let cand = if let Some(v) = tok.strip_prefix(&eq_prefix) {
+                        v.trim_matches('"').trim_matches('\'')
+                    } else if tok == flag {
+                        toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+                    } else {
+                        continue;
+                    };
+                    if !cand.is_empty() && !cand.starts_with('%') && !cand.starts_with('^') && !cand.starts_with('-') {
+                        return cand.to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+        let has_flag = |flag: &str| -> bool {
+            for line in content.lines() {
+                if is_script_comment(line) {
+                    continue;
+                }
+                if tokens_of(line).iter().any(|t| t == flag) {
+                    return true;
+                }
+            }
+            false
+        };
+        let get_set = |key: &str| -> String {
+            let k_eq = format!("{}=", key);
+            for line in content.lines() {
+                if is_script_comment(line) {
+                    continue;
+                }
+                let toks = tokens_of(line);
+                for (i, tok) in toks.iter().enumerate() {
+                    let pair = if let Some(rest) = tok.strip_prefix("--set=") {
+                        rest
+                    } else if tok == "--set" {
+                        toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+                    } else {
+                        continue;
+                    };
+                    if let Some(v) = pair.strip_prefix(&k_eq) {
+                        return v.trim_matches('"').trim_matches('\'').to_string();
+                    }
+                }
+            }
+            String::new()
+        };
+
+        let turbo = if has_flag("--turbo-max") {
+            "turbo-max".to_string()
+        } else if has_flag("--turbo") {
+            "turbo".to_string()
+        } else {
+            String::new()
+        };
+        let kv_prealloc = has_flag("--kv-prealloc")
+            || get_set("STRATA_INK_KV_PREALLOC") == "1"
+            || get_set("kv-prealloc") == "1";
+        let kv_offload = {
+            let v = get_set("kv-offload");
+            if !v.is_empty() { v } else { get_val("--kv-offload") }
+        };
+        let idle_unload = {
+            let v = get_set("idle-unload");
+            if !v.is_empty() { v } else { get_val("--idle-unload") }
+        };
+        let kv_resident = {
+            let v = get_set("kv-resident");
+            if !v.is_empty() { v } else { get_val("--kv-resident") }
+        };
+        let lazy_load = has_flag("--lazy")
+            || get_set("lazy-load") == "1"
+            || get_set("lazy-load").eq_ignore_ascii_case("true");
+
+        StrataTuneParams {
+            context: get_val("--context"),
+            parallel: get_val("--parallel"),
+            kv: get_val("--kv"),
+            drafting: get_val("--drafting"),
+            draft: get_val("--draft"),
+            draft_vocab: get_val("--draft-vocab"),
+            mtp: get_val("--mtp"),
+            split_engine: get_val("--split-engine"),
+            gpu: get_val("--gpu"),
+            idle_unload,
+            kv_resident,
+            no_api_key: has_flag("--no-api-key"),
+            lazy_load,
+            turbo,
+            fast_kernels: has_flag("--fast-kernels"),
+            deterministic: has_flag("--deterministic"),
+            kv_prealloc,
+            kv_offload,
+            tune_allow_small: has_flag("--tune-allow-small"),
+        }
+    }
+}
+
+/// 从非注释行里删掉带值的 `--flag value` / `--flag=value`（支持含空格的引号值与负数，
+/// 不吞行尾续行符 `^`/`\` 或紧邻的下一开关；若存在无值裸开关也一并移除）。
+pub(in crate::script) fn remove_kv_flag_non_comment(content: &str, flag: &str) -> String {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let pat = format!(
+        r#"(?i)(?:^|\s){}(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|-\d\S*|[^\s^\\-]\S*))"#,
+        regex::escape(flag)
+    );
+    let Ok(re) = regex::Regex::new(&pat) else {
+        return content.to_string();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if is_script_comment(line) {
+            lines.push(line.to_string());
+        } else {
+            lines.push(re.replace_all(line, "").to_string());
+        }
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    remove_bool_flag_non_comment(&out, flag)
+}
+
+/// 从非注释行里删掉独立布尔参数 `--flag`（严格词边界，避免 `--turbo` 误删 `--turbo-max`）。
+fn remove_bool_flag_non_comment(content: &str, flag: &str) -> String {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let pat = format!(r#"(?i)(^|\s){}(\s|$)"#, regex::escape(flag));
+    let Ok(re) = regex::Regex::new(&pat) else {
+        return content.to_string();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if is_script_comment(line) {
+            lines.push(line.to_string());
+        } else {
+            let mut cur = line.to_string();
+            loop {
+                let next = re
+                    .replace_all(&cur, |caps: &regex::Captures| {
+                        let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                        let trail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                        if !lead.is_empty() && !trail.is_empty() {
+                            trail.to_string()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .into_owned();
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            lines.push(cur);
+        }
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// 从非注释行里删掉 `--set KEY=...` 或 `--set=KEY=...`。
+fn remove_set_key_non_comment(content: &str, key: &str) -> String {
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let pat = format!(
+        r#"(?i)(?:^|\s)--set(?:=|\s+){}=\S+"#,
+        regex::escape(key)
+    );
+    let Ok(re) = regex::Regex::new(&pat) else {
+        return content.to_string();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if is_script_comment(line) {
+            lines.push(line.to_string());
+        } else {
+            lines.push(re.replace_all(line, "").to_string());
+        }
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// 把片段 `snippet` 插到第一个非注释 `launch` 关键字后面（兼容行尾与 Tab 分隔）。
+fn insert_after_launch(content: &str, snippet: &str) -> String {
+    static LAUNCH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = LAUNCH_RE.get_or_init(|| regex::Regex::new(r"(^|\s)launch(\s|$)").expect("valid launch regex"));
+    let crlf = content.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = content.ends_with('\n');
+    let mut inserted = false;
+    let mut lines: Vec<String> = Vec::new();
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if !inserted && !is_script_comment(line) {
+            if let Some(m) = re.captures(line) {
+                if let Some(full) = m.get(0) {
+                    let pre = m.get(1).map(|x| x.as_str()).unwrap_or("");
+                    let post = m.get(2).map(|x| x.as_str()).unwrap_or("");
+                    let mut l = line.to_string();
+                    let ins = format!("{}launch {}{}", pre, snippet, post);
+                    l.replace_range(full.start()..full.end(), &ins);
+                    lines.push(l);
+                    inserted = true;
+                    continue;
+                }
+            }
+        }
+        lines.push(line.to_string());
+    }
+    let mut out = lines.join(nl);
+    if trailing_nl {
+        out.push_str(nl);
+    }
+    out
+}
+
+/// 脚本里有没有 `strata launch` 启动行（`apply_strata_tune` 的插入锚点）。
+/// 导入的 `server.py` 包装器没有这一行，参数只能写运行配置。
+pub fn has_launch_line(content: &str) -> bool {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(^|\s)launch(\s|$)").expect("valid launch regex"));
+    content
+        .lines()
+        .any(|l| !is_script_comment(l) && re.is_match(l))
+}
+
+/// 把 Strata 调参写回脚本：跳过注释行，已有参数就替换值，清空则移除旧参数，新增插在 `launch` 后。
+pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
+    let mut out = content.to_string();
+    for (flag, val) in [
+        ("--context", &p.context),
+        ("--parallel", &p.parallel),
+        ("--kv", &p.kv),
+        ("--drafting", &p.drafting),
+        ("--draft", &p.draft),
+        ("--draft-vocab", &p.draft_vocab),
+        ("--mtp", &p.mtp),
+        ("--split-engine", &p.split_engine),
+        ("--gpu", &p.gpu),
+    ] {
+        let v = val.trim();
+        if v.is_empty() {
+            out = remove_kv_flag_non_comment(&out, flag);
+            continue;
+        }
+        let (next, hit) = replace_flag_non_comment(&out, &[flag], v);
+        if hit {
+            out = next;
+        } else {
+            out = insert_after_launch(&out, &format!("{} {}", flag, v));
+        }
+    }
+
+    // 加速模式：--turbo 与 --turbo-max 互斥，先清旧再按需写回
+    out = remove_bool_flag_non_comment(&out, "--turbo-max");
+    out = remove_bool_flag_non_comment(&out, "--turbo");
+    match p.turbo.trim() {
+        "turbo" => out = insert_after_launch(&out, "--turbo"),
+        "turbo-max" => out = insert_after_launch(&out, "--turbo-max"),
+        _ => {}
+    }
+
+    // 独立布尔开关
+    for (flag, enabled) in [
+        ("--fast-kernels", p.fast_kernels),
+        ("--deterministic", p.deterministic),
+        ("--tune-allow-small", p.tune_allow_small),
+        ("--no-api-key", p.no_api_key),
+    ] {
+        out = remove_bool_flag_non_comment(&out, flag);
+        if enabled {
+            out = insert_after_launch(&out, flag);
+        }
+    }
+
+    // KV 预分配（v0.2.24+）：统一写为 --set STRATA_INK_KV_PREALLOC=1，先清旧格式
+    out = remove_bool_flag_non_comment(&out, "--kv-prealloc");
+    out = remove_set_key_non_comment(&out, "STRATA_INK_KV_PREALLOC");
+    out = remove_set_key_non_comment(&out, "kv-prealloc");
+    if p.kv_prealloc {
+        out = insert_after_launch(&out, "--set STRATA_INK_KV_PREALLOC=1");
+    }
+
+    // 按需延迟加载：统一写为 --set lazy-load=1，先清旧格式
+    out = remove_bool_flag_non_comment(&out, "--lazy");
+    out = remove_set_key_non_comment(&out, "lazy-load");
+    if p.lazy_load {
+        out = insert_after_launch(&out, "--set lazy-load=1");
+    }
+
+    // KV 卸载 / 空闲卸载 / 流式 KV 常驻：统一写为 --set <key>=<val>
+    for (cli_flag, set_key, raw) in [
+        ("--kv-offload", "kv-offload", &p.kv_offload),
+        ("--idle-unload", "idle-unload", &p.idle_unload),
+        ("--kv-resident", "kv-resident", &p.kv_resident),
+    ] {
+        out = remove_kv_flag_non_comment(&out, cli_flag);
+        out = remove_set_key_non_comment(&out, set_key);
+        let v = raw.trim();
+        if !v.is_empty() {
+            out = insert_after_launch(&out, &format!("--set {}={}", set_key, v));
+        }
+    }
+
+    out
+}
+
+// ============ 导入的 Strata 脚本：参数在运行配置 JSON 里 ============
+
+/// 按 shell/cmd 习惯拆一行参数：引号内的空格属于同一个 token，引号本身去掉。
+///
+/// Strata 生成的 `run-*.bat` 会把每个参数单独加引号，安装路径里也可能带空格
+/// （`C:\Program Files\Strata\...`）；`split_whitespace` 会把这种路径撕成两半。
+pub(crate) fn split_cmd_tokens(line: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 判断路径字符串是否为 Windows 绝对路径（盘符 `C:\` / `C:/` 或 UNC `\\server\...`）。
+pub(crate) fn is_windows_abs_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with(r"\\")
+}
+
+/// 收集脚本中的变量定义（`set "K=V"` / `set K=V` / `export K=V` / `K=V`），
+/// 并展开 `%VAR%`、`$VAR`、`${VAR}`、`%~dp0` 及常见用户目录环境变量（最多 3 轮处理链式引用）。
+pub(crate) fn expand_script_vars(raw: &str, content: &str, script_dir: Option<&Path>) -> String {
+    let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || is_script_comment(line) {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        let assign = if low.starts_with("set ") || low.starts_with("set\t") {
+            let r = line[3..].trim();
+            // 跳过 `set /p` / `set /a` 交互/算术语句
+            if r.starts_with('/') {
+                continue;
+            }
+            r.trim_start_matches('"')
+        } else if low.starts_with("export ") || low.starts_with("export\t") {
+            line[6..].trim()
+        } else {
+            line
+        };
+        if let Some((k, v)) = assign.split_once('=') {
+            let k = k.trim();
+            if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                let v = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                vars.insert(k.to_ascii_lowercase(), v);
+            }
+        }
+    }
+
+    let dir_prefix = script_dir.map(|d| {
+        let mut s = d.display().to_string();
+        if !s.ends_with('\\') && !s.ends_with('/') {
+            s.push(if s.contains('\\') || cfg!(windows) { '\\' } else { '/' });
+        }
+        s
+    });
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let appdata = std::env::var("APPDATA").unwrap_or_default();
+
+    let replace_ci = |input: &str, needle_lower: &str, val: &str| -> String {
+        if needle_lower.is_empty() {
+            return input.to_string();
+        }
+        let low = input.to_ascii_lowercase();
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = low[cursor..].find(needle_lower) {
+            let pos = cursor + rel;
+            out.push_str(&input[cursor..pos]);
+            out.push_str(val);
+            cursor = pos + needle_lower.len();
+        }
+        out.push_str(&input[cursor..]);
+        out
+    };
+
+    let mut out = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+    for _ in 0..3 {
+        let before = out.clone();
+        if let Some(ref dp) = dir_prefix {
+            out = replace_ci(&out, "%~dp0", dp);
+        }
+        if !home.is_empty() {
+            out = out.replace("${HOME}", &home).replace("$HOME", &home);
+            out = replace_ci(&out, "%userprofile%", &home);
+        }
+        if !local_app.is_empty() {
+            out = replace_ci(&out, "%localappdata%", &local_app);
+        }
+        if !appdata.is_empty() {
+            out = replace_ci(&out, "%appdata%", &appdata);
+        }
+        for (k, v) in &vars {
+            let pct = format!("%{}%", k);
+            out = replace_ci(&out, &pct, v);
+            let brace = format!("${{{}}}", k);
+            out = replace_ci(&out, &brace, v);
+        }
+        if out == before {
+            break;
+        }
+    }
+    out
+}
+
+
+// ============ 场景预设与脚本/模型库参数互转（从 UI 层下沉） ============
+
+/// Strata 常用场景一键预设（模型库调参页与脚本调参页共享同一份定义）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrataScenePreset {
+    /// 256k 上下文 + q4_0 KV + KV 自动卸载 + 单并发
+    LongCtx,
+    /// 128k 上下文 + int8 KV + 自动预测草稿 + --turbo + 单并发
+    CodeSpeed,
+    /// 64k 上下文 + int8 KV + 阿里官方新版 MTP 草稿 + 单并发
+    Qwen4Mtp,
+    /// Strata 0.2.29+ DFlash2 投机采样器：64k + int8 KV + dflash2 + 单并发
+    Qwen4DFlash2,
+    /// 64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载
+    MultiSlot,
+}
+
+impl StrataScenePreset {
+    pub fn apply_to_model_params(self, p: &mut crate::model_store::ModelParams) {
+        match self {
+            Self::LongCtx => {
+                p.ctx = "256k".to_string();
+                p.kv = "q4_0".to_string();
+                p.kv_offload = "auto".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::CodeSpeed => {
+                p.ctx = "128k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "auto".to_string();
+                p.turbo = "turbo".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4Mtp => {
+                p.ctx = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "mtp".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4DFlash2 => {
+                p.ctx = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "dflash2".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::MultiSlot => {
+                p.ctx = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.parallel = "4".to_string();
+                p.kv_offload = "auto".to_string();
+            }
+        }
+    }
+
+    pub fn apply_to_strata_params(self, p: &mut StrataTuneParams) {
+        match self {
+            Self::LongCtx => {
+                p.context = "256k".to_string();
+                p.kv = "q4_0".to_string();
+                p.kv_offload = "auto".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::CodeSpeed => {
+                p.context = "128k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "auto".to_string();
+                p.turbo = "turbo".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4Mtp => {
+                p.context = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "mtp".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4DFlash2 => {
+                p.context = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.drafting = "dflash2".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::MultiSlot => {
+                p.context = "64k".to_string();
+                p.kv = "int8".to_string();
+                p.parallel = "4".to_string();
+                p.kv_offload = "auto".to_string();
+            }
+        }
+    }
+}
+
+/// llama.cpp 常用场景一键预设（模型库调参页与脚本调参页共享同一份定义）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LlamaScenePreset {
+    /// q4_0 KV + FlashAttn + 显存自适应 + 上下文滚动 + 单并发
+    LongCtx,
+    /// q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256 + 单并发
+    CodeThink,
+    /// 64k 上下文（若未填）+ q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发
+    Qwen4Rec,
+    /// q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存
+    MultiSlot,
+}
+
+impl LlamaScenePreset {
+    pub fn apply_to_model_params(self, p: &mut crate::model_store::ModelParams) {
+        match self {
+            Self::LongCtx => {
+                p.kv = "q4_0".to_string();
+                p.fa = "on".to_string();
+                p.fit = "on".to_string();
+                p.context_shift = "on".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::CodeThink => {
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.reasoning = "on".to_string();
+                p.reasoning_format = "deepseek".to_string();
+                p.jinja = true;
+                p.cache_reuse = "256".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4Rec => {
+                if p.ctx.trim().is_empty() {
+                    p.ctx = "65536".to_string();
+                }
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.reasoning = "on".to_string();
+                p.reasoning_format = "deepseek".to_string();
+                p.jinja = true;
+                p.cache_reuse = "256".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::MultiSlot => {
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.kv_unified = "on".to_string();
+                p.parallel = "4".to_string();
+                p.cache_ram = "8192".to_string();
+            }
+        }
+    }
+
+    pub fn apply_to_tune_params(self, p: &mut TuneParams) {
+        match self {
+            Self::LongCtx => {
+                p.kv = "q4_0".to_string();
+                p.fa = "on".to_string();
+                p.fit = "on".to_string();
+                p.context_shift = "on".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::CodeThink => {
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.think = "on".to_string();
+                p.reasoning_format = "deepseek".to_string();
+                p.jinja = true;
+                p.cache_reuse = "256".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::Qwen4Rec => {
+                if p.ctx.trim().is_empty() {
+                    p.ctx = "65536".to_string();
+                }
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.think = "on".to_string();
+                p.reasoning_format = "deepseek".to_string();
+                p.jinja = true;
+                p.cache_reuse = "256".to_string();
+                p.parallel = "1".to_string();
+            }
+            Self::MultiSlot => {
+                p.kv = "q8_0".to_string();
+                p.fa = "on".to_string();
+                p.kv_unified = "on".to_string();
+                p.parallel = "4".to_string();
+                p.cache_ram = "8192".to_string();
+            }
+        }
+    }
+}
+
+/// 将模型库自定义 llama 预设套用到脚本调参表单（仅覆盖非空文本项与布尔开关，保留脚本原有视觉/分片路径）。
+pub fn apply_model_preset_to_tune(params: &mut TuneParams, p: &crate::model_store::ModelParams) {
+    if !p.ctx.trim().is_empty() {
+        params.ctx = ctx_label_tokens(&p.ctx).unwrap_or_else(|| p.ctx.trim().to_string());
+    }
+    for (dst, src) in [
+        (&mut params.kv, &p.kv),
+        (&mut params.fa, &p.fa),
+        (&mut params.ngl, &p.ngl),
+        (&mut params.threads, &p.threads),
+        (&mut params.batch, &p.batch),
+        (&mut params.ubatch, &p.ubatch),
+        (&mut params.parallel, &p.parallel),
+        (&mut params.n_cpu_moe, &p.n_cpu_moe),
+        (&mut params.fit, &p.fit),
+        (&mut params.fit_target, &p.fit_target),
+        (&mut params.fit_ctx, &p.fit_ctx),
+        (&mut params.cache_ram, &p.cache_ram),
+        (&mut params.cache_reuse, &p.cache_reuse),
+        (&mut params.kv_unified, &p.kv_unified),
+        (&mut params.context_shift, &p.context_shift),
+        (&mut params.split_mode, &p.split_mode),
+        (&mut params.main_gpu, &p.main_gpu),
+        (&mut params.api_key, &p.api_key),
+        (&mut params.think, &p.reasoning),
+        (&mut params.reasoning_format, &p.reasoning_format),
+        (&mut params.reasoning_budget, &p.reasoning_budget),
+        (&mut params.reasoning_effort, &p.reasoning_effort),
+        (&mut params.spec_type, &p.spec_type),
+        (&mut params.spec_draft_n_max, &p.spec_draft_n_max),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    params.jinja = p.jinja;
+    params.no_mmap = p.no_mmap;
+    params.mlock = p.mlock;
+    params.no_warmup = p.no_warmup;
+}
+
+/// 将模型库自定义 Strata 预设套用到脚本启动参数表单（仅覆盖非空文本项与布尔开关）。
+pub fn apply_model_preset_to_strata(
+    params: &mut StrataTuneParams,
+    p: &crate::model_store::ModelParams,
+) {
+    for (dst, src) in [
+        (&mut params.context, &p.ctx),
+        (&mut params.parallel, &p.parallel),
+        (&mut params.kv, &p.kv),
+        (&mut params.drafting, &p.drafting),
+        (&mut params.draft, &p.draft),
+        (&mut params.draft_vocab, &p.draft_vocab),
+        (&mut params.mtp, &p.mtp),
+        (&mut params.split_engine, &p.split_engine),
+        (&mut params.gpu, &p.gpu),
+        (&mut params.idle_unload, &p.idle_unload),
+        (&mut params.kv_resident, &p.kv_resident),
+        (&mut params.turbo, &p.turbo),
+        (&mut params.kv_offload, &p.kv_offload),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    params.no_api_key = p.no_api_key;
+    params.lazy_load = p.lazy_load;
+    params.fast_kernels = p.fast_kernels;
+    params.deterministic = p.deterministic;
+    params.kv_prealloc = p.kv_prealloc;
+    params.tune_allow_small = p.tune_allow_small;
+}
+
+/// 将 llama.cpp 脚本调参表单转为可跨模型复用的自定义预设（剥离视觉与伴随分片路径）。
+pub fn tune_params_to_model_params(p: &TuneParams) -> crate::model_store::ModelParams {
+    crate::model_store::ModelParams {
+        ctx: p.ctx.trim().to_string(),
+        kv: p.kv.trim().to_string(),
+        fa: p.fa.trim().to_string(),
+        ngl: p.ngl.trim().to_string(),
+        threads: p.threads.trim().to_string(),
+        batch: p.batch.trim().to_string(),
+        ubatch: p.ubatch.trim().to_string(),
+        parallel: p.parallel.trim().to_string(),
+        n_cpu_moe: p.n_cpu_moe.trim().to_string(),
+        fit: p.fit.trim().to_string(),
+        fit_target: p.fit_target.trim().to_string(),
+        fit_ctx: p.fit_ctx.trim().to_string(),
+        cache_ram: p.cache_ram.trim().to_string(),
+        cache_reuse: p.cache_reuse.trim().to_string(),
+        kv_unified: p.kv_unified.trim().to_string(),
+        context_shift: p.context_shift.trim().to_string(),
+        split_mode: p.split_mode.trim().to_string(),
+        main_gpu: p.main_gpu.trim().to_string(),
+        api_key: p.api_key.trim().to_string(),
+        reasoning: p.think.trim().to_string(),
+        reasoning_format: p.reasoning_format.trim().to_string(),
+        reasoning_budget: p.reasoning_budget.trim().to_string(),
+        reasoning_effort: p.reasoning_effort.trim().to_string(),
+        spec_type: p.spec_type.trim().to_string(),
+        spec_draft_n_max: p.spec_draft_n_max.trim().to_string(),
+        jinja: p.jinja,
+        no_mmap: p.no_mmap,
+        mlock: p.mlock,
+        no_warmup: p.no_warmup,
+        ..Default::default()
+    }
+}
+
+/// 将 Strata 脚本启动参数表单转为可跨模型复用的自定义预设。
+pub fn strata_params_to_model_params(p: &StrataTuneParams) -> crate::model_store::ModelParams {
+    crate::model_store::ModelParams {
+        ctx: p.context.trim().to_string(),
+        parallel: p.parallel.trim().to_string(),
+        kv: p.kv.trim().to_string(),
+        drafting: p.drafting.trim().to_string(),
+        draft: p.draft.trim().to_string(),
+        draft_vocab: p.draft_vocab.trim().to_string(),
+        mtp: p.mtp.trim().to_string(),
+        split_engine: p.split_engine.trim().to_string(),
+        gpu: p.gpu.trim().to_string(),
+        idle_unload: p.idle_unload.trim().to_string(),
+        kv_resident: p.kv_resident.trim().to_string(),
+        no_api_key: p.no_api_key,
+        lazy_load: p.lazy_load,
+        turbo: p.turbo.trim().to_string(),
+        fast_kernels: p.fast_kernels,
+        deterministic: p.deterministic,
+        kv_prealloc: p.kv_prealloc,
+        kv_offload: p.kv_offload.trim().to_string(),
+        tune_allow_small: p.tune_allow_small,
+        ..Default::default()
+    }
+}
+
+/// 将 llama.cpp 脚本调参表单回写到模型库中的同名/同路径模型条目。
+pub fn sync_tune_params_to_model(entry: &mut crate::model_store::LlamaModel, tp: &TuneParams) {
+    for (dst, src) in [
+        (&mut entry.params.ctx, &tp.ctx),
+        (&mut entry.params.kv, &tp.kv),
+        (&mut entry.params.fa, &tp.fa),
+        (&mut entry.params.ngl, &tp.ngl),
+        (&mut entry.params.threads, &tp.threads),
+        (&mut entry.params.batch, &tp.batch),
+        (&mut entry.params.ubatch, &tp.ubatch),
+        (&mut entry.params.parallel, &tp.parallel),
+        (&mut entry.params.n_cpu_moe, &tp.n_cpu_moe),
+        (&mut entry.params.fit, &tp.fit),
+        (&mut entry.params.fit_target, &tp.fit_target),
+        (&mut entry.params.fit_ctx, &tp.fit_ctx),
+        (&mut entry.params.cache_ram, &tp.cache_ram),
+        (&mut entry.params.cache_reuse, &tp.cache_reuse),
+        (&mut entry.params.kv_unified, &tp.kv_unified),
+        (&mut entry.params.context_shift, &tp.context_shift),
+        (&mut entry.params.split_mode, &tp.split_mode),
+        (&mut entry.params.main_gpu, &tp.main_gpu),
+        (&mut entry.params.api_key, &tp.api_key),
+        (&mut entry.params.reasoning, &tp.think),
+        (&mut entry.params.reasoning_format, &tp.reasoning_format),
+        (&mut entry.params.reasoning_budget, &tp.reasoning_budget),
+        (&mut entry.params.reasoning_effort, &tp.reasoning_effort),
+        (&mut entry.params.spec_type, &tp.spec_type),
+        (&mut entry.params.spec_draft_n_max, &tp.spec_draft_n_max),
+        (&mut entry.params.shard, &tp.shard),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    entry.params.jinja = tp.jinja;
+    entry.params.no_mmap = tp.no_mmap;
+    entry.params.mlock = tp.mlock;
+    entry.params.no_warmup = tp.no_warmup;
+    if tp.vision != "off" && !tp.mmproj.trim().is_empty() {
+        entry.mmproj = tp.mmproj.trim().to_string();
+    }
+}
+
+/// 将 Strata 脚本启动参数表单回写到模型库中的匹配模型条目。
+pub fn sync_strata_params_to_model(
+    entry: &mut crate::model_store::LlamaModel,
+    sp: &StrataTuneParams,
+) {
+    for (dst, src) in [
+        (&mut entry.params.ctx, &sp.context),
+        (&mut entry.params.parallel, &sp.parallel),
+        (&mut entry.params.kv, &sp.kv),
+        (&mut entry.params.drafting, &sp.drafting),
+        (&mut entry.params.draft, &sp.draft),
+        (&mut entry.params.draft_vocab, &sp.draft_vocab),
+        (&mut entry.params.mtp, &sp.mtp),
+        (&mut entry.params.split_engine, &sp.split_engine),
+        (&mut entry.params.gpu, &sp.gpu),
+        (&mut entry.params.idle_unload, &sp.idle_unload),
+        (&mut entry.params.kv_resident, &sp.kv_resident),
+        (&mut entry.params.turbo, &sp.turbo),
+        (&mut entry.params.kv_offload, &sp.kv_offload),
+    ] {
+        let v = src.trim();
+        if !v.is_empty() {
+            *dst = v.to_string();
+        }
+    }
+    entry.params.no_api_key = sp.no_api_key;
+    entry.params.lazy_load = sp.lazy_load;
+    entry.params.fast_kernels = sp.fast_kernels;
+    entry.params.deterministic = sp.deterministic;
+    entry.params.kv_prealloc = sp.kv_prealloc;
+    entry.params.tune_allow_small = sp.tune_allow_small;
+}
+

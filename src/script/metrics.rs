@@ -279,92 +279,193 @@ pub fn fetch_usage(port: &str) -> Option<TokenUsage> {
     parse_usage_prometheus(&body)
 }
 
-/// 缓存每个 Strata 脚本对应的 API Key，避免每秒拉用量时反复 spawn `strata.cmd`。
-fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String> {
-    // 优先用脚本头里手写的固定 @api_key（读文件微秒级）
+/// 读取 Strata 运行配置 JSON 里的有效 `api_key`（排除 `"none"` 和空串）。
+fn strata_config_api_key(s: &ModelScript) -> Option<String> {
+    let content = s.read_content();
+    let script_dir = s.path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let cfg_path = super::strata_run_config_path(&content, script_dir)?;
+    let raw = std::fs::read_to_string(&cfg_path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).ok()?;
+    match v.get("api_key") {
+        Some(serde_json::Value::String(k)) => {
+            let t = k.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Some(serde_json::Value::Array(arr)) => arr.iter().find_map(|x| {
+            let t = x.as_str()?.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }),
+        _ => None,
+    }
+}
+
+type StrataKeyCacheMap = std::collections::HashMap<String, (Option<String>, std::time::Instant)>;
+
+fn strata_script_key_cache() -> &'static std::sync::Mutex<StrataKeyCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<StrataKeyCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn strata_preset_key_cache() -> &'static std::sync::Mutex<StrataKeyCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<StrataKeyCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 零子进程快速读取脚本已知的 Strata API Key（设置页全局 Key → @api_key → 运行配置 JSON → 端口登记 → 正缓存）。
+fn strata_fast_api_key(s: &ModelScript, port: &str) -> Option<String> {
+    let gk = super::global_strata_api_key();
+    let gk_trim = gk.trim();
+    if !gk_trim.is_empty() && super::valid_api_key(gk_trim) {
+        return Some(gk_trim.to_string());
+    }
     if let Some(fixed) = super::read_meta(&s.path, "@api_key") {
         let t = fixed.trim();
         if !t.is_empty() {
             return Some(t.to_string());
         }
     }
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, String>>,
-    > = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(cfg_key) = strata_config_api_key(s) {
+        return Some(cfg_key);
+    }
+    if let Some(pk) = port_api_key(port) {
+        return Some(pk);
+    }
     let key_id = super::script_key(s);
-    if !force_refresh {
-        if let Ok(g) = map.lock() {
-            if let Some(k) = g.get(&key_id) {
-                return Some(k.clone());
+    if let Ok(g) = strata_script_key_cache().lock() {
+        if let Some((Some(k), _)) = g.get(&key_id) {
+            return Some(k.clone());
+        }
+    }
+    None
+}
+
+/// 零子进程快速读取模型库直启 Strata 已知 API Key（全局 Key → 端口登记 → 正缓存）。
+fn strata_fast_api_key_preset(cache_id: &str, port: &str) -> Option<String> {
+    let gk = super::global_strata_api_key();
+    let gk_trim = gk.trim();
+    if !gk_trim.is_empty() && super::valid_api_key(gk_trim) {
+        return Some(gk_trim.to_string());
+    }
+    if let Some(pk) = port_api_key(port) {
+        return Some(pk);
+    }
+    if let Ok(g) = strata_preset_key_cache().lock() {
+        if let Some((Some(k), _)) = g.get(cache_id) {
+            return Some(k.clone());
+        }
+    }
+    None
+}
+
+/// 缓存每个 Strata 脚本对应的 API Key（含负缓存 30s），避免无 preset 或免鉴权服务反复 spawn `strata.cmd`。
+fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String> {
+    // 最优先：设置页全局固定的 Strata API Key
+    let gk = super::global_strata_api_key();
+    let gk_trim = gk.trim();
+    if !gk_trim.is_empty() && super::valid_api_key(gk_trim) {
+        return Some(gk_trim.to_string());
+    }
+    // 其次：脚本头里手写的固定 @api_key（读文件微秒级）
+    if let Some(fixed) = super::read_meta(&s.path, "@api_key") {
+        let t = fixed.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    // 再次：运行配置 JSON 里的 api_key
+    if let Some(cfg_key) = strata_config_api_key(s) {
+        return Some(cfg_key);
+    }
+    let map = strata_script_key_cache();
+    let key_id = super::script_key(s);
+    let ttl = std::time::Duration::from_secs(30);
+    if let Ok(g) = map.lock() {
+        if let Some((cached, at)) = g.get(&key_id) {
+            match cached {
+                Some(k) if !force_refresh => return Some(k.clone()),
+                None if at.elapsed() < ttl => return None,
+                _ => {}
             }
         }
     }
-    let fresh = strata_api_key(s)?;
+    let fresh = strata_api_key(s);
     if let Ok(mut g) = map.lock() {
-        g.insert(key_id, fresh.clone());
+        g.insert(key_id, (fresh.clone(), std::time::Instant::now()));
     }
-    Some(fresh)
+    fresh
 }
 
-/// 缓存按 preset 名读取的 Strata API Key（供模型库直启 Strata 使用）。
+/// 缓存按 preset 名读取的 Strata API Key（含负缓存 30s，供模型库直启 Strata 使用）。
 fn strata_api_key_by_preset_cached(cache_id: &str, preset: &str, force_refresh: bool) -> Option<String> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, String>>,
-    > = std::sync::OnceLock::new();
-    let map = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if !force_refresh {
-        if let Ok(g) = map.lock() {
-            if let Some(k) = g.get(cache_id) {
-                return Some(k.clone());
+    let gk = super::global_strata_api_key();
+    let gk_trim = gk.trim();
+    if !gk_trim.is_empty() && super::valid_api_key(gk_trim) {
+        return Some(gk_trim.to_string());
+    }
+    let map = strata_preset_key_cache();
+    let ttl = std::time::Duration::from_secs(30);
+    if let Ok(g) = map.lock() {
+        if let Some((cached, at)) = g.get(cache_id) {
+            match cached {
+                Some(k) if !force_refresh => return Some(k.clone()),
+                None if at.elapsed() < ttl => return None,
+                _ => {}
             }
         }
     }
-    let fresh = strata_api_key_for_preset(preset)?;
+    let fresh = strata_api_key_for_preset(preset);
     if let Ok(mut g) = map.lock() {
-        g.insert(cache_id.to_string(), fresh.clone());
+        g.insert(cache_id.to_string(), (fresh.clone(), std::time::Instant::now()));
     }
-    Some(fresh)
+    fresh
 }
 
-/// 读 Strata 服务的 `/metrics/prometheus`（带 Bearer API Key）。
-/// 缓存的 key 失效（如模型重启换了新随机 key 返回 401）时自动刷新一次 key 再重试。
+/// 读 Strata 服务的 `/metrics/prometheus`（先用已知 Key / 无鉴权请求，仅 401/403 时才尝试刷新 Key）。
 pub fn fetch_usage_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
-    let key = strata_api_key_cached(s, false);
-    if let Some(body) = http_get_auth(port, "/metrics/prometheus", key.as_deref()) {
-        if let Some(u) = parse_usage_prometheus(&body) {
-            return Some(u);
-        }
-    }
-    // 可能模型重启换了随机 key，刷新一次 key 再试
-    let fresh = strata_api_key_cached(s, true);
-    if fresh != key {
-        if let Some(body) = http_get_auth(port, "/metrics/prometheus", fresh.as_deref()) {
-            if let Some(u) = parse_usage_prometheus(&body) {
-                return Some(u);
+    let key = strata_fast_api_key(s, port);
+    match http_get_auth_status(port, "/metrics/prometheus", key.as_deref()) {
+        Ok(body) => parse_usage_prometheus(&body),
+        Err(401 | 403) if strata_preset_from_script(s).is_some() => {
+            let fresh = strata_api_key_cached(s, key.is_some());
+            if fresh != key {
+                http_get_auth_status(port, "/metrics/prometheus", fresh.as_deref())
+                    .ok()
+                    .and_then(|body| parse_usage_prometheus(&body))
+            } else {
+                None
             }
         }
+        Err(_) => None,
     }
-    None
 }
 
-/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（按 preset 带 Bearer API Key，401 自动刷新重试）。
+/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（先用已知 Key / 无鉴权请求，仅 401/403 时才尝试刷新 Key）。
 pub fn fetch_usage_strata_preset(port: &str, cache_id: &str, preset: &str) -> Option<TokenUsage> {
-    let key = strata_api_key_by_preset_cached(cache_id, preset, false);
-    if let Some(body) = http_get_auth(port, "/metrics/prometheus", key.as_deref()) {
-        if let Some(u) = parse_usage_prometheus(&body) {
-            return Some(u);
-        }
-    }
-    let fresh = strata_api_key_by_preset_cached(cache_id, preset, true);
-    if fresh != key {
-        if let Some(body) = http_get_auth(port, "/metrics/prometheus", fresh.as_deref()) {
-            if let Some(u) = parse_usage_prometheus(&body) {
-                return Some(u);
+    let key = strata_fast_api_key_preset(cache_id, port);
+    match http_get_auth_status(port, "/metrics/prometheus", key.as_deref()) {
+        Ok(body) => parse_usage_prometheus(&body),
+        Err(401 | 403) => {
+            let fresh = strata_api_key_by_preset_cached(cache_id, preset, key.is_some());
+            if fresh != key {
+                http_get_auth_status(port, "/metrics/prometheus", fresh.as_deref())
+                    .ok()
+                    .and_then(|body| parse_usage_prometheus(&body))
+            } else {
+                None
             }
         }
+        Err(_) => None,
     }
-    None
 }
 
 /// 从 /metrics 原始文本解析出的 llama-server 浮点计数与速率。
@@ -577,6 +678,16 @@ fn port_api_key(port: &str) -> Option<String> {
         .cloned()
 }
 
+/// 读取当前端口登记的 Bearer API Key（供 UI「复制 Token」与快捷对话复用）。
+pub fn port_api_key_for(port: &str) -> Option<String> {
+    port_api_key(port)
+}
+
+/// 清除指定端口缓存的 Bearer API Key（服务停止或外部退出时调用）。
+pub fn clear_port_api_key(port: &str) {
+    set_port_api_key(port, "");
+}
+
 /// 对本机端口发一个极简 HTTP GET，只返回 200 响应体；连不上/非 200 一律 None。
 /// 若该端口登记了 API Key，自动附带 `Authorization: Bearer <key>`。
 fn http_get(port: &str, path: &str) -> Option<String> {
@@ -584,23 +695,28 @@ fn http_get(port: &str, path: &str) -> Option<String> {
     http_get_auth(port, path, key.as_deref())
 }
 
-/// 带可选 `Authorization: Bearer <token>` 头的极简 HTTP GET。
+/// 带可选 `Authorization: Bearer <token>` 头的极简 HTTP GET（只返回 200 响应体）。
 fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String> {
+    http_get_auth_status(port, path, bearer).ok()
+}
+
+/// 带可选 `Authorization: Bearer <token>` 头的极简 HTTP GET：200 返回 `Ok(body)`，非 200 返回 HTTP 状态码 `Err(code)`（连接/读取失败返回 `Err(0)`）。
+fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<String, u16> {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
 
     let addr = format!("127.0.0.1:{}", port);
-    let sock: SocketAddr = addr.parse().ok()?;
+    let sock: SocketAddr = addr.parse().map_err(|_| 0u16)?;
     // 端口没开时本机可能丢包而不是回 RST，所以必须带超时，不能裸 connect
-    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_millis(500)).ok()?;
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_millis(500)).map_err(|_| 0u16)?;
     stream
         .set_read_timeout(Some(Duration::from_millis(800)))
-        .ok()?;
+        .map_err(|_| 0u16)?;
     // 写也设个上限，避免对端不读时卡住调用线程
     stream
         .set_write_timeout(Some(Duration::from_millis(800)))
-        .ok()?;
+        .map_err(|_| 0u16)?;
 
     let auth_hdr = match bearer
         .map(|k| k.trim().replace(['\r', '\n'], ""))
@@ -613,7 +729,7 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
         "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Connection: close\r\n\r\n",
         path, port, auth_hdr
     );
-    stream.write_all(req.as_bytes()).ok()?;
+    stream.write_all(req.as_bytes()).map_err(|_| 0u16)?;
 
     // 对端不一定按 Connection: close 收尾，读超时后 read_to_end 会返回 Err；
     // 如果响应头带 Content-Length 或 Transfer-Encoding: chunked，读完后立刻返回，避免傻等 800ms 读超时。
@@ -665,16 +781,22 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
         }
     }
     let text = String::from_utf8_lossy(&buf);
-
-    // 只认 200：501（未实现 metrics）等一律判失败
-    if !(text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")) {
-        return None;
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return Err(0);
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return Err(status);
     }
-    let (_, body) = text.split_once("\r\n\r\n")?;
     if is_chunked {
-        Some(decode_chunked_body(body))
+        Ok(decode_chunked_body(body))
     } else {
-        Some(body.to_string())
+        Ok(body.to_string())
     }
 }
 
@@ -705,7 +827,8 @@ fn split_prometheus_metric_line(line: &str) -> Option<(&str, &str)> {
 
 /// 供快速对话测试使用的 Strata API Key 解析包装。
 pub fn resolve_strata_api_key(s: &ModelScript) -> Option<String> {
-    strata_api_key_cached(s, false)
+    let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
+    strata_fast_api_key(s, &port).or_else(|| strata_api_key_cached(s, false))
 }
 
 /// 供模型库直启 Strata 快速对话测试使用的 preset API Key 解析包装。
@@ -1303,37 +1426,19 @@ pub fn strata_api_key(s: &ModelScript) -> Option<String> {
     strata_api_key_for_preset(&preset)
 }
 
-fn strata_snapshot_with_key(cmd: &std::path::Path, port: &str, key: &str) -> Option<StrataSnapshot> {
-    let mut c = strata_cli_command(cmd);
-    c.args([
-        "monitor",
-        "--once",
-        "--output",
-        "json",
-        "--url",
-        &format!("http://127.0.0.1:{}", port),
-        "--credential-env",
-        "STRATA_API_KEY",
-        "--timeout",
-        "4",
-    ])
-    .env("STRATA_API_KEY", key);
-    let (ok, text) = crate::system::run_cmd_timeout(
-        c,
-        std::time::Duration::from_secs(10),
-        false,
-    );
-    if !ok {
-        return None;
-    }
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
+/// 解析 Strata `/v1/telemetry`（直接 JSON）或 `{"snapshot": ...}` 包装 JSON 为 `StrataSnapshot`。
+pub(super) fn parse_strata_telemetry_json(body: &str) -> Option<StrataSnapshot> {
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
     if end < start {
         return None;
     }
-    let v = serde_json::from_str::<serde_json::Value>(&text[start..=end]).ok()?;
-    let snap = &v["snapshot"];
-    if snap.is_null() {
+    let v = serde_json::from_str::<serde_json::Value>(&body[start..=end]).ok()?;
+    let snap = match v.get("snapshot") {
+        Some(s) if s.is_object() => s,
+        _ => &v,
+    };
+    if snap.get("rates").is_none() && snap.get("model").is_none() && snap.get("work").is_none() {
         return None;
     }
     Some(StrataSnapshot {
@@ -1348,40 +1453,44 @@ fn strata_snapshot_with_key(cmd: &std::path::Path, port: &str, key: &str) -> Opt
     })
 }
 
-/// 拉一次 strata 服务快照（`strata monitor --once --json`）。
-/// 缓存 key 失效（如模型重启换了新随机 key）时自动刷新一次 key 再重试。
+/// 通过本机 HTTP `GET /v1/telemetry` 零子进程拉取 Strata 实时快照。
+/// 先用已知 Key / 无鉴权直接请求；仅在 401/403 且存在 preset 时才刷新一次 preset key 并重试。
 pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
-    let cmd = strata_cmd_from_env()?;
     let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
-    let mut prev_key: Option<String> = None;
-    for attempt in 0..2 {
-        let key = strata_api_key_cached(s, attempt == 1)?;
-        if attempt == 1 && prev_key.as_deref() == Some(key.as_str()) {
-            return None;
+    let key0 = strata_fast_api_key(s, &port);
+    match http_get_auth_status(&port, "/v1/telemetry", key0.as_deref()) {
+        Ok(body) => parse_strata_telemetry_json(&body),
+        Err(401 | 403) if strata_preset_from_script(s).is_some() => {
+            let key1 = strata_api_key_cached(s, key0.is_some());
+            if key1 != key0 {
+                http_get_auth_status(&port, "/v1/telemetry", key1.as_deref())
+                    .ok()
+                    .and_then(|body| parse_strata_telemetry_json(&body))
+            } else {
+                None
+            }
         }
-        prev_key = Some(key.clone());
-        if let Some(st) = strata_snapshot_with_key(&cmd, &port, &key) {
-            return Some(st);
-        }
+        Err(_) => None,
     }
-    None
 }
 
-/// 拉一次模型库直启 Strata 服务的监控快照（按 preset 自动取 key 并在失效时刷新重试）。
+/// 通过本机 HTTP `GET /v1/telemetry` 零子进程拉取模型库直启 Strata 实时快照（支持无 key 服务与 401/403 preset key 重试）。
 pub fn strata_snapshot_by_preset(port: &str, cache_id: &str, preset: &str) -> Option<StrataSnapshot> {
-    let cmd = strata_cmd_from_env()?;
-    let mut prev_key: Option<String> = None;
-    for attempt in 0..2 {
-        let key = strata_api_key_by_preset_cached(cache_id, preset, attempt == 1)?;
-        if attempt == 1 && prev_key.as_deref() == Some(key.as_str()) {
-            return None;
+    let key0 = strata_fast_api_key_preset(cache_id, port);
+    match http_get_auth_status(port, "/v1/telemetry", key0.as_deref()) {
+        Ok(body) => parse_strata_telemetry_json(&body),
+        Err(401 | 403) => {
+            let key1 = strata_api_key_by_preset_cached(cache_id, preset, key0.is_some());
+            if key1 != key0 {
+                http_get_auth_status(port, "/v1/telemetry", key1.as_deref())
+                    .ok()
+                    .and_then(|body| parse_strata_telemetry_json(&body))
+            } else {
+                None
+            }
         }
-        prev_key = Some(key.clone());
-        if let Some(st) = strata_snapshot_with_key(&cmd, port, &key) {
-            return Some(st);
-        }
+        Err(_) => None,
     }
-    None
 }
 
 pub fn read_log_tail(s: &ModelScript, lines: usize) -> String {

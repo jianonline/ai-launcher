@@ -64,12 +64,10 @@ fn main() -> eframe::Result {
     let vsync = std::env::var("AI_LAUNCHER_VSYNC")
         .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
         .unwrap_or(true);
-    // 语言要在建窗之前定下来，窗口标题跟着走
+    // 语言要在建窗之前定下来，窗口标题跟着走（默认简体中文；存在外部语言包才加载对应语言）
     let cfg_head = config::Config::load();
-    i18n::set(match i18n::Lang::from_code(&cfg_head.lang) {
-        Some(l) => l,
-        None => i18n::detect(),
-    });
+    i18n::reload_packs();
+    let _ = i18n::set_by_code(&cfg_head.lang);
 /// 窗口/任务栏图标：assets/icon64.rgba（64x64 原始 RGBA，零依赖解码）
 fn app_icon() -> egui::IconData {
     egui::IconData {
@@ -108,7 +106,7 @@ enum Filter {
 }
 
 /// 左侧选中的条目：脚本（scripts/ 里的）或模型库模型（models.json）。
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum SelectedItem {
     Script(std::path::PathBuf), // 脚本路径（不同分类下编号会重复，不能只存编号）
     Model(String),  // 模型库模型名
@@ -210,7 +208,7 @@ pub(crate) enum BgUiResult {
     },
     PickedStrataExtraFile {
         cfg_path: std::path::PathBuf,
-        /// 0 = qwen4_mtp, 1 = ple_gguf, 2 = ngram, 3 = dflash
+        /// 0 = qwen4_mtp, 1 = ple_gguf, 2 = ngram, 3 = dflash, 4 = expert_profile, 5 = pack
         field: u8,
         path: Option<std::path::PathBuf>,
     },
@@ -238,7 +236,7 @@ pub(crate) enum BgUiResult {
 /// 用量统计的 Strata 鉴权目标（脚本或模型库直启 preset）。
 #[derive(Clone)]
 pub(crate) enum UsageStrata {
-    Script(script::ModelScript),
+    Script(Box<script::ModelScript>),
     ModelPreset { cache_id: String, preset: String },
 }
 
@@ -359,7 +357,12 @@ struct App {
     proxy_buf: String,
     proxy_synced: String,
     lan_port_chat_buf: String,
+    lan_port_strata_buf: String,
     lan_port_draw_buf: String,
+    /// 设置页全局 Strata API Key 输入缓冲与显隐状态
+    strata_api_key_cfg_buf: String,
+    strata_api_key_cfg_synced: String,
+    show_strata_api_key: bool,
     /// 环境检测结果 / 后台任务标志
     env_items: std::sync::Arc<std::sync::Mutex<Option<Vec<system::EnvItem>>>>,
     env_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -458,6 +461,11 @@ struct App {
     sidebar_running_only: bool,
     sidebar_broken_only: bool,
     sidebar_tag_filter: String,
+    /// 侧边栏多选模式、已选条目集合、区间连选锚点与批量删除二次确认时间戳
+    sidebar_multi_mode: bool,
+    sidebar_selected: std::collections::HashSet<SelectedItem>,
+    sidebar_anchor: Option<SelectedItem>,
+    confirm_sidebar_batch_delete: Option<std::time::Instant>,
     /// 外部占用端口一键结束进程的二次确认状态（6 秒内再点确认）
     confirm_kill_pid: Option<(u32, std::time::Instant)>,
     /// 模型库页搜索词、分类筛选（0=全部 / 1=llama.cpp / 2=Strata / 3=视觉 / 4=代码 / 5=推理 / 6=收藏 / 7=文件缺失）、自定义标签筛选与排序（0=默认置顶 / 1=名称 / 2=最近使用 / 3=文件大小 / 4=引擎）
@@ -557,10 +565,8 @@ impl App {
         engine::set_proxy(&cfg0.proxy);
         engine::set_github_token(&cfg0.github_token);
         system::set_strata_hint(&cfg0.strata_path);
-        i18n::set(match i18n::Lang::from_code(&cfg0.lang) {
-            Some(l) => l,
-            None => i18n::detect(),
-        });
+        i18n::reload_packs();
+        let _ = i18n::set_by_code(&cfg0.lang);
         // 主题：light / dark 明确指定，空则跟随系统
         // egui 0.29 用 ThemePreference 决定用哪套 style，set_visuals 会被它盖回去
         match cfg0.theme.as_str() {
@@ -604,6 +610,7 @@ impl App {
             }
         }
         script::set_lan_share(cfg0.lan_share);
+        script::set_strata_api_key(&cfg0.strata_api_key);
         let status = SystemStatus::default();
         // 如果上次退出前 engine-job.json 已经 done，启动时视为已处理，避免覆盖用户后来手动改过的路径
         let engine_job = engine::read_job();
@@ -614,7 +621,10 @@ impl App {
         let proxy_buf = cfg0.proxy.clone();
         let proxy_synced = cfg0.proxy.clone();
         let lan_port_chat_buf = cfg0.lan_port_chat.clone();
+        let lan_port_strata_buf = cfg0.lan_port_strata.clone();
         let lan_port_draw_buf = cfg0.lan_port_draw.clone();
+        let strata_api_key_cfg_buf = cfg0.strata_api_key.clone();
+        let strata_api_key_cfg_synced = cfg0.strata_api_key.clone();
         let hub_download_dir = if !cfg0.hub_download_dir.trim().is_empty() {
             cfg0.hub_download_dir.clone()
         } else {
@@ -661,6 +671,9 @@ impl App {
             strata_vision_cache: String::new(),
             strata_api_key_buf: String::new(),
             strata_api_key_saved: String::new(),
+            strata_api_key_cfg_buf,
+            strata_api_key_cfg_synced,
+            show_strata_api_key: false,
             strata_tune_key: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_tune_out: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
             strata_tune_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -697,6 +710,7 @@ impl App {
             proxy_buf,
             proxy_synced,
             lan_port_chat_buf,
+            lan_port_strata_buf,
             lan_port_draw_buf,
             env_items: std::sync::Arc::new(std::sync::Mutex::new(None)),
             env_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -754,6 +768,10 @@ impl App {
             sidebar_running_only: false,
             sidebar_broken_only: false,
             sidebar_tag_filter: String::new(),
+            sidebar_multi_mode: false,
+            sidebar_selected: std::collections::HashSet::new(),
+            sidebar_anchor: None,
+            confirm_sidebar_batch_delete: None,
             confirm_kill_pid: None,
             library_search: String::new(),
             library_filter: 0,
@@ -844,8 +862,8 @@ impl App {
         }
     }
 
-    /// strata 的指标（预填/解码/上下文/槽位）要从 `strata monitor --once --json` 拉，
-    /// 一次 1~3 秒，必须放后台并带指数退避冷却（2.5s → 5s → 15s），避免失败时高频起子进程。
+    /// strata 的指标（预填/解码/上下文/槽位）直接通过本机 HTTP `GET /v1/telemetry` 拉取（零子进程），
+    /// 放后台并带退避冷却，避免加载期或未就绪时频繁重试。
     fn spawn_strata_probe(&mut self, ctx: &egui::Context, s: &script::ModelScript) {
         use std::sync::atomic::Ordering;
         let skey = script::script_key(s);
@@ -1244,15 +1262,15 @@ impl App {
         self.log_gen = self.log_gen.wrapping_add(1);
     }
 
-    /// 局域网共享时该互斥组用的端口（对话 8090 / 绘图 8091），没开共享返回 None。
+    /// 局域网共享时按引擎类型分配端口（llama 8090 / Strata 8190 / 绘图 8091），没开共享返回 None。
     fn lan_port_for(&self, kind: script::ScriptKind) -> Option<String> {
         if !self.config.lan_share {
             return None;
         }
-        let p = if script::kind_group(kind) == 0 {
-            &self.config.lan_port_chat
-        } else {
-            &self.config.lan_port_draw
+        let p = match kind {
+            script::ScriptKind::Llama => &self.config.lan_port_chat,
+            script::ScriptKind::Strata => &self.config.lan_port_strata,
+            script::ScriptKind::Sd | script::ScriptKind::Diffusers => &self.config.lan_port_draw,
         };
         let p = p.trim();
         if p.is_empty() {
@@ -1381,6 +1399,8 @@ impl App {
                 && !launching.contains(&skey)
             {
                 script::clear_port_override(&skey);
+                script::clear_port_api_key(&lp);
+                s.port = script::configured_port(s);
             }
         }
         // 模型库直启的模型不在 self.scripts 里：单独统计运行/加载中的数量，供 update()
@@ -1395,6 +1415,7 @@ impl App {
             if let Some(lp) = script::port_override_for(&mkey) {
                 if !running && !loading && !script::port_listening(&lp) {
                     script::clear_port_override(&mkey);
+                    script::clear_port_api_key(&lp);
                 }
             }
             let port = script::port_override_for(&mkey).unwrap_or_else(|| {
@@ -1459,19 +1480,23 @@ impl App {
                 if s.running {
                     self.was_running.insert(key.clone());
                     running_keys.insert(key);
-                } else if self.was_running.remove(&key) && stopped.is_none() {
-                    stopped = Some((key, s.num.clone()));
+                } else if self.was_running.remove(&key) {
+                    script::clear_port_api_key(&s.port);
+                    if stopped.is_none() {
+                        let no = format!("{}{}", script::no_prefix(s.kind), s.num);
+                        stopped = Some((key, no));
+                    }
                 }
             }
-            if let Some((skey, num)) = stopped {
+            if let Some((skey, no)) = stopped {
                 let reason = self
                     .scripts
                     .iter()
                     .find(|s| script::script_key(s) == skey)
                     .and_then(script::log_tail_reason);
                 match reason {
-                    Some(r) => self.set_msg(crate::tf!("{} 号意外退出：{}", num, r), true),
-                    None => self.set_msg(crate::tf!("{} 号已停止", num), false),
+                    Some(r) => self.set_msg(crate::tf!("{} 号意外退出：{}", no, r), true),
+                    None => self.set_msg(crate::tf!("{} 号已停止", no), false),
                 }
             }
             // O(n) 清理已跑起来的 launching 记录
@@ -1851,6 +1876,7 @@ impl App {
         if self.switch_busy.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.last_launch = None;
         // 记录最近使用时间与最新文件体积，供「最近使用 / 文件大小」排序
         let now_ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1881,7 +1907,12 @@ impl App {
         };
         let strata_slot = self.strata_slot.clone();
         let all_scripts = self.scripts.clone();
-        let lan_port = self.lan_port_for(script::ScriptKind::Llama);
+        let model_kind = if eng == "strata" {
+            script::ScriptKind::Strata
+        } else {
+            script::ScriptKind::Llama
+        };
+        let lan_port = self.lan_port_for(model_kind);
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
         let ctx2 = ctx.clone();
@@ -1931,6 +1962,7 @@ impl App {
         if self.switch_busy.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.last_launch = None;
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
         let ctx2 = ctx.clone();

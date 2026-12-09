@@ -4,6 +4,7 @@ use crate::*;
 
 pub(super) struct SidebarActions {
     pub(super) delete_target: Option<SelectedItem>,
+    pub(super) batch_delete: bool,
     pub(super) reveal_target: Option<std::path::PathBuf>,
     pub(super) open_editor_target: Option<std::path::PathBuf>,
     pub(super) copy_url_target: Option<String>,
@@ -28,6 +29,7 @@ impl App {
     pub(super) fn handle_sidebar_actions(&mut self, ctx: &egui::Context, act: SidebarActions) {
         let SidebarActions {
             delete_target,
+            batch_delete,
             reveal_target,
             open_editor_target,
             copy_url_target,
@@ -78,7 +80,12 @@ impl App {
                     .ok()
                     .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
                     .unwrap_or_default();
-                let lan_port = self.lan_port_for(ScriptKind::Llama);
+                let model_kind = if script::resolve_engine(m) == "strata" {
+                    ScriptKind::Strata
+                } else {
+                    ScriptKind::Llama
+                };
+                let lan_port = self.lan_port_for(model_kind);
                 let cmd = script::format_model_launch_command(
                     &side_llama_dir,
                     &strata_bin,
@@ -126,7 +133,8 @@ impl App {
                     let busy = self.switch_busy.clone();
                     let slot = self.switch_result.clone();
                     let ctx2 = ctx.clone();
-                    self.set_msg(crate::tf!("正在启动 {} 号…", s.num), false);
+                    let no = format!("{}{}", script::no_prefix(s.kind), s.num);
+                    self.set_msg(crate::tf!("正在启动 {} 号…", no), false);
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(busy);
                         let res = script::start_script(&s, &all_scripts, &paths2, lan_port.as_deref());
@@ -152,7 +160,8 @@ impl App {
                     let busy = self.switch_busy.clone();
                     let slot = self.switch_result.clone();
                     let ctx2 = ctx.clone();
-                    self.set_msg(crate::tf!("正在停止 {} 号…", s.num), false);
+                    let no = format!("{}{}", script::no_prefix(s.kind), s.num);
+                    self.set_msg(crate::tf!("正在停止 {} 号…", no), false);
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(busy);
                         let msg = script::stop_script(&s);
@@ -232,81 +241,25 @@ impl App {
                 }
             }
         }
-        if let Some(sel) = delete_target {
-            match sel.clone() {
-                SelectedItem::Script(path) => {
-                    if let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() {
-                        if s.running || s.loading {
-                            self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
-                        } else if let Err(e) = std::fs::remove_file(&s.path) {
-                            self.set_msg(crate::tf!("删除失败：{}", e), true);
-                        } else {
-                            let skey = script::script_key(&s);
-                            script::clear_launch_pid(&skey);
-                            script::clear_launch_mark(&skey);
-                            script::clear_port_override(&skey);
-                            self.launching.remove(&skey);
-                            self.was_running.remove(&skey);
-                            if self.edit_script_port_key.as_deref() == Some(skey.as_str()) {
-                                self.edit_script_port_key = None;
-                            }
-                            if self.tune_num.as_deref() == Some(skey.as_str()) {
-                                self.tune_num = None;
-                            }
-                            if self.strata_params_num.as_deref() == Some(skey.as_str()) {
-                                self.strata_params_num = None;
-                            }
-                            if self.strata_meta_path.as_ref() == Some(&s.path) {
-                                self.strata_meta_path = None;
-                            }
-                            if self.comfy_num.as_deref() == Some(skey.as_str()) {
-                                self.comfy_num = None;
-                            }
-                            self.set_msg(crate::tf!("已删除 {} 号脚本", s.num), false);
-                            if self.selected.as_ref() == Some(&sel) {
-                                self.selected = None;
-                            }
-                            self.refresh();
-                        }
+        if batch_delete {
+            self.delete_sidebar_selected_batch();
+        } else if let Some(sel) = delete_target {
+            match sel {
+                SelectedItem::Script(path) => match self.delete_sidebar_script(&path) {
+                    Ok(no) => {
+                        self.set_msg(crate::tf!("已删除 {} 号脚本", no), false);
+                        self.refresh();
                     }
-                }
-                SelectedItem::Model(name) => {
-                    let is_running = self
-                        .model_store
-                        .models
-                        .iter()
-                        .find(|x| x.name == name)
-                        .is_some_and(|m| {
-                            let (r, l, _) = self.model_state(m);
-                            r || l
-                        });
-                    let is_tuning = self
-                        .tune_busy
-                        .load(std::sync::atomic::Ordering::SeqCst);
-                    if is_running || is_tuning {
-                        self.set_msg(i18n::t("模型在运行，先停止再删除"), true);
-                    } else {
-                        let mkey = format!("m:{}", name);
-                        script::clear_launch_pid(&mkey);
-                        script::clear_launch_mark(&mkey);
-                        script::clear_port_override(&mkey);
-                        self.model_states.remove(&name);
-                        if self
-                            .edit_key
-                            .as_deref()
-                            .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
-                        {
-                            self.edit_key = None;
-                        }
-                        self.model_store.remove(&name);
+                    Err(e) => self.set_msg(e, true),
+                },
+                SelectedItem::Model(name) => match self.delete_sidebar_model(&name) {
+                    Ok(()) => {
                         if self.save_models() {
                             self.set_msg(crate::tf!("已删除模型 {}", name), false);
                         }
-                        if self.selected.as_ref() == Some(&sel) {
-                            self.selected = None;
-                        }
                     }
-                }
+                    Err(e) => self.set_msg(e, true),
+                },
             }
         }
 
@@ -366,6 +319,174 @@ impl App {
                     }
                 }
             }
+        }
+    }
+
+    fn delete_sidebar_script(&mut self, path: &std::path::Path) -> Result<String, String> {
+        let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() else {
+            return Err(i18n::t("删除失败：脚本不存在").to_string());
+        };
+        if s.running || s.loading {
+            return Err(i18n::t("模型在运行，先停止再删除").to_string());
+        }
+        if let Err(e) = std::fs::remove_file(&s.path) {
+            return Err(crate::tf!("删除失败：{}", e));
+        }
+        let skey = script::script_key(&s);
+        script::clear_launch_pid(&skey);
+        script::clear_launch_mark(&skey);
+        script::clear_port_override(&skey);
+        script::clear_port_api_key(&s.port);
+        self.launching.remove(&skey);
+        self.was_running.remove(&skey);
+        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &skey) {
+            self.last_launch = None;
+        }
+        if self.edit_script_port_key.as_deref() == Some(skey.as_str()) {
+            self.edit_script_port_key = None;
+        }
+        if self.tune_num.as_deref() == Some(skey.as_str()) {
+            self.tune_num = None;
+        }
+        if self.strata_params_num.as_deref() == Some(skey.as_str()) {
+            self.strata_params_num = None;
+        }
+        if self.strata_meta_path.as_ref() == Some(&s.path) {
+            self.strata_meta_path = None;
+        }
+        if self.comfy_num.as_deref() == Some(skey.as_str()) {
+            self.comfy_num = None;
+        }
+        if matches!(&self.selected, Some(SelectedItem::Script(p)) if p == path) {
+            self.selected = None;
+        }
+        self.sidebar_selected
+            .remove(&SelectedItem::Script(path.to_path_buf()));
+        Ok(format!("{}{}", script::no_prefix(s.kind), s.num))
+    }
+
+    fn delete_sidebar_model(&mut self, name: &str) -> Result<(), String> {
+        let (is_running, mport) = self
+            .model_store
+            .models
+            .iter()
+            .find(|x| x.name == name)
+            .map(|m| {
+                let (r, l, p) = self.model_state(m);
+                (r || l, p)
+            })
+            .unwrap_or((false, String::new()));
+        let is_tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+        if is_running || is_tuning {
+            return Err(i18n::t("模型在运行，先停止再删除").to_string());
+        }
+        let mkey = format!("m:{}", name);
+        script::clear_launch_pid(&mkey);
+        script::clear_launch_mark(&mkey);
+        script::clear_port_override(&mkey);
+        if !mport.is_empty() {
+            script::clear_port_api_key(&mport);
+        }
+        self.model_states.remove(name);
+        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &mkey) {
+            self.last_launch = None;
+        }
+        if self
+            .edit_key
+            .as_deref()
+            .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
+        {
+            self.edit_key = None;
+        }
+        self.model_store.remove(name);
+        if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == name) {
+            self.selected = None;
+        }
+        self.sidebar_selected
+            .remove(&SelectedItem::Model(name.to_string()));
+        Ok(())
+    }
+
+    fn delete_sidebar_selected_batch(&mut self) {
+        let targets: Vec<SelectedItem> = self.sidebar_selected.iter().cloned().collect();
+        if targets.is_empty() {
+            return;
+        }
+        let mut del_scripts = 0usize;
+        let mut del_models = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+        let mut remaining: std::collections::HashSet<SelectedItem> =
+            std::collections::HashSet::new();
+
+        for item in targets {
+            match &item {
+                SelectedItem::Script(path) => {
+                    let active = self
+                        .scripts
+                        .iter()
+                        .find(|x| &x.path == path)
+                        .is_some_and(|s| s.running || s.loading);
+                    if active {
+                        skipped += 1;
+                        remaining.insert(item);
+                    } else if self.delete_sidebar_script(path).is_ok() {
+                        del_scripts += 1;
+                    } else {
+                        failed += 1;
+                        remaining.insert(item);
+                    }
+                }
+                SelectedItem::Model(name) => {
+                    let active = self
+                        .model_store
+                        .models
+                        .iter()
+                        .find(|x| &x.name == name)
+                        .is_some_and(|m| {
+                            let (r, l, _) = self.model_state(m);
+                            r || l
+                        })
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    if active {
+                        skipped += 1;
+                        remaining.insert(item);
+                    } else if self.delete_sidebar_model(name).is_ok() {
+                        del_models += 1;
+                    } else {
+                        failed += 1;
+                        remaining.insert(item);
+                    }
+                }
+            }
+        }
+
+        if del_models > 0 {
+            let _ = self.save_models();
+        }
+        if del_scripts > 0 {
+            self.refresh();
+        }
+        self.sidebar_selected = remaining;
+        self.confirm_sidebar_batch_delete = None;
+        if self.sidebar_selected.is_empty() {
+            self.sidebar_multi_mode = false;
+        }
+
+        let total = del_scripts + del_models;
+        if total > 0 {
+            let mut msg = crate::tf!("已批量删除 {} 项（脚本 {}、模型 {}）", total, del_scripts, del_models);
+            if skipped > 0 {
+                msg.push_str(&crate::tf!("，跳过 {} 项运行/调优中", skipped));
+            }
+            if failed > 0 {
+                msg.push_str(&crate::tf!("，{} 项删除失败", failed));
+            }
+            self.set_msg(msg, failed > 0);
+        } else if skipped > 0 && failed == 0 {
+            self.set_msg(i18n::t("所选条目均在运行或调优中，已跳过"), true);
+        } else if failed > 0 {
+            self.set_msg(crate::tf!("删除失败：{} 项", failed), true);
         }
     }
 }

@@ -37,26 +37,7 @@ impl App {
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
                     if is_json {
-                        match script::import_strata_json_config(
-                            &src,
-                            &self.scripts,
-                            &self.config.strata_path,
-                        ) {
-                            Ok(dst) => {
-                                let fname = dst
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                self.selected = Some(SelectedItem::Script(dst));
-                                self.tab = Tab::Tune;
-                                self.strata_meta_path = None;
-                                self.strata_params_num = None;
-                                self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
-                                self.refresh();
-                            }
-                            Err(e) => self.set_msg(e, true),
-                        }
+                        let _ = self.import_or_jump_strata_json(&src, Tab::Tune);
                     } else {
                         match self.import_script_file(&src) {
                             Ok((dst, msg)) => {
@@ -461,7 +442,9 @@ impl App {
                             0 => self.strata_extra_cfg.qwen4_mtp = ps,
                             1 => self.strata_extra_cfg.ple_gguf = ps,
                             2 => self.strata_extra_cfg.ngram = ps,
-                            _ => self.strata_extra_cfg.dflash = ps,
+                            3 => self.strata_extra_cfg.dflash = ps,
+                            4 => self.strata_extra_cfg.expert_profile = ps,
+                            _ => self.strata_extra_cfg.pack = ps,
                         }
                     }
                 }
@@ -533,11 +516,15 @@ impl App {
                             engine::set_github_token(&self.config.github_token);
                             system::set_strata_hint(&self.config.strata_path);
                             script::set_lan_share(self.config.lan_share);
+                            script::set_strata_api_key(&self.config.strata_api_key);
                             crate::ui::settings::invalidate_strata_engine_exe_cache();
-                            i18n::set(match i18n::Lang::from_code(&self.config.lang) {
-                                Some(l) => l,
-                                None => i18n::detect(),
-                            });
+                            i18n::reload_packs();
+                            if !i18n::set_by_code(&self.config.lang) {
+                                self.config.lang = "zh".to_string();
+                            }
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                                i18n::t("模型启动器").to_string(),
+                            ));
                             match self.config.theme.as_str() {
                                 "light" => ctx.set_theme(egui::ThemePreference::Light),
                                 "dark" => ctx.set_theme(egui::ThemePreference::Dark),
@@ -556,7 +543,10 @@ impl App {
                             self.proxy_buf = self.config.proxy.clone();
                             self.proxy_synced = self.config.proxy.clone();
                             self.lan_port_chat_buf = self.config.lan_port_chat.clone();
+                            self.lan_port_strata_buf = self.config.lan_port_strata.clone();
                             self.lan_port_draw_buf = self.config.lan_port_draw.clone();
+                            self.strata_api_key_cfg_buf = self.config.strata_api_key.clone();
+                            self.strata_api_key_cfg_synced = self.config.strata_api_key.clone();
                             self.llama_ver = None;
                             self.sd_ver = None;
                             self.comfy_ver = None;
@@ -757,6 +747,12 @@ impl App {
                         self.launching.insert(tkey.clone());
                         self.last_launch = Some((tkey, std::time::Instant::now()));
                     }
+                    self.strata_probe_at = None;
+                    self.strata_probe_fails
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut g) = self.strata_cache.lock() {
+                        *g = None;
+                    }
                     (msg, failed)
                 }
                 BgActionResult::Stop {
@@ -777,6 +773,12 @@ impl App {
                             }
                         }
                     }
+                    self.strata_probe_at = None;
+                    self.strata_probe_fails
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut g) = self.strata_cache.lock() {
+                        *g = None;
+                    }
                     if reset_tab {
                         self.tab = Tab::Detail;
                     }
@@ -789,6 +791,12 @@ impl App {
                         if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
                             self.last_launch = None;
                         }
+                    }
+                    self.strata_probe_at = None;
+                    self.strata_probe_fails
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut g) = self.strata_cache.lock() {
+                        *g = None;
                     }
                     (msg, failed)
                 }

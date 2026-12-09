@@ -1,0 +1,1985 @@
+//! Strata 运行配置 JSON（`strata-*.json`）的参数读写、视觉/伴随组件与脚本转换。
+
+use super::*;
+use std::path::{Path, PathBuf};
+
+/// 从 Strata 运行配置 JSON 中读取 `model_name`（供无 `--model` 的导入脚本作为调参目标）。
+pub fn strata_model_from_config(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).ok()?;
+    v.get("model_name")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// Strata 自己生成的 `run-*.bat` 不是 `strata launch`，而是
+/// `python …\serve\server.py --engine strata --config <run.json> --port …`：
+/// 引擎参数（上下文/KV/草稿…）在运行配置里，脚本行本身没有可写的开关。
+/// 返回 `--config` 指向的 JSON 路径（支持展开 `%VAR%` / `%~dp0` / `%LOCALAPPDATA%`）；没有就返回 None。
+pub fn strata_run_config_path(content: &str, script_dir: &Path) -> Option<PathBuf> {
+    for line in content.lines() {
+        if is_script_comment(line) {
+            continue;
+        }
+        let toks: Vec<String> = split_cmd_tokens(line);
+        for (i, tok) in toks.iter().enumerate() {
+            let raw = if let Some(v) = tok.strip_prefix("--config=") {
+                v
+            } else if tok == "--config" {
+                toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+            } else {
+                continue;
+            };
+            if raw.is_empty() || raw.starts_with('-') {
+                continue;
+            }
+            let expanded = expand_script_vars(raw, content, Some(script_dir));
+            if expanded.is_empty() || !expanded.to_ascii_lowercase().ends_with(".json") {
+                continue;
+            }
+            let p = Path::new(&expanded);
+            return Some(if p.is_absolute() || is_windows_abs_path(&expanded) {
+                p.to_path_buf()
+            } else {
+                script_dir.join(p)
+            });
+        }
+    }
+    None
+}
+
+/// 运行配置里能决定“上下文”的引擎 flag：按已有写法沿用，避免给同一引擎塞错别字。
+const STRATA_CTX_FLAGS: [&str; 4] = ["--max-context", "--max-ctx", "--context", "--ctx"];
+/// KV 格式的引擎 flag：Inkling 是 --kv-dtype，Qwen 类是 --kv。
+const STRATA_KV_FLAGS: [&str; 2] = ["--kv-dtype", "--kv"];
+
+fn json_arg_list(v: Option<&serde_json::Value>) -> Vec<String> {
+    v.and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|t| t.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_json_str(raw: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))
+}
+
+fn is_vision_mode_keyword(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "on" | "off" | "auto" | "cpu" | "gpu" | "yes" | "no"
+    )
+}
+
+/// 按「一个 flag + 它后面的值」分组（与 Strata 自身 user_args 的语义一致），兼容 `--flag=val`。
+fn arg_groups(args: &[String]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for a in args {
+        if a.starts_with("--") {
+            if let Some((flag, val)) = a.split_once('=') {
+                if !flag.is_empty() && !val.is_empty() {
+                    out.push(vec![flag.to_string(), val.to_string()]);
+                    continue;
+                }
+            }
+            out.push(vec![a.clone()]);
+        } else if out.is_empty() {
+            out.push(vec![a.clone()]);
+        } else if let Some(last) = out.last_mut() {
+            last.push(a.clone());
+        }
+    }
+    out
+}
+
+fn group_flag(g: &[String]) -> Option<&str> {
+    g.first()
+        .map(|s| s.as_str())
+        .filter(|s| s.starts_with("--"))
+}
+
+fn flag_present(args: &[String], flag: &str) -> bool {
+    arg_groups(args).iter().any(|g| group_flag(g) == Some(flag))
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    arg_groups(args)
+        .iter()
+        .find(|g| group_flag(g) == Some(flag))
+        .and_then(|g| g.get(1).cloned())
+}
+
+/// user_args 覆盖 args（同 flag 整组替换）。
+fn effective_args(args: &[String], user: &[String]) -> Vec<String> {
+    let ug = arg_groups(user);
+    let mine: Vec<&str> = ug.iter().filter_map(|g| group_flag(g)).collect();
+    let mut out: Vec<String> = Vec::new();
+    for g in arg_groups(args) {
+        if let Some(f) = group_flag(&g) {
+            if mine.contains(&f) {
+                continue;
+            }
+        }
+        out.extend(g);
+    }
+    out.extend(user.iter().cloned());
+    out
+}
+
+fn set_group(groups: &mut Vec<Vec<String>>, flag: &str, value: Option<String>) {
+    groups.retain(|g| group_flag(g) != Some(flag));
+    if let Some(v) = value {
+        groups.push(vec![flag.to_string(), v]);
+    }
+}
+
+/// UI 下拉框的 8k/16k… → 引擎要的 token 数。
+pub fn ctx_label_tokens(v: &str) -> Option<String> {
+    let s = v.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let (num, mult) = if let Some(n) = s.strip_suffix('k') {
+        (n, 1024u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 1024 * 1024)
+    } else {
+        (s.as_str(), 1)
+    };
+    num.trim().parse::<u64>().ok().map(|n| (n * mult).to_string())
+}
+
+fn ctx_tokens_label(v: &str) -> String {
+    match v.trim().parse::<u64>() {
+        Ok(n) if n >= 1024 && n % 1024 == 0 => format!("{}k", n / 1024),
+        _ => v.trim().to_string(),
+    }
+}
+
+/// 配置里没有任何上下文 flag 时，按架构选引擎认的那个名字。
+/// 猜错会让引擎启动即退（Qwen4 的 .strata 构建只认 `--max-ctx`），所以按
+/// Strata 自己 `strata_cli/launch/runner.py` 的规则来。
+fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[String]) -> &'static str {
+    let arch = cfg
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match arch.as_str() {
+        "qwen4exp_q4_lite" => {
+            let gguf = args.iter().any(|a| a.to_ascii_lowercase().ends_with(".gguf"));
+            if gguf { "--max-context" } else { "--max-ctx" }
+        }
+        "ling32" => "--ctx",
+        "hy4-flash" => "--context",
+        _ => "--max-context",
+    }
+}
+
+/// 已知架构在 `user_args` 未预设 `--kv`/`--kv-dtype` 时，返回对应的默认 KV flag 名；未知架构不猜。
+fn default_kv_flag(cfg: &serde_json::Map<String, serde_json::Value>) -> Option<&'static str> {
+    let arch = cfg
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match arch.as_str() {
+        "inkling2" | "inkling2_loop" => Some("--kv-dtype"),
+        "qwen4exp_q4_lite" | "qwen4exp" | "qwen35moe" | "hy4flash" | "hy_v4_flash" | "hy4-flash"
+        | "ling32" | "dsv41" => Some("--kv"),
+        _ => None,
+    }
+}
+
+fn gpu_value_to_string(v: &serde_json::Value) -> Option<String> {
+    if let Some(n) = v.as_u64() {
+        return Some(n.to_string());
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(arr) = v.as_array() {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(|x| x.as_u64().map(|n| n.to_string()))
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join(","));
+        }
+    }
+    None
+}
+
+/// 读运行配置里的实际引擎参数（args + user_args + 顶层字段），映射回启动器 UI 的字段。
+pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v = parse_json_str(&raw).ok()?;
+    let args = json_arg_list(v.get("args"));
+    let user = json_arg_list(v.get("user_args"));
+    let eff = effective_args(&args, &user);
+
+    let mut p = StrataTuneParams::default();
+    for flag in STRATA_CTX_FLAGS {
+        if let Some(v) = flag_value(&eff, flag) {
+            p.context = ctx_tokens_label(&v);
+            break;
+        }
+    }
+    p.parallel = flag_value(&eff, "--parallel").unwrap_or_default();
+    for flag in STRATA_KV_FLAGS {
+        if let Some(v) = flag_value(&eff, flag) {
+            p.kv = v;
+            break;
+        }
+    }
+    p.drafting = flag_value(&eff, "--drafting")
+        .or_else(|| v.get("drafting").and_then(|s| s.as_str()).map(str::to_string))
+        .unwrap_or_default();
+    if let Some(v) = flag_value(&eff, "--draft") {
+        p.draft = if v.eq_ignore_ascii_case("off") {
+            "off".to_string()
+        } else {
+            String::new()
+        };
+    }
+    if flag_present(&eff, "--turbo-max") {
+        p.turbo = "turbo-max".to_string();
+    } else if flag_present(&eff, "--turbo") {
+        p.turbo = "turbo".to_string();
+    }
+    p.fast_kernels = flag_present(&eff, "--fast-kernels");
+    p.kv_prealloc = flag_present(&eff, "--kv-prealloc");
+    p.kv_offload = flag_value(&eff, "--kv-offload").unwrap_or_default();
+    p.kv_resident = flag_value(&eff, "--kv-resident").unwrap_or_default();
+    p.gpu = flag_value(&eff, "--gpu")
+        .or_else(|| v.get("gpu").and_then(gpu_value_to_string))
+        .unwrap_or_default();
+    p.idle_unload = flag_value(&eff, "--idle-unload")
+        .or_else(|| {
+            v.get("idle_unload_minutes")
+                .and_then(|x| x.as_u64())
+                .map(|n| n.to_string())
+        })
+        .unwrap_or_default();
+    p.lazy_load = v.get("lazy_load").and_then(|x| x.as_bool()).unwrap_or(false);
+    Some(p)
+}
+
+/// 把启动参数写进运行配置的 `user_args`（Strata 官方给手工修改留的覆盖层），
+/// 引擎下次启动按 user_args 覆盖 args 生效；若用户明确清空了原本写在 `args` 里的可调开关，也一并从 `args` 移除。
+/// 返回“这份脚本形态没有对应引擎开关、没能写入”的参数名。
+pub fn save_strata_params_to_config(
+    path: &Path,
+    p: &StrataTuneParams,
+) -> std::io::Result<Vec<String>> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut v = parse_json_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    // 只改真正的 Strata 运行配置：脚本里的 --config 可能指向任意 JSON，
+    // 没有 args 数组就不当配置文件改（避免误伤别人的 JSON）。
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "不是 Strata 运行配置（缺少 args 数组）",
+        ));
+    }
+    let obj = v.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
+    })?;
+    let args = json_arg_list(obj.get("args"));
+    let user = json_arg_list(obj.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let mut base_groups = arg_groups(&args);
+    let mut base_changed = false;
+    let mut groups = arg_groups(&user);
+    let mut ignored: Vec<String> = Vec::new();
+    let clear_base = |base: &mut Vec<Vec<String>>, changed: &mut bool, flag: &str| {
+        let before = base.len();
+        base.retain(|g| group_flag(g) != Some(flag));
+        if base.len() != before {
+            *changed = true;
+        }
+    };
+
+    // 上下文：沿用配置里已有的 flag 名（各引擎/注入器写法不同）
+    for flag in STRATA_CTX_FLAGS {
+        set_group(&mut groups, flag, None);
+    }
+    match ctx_label_tokens(&p.context) {
+        Some(num) => {
+            let flag = STRATA_CTX_FLAGS
+                .iter()
+                .find(|f| flag_present(&eff, f))
+                .copied()
+                .unwrap_or_else(|| default_ctx_flag(obj, &eff));
+            set_group(&mut groups, flag, Some(num));
+        }
+        None if !p.context.trim().is_empty() => {
+            ignored.push("上下文".to_string());
+        }
+        None => {}
+    }
+
+    // 并行槽
+    set_group(&mut groups, "--parallel", None);
+    let par = p.parallel.trim();
+    if !par.is_empty() {
+        if par.parse::<u32>().is_ok_and(|n| n >= 1) {
+            set_group(&mut groups, "--parallel", Some(par.to_string()));
+        } else {
+            ignored.push("并行槽".to_string());
+        }
+    } else {
+        clear_base(&mut base_groups, &mut base_changed, "--parallel");
+    }
+
+    // KV 格式：配置里已有哪种写法就写哪种，未知架构不瞎猜，已知架构按架构默认 flag
+    for flag in STRATA_KV_FLAGS {
+        set_group(&mut groups, flag, None);
+    }
+    let kv = p.kv.trim();
+    if !kv.is_empty() {
+        let target_kv = STRATA_KV_FLAGS
+            .iter()
+            .copied()
+            .find(|f| flag_present(&eff, f))
+            .or_else(|| default_kv_flag(obj));
+        match target_kv {
+            Some(flag) => set_group(&mut groups, flag, Some(kv.to_string())),
+            None => ignored.push("KV 缓存".to_string()),
+        }
+    }
+
+    // 草稿开关（引擎只认 --draft off；“强制开启”交给引擎默认/配置，不能硬写 on）
+    match p.draft.trim() {
+        "off" => set_group(&mut groups, "--draft", Some("off".to_string())),
+        "on" => ignored.push("Inkling 草稿（强制开启）".to_string()),
+        _ => {
+            set_group(&mut groups, "--draft", None);
+            clear_base(&mut base_groups, &mut base_changed, "--draft");
+        }
+    }
+
+    // 加速模式：--turbo / --turbo-max 互斥
+    set_group(&mut groups, "--turbo", None);
+    set_group(&mut groups, "--turbo-max", None);
+    match p.turbo.trim() {
+        "turbo" => groups.push(vec!["--turbo".to_string()]),
+        "turbo-max" => groups.push(vec!["--turbo-max".to_string()]),
+        _ => {
+            clear_base(&mut base_groups, &mut base_changed, "--turbo");
+            clear_base(&mut base_groups, &mut base_changed, "--turbo-max");
+        }
+    }
+
+    // 独立布尔开关
+    for (flag, on) in [
+        ("--fast-kernels", p.fast_kernels),
+        ("--kv-prealloc", p.kv_prealloc),
+    ] {
+        set_group(&mut groups, flag, None);
+        if on {
+            groups.push(vec![flag.to_string()]);
+        } else {
+            clear_base(&mut base_groups, &mut base_changed, flag);
+        }
+    }
+
+    // KV 卸载策略 & 流式 KV 常驻显存
+    set_group(&mut groups, "--kv-offload", None);
+    let kvo = p.kv_offload.trim();
+    if !kvo.is_empty() {
+        set_group(&mut groups, "--kv-offload", Some(kvo.to_string()));
+    } else {
+        clear_base(&mut base_groups, &mut base_changed, "--kv-offload");
+    }
+    set_group(&mut groups, "--kv-resident", None);
+    let kvr = p.kv_resident.trim();
+    if !kvr.is_empty() {
+        if let Some(tokens) = ctx_label_tokens(kvr) {
+            set_group(&mut groups, "--kv-resident", Some(tokens));
+        } else {
+            ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
+        }
+    } else {
+        clear_base(&mut base_groups, &mut base_changed, "--kv-resident");
+    }
+
+    // 按需延迟加载（server.py 顶层 lazy_load 布尔字段）
+    if p.lazy_load {
+        obj.insert("lazy_load".to_string(), serde_json::Value::Bool(true));
+    } else if obj.contains_key("lazy_load") {
+        obj.insert("lazy_load".to_string(), serde_json::Value::Bool(false));
+    }
+
+    // 顶层 gpu 字段（支持单卡整数 0 或多卡逗号分隔如 "0,1"）
+    let gpu_s = p.gpu.trim();
+    if !gpu_s.is_empty() {
+        if let Ok(n) = gpu_s.parse::<u64>() {
+            obj.insert("gpu".to_string(), serde_json::Value::from(n));
+            set_group(&mut groups, "--gpu", None);
+        } else if gpu_s
+            .split(',')
+            .all(|part| !part.trim().is_empty() && part.trim().parse::<u64>().is_ok())
+        {
+            obj.insert("gpu".to_string(), serde_json::Value::String(gpu_s.to_string()));
+            set_group(&mut groups, "--gpu", Some(gpu_s.to_string()));
+        } else {
+            ignored.push("GPU 设备 (--gpu)".to_string());
+        }
+    } else {
+        set_group(&mut groups, "--gpu", None);
+        clear_base(&mut base_groups, &mut base_changed, "--gpu");
+    }
+
+    // 空闲自动卸载（顶层 idle_unload_minutes 整数字段，同时清掉残留 CLI --idle-unload）
+    set_group(&mut groups, "--idle-unload", None);
+    clear_base(&mut base_groups, &mut base_changed, "--idle-unload");
+    let idle_s = p.idle_unload.trim();
+    if idle_s.is_empty() {
+        obj.remove("idle_unload_minutes");
+    } else if let Ok(n) = idle_s.parse::<u64>() {
+        obj.insert("idle_unload_minutes".to_string(), serde_json::Value::from(n));
+    } else {
+        ignored.push("空闲卸载 (idle_unload_minutes)".to_string());
+    }
+
+    // 顶层 drafting 字段（Strata 0.2.29+ Qwen4 等运行配置原生支持 mtp / dflash2 / auto / off）
+    let is_qwen4 = obj
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .is_some_and(|a| a.eq_ignore_ascii_case("qwen4exp_q4_lite"));
+    let supports_top_drafting = is_qwen4
+        || obj.contains_key("drafting")
+        || matches!(p.drafting.trim(), "dflash2" | "mtp" | "auto" | "off");
+    if supports_top_drafting {
+        let dr = p.drafting.trim();
+        if dr.is_empty() {
+            obj.remove("drafting");
+        } else {
+            obj.insert("drafting".to_string(), serde_json::Value::String(dr.to_string()));
+        }
+    } else if !p.drafting.trim().is_empty() {
+        ignored.push("预测草稿 (--drafting)".to_string());
+    }
+
+    // 这些只有 `strata launch` 有，server.py + 运行配置的形态没有对应开关
+    for (v, label) in [
+        (&p.draft_vocab, "草稿词表 (--draft-vocab)"),
+        (&p.mtp, "MTP 层 (--mtp)"),
+        (&p.split_engine, "多卡切分 (--split-engine)"),
+    ] {
+        if !v.trim().is_empty() {
+            ignored.push(label.to_string());
+        }
+    }
+    if p.deterministic {
+        ignored.push("--deterministic".to_string());
+    }
+    if p.tune_allow_small {
+        ignored.push("--tune-allow-small".to_string());
+    }
+    if p.no_api_key {
+        ignored.push("--no-api-key".to_string());
+    }
+
+    if base_changed {
+        let flat_base: Vec<serde_json::Value> = base_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        obj.insert("args".to_string(), serde_json::Value::Array(flat_base.clone()));
+        if obj.contains_key("args_written") {
+            obj.insert("args_written".to_string(), serde_json::Value::Array(flat_base));
+        }
+    }
+
+    let flat: Vec<serde_json::Value> = groups
+        .iter()
+        .flatten()
+        .map(|s| serde_json::Value::String(s.clone()))
+        .collect();
+    obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+
+    let out = serde_json::to_string_pretty(&v)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::config::atomic_write(path, format!("{}\n", out).as_bytes())?;
+    Ok(ignored)
+}
+
+/// 从 Strata 运行配置 JSON 中读取端口（依次检查 `args` / `user_args` 里的 `--port`，再回退顶层 `port` 字段）。
+pub fn load_strata_port_from_config(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v = parse_json_str(&raw).ok()?;
+    let scan_args = |key: &str| -> Option<String> {
+        let arr = v.get(key)?.as_array()?;
+        let strs: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+        for (i, tok) in strs.iter().enumerate() {
+            let t = tok.trim();
+            if t == "--port" {
+                if let Some(next) = strs.get(i + 1).map(|s| s.trim()) {
+                    if super::is_valid_port_str(next) {
+                        return Some(next.to_string());
+                    }
+                }
+            } else if let Some(val) = t.strip_prefix("--port=").map(str::trim) {
+                if super::is_valid_port_str(val) {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
+    };
+    if let Some(p) = scan_args("user_args").or_else(|| scan_args("args")) {
+        return Some(p);
+    }
+    match v.get("port") {
+        Some(serde_json::Value::Number(n)) => {
+            let s = n.to_string();
+            if super::is_valid_port_str(&s) {
+                Some(s)
+            } else {
+                None
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if super::is_valid_port_str(t) {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 端口改动同步到运行配置的 `port` 字段（Strata 的实例记录/监控读它）。
+pub fn set_strata_config_port(path: &Path, port: &str) -> std::io::Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut v = parse_json_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "不是 Strata 运行配置（缺少 args 数组）",
+        ));
+    }
+    let n = port
+        .trim()
+        .parse::<u64>()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    v["port"] = serde_json::Value::from(n);
+    let out = serde_json::to_string_pretty(&v)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::config::atomic_write(path, format!("{}\n", out).as_bytes())
+}
+
+/// Strata 运行配置（strata-*.json）里的视觉配置。
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct StrataVisionConfig {
+    pub enabled: bool,
+    pub mmproj: String,
+    pub gpu: bool,
+    pub max_tokens: String,
+    pub threads: String,
+}
+
+/// 读取 Strata 运行配置中的视觉开关、mmproj 路径、设备（GPU/CPU）及 max_tokens/threads。
+pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v = parse_json_str(&raw).ok()?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return None;
+    }
+    let args = json_arg_list(v.get("args"));
+    let user = json_arg_list(v.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let vis = v.get("vision");
+    let mmproj = vis
+        .and_then(|o| o.get("mmproj"))
+        .and_then(|s| s.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .or_else(|| flag_value(&eff, "--vision").filter(|s| !is_vision_mode_keyword(s)))
+        .unwrap_or_default();
+    let gpu = vis
+        .and_then(|o| o.get("gpu"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or_else(|| {
+            v.get("ui_vision_device")
+                .and_then(|s| s.as_str())
+                .is_some_and(|s| {
+                    s.eq_ignore_ascii_case("yes")
+                        || s.eq_ignore_ascii_case("gpu")
+                        || s.eq_ignore_ascii_case("true")
+                })
+        });
+    let max_tokens = vis
+        .and_then(|o| o.get("max_tokens"))
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let threads = vis
+        .and_then(|o| o.get("threads"))
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let enabled = v
+        .get("ui_vision_enabled")
+        .and_then(|b| b.as_bool())
+        .unwrap_or_else(|| flag_present(&eff, "--vision") || !mmproj.is_empty());
+    Some(StrataVisionConfig {
+        enabled,
+        mmproj,
+        gpu,
+        max_tokens,
+        threads,
+    })
+}
+
+/// 将视觉开关、mmproj 路径、设备及 max_tokens/threads 写回 Strata 运行配置 JSON（兼容旧版 `vision` 对象与 Qwen4 `--vision <path>` 写法）。
+pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> std::io::Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut v = parse_json_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "不是 Strata 运行配置（缺少 args 数组）",
+        ));
+    }
+    let obj = v.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
+    })?;
+    obj.insert("ui_vision_enabled".to_string(), serde_json::Value::Bool(cfg.enabled));
+    let mm = cfg.mmproj.trim().to_string();
+    let args = json_arg_list(obj.get("args"));
+    let user = json_arg_list(obj.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let is_qwen4_vision = !obj.contains_key("vision")
+        && (obj
+            .get("arch")
+            .and_then(|a| a.as_str())
+            .is_some_and(|a| a.eq_ignore_ascii_case("qwen4exp_q4_lite"))
+            || obj.contains_key("ui_vision_device")
+            || flag_value(&eff, "--vision")
+                .is_some_and(|s| !is_vision_mode_keyword(&s)));
+
+    if is_qwen4_vision {
+        let dev = if !cfg.enabled {
+            "no"
+        } else if cfg.gpu {
+            "yes"
+        } else {
+            "cpu"
+        };
+        obj.insert(
+            "ui_vision_device".to_string(),
+            serde_json::Value::String(dev.to_string()),
+        );
+        let mut args_groups = arg_groups(&args);
+        let mut user_groups = arg_groups(&user);
+        set_group(&mut user_groups, "--vision", None);
+        if cfg.enabled && !mm.is_empty() {
+            set_group(&mut args_groups, "--vision", Some(mm.clone()));
+        } else {
+            set_group(&mut args_groups, "--vision", None);
+        }
+        let flat_args: Vec<serde_json::Value> = args_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        obj.insert("args".to_string(), serde_json::Value::Array(flat_args.clone()));
+        if obj.contains_key("args_written") {
+            obj.insert("args_written".to_string(), serde_json::Value::Array(flat_args));
+        }
+        let flat_user: Vec<serde_json::Value> = user_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        if !flat_user.is_empty() || obj.contains_key("user_args") {
+            obj.insert("user_args".to_string(), serde_json::Value::Array(flat_user));
+        }
+    } else {
+        let vis_val = obj
+            .entry("vision".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !vis_val.is_object() {
+            *vis_val = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(vis_obj) = vis_val.as_object_mut() {
+            vis_obj.insert("mmproj".to_string(), serde_json::Value::String(mm.clone()));
+            vis_obj.insert("gpu".to_string(), serde_json::Value::Bool(cfg.gpu));
+            if let Ok(n) = cfg.max_tokens.trim().parse::<u64>() {
+                if n > 0 {
+                    vis_obj.insert("max_tokens".to_string(), serde_json::Value::from(n));
+                }
+            }
+            if let Ok(n) = cfg.threads.trim().parse::<u64>() {
+                if n > 0 {
+                    vis_obj.insert("threads".to_string(), serde_json::Value::from(n));
+                }
+            }
+        }
+        // Strata 0.2.29 GSQ-RCO 等配置同时在 own_gguf_files.mmproj 记录视觉路径：同步更新以免 Strata 重复下载 mmproj-BF16.gguf
+        if !mm.is_empty() {
+            if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
+                own_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
+            }
+        }
+        if obj.contains_key("ui_vision_device") {
+            let dev = if !cfg.enabled {
+                "no"
+            } else if cfg.gpu {
+                "yes"
+            } else {
+                "cpu"
+            };
+            obj.insert(
+                "ui_vision_device".to_string(),
+                serde_json::Value::String(dev.to_string()),
+            );
+        }
+        // 同步 --vision 标志：开启时确保 args/user_args 中存在，关闭时整组移除以免残留值 token
+        let mut args_groups = arg_groups(&args);
+        let mut user_groups = arg_groups(&user);
+        if cfg.enabled {
+            if !flag_present(&args, "--vision") && !flag_present(&user, "--vision") {
+                user_groups.push(vec!["--vision".to_string()]);
+                let flat: Vec<serde_json::Value> = user_groups
+                    .iter()
+                    .flatten()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect();
+                obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+            }
+        } else {
+            let had_in_args = flag_present(&args, "--vision");
+            let had_in_user = flag_present(&user, "--vision");
+            if had_in_args {
+                set_group(&mut args_groups, "--vision", None);
+                let flat: Vec<serde_json::Value> = args_groups
+                    .iter()
+                    .flatten()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect();
+                obj.insert("args".to_string(), serde_json::Value::Array(flat));
+            }
+            if had_in_user {
+                set_group(&mut user_groups, "--vision", None);
+                let flat: Vec<serde_json::Value> = user_groups
+                    .iter()
+                    .flatten()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect();
+                obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+            }
+        }
+    }
+    let out = serde_json::to_string_pretty(&v)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::config::atomic_write(path, format!("{}\n", out).as_bytes())
+}
+
+/// Strata 运行配置（strata-*.json）的原生资源、Qwen4/多引擎加载项与投机高级字段。
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct StrataConfigExtra {
+    pub vram_reserve_mib: String,  // vram_reserve_mib / --vram-reserve-mib（显存预留 MiB）
+    pub resource_profile: String,  // ui_resource_profile（"" / performance / balanced / memory）
+    pub spec: String,              // --spec（投机步数，如 4 / 6）
+    pub spec_min_p: String,        // --spec-min-p（MTP 投机最小概率阈值，如 0.5）
+    pub dflash: String,            // --dflash（Strata 0.2.29+ DFlash2 草稿模型路径）
+    pub draft_conf: String,        // --draft-conf（DFlash2 草稿置信阈值，如 0.35）
+    pub draft_cap: String,         // --draft-cap（DFlash2 窗口上限，默认 6）
+    pub expert_cache: String,      // --expert-cache（auto / on / off / 数值）
+    pub prefill: String,           // --prefill（auto / 4096 等）
+    pub pack: String,              // --pack（Strata 模型 pack 目录路径）
+    pub native_gguf: String,       // --native（Strata 原生主干/GGUF 权重路径）
+    pub native_dense_gguf: String, // --native-dense-gguf（Qwen4 稠密层 GGUF 路径）
+    pub expert_profile: String,    // --expert-profile（MoE 专家路由表 .bin 路径）
+    pub ple_gguf: String,          // --ple-gguf（Qwen4 PLE 权重路径）
+    pub qwen4_mtp: String,         // qwen4_mtp 或 --mtp（Qwen4 MTP 文件 / mtp-rt-* 目录）
+    pub qwen4_mtp_mode: String,    // qwen4_mtp_mode（"" / auto / on / off）
+    pub qwen4_mtp_spec: String,    // qwen4_mtp_spec（Qwen4 MTP 投机步数，如 3）
+    pub mtp_uses_cli_flag: bool,   // true = 配置里使用 CLI `--mtp`（如 strata-engine），而非顶层 qwen4_mtp
+    pub ngram: String,             // --ngram / ngram / qwen4_ngram（Qwen4 N-gram 预测表路径）
+    pub thinking: String,          // thinking / ui_thinking_written（"" / on / off）
+    pub effort: String,            // effort（"" / low / medium / high）
+    pub tokenizer: String,         // tokenizer 目录路径
+    pub env_vars: String,          // 顶层 env 对象（每行 KEY=VALUE，如 STRATA_ROUTE_TAIL_SKIP=0）
+}
+
+fn format_env_map(v: Option<&serde_json::Value>) -> String {
+    let Some(obj) = v.and_then(|x| x.as_object()) else {
+        return String::new();
+    };
+    let mut pairs: Vec<(String, String)> = obj
+        .iter()
+        .filter_map(|(k, val)| {
+            let ks = k.trim();
+            if ks.is_empty() {
+                return None;
+            }
+            let vs = match val {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => return None,
+            };
+            Some((ks.to_string(), vs))
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs
+        .into_iter()
+        .map(|(k, val)| format!("{}={}", k, val))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 读取 Strata 运行配置中的资源档位、显存预留、Qwen4 加载项与投机/专家缓存参数。
+pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v = parse_json_str(&raw).ok()?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return None;
+    }
+    let args = json_arg_list(v.get("args"));
+    let user = json_arg_list(v.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let top_mtp = v
+        .get("qwen4_mtp")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cli_mtp = flag_value(&eff, "--mtp");
+    let (qwen4_mtp, mtp_uses_cli_flag) = match (top_mtp, cli_mtp) {
+        (Some(t), _) => (t, false),
+        (None, Some(c)) => (c, true),
+        (None, None) => (String::new(), false),
+    };
+    Some(StrataConfigExtra {
+        vram_reserve_mib: flag_value(&user, "--vram-reserve-mib")
+            .or_else(|| {
+                v.get("vram_reserve_mib")
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n.to_string())
+            })
+            .or_else(|| flag_value(&args, "--vram-reserve-mib"))
+            .unwrap_or_default(),
+        resource_profile: v
+            .get("ui_resource_profile")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        spec: flag_value(&eff, "--spec").unwrap_or_default(),
+        spec_min_p: flag_value(&eff, "--spec-min-p").unwrap_or_default(),
+        dflash: flag_value(&eff, "--dflash").unwrap_or_default(),
+        draft_conf: flag_value(&eff, "--draft-conf").unwrap_or_default(),
+        draft_cap: flag_value(&eff, "--draft-cap").unwrap_or_default(),
+        expert_cache: flag_value(&eff, "--expert-cache").unwrap_or_default(),
+        prefill: flag_value(&eff, "--prefill").unwrap_or_default(),
+        pack: flag_value(&eff, "--pack").unwrap_or_default(),
+        native_gguf: flag_value(&eff, "--native").unwrap_or_default(),
+        native_dense_gguf: flag_value(&eff, "--native-dense-gguf").unwrap_or_default(),
+        expert_profile: flag_value(&eff, "--expert-profile").unwrap_or_default(),
+        ple_gguf: flag_value(&eff, "--ple-gguf").unwrap_or_default(),
+        qwen4_mtp,
+        qwen4_mtp_mode: v
+            .get("qwen4_mtp_mode")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        qwen4_mtp_spec: v
+            .get("qwen4_mtp_spec")
+            .and_then(|x| x.as_u64())
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        mtp_uses_cli_flag,
+        ngram: flag_value(&eff, "--ngram")
+            .or_else(|| v.get("ngram").and_then(|s| s.as_str()).map(str::to_string))
+            .or_else(|| v.get("qwen4_ngram").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_default(),
+        thinking: v
+            .get("thinking")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        effort: v
+            .get("effort")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        tokenizer: v
+            .get("tokenizer")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        env_vars: format_env_map(v.get("env")),
+    })
+}
+
+/// 提取 Strata 运行配置中关联的全部模型与伴随组件（`(标签, 路径, 文件是否存在)`），供脚本详情页与模型库关联卡展示。
+pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(v) = parse_json_str(&raw) else {
+        return Vec::new();
+    };
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Vec::new();
+    }
+    let args = json_arg_list(v.get("args"));
+    let user = json_arg_list(v.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let mut out: Vec<(String, String, bool)> = Vec::new();
+    let norm_cmp = |s: &str| -> String {
+        let mut t = s.trim();
+        if let Some(r) = t.strip_prefix(r"\\?\") {
+            t = r;
+        }
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            t.replace('/', "\\").to_ascii_lowercase()
+        } else {
+            t.to_string()
+        }
+    };
+    let mut push = |label: &str, p: Option<String>| {
+        if let Some(s) = p {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                let exists = Path::new(trimmed).exists();
+                out.push((label.to_string(), trimmed.to_string(), exists));
+            }
+        }
+    };
+    let primary = strata_primary_model_file_from_config(path).or_else(|| {
+        flag_value(&eff, "--model")
+            .or_else(|| flag_value(&eff, "--pack"))
+            .or_else(|| flag_value(&eff, "--native"))
+    });
+    let primary_norm = primary.as_deref().map(norm_cmp).unwrap_or_default();
+    push("模型", primary.clone());
+
+    let ple = flag_value(&eff, "--ple-gguf");
+    let ple_norm = ple.as_deref().map(norm_cmp).unwrap_or_default();
+    if let Some(sh2) = v
+        .get("own_gguf_files")
+        .and_then(|o| o.get("shard2"))
+        .and_then(|s| s.as_str())
+        .map(str::to_string)
+    {
+        let n = norm_cmp(&sh2);
+        if n != primary_norm && n != ple_norm {
+            push("分片2", Some(sh2));
+        }
+    }
+    if let Some(pack) = flag_value(&eff, "--pack") {
+        if norm_cmp(&pack) != primary_norm {
+            push("Pack", Some(pack));
+        }
+    }
+    let native = flag_value(&eff, "--native");
+    let native_norm = native.as_deref().map(norm_cmp).unwrap_or_default();
+    if let Some(ref nat) = native {
+        if native_norm != primary_norm {
+            push("Native", Some(nat.clone()));
+        }
+    }
+    if let Some(dense) = flag_value(&eff, "--native-dense-gguf") {
+        let dn = norm_cmp(&dense);
+        if dn != primary_norm && dn != native_norm {
+            push("Dense", Some(dense));
+        }
+    }
+    push("PLE", ple);
+    push("Expert", flag_value(&eff, "--expert-profile"));
+    push(
+        "MTP",
+        v.get("qwen4_mtp")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| flag_value(&eff, "--mtp")),
+    );
+    push("DFlash2", flag_value(&eff, "--dflash"));
+    push(
+        "N-gram",
+        flag_value(&eff, "--ngram")
+            .or_else(|| v.get("ngram").and_then(|s| s.as_str()).map(str::to_string))
+            .or_else(|| v.get("qwen4_ngram").and_then(|s| s.as_str()).map(str::to_string)),
+    );
+    let vis_path = v
+        .get("vision")
+        .and_then(|o| o.get("mmproj"))
+        .and_then(|s| s.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| flag_value(&eff, "--vision").filter(|s| !is_vision_mode_keyword(s)));
+    push("视觉", vis_path);
+    push(
+        "Tokenizer",
+        v.get("tokenizer")
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
+    );
+    out
+}
+
+/// 从 Strata 运行配置中提取最适合「转入模型库」的主模型文件路径（优先真实 `.gguf`/`.strata` 文件，避免误取 `--pack` 目录）。
+pub fn strata_primary_model_file_from_config(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).ok()?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return None;
+    }
+    let args = json_arg_list(v.get("args"));
+    let user = json_arg_list(v.get("user_args"));
+    let eff = effective_args(&args, &user);
+    let own_shard1 = v
+        .get("own_gguf_files")
+        .and_then(|o| o.get("shard1"))
+        .and_then(|s| s.as_str())
+        .map(str::to_string);
+    let candidates = [
+        own_shard1,
+        flag_value(&eff, "--model"),
+        flag_value(&eff, "--native"),
+        flag_value(&eff, "--pack"),
+    ];
+    let looks_model_file = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        low.ends_with(".gguf") || low.ends_with(".strata") || Path::new(s).is_file()
+    };
+    for cand in candidates.iter().flatten() {
+        let t = cand.trim();
+        if !t.is_empty() && looks_model_file(t) {
+            return Some(t.to_string());
+        }
+    }
+    candidates
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+}
+
+/// 将 Strata 运行配置中的资源、Qwen4/多引擎加载项与投机高级字段写回 JSON（CLI 项写入 user_args 覆盖层；清空原 args 中可选项时同步清除）。
+pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> std::io::Result<()> {
+    let raw = std::fs::read_to_string(path)?;
+    let mut v = parse_json_str(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "不是 Strata 运行配置（缺少 args 数组）",
+        ));
+    }
+    let obj = v.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
+    })?;
+    let args_list = json_arg_list(obj.get("args"));
+    let mut base_groups = arg_groups(&args_list);
+    let mut base_changed = false;
+    let vr = extra.vram_reserve_mib.trim();
+    if vr.is_empty() {
+        obj.remove("vram_reserve_mib");
+        obj.remove("ui_reserve_applied");
+    } else {
+        let n = vr
+            .parse::<u64>()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        obj.insert("vram_reserve_mib".to_string(), serde_json::Value::from(n));
+        if obj.contains_key("ui_reserve_applied") {
+            obj.insert("ui_reserve_applied".to_string(), serde_json::Value::from(n));
+        }
+    }
+    let rp = extra.resource_profile.trim();
+    if rp.is_empty() {
+        obj.remove("ui_resource_profile");
+    } else {
+        obj.insert(
+            "ui_resource_profile".to_string(),
+            serde_json::Value::String(rp.to_string()),
+        );
+    }
+
+    for (key, val) in [
+        ("qwen4_mtp_mode", &extra.qwen4_mtp_mode),
+        ("thinking", &extra.thinking),
+        ("effort", &extra.effort),
+        ("tokenizer", &extra.tokenizer),
+    ] {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            obj.remove(key);
+        } else {
+            obj.insert(
+                key.to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+    let mtp_spec_trim = extra.qwen4_mtp_spec.trim();
+    if mtp_spec_trim.is_empty() {
+        obj.remove("qwen4_mtp_spec");
+    } else {
+        let n = mtp_spec_trim
+            .parse::<u64>()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        obj.insert("qwen4_mtp_spec".to_string(), serde_json::Value::from(n));
+    }
+    let ng_trim = extra.ngram.trim();
+    for ng_key in ["ngram", "qwen4_ngram"] {
+        if ng_trim.is_empty() {
+            obj.remove(ng_key);
+        } else if obj.contains_key(ng_key) {
+            obj.insert(
+                ng_key.to_string(),
+                serde_json::Value::String(ng_trim.to_string()),
+            );
+        }
+    }
+    let th_trim = extra.thinking.trim();
+    if th_trim.is_empty() {
+        obj.remove("ui_thinking_written");
+    } else if obj.contains_key("ui_thinking_written") {
+        obj.insert(
+            "ui_thinking_written".to_string(),
+            serde_json::Value::String(th_trim.to_string()),
+        );
+    }
+
+    let user = json_arg_list(obj.get("user_args"));
+    let mut groups = arg_groups(&user);
+    let mtp_cli_mode = extra.mtp_uses_cli_flag
+        || (!obj.contains_key("qwen4_mtp")
+            && (flag_present(&args_list, "--mtp")
+                || obj
+                    .get("exe")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("strata-engine"))));
+    let mtp_trim = extra.qwen4_mtp.trim();
+    if mtp_cli_mode || mtp_trim.is_empty() {
+        obj.remove("qwen4_mtp");
+    } else {
+        obj.insert(
+            "qwen4_mtp".to_string(),
+            serde_json::Value::String(mtp_trim.to_string()),
+        );
+    }
+
+    let env_trimmed = extra.env_vars.trim();
+    if env_trimmed.is_empty() {
+        obj.remove("env");
+    } else {
+        let mut env_map = serde_json::Map::new();
+        for line in env_trimmed.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, val)) = line.split_once('=') {
+                let kt = k.trim();
+                if !kt.is_empty() {
+                    env_map.insert(
+                        kt.to_string(),
+                        serde_json::Value::String(val.trim().to_string()),
+                    );
+                }
+            }
+        }
+        if env_map.is_empty() {
+            obj.remove("env");
+        } else {
+            obj.insert("env".to_string(), serde_json::Value::Object(env_map));
+        }
+    }
+
+    let clear_base = |base: &mut Vec<Vec<String>>, changed: &mut bool, flag: &str| {
+        let before = base.len();
+        base.retain(|g| group_flag(g) != Some(flag));
+        if base.len() != before {
+            *changed = true;
+        }
+    };
+
+    // 若原配置使用 CLI `--vram-reserve-mib`（如 Strata 0.2.29 GSQ-RCO），同步写入或清除
+    if !vr.is_empty()
+        && (flag_present(&args_list, "--vram-reserve-mib") || flag_present(&user, "--vram-reserve-mib"))
+    {
+        set_group(&mut groups, "--vram-reserve-mib", Some(vr.to_string()));
+    } else if vr.is_empty() {
+        set_group(&mut groups, "--vram-reserve-mib", None);
+        clear_base(&mut base_groups, &mut base_changed, "--vram-reserve-mib");
+    }
+
+    let mut cli_items: Vec<(&str, &str, bool)> = vec![
+        ("--spec", extra.spec.as_str(), true),
+        ("--spec-min-p", extra.spec_min_p.as_str(), true),
+        ("--dflash", extra.dflash.as_str(), true),
+        ("--draft-conf", extra.draft_conf.as_str(), true),
+        ("--draft-cap", extra.draft_cap.as_str(), true),
+        ("--expert-cache", extra.expert_cache.as_str(), true),
+        ("--prefill", extra.prefill.as_str(), true),
+        ("--ple-gguf", extra.ple_gguf.as_str(), true),
+        ("--ngram", extra.ngram.as_str(), true),
+        ("--expert-profile", extra.expert_profile.as_str(), true),
+        ("--pack", extra.pack.as_str(), false),
+        ("--native", extra.native_gguf.as_str(), false),
+        ("--native-dense-gguf", extra.native_dense_gguf.as_str(), false),
+    ];
+    if mtp_cli_mode {
+        cli_items.push(("--mtp", extra.qwen4_mtp.as_str(), true));
+    } else {
+        set_group(&mut groups, "--mtp", None);
+        clear_base(&mut base_groups, &mut base_changed, "--mtp");
+    }
+    for (flag, val, clear_from_base) in cli_items {
+        let trimmed = val.trim();
+        let base_val = flag_value(&args_list, flag);
+        if trimmed.is_empty() {
+            set_group(&mut groups, flag, None);
+            if clear_from_base {
+                clear_base(&mut base_groups, &mut base_changed, flag);
+            }
+        } else if base_val.as_deref() == Some(trimmed) {
+            // 与基础 args 完全一致时无需在 user_args 中重复写一份
+            set_group(&mut groups, flag, None);
+        } else {
+            set_group(&mut groups, flag, Some(trimmed.to_string()));
+        }
+    }
+
+    if base_changed {
+        let flat_base: Vec<serde_json::Value> = base_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        obj.insert("args".to_string(), serde_json::Value::Array(flat_base.clone()));
+        if obj.contains_key("args_written") {
+            obj.insert("args_written".to_string(), serde_json::Value::Array(flat_base));
+        }
+    }
+
+    let flat: Vec<serde_json::Value> = groups
+        .iter()
+        .flatten()
+        .map(|s| serde_json::Value::String(s.clone()))
+        .collect();
+    obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+
+    let out = serde_json::to_string_pretty(&v)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    crate::config::atomic_write(path, format!("{}\n", out).as_bytes())
+}
+
+/// 将 Strata 运行配置 JSON 中匹配 `old_paths` 的伴随组件路径（视觉 / PLE / MTP / N-gram / DFlash2 / Expert）统一改指 `new_path`。
+/// 返回 `Ok(true)` 表示至少更新了一处路径并成功写盘。
+pub fn repoint_strata_config_companion<F>(
+    path: &Path,
+    old_paths: &[String],
+    new_path: &str,
+    same_path: F,
+) -> std::io::Result<bool>
+where
+    F: Fn(&str, &str) -> bool,
+{
+    let mut changed = false;
+    if let Some(mut vcfg) = load_strata_vision_from_config(path) {
+        if !vcfg.mmproj.trim().is_empty() && old_paths.iter().any(|op| same_path(&vcfg.mmproj, op)) {
+            vcfg.mmproj = new_path.to_string();
+            save_strata_vision_to_config(path, &vcfg)?;
+            changed = true;
+        }
+    }
+    if let Some(mut extra) = load_strata_extra_from_config(path) {
+        let mut extra_changed = false;
+        for field in [
+            &mut extra.ple_gguf,
+            &mut extra.qwen4_mtp,
+            &mut extra.ngram,
+            &mut extra.dflash,
+            &mut extra.expert_profile,
+        ] {
+            if !field.trim().is_empty() && old_paths.iter().any(|op| same_path(field, op)) {
+                *field = new_path.to_string();
+                extra_changed = true;
+            }
+        }
+        if extra_changed {
+            save_strata_extra_to_config(path, &extra)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// 替换脚本中 `--config <旧.json>` 的路径为新 JSON 路径（用于原配置移动/删除后重新指定）。
+pub fn update_strata_run_config_path(content: &str, new_json: &str) -> String {
+    let clean = new_json.trim();
+    if clean.is_empty() {
+        return content.to_string();
+    }
+    let quoted = format!("\"{}\"", clean.trim_matches('"'));
+    let (out, hit) = replace_flag_non_comment(content, &["--config"], &quoted);
+    if hit {
+        out
+    } else {
+        content.to_string()
+    }
+}
+
+/// 将无 `--config` 的 Strata 脚本原地转换为 Strata 运行配置包装脚本（保留原编号、名称、端口与备注）。
+pub fn convert_script_to_strata_config(
+    sc: &ModelScript,
+    cfg_json: &Path,
+    strata_hint: &str,
+) -> Result<String, String> {
+    let raw = std::fs::read_to_string(cfg_json).map_err(|e| crate::tf!("读取配置失败：{}", e))?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))
+        .map_err(|e| crate::tf!("JSON 解析失败：{}", e))?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(crate::i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）").to_string());
+    }
+    let port = v
+        .get("port")
+        .and_then(|p| p.as_u64())
+        .filter(|&p| p > 0 && p <= 65535)
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| {
+            if sc.port.trim().is_empty() {
+                "8080".to_string()
+            } else {
+                sc.port.trim().to_string()
+            }
+        });
+    let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
+    let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
+    let abs_json = std::fs::canonicalize(cfg_json)
+        .unwrap_or_else(|_| cfg_json.to_path_buf())
+        .display()
+        .to_string();
+    let abs_json = abs_json
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&abs_json)
+        .to_string();
+    let existing_note = read_meta(&sc.path, "@note").unwrap_or_else(|| {
+        let fname = cfg_json
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("strata.json");
+        format!("关联 Strata 配置：{}", fname)
+    });
+    let num = &sc.num;
+    let name = &sc.name;
+    let is_bat = sc
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat"));
+    let content = if is_bat {
+        let cd_line = if work_dir.is_empty() {
+            String::new()
+        } else {
+            format!("cd /d \"{}\"\r\n", work_dir)
+        };
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {existing_note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host %LAN_HOST% --port %PORT%\r\n"
+        )
+    } else {
+        let cd_line = if work_dir.is_empty() {
+            String::new()
+        } else {
+            format!("cd \"{}\" || exit 1\n", work_dir)
+        };
+        format!(
+            "#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind strata\n# @port {port}\n# @note {existing_note}\n\nif [ \"${{1:-}}\" = \"--stop\" ]; then exit 0; fi\nPORT={port}\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
+        )
+    };
+    sc.write_content(&content)
+        .map_err(|e| crate::tf!("保存失败：{}", e))?;
+    Ok(abs_json)
+}
+
+/// 导入外部 `.bat`/`.sh` 脚本复制到 `scripts/<kind>/` 前，将相对路径或 `%~dp0` 引用的
+/// `--config`、`-m`/`--model`/`--model-path`、`--mmproj` 及 `MODEL=`/`MMPROJ=` 改写为基于原目录的规范绝对路径，
+/// 防止脚本挪进 `scripts/` 目录后找不到同目录下的 JSON 配置或模型文件。
+pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String {
+    let mut out = content.to_string();
+    let canonical_str = |p: &Path| -> String {
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = abs.display().to_string();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let resolve_if_relative = |raw: &str, require_exists: bool| -> Option<String> {
+        let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let has_dp0 = trimmed.to_ascii_lowercase().contains("%~dp0");
+        let p_raw = Path::new(trimmed);
+        // 已经是绝对路径且不含 %~dp0 则不动
+        if !has_dp0 && (p_raw.is_absolute() || is_windows_abs_path(trimmed)) {
+            return None;
+        }
+        // 含未展开环境变量（非 %~dp0）且不在脚本内定义时保守不动
+        let expanded = expand_script_vars(trimmed, content, Some(src_dir));
+        if expanded.is_empty() || expanded.contains('%') || expanded.contains('$') {
+            return None;
+        }
+        let p_exp = Path::new(&expanded);
+        #[allow(unused_mut)]
+        let mut cand = if p_exp.is_absolute() || is_windows_abs_path(&expanded) {
+            p_exp.to_path_buf()
+        } else {
+            src_dir.join(p_exp)
+        };
+        #[cfg(not(target_os = "windows"))]
+        if !cand.exists() && expanded.contains('\\') {
+            let slash_exp = expanded.replace('\\', "/");
+            let alt = src_dir.join(slash_exp);
+            if alt.exists() || !require_exists {
+                cand = alt;
+            }
+        }
+        if require_exists && !cand.exists() {
+            return None;
+        }
+        Some(canonical_str(&cand))
+    };
+
+    // 1. 命令行开关：--config（.json 允许相对路径直接转绝对）、-m / --model / --model-path / --mmproj（仅目标存在时转绝对）
+    let mut flag_targets: Vec<(&[&str], bool)> = vec![
+        (&["--config"], false),
+        (&["--model-path", "--model", "-m"], true),
+        (&["--mmproj"], true),
+        (&["--shard"], true),
+        (&["--ple-gguf"], true),
+        (&["--ngram"], true),
+        (&["--dflash"], true),
+        (&["--mtp"], true),
+        (&["--expert-profile"], true),
+        (&["--pack"], true),
+        (&["--native"], true),
+        (&["--native-dense-gguf"], true),
+    ];
+    for (aliases, require_exists) in flag_targets.drain(..) {
+        let mut found_raw: Option<String> = None;
+        'scan: for line in out.lines() {
+            if is_script_comment(line) || is_var_assign_line(line) {
+                continue;
+            }
+            let toks = split_cmd_tokens(line);
+            for (i, tok) in toks.iter().enumerate() {
+                for f in aliases {
+                    let cand = if let Some(v) = tok.strip_prefix(&format!("{}=", f)) {
+                        v
+                    } else if tok == f {
+                        toks.get(i + 1).map(|s| s.as_str()).unwrap_or("")
+                    } else {
+                        continue;
+                    };
+                    if !cand.is_empty() && !cand.starts_with('-') {
+                        found_raw = Some(cand.to_string());
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if let Some(raw_val) = found_raw {
+            if aliases[0] == "--config" && !raw_val.to_ascii_lowercase().ends_with(".json") {
+                continue;
+            }
+            if let Some(abs) = resolve_if_relative(&raw_val, require_exists) {
+                let formatted = if abs.contains(char::is_whitespace) || aliases[0] == "--config" {
+                    format!("\"{}\"", abs)
+                } else {
+                    abs
+                };
+                let (next, hit) = replace_flag_non_comment(&out, aliases, &formatted);
+                if hit {
+                    out = next;
+                }
+            }
+        }
+    }
+
+    // 2. 变量赋值行、工作目录切换（cd /d "%~dp0"、cd "$(dirname "$0")"）与行首相对可执行文件路径
+    let crlf = out.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let trailing_nl = out.ends_with('\n');
+    let abs_src_dir = canonical_str(src_dir);
+    let mut changed_lines = false;
+    let mut new_lines: Vec<String> = Vec::new();
+    for raw_line in out.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let mut replaced_line: Option<String> = None;
+        if !is_script_comment(line) {
+            let trimmed = line.trim();
+            let low = trimmed.to_ascii_lowercase();
+            // 2a. 工作目录切换：cd /d "%~dp0" / cd "%~dp0" / cd "$(dirname "$0")"
+            if low == "cd /d \"%~dp0\"" || low == "cd /d %~dp0" || low == "cd /d \"%~dp0\\\"" {
+                replaced_line = Some(format!("cd /d \"{}\"", abs_src_dir));
+            } else if low == "cd \"%~dp0\""
+                || low == "cd %~dp0"
+                || low == "cd \"%~dp0\\\""
+                || low == "cd \"$(dirname \"$0\")\""
+                || low == "cd \"$(dirname -- \"$0\")\""
+                || low == "cd $(dirname \"$0\")"
+            {
+                replaced_line = Some(format!("cd \"{}\"", abs_src_dir));
+            }
+            // 2b. 变量赋值行：MODEL / MMPROJ / BIN / SERVER / LLAMA_DIR
+            if replaced_line.is_none() {
+                for key in ["MODEL", "MMPROJ", "NGRAM", "SHARD", "PLE", "BIN", "SERVER", "LLAMA_DIR"] {
+                    let key_eq = format!("{}=", key);
+                    if low.starts_with("set ") || low.starts_with("set\t") {
+                        let rest = trimmed[3..].trim();
+                        let quoted = rest.starts_with('"') && rest.ends_with('"');
+                        let inner = rest.trim_matches('"');
+                        if let Some(val) = inner.strip_prefix(&key_eq) {
+                            if let Some(abs) = resolve_if_relative(val, true) {
+                                replaced_line = Some(if quoted || abs.contains(char::is_whitespace) {
+                                    format!("set \"{}={}\"", key, abs)
+                                } else {
+                                    format!("set {}={}", key, abs)
+                                });
+                                break;
+                            }
+                        }
+                    } else if let Some(val) = trimmed.strip_prefix(&key_eq) {
+                        if let Some(abs) = resolve_if_relative(val, true) {
+                            replaced_line = Some(format!("{}=\"{}\"", key, abs));
+                            break;
+                        }
+                    }
+                }
+            }
+            // 2c. 行首相对可执行文件路径（如 .\llama-server.exe / ./llama-server / "%~dp0strata.exe"）
+            if replaced_line.is_none() && !is_var_assign_line(line) {
+                let lead_ws_len = line.len() - line.trim_start().len();
+                let lead_ws = &line[..lead_ws_len];
+                let rest = &line[lead_ws_len..];
+                let (first_span, first_unquoted) = if let Some(r) = rest.strip_prefix('"') {
+                    if let Some(end) = r.find('"') {
+                        (&rest[..end + 2], &r[..end])
+                    } else {
+                        (rest, r)
+                    }
+                } else {
+                    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                    (&rest[..end], &rest[..end])
+                };
+                let looks_rel_exe = first_unquoted.starts_with("./")
+                    || first_unquoted.starts_with(".\\")
+                    || first_unquoted.starts_with("../")
+                    || first_unquoted.starts_with("..\\")
+                    || first_unquoted.to_ascii_lowercase().contains("%~dp0")
+                    || first_unquoted.contains('/')
+                    || first_unquoted.contains('\\');
+                if looks_rel_exe {
+                    if let Some(abs) = resolve_if_relative(first_unquoted, true) {
+                        if Path::new(&abs).is_file() {
+                            let formatted = if abs.contains(char::is_whitespace) || first_span.starts_with('"') {
+                                format!("\"{}\"", abs)
+                            } else {
+                                abs
+                            };
+                            replaced_line = Some(format!(
+                                "{}{}{}",
+                                lead_ws,
+                                formatted,
+                                &rest[first_span.len()..]
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rl) = replaced_line {
+            new_lines.push(rl);
+            changed_lines = true;
+        } else {
+            new_lines.push(line.to_string());
+        }
+    }
+    if changed_lines {
+        out = new_lines.join(nl);
+        if trailing_nl {
+            out.push_str(nl);
+        }
+    }
+    out
+}
+
+/// 判断文件是否为 Strata 生成的运行配置 JSON（如 `strata-iq3_xxs.json`）。
+pub fn is_strata_json_config(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if !is_json {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{FEFF}')) else {
+        return false;
+    };
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return false;
+    }
+    let exe_strata = v
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("strata"));
+    exe_strata
+        || v.get("model_name").and_then(|s| s.as_str()).is_some()
+        || v.get("vision").and_then(|o| o.get("mmproj")).is_some()
+        || v.get("tokenizer").and_then(|s| s.as_str()).is_some()
+}
+
+/// 根据 Strata 运行配置的 `cwd` 与设置页路径，解析出 `(work_dir, python, server_py)`。
+pub(in crate::script) fn resolve_strata_server_entry(cwd: &str, strata_hint: &str) -> (String, String, String) {
+    let cwd_trim = cwd.trim();
+    let hint_trim = strata_hint.trim();
+    let mut work_dir = if !cwd_trim.is_empty() {
+        cwd_trim.to_string()
+    } else {
+        hint_trim.to_string()
+    };
+    let sep = std::path::MAIN_SEPARATOR;
+    let mut server_py = if !work_dir.is_empty() {
+        let cand = Path::new(&work_dir).join("serve").join("server.py");
+        if cand.is_file() {
+            cand.display().to_string()
+        } else {
+            format!("{}{}serve{}server.py", work_dir.trim_end_matches(['/', '\\']), sep, sep)
+        }
+    } else {
+        format!("serve{}server.py", sep)
+    };
+    // 若 cwd 下找不到 serve/server.py，依次探测 cwd/control、cwd/terminal、strata_hint 及其 components/control
+    if !Path::new(&server_py).is_file() {
+        let mut dir_cands: Vec<PathBuf> = Vec::new();
+        if !cwd_trim.is_empty() {
+            let cwd_p = Path::new(cwd_trim);
+            dir_cands.push(cwd_p.join("control"));
+            dir_cands.push(cwd_p.join("terminal"));
+        }
+        if !hint_trim.is_empty() {
+            let hp = Path::new(hint_trim);
+            dir_cands.push(hp.to_path_buf());
+            dir_cands.push(hp.join("control"));
+            dir_cands.push(hp.join("terminal"));
+        }
+        let mut found = false;
+        for base in dir_cands {
+            let cand = base.join("serve").join("server.py");
+            if cand.is_file() {
+                work_dir = base.display().to_string();
+                server_py = cand.display().to_string();
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            let mut ctrl_roots: Vec<PathBuf> = Vec::new();
+            if !hint_trim.is_empty() {
+                ctrl_roots.push(Path::new(hint_trim).join("components").join("control"));
+            }
+            if let Some(comp_dir) = crate::system::strata_components_dir_with_hint(
+                if hint_trim.is_empty() { None } else { Some(hint_trim) },
+            ) {
+                let c = comp_dir.join("control");
+                if !ctrl_roots.contains(&c) {
+                    ctrl_roots.push(c);
+                }
+            }
+            for ctrl in ctrl_roots {
+                if let Ok(rd) = std::fs::read_dir(ctrl) {
+                    let mut vers: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+                    vers.sort_by(|a, b| {
+                        let key = |p: &Path| -> Vec<u32> {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("")
+                                .split('.')
+                                .map(|s| s.parse::<u32>().unwrap_or(0))
+                                .collect()
+                        };
+                        key(b).cmp(&key(a))
+                    });
+                    for ver_dir in vers {
+                        let cand = ver_dir.join("serve").join("server.py");
+                        if cand.is_file() {
+                            work_dir = ver_dir.display().to_string();
+                            server_py = cand.display().to_string();
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+        }
+    }
+    // 查找 Strata 自带嵌入式 Python / .venv，找不到则回退系统 python/python3
+    let py_rels: &[&str] = if cfg!(windows) {
+        &["python\\python.exe", ".venv\\Scripts\\python.exe", "venv\\Scripts\\python.exe"]
+    } else {
+        &["python/bin/python3", "python/bin/python", ".venv/bin/python3", ".venv/bin/python", "venv/bin/python3"]
+    };
+    let mut python = if cfg!(windows) { "python".to_string() } else { "python3".to_string() };
+    let mut probe_bases: Vec<PathBuf> = Vec::new();
+    if !work_dir.is_empty() {
+        let wd = PathBuf::from(&work_dir);
+        probe_bases.push(wd.clone());
+        if let Some(p) = wd.parent() {
+            probe_bases.push(p.to_path_buf());
+            if let Some(p2) = p.parent() {
+                probe_bases.push(p2.to_path_buf());
+                if let Some(p3) = p2.parent() {
+                    probe_bases.push(p3.to_path_buf());
+                }
+            }
+        }
+    }
+    if !hint_trim.is_empty() {
+        let hp = PathBuf::from(hint_trim);
+        probe_bases.push(hp.clone());
+        probe_bases.push(hp.join("control"));
+    }
+    'find_py: for base in probe_bases {
+        for rel in py_rels {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                python = cand.display().to_string();
+                break 'find_py;
+            }
+        }
+    }
+    (work_dir, python, server_py)
+}
+
+/// 将 Strata 运行配置 JSON（如 `strata-iq3_xxs.json`）导入为 `scripts/strata/` 下的启动包装脚本。
+/// 保留原 JSON 的全部参数（--pack / --ple-gguf / --mtp / vision 等），并无缝接入启动器的端口、参数与视觉编辑。
+pub fn import_strata_json_config(
+    src: &Path,
+    existing: &[ModelScript],
+    strata_hint: &str,
+) -> Result<PathBuf, String> {
+    let raw = std::fs::read_to_string(src).map_err(|e| crate::tf!("读取配置失败：{}", e))?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))
+        .map_err(|e| crate::tf!("JSON 解析失败：{}", e))?;
+    if !v.get("args").is_some_and(|a| a.is_array()) {
+        return Err(crate::i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）").to_string());
+    }
+    let model_name = v
+        .get("model_name")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            src.file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "strata-model".to_string());
+    let port = v
+        .get("port")
+        .and_then(|p| p.as_u64())
+        .filter(|&p| p > 0 && p <= 65535)
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "8080".to_string());
+    let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
+    let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
+
+    // 获取规范化的绝对路径（Windows 下去掉 \\?\ 前缀，避免 cmd/python 不认）
+    let abs_json = std::fs::canonicalize(src)
+        .unwrap_or_else(|_| src.to_path_buf())
+        .display()
+        .to_string();
+    let abs_json = abs_json
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&abs_json)
+        .to_string();
+    let json_fname = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("strata.json");
+
+    let used: std::collections::HashSet<u32> = existing
+        .iter()
+        .filter(|s| s.kind == ScriptKind::Strata)
+        .filter_map(|s| s.num.parse::<u32>().ok())
+        .collect();
+    let next_num = (1u32..=99).find(|n| !used.contains(n)).unwrap_or(99);
+    let num = format!("{:02}", next_num);
+    let safe_name: String = model_name
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let safe_name = safe_name.trim().to_string();
+    let safe_name = if safe_name.is_empty() { "strata".to_string() } else { safe_name };
+
+    let dir = scripts_dir().join(kind_dir(ScriptKind::Strata));
+    std::fs::create_dir_all(&dir).map_err(|e| crate::tf!("创建脚本目录失败：{}", e))?;
+    let ext = if cfg!(windows) { "bat" } else { "sh" };
+    let mut dst = dir.join(format!("{}-{}.{}", num, safe_name, ext));
+    if dst.exists() {
+        for n in 2usize..=999 {
+            let cand = dir.join(format!("{}-{}-{}.{}", num, safe_name, n, ext));
+            if !cand.exists() {
+                dst = cand;
+                break;
+            }
+        }
+    }
+
+    let note = format!("从 Strata 配置导入：{}", json_fname);
+    let content = if cfg!(windows) {
+        let cd_line = if work_dir.is_empty() {
+            String::new()
+        } else {
+            format!("cd /d \"{}\"\r\n", work_dir)
+        };
+        format!(
+            "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {model_name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host %LAN_HOST% --port %PORT%\r\n"
+        )
+    } else {
+        let cd_line = if work_dir.is_empty() {
+            String::new()
+        } else {
+            format!("cd \"{}\" || exit 1\n", work_dir)
+        };
+        format!(
+            "#!/usr/bin/env bash\n# @num {num}\n# @name {model_name}\n# @kind strata\n# @port {port}\n# @note {note}\n\nif [ \"${{1:-}}\" = \"--stop\" ]; then exit 0; fi\nPORT={port}\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
+        )
+    };
+
+    crate::config::atomic_write(&dst, content.as_bytes())
+        .map_err(|e| crate::tf!("写入启动脚本失败：{}", e))?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(dst)
+}
+
+/// 将 `ModelParams` 转为 `StrataTuneParams`（用于模型库 Strata 页一键回写关联 `strata-*.json`）。
+pub fn model_params_to_strata_params(p: &crate::model_store::ModelParams) -> StrataTuneParams {
+    StrataTuneParams {
+        context: p.ctx.trim().to_string(),
+        parallel: p.parallel.trim().to_string(),
+        kv: p.kv.trim().to_string(),
+        drafting: p.drafting.trim().to_string(),
+        draft: p.draft.trim().to_string(),
+        draft_vocab: p.draft_vocab.trim().to_string(),
+        mtp: p.mtp.trim().to_string(),
+        split_engine: p.split_engine.trim().to_string(),
+        gpu: p.gpu.trim().to_string(),
+        idle_unload: p.idle_unload.trim().to_string(),
+        kv_resident: p.kv_resident.trim().to_string(),
+        no_api_key: p.no_api_key,
+        lazy_load: p.lazy_load,
+        turbo: p.turbo.trim().to_string(),
+        fast_kernels: p.fast_kernels,
+        deterministic: p.deterministic,
+        kv_prealloc: p.kv_prealloc,
+        kv_offload: p.kv_offload.trim().to_string(),
+        tune_allow_small: p.tune_allow_small,
+    }
+}
+
+/// 从 `strata-*.json` 运行配置同步 Strata 启动参数、视觉模式/mmproj、PLE/N-gram 与 API Key 到 `ModelParams` 与 `mmproj`。
+pub fn apply_strata_config_to_model(
+    cfg_path: &Path,
+    params: &mut crate::model_store::ModelParams,
+    mmproj: &mut String,
+) -> bool {
+    let Some(sp) = load_strata_params_from_config(cfg_path) else {
+        return false;
+    };
+    params.ctx = sp.context;
+    params.parallel = sp.parallel;
+    params.kv = sp.kv;
+    params.drafting = sp.drafting;
+    params.draft = sp.draft;
+    params.turbo = sp.turbo;
+    params.fast_kernels = sp.fast_kernels;
+    params.kv_prealloc = sp.kv_prealloc;
+    params.kv_offload = sp.kv_offload;
+    params.kv_resident = sp.kv_resident;
+    params.gpu = sp.gpu;
+    params.idle_unload = sp.idle_unload;
+    params.lazy_load = sp.lazy_load;
+    if let Some(ex) = load_strata_extra_from_config(cfg_path) {
+        if !ex.ple_gguf.trim().is_empty() {
+            params.ple_gguf = ex.ple_gguf.trim().to_string();
+        }
+        if !ex.ngram.trim().is_empty() {
+            params.ngram = ex.ngram.trim().to_string();
+        }
+        if params.mtp.trim().is_empty() {
+            let mmode = ex.qwen4_mtp_mode.trim().to_ascii_lowercase();
+            if matches!(mmode.as_str(), "off" | "on") {
+                params.mtp = mmode;
+            }
+        }
+        let th = ex.thinking.trim().to_ascii_lowercase();
+        if matches!(th.as_str(), "on" | "off") {
+            params.reasoning = th;
+        }
+        let ef = ex.effort.trim().to_ascii_lowercase();
+        if !ef.is_empty() {
+            params.reasoning_effort = ef;
+        }
+    }
+    if let Some(vc) = load_strata_vision_from_config(cfg_path) {
+        params.vision = if !vc.enabled {
+            "off".to_string()
+        } else if vc.gpu {
+            "gpu".to_string()
+        } else {
+            "cpu".to_string()
+        };
+        if mmproj.trim().is_empty() && !vc.mmproj.trim().is_empty() {
+            *mmproj = vc.mmproj.trim().to_string();
+        }
+    }
+    if params.api_key.trim().is_empty() {
+        if let Some(k) = read_strata_config_api_key(cfg_path) {
+            params.api_key = k;
+        }
+    }
+    true
+}
+

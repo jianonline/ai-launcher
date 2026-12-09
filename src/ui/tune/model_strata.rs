@@ -34,6 +34,86 @@ impl App {
                 }
                 let mut dirty = false;
 
+                let strata_bin = self.strata_bin_cached();
+                let matched_cfg = matched_strata_cfg_cached(ui.ctx(), &m.path, &strata_bin);
+                if let Some(ref cfg_path) = matched_cfg {
+                    let cfg_name = cfg_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("strata.json")
+                        .to_string();
+                    let mut write_json = false;
+                    let mut reload_json = false;
+                    ui.group(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(crate::tf!(
+                                    "直启将复用已安装的 Strata 运行配置：{}",
+                                    cfg_name
+                                ))
+                                .size(11.5),
+                            )
+                            .on_hover_text(cfg_path.display().to_string());
+                            if ui
+                                .small_button(i18n::t("将当前参数写入关联 JSON"))
+                                .clicked()
+                            {
+                                write_json = true;
+                            }
+                            if ui
+                                .small_button(i18n::t("从关联 JSON 重新读取"))
+                                .clicked()
+                            {
+                                reload_json = true;
+                            }
+                        });
+                    });
+                    if write_json {
+                        let sp = script::model_params_to_strata_params(&self.m_edit);
+                        match script::save_strata_params_to_config(cfg_path, &sp) {
+                            Ok(ignored) => {
+                                invalidate_strata_cfg_companions_cache(cfg_path);
+                                let note = if ignored.is_empty() {
+                                    String::new()
+                                } else {
+                                    crate::tf!("；该脚本形态不支持：{}", ignored.join("、"))
+                                };
+                                self.set_msg(
+                                    crate::tf!("已将参数写回 {}，下次启动生效{}", cfg_name, note),
+                                    false,
+                                );
+                            }
+                            Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                        }
+                    }
+                    if reload_json {
+                        if let Some(entry) =
+                            self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                        {
+                            if script::apply_strata_config_to_model(
+                                cfg_path,
+                                &mut entry.params,
+                                &mut entry.mmproj,
+                            ) {
+                                self.m_edit = entry.params.clone();
+                                self.edit_mmproj = entry.mmproj.clone();
+                                if self.save_models() {
+                                    invalidate_matched_strata_cfg_cache();
+                                    self.strata_cfg_path = Some(cfg_path.to_path_buf());
+                                    self.strata_extra_cfg =
+                                        script::load_strata_extra_from_config(cfg_path)
+                                            .unwrap_or_default();
+                                    self.set_msg(
+                                        crate::tf!("已从 {} 重新读取 Strata 参数", cfg_name),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+
                 // 常用场景一键预设
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
@@ -432,20 +512,73 @@ impl App {
                         });
                         ui.end_row();
 
-                        ui.label("API Key (--api-key)");
+                        param_label(
+                            ui,
+                            i18n::t("思考开关 (--thinking)"),
+                            i18n::t("控制 Qwen4 等支持原生思考链的模型是否启用思考输出（on / off）"),
+                        );
                         ui.horizontal(|ui| {
-                            let r = ui.add_enabled(
-                                !self.m_edit.no_api_key,
-                                egui::TextEdit::singleline(&mut self.m_edit.api_key)
-                                    .password(true)
-                                    .desired_width(180.0)
-                                    .hint_text(i18n::t("留空 = strata 自动生成")),
-                            );
-                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                dirty = true;
+                            let cur_th = self.m_edit.reasoning.trim().to_ascii_lowercase();
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("on", "on"),
+                                ("off", "off"),
+                            ] {
+                                if theme::pill(ui, l, cur_th == v).clicked() {
+                                    self.m_edit.reasoning = v.to_string();
+                                    dirty = true;
+                                }
                             }
-                            if ui.checkbox(&mut self.m_edit.no_api_key, "--no-api-key").changed() {
-                                dirty = true;
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("推理强度 (--effort)"),
+                            i18n::t("strata launch 原生推理强度档位（off / low / high / xhigh）"),
+                        );
+                        ui.horizontal(|ui| {
+                            let cur_ef = self.m_edit.reasoning_effort.trim().to_ascii_lowercase();
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("off", "off"),
+                                ("low", "low"),
+                                ("high", "high"),
+                                ("xhigh", "xhigh"),
+                            ] {
+                                if theme::pill(ui, l, cur_ef == v).clicked() {
+                                    self.m_edit.reasoning_effort = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("API Key (--api-key)");
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let r = ui.add_enabled(
+                                    !self.m_edit.no_api_key,
+                                    egui::TextEdit::singleline(&mut self.m_edit.api_key)
+                                        .password(true)
+                                        .desired_width(180.0)
+                                        .hint_text(i18n::t("留空 = strata 自动生成")),
+                                );
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    dirty = true;
+                                }
+                                if ui.checkbox(&mut self.m_edit.no_api_key, "--no-api-key").changed() {
+                                    dirty = true;
+                                }
+                            });
+                            if !self.config.strata_api_key.trim().is_empty() {
+                                ui.label(
+                                    egui::RichText::new(i18n::t(
+                                        "已由设置页全局 Strata API Key 接管（清除全局 Key 后此处才生效）",
+                                    ))
+                                    .color(theme::WARN)
+                                    .size(11.0),
+                                );
                             }
                         });
                         ui.end_row();
@@ -555,6 +688,15 @@ impl App {
                 );
 
                 ui.add_space(12.0);
+                if let Some(ref cfg_path) = matched_cfg {
+                    self.render_strata_config_extra_panel(
+                        ui,
+                        cfg_path,
+                        &format!("m_{}", m.name),
+                        None,
+                    );
+                    ui.add_space(8.0);
+                }
                 let save_clicked = ui.button(i18n::t("保存参数")).clicked();
                 if save_clicked || dirty {
                     let trimmed_key = self.m_edit.api_key.trim().to_string();

@@ -68,8 +68,89 @@ impl App {
         let (mrunning, mloading, mport) = self.model_state(&m);
         let mactive = mrunning || mloading;
         let is_strata = script::resolve_engine(&m) == "strata";
-        let eng_label = if is_strata { "strata" } else { "llama" };
-        ui.label(egui::RichText::new(crate::tf!("{} · 端口 {}", eng_label, mport)).weak());
+        let strata_series = if is_strata {
+            script::identify_strata_model(&m)
+        } else {
+            None
+        };
+        if let Some(ref si) = strata_series {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(crate::tf!(
+                        "strata · {} ({}) · 端口 {}",
+                        si.series,
+                        si.component,
+                        mport
+                    ))
+                    .weak(),
+                );
+                if let Ok(guard) = self.strata_engines.lock() {
+                    if let Some(engines) = guard.as_ref() {
+                        let matched = engines.iter().find(|e| {
+                            (!si.shape.is_empty() && e.shape == si.shape)
+                                || (!si.component.is_empty()
+                                    && e.component_id.eq_ignore_ascii_case(&si.component))
+                        });
+                        if let Some(eng) = matched {
+                            theme::chip(
+                                ui,
+                                &format!("✓ {} {}", si.component, eng.version),
+                                egui::Color32::from_rgb(80, 200, 120),
+                            );
+                        } else if !si.shape.is_empty() {
+                            theme::chip(
+                                ui,
+                                &crate::tf!("⚠ 缺少 {}", si.component),
+                                theme::WARN,
+                            );
+                        }
+                    }
+                }
+            });
+        } else {
+            let eng_label = if is_strata { "strata" } else { "llama" };
+            ui.label(egui::RichText::new(crate::tf!("{} · 端口 {}", eng_label, mport)).weak());
+        }
+        let linked_script_info: Option<(std::path::PathBuf, String, String, bool, bool, String)> = self
+            .find_linked_script_for_model(ctx, &m)
+            .map(|ls| {
+                let lno = format!("{}{}", script::no_prefix(ls.kind), ls.num);
+                (
+                    ls.path.clone(),
+                    lno,
+                    ls.name.clone(),
+                    ls.running,
+                    ls.loading,
+                    ls.port.clone(),
+                )
+            });
+        if let Some((ref lpath, ref lno, ref lname, ls_r, ls_l, ref lport)) = linked_script_info {
+            let mut jump_to_script = false;
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                theme::chip(
+                    ui,
+                    &crate::tf!("关联脚本：{} · {}", lno, lname),
+                    egui::Color32::from_rgb(120, 170, 255),
+                );
+                if ui.small_button(i18n::t("跳转脚本")).clicked() {
+                    jump_to_script = true;
+                }
+                if !mactive && (ls_r || ls_l) {
+                    ui.colored_label(
+                        theme::WARN,
+                        crate::tf!("同模型正通过脚本 {} 运行中（:{}）", lno, lport),
+                    );
+                }
+            });
+            if jump_to_script {
+                self.selected = Some(SelectedItem::Script(lpath.clone()));
+                self.edit_key = None;
+                self.tab = Tab::Detail;
+                self.refresh_selected_log();
+                return;
+            }
+        }
         ui.add_space(8.0);
 
         // 状态卡片（和脚本详情一致，窄窗自动换行防裁切）
@@ -93,9 +174,9 @@ impl App {
             status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
         });
 
-        // 运行时指标：Strata 走 strata monitor，llama.cpp 走日志 + /metrics + /props
+        // 运行时指标：Strata 走 HTTP /v1/telemetry，llama.cpp 走日志 + /metrics + /props
         if is_strata {
-            if mactive {
+            if mrunning {
                 self.spawn_strata_model_probe(ui.ctx(), &m, &mport);
             }
             let mkey = format!("m:{}", m.name);
@@ -139,10 +220,21 @@ impl App {
                     .add_enabled(!bg_busy, egui::Button::new(i18n::t("复制 API Token")))
                     .clicked()
                 {
-                    if m.params.no_api_key {
+                    let global = script::global_strata_api_key();
+                    if !global.trim().is_empty() {
+                        let k = global.trim().to_string();
+                        ui.ctx().copy_text(k.clone());
+                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                    } else if m.params.no_api_key {
                         self.set_msg(i18n::t("当前模型以 --no-api-key 启动，无需 API Token"), false);
                     } else if !m.params.api_key.trim().is_empty() {
                         let k = m.params.api_key.trim().to_string();
+                        ui.ctx().copy_text(k.clone());
+                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                    } else if let Some(pk) =
+                        script::port_api_key_for(&mport).filter(|s| !s.trim().is_empty())
+                    {
+                        let k = pk.trim().to_string();
                         ui.ctx().copy_text(k.clone());
                         self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
                     } else {
@@ -152,6 +244,11 @@ impl App {
                                 Some(k) => BgUiResult::CopyText {
                                     msg: crate::tf!("已复制 API Token：{}", k),
                                     text: k,
+                                },
+                                None if mrunning => BgUiResult::Toast {
+                                    msg: i18n::t("当前 Strata 配置未启用 API Key（免鉴权）")
+                                        .to_string(),
+                                    err: false,
                                 },
                                 None => BgUiResult::Toast {
                                     msg: i18n::t("取不到 API Token：请先启动一次该 Strata 模型再复制")

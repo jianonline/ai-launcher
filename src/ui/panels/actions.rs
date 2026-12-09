@@ -3,6 +3,103 @@
 use crate::*;
 
 impl App {
+    pub(crate) fn strata_bin_cached(&self) -> String {
+        self.strata_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+            .unwrap_or_default()
+    }
+
+    /// 查找与当前启动脚本指向同一模型的模型库条目（利用 UI 缓存避免每帧扫盘）。
+    pub(crate) fn find_linked_model_for_script(
+        &self,
+        ctx: &egui::Context,
+        s: &ModelScript,
+    ) -> Option<&LlamaModel> {
+        if !matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata) {
+            return None;
+        }
+        let strata_bin = if s.kind == ScriptKind::Strata {
+            self.strata_bin_cached()
+        } else {
+            String::new()
+        };
+        self.model_store.models.iter().find(|m| {
+            let model_cfg = if script::resolve_engine(m) == "strata" {
+                matched_strata_cfg_cached(ctx, &m.path, &strata_bin)
+            } else {
+                None
+            };
+            script::script_matches_model(s, m, model_cfg.as_deref())
+        })
+    }
+
+    /// 查找与当前模型库条目指向同一模型的启动脚本（利用 UI 缓存避免每帧扫盘）。
+    pub(crate) fn find_linked_script_for_model(
+        &self,
+        ctx: &egui::Context,
+        m: &LlamaModel,
+    ) -> Option<&ModelScript> {
+        let model_cfg = if script::resolve_engine(m) == "strata" {
+            let strata_bin = self.strata_bin_cached();
+            matched_strata_cfg_cached(ctx, &m.path, &strata_bin)
+        } else {
+            None
+        };
+        self.scripts
+            .iter()
+            .find(|s| script::script_matches_model(s, m, model_cfg.as_deref()))
+    }
+
+    /// 导入 Strata JSON 配置，若已导入同一 JSON 则直接跳转到现有脚本，避免重复生成。
+    pub(crate) fn import_or_jump_strata_json(
+        &mut self,
+        cfg_path: &std::path::Path,
+        target_tab: Tab,
+    ) -> bool {
+        if let Some(existing) =
+            script::find_existing_script_for_strata_json(&self.scripts, cfg_path)
+        {
+            let no = format!("{}{}", script::no_prefix(existing.kind), existing.num);
+            let name = existing.name.clone();
+            let path = existing.path.clone();
+            self.selected = Some(SelectedItem::Script(path));
+            self.tab = target_tab;
+            self.strata_meta_path = None;
+            self.strata_params_num = None;
+            self.set_msg(
+                crate::tf!("该 Strata 配置已导入为脚本 {} · {}，已为你跳转", no, name),
+                false,
+            );
+            return true;
+        }
+        match script::import_strata_json_config(
+            cfg_path,
+            &self.scripts,
+            &self.config.strata_path,
+        ) {
+            Ok(dst) => {
+                let fname = dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.selected = Some(SelectedItem::Script(dst));
+                self.tab = target_tab;
+                self.strata_meta_path = None;
+                self.strata_params_num = None;
+                self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
+                self.refresh();
+                true
+            }
+            Err(e) => {
+                self.set_msg(e, true);
+                false
+            }
+        }
+    }
+
     /// 将模型库条目一键导出为独立可运行的 `.bat` / `.sh` 脚本（含完整 `@kind`/`@name`/`@port`/`@note` 元数据与参数）。
     pub(crate) fn export_model_script_action(&mut self, m: &LlamaModel) {
         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
@@ -143,26 +240,7 @@ impl App {
             }
         }
         if let Some(cfg_path) = import_cfg {
-            match script::import_strata_json_config(
-                &cfg_path,
-                &self.scripts,
-                &self.config.strata_path,
-            ) {
-                Ok(dst) => {
-                    let fname = dst
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    self.selected = Some(SelectedItem::Script(dst));
-                    self.tab = Tab::Detail;
-                    self.strata_meta_path = None;
-                    self.strata_params_num = None;
-                    self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
-                    self.refresh();
-                }
-                Err(e) => self.set_msg(e, true),
-            }
+            let _ = self.import_or_jump_strata_json(&cfg_path, Tab::Detail);
         }
     }
 
@@ -295,9 +373,13 @@ impl App {
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 let bearer = match strata_target {
-                    Some(UsageStrata::Script(sc)) => script::resolve_strata_api_key(&sc),
+                    Some(UsageStrata::Script(sc)) => {
+                        script::resolve_strata_api_key(&sc)
+                            .or_else(|| script::port_api_key_for(&port_owned))
+                    }
                     Some(UsageStrata::ModelPreset { cache_id, preset }) => {
-                        script::resolve_strata_preset_key(&cache_id, &preset)
+                        script::port_api_key_for(&port_owned)
+                            .or_else(|| script::resolve_strata_preset_key(&cache_id, &preset))
                     }
                     None => None,
                 };
@@ -334,48 +416,47 @@ impl App {
             self.set_msg(i18n::t("脚本中未找到主模型文件路径，无法转入模型库"), true);
             return;
         };
+        if let Some(existing_name) = self
+            .model_store
+            .models
+            .iter()
+            .find(|x| {
+                script::paths_same_model(&x.path, &mpath)
+                    || script::script_matches_model(s, x, cfg_path.as_deref())
+            })
+            .map(|x| x.name.clone())
+        {
+            self.selected = Some(SelectedItem::Model(existing_name.clone()));
+            self.edit_key = None;
+            self.tab = Tab::Detail;
+            self.set_msg(
+                crate::tf!("模型库中已存在同一模型「{}」，已为你跳转（未重复创建）", existing_name),
+                false,
+            );
+            return;
+        }
         let is_strata = s.kind == ScriptKind::Strata;
         let mut mmproj = String::new();
         let params = if is_strata {
-            let sp = cfg_path
-                .as_deref()
-                .and_then(script::load_strata_params_from_config)
-                .unwrap_or_else(|| script::StrataTuneParams::from_content(&content));
-            let mut ple_gguf = String::new();
-            let mut ngram = String::new();
+            let mut p = model_store::ModelParams::default();
             if let Some(cp) = &cfg_path {
-                if let Some(ex) = script::load_strata_extra_from_config(cp) {
-                    ple_gguf = ex.ple_gguf;
-                    ngram = ex.ngram;
-                }
-                if let Some(vc) = script::load_strata_vision_from_config(cp) {
-                    mmproj = vc.mmproj;
-                }
+                script::apply_strata_config_to_model(cp, &mut p, &mut mmproj);
+            } else {
+                let sp = script::StrataTuneParams::from_content(&content);
+                let mut tmp_m = model_store::LlamaModel::default();
+                script::sync_strata_params_to_model(&mut tmp_m, &sp);
+                p = tmp_m.params;
             }
-            model_store::ModelParams {
-                ctx: sp.context,
-                parallel: sp.parallel,
-                kv: sp.kv,
-                drafting: sp.drafting,
-                draft: sp.draft,
-                draft_vocab: sp.draft_vocab,
-                mtp: sp.mtp,
-                split_engine: sp.split_engine,
-                gpu: sp.gpu,
-                kv_offload: sp.kv_offload,
-                kv_resident: sp.kv_resident,
-                idle_unload: sp.idle_unload,
-                turbo: sp.turbo,
-                fast_kernels: sp.fast_kernels,
-                deterministic: sp.deterministic,
-                kv_prealloc: sp.kv_prealloc,
-                lazy_load: sp.lazy_load,
-                no_api_key: sp.no_api_key,
-                tune_allow_small: sp.tune_allow_small,
-                ple_gguf,
-                ngram,
-                ..Default::default()
+            if let Some(meta_key) = script::read_meta(&s.path, "@api_key")
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+            {
+                p.api_key = meta_key;
             }
+            if !script::is_strata_file(&mpath) && p.shard.trim().is_empty() && !p.ngram.trim().is_empty() {
+                p.shard = p.ngram.clone();
+            }
+            p
         } else {
             let tp = TuneParams::from_content_in(&content, s.path.parent());
             if tp.vision != "off" {

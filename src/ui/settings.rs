@@ -58,20 +58,52 @@ impl App {
         ui.separator();
         ui.label(egui::RichText::new(i18n::t("界面")).strong());
         ui.add_space(4.0);
-        let mut lang_change: Option<i18n::Lang> = None;
+        let mut lang_change: Option<String> = None;
         let mut theme_change: Option<String> = None;
-        let cur_lang = match i18n::Lang::from_code(&self.config.lang) {
-            Some(l) => l,
-            None => i18n::lang(),
-        };
+        let cur_lang = i18n::current_code();
+        let langs = i18n::available();
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{}：", i18n::t("语言")));
-            for &l in i18n::Lang::ALL {
-                if theme::pill(ui, l.label(), cur_lang == l).clicked() {
-                    lang_change = Some(l);
+            for opt in &langs {
+                if theme::pill(ui, &opt.label, cur_lang == opt.code).clicked() {
+                    lang_change = Some(opt.code.clone());
+                }
+            }
+            if ui
+                .small_button(i18n::t("刷新"))
+                .on_hover_text(i18n::t("重新扫描 lang 目录下的语言文件 (.json)"))
+                .clicked()
+            {
+                i18n::reload_packs();
+                if !i18n::set_by_code(&self.config.lang) {
+                    self.config.lang = "zh".to_string();
+                }
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
+                    i18n::t("模型启动器").to_string(),
+                ));
+                let ext_cnt = i18n::available().len().saturating_sub(1);
+                self.set_msg(crate::tf!("已刷新语言列表（发现 {} 个外部语言文件）", ext_cnt), false);
+            }
+            if ui
+                .small_button(i18n::t("语言目录"))
+                .on_hover_text(i18n::lang_dir().display().to_string())
+                .clicked()
+            {
+                let ld = i18n::lang_dir();
+                let _ = std::fs::create_dir_all(&ld);
+                match script::open_folder(&ld.display().to_string()) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
                 }
             }
         });
+        ui.label(
+            egui::RichText::new(i18n::t(
+                "默认简体中文；将 <代码>.json（如 en.json、ja.json）放入 lang 目录后点刷新即可加载",
+            ))
+            .weak()
+            .size(11.0),
+        );
         let cur_theme = if self.config.theme.is_empty() {
             i18n::t("跟随系统")
         } else if self.config.theme == "light" {
@@ -93,11 +125,15 @@ impl App {
             }
             ui.label(egui::RichText::new(format!("（{}）", cur_theme)).weak().size(11.0));
         });
-        if let Some(l) = lang_change {
-            self.config.lang = l.code().to_string();
-            i18n::set(l);
+        if let Some(code) = lang_change {
+            i18n::set_by_code(&code);
+            self.config.lang = i18n::current_code();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
+                i18n::t("模型启动器").to_string(),
+            ));
+            let switched_msg = i18n::switched_msg_for(&self.config.lang);
             if self.save_config() {
-                self.set_msg(l.switched_msg(), false);
+                self.set_msg(switched_msg, false);
             }
         }
         if let Some(key) = theme_change {
@@ -737,16 +773,13 @@ impl App {
             ui.label(egui::RichText::new(text).color(color).size(FONT_BODY));
         } else {
             for e in engines.iter() {
-                // 架构名统一同色同字号，主/次引擎只靠「默认引擎」徽标区分
                 let fam_color = egui::Color32::from_rgb(139, 157, 255);
-                // 第一行：架构名独占一行。中文与数字拆到不同行，避免同字号下
-                // 中文 fallback 字形比拉丁数字显得更大的视觉错位。
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
                     let fam_display = if e.is_primary() {
-                        i18n::t("Qwen 及其他模型")
+                        i18n::t("Qwen3.8 / Qwen3.6 主引擎").to_string()
                     } else {
-                        &e.family
+                        e.family.clone()
                     };
                     ui.label(
                         egui::RichText::new(fam_display)
@@ -754,9 +787,14 @@ impl App {
                             .strong()
                             .size(FONT_TITLE_S),
                     );
+                    if !e.component_id.is_empty() {
+                        theme::chip(ui, &e.component_id, ui.visuals().weak_text_color());
+                    }
+                    if !e.backend.is_empty() {
+                        theme::chip(ui, &e.backend, egui::Color32::from_rgb(120, 170, 255));
+                    }
                 });
-                // 第二行：版本 + 变体目录名，同一行同一字号（都是拉丁字符）
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_space(22.0);
                     ui.label(
                         egui::RichText::new(&e.version)
@@ -771,8 +809,14 @@ impl App {
                                 .size(FONT_HINT),
                         );
                     }
+                    if e.programs.len() > 1 {
+                        ui.label(
+                            egui::RichText::new(format!("({})", e.programs.join(" + ")))
+                                .weak()
+                                .size(FONT_HINT),
+                        );
+                    }
                 });
-                // 第三行：路径
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(22.0);
                     ui.monospace(
@@ -788,7 +832,7 @@ impl App {
                 ui.add_space(12.0);
                 ui.label(
                     egui::RichText::new(i18n::t(
-                        "新引擎装进 components/engine 或 components/shapes/<架构>/engine 后，点 ↻ 即可识别",
+                        "新引擎装进 components/engine、components/shapes/<系列>/engine 或 engine-dsv41 后，点 ↻ 即可识别",
                     ))
                     .weak()
                     .size(FONT_HINT),
@@ -1011,6 +1055,90 @@ impl App {
                 slot: 4,
                 dir: pick_directory(),
             });
+        }
+
+        // ---- 全局固定 Strata API Key ----
+        ui.add_space(6.0);
+        if self.config.strata_api_key != self.strata_api_key_cfg_synced {
+            self.strata_api_key_cfg_buf = self.config.strata_api_key.clone();
+            self.strata_api_key_cfg_synced = self.config.strata_api_key.clone();
+        }
+        let mut commit_strata_key = false;
+        let mut clear_strata_key = false;
+        let mut copy_strata_key = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(i18n::t("固定 API Key：")).weak());
+            let kw = (ui.available_width() - 230.0).clamp(160.0, 320.0);
+            let resp = ui.add_sized(
+                [kw, 22.0],
+                egui::TextEdit::singleline(&mut self.strata_api_key_cfg_buf)
+                    .password(!self.show_strata_api_key)
+                    .hint_text(i18n::t("留空 = 按各模型/脚本默认；填了后所有 Strata 启动统一用此 Key")),
+            );
+            let enter = (resp.lost_focus() || resp.has_focus())
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui
+                .button(if self.show_strata_api_key {
+                    i18n::t("隐藏")
+                } else {
+                    i18n::t("显示")
+                })
+                .clicked()
+            {
+                self.show_strata_api_key = !self.show_strata_api_key;
+            }
+            if ui.button(i18n::t("保存")).clicked() || enter {
+                commit_strata_key = true;
+            }
+            if !self.config.strata_api_key.trim().is_empty()
+                && ui.button(i18n::t("复制")).clicked()
+            {
+                copy_strata_key = true;
+            }
+            if (!self.strata_api_key_cfg_buf.trim().is_empty()
+                || !self.config.strata_api_key.trim().is_empty())
+                && ui.button(i18n::t("清除")).clicked()
+            {
+                clear_strata_key = true;
+            }
+        });
+        ui.label(
+            egui::RichText::new(i18n::t(
+                "固定后，所有 Strata 脚本、导入配置与模型库直启 Strata 服务均统一使用此 API Key",
+            ))
+            .weak()
+            .size(FONT_HINT),
+        );
+        if copy_strata_key {
+            let k = self.config.strata_api_key.trim().to_string();
+            ui.ctx().copy_text(k.clone());
+            self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+        }
+        if clear_strata_key {
+            self.strata_api_key_cfg_buf.clear();
+            commit_strata_key = true;
+        }
+        if commit_strata_key {
+            let v = self.strata_api_key_cfg_buf.trim().to_string();
+            if !script::valid_api_key(&v) {
+                self.strata_api_key_cfg_buf = self.config.strata_api_key.clone();
+                self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+            } else {
+                self.config.strata_api_key = v.clone();
+                self.strata_api_key_cfg_buf = v.clone();
+                self.strata_api_key_cfg_synced = v.clone();
+                script::set_strata_api_key(&v);
+                if self.save_config() {
+                    self.set_msg(
+                        if v.is_empty() {
+                            i18n::t("已清除全局 Strata API Key（恢复各模型默认设置）")
+                        } else {
+                            i18n::t("全局 Strata API Key 已保存（所有 Strata 启动将统一使用此 Key）")
+                        },
+                        false,
+                    );
+                }
+            }
         }
 
         ui.add_space(10.0);
@@ -1265,7 +1393,7 @@ impl App {
                 .size(11.0),
         );
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(i18n::t("对话端口")).weak());
+            ui.label(egui::RichText::new(i18n::t("llama 端口")).weak());
             let r_chat = ui.add(
                 egui::TextEdit::singleline(&mut self.lan_port_chat_buf).desired_width(64.0),
             );
@@ -1277,10 +1405,42 @@ impl App {
                     if p != self.config.lan_port_chat {
                         self.config.lan_port_chat = p.clone();
                         let _ = self.save_config();
+                        if p == self.config.lan_port_strata {
+                            self.set_msg(
+                                i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
+                                false,
+                            );
+                        }
                     }
                     self.lan_port_chat_buf = p;
                 } else {
                     self.lan_port_chat_buf = self.config.lan_port_chat.clone();
+                    self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
+                }
+            }
+            ui.add_space(14.0);
+            ui.label(egui::RichText::new(i18n::t("Strata 端口")).weak());
+            let r_strata = ui.add(
+                egui::TextEdit::singleline(&mut self.lan_port_strata_buf).desired_width(64.0),
+            );
+            let commit_strata = r_strata.lost_focus()
+                || (r_strata.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if commit_strata {
+                let p = self.lan_port_strata_buf.trim().to_string();
+                if p.parse::<u16>().is_ok_and(|n| n > 0) {
+                    if p != self.config.lan_port_strata {
+                        self.config.lan_port_strata = p.clone();
+                        let _ = self.save_config();
+                        if p == self.config.lan_port_chat {
+                            self.set_msg(
+                                i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
+                                false,
+                            );
+                        }
+                    }
+                    self.lan_port_strata_buf = p;
+                } else {
+                    self.lan_port_strata_buf = self.config.lan_port_strata.clone();
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                 }
             }
@@ -1308,7 +1468,11 @@ impl App {
             let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
             if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("放行防火墙")).small()).clicked() {
                 let mut ports = vec!["8090-8299".to_string()];
-                for p in [&self.config.lan_port_chat, &self.config.lan_port_draw] {
+                for p in [
+                    &self.config.lan_port_chat,
+                    &self.config.lan_port_strata,
+                    &self.config.lan_port_draw,
+                ] {
                     if let Ok(n) = p.trim().parse::<u16>() {
                         if n > 0 && !(8090..=8299).contains(&n) {
                             let s = n.to_string();
@@ -1341,8 +1505,13 @@ impl App {
                 for ip in self.lan_ips.iter().take(3) {
                     ui.label(
                         egui::RichText::new(crate::tf!(
-                            "对话 http://{}:{}   绘图 http://{}:{}",
-                            ip, self.config.lan_port_chat, ip, self.config.lan_port_draw
+                            "llama http://{}:{}   Strata http://{}:{}   绘图 http://{}:{}",
+                            ip,
+                            self.config.lan_port_chat,
+                            ip,
+                            self.config.lan_port_strata,
+                            ip,
+                            self.config.lan_port_draw
                         ))
                         .color(egui::Color32::from_rgb(120, 170, 255))
                         .size(12.0),

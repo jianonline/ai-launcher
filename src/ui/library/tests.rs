@@ -1,0 +1,208 @@
+//! library 模块单元测试。
+
+use super::*;
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_model_auto_tags() {
+        let mut m = LlamaModel {
+            name: "Inkling-2-Mini-SQ-20".into(),
+            path: "/models/Inkling-2-Mini-SQ-20.strata".into(),
+            mmproj: "/models/Inkling-2-Mini-Vision-v2.strata".into(),
+            ..Default::default()
+        };
+        let t = classify_model(&m);
+        assert_eq!(t.engine, "Strata");
+        assert_eq!(t.category, ModelCategory::Vision);
+        assert_eq!(t.family, "Inkling");
+        assert_eq!(t.quant, "SQ-20");
+        assert_eq!(t.sidebar_badge().0, "SQ-20");
+        assert_eq!(t.sidebar_badge().1, ModelCategory::Vision.color());
+
+        // 关联了 mmproj 的 Q4_K_XL 模型：侧边栏必须优先显示量化参数而非被 VL 覆盖
+        let m_q4xl = LlamaModel {
+            name: "Qwen4-35B-A3B-UD-Q4_K_XL".into(),
+            path: "/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf".into(),
+            mmproj: "/models/mmproj-Qwen4-35B-A3B-BF16.gguf".into(),
+            ..Default::default()
+        };
+        let t_q4xl = classify_model(&m_q4xl);
+        assert_eq!(t_q4xl.category, ModelCategory::Vision);
+        assert_eq!(t_q4xl.quant, "UD-Q4_K_XL");
+        assert_eq!(t_q4xl.sidebar_badge().0, "UD-Q4_K_XL");
+
+        m = LlamaModel {
+            name: "Qwen2.5-Coder-32B-Instruct-Q4_K_M".into(),
+            path: "/models/Qwen2.5-Coder-32B-Instruct-Q4_K_M.gguf".into(),
+            arch: "qwen2".into(),
+            ..Default::default()
+        };
+        let t2 = classify_model(&m);
+        assert_eq!(t2.engine, "llama.cpp");
+        assert_eq!(t2.category, ModelCategory::Code);
+        assert_eq!(t2.family, "Qwen");
+        assert_eq!(t2.size_tag, "32B");
+        assert_eq!(t2.quant, "Q4_K_M");
+        assert_eq!(t2.sidebar_badge().0, "Q4_K_M");
+        assert_eq!(t2.sidebar_badge().1, ModelCategory::Code.color());
+
+        m = LlamaModel {
+            name: "DeepSeek-R1-Distill-Qwen-14B-IQ3_XXS".into(),
+            path: "/models/DeepSeek-R1-Distill-Qwen-14B-IQ3_XXS.gguf".into(),
+            ..Default::default()
+        };
+        let t3 = classify_model(&m);
+        assert_eq!(t3.category, ModelCategory::Reasoning);
+        assert_eq!(t3.size_tag, "14B");
+        assert_eq!(t3.quant, "IQ3_XXS");
+        assert_eq!(t3.sidebar_badge().0, "IQ3_XXS");
+        assert_eq!(t3.sidebar_badge().1, ModelCategory::Reasoning.color());
+
+        m = LlamaModel {
+            name: "Qwen3-8B-Q4_K_M".into(),
+            path: "/models/Qwen3-8B-Q4_K_M.gguf".into(),
+            ..Default::default()
+        };
+        let t4 = classify_model(&m);
+        assert_eq!(t4.category, ModelCategory::Chat);
+        assert_eq!(t4.sidebar_badge().0, "Q4_K_M");
+
+        // 文件名不含量化标签时：视觉模型回退显示 VL，或通过 GGUF 回退显示量化
+        let m_no_quant = LlamaModel {
+            name: "LLaVA-1.6".into(),
+            path: "/models/llava.gguf".into(),
+            mmproj: "/models/mmproj.gguf".into(),
+            ..Default::default()
+        };
+        let t5 = classify_model(&m_no_quant);
+        assert_eq!(t5.sidebar_badge().0, "VL");
+        assert_eq!(t5.sidebar_badge_with_fallback(Some("Q4_K_XL")).0, "Q4_K_XL");
+    }
+
+    #[test]
+    fn test_vram_fit_and_custom_tags_parser() {
+        assert_eq!(parse_total_vram_gb("12.3/24.0G"), Some(24.0));
+        assert_eq!(parse_total_vram_gb("18.2/64.0G (Metal 4.2G)"), Some(64.0));
+        assert_eq!(parse_total_vram_gb("4.1/16G (2x)"), Some(16.0));
+        assert_eq!(parse_total_vram_gb("-"), None);
+
+        let gb = 1024u64 * 1024 * 1024;
+        assert_eq!(estimate_model_fit(5 * gb, 24.0, false).map(|x| x.0), Some(VramFit::FullGpu));
+        assert_eq!(estimate_model_fit(20 * gb, 24.0, false).map(|x| x.0), Some(VramFit::PartialOffload));
+        assert_eq!(estimate_model_fit(32 * gb, 24.0, false).map(|x| x.0), Some(VramFit::TightOom));
+
+        assert_eq!(
+            parse_tags_input("主力, #翻译，工作 主力"),
+            vec!["主力".to_string(), "翻译".to_string(), "工作".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_fmt_bytes_and_collect_dropped_model_paths() {
+        assert_eq!(fmt_bytes(0), "");
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(2048), "2 KB");
+        assert_eq!(fmt_bytes(640 * 1024 * 1024), "640 MB");
+        assert_eq!(fmt_bytes(5 * 1024 * 1024 * 1024), "5.0 GB");
+
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-lib-test-{}",
+            std::process::id()
+        ));
+        let sub = base.join("inkling");
+        let hidden = base.join(".git");
+        if std::fs::create_dir_all(&sub).is_err() || std::fs::create_dir_all(&hidden).is_err() {
+            return;
+        }
+        let main_strata = sub.join("Inkling-2-Mini-SQ-20.strata");
+        let vis_strata = sub.join("Inkling-2-Mini-Vision-v2.strata");
+        let shard1 = base.join("Big-00001-of-00002.gguf");
+        let shard2 = base.join("Big-00002-of-00002.gguf");
+        let mm_gguf = base.join("mmproj-F16.gguf");
+        let hidden_m = hidden.join("skip.gguf");
+        let _ = std::fs::write(&main_strata, b"x");
+        let _ = std::fs::write(&vis_strata, b"x");
+        let _ = std::fs::write(&shard1, b"x");
+        let _ = std::fs::write(&shard2, b"x");
+        let _ = std::fs::write(&mm_gguf, b"x");
+        let _ = std::fs::write(&hidden_m, b"x");
+
+        let got = collect_dropped_model_paths(vec![base.clone()]);
+        let names: Vec<String> = got
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        assert!(names.contains(&"Inkling-2-Mini-SQ-20.strata".to_string()));
+        assert!(names.contains(&"Big-00001-of-00002.gguf".to_string()));
+        assert!(!names.contains(&"Inkling-2-Mini-Vision-v2.strata".to_string()));
+        assert!(!names.contains(&"Big-00002-of-00002.gguf".to_string()));
+        assert!(!names.contains(&"mmproj-F16.gguf".to_string()));
+        assert!(!names.contains(&"skip.gguf".to_string()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_collect_ollama_models_in() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-ollama-test-{}",
+            std::process::id()
+        ));
+        let manifest_dir = base
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join("qwen2.5");
+        let blobs_dir = base.join("blobs");
+        if std::fs::create_dir_all(&manifest_dir).is_err()
+            || std::fs::create_dir_all(&blobs_dir).is_err()
+        {
+            return;
+        }
+        let blob = blobs_dir.join("sha256-deadbeef");
+        let _ = std::fs::write(&blob, b"GGUF\x03\x00\x00\x00");
+        let manifest = manifest_dir.join("7b");
+        let _ = std::fs::write(
+            &manifest,
+            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:deadbeef"}]}"#,
+        );
+        let got = collect_ollama_models_in(&base);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "ollama/qwen2.5-7b");
+        assert_eq!(got[0].1, blob);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_detect_duplicate_companions() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-dup-comp-{}",
+            std::process::id()
+        ));
+        let d1 = base.join("a");
+        let d2 = base.join("b");
+        if std::fs::create_dir_all(&d1).is_err() || std::fs::create_dir_all(&d2).is_err() {
+            return;
+        }
+        let f1 = d1.join("mmproj-BF16.gguf");
+        let f2 = d2.join("mmproj-Qwen4-BF16.gguf");
+        let f3 = d2.join("mmproj-diff.gguf");
+        let _ = std::fs::write(&f1, b"GGUF_IDENTICAL_PAYLOAD_12345");
+        let _ = std::fs::write(&f2, b"GGUF_IDENTICAL_PAYLOAD_12345");
+        let _ = std::fs::write(&f3, b"GGUF_DIFFERENT_PAYLOAD_99999");
+
+        let groups = detect_duplicate_companions(vec![
+            ("视觉", f1.display().to_string(), "ModelA".into()),
+            ("视觉", f2.display().to_string(), "ModelB".into()),
+            ("视觉", f3.display().to_string(), "ModelC".into()),
+        ]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].paths.len(), 2);
+        assert_eq!(groups[0].models.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

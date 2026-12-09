@@ -1030,6 +1030,78 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
     cached
 }
 
+type MatchedStrataCfgMap = std::collections::HashMap<String, (std::time::Instant, Option<std::path::PathBuf>)>;
+
+fn matched_strata_cfg_cell() -> &'static std::sync::Mutex<MatchedStrataCfgMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<MatchedStrataCfgMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_matched_strata_cfg_cache() {
+    if let Ok(mut g) = matched_strata_cfg_cell().lock() {
+        g.clear();
+    }
+}
+
+/// 异步后台缓存模型关联的本机已安装 `strata-*.json`（15 秒 TTL），避免详情/调参页每帧扫盘。
+pub(crate) fn matched_strata_cfg_cached(
+    ctx: &egui::Context,
+    model_path: &str,
+    strata_bin: &str,
+) -> Option<std::path::PathBuf> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    let mp = model_path.trim();
+    if mp.is_empty() {
+        return None;
+    }
+    let key = format!("{}|{}", mp, strata_bin.trim());
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let cell = matched_strata_cfg_cell();
+    let now = Instant::now();
+    let mut cached: Option<std::path::PathBuf> = None;
+    let mut stale = true;
+    if let Ok(g) = cell.lock() {
+        if let Some((at, res)) = g.get(&key) {
+            cached = res.clone();
+            if now.duration_since(*at) < Duration::from_secs(15) {
+                stale = false;
+            }
+        }
+    }
+    if stale {
+        let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        let start = flight
+            .lock()
+            .map(|mut s| s.insert(key.clone()))
+            .unwrap_or(false);
+        if start {
+            let mp_owned = mp.to_string();
+            let sb_owned = strata_bin.trim().to_string();
+            let k_owned = key;
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let res = script::find_installed_strata_config_for_model(&mp_owned, &sb_owned);
+                let ts = Instant::now();
+                if let Ok(mut g) = matched_strata_cfg_cell().lock() {
+                    if g.len() > 128 {
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                    }
+                    g.insert(k_owned.clone(), (ts, res));
+                }
+                if let Ok(mut s) = flight.lock() {
+                    s.remove(&k_owned);
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+    cached
+}
+
 type StrataCfgCompanionsMap = std::collections::HashMap<String, (std::time::Instant, Vec<(String, String, bool)>)>;
 
 fn strata_cfg_companions_cell() -> &'static std::sync::Mutex<StrataCfgCompanionsMap> {
@@ -1100,6 +1172,15 @@ pub(crate) fn strata_cfg_companions_cached(
     cached
 }
 
+pub(crate) fn companion_display_label(label: &str) -> &str {
+    match label {
+        "模型" | "主模型" => i18n::t("模型"),
+        "视觉" => i18n::t("视觉"),
+        "分片2" => i18n::t("分片2"),
+        other => other,
+    }
+}
+
 /// 同步校验单个脚本的外部引用是否有效（脚本文件、主模型、Strata 运行配置、视觉/分片伴随文件）。
 /// 返回 `None` 表示健康，`Some(原因)` 表示已失效。
 pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKind) -> Option<String> {
@@ -1129,11 +1210,7 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
                     if label == "MTP" && mtp_off {
                         continue;
                     }
-                    let disp = match label.as_str() {
-                        "模型" => i18n::t("模型"),
-                        "视觉" => i18n::t("视觉"),
-                        other => other,
-                    };
+                    let disp = companion_display_label(&label);
                     return Some(crate::tf!("Strata 配置组件缺失（{}）：{}", disp, cpath));
                 }
             } else if let Some(mp) = script::extract_model_path_in(&content, parent) {

@@ -14,6 +14,24 @@ pub fn lan_share() -> bool {
     LAN_SHARE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// 全局固定的 Strata API Key：非空且合法时，所有 Strata 启动统一使用此 key。
+static GLOBAL_STRATA_API_KEY: std::sync::OnceLock<std::sync::RwLock<String>> =
+    std::sync::OnceLock::new();
+
+pub fn set_strata_api_key(key: &str) {
+    let slot = GLOBAL_STRATA_API_KEY.get_or_init(|| std::sync::RwLock::new(String::new()));
+    if let Ok(mut g) = slot.write() {
+        *g = key.trim().to_string();
+    }
+}
+
+pub fn global_strata_api_key() -> String {
+    GLOBAL_STRATA_API_KEY
+        .get()
+        .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
+
 /// 传给脚本/引擎的监听地址。
 /// 每个条目这次实际用的端口（局域网共享时是 8090/8091）。
 /// 只记录真正启动过的，避免把同组其他条目也当成"运行中"。
@@ -296,10 +314,14 @@ pub fn kill_owned_model_pids() {
         save_launch_pids(&s);
     }
     for (k, p) in pids {
+        let prev_port = port_override_for(&k);
         kill_pid_tree(p);
         kill_recorded_port_owner(&k);
         clear_port_override(&k);
         clear_launch_mark(&k);
+        if let Some(pt) = prev_port {
+            metrics::set_port_api_key(&pt, "");
+        }
     }
     invalidate_port_cache();
 }
@@ -319,12 +341,16 @@ pub fn kill_all_owned_pids() {
         save_launch_pids(&s);
     }
     for (k, p) in pids {
+        let prev_port = port_override_for(&k);
         kill_pid_tree(p);
         if !k.starts_with("tune:") {
             kill_recorded_port_owner(&k);
         }
         clear_port_override(&k);
         clear_launch_mark(&k);
+        if let Some(pt) = prev_port {
+            metrics::set_port_api_key(&pt, "");
+        }
     }
     invalidate_port_cache();
 }
@@ -724,7 +750,7 @@ fn extract_cli_config_arg(cmd: &str) -> Option<String> {
 }
 
 /// 规范化配置路径（统一斜杠、去 `\\?\` 与多余引号），比较两个 `--config` 指向是否为同一配置文件。
-fn paths_match_config(script_cfg: &str, running_cfg: &str) -> bool {
+pub fn paths_match_config(script_cfg: &str, running_cfg: &str) -> bool {
     let norm = |p: &str| -> String {
         let s = p
             .trim()
@@ -1326,11 +1352,23 @@ pub fn external_port_info(port: &str, procs: &str) -> Option<ExternalPortOccupan
 }
 
 /// 结合端口监听 PID 与进程快照判断模型库直启条目是否在跑（纯逻辑，便于单测）。
+#[cfg(test)]
 pub(super) fn match_model_in_procs(
     model: &crate::model_store::LlamaModel,
     pid: u32,
     procs: &str,
     owned_by_launcher: bool,
+) -> bool {
+    match_model_in_procs_with_cfg(model, pid, procs, owned_by_launcher, None)
+}
+
+/// 结合端口监听 PID、进程快照及可选的关联 `strata-*.json` 路径判断模型库条目是否在跑。
+pub(super) fn match_model_in_procs_with_cfg(
+    model: &crate::model_store::LlamaModel,
+    pid: u32,
+    procs: &str,
+    owned_by_launcher: bool,
+    matched_cfg: Option<&std::path::Path>,
 ) -> bool {
     if procs.is_empty() || pid == 0 {
         return false;
@@ -1346,8 +1384,7 @@ pub(super) fn match_model_in_procs(
             == Some(pid)
     });
     // Strata 直启服务的监听进程通常是 `python.exe -m serve.server ...`，命令行里常不含模型文件名；
-    // 校验监听进程确属 Strata 引擎，并严格要求由启动器拉起或在 Strata 进程命令行中命中模型文件名，
-    // 防止外部未导入脚本使用同端口时误把模型库条目点亮。
+    // 校验监听进程确属 Strata 引擎，并匹配本启动器 PID、Strata 进程命令行模型名、或关联 `strata-*.json`（适配重启后恢复识别）。
     if resolve_engine(model) == "strata" {
         let Some(line) = pid_line else {
             return owned_by_launcher;
@@ -1356,7 +1393,28 @@ pub(super) fn match_model_in_procs(
         if !proc_matches_kind(pname, cmd, ScriptKind::Strata) {
             return false;
         }
-        return owned_by_launcher || (!name.is_empty() && strata_procs_mention(procs, name));
+        if owned_by_launcher || (!name.is_empty() && strata_procs_mention(procs, name)) {
+            return true;
+        }
+        if let Some(cfg) = matched_cfg {
+            let cfg_s = cfg.to_string_lossy();
+            if let Some(running_cfg) = extract_cli_config_arg(cmd) {
+                if paths_match_config(&cfg_s, &running_cfg) {
+                    return true;
+                }
+            }
+            if let Some(cfg_primary) = strata_primary_model_file_from_config(cfg) {
+                if let Some(fname) = std::path::Path::new(&cfg_primary)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                {
+                    if strata_procs_mention(procs, fname) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
     if name.is_empty() {
         return false;
@@ -1388,7 +1446,12 @@ pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> boo
     };
     // 仅当本启动器记录的 PID 仍存活时才视为本条目归属，不拿可能过期的持久化 port_override 误认外部进程
     let owned = launch_pid_alive(&key);
-    match_model_in_procs(model, pid, procs, owned)
+    let matched_cfg = if !owned && resolve_engine(model) == "strata" {
+        find_installed_strata_config_for_model(&model.path, "")
+    } else {
+        None
+    };
+    match_model_in_procs_with_cfg(model, pid, procs, owned, matched_cfg.as_deref())
 }
 
 /// 模型库里直接启动的模型是否正在加载（端口未监听，但刚点过启动或记录的启动 PID 仍存活）。

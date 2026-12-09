@@ -1,0 +1,1099 @@
+//! 模型库直启（llama.cpp / Strata）参数拼装、已安装配置匹配与命令生成。
+
+use super::*;
+use super::stop::model_log_path;
+use std::path::{Path, PathBuf};
+
+/// 跨引擎切换时把 KV cache 类型规范化为 llama-server 认识的值（不兼容项直接跳过）。
+fn sanitize_llama_kv(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    match s.as_str() {
+        "f32" | "f16" | "bf16" | "q8_0" | "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1" => Some(s),
+        "fp16" => Some("f16".to_string()),
+        "int8" | "fp8" => Some("q8_0".to_string()),
+        "k8v4" | "k8v8" => None,
+        _ => Some(s),
+    }
+}
+
+/// 跨引擎切换时把 KV cache 类型规范化为 Strata 认识的值（不兼容项直接跳过）。
+fn sanitize_strata_kv(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    match s.as_str() {
+        "int8" | "q4_0" | "k8v4" | "fp8" | "k8v8" | "fp16" => Some(s),
+        "f16" => Some("fp16".to_string()),
+        "q8_0" => Some("int8".to_string()),
+        "bf16" | "q5_0" | "q5_1" | "q4_1" | "iq4_nl" | "f32" => None,
+        _ => Some(s),
+    }
+}
+
+/// 组装模型库 llama.cpp 直启参数（供启动与「复制完整启动命令」共用）。
+pub(in crate::script) fn build_llama_direct_args(
+    model: &crate::model_store::LlamaModel,
+    port: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    args.push("-m".into());
+    args.push(model.path.clone());
+    if !model.params.shard.trim().is_empty() {
+        args.push("--shard".into());
+        args.push(model.params.shard.trim().to_string());
+    }
+    let mm = model.mmproj.trim();
+    if !mm.is_empty() {
+        args.push("--mmproj".into());
+        args.push(mm.to_string());
+    }
+    args.push("--port".into());
+    args.push(port.to_string());
+    args.push("--host".into());
+    args.push(lan_host().to_string());
+    args.push("--metrics".into());
+
+    let p = &model.params;
+    if let Some(ctx_toks) = super::tune::ctx_label_tokens(&p.ctx) {
+        args.push("--ctx-size".into());
+        args.push(ctx_toks);
+    } else if !p.ctx.trim().is_empty() {
+        args.push("--ctx-size".into());
+        args.push(p.ctx.trim().to_string());
+    }
+    if !p.ngl.trim().is_empty() {
+        args.push("-ngl".into());
+        args.push(p.ngl.trim().to_string());
+    }
+    if !p.fa.trim().is_empty() {
+        args.push("-fa".into());
+        args.push(p.fa.trim().to_string());
+    }
+    if let Some(kv) = sanitize_llama_kv(&p.kv) {
+        args.push("-ctk".into());
+        args.push(kv.clone());
+        args.push("-ctv".into());
+        args.push(kv);
+    }
+    if !p.threads.trim().is_empty() {
+        args.push("-t".into());
+        args.push(p.threads.trim().to_string());
+    }
+    if !p.batch.trim().is_empty() {
+        args.push("-b".into());
+        args.push(p.batch.trim().to_string());
+    }
+    if !p.ubatch.trim().is_empty() {
+        args.push("-ub".into());
+        args.push(p.ubatch.trim().to_string());
+    }
+    if !p.parallel.trim().is_empty() {
+        args.push("-np".into());
+        args.push(p.parallel.trim().to_string());
+    }
+    if !p.n_cpu_moe.trim().is_empty() {
+        args.push("--n-cpu-moe".into());
+        args.push(p.n_cpu_moe.trim().to_string());
+    }
+    if !p.fit.trim().is_empty() {
+        args.push("--fit".into());
+        args.push(p.fit.trim().to_string());
+    }
+    if !p.fit_target.trim().is_empty() {
+        args.push("--fit-target".into());
+        args.push(p.fit_target.trim().to_string());
+    }
+    if !p.fit_ctx.trim().is_empty() {
+        args.push("--fit-ctx".into());
+        args.push(p.fit_ctx.trim().to_string());
+    }
+    if !p.reasoning.trim().is_empty() {
+        args.push("--reasoning".into());
+        args.push(p.reasoning.trim().to_string());
+    }
+    if !p.reasoning_format.trim().is_empty() {
+        args.push("--reasoning-format".into());
+        args.push(p.reasoning_format.trim().to_string());
+    }
+    if !p.reasoning_budget.trim().is_empty() {
+        args.push("--reasoning-budget".into());
+        args.push(p.reasoning_budget.trim().to_string());
+    }
+    if !p.reasoning_effort.trim().is_empty() {
+        args.push("--reasoning-effort".into());
+        args.push(p.reasoning_effort.trim().to_string());
+    }
+    if !p.cache_ram.trim().is_empty() {
+        args.push("--cache-ram".into());
+        args.push(p.cache_ram.trim().to_string());
+    }
+    if !p.cache_reuse.trim().is_empty() {
+        args.push("--cache-reuse".into());
+        args.push(p.cache_reuse.trim().to_string());
+    }
+    if !p.spec_type.trim().is_empty() {
+        args.push("--spec-type".into());
+        args.push(p.spec_type.trim().to_string());
+    }
+    if !p.spec_draft_n_max.trim().is_empty() {
+        args.push("--spec-draft-n-max".into());
+        args.push(p.spec_draft_n_max.trim().to_string());
+    }
+    match p.kv_unified.trim() {
+        "on" => args.push("--kv-unified".into()),
+        "off" => args.push("--no-kv-unified".into()),
+        _ => {}
+    }
+    match p.context_shift.trim() {
+        "on" => args.push("--context-shift".into()),
+        "off" => args.push("--no-context-shift".into()),
+        _ => {}
+    }
+    if !p.split_mode.trim().is_empty() {
+        args.push("--split-mode".into());
+        args.push(p.split_mode.trim().to_string());
+    }
+    if !p.main_gpu.trim().is_empty() {
+        args.push("--main-gpu".into());
+        args.push(p.main_gpu.trim().to_string());
+    }
+    if !p.api_key.trim().is_empty() {
+        args.push("--api-key".into());
+        args.push(p.api_key.trim().to_string());
+    }
+    if p.jinja {
+        args.push("--jinja".into());
+    }
+    if p.no_mmap {
+        args.push("--no-mmap".into());
+    }
+    if p.mlock {
+        args.push("--mlock".into());
+    }
+    if p.no_warmup {
+        args.push("--no-warmup".into());
+    }
+    // 用户自己加的额外参数，放最后（后面的覆盖前面的，方便临时改行为）
+    args.extend(parse_extra_args(&p.extra));
+    args
+}
+
+
+/// 生成模型库条目的完整终端启动命令（方便复制到终端调试复现）。
+pub fn format_model_launch_command(
+    llama_bin_dir: &str,
+    strata_bin: &str,
+    model: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> String {
+    let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None if model.port.trim().is_empty() => model_default_port(model).to_string(),
+        None => model.port.trim().to_string(),
+    };
+    let (exe, args) = if resolve_engine(model) == "strata" {
+        let gk = global_strata_api_key();
+        if let Some(cfg_path) = find_installed_strata_config_for_model(&model.path, strata_bin) {
+            if let Some((_, python, server_py, _)) = resolve_installed_strata_entry(&cfg_path) {
+                let sargs = build_strata_config_server_args(
+                    &server_py,
+                    &cfg_path,
+                    &port,
+                    lan_host(),
+                    model,
+                    &gk,
+                );
+                let mut parts = Vec::with_capacity(sargs.len() + 1);
+                parts.push(shell_quote_arg(&python));
+                for a in &sargs {
+                    parts.push(shell_quote_arg(a));
+                }
+                return parts.join(" ");
+            }
+        }
+        let bin = if strata_bin.trim().is_empty() {
+            "strata".to_string()
+        } else {
+            strata_bin.trim().to_string()
+        };
+        (bin, build_strata_direct_args_with_key(model, &port, lan_share(), &gk))
+    } else {
+        let name = if is_windows() { "llama-server.exe" } else { "llama-server" };
+        let bin = if llama_bin_dir.trim().is_empty() {
+            name.to_string()
+        } else {
+            std::path::Path::new(llama_bin_dir.trim())
+                .join(name)
+                .display()
+                .to_string()
+        };
+        (bin, build_llama_direct_args(model, &port))
+    };
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(shell_quote_arg(&exe));
+    for a in &args {
+        parts.push(shell_quote_arg(a));
+    }
+    parts.join(" ")
+}
+
+
+pub fn start_llama_direct(
+    llama_bin_dir: &str,
+    model: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> Result<String, String> {
+    let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
+    let server = std::path::Path::new(llama_bin_dir).join(exe);
+
+    if !server.exists() {
+        return Err(crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display()));
+    }
+    if !std::path::Path::new(&model.path).is_file() {
+        return Err(crate::tf!("模型文件不存在：{}", model.path));
+    }
+    let shard = model.params.shard.trim();
+    if !shard.is_empty() && !std::path::Path::new(shard).is_file() {
+        return Err(crate::tf!("伴随分片文件不存在：{}（请在详情页清除或重新选择）", shard));
+    }
+    let mm = model.mmproj.trim();
+    if !mm.is_empty() && !std::path::Path::new(mm).is_file() {
+        return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
+    }
+
+    // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
+    let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None if model.port.is_empty() => model_default_port(model).to_string(),
+        None => model.port.clone(),
+    };
+    let p = &model.params;
+    let args = build_llama_direct_args(model, &port);
+
+    // 日志：写文件，UI 的「日志/速度」和运行指标（预填/解码）都靠它
+    let log = model_log_path(model);
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    // 防重入：同一模型仍在启动或运行中时不自杀重启
+    let mkey = format!("m:{}", model.name);
+    if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
+        return Ok(crate::tf!("{} 正在启动或运行中，要重来请先点「停止」", model.name));
+    }
+    // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程
+    kill_owned_model_pids();
+    // 跨平台统一实时检查端口冲突（杀掉旧进程后短暂等待端口释放，避免切换模型误报占用）
+    for _ in 0..5 {
+        if !port_listening_fresh(&port) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if port_listening_fresh(&port) {
+        return Err(crate::tf!(
+            "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
+            port,
+            port_owner(&port)
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    let out = {
+        let mut cmd = crate::proc::hidden(&server);
+        cmd.args(&args);
+        match std::fs::File::create(&log) {
+            Ok(f) => {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(std::process::Stdio::from(f2));
+                }
+                cmd.stderr(std::process::Stdio::from(f));
+            }
+            Err(_) => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+            }
+        }
+        cmd.spawn()
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let out = {
+        let mut cmd = detached_cmd(&server);
+        cmd.args(&args).stdin(std::process::Stdio::null());
+        match std::fs::File::create(&log) {
+            Ok(f) => {
+                if let Ok(f2) = f.try_clone() {
+                    cmd.stdout(std::process::Stdio::from(f2));
+                }
+                cmd.stderr(std::process::Stdio::from(f));
+            }
+            Err(_) => {
+                cmd.stdout(std::process::Stdio::null());
+                cmd.stderr(std::process::Stdio::null());
+            }
+        }
+        cmd.spawn()
+    };
+    match out {
+        Ok(mut child) => {
+            // 参数写错（比如填了这版不认识的 flag）时 llama-server 会立刻退出，
+            // 这里等一下看它是不是还活着，别让界面傻乎乎显示「加载中」
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if let Ok(Some(st)) = child.try_wait() {
+                let tail = read_tail_lines(&log, 3);
+                let last = tail
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("没有任何输出")
+                    .trim()
+                    .to_string();
+                let code = match st.code() {
+                    Some(c) => crate::tf!("退出码 {}", c),
+                    None => "被中断".to_string(),
+                };
+                return Err(crate::tf!("启动失败（{}）：{}", code, last));
+            }
+            let pid = child.id();
+            reap_in_background(child);
+            let mkey = format!("m:{}", model.name);
+            record_launch_pid(&mkey, pid);
+            mark_launch(&mkey);
+            set_port_override(&mkey, &port);
+            // 仅在进程真正存活后再登记端口 API Key，避免冲突/早退覆盖仍在运行的旧服务鉴权信息
+            metrics::set_port_api_key(&port, &p.api_key);
+            Ok(crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port))
+        }
+        Err(e) => Err(crate::tf!("启动失败：{}", e)),
+    }
+}
+
+
+/// 路径比较规范化：去掉 `\\?\` 前缀与末尾分隔符，Windows 下统一反斜杠并转小写。
+pub(in crate::script) fn norm_path_cmp(p: &str) -> String {
+    let mut s = p.trim();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest;
+    }
+    let mut out = if cfg!(windows) {
+        s.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        s.to_string()
+    };
+    while out.len() > 3 && (out.ends_with('\\') || out.ends_with('/')) {
+        out.pop();
+    }
+    out
+}
+
+/// 从 Strata 运行配置 JSON 中读取有效的 `api_key`（排除 `"none"` 和空串）。
+pub fn read_strata_config_api_key(cfg_path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).ok()?;
+    match v.get("api_key") {
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Some(serde_json::Value::Array(arr)) => arr.iter().find_map(|x| {
+            let t = x.as_str()?.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// 枚举本机 Strata 安装配置目录（包含 `%LOCALAPPDATA%\Strata\install` 及用户指定 Strata 路径下的 `install`）。
+pub(in crate::script) fn strata_install_config_dirs(strata_bin: &str) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            let t = la.trim();
+            if !t.is_empty() {
+                push_unique(PathBuf::from(t).join("Strata").join("install"));
+            }
+        }
+        if let Ok(ad) = std::env::var("APPDATA") {
+            let t = ad.trim();
+            if !t.is_empty() {
+                push_unique(PathBuf::from(t).join("Strata").join("install"));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xd) = std::env::var("XDG_DATA_HOME") {
+            let t = xd.trim();
+            if !t.is_empty() {
+                push_unique(PathBuf::from(t).join("strata").join("install"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let t = home.trim();
+            if !t.is_empty() {
+                push_unique(PathBuf::from(t).join(".local").join("share").join("strata").join("install"));
+                push_unique(
+                    PathBuf::from(t)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("strata")
+                        .join("install"),
+                );
+            }
+        }
+    }
+    if let Some(hint) = crate::system::current_strata_hint() {
+        let hp = PathBuf::from(hint.trim());
+        push_unique(hp.join("install"));
+    }
+    let b = strata_bin.trim();
+    if !b.is_empty() {
+        let mut cur = Path::new(b).parent();
+        for _ in 0..3 {
+            if let Some(dir) = cur {
+                push_unique(dir.join("install"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    dirs
+}
+
+/// 判断单个 Strata 运行配置 JSON（如 `strata-*.json`）是否指向与 `model_path` 相同的模型（带轻量 mtime/size 缓存，避免 UI 帧重扫）。
+pub fn strata_config_matches_model_path(cfg_path: &Path, model_path: &str) -> bool {
+    let mp_trim = model_path.trim();
+    if mp_trim.is_empty() {
+        return false;
+    }
+    let sig = std::fs::metadata(cfg_path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()));
+    type CacheKey = (String, String);
+    type CacheVal = (Option<(Option<std::time::SystemTime>, u64)>, bool);
+    static MATCH_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<CacheKey, CacheVal>>,
+    > = std::sync::OnceLock::new();
+    let cache_key = (
+        norm_path_cmp(&cfg_path.to_string_lossy()),
+        norm_path_cmp(mp_trim),
+    );
+    if let Ok(g) = MATCH_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        if let Some((csig, ans)) = g.get(&cache_key) {
+            if *csig == sig {
+                return *ans;
+            }
+        }
+    }
+    let ans = strata_config_matches_model_path_uncached(cfg_path, mp_trim);
+    if let Ok(mut g) = MATCH_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(cache_key, (sig, ans));
+    }
+    ans
+}
+
+fn strata_config_matches_model_path_uncached(cfg_path: &Path, mp_trim: &str) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{FEFF}'))
+    else {
+        return false;
+    };
+    let Some(args) = v.get("args").and_then(|a| a.as_array()) else {
+        return false;
+    };
+    let target_norm = norm_path_cmp(mp_trim);
+    let target_path = Path::new(mp_trim);
+    let target_dir = target_path
+        .parent()
+        .map(|p| norm_path_cmp(&p.to_string_lossy()))
+        .unwrap_or_default();
+    let target_fname = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("").trim();
+
+    // 1. 精确匹配 own_gguf_files.shard1 或其中任一分片文件路径
+    let mut own_shard1: Option<&str> = None;
+    if let Some(obj) = v.get("own_gguf_files").and_then(|o| o.as_object()) {
+        own_shard1 = obj.get("shard1").and_then(|s| s.as_str());
+        if obj
+            .values()
+            .filter_map(|x| x.as_str())
+            .any(|p| norm_path_cmp(p) == target_norm)
+        {
+            return true;
+        }
+    }
+
+    // 2. 精确匹配 args 里的 --native / --model / --model-path 参数
+    let strs: Vec<&str> = args.iter().filter_map(|x| x.as_str()).collect();
+    for pair in strs.windows(2) {
+        if matches!(pair[0], "--native" | "--model" | "--model-path") {
+            let raw_p = pair[1].trim();
+            let resolved = if !cwd.is_empty() && !Path::new(raw_p).is_absolute() {
+                Path::new(cwd).join(raw_p).to_string_lossy().to_string()
+            } else {
+                raw_p.to_string()
+            };
+            if norm_path_cmp(&resolved) == target_norm {
+                return true;
+            }
+        }
+    }
+
+    // 3. 匹配 own_gguf_dir：若配置记录了 shard1，需与目标文件名一致（防止同目录不同量化误匹配）
+    if let Some(ogg_dir) = v.get("own_gguf_dir").and_then(|s| s.as_str()) {
+        if !target_dir.is_empty() && norm_path_cmp(ogg_dir) == target_dir {
+            let shard_ok = match own_shard1 {
+                Some(s1) if !s1.trim().is_empty() => Path::new(s1.trim())
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(target_fname)),
+                _ => true,
+            };
+            if shard_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 在给定目录清单里查找与 `model_path` 匹配的已安装 `strata-*.json` 运行配置。
+pub(in crate::script) fn find_installed_strata_config_in_dirs(
+    model_path: &str,
+    dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if model_path.trim().is_empty() {
+        return None;
+    }
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut candidates: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| {
+                            let low = n.to_ascii_lowercase();
+                            low.starts_with("strata-") && low.ends_with(".json")
+                        })
+            })
+            .collect();
+        candidates.sort();
+
+        for cfg in candidates {
+            if strata_config_matches_model_path(&cfg, model_path) {
+                return Some(cfg);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_installed_strata_config_for_model(
+    model_path: &str,
+    strata_bin: &str,
+) -> Option<PathBuf> {
+    find_installed_strata_config_in_dirs(model_path, &strata_install_config_dirs(strata_bin))
+}
+
+/// 解析已匹配 `strata-*.json` 的 `(work_dir, python, server_py, json_api_key)`，确认 `server.py` 存在。
+fn resolve_installed_strata_entry(
+    cfg_path: &Path,
+) -> Option<(String, String, String, Option<String>)> {
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).ok()?;
+    let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
+    let hint = crate::system::current_strata_hint().unwrap_or_default();
+    let (work_dir, python, server_py) = super::tune::resolve_strata_server_entry(cwd, &hint);
+    if !Path::new(&server_py).is_file() {
+        return None;
+    }
+    let json_key = read_strata_config_api_key(cfg_path);
+    Some((work_dir, python, server_py, json_key))
+}
+
+/// 为已安装的 `strata-*.json` 运行配置组装 `serve\server.py` 启动参数。
+/// 不注入 `strata launch` 专属参数（例如 `--parallel` 会与 JSON 里的 `--batch`/`--slots` 冲突）。
+pub(in crate::script) fn build_strata_config_server_args(
+    server_py: &str,
+    cfg_path: &Path,
+    port: &str,
+    host: &str,
+    m: &crate::model_store::LlamaModel,
+    global_key: &str,
+) -> Vec<String> {
+    let cfg_raw = cfg_path.display().to_string();
+    let cfg_clean = cfg_raw.strip_prefix(r"\\?\").unwrap_or(&cfg_raw).to_string();
+    let mut args = vec![
+        server_py.to_string(),
+        "--engine".to_string(),
+        "strata".to_string(),
+        "--config".to_string(),
+        cfg_clean,
+        "--host".to_string(),
+        host.to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+    let gk = global_key.trim();
+    if !gk.is_empty() && valid_api_key(gk) {
+        args.push("--api-key".to_string());
+        args.push(gk.to_string());
+    } else if m.params.no_api_key {
+        args.push("--no-api-key".to_string());
+    } else {
+        let mk = m.params.api_key.trim();
+        if !mk.is_empty() && valid_api_key(mk) {
+            args.push("--api-key".to_string());
+            args.push(mk.to_string());
+        }
+    }
+    args
+}
+
+/// 识别需要显式传 `--family` / `--model` 的 GGUF 版本（如 Qwen4-35B-A3B 社区/Unsloth GGUF 或 Inkling GGUF）：
+/// Strata `gguf_fingerprints.json` 未收录它们时，必须显式传 `--family <fam> --model <build>` 才会走 `strata_cli` 放行分支。
+pub(in crate::script) fn infer_strata_family_model(
+    m: &crate::model_store::LlamaModel,
+) -> Option<(&'static str, &'static str)> {
+    let mp = Path::new(m.path.trim());
+    let is_gguf = mp
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if !is_gguf {
+        return None;
+    }
+    let si = super::tune::identify_strata_series_from_fields(&m.arch, "", &m.name, &m.path)?;
+    match (si.cli_family, si.cli_build) {
+        (Some(fam @ ("qwen4-35b-a3b" | "inkling-2-mini")), Some(build)) => Some((fam, build)),
+        _ => None,
+    }
+}
+
+/// 模型库直启 Strata 时使用的 preset 名（启动、读取 API Token 与实时监控共用）。
+pub fn strata_model_preset(m: &crate::model_store::LlamaModel) -> String {
+    let ctx = {
+        let v = m.params.ctx.trim();
+        if v.is_empty() { "128k" } else { v }
+    };
+    format!("{}-{}", m.name.replace(' ', "-"), ctx)
+}
+
+/// 组装模型库 Strata 直启参数（对齐 Strata v0.2.25 `strata launch` CLI）。
+/// 留空的 `--kv` / `--parallel` 不强行传死值，交由引擎按模型（Qwen / Inkling）与显卡自动选优。
+pub(in crate::script) fn build_strata_direct_args(
+    m: &crate::model_store::LlamaModel,
+    port: &str,
+    lan: bool,
+) -> Vec<String> {
+    let gk = global_strata_api_key();
+    build_strata_direct_args_with_key(m, port, lan, &gk)
+}
+
+pub(in crate::script) fn build_strata_direct_args_with_key(
+    m: &crate::model_store::LlamaModel,
+    port: &str,
+    lan: bool,
+    global_key: &str,
+) -> Vec<String> {
+    let ctx = {
+        let v = m.params.ctx.trim();
+        if v.is_empty() { "128k".to_string() } else { v.to_string() }
+    };
+    let tune = {
+        let v = m.params.tune.trim();
+        if v.is_empty() { "skip".to_string() } else { v.to_string() }
+    };
+    let access = if lan { "lan" } else { "local" };
+    let preset = strata_model_preset(m);
+
+    let mut args: Vec<String> = vec![
+        "launch".into(),
+        "--model-path".into(),
+        m.path.clone(),
+        "--context".into(),
+        ctx,
+        "--access".into(),
+        access.into(),
+        "--port".into(),
+        port.to_string(),
+        "--tune".into(),
+        tune,
+        "--save-preset".into(),
+        preset,
+        "--no-tui".into(),
+        "--yes".into(),
+    ];
+
+    let extra_clean = m.params.extra.replace(['\r', '\n'], " ");
+    let mut extra_tokens = parse_extra_args(&extra_clean);
+    let has_user_family = extra_tokens
+        .iter()
+        .any(|t| t == "--family" || t.starts_with("--family="));
+    let has_user_model = extra_tokens
+        .iter()
+        .any(|t| t == "--model" || t.starts_with("--model="));
+    if !has_user_family && !has_user_model {
+        if let Some((fam, build)) = infer_strata_family_model(m) {
+            args.push("--family".into());
+            args.push(fam.into());
+            args.push("--model".into());
+            args.push(build.into());
+        }
+    }
+
+    let push_opt = |args: &mut Vec<String>, flag: &str, raw: &str| {
+        let v = raw.trim();
+        if !v.is_empty() {
+            args.push(flag.into());
+            args.push(v.to_string());
+        }
+    };
+    if let Some(kv) = sanitize_strata_kv(&m.params.kv) {
+        args.push("--kv".into());
+        args.push(kv);
+    }
+    push_opt(&mut args, "--parallel", &m.params.parallel);
+    let vis = m.params.vision.trim();
+    if !vis.is_empty() && vis != "auto" {
+        args.push("--vision".into());
+        args.push(vis.to_string());
+    }
+    push_opt(&mut args, "--drafting", &m.params.drafting);
+    push_opt(&mut args, "--draft", &m.params.draft);
+    push_opt(&mut args, "--draft-vocab", &m.params.draft_vocab);
+    push_opt(&mut args, "--mtp", &m.params.mtp);
+    // `strata launch` 原生支持 `--thinking on|off` 与 `--effort off|low|high|xhigh`。
+    let thinking = m.params.reasoning.trim().to_ascii_lowercase();
+    if matches!(thinking.as_str(), "on" | "off") {
+        args.push("--thinking".into());
+        args.push(thinking);
+    }
+    let effort = m.params.reasoning_effort.trim().to_ascii_lowercase();
+    if matches!(effort.as_str(), "off" | "low" | "high" | "xhigh") {
+        args.push("--effort".into());
+        args.push(effort);
+    }
+    // 注意：`strata launch` CLI 不支持 --ple-gguf / --expert-profile / --ngram（它们是底层引擎 strata-*.json 参数），
+    // 传给 strata launch 会直接报错退出；Strata 会自动发现同目录伴随文件与分片。
+    push_opt(&mut args, "--split-engine", &m.params.split_engine);
+    push_opt(&mut args, "--gpu", &m.params.gpu);
+
+    let gk = global_key.trim();
+    if !gk.is_empty() && valid_api_key(gk) {
+        args.push("--api-key".into());
+        args.push(gk.to_string());
+        // 全局固定 key 生效时，剥离 extra 里手动加的 --api-key / --no-api-key，防止冲突
+        let mut filtered: Vec<String> = Vec::with_capacity(extra_tokens.len());
+        let mut i = 0usize;
+        while i < extra_tokens.len() {
+            let low = extra_tokens[i].to_ascii_lowercase();
+            if low == "--no-api-key" || low.starts_with("--api-key=") {
+                i += 1;
+                continue;
+            }
+            if low == "--api-key" {
+                i += 2;
+                continue;
+            }
+            filtered.push(extra_tokens[i].clone());
+            i += 1;
+        }
+        extra_tokens = filtered;
+    } else if m.params.no_api_key {
+        args.push("--no-api-key".into());
+    } else {
+        let key = m.params.api_key.trim();
+        if !key.is_empty() && valid_api_key(key) {
+            args.push("--api-key".into());
+            args.push(key.to_string());
+        }
+    }
+
+    match m.params.turbo.trim() {
+        "turbo" => args.push("--turbo".into()),
+        "turbo-max" => args.push("--turbo-max".into()),
+        _ => {}
+    }
+    if m.params.fast_kernels {
+        args.push("--fast-kernels".into());
+    }
+    if m.params.deterministic {
+        args.push("--deterministic".into());
+    }
+    if m.params.kv_prealloc {
+        args.push("--set".into());
+        args.push("STRATA_INK_KV_PREALLOC=1".into());
+    }
+    if m.params.lazy_load {
+        args.push("--set".into());
+        args.push("lazy-load=1".into());
+    }
+    let kvo = m.params.kv_offload.trim();
+    if !kvo.is_empty() {
+        args.push("--set".into());
+        args.push(format!("kv-offload={}", kvo));
+    }
+    let idle = m.params.idle_unload.trim();
+    if !idle.is_empty() {
+        args.push("--set".into());
+        args.push(format!("idle-unload={}", idle));
+    }
+    let kvr = m.params.kv_resident.trim();
+    if !kvr.is_empty() {
+        args.push("--set".into());
+        args.push(format!("kv-resident={}", kvr));
+    }
+    if m.params.tune_allow_small {
+        args.push("--tune-allow-small".into());
+    }
+    args.extend(extra_tokens);
+    args
+}
+
+/// 用 Strata 引擎直启模型库里的模型。
+///
+/// 优先复用本机 Strata 已安装的 `strata-*.json` 运行配置（与 `run-*.bat` 一致直跑 `serve/server.py`），
+/// 未匹配时走 `strata launch`（Qwen4-35B-A3B GGUF 自动补全 `--family qwen4-35b-a3b --model <build>`）。
+pub fn start_strata_direct(
+    strata_bin: &str,
+    m: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+) -> Result<String, String> {
+    let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let matched_cfg = find_installed_strata_config_for_model(&m.path, strata_bin)
+        .and_then(|cfg_path| resolve_installed_strata_entry(&cfg_path).map(|entry| (cfg_path, entry)));
+    if matched_cfg.is_none() {
+        if strata_bin.trim().is_empty() {
+            return Err(crate::i18n::t("Strata 引擎路径未知，请到设置页点「检测最新版」").to_string());
+        }
+        if !std::path::Path::new(strata_bin).exists() {
+            return Err(crate::tf!("找不到 Strata 可执行文件：{}", strata_bin));
+        }
+    }
+    if !std::path::Path::new(&m.path).is_file() {
+        return Err(crate::tf!("模型文件不存在：{}", m.path));
+    }
+    let mm = m.mmproj.trim();
+    if !mm.is_empty() && !std::path::Path::new(mm).is_file() {
+        return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
+    }
+
+    let port = port_override
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| {
+            if m.port.trim().is_empty() {
+                model_default_port(m).to_string()
+            } else {
+                m.port.trim().to_string()
+            }
+        });
+
+    // 防重入：同一模型仍在启动或运行中时不自杀重启
+    let mkey = format!("m:{}", m.name);
+    if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
+        return Ok(crate::tf!("{} 正在启动或运行中，要重来请先点「停止」", m.name));
+    }
+    // 同组互斥：先清理本启动器拉起的模型库进程，再轮询等待端口释放后做冲突检查
+    kill_owned_model_pids();
+    for _ in 0..6 {
+        if !port_listening_fresh(&port) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if port_listening_fresh(&port) {
+        return Err(crate::tf!(
+            "端口 {} 已被占用{}，请先停掉占用它的程序，或在详情里换个端口",
+            port,
+            port_owner(&port)
+        ));
+    }
+
+    let log = model_log_path(m);
+    if let Some(parent) = std::path::Path::new(&log).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // 每次启动截断旧日志，文件被占用时再回退追加
+    let out = std::fs::File::create(&log)
+        .or_else(|_| std::fs::OpenOptions::new().create(true).append(true).open(&log))
+        .ok();
+
+    let global_key = global_strata_api_key();
+    let json_api_key: Option<String>;
+    let mut cmd = if let Some((cfg_path, (work_dir, python, server_py, jkey))) = matched_cfg {
+        json_api_key = jkey;
+        let server_args = build_strata_config_server_args(
+            &server_py,
+            &cfg_path,
+            &port,
+            lan_host(),
+            m,
+            &global_key,
+        );
+        #[cfg(target_os = "windows")]
+        let mut c = crate::proc::hidden(&python);
+        #[cfg(not(target_os = "windows"))]
+        let mut c = detached_cmd(&python);
+        let wd = Path::new(&work_dir);
+        if !work_dir.trim().is_empty() && wd.is_dir() {
+            c.current_dir(wd);
+        } else if let Some(parent) = cfg_path.parent().filter(|p| p.is_dir()) {
+            c.current_dir(parent);
+        }
+        c.args(&server_args).stdin(std::process::Stdio::null());
+        c
+    } else {
+        json_api_key = None;
+        let launch_args = build_strata_direct_args_with_key(m, &port, lan_share(), &global_key);
+        #[cfg(target_os = "windows")]
+        let c = {
+            let low = strata_bin.to_ascii_lowercase();
+            let mut c = if low.ends_with(".cmd") || low.ends_with(".bat") {
+                let mut c = crate::proc::hidden(crate::proc::sys_tool("cmd"));
+                c.arg("/c").arg(strata_bin).args(&launch_args);
+                c
+            } else {
+                let mut c = crate::proc::hidden(strata_bin);
+                c.args(&launch_args);
+                c
+            };
+            c.stdin(std::process::Stdio::null());
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let c = {
+            let mut c = detached_cmd(strata_bin);
+            c.args(&launch_args).stdin(std::process::Stdio::null());
+            c
+        };
+        c
+    };
+
+    if let Some(f) = out {
+        if let Ok(f2) = f.try_clone() {
+            cmd.stdout(f2);
+            cmd.stderr(f);
+        }
+    }
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // strata.cmd / python CLI 冷启动校验与报错需要 ~0.6~1.5s，轮询 1.8s 捕获早退，避免假阳性成功提示
+            let started = std::time::Instant::now();
+            let max_wait = std::time::Duration::from_millis(1800);
+            let sock: Option<std::net::SocketAddr> = format!("127.0.0.1:{}", port).parse().ok();
+            loop {
+                if let Ok(Some(st)) = child.try_wait() {
+                    let tail = read_tail_lines(&log, 6);
+                    let last = tail
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("没有任何输出")
+                        .trim()
+                        .to_string();
+                    let code = match st.code() {
+                        Some(c) => crate::tf!("退出码 {}", c),
+                        None => "被中断".to_string(),
+                    };
+                    return Err(crate::tf!("启动失败（{}）：{}", code, last));
+                }
+                if started.elapsed() >= std::time::Duration::from_millis(600) {
+                    if let Some(addr) = sock {
+                        if std::net::TcpStream::connect_timeout(
+                            &addr,
+                            std::time::Duration::from_millis(30),
+                        )
+                        .is_ok()
+                        {
+                            break;
+                        }
+                    }
+                }
+                if started.elapsed() >= max_wait {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            let pid = child.id();
+            reap_in_background(child);
+            let mkey = format!("m:{}", m.name);
+            record_launch_pid(&mkey, pid);
+            mark_launch(&mkey);
+            set_port_override(&mkey, &port);
+            let eff_key = if !global_key.trim().is_empty() && valid_api_key(global_key.trim()) {
+                global_key.trim().to_string()
+            } else if m.params.no_api_key {
+                String::new()
+            } else if !m.params.api_key.trim().is_empty() && valid_api_key(m.params.api_key.trim()) {
+                m.params.api_key.trim().to_string()
+            } else {
+                json_api_key.unwrap_or_default()
+            };
+            metrics::set_port_api_key(&port, &eff_key);
+            let url = format!("http://127.0.0.1:{}/v1", port);
+            let lan_note = if lan_share() {
+                crate::i18n::t("，局域网可访问")
+            } else {
+                ""
+            };
+            Ok(crate::tf!(
+                "已用 Strata 启动 {}（端口 {}{}，PID {}），接口 {}；Strata 加载要两三分钟",
+                m.name,
+                port,
+                lan_note,
+                pid,
+                url
+            ))
+        }
+        Err(e) => Err(crate::tf!("启动失败：{}", e)),
+    }
+}
+

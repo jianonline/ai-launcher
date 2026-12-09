@@ -151,8 +151,30 @@ impl App {
                 let search_q = self.sidebar_search.trim().to_ascii_lowercase();
                 let tag_filter_active = !self.sidebar_tag_filter.is_empty();
 
-                // 导入/删除按钮（右键菜单与顶部「删除选中」共用 delete_target）
+                // 导入/删除/多选按钮（右键菜单与顶部「删除选中」共用 delete_target）
+                if self
+                    .confirm_sidebar_batch_delete
+                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(6))
+                {
+                    self.confirm_sidebar_batch_delete = None;
+                }
+                if self.sidebar_multi_mode
+                    && self.editing.is_none()
+                    && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    self.sidebar_multi_mode = false;
+                    self.sidebar_selected.clear();
+                    self.sidebar_anchor = self.selected.clone();
+                    self.confirm_sidebar_batch_delete = None;
+                }
+                self.sidebar_selected.retain(|it| match it {
+                    SelectedItem::Script(p) => self.scripts_view.iter().any(|s| &s.path == p),
+                    SelectedItem::Model(n) => self.model_store.models.iter().any(|m| &m.name == n),
+                });
+
                 let mut delete_target: Option<SelectedItem> = None;
+                let mut batch_delete = false;
+                let mut do_select_all_visible = false;
                 let mut reveal_target: Option<std::path::PathBuf> = None;
                 let mut open_editor_target: Option<std::path::PathBuf> = None;
                 let mut copy_url_target: Option<String> = None;
@@ -194,16 +216,86 @@ impl App {
                     {
                         do_import = true;
                     }
-                    if ui
-                        .add_enabled(
-                            self.selected.is_some(),
-                            egui::Button::new(egui::RichText::new(i18n::t("删除选中")).size(12.0)),
-                        )
-                        .clicked()
+                    if !self.sidebar_multi_mode
+                        && ui
+                            .add_enabled(
+                                self.selected.is_some(),
+                                egui::Button::new(egui::RichText::new(i18n::t("删除选中")).size(12.0)),
+                            )
+                            .clicked()
                     {
                         delete_target = self.selected.clone();
                     }
+                    if theme::pill(ui, i18n::t("多选"), self.sidebar_multi_mode)
+                        .on_hover_text(i18n::t("进入多选模式批量删除左侧脚本或模型（支持 Ctrl+点选 / Shift+区间连选）"))
+                        .clicked()
+                    {
+                        self.sidebar_multi_mode = !self.sidebar_multi_mode;
+                        self.confirm_sidebar_batch_delete = None;
+                        self.sidebar_anchor = self.selected.clone();
+                        if !self.sidebar_multi_mode {
+                            self.sidebar_selected.clear();
+                        }
+                    }
                 });
+                if self.sidebar_multi_mode {
+                    let sel_cnt = self.sidebar_selected.len();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button(i18n::t("全选可见")).clicked() {
+                            do_select_all_visible = true;
+                        }
+                        if ui
+                            .add_enabled(sel_cnt > 0, egui::Button::new(i18n::t("清空")).small())
+                            .clicked()
+                        {
+                            self.sidebar_selected.clear();
+                            self.confirm_sidebar_batch_delete = None;
+                        }
+                        let confirming = self.confirm_sidebar_batch_delete.is_some();
+                        let del_lbl = if confirming {
+                            crate::tf!("确认删除 ({})?", sel_cnt)
+                        } else {
+                            crate::tf!("批量删除 ({})", sel_cnt)
+                        };
+                        let del_btn = if confirming {
+                            egui::Button::new(
+                                egui::RichText::new(del_lbl).color(egui::Color32::WHITE),
+                            )
+                            .fill(theme::ERR)
+                            .small()
+                        } else {
+                            egui::Button::new(egui::RichText::new(del_lbl).color(if sel_cnt > 0 {
+                                theme::ERR
+                            } else {
+                                th.text_weak
+                            }))
+                            .small()
+                        };
+                        if ui
+                            .add_enabled(sel_cnt > 0 && !side_action_busy, del_btn)
+                            .clicked()
+                        {
+                            if confirming {
+                                self.confirm_sidebar_batch_delete = None;
+                                batch_delete = true;
+                            } else {
+                                self.confirm_sidebar_batch_delete = Some(std::time::Instant::now());
+                                self.set_msg(
+                                    i18n::t("再点一次确认删除（模型库条目仅移除记录，不删磁盘文件）"),
+                                    false,
+                                );
+                            }
+                        }
+                        if sel_cnt > 0 {
+                            ui.label(
+                                egui::RichText::new(crate::tf!("已选择 {} 项", sel_cnt))
+                                    .weak()
+                                    .size(11.0),
+                            );
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
 
                 if do_import_model {
                     self.spawn_picker(ctx, || BgUiResult::PickedGgufForAdd(pick_gguf_file()));
@@ -212,6 +304,13 @@ impl App {
                     // 选脚本文件放后台线程（Windows 是 .bat，Linux 是 .sh），弹窗期间窗口保持响应
                     self.spawn_picker(ctx, || BgUiResult::PickedScript(pick_sh_file()));
                 }
+
+                let mut visible_items: Vec<SelectedItem> = Vec::new();
+                let mut toggle_multi_item: Option<SelectedItem> = None;
+                let mut enter_multi_with: Option<SelectedItem> = None;
+                let mut range_select_to: Option<SelectedItem> = None;
+                let cmd_held = ctx.input(|i| i.modifiers.command);
+                let shift_held = ctx.input(|i| i.modifiers.shift);
 
                 egui::ScrollArea::vertical()
                     .id_salt("sidebar_list_scroll")
@@ -291,6 +390,7 @@ impl App {
                                     || s.num.to_ascii_lowercase().contains(&search_q)
                                     || s.port.to_ascii_lowercase().contains(&search_q)
                                     || s.kind.label().to_ascii_lowercase().contains(&search_q)
+                                    || s.strata_tag.to_ascii_lowercase().contains(&search_q)
                             })
                             .collect();
                         if rows.is_empty() {
@@ -322,7 +422,12 @@ impl App {
                                 }
                                 continue;
                             }
-                            let is_sel = matches!(&self.selected, Some(SelectedItem::Script(p)) if p == &s.path);
+                            let is_sel = if self.sidebar_multi_mode {
+                                self.sidebar_selected.contains(&item)
+                            } else {
+                                matches!(&self.selected, Some(SelectedItem::Script(p)) if p == &s.path)
+                            };
+                            visible_items.push(item.clone());
                             let broken_reason = if !s.running && !s.loading {
                                 script_health_cached(ctx, &s.path, s.kind)
                             } else {
@@ -343,33 +448,84 @@ impl App {
                             } else {
                                 format!(":{}", s.port)
                             };
-                            let mut resp = theme::list_row(
-                                ui,
-                                &no,
-                                &s.name,
-                                &port_lbl,
-                                color,
-                                is_sel,
-                                s.running,
-                            );
-                            if let Some(ref reason) = broken_reason {
-                                resp = resp.on_hover_text(reason);
+                            let mut resp = if self.sidebar_multi_mode {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let mut checked = self.sidebar_selected.contains(&item);
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        toggle_multi_item = Some(item.clone());
+                                    }
+                                    theme::list_row(
+                                        ui,
+                                        &no,
+                                        &s.name,
+                                        &port_lbl,
+                                        color,
+                                        is_sel,
+                                        s.running,
+                                    )
+                                })
+                                .inner
+                            } else {
+                                theme::list_row(
+                                    ui,
+                                    &no,
+                                    &s.name,
+                                    &port_lbl,
+                                    color,
+                                    is_sel,
+                                    s.running,
+                                )
+                            };
+                            let linked_model_tip = self
+                                .scripts
+                                .iter()
+                                .find(|full| full.path == s.path)
+                                .and_then(|full| self.find_linked_model_for_script(ctx, full))
+                                .map(|lm| {
+                                    let (mr, ml, mp) = self.model_state(lm);
+                                    if !s.running && !s.loading && (mr || ml) {
+                                        crate::tf!("关联模型库：{}（运行中 :{}）", lm.name, mp)
+                                    } else {
+                                        crate::tf!("关联模型库：{}", lm.name)
+                                    }
+                                });
+                            match (&broken_reason, &linked_model_tip) {
+                                (Some(reason), Some(ltip)) => {
+                                    resp = resp.on_hover_text(format!("{}\n{}", reason, ltip));
+                                }
+                                (Some(reason), None) => {
+                                    resp = resp.on_hover_text(reason);
+                                }
+                                (None, Some(ltip)) => {
+                                    resp = resp.on_hover_text(ltip);
+                                }
+                                (None, None) => {}
                             }
                             if resp.clicked() {
-                                to_select = Some(SelectedItem::Script(s.path.clone()));
-                                let now = std::time::Instant::now();
-                                let dbl = matches!(
-                                    &self.last_click,
-                                    Some((prev, t)) if prev == &item
-                                        && now.duration_since(*t) < std::time::Duration::from_millis(500)
-                                );
-                                if dbl {
-                                    self.editing = Some(item.clone());
-                                    self.editing_buf = s.name.clone();
-                                    self.edit_focus = true;
-                                    self.last_click = None;
+                                if shift_held {
+                                    range_select_to = Some(item.clone());
+                                } else if self.sidebar_multi_mode {
+                                    toggle_multi_item = Some(item.clone());
+                                } else if cmd_held {
+                                    enter_multi_with = Some(item.clone());
                                 } else {
-                                    self.last_click = Some((item.clone(), now));
+                                    to_select = Some(SelectedItem::Script(s.path.clone()));
+                                    self.sidebar_anchor = Some(item.clone());
+                                    let now = std::time::Instant::now();
+                                    let dbl = matches!(
+                                        &self.last_click,
+                                        Some((prev, t)) if prev == &item
+                                            && now.duration_since(*t) < std::time::Duration::from_millis(500)
+                                    );
+                                    if dbl {
+                                        self.editing = Some(item.clone());
+                                        self.editing_buf = s.name.clone();
+                                        self.edit_focus = true;
+                                        self.last_click = None;
+                                    } else {
+                                        self.last_click = Some((item.clone(), now));
+                                    }
                                 }
                             }
                             resp.context_menu(|ui| {
@@ -471,7 +627,12 @@ impl App {
                                     || tags.quant.to_ascii_lowercase().contains(&search_q)
                                     || tags.size_tag.to_ascii_lowercase().contains(&search_q)
                                     || tags.engine.to_ascii_lowercase().contains(&search_q)
-                                    || tags.category.label().to_ascii_lowercase().contains(&search_q);
+                                    || tags.category.label().to_ascii_lowercase().contains(&search_q)
+                                    || tags.strata_series.as_ref().is_some_and(|si| {
+                                        si.series.to_ascii_lowercase().contains(&search_q)
+                                            || si.component.to_ascii_lowercase().contains(&search_q)
+                                            || si.shape.to_ascii_lowercase().contains(&search_q)
+                                    });
                                 if hit {
                                     Some((m.clone(), tags))
                                 } else {
@@ -504,7 +665,12 @@ impl App {
                                     }
                                     continue;
                                 }
-                                let is_sel = matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name);
+                                let is_sel = if self.sidebar_multi_mode {
+                                    self.sidebar_selected.contains(&item)
+                                } else {
+                                    matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name)
+                                };
+                                visible_items.push(item.clone());
                                 // 读取 refresh_state() 预计算的模型运行态与生效端口
                                 let (running, loading, mport_owned) = self.model_state(m);
                                 let mport = &mport_owned;
@@ -533,18 +699,41 @@ impl App {
                                     };
                                     tags.sidebar_badge_with_fallback(fallback_quant)
                                 };
-                                let mut resp = theme::model_list_row(
-                                    ui,
-                                    &m.name,
-                                    &badge,
-                                    badge_color,
-                                    &format!(":{}", mport),
-                                    dot_color,
-                                    is_sel,
-                                    running,
-                                    m.pinned,
-                                    !file_exists,
-                                );
+                                let mut resp = if self.sidebar_multi_mode {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let mut checked = self.sidebar_selected.contains(&item);
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            toggle_multi_item = Some(item.clone());
+                                        }
+                                        theme::model_list_row(
+                                            ui,
+                                            &m.name,
+                                            &badge,
+                                            badge_color,
+                                            &format!(":{}", mport),
+                                            dot_color,
+                                            is_sel,
+                                            running,
+                                            m.pinned,
+                                            !file_exists,
+                                        )
+                                    })
+                                    .inner
+                                } else {
+                                    theme::model_list_row(
+                                        ui,
+                                        &m.name,
+                                        &badge,
+                                        badge_color,
+                                        &format!(":{}", mport),
+                                        dot_color,
+                                        is_sel,
+                                        running,
+                                        m.pinned,
+                                        !file_exists,
+                                    )
+                                };
                                 let mut tip_parts: Vec<String> = vec![
                                     m.name.clone(),
                                     tags.engine.to_string(),
@@ -559,22 +748,44 @@ impl App {
                                 if !file_exists {
                                     tip_parts.push(i18n::t("⚠ 文件缺失").to_string());
                                 }
+                                if let Some(ls) = self.find_linked_script_for_model(ctx, m) {
+                                    let lno = format!("{}{}", script::no_prefix(ls.kind), ls.num);
+                                    if !running && !loading && (ls.running || ls.loading) {
+                                        tip_parts.push(crate::tf!(
+                                            "关联脚本：{} · {}（运行中 :{}）",
+                                            lno,
+                                            ls.name,
+                                            ls.port
+                                        ));
+                                    } else {
+                                        tip_parts.push(crate::tf!("关联脚本：{} · {}", lno, ls.name));
+                                    }
+                                }
                                 resp = resp.on_hover_text(tip_parts.join(" · "));
                                 if resp.clicked() {
-                                    to_select = Some(SelectedItem::Model(m.name.clone()));
-                                    let now = std::time::Instant::now();
-                                    let dbl = matches!(
-                                        &self.last_click,
-                                        Some((prev, t)) if prev == &item
-                                            && now.duration_since(*t) < std::time::Duration::from_millis(500)
-                                    );
-                                    if dbl {
-                                        self.editing = Some(item.clone());
-                                        self.editing_buf = m.name.clone();
-                                        self.edit_focus = true;
-                                        self.last_click = None;
+                                    if shift_held {
+                                        range_select_to = Some(item.clone());
+                                    } else if self.sidebar_multi_mode {
+                                        toggle_multi_item = Some(item.clone());
+                                    } else if cmd_held {
+                                        enter_multi_with = Some(item.clone());
                                     } else {
-                                        self.last_click = Some((item.clone(), now));
+                                        to_select = Some(SelectedItem::Model(m.name.clone()));
+                                        self.sidebar_anchor = Some(item.clone());
+                                        let now = std::time::Instant::now();
+                                        let dbl = matches!(
+                                            &self.last_click,
+                                            Some((prev, t)) if prev == &item
+                                                && now.duration_since(*t) < std::time::Duration::from_millis(500)
+                                        );
+                                        if dbl {
+                                            self.editing = Some(item.clone());
+                                            self.editing_buf = m.name.clone();
+                                            self.edit_focus = true;
+                                            self.last_click = None;
+                                        } else {
+                                            self.last_click = Some((item.clone(), now));
+                                        }
                                     }
                                 }
                                 let is_strata_m = script::resolve_engine(m) == "strata";
@@ -711,10 +922,62 @@ impl App {
                     }
 
 
+                    if do_select_all_visible {
+                        self.sidebar_selected = visible_items.iter().cloned().collect();
+                        self.confirm_sidebar_batch_delete = None;
+                    }
+                    if let Some(target) = range_select_to {
+                        let was_multi = self.sidebar_multi_mode;
+                        self.sidebar_multi_mode = true;
+                        let anchor = self.sidebar_anchor.clone().or_else(|| self.selected.clone());
+                        let anchor_idx = anchor
+                            .as_ref()
+                            .and_then(|a| visible_items.iter().position(|x| x == a));
+                        let target_idx = visible_items.iter().position(|x| x == &target);
+                        match (anchor_idx, target_idx) {
+                            (Some(a), Some(b)) => {
+                                if !was_multi && !cmd_held {
+                                    self.sidebar_selected.clear();
+                                }
+                                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                for it in &visible_items[lo..=hi] {
+                                    self.sidebar_selected.insert(it.clone());
+                                }
+                                if self.sidebar_anchor.is_none() {
+                                    self.sidebar_anchor = anchor;
+                                }
+                            }
+                            _ => {
+                                if !was_multi && !cmd_held {
+                                    self.sidebar_selected.clear();
+                                }
+                                self.sidebar_selected.insert(target.clone());
+                                self.sidebar_anchor = Some(target);
+                            }
+                        }
+                        self.confirm_sidebar_batch_delete = None;
+                    } else if let Some(it) = enter_multi_with {
+                        self.sidebar_multi_mode = true;
+                        self.sidebar_selected.clear();
+                        if let Some(cur) = self.selected.clone() {
+                            self.sidebar_selected.insert(cur);
+                        }
+                        self.sidebar_selected.insert(it.clone());
+                        self.sidebar_anchor = Some(it);
+                        self.confirm_sidebar_batch_delete = None;
+                    } else if let Some(it) = toggle_multi_item {
+                        if !self.sidebar_selected.remove(&it) {
+                            self.sidebar_selected.insert(it.clone());
+                        }
+                        self.sidebar_anchor = Some(it);
+                        self.confirm_sidebar_batch_delete = None;
+                    }
+
                     self.handle_sidebar_actions(
                         ctx,
                         SidebarActions {
                             delete_target,
+                            batch_delete,
                             reveal_target,
                             open_editor_target,
                             copy_url_target,

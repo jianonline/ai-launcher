@@ -62,7 +62,11 @@ impl App {
             if self.config.lan_share {
                 if let Some(ip) = self.lan_ips.first() {
                     let lp = self
-                        .lan_port_for(ScriptKind::Llama)
+                        .lan_port_for(if is_strata {
+                            ScriptKind::Strata
+                        } else {
+                            ScriptKind::Llama
+                        })
                         .unwrap_or_else(|| mport.to_string());
                     let lan_url = format!("http://{}:{}/v1", ip, lp);
                     ui.horizontal(|ui| {
@@ -97,7 +101,11 @@ impl App {
                         .ok()
                         .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
                         .unwrap_or_default();
-                    let lan_port = self.lan_port_for(ScriptKind::Llama);
+                    let lan_port = self.lan_port_for(if is_strata {
+                        ScriptKind::Strata
+                    } else {
+                        ScriptKind::Llama
+                    });
                     let cmd = script::format_model_launch_command(
                         &llama_dir,
                         &strata_bin,
@@ -118,24 +126,35 @@ impl App {
 
             ui.separator();
 
-            // 引擎选择：自动按 gguf 架构判断，也可以手动钉死
+            // 引擎选择：自动按 gguf 架构判断，也可以手动钉死（.strata 文件强制走 Strata）
             let mut engine_pick: Option<String> = None;
+            let strata_only = script::is_strata_file(&m.path);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("引擎")).weak());
-                let cur = m.engine.clone();
+                let cur = if strata_only && m.engine == "llama" {
+                    "strata".to_string()
+                } else {
+                    m.engine.clone()
+                };
                 for (val, label) in
                     [("", i18n::t("自动")), ("llama", "llama.cpp"), ("strata", "Strata")]
                 {
-                    if theme::pill(ui, label, cur == val).clicked() {
+                    let enabled = !(strata_only && val == "llama");
+                    if ui
+                        .add_enabled(enabled, |ui: &mut egui::Ui| {
+                            theme::pill(ui, label, cur == val)
+                        })
+                        .clicked()
+                    {
                         engine_pick = Some(val.to_string());
                     }
                 }
                 let resolved = script::resolve_engine(m);
                 let shown = if resolved == "strata" { "Strata" } else { "llama.cpp" };
-                let why = if m.engine.is_empty() {
-                    if script::is_strata_file(&m.path) {
-                        crate::tf!("实际用 {}（.strata 格式）", shown)
-                    } else if m.arch.is_empty() {
+                let why = if strata_only {
+                    crate::tf!("实际用 {}（.strata 格式）", shown)
+                } else if m.engine.is_empty() {
+                    if m.arch.is_empty() {
                         crate::tf!("实际用 {}（架构未知）", shown)
                     } else {
                         crate::tf!("实际用 {}（架构 {}）", shown, m.arch)
@@ -146,10 +165,22 @@ impl App {
                 ui.label(egui::RichText::new(why).weak().size(11.0));
             });
             if let Some(v) = engine_pick {
+                let mut copied_shard: Option<String> = None;
                 if let Some(entry) =
                     self.model_store.models.iter_mut().find(|x| x.name == m.name)
                 {
                     entry.engine = v.clone();
+                    if v == "llama"
+                        && !script::is_strata_file(&entry.path)
+                        && entry.params.shard.trim().is_empty()
+                        && !entry.params.ngram.trim().is_empty()
+                    {
+                        entry.params.shard = entry.params.ngram.clone();
+                        copied_shard = Some(entry.params.shard.clone());
+                    }
+                }
+                if let Some(sh) = copied_shard {
+                    self.m_edit.shard = sh;
                 }
                 if self.save_models() {
                     let shown = match v.as_str() {
@@ -441,6 +472,12 @@ impl App {
                         if let Some(p) = &comps.mtp {
                             theme::chip(ui, "MTP ✓", ok_col).on_hover_text(p);
                         }
+                        if let Some(p) = &comps.dflash {
+                            theme::chip(ui, "DFlash2 ✓", ok_col).on_hover_text(p);
+                        }
+                        if let Some(p) = &comps.expert_profile {
+                            theme::chip(ui, "Expert ✓", ok_col).on_hover_text(p);
+                        }
                         if let Some(p) = &comps.ngram {
                             theme::chip(ui, "N-gram ✓", ok_col).on_hover_text(p);
                             if !is_strata && self.m_edit.shard.trim().is_empty()
@@ -454,6 +491,121 @@ impl App {
                             theme::chip(ui, "Tokenizer ✓", ok_col).on_hover_text(p);
                         }
                     });
+                }
+            }
+            if is_strata {
+                let strata_bin = self
+                    .strata_slot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+                    .unwrap_or_default();
+                if let Some(cfg_path) = matched_strata_cfg_cached(ui.ctx(), &m.path, &strata_bin) {
+                    let cfg_str = cfg_path.display().to_string();
+                    let cfg_name = cfg_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&cfg_str)
+                        .to_string();
+                    let cfg_comps = strata_cfg_companions_cached(ui.ctx(), &cfg_path);
+                    let mut sync_from_json = false;
+                    let mut import_as_script = false;
+                    let mut reveal_json = false;
+                    ui.add_space(4.0);
+                    ui.group(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(i18n::t("关联 Strata 运行配置"))
+                                    .strong()
+                                    .size(12.0),
+                            );
+                            ui.monospace(&cfg_name).on_hover_text(&cfg_str);
+                        });
+                        if !cfg_comps.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                for (lbl, cpath, ok) in &cfg_comps {
+                                    let disp_lbl = companion_display_label(lbl);
+                                    let (chip_txt, chip_col) = if *ok {
+                                        (
+                                            format!("{} ✓", disp_lbl),
+                                            egui::Color32::from_rgb(70, 200, 120),
+                                        )
+                                    } else {
+                                        (crate::tf!("⚠ {} 缺失", disp_lbl), theme::ERR)
+                                    };
+                                    theme::chip(ui, &chip_txt, chip_col).on_hover_text(cpath);
+                                }
+                            });
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button(i18n::t("从 JSON 同步参数"))
+                                .on_hover_text(i18n::t(
+                                    "重新读取关联 JSON 中的上下文、KV、投机草稿、视觉及 PLE/N-gram 路径",
+                                ))
+                                .clicked()
+                            {
+                                sync_from_json = true;
+                            }
+                            let already_script =
+                                script::find_existing_script_for_strata_json(&self.scripts, &cfg_path).is_some();
+                            let script_btn_lbl = if already_script {
+                                i18n::t("打开关联脚本")
+                            } else {
+                                i18n::t("导入为脚本")
+                            };
+                            let script_btn_tip = if already_script {
+                                i18n::t("该 Strata 配置已导入为脚本，点击直接跳转")
+                            } else {
+                                i18n::t(
+                                    "导入为脚本后可直接在脚本调参页编辑 JSON 专属加载项（PLE/MTP/Expert/Pack/环境变量）",
+                                )
+                            };
+                            if ui
+                                .small_button(script_btn_lbl)
+                                .on_hover_text(script_btn_tip)
+                                .clicked()
+                            {
+                                import_as_script = true;
+                            }
+                            if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                                reveal_json = true;
+                            }
+                        });
+                    });
+                    if reveal_json {
+                        match script::reveal_file(&cfg_path) {
+                            Ok(msg) => self.set_msg(msg, false),
+                            Err(e) => self.set_msg(e, true),
+                        }
+                    }
+                    if sync_from_json {
+                        if let Some(entry) =
+                            self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                        {
+                            if script::apply_strata_config_to_model(
+                                &cfg_path,
+                                &mut entry.params,
+                                &mut entry.mmproj,
+                            ) {
+                                self.m_edit = entry.params.clone();
+                                self.edit_mmproj = entry.mmproj.clone();
+                                if self.save_models() {
+                                    invalidate_matched_strata_cfg_cache();
+                                    invalidate_strata_cfg_companions_cache(&cfg_path);
+                                    self.set_msg(
+                                        crate::tf!("已从 {} 同步 Strata 参数与伴随文件", cfg_name),
+                                        false,
+                                    );
+                                }
+                            } else {
+                                self.set_msg(i18n::t("读取关联 Strata 配置失败"), true);
+                            }
+                        }
+                    }
+                    if import_as_script {
+                        let _ = self.import_or_jump_strata_json(&cfg_path, Tab::Tune);
+                    }
                 }
             }
 

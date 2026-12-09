@@ -11,28 +11,51 @@ impl App {
         skey: &str,
     ) {
         if let Some(cfg_path) = self.strata_cfg_path.clone() {
-            ui.add_space(6.0);
-            let mut save_extra = false;
-            let mut reset_extra = false;
-            let mut pick_extra_file: Option<u8> = None;
-            let mut pick_extra_mtp_dir = false;
-            let mut pick_extra_tok_dir = false;
-            let mut auto_scan_extra = false;
-            let picking_extra = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
-            let has_qwen4_extra = !self.strata_extra_cfg.ple_gguf.trim().is_empty()
-                || !self.strata_extra_cfg.qwen4_mtp.trim().is_empty()
-                || !self.strata_extra_cfg.dflash.trim().is_empty()
-                || !self.strata_extra_cfg.ngram.trim().is_empty()
-                || !self.strata_extra_cfg.tokenizer.trim().is_empty();
-            let cfg_comps = strata_cfg_companions_cached(ui.ctx(), &cfg_path);
-            egui::CollapsingHeader::new(i18n::t("Strata 运行配置高级参数（资源与投机）"))
-                .id_salt(format!("strata_cfg_extra_{}", skey))
-                .default_open(has_qwen4_extra)
-                .show(ui, |ui| {
-                    egui::Grid::new("strata_cfg_extra_grid")
-                        .num_columns(2)
-                        .spacing([10.0, 8.0])
-                        .show(ui, |ui| {
+            self.render_strata_config_extra_panel(ui, &cfg_path, skey, Some(&s.path));
+        }
+    }
+
+    pub(super) fn render_strata_config_extra_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg_path: &std::path::Path,
+        salt_key: &str,
+        script_path_for_health: Option<&std::path::Path>,
+    ) {
+        if self.strata_cfg_path.as_deref() != Some(cfg_path) {
+            self.strata_cfg_path = Some(cfg_path.to_path_buf());
+            self.strata_extra_cfg =
+                script::load_strata_extra_from_config(cfg_path).unwrap_or_default();
+        }
+        let cfg_path = cfg_path.to_path_buf();
+        ui.add_space(6.0);
+        let mut save_extra = false;
+        let mut reset_extra = false;
+        let mut pick_extra_file: Option<u8> = None;
+        let mut pick_extra_mtp_dir = false;
+        let mut pick_extra_pack_dir = false;
+        let mut pick_extra_tok_dir = false;
+        let mut auto_scan_extra = false;
+        let picking_extra = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let has_qwen4_extra = !self.strata_extra_cfg.ple_gguf.trim().is_empty()
+            || !self.strata_extra_cfg.qwen4_mtp.trim().is_empty()
+            || !self.strata_extra_cfg.dflash.trim().is_empty()
+            || !self.strata_extra_cfg.ngram.trim().is_empty()
+            || !self.strata_extra_cfg.expert_profile.trim().is_empty()
+            || !self.strata_extra_cfg.pack.trim().is_empty()
+            || !self.strata_extra_cfg.native_gguf.trim().is_empty()
+            || !self.strata_extra_cfg.native_dense_gguf.trim().is_empty()
+            || !self.strata_extra_cfg.tokenizer.trim().is_empty()
+            || !self.strata_extra_cfg.env_vars.trim().is_empty();
+        let cfg_comps = strata_cfg_companions_cached(ui.ctx(), &cfg_path);
+        egui::CollapsingHeader::new(i18n::t("Strata 运行配置高级参数（资源与投机）"))
+            .id_salt(format!("strata_cfg_extra_{}", salt_key))
+            .default_open(has_qwen4_extra)
+            .show(ui, |ui| {
+                egui::Grid::new(format!("strata_cfg_extra_grid_{}", salt_key))
+                    .num_columns(2)
+                    .spacing([10.0, 8.0])
+                    .show(ui, |ui| {
                             param_label(
                                 ui,
                                 i18n::t("显存预留 (vram_reserve_mib)"),
@@ -133,14 +156,16 @@ impl App {
                             param_label(
                                 ui,
                                 i18n::t("推理强度 (effort)"),
-                                i18n::t("思考推理强度档位（low / medium / high）"),
+                                i18n::t("思考推理强度档位（off / low / medium / high / xhigh）"),
                             );
                             ui.horizontal(|ui| {
                                 for (v, l) in [
                                     ("", i18n::t("引擎默认")),
+                                    ("off", "off"),
                                     ("low", "low"),
                                     ("medium", "medium"),
                                     ("high", "high"),
+                                    ("xhigh", "xhigh"),
                                 ] {
                                     if theme::pill(ui, l, self.strata_extra_cfg.effort == v).clicked() {
                                         self.strata_extra_cfg.effort = v.to_string();
@@ -175,10 +200,15 @@ impl App {
                             });
                             ui.end_row();
 
+                            let mtp_row_lbl = if self.strata_extra_cfg.mtp_uses_cli_flag {
+                                i18n::t("MTP 路径 (--mtp)")
+                            } else {
+                                i18n::t("Qwen4 MTP 文件 (qwen4_mtp)")
+                            };
                             param_label(
                                 ui,
-                                i18n::t("Qwen4 MTP 文件 (qwen4_mtp)"),
-                                i18n::t("Qwen4 MTP 草稿权重文件（*-MTP.strata）或运行时目录（如 mtp-rt-blk40）路径"),
+                                mtp_row_lbl,
+                                i18n::t("Qwen4 / Strata MTP 草稿权重文件（*-MTP.strata）或运行时目录（如 mtp-rt-* / mtp/rt）路径"),
                             );
                             ui.horizontal(|ui| {
                                 ui.add(
@@ -320,6 +350,107 @@ impl App {
 
                             param_label(
                                 ui,
+                                i18n::t("Expert 路由表 (--expert-profile)"),
+                                i18n::t("MoE 专家路由统计文件（expert-profile-*.bin）路径，用于加速专家缓存预热与路由命中"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.expert_profile)
+                                        .desired_width((ui.available_width() - 170.0).clamp(140.0, 300.0))
+                                        .hint_text(i18n::t("可选，expert-profile-*.bin 路径")),
+                                );
+                                if ui.add_enabled(!picking_extra, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                    pick_extra_file = Some(4);
+                                }
+                                if !self.strata_extra_cfg.expert_profile.trim().is_empty()
+                                    && ui.button(i18n::t("清除")).clicked()
+                                {
+                                    self.strata_extra_cfg.expert_profile.clear();
+                                }
+                                let p = self.strata_extra_cfg.expert_profile.trim();
+                                if !p.is_empty() {
+                                    if file_exists_cached(p) {
+                                        ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                    } else {
+                                        ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("Pack 目录 (--pack)"),
+                                i18n::t("Strata 模型 pack 目录路径（含 tokenizer/manifest 等元信息）"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.pack)
+                                        .desired_width((ui.available_width() - 170.0).clamp(140.0, 300.0))
+                                        .hint_text(i18n::t("可选，pack 目录路径")),
+                                );
+                                if ui.add_enabled(!picking_extra, egui::Button::new(i18n::t("选目录…"))).clicked() {
+                                    pick_extra_pack_dir = true;
+                                }
+                                if !self.strata_extra_cfg.pack.trim().is_empty()
+                                    && ui.button(i18n::t("清除")).clicked()
+                                {
+                                    self.strata_extra_cfg.pack.clear();
+                                }
+                                let p = self.strata_extra_cfg.pack.trim();
+                                if !p.is_empty() {
+                                    if path_exists_cached(p) {
+                                        ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                    } else {
+                                        ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("Native / Dense 权重"),
+                                i18n::t("--native 与 --native-dense-gguf 对应的主干 / 稠密层权重文件路径（Qwen4 GSQ-RCO 使用）"),
+                            );
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("--native").weak().size(11.0));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.native_gguf)
+                                            .desired_width((ui.available_width() - 120.0).clamp(140.0, 300.0))
+                                            .hint_text(i18n::t("可选，trunk*.gguf / 主权重路径")),
+                                    );
+                                    let p = self.strata_extra_cfg.native_gguf.trim();
+                                    if !p.is_empty() {
+                                        if file_exists_cached(p) {
+                                            ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                        } else {
+                                            ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("--native-dense-gguf").weak().size(11.0));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.native_dense_gguf)
+                                            .desired_width((ui.available_width() - 165.0).clamp(120.0, 280.0))
+                                            .hint_text(i18n::t("可选，稠密层 .gguf 路径")),
+                                    );
+                                    let p = self.strata_extra_cfg.native_dense_gguf.trim();
+                                    if !p.is_empty() {
+                                        if file_exists_cached(p) {
+                                            ui.colored_label(egui::Color32::from_rgb(70, 200, 120), "✓");
+                                        } else {
+                                            ui.colored_label(theme::ERR, i18n::t("⚠ 缺失"));
+                                        }
+                                    }
+                                });
+                            });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
                                 i18n::t("Tokenizer 目录 (tokenizer)"),
                                 i18n::t("Qwen4 等 Strata 包外置分词器目录路径"),
                             );
@@ -346,6 +477,19 @@ impl App {
                                     }
                                 }
                             });
+                            ui.end_row();
+
+                            param_label(
+                                ui,
+                                i18n::t("环境变量 (env)"),
+                                i18n::t("写入运行配置 env 对象的引擎环境变量，每行一条 KEY=VALUE（如 STRATA_ROUTE_TAIL_SKIP=0）"),
+                            );
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.strata_extra_cfg.env_vars)
+                                    .desired_rows(2)
+                                    .desired_width((ui.available_width() - 40.0).clamp(180.0, 360.0))
+                                    .hint_text("STRATA_ROUTE_TAIL_SKIP=0"),
+                            );
                             ui.end_row();
                         });
                     ui.add_space(4.0);
@@ -381,6 +525,14 @@ impl App {
                     path: pick_directory(),
                 });
             }
+            if pick_extra_pack_dir {
+                let cp = cfg_path.clone();
+                self.spawn_picker(ui.ctx(), move || BgUiResult::PickedStrataExtraFile {
+                    cfg_path: cp,
+                    field: 5,
+                    path: pick_directory(),
+                });
+            }
             if pick_extra_tok_dir {
                 let cp = cfg_path.clone();
                 self.spawn_picker(ui.ctx(), move || BgUiResult::PickedStrataTokenizerDir {
@@ -389,10 +541,14 @@ impl App {
                 });
             }
             if auto_scan_extra {
-                let primary_path = cfg_comps
-                    .iter()
-                    .find(|(lbl, _, ok)| *ok && (lbl == "模型" || lbl == "主模型"))
-                    .map(|(_, cp, _)| cp.clone())
+                let primary_path = script::strata_primary_model_file_from_config(&cfg_path)
+                    .filter(|p| std::path::Path::new(p).exists())
+                    .or_else(|| {
+                        cfg_comps
+                            .iter()
+                            .find(|(lbl, _, ok)| *ok && (lbl == "模型" || lbl == "主模型"))
+                            .map(|(_, cp, _)| cp.clone())
+                    })
                     .or_else(|| {
                         if std::path::Path::new(&self.strata_model_cache).exists() {
                             Some(self.strata_model_cache.clone())
@@ -427,6 +583,12 @@ impl App {
                             filled += 1;
                         }
                     }
+                    if self.strata_extra_cfg.expert_profile.trim().is_empty() {
+                        if let Some(v) = comps.expert_profile {
+                            self.strata_extra_cfg.expert_profile = v;
+                            filled += 1;
+                        }
+                    }
                     if self.strata_extra_cfg.tokenizer.trim().is_empty() {
                         if let Some(v) = comps.tokenizer {
                             self.strata_extra_cfg.tokenizer = v;
@@ -452,13 +614,15 @@ impl App {
                 match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
                     Ok(_) => {
                         invalidate_strata_cfg_companions_cache(&cfg_path);
-                        invalidate_script_health_cache(&s.path);
+                        invalidate_matched_strata_cfg_cache();
+                        if let Some(sp) = script_path_for_health {
+                            invalidate_script_health_cache(sp);
+                        }
                         self.set_msg(i18n::t("高级配置已写回 Strata 运行配置，下次启动生效"), false);
                     }
                     Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                 }
             }
-        }
     }
 
     pub(super) fn strata_auto_tune_section(
@@ -646,44 +810,55 @@ impl App {
                 ui.end_row();
 
                 ui.label(i18n::t("API Key"));
-                ui.horizontal(|ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.strata_api_key_buf)
-                            .desired_width((ui.available_width() - 180.0).clamp(150.0, 280.0))
-                            .hint_text(i18n::t("留空 = strata 自动生成")),
-                    );
-                    let commit = r.lost_focus()
-                        || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    if commit {
-                        let trimmed = self.strata_api_key_buf.trim().to_string();
-                        let bad = trimmed.chars().any(|c| {
-                            c.is_whitespace()
-                                || matches!(
-                                    c,
-                                    '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '$' | '`' | '%'
-                                )
-                        });
-                        if bad {
-                            self.strata_api_key_buf = self.strata_api_key_saved.clone();
-                            self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
-                        } else if trimmed != self.strata_api_key_saved {
-                            match script::set_meta(&s.path, "@api_key", &trimmed) {
-                                Ok(_) => {
-                                    self.strata_api_key_saved = trimmed.clone();
-                                    self.strata_api_key_buf = trimmed;
-                                }
-                                Err(e) => {
-                                    self.strata_api_key_buf = self.strata_api_key_saved.clone();
-                                    self.set_msg(crate::tf!("保存失败：{}", e), true);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.strata_api_key_buf)
+                                .desired_width((ui.available_width() - 180.0).clamp(150.0, 280.0))
+                                .hint_text(i18n::t("留空 = strata 自动生成")),
+                        );
+                        let commit = r.lost_focus()
+                            || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                        if commit {
+                            let trimmed = self.strata_api_key_buf.trim().to_string();
+                            let bad = trimmed.chars().any(|c| {
+                                c.is_whitespace()
+                                    || matches!(
+                                        c,
+                                        '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '$' | '`' | '%'
+                                    )
+                            });
+                            if bad {
+                                self.strata_api_key_buf = self.strata_api_key_saved.clone();
+                                self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                            } else if trimmed != self.strata_api_key_saved {
+                                match script::set_meta(&s.path, "@api_key", &trimmed) {
+                                    Ok(_) => {
+                                        self.strata_api_key_saved = trimmed.clone();
+                                        self.strata_api_key_buf = trimmed;
+                                    }
+                                    Err(e) => {
+                                        self.strata_api_key_buf = self.strata_api_key_saved.clone();
+                                        self.set_msg(crate::tf!("保存失败：{}", e), true);
+                                    }
                                 }
                             }
                         }
-                    }
-                    ui.label(
-                        egui::RichText::new(i18n::t("固定 key：填了就用它启动，留空则随机"))
-                            .weak()
+                        ui.label(
+                            egui::RichText::new(i18n::t("固定 key：填了就用它启动，留空则随机"))
+                                .weak()
+                                .size(11.0),
+                        );
+                    });
+                    if !self.config.strata_api_key.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new(i18n::t(
+                                "已由设置页全局 Strata API Key 接管（清除全局 Key 后此处才生效）",
+                            ))
+                            .color(theme::WARN)
                             .size(11.0),
-                    );
+                        );
+                    }
                 });
                 ui.end_row();
             });

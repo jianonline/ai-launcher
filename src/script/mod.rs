@@ -22,8 +22,9 @@ use comfy::inject_extra_args;
 use process::port_pid;
 #[cfg(test)]
 use metrics::{
-    apply_usage_sample, parse_llama_metrics_text, parse_usage_prometheus, parse_usage_state_json,
-    runtime_stats_from_metrics, serialize_usage_state,
+    apply_usage_sample, parse_llama_metrics_text, parse_strata_telemetry_json,
+    parse_usage_prometheus, parse_usage_state_json, runtime_stats_from_metrics,
+    serialize_usage_state,
 };
 #[cfg(test)]
 use process::listening_ports;
@@ -189,10 +190,14 @@ pub struct ModelScript {
     pub running: bool,
     pub loading: bool,
     pub model_files: Vec<String>,
+    /// 主模型完整路径（直启参数或 Strata JSON 内解析），用于同模型双向关联识别。
+    pub primary_model_path: Option<String>,
     /// Strata 运行配置 JSON 路径（来自 `--config`，用于在同端口多脚本或外部启动时精准识别归属）。
     pub strata_config: Option<String>,
     /// Strata `--model` 参数（用于无 `--config` 时精准匹配正在运行的 Strata 实例）。
     pub strata_model: Option<String>,
+    /// Strata 脚本对应的具体模型系列与底层引擎组件识别结果。
+    pub strata_series: Option<StrataSeriesInfo>,
 }
 
 /// 左侧列表用的轻量视图：只含列表要显示的那几个字段。
@@ -207,10 +212,16 @@ pub struct ScriptView {
     pub path: PathBuf,
     pub running: bool,
     pub loading: bool,
+    pub strata_tag: String,
 }
 
 impl ScriptView {
     pub fn of(s: &ModelScript) -> Self {
+        let strata_tag = s
+            .strata_series
+            .as_ref()
+            .map(|si| format!("{} {} {}", si.series, si.component, si.shape))
+            .unwrap_or_default();
         Self {
             num: s.num.clone(),
             name: s.name.clone(),
@@ -219,6 +230,7 @@ impl ScriptView {
             path: s.path.clone(),
             running: s.running,
             loading: s.loading,
+            strata_tag,
         }
     }
 }
@@ -381,7 +393,12 @@ pub fn migrate_flat_scripts() -> usize {
 }
 
 pub fn scan_scripts() -> Vec<ModelScript> {
-    let dir = scripts_dir();
+    scan_scripts_in(&scripts_dir())
+}
+
+/// 扫描指定目录下的启动脚本，支持单元测试直接传入临时目录。
+pub(crate) fn scan_scripts_in(dir: &Path) -> Vec<ModelScript> {
+    let dir = dir.to_path_buf();
     let mut out = Vec::new();
     // 根目录 + 四个分类子目录。只扫一层，不动 .lan 这类隐藏目录。
     let mut scan_dirs: Vec<PathBuf> = vec![dir.clone()];
@@ -422,7 +439,8 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         seen.insert(key)
     });
 
-    type ScriptCacheEntry = (Option<std::time::SystemTime>, u64, ModelScript);
+    type FileSig = (Option<std::time::SystemTime>, u64);
+    type ScriptCacheEntry = (Option<FileSig>, Option<FileSig>, ModelScript);
     static SCRIPT_META_CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<PathBuf, ScriptCacheEntry>>,
     > = std::sync::OnceLock::new();
@@ -430,8 +448,12 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // 记录本轮实际存在的脚本，循环后清掉已删除/改名的条目，避免缓存只增不减。
+    // 记录本轮实际存在的脚本，循环后仅清掉本目录下已删除/改名的条目。
     let mut live_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    let stat_sig = |p: &Path| -> Option<FileSig> {
+        std::fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()))
+    };
 
     for path in paths {
         live_paths.insert(path.clone());
@@ -443,12 +465,14 @@ pub fn scan_scripts() -> Vec<ModelScript> {
         if num.len() != 2 || !num.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        let meta_sig = std::fs::metadata(&path)
-            .ok()
-            .map(|m| (m.modified().ok(), m.len()));
-        if let Some((mtime, size)) = meta_sig {
-            if let Some((cm, cs, cached)) = cache.get(&path) {
-                if *cm == mtime && *cs == size {
+        let meta_sig = stat_sig(&path);
+        if let Some(ref msig) = meta_sig {
+            if let Some((Some(cm), cached_cfg_sig, cached)) = cache.get(&path) {
+                let cfg_ok = match &cached.strata_config {
+                    Some(cp) => *cached_cfg_sig == stat_sig(Path::new(cp)),
+                    None => cached_cfg_sig.is_none(),
+                };
+                if cm == msig && cfg_ok {
                     out.push(cached.clone());
                     continue;
                 }
@@ -469,10 +493,28 @@ pub fn scan_scripts() -> Vec<ModelScript> {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
             stem.get(3..).unwrap_or(stem).trim().to_string()
         });
-        let port = parse_port(&content).unwrap_or_else(|| default_port(kind).to_string());
         let mut model_files = extract_model_files(&content);
-        if let Some(mp) = extract_model_path_in(&content, path.parent()) {
-            if let Some(fname) = Path::new(&mp).file_name().and_then(|n| n.to_str()) {
+        let strata_config = if kind == ScriptKind::Strata {
+            path.parent()
+                .and_then(|d| strata_run_config_path(&content, d))
+                .map(|p| p.display().to_string())
+        } else {
+            None
+        };
+        let mut primary_model_path = extract_model_path_in(&content, path.parent());
+        if primary_model_path.is_none() {
+            if let Some(ref cp) = strata_config {
+                let cpath = Path::new(cp);
+                primary_model_path = strata_primary_model_file_from_config(cpath).or_else(|| {
+                    load_strata_config_companions(cpath)
+                        .into_iter()
+                        .find(|(lbl, _, _)| lbl == "模型" || lbl == "主模型")
+                        .map(|(_, p, _)| p)
+                });
+            }
+        }
+        if let Some(ref mp) = primary_model_path {
+            if let Some(fname) = Path::new(mp).file_name().and_then(|n| n.to_str()) {
                 let low = fname.to_ascii_lowercase();
                 if (low.ends_with(".gguf")
                     || low.ends_with(".strata")
@@ -484,16 +526,30 @@ pub fn scan_scripts() -> Vec<ModelScript> {
                 }
             }
         }
-        let strata_config = if kind == ScriptKind::Strata {
-            path.parent()
-                .and_then(|d| strata_run_config_path(&content, d))
-                .map(|p| p.display().to_string())
-        } else {
-            None
-        };
+        let port = parse_port(&content)
+            .or_else(|| {
+                strata_config
+                    .as_deref()
+                    .and_then(|cp| load_strata_port_from_config(Path::new(cp)))
+            })
+            .unwrap_or_else(|| default_port(kind).to_string());
         let strata_model = if kind == ScriptKind::Strata {
             let m = strata_model_of(&content);
             if m.is_empty() { None } else { Some(m) }
+        } else {
+            None
+        };
+        let strata_series = if kind == ScriptKind::Strata {
+            strata_config
+                .as_deref()
+                .and_then(|cp| identify_strata_config(Path::new(cp)))
+                .or_else(|| {
+                    let hint = strata_model
+                        .as_deref()
+                        .or_else(|| model_files.first().map(String::as_str))
+                        .unwrap_or("");
+                    identify_strata_series_from_fields("", &content, &label, hint)
+                })
         } else {
             None
         };
@@ -506,15 +562,18 @@ pub fn scan_scripts() -> Vec<ModelScript> {
             running: false,
             loading: false,
             model_files,
-            strata_config,
+            primary_model_path,
+            strata_config: strata_config.clone(),
             strata_model,
+            strata_series,
         };
-        if let Some((mtime, size)) = meta_sig {
-            cache.insert(path, (mtime, size, item.clone()));
+        if meta_sig.is_some() {
+            let cfg_sig = strata_config.as_deref().and_then(|cp| stat_sig(Path::new(cp)));
+            cache.insert(path, (meta_sig, cfg_sig, item.clone()));
         }
         out.push(item);
     }
-    cache.retain(|p, _| live_paths.contains(p));
+    cache.retain(|p, _| !p.starts_with(&dir) || live_paths.contains(p));
     out
 }
 
@@ -750,7 +809,13 @@ fn is_valid_port_str(s: &str) -> bool {
 /// 局域网共享时 `ModelScript::port` 会被刷成「正在监听的共享端口」，
 /// 端口编辑框要用这个函数取值，否则点一下保存就把共享端口写回脚本了。
 pub fn configured_port(s: &ModelScript) -> String {
-    parse_port(&s.read_content()).unwrap_or_else(|| default_port(s.kind).to_string())
+    parse_port(&s.read_content())
+        .or_else(|| {
+            s.strata_config
+                .as_deref()
+                .and_then(|cp| load_strata_port_from_config(Path::new(cp)))
+        })
+        .unwrap_or_else(|| default_port(s.kind).to_string())
 }
 
 fn parse_port(content: &str) -> Option<String> {
@@ -1562,39 +1627,51 @@ pub fn find_all_mmproj(model_path: &str) -> Vec<String> {
         .collect();
     let strata_model = is_strata_file(model_path);
 
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
     let mut candidates: Vec<(u8, usize, String, String)> = Vec::new();
-    for e in entries.flatten() {
-        let p = e.path();
-        if !p.is_file() {
-            continue;
+    let collect_mmproj_in = |scan_dir: &Path, min_overlap: usize, out: &mut Vec<(u8, usize, String, String)>| {
+        let Ok(entries) = std::fs::read_dir(scan_dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let fname_low = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname_low == model_name_low || !is_vision_projector_file(&p) {
+                continue;
+            }
+            let cand_is_strata = fname_low.ends_with(".strata");
+            if !strata_model && cand_is_strata {
+                continue;
+            }
+            // 优先级：0 = 与模型同扩展名，1 = 跨扩展名回退（仅 .strata 模型回退 .gguf）
+            let ext_rank: u8 = if strata_model == cand_is_strata { 0 } else { 1 };
+            let cand_stem = p
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let overlap = cand_stem
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| t.len() >= 2 && model_tokens.contains(t))
+                .count();
+            if overlap < min_overlap {
+                continue;
+            }
+            out.push((ext_rank, overlap, fname_low, p.display().to_string()));
         }
-        let fname_low = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if fname_low == model_name_low || !is_vision_projector_file(&p) {
-            continue;
+    };
+    collect_mmproj_in(dir, 0, &mut candidates);
+    // 兼容把模型放在独立子目录、共享 mmproj 放在上一级模型的仓库布局（仅高词元重合时匹配，避免错挂其它模型视觉）
+    if candidates.is_empty() {
+        if let Some(parent) = dir.parent() {
+            collect_mmproj_in(parent, 2, &mut candidates);
         }
-        let cand_is_strata = fname_low.ends_with(".strata");
-        if !strata_model && cand_is_strata {
-            continue;
-        }
-        // 优先级：0 = 与模型同扩展名，1 = 跨扩展名回退（仅 .strata 模型回退 .gguf）
-        let ext_rank: u8 = if strata_model == cand_is_strata { 0 } else { 1 };
-        let cand_stem = p
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let overlap = cand_stem
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| t.len() >= 2 && model_tokens.contains(t))
-            .count();
-        candidates.push((ext_rank, overlap, fname_low, p.display().to_string()));
     }
     candidates.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -1643,13 +1720,14 @@ pub fn is_auxiliary_model_file(path: &Path) -> bool {
         .any(|t| matches!(t, "ple" | "mtp" | "ngram" | "ngrm" | "dflash" | "dflash2"))
 }
 
-/// 模型同目录下自动探测到的 Qwen4 / Strata 伴随组件（PLE、MTP、DFlash2、N-gram、Tokenizer）。
+/// 模型同目录下自动探测到的 Qwen4 / Strata 伴随组件（PLE、MTP、DFlash2、N-gram、Expert 路由表、Tokenizer）。
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct ModelCompanions {
     pub ple_gguf: Option<String>,
     pub mtp: Option<String>,
     pub dflash: Option<String>,
     pub ngram: Option<String>,
+    pub expert_profile: Option<String>,
     pub tokenizer: Option<String>,
 }
 
@@ -1659,6 +1737,7 @@ impl ModelCompanions {
             && self.mtp.is_none()
             && self.dflash.is_none()
             && self.ngram.is_none()
+            && self.expert_profile.is_none()
             && self.tokenizer.is_none()
     }
 }
@@ -1751,6 +1830,7 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
     let mut mtp_cands: Vec<(u8, usize, String, String)> = Vec::new();
     let mut dflash_cands: Vec<(u8, usize, String, String)> = Vec::new();
     let mut ngram_cands: Vec<(u8, usize, String, String)> = Vec::new();
+    let mut expert_cands: Vec<(usize, String, String)> = Vec::new();
 
     for p in scan_files {
         let fname_low = p
@@ -1784,7 +1864,9 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
             .count();
         let path_str = p.display().to_string();
 
-        if ext == "gguf" && tokens.contains(&"ple") {
+        if ext == "bin" && tokens.contains(&"expert") && tokens.contains(&"profile") {
+            expert_cands.push((overlap, fname_low, path_str));
+        } else if ext == "gguf" && tokens.contains(&"ple") {
             ple_cands.push((overlap, fname_low, path_str));
         } else if matches!(ext.as_str(), "strata" | "gguf") && tokens.contains(&"mtp") {
             let ext_rank: u8 = if strata_model == (ext == "strata") { 0 } else { 1 };
@@ -1803,6 +1885,9 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
             ngram_cands.push((ext_rank, overlap, fname_low, path_str));
         }
     }
+
+    expert_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out.expert_profile = expert_cands.into_iter().next().map(|(_, _, p)| p);
 
     ple_cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     out.ple_gguf = ple_cands.into_iter().next().map(|(_, _, p)| p);
@@ -1914,5 +1999,115 @@ pub fn run_strata_cli(bin: &str, args: &[&str]) -> String {
         true,
     );
     out
+}
+
+/// 比较两个模型文件路径是否指向同一模型（支持跨斜杠、大小写、`\\?\`、canonical 路径以及 GGUF 多分片前缀同目录归并）。
+pub fn paths_same_model(a: &str, b: &str) -> bool {
+    let norm = |p: &str| -> String {
+        let t = p.trim().trim_matches('"').trim_matches('\'');
+        if t.is_empty() {
+            return String::new();
+        }
+        if let Ok(canon) = std::fs::canonicalize(t) {
+            return launch::norm_path_cmp(&canon.to_string_lossy());
+        }
+        launch::norm_path_cmp(t)
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    // 若双方都是多分片 GGUF（如 *-00001-of-00002.gguf 与 *-00002-of-00002.gguf），同一目录且分片前缀相同也视为同一模型
+    let pa = Path::new(&na);
+    let pb = Path::new(&nb);
+    if let (Some(da), Some(db), Some(fa), Some(fb)) = (
+        pa.parent(),
+        pb.parent(),
+        pa.file_name().and_then(|n| n.to_str()),
+        pb.file_name().and_then(|n| n.to_str()),
+    ) {
+        if da == db {
+            if let (Some((sa, _, ta, _, _)), Some((sb, _, tb, _, _))) = (
+                crate::ui::parse_gguf_shard_parts(fa),
+                crate::ui::parse_gguf_shard_parts(fb),
+            ) {
+                return ta == tb && sa.eq_ignore_ascii_case(&sb);
+            }
+        }
+    }
+    false
+}
+
+/// 判断启动脚本与模型库条目是否指向同一模型（覆盖 llama.cpp 直连路径、Strata JSON 共享配置与多分片匹配）。
+pub fn script_matches_model(
+    s: &ModelScript,
+    m: &crate::model_store::LlamaModel,
+    model_matched_cfg: Option<&Path>,
+) -> bool {
+    if !matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata) {
+        return false;
+    }
+    if let Some(ref sp) = s.primary_model_path {
+        if paths_same_model(sp, &m.path) {
+            return true;
+        }
+    }
+    if let Some(ref sc) = s.strata_config {
+        if let Some(mc) = model_matched_cfg {
+            if paths_match_config(sc, &mc.to_string_lossy()) {
+                return true;
+            }
+        }
+        if resolve_engine(m) == "strata" && launch::strata_config_matches_model_path(Path::new(sc), &m.path) {
+            return true;
+        }
+    }
+    if s.primary_model_path.is_none() {
+        if let Some(mname) = Path::new(&m.path).file_name().and_then(|n| n.to_str()) {
+            if s.model_files.iter().any(|f| {
+                if f.eq_ignore_ascii_case(mname) {
+                    return true;
+                }
+                match (
+                    crate::ui::parse_gguf_shard_parts(f),
+                    crate::ui::parse_gguf_shard_parts(mname),
+                ) {
+                    (Some((sa, _, ta, _, _)), Some((sb, _, tb, _, _))) => {
+                        ta == tb && sa.eq_ignore_ascii_case(&sb)
+                    }
+                    _ => false,
+                }
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 查找已导入列表中是否已有指向同一 `strata-*.json` 运行配置的脚本，防止重复导入产生 `02-`/`03-` 副本。
+pub fn find_existing_script_for_strata_json<'a>(
+    scripts: &'a [ModelScript],
+    cfg_path: &Path,
+) -> Option<&'a ModelScript> {
+    let target = cfg_path
+        .canonicalize()
+        .unwrap_or_else(|_| cfg_path.to_path_buf())
+        .to_string_lossy()
+        .to_string();
+    scripts.iter().find(|s| {
+        s.kind == ScriptKind::Strata
+            && s.strata_config.as_deref().is_some_and(|sc| {
+                let sc_canon = Path::new(sc)
+                    .canonicalize()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| sc.to_string());
+                paths_match_config(&sc_canon, &target)
+            })
+    })
 }
 

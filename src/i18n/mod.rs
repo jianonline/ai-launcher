@@ -1,160 +1,269 @@
-//! 双语 i18n：支持简体中文与 English。
+//! 多语言 i18n：默认内置简体中文；其他语言（含 English）通过外部 `lang/<代码>.json` 按需加载。
 //!
 //! 用法：
 //! - 静态文案：`i18n::t("详情")`
 //! - 带占位符：`tf!("已导入 {}（{}）", src, dst)` —— `{}` 按顺序填。
 //!
-//! 语言在启动时按宿主机自动判定（Windows 读 `GetUserDefaultUILanguage`，
-//! macOS 读环境变量或 `AppleLanguages`，Linux 读 `LC_ALL`/`LC_MESSAGES`/`LANG`），
-//! 也能在设置页手动切换（存 config.json 的 `lang`）。
-
-mod en;
+//! 热路径 `t()` 使用无锁原子指针：默认简体中文为空指针，零哈希开销直接原样返回；
+//! 仅当存在外部语言文件并切到该语言时，才查表返回对应译文（缺项自动回落简体中文）。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{OnceLock, RwLock};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Lang {
-    Zh,
-    En,
+/// 可选界面语言描述（内置简体中文 + `lang/` 目录下扫描到的外部语言包）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LangOption {
+    pub code: String,
+    pub label: String,
+    pub switched_msg: String,
 }
 
-impl Lang {
-    pub const ALL: &'static [Lang] = &[Lang::Zh, Lang::En];
+type LeakMap = HashMap<String, &'static str>;
 
-    pub fn code(self) -> &'static str {
-        match self {
-            Lang::Zh => "zh",
-            Lang::En => "en",
-        }
-    }
+struct Registry {
+    active_code: String,
+    options: Vec<LangOption>,
+    /// 已驻留的语言包：(原始键值映射，泄露为 `'static` 后供热路径无锁读取的指针)
+    packs: HashMap<String, (HashMap<String, String>, usize)>,
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Lang::Zh => "简体中文",
-            Lang::En => "English",
-        }
-    }
+static ACTIVE_MAP: AtomicPtr<LeakMap> = AtomicPtr::new(std::ptr::null_mut());
 
-    pub fn switched_msg(self) -> &'static str {
-        match self {
-            Lang::Zh => "已切换到简体中文",
-            Lang::En => "Switched to English",
-        }
-    }
+fn registry() -> &'static RwLock<Registry> {
+    static REG: OnceLock<RwLock<Registry>> = OnceLock::new();
+    REG.get_or_init(|| {
+        RwLock::new(Registry {
+            active_code: "zh".to_string(),
+            options: vec![builtin_zh_option()],
+            packs: HashMap::new(),
+        })
+    })
+}
 
-    pub fn from_code(s: &str) -> Option<Lang> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "zh-sg" | "zh-tw" | "zh_tw" | "zh-hk"
-            | "zh_hk" | "zh-mo" | "zh_mo" | "zh-hant" | "chinese" => Some(Lang::Zh),
-            "en" | "en-us" | "en_us" | "en-gb" | "en_gb" | "english" => Some(Lang::En),
-            _ => None,
-        }
-    }
-
-    fn to_u8(self) -> u8 {
-        match self {
-            Lang::Zh => 0,
-            Lang::En => 1,
-        }
-    }
-
-    fn from_u8(v: u8) -> Lang {
-        match v {
-            1 => Lang::En,
-            _ => Lang::Zh,
-        }
+fn builtin_zh_option() -> LangOption {
+    LangOption {
+        code: "zh".to_string(),
+        label: "简体中文".to_string(),
+        switched_msg: "已切换到简体中文".to_string(),
     }
 }
 
-static LANG: AtomicU8 = AtomicU8::new(0);
-
-pub fn set(l: Lang) {
-    LANG.store(l.to_u8(), Ordering::Relaxed);
+/// 外部语言包目录：与 `config.json` 同级的 `lang/` 文件夹。
+pub fn lang_dir() -> PathBuf {
+    let cfg = crate::config::Config::config_path();
+    cfg.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("lang"))
+        .unwrap_or_else(|| PathBuf::from("lang"))
 }
 
-pub fn lang() -> Lang {
-    Lang::from_u8(LANG.load(Ordering::Relaxed))
+fn is_builtin_zh_code(code: &str) -> bool {
+    let norm = code.trim().to_ascii_lowercase().replace('_', "-");
+    norm.is_empty() || norm == "zh" || norm == "chinese" || norm.starts_with("zh-")
 }
 
-/// 从 POSIX / macOS locale 字符串识别语言（中文系归入简体中文，其余为英文）。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
-fn detect_from_locale_str(raw: &str) -> Option<Lang> {
-    let s = raw
-        .trim()
-        .trim_matches(|c: char| c == '"' || c == '\'' || c == ',')
-        .to_ascii_lowercase();
-    if s.is_empty() || s == "c" || s == "posix" || s.starts_with("c.") {
+/// 解析单个语言 JSON 文件（要求 `{ ... }` 顶层对象；跳过 `_` 保留元字段与 `{}` 占位符数不匹配的条目）。
+pub fn parse_lang_pack_json(code: &str, raw: &str) -> Option<(LangOption, HashMap<String, String>)> {
+    let code_clean = code.trim().to_ascii_lowercase().replace('_', "-");
+    if is_builtin_zh_code(&code_clean) {
         return None;
     }
-    if s.starts_with("zh") {
-        return Some(Lang::Zh);
+    let clean = raw.trim_start_matches('\u{FEFF}');
+    let val: serde_json::Value = serde_json::from_str(clean).ok()?;
+    let obj = val.as_object()?;
+    let label = obj
+        .get("_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&code_clean)
+        .to_string();
+    let switched_msg = obj
+        .get("_switched")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("已切换到 {}", label));
+
+    let mut map = HashMap::new();
+    for (k, v) in obj {
+        if k.starts_with('_') {
+            continue;
+        }
+        let Some(text) = v.as_str() else {
+            continue;
+        };
+        if text.is_empty() || k.matches("{}").count() != text.matches("{}").count() {
+            continue;
+        }
+        map.insert(k.clone(), text.to_string());
     }
-    Some(Lang::En)
+    Some((
+        LangOption {
+            code: code_clean,
+            label,
+            switched_msg,
+        },
+        map,
+    ))
 }
 
-/// 按宿主机语言判定默认值。
-pub fn detect() -> Lang {
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetUserDefaultUILanguage() -> u16;
+/// 扫描指定目录下的 `*.json` 语言包，返回 `(语言信息, 译文映射)` 列表（纯函数，便于单测）。
+pub fn load_packs_from_dir(dir: &Path) -> Vec<(LangOption, HashMap<String, String>)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let ext = p.extension().and_then(|s| s.to_str())?;
+            if !ext.eq_ignore_ascii_case("json") {
+                return None;
+            }
+            let stem = p.file_stem().and_then(|s| s.to_str())?.trim().to_ascii_lowercase();
+            if stem.is_empty() {
+                return None;
+            }
+            Some((stem, p))
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    for (stem, path) in files {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(pack) = parse_lang_pack_json(&stem, &raw) {
+            out.push(pack);
         }
-        let lcid = unsafe { GetUserDefaultUILanguage() };
-        let primary = lcid & 0x3ff;
-        if primary == 0x04 {
-            Lang::Zh
+    }
+    out
+}
+
+fn build_leak_map_ptr(raw_map: &HashMap<String, String>) -> usize {
+    let mut leaked: LeakMap = HashMap::with_capacity(raw_map.len());
+    for (k, v) in raw_map {
+        let vs: &'static str = Box::leak(v.clone().into_boxed_str());
+        leaked.insert(k.clone(), vs);
+    }
+    let boxed = Box::new(leaked);
+    Box::into_raw(boxed) as usize
+}
+
+/// 重新扫描 `lang/` 目录并同步可用语言清单；若当前选中语言文件已删除，自动回落简体中文。
+pub fn reload_packs() {
+    reload_packs_from(&lang_dir());
+}
+
+fn reload_packs_from(dir: &Path) {
+    let loaded = load_packs_from_dir(dir);
+    let Ok(mut reg) = registry().write() else {
+        return;
+    };
+    let mut options = Vec::with_capacity(loaded.len() + 1);
+    options.push(builtin_zh_option());
+
+    let mut next_packs: HashMap<String, (HashMap<String, String>, usize)> = HashMap::new();
+    for (opt, raw_map) in loaded {
+        let ptr_addr = match reg.packs.get(&opt.code) {
+            Some((prev_raw, prev_ptr)) if prev_raw == &raw_map => *prev_ptr,
+            _ => build_leak_map_ptr(&raw_map),
+        };
+        next_packs.insert(opt.code.clone(), (raw_map, ptr_addr));
+        options.push(opt);
+    }
+    reg.options = options;
+    reg.packs = next_packs;
+
+    let active = reg.active_code.clone();
+    if is_builtin_zh_code(&active) {
+        reg.active_code = "zh".to_string();
+        ACTIVE_MAP.store(std::ptr::null_mut(), Ordering::Release);
+    } else if let Some((_, ptr_addr)) = reg.packs.get(&active) {
+        ACTIVE_MAP.store(*ptr_addr as *mut LeakMap, Ordering::Release);
+    } else {
+        reg.active_code = "zh".to_string();
+        ACTIVE_MAP.store(std::ptr::null_mut(), Ordering::Release);
+    }
+}
+
+/// 列出当前可选语言（首项恒为内置「简体中文」，其余来自已扫描到的 `lang/*.json`）。
+pub fn available() -> Vec<LangOption> {
+    registry()
+        .read()
+        .map(|g| g.options.clone())
+        .unwrap_or_else(|_| vec![builtin_zh_option()])
+}
+
+/// 当前生效的语言代码（默认 `"zh"`）。
+pub fn current_code() -> String {
+    registry()
+        .read()
+        .map(|g| g.active_code.clone())
+        .unwrap_or_else(|_| "zh".to_string())
+}
+
+/// 按语言代码切换界面语言；未找到对应语言包时自动回落 `"zh"` 并返回 `false`。
+pub fn set_by_code(code: &str) -> bool {
+    let Ok(mut reg) = registry().write() else {
+        return false;
+    };
+    let norm = code.trim().to_ascii_lowercase().replace('_', "-");
+    if is_builtin_zh_code(&norm) {
+        reg.active_code = "zh".to_string();
+        ACTIVE_MAP.store(std::ptr::null_mut(), Ordering::Release);
+        return true;
+    }
+    let matched_key = if reg.packs.contains_key(&norm) {
+        Some(norm.clone())
+    } else {
+        let base = norm.split('-').next().unwrap_or("");
+        if !base.is_empty() && reg.packs.contains_key(base) {
+            Some(base.to_string())
         } else {
-            Lang::En
+            None
         }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(var) {
-                if let Some(l) = detect_from_locale_str(&val) {
-                    return l;
-                }
-            }
-        }
-        // macOS 从 Finder / Dock 启动 GUI 应用时 LANG 常为空，回退读 AppleLanguages 首选语言
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(o) = crate::proc::hidden("defaults")
-                .args(["read", "-g", "AppleLanguages"])
-                .output()
-            {
-                if o.status.success() {
-                    let s = String::from_utf8_lossy(&o.stdout);
-                    for line in s.lines() {
-                        let t = line.trim();
-                        if t == "(" || t == ")" || t.is_empty() {
-                            continue;
-                        }
-                        if let Some(l) = detect_from_locale_str(t) {
-                            return l;
-                        }
-                    }
-                }
-            }
-        }
-        Lang::En
+    };
+    if let Some(key) = matched_key {
+        let ptr_addr = reg.packs.get(&key).map(|(_, p)| *p).unwrap_or(0);
+        reg.active_code = key;
+        ACTIVE_MAP.store(ptr_addr as *mut LeakMap, Ordering::Release);
+        true
+    } else {
+        reg.active_code = "zh".to_string();
+        ACTIVE_MAP.store(std::ptr::null_mut(), Ordering::Release);
+        false
     }
 }
 
-fn en_map() -> &'static HashMap<&'static str, &'static str> {
-    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    MAP.get_or_init(|| en::EN.iter().copied().collect())
+/// 返回指定语言代码的切换提示文案（未找到时回落 `"已切换到简体中文"`）。
+pub fn switched_msg_for(code: &str) -> String {
+    let norm = code.trim().to_ascii_lowercase().replace('_', "-");
+    if let Ok(reg) = registry().read() {
+        if let Some(opt) = reg.options.iter().find(|o| o.code == norm) {
+            return opt.switched_msg.clone();
+        }
+    }
+    builtin_zh_option().switched_msg
 }
 
-/// 翻译一条静态文案。简体中文原样返回，英文 O(1) 哈希查找（缺项回落中文）。
+/// 翻译一条静态文案。默认简体中文零开销原样返回；若已加载外部语言包则查表（缺项回落中文）。
 pub fn t(zh: &'static str) -> &'static str {
-    match lang() {
-        Lang::Zh => zh,
-        Lang::En => en_map().get(zh).copied().unwrap_or(zh),
+    let ptr = ACTIVE_MAP.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return zh;
     }
+    // SAFETY: ptr points to an immutable &'static HashMap created via Box::into_raw and never freed.
+    let map = unsafe { &*ptr };
+    map.get(zh).copied().unwrap_or(zh)
 }
 
 /// 把模板里的 `{}` 按顺序替换成参数。
@@ -186,32 +295,78 @@ macro_rules! tf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
-    fn en_translation_table_is_consistent() {
-        let mut seen = HashSet::new();
-        for &(k, v) in en::EN {
-            assert!(seen.insert(k), "EN 表存在重复键: {k}");
-            assert!(!v.is_empty(), "EN 表译文为空: {k}");
-            assert_eq!(
-                k.matches("{}").count(),
-                v.matches("{}").count(),
-                "EN 表占位符数量不匹配: key={k} val={v}"
-            );
-        }
+    fn default_zh_and_external_packs_work() {
+        // 默认未加载任何语言包时，或切换回 zh 时应保持简体中文
+        assert!(set_by_code("zh"));
+        assert_eq!(current_code(), "zh");
+        assert_eq!(t("设置"), "设置");
+        assert!(!set_by_code("fr"));
+        assert_eq!(current_code(), "zh");
+
+        // 使用纯解析与目录加载验证外部语言包：含占位符一致性校验、损坏 JSON 忽略
+        let td = std::env::temp_dir().join(format!("ai_launcher_i18n_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        std::fs::write(
+            td.join("ja.json"),
+            r#"{
+  "_name": "日本語",
+  "_switched": "日本語に切り替えました",
+  "设置": "設定",
+  "已导入 {}（{}）": "{} をインポート（{}）",
+  "损坏占位符 {}": "占位符数量不对"
+}"#,
+        )
+        .unwrap();
+        std::fs::write(td.join("broken.json"), "{not valid json").unwrap();
+        std::fs::write(td.join("zh.json"), r#"{"设置":"ignored"}"#).unwrap();
+
+        let packs = load_packs_from_dir(&td);
+        assert_eq!(packs.len(), 1);
+        let (opt, map) = &packs[0];
+        assert_eq!(opt.code, "ja");
+        assert_eq!(opt.label, "日本語");
+        assert_eq!(opt.switched_msg, "日本語に切り替えました");
+        assert_eq!(map.get("设置").map(String::as_str), Some("設定"));
+        assert_eq!(
+            map.get("已导入 {}（{}）").map(String::as_str),
+            Some("{} をインポート（{}）")
+        );
+        assert!(!map.contains_key("损坏占位符 {}"));
+
+        // 切到外部语言再切回 zh
+        reload_packs_from(&td);
+        assert!(set_by_code("ja"));
+        assert_eq!(current_code(), "ja");
+        assert_eq!(t("设置"), "設定");
+        assert_eq!(t("未翻译保留中文"), "未翻译保留中文");
+        assert!(set_by_code("zh"));
+        assert_eq!(t("设置"), "设置");
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]
-    fn lang_codes_and_locale_detection() {
-        assert_eq!(Lang::from_code("zh"), Some(Lang::Zh));
-        assert_eq!(Lang::from_code("zh-TW"), Some(Lang::Zh));
-        assert_eq!(Lang::from_code("en"), Some(Lang::En));
-        assert_eq!(Lang::from_code("ja"), None);
-        assert_eq!(detect_from_locale_str("zh_CN.UTF-8"), Some(Lang::Zh));
-        assert_eq!(detect_from_locale_str("zh-Hant-TW"), Some(Lang::Zh));
-        assert_eq!(detect_from_locale_str("en_US.UTF-8"), Some(Lang::En));
-        assert_eq!(detect_from_locale_str("ja_JP.UTF-8"), Some(Lang::En));
-        assert_eq!(detect_from_locale_str("C.UTF-8"), None);
+    fn repo_en_lang_pack_is_consistent_if_present() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("lang").join("en.json");
+        if !p.is_file() {
+            return;
+        }
+        let raw = std::fs::read_to_string(&p).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let obj = val.as_object().unwrap();
+        assert_eq!(obj.get("_name").and_then(|v| v.as_str()), Some("English"));
+        for (k, v) in obj {
+            let text = v.as_str().expect("lang entry value must be string");
+            assert!(!text.is_empty(), "empty translation for {k}");
+            assert_eq!(
+                k.matches("{}").count(),
+                text.matches("{}").count(),
+                "placeholder count mismatch for {k} -> {text}"
+            );
+        }
     }
 }

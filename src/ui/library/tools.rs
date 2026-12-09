@@ -1,0 +1,671 @@
+//! 模型库残留临时文件、重复伴随文件提示与批量操作工具条。
+
+use super::*;
+
+impl App {
+    pub(super) fn render_leftover_and_dup_panels(
+        &mut self,
+        ui: &mut egui::Ui,
+        th: theme::Theme,
+        shared_list: &[SharedCompanion],
+    ) {
+        if !self.leftover_files.is_empty() {
+            let mut reveal_lo: Option<std::path::PathBuf> = None;
+            let mut do_confirm_clean = false;
+            let mut do_close_lo = false;
+            let mut do_sel_all_lo = false;
+            let mut do_sel_none_lo = false;
+            let bg_busy_lo = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+            let lo_total: u64 = self.leftover_files.iter().map(|(_, s, _)| *s).sum();
+            let lo_sel_cnt = self.leftover_files.iter().filter(|(_, _, c)| *c).count();
+            let lo_sel_bytes: u64 = self
+                .leftover_files
+                .iter()
+                .filter(|(_, _, c)| *c)
+                .map(|(_, s, _)| *s)
+                .sum();
+            egui::CollapsingHeader::new(
+                egui::RichText::new(crate::tf!(
+                    "⚠ 残留临时文件 ({} 个 · 共 {})",
+                    self.leftover_files.len(),
+                    fmt_bytes(lo_total)
+                ))
+                .color(theme::WARN),
+            )
+            .id_salt("library_leftover_files")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button(i18n::t("全选")).clicked() {
+                        do_sel_all_lo = true;
+                    }
+                    if ui.small_button(i18n::t("取消全选")).clicked() {
+                        do_sel_none_lo = true;
+                    }
+                    let clean_lbl = if lo_sel_bytes > 0 {
+                        crate::tf!("确认清理选中 ({} · {})", lo_sel_cnt, fmt_bytes(lo_sel_bytes))
+                    } else {
+                        crate::tf!("确认清理选中 ({})", lo_sel_cnt)
+                    };
+                    if ui
+                        .add_enabled(
+                            !bg_busy_lo && lo_sel_cnt > 0,
+                            egui::Button::new(egui::RichText::new(clean_lbl).color(theme::ERR)).small(),
+                        )
+                        .on_hover_text(i18n::t("永久删除已勾选的 .part / .download 临时文件，请确认没有其它窗口正在下载"))
+                        .clicked()
+                    {
+                        do_confirm_clean = true;
+                    }
+                    if ui.small_button(i18n::t("关闭")).clicked() {
+                        do_close_lo = true;
+                    }
+                });
+                for (path, sz, checked) in self.leftover_files.iter_mut() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(checked, "");
+                        if *sz > 0 {
+                            theme::chip(ui, &fmt_bytes(*sz), th.text_weak);
+                        }
+                        ui.label(egui::RichText::new(path.display().to_string()).monospace().size(11.0));
+                        if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                            reveal_lo = Some(path.clone());
+                        }
+                    });
+                }
+            });
+            if do_sel_all_lo {
+                for (_, _, c) in self.leftover_files.iter_mut() {
+                    *c = true;
+                }
+            }
+            if do_sel_none_lo {
+                for (_, _, c) in self.leftover_files.iter_mut() {
+                    *c = false;
+                }
+            }
+            if let Some(p) = reveal_lo {
+                match script::reveal_file(&p) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
+                }
+            }
+            if do_close_lo {
+                self.leftover_files.clear();
+            } else if do_confirm_clean {
+                let targets: Vec<(std::path::PathBuf, u64)> = self
+                    .leftover_files
+                    .iter()
+                    .filter(|(_, _, c)| *c)
+                    .map(|(p, s, _)| (p.clone(), *s))
+                    .collect();
+                if self.spawn_bg_ui(ui.ctx(), move || {
+                    let mut removed = Vec::new();
+                    let mut freed = 0u64;
+                    let mut failed = 0usize;
+                    for (p, _) in targets {
+                        let (cnt, bytes) = crate::model_hub::remove_part_files(std::slice::from_ref(&p));
+                        if cnt > 0 {
+                            removed.push(p);
+                            freed = freed.saturating_add(bytes);
+                        } else {
+                            failed += 1;
+                        }
+                    }
+                    BgUiResult::CleanedLeftoverFiles {
+                        removed,
+                        freed,
+                        failed,
+                    }
+                }) {
+                    self.set_msg(i18n::t("正在后台清理选中的残留临时文件…"), false);
+                }
+            }
+        }
+        if !self.dup_companions.is_empty() {
+            let mut reveal_dup: Option<std::path::PathBuf> = None;
+            let mut unify_idx: Option<usize> = None;
+            let dup_wasted: u64 = self
+                .dup_companions
+                .iter()
+                .map(|g| g.file_size.saturating_mul(g.paths.len().saturating_sub(1) as u64))
+                .fold(0u64, u64::saturating_add);
+            egui::CollapsingHeader::new(
+                egui::RichText::new(crate::tf!(
+                    "⚠ 重复伴随文件 ({} 组 · 可省 {})",
+                    self.dup_companions.len(),
+                    fmt_bytes(dup_wasted)
+                ))
+                .color(theme::WARN),
+            )
+            .id_salt("library_dup_companions")
+            .default_open(true)
+            .show(ui, |ui| {
+                for (gi, g) in self.dup_companions.iter().enumerate() {
+                    ui.group(|ui| {
+                        let kind_lbl = if g.kind == "视觉" { i18n::t("视觉") } else { g.kind };
+                        let save_bytes = g.file_size.saturating_mul(g.paths.len().saturating_sub(1) as u64);
+                        ui.horizontal_wrapped(|ui| {
+                            theme::chip(ui, kind_lbl, theme::WARN);
+                            ui.label(
+                                egui::RichText::new(crate::tf!(
+                                    "{} × {} 份（可省 {}）",
+                                    fmt_bytes(g.file_size),
+                                    g.paths.len(),
+                                    fmt_bytes(save_bytes)
+                                ))
+                                .strong()
+                                .size(11.5),
+                            );
+                            ui.label(
+                                egui::RichText::new(crate::tf!("涉及模型：{}", g.models.join("、")))
+                                    .weak()
+                                    .size(11.0),
+                            );
+                            if ui
+                                .small_button(i18n::t("统一指向首个"))
+                                .on_hover_text(i18n::t("将组内所有模型与 Strata JSON 引用统一改为首个保留路径（不会删除磁盘文件）"))
+                                .clicked()
+                            {
+                                unify_idx = Some(gi);
+                            }
+                        });
+                        for (pi, p) in g.paths.iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                if pi == 0 {
+                                    theme::chip(ui, i18n::t("保留"), egui::Color32::from_rgb(70, 200, 120));
+                                } else {
+                                    theme::chip(ui, i18n::t("重复"), th.text_weak);
+                                }
+                                ui.label(egui::RichText::new(p).monospace().size(11.0));
+                                if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                                    reveal_dup = Some(std::path::PathBuf::from(p));
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            if let Some(p) = reveal_dup {
+                match script::reveal_file(&p) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
+                }
+            }
+            if let Some(gi) = unify_idx {
+                if let Some(g) = self.dup_companions.get(gi).cloned() {
+                    if let Some(canonical) = g.paths.first() {
+                        let redundant = &g.paths[1..];
+                        let mut updated_models = 0usize;
+                        for m in self.model_store.models.iter_mut() {
+                            let mut touched = false;
+                            for field in [
+                                &mut m.mmproj,
+                                &mut m.params.shard,
+                                &mut m.params.ple_gguf,
+                                &mut m.params.ngram,
+                            ] {
+                                if !field.trim().is_empty()
+                                    && redundant.iter().any(|rp| same_model_path(field, rp))
+                                {
+                                    invalidate_file_exists_cache(field);
+                                    invalidate_file_exists_cache(canonical);
+                                    *field = canonical.clone();
+                                    touched = true;
+                                }
+                            }
+                            if touched {
+                                updated_models += 1;
+                            }
+                        }
+                        let mut updated_cfgs = 0usize;
+                        for s in &self.scripts {
+                            if s.kind != ScriptKind::Strata {
+                                continue;
+                            }
+                            let Some(cp) = s.strata_config.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+                                continue;
+                            };
+                            let cfg_path = std::path::Path::new(cp);
+                            if matches!(
+                                script::repoint_strata_config_companion(
+                                    cfg_path,
+                                    redundant,
+                                    canonical,
+                                    same_model_path
+                                ),
+                                Ok(true)
+                            ) {
+                                invalidate_strata_cfg_companions_cache(cfg_path);
+                                invalidate_script_health_cache(&s.path);
+                                updated_cfgs += 1;
+                            }
+                        }
+                        if updated_cfgs > 0 {
+                            self.strata_params_num = None;
+                            self.detail_strata_cfg_key = None;
+                        }
+                        self.dup_companions.remove(gi);
+                        let models_saved = updated_models == 0 || self.save_models();
+                        if (updated_models > 0 || updated_cfgs > 0) && models_saved {
+                            if updated_models > 0 {
+                                self.edit_key = None;
+                            }
+                            let cname = std::path::Path::new(canonical)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(canonical);
+                            let msg = if updated_models > 0 && updated_cfgs > 0 {
+                                crate::tf!(
+                                    "已将 {} 个模型与 {} 份 Strata 配置的伴随引用统一指向 {}（未删除原文件，可手动清理多余副本）",
+                                    updated_models,
+                                    updated_cfgs,
+                                    cname
+                                )
+                            } else if updated_cfgs > 0 {
+                                crate::tf!(
+                                    "已将 {} 份 Strata 配置的伴随引用统一指向 {}（未删除原文件，可手动清理多余副本）",
+                                    updated_cfgs,
+                                    cname
+                                )
+                            } else {
+                                crate::tf!(
+                                    "已将 {} 个模型的伴随引用统一指向 {}（未删除原文件，可手动清理多余副本）",
+                                    updated_models,
+                                    cname
+                                )
+                            };
+                            self.set_msg(msg, false);
+                        } else if updated_models == 0 && updated_cfgs == 0 {
+                            self.set_msg(i18n::t("没有需要更新的模型引用"), false);
+                        }
+                    }
+                }
+            }
+        }
+        if !shared_list.is_empty() {
+            let mut reveal_shared: Option<std::path::PathBuf> = None;
+            egui::CollapsingHeader::new(crate::tf!("共享伴随文件 ({})", shared_list.len()))
+                .id_salt("library_shared_companions")
+                .default_open(false)
+                .show(ui, |ui| {
+                    for sc in shared_list {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::chip(ui, sc.kind, egui::Color32::from_rgb(80, 195, 220));
+                            let fname = std::path::Path::new(&sc.path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&sc.path);
+                            let sz = file_size_cached(&sc.path);
+                            let name_txt = if sz > 0 {
+                                format!("{} ({})", fname, fmt_bytes(sz))
+                            } else {
+                                fname.to_string()
+                            };
+                            ui.label(egui::RichText::new(name_txt).strong().size(11.5))
+                                .on_hover_text(&sc.path);
+                            ui.label(
+                                egui::RichText::new(crate::tf!(
+                                    "被 {} 个模型共享：{}",
+                                    sc.models.len(),
+                                    sc.models.join("、")
+                                ))
+                                .weak()
+                                .size(11.0),
+                            );
+                            if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                                reveal_shared = Some(std::path::PathBuf::from(&sc.path));
+                            }
+                        });
+                    }
+                });
+            if let Some(p) = reveal_shared {
+                match script::reveal_file(&p) {
+                    Ok(m) => self.set_msg(m, false),
+                    Err(e) => self.set_msg(e, true),
+                }
+            }
+        }
+    }
+
+    pub(super) fn render_batch_actions_bar(&mut self, ui: &mut egui::Ui, filtered_indices: &[usize]) -> bool {
+        if self
+            .confirm_batch_remove
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(6))
+        {
+            self.confirm_batch_remove = None;
+        }
+        if self.library_batch_mode {
+            // 清理已不存在于模型库中的选中名
+            let valid_names: std::collections::HashSet<&str> = self
+                .model_store
+                .models
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect();
+            self.library_selected
+                .retain(|n| valid_names.contains(n.as_str()));
+            let sel_n = self.library_selected.len();
+            let mut do_sel_all = false;
+            let mut do_clear_sel = false;
+            let mut do_batch_tag = false;
+            let mut do_batch_clear_tags = false;
+            let mut batch_engine: Option<&'static str> = None;
+            let mut do_batch_repack_ports = false;
+            let mut do_batch_rescan_comp = false;
+            let mut batch_apply_preset: Option<model_store::TunePreset> = None;
+            let mut do_batch_remove = false;
+            let presets_snap: Vec<model_store::TunePreset> = self.model_store.presets.clone();
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(crate::tf!("已选 {} 个", sel_n))
+                            .strong()
+                            .color(theme::ACCENT),
+                    );
+                    if ui.small_button(i18n::t("全选当前")).clicked() {
+                        do_sel_all = true;
+                    }
+                    if sel_n > 0 && ui.small_button(i18n::t("清空选择")).clicked() {
+                        do_clear_sel = true;
+                    }
+                    ui.separator();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.batch_tag_buf)
+                            .desired_width(130.0)
+                            .hint_text(i18n::t("输入标签…")),
+                    );
+                    if ui
+                        .add_enabled(
+                            sel_n > 0 && !self.batch_tag_buf.trim().is_empty(),
+                            egui::Button::new(i18n::t("批量加标签")).small(),
+                        )
+                        .clicked()
+                    {
+                        do_batch_tag = true;
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("批量清标签")).small())
+                        .on_hover_text(i18n::t("清空所选模型的全部自定义标签"))
+                        .clicked()
+                    {
+                        do_batch_clear_tags = true;
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("设为自动")).small())
+                        .clicked()
+                    {
+                        batch_engine = Some("");
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new("llama.cpp").small())
+                        .clicked()
+                    {
+                        batch_engine = Some("llama");
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new("Strata").small())
+                        .clicked()
+                    {
+                        batch_engine = Some("strata");
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("重排端口")).small())
+                        .on_hover_text(i18n::t("为所选非运行中模型重新分配不冲突的连续端口"))
+                        .clicked()
+                    {
+                        do_batch_repack_ports = true;
+                    }
+                    if ui
+                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("批量重扫伴随")).small())
+                        .on_hover_text(i18n::t("仅对所选模型重扫同目录视觉与伴随分片（mmproj / --shard / PLE / N-gram）并清理失效引用"))
+                        .clicked()
+                    {
+                        do_batch_rescan_comp = true;
+                    }
+                    if sel_n > 0 && !presets_snap.is_empty() {
+                        ui.menu_button(i18n::t("批量套用预设"), |ui| {
+                            for pr in &presets_snap {
+                                let eng_lbl = if pr.engine == "strata" { "Strata" } else { "llama" };
+                                if ui.button(format!("{} [{}]", pr.name, eng_lbl)).clicked() {
+                                    batch_apply_preset = Some(pr.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                    let confirming_rem = self.confirm_batch_remove.is_some();
+                    let rem_btn = if confirming_rem {
+                        egui::Button::new(
+                            egui::RichText::new(crate::tf!("确认移除 {} 个？", sel_n))
+                                .color(theme::ERR)
+                                .strong(),
+                        )
+                        .small()
+                    } else {
+                        egui::Button::new(
+                            egui::RichText::new(i18n::t("批量移除")).color(theme::ERR),
+                        )
+                        .small()
+                    };
+                    if ui.add_enabled(sel_n > 0, rem_btn).clicked() {
+                        if confirming_rem {
+                            do_batch_remove = true;
+                            self.confirm_batch_remove = None;
+                        } else {
+                            self.confirm_batch_remove = Some(std::time::Instant::now());
+                        }
+                    }
+                });
+            });
+            if do_sel_all {
+                for &idx in filtered_indices {
+                    self.library_selected
+                        .insert(self.model_store.models[idx].name.clone());
+                }
+            }
+            if do_clear_sel {
+                self.library_selected.clear();
+                self.confirm_batch_remove = None;
+            }
+            if do_batch_tag {
+                let new_tags = parse_tags_input(&self.batch_tag_buf);
+                if !new_tags.is_empty() {
+                    let mut updated = 0usize;
+                    for m in self.model_store.models.iter_mut() {
+                        if self.library_selected.contains(&m.name) {
+                            for t in &new_tags {
+                                if !m.tags.iter().any(|x| x.eq_ignore_ascii_case(t)) && m.tags.len() < 10 {
+                                    m.tags.push(t.to_string());
+                                }
+                            }
+                            updated += 1;
+                        }
+                    }
+                    if updated > 0 && self.save_models() {
+                        self.edit_key = None;
+                        self.batch_tag_buf.clear();
+                        self.set_msg(crate::tf!("已为 {} 个模型添加标签", updated), false);
+                    }
+                }
+            }
+            if do_batch_clear_tags {
+                let mut updated = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if self.library_selected.contains(&m.name) && !m.tags.is_empty() {
+                        m.tags.clear();
+                        updated += 1;
+                    }
+                }
+                if updated > 0 && self.save_models() {
+                    self.edit_key = None;
+                    self.set_msg(crate::tf!("已清空 {} 个模型的自定义标签", updated), false);
+                } else if updated == 0 {
+                    self.set_msg(i18n::t("所选模型没有自定义标签"), false);
+                }
+            }
+            if let Some(eng) = batch_engine {
+                let mut updated = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if self.library_selected.contains(&m.name) {
+                        m.engine = eng.to_string();
+                        updated += 1;
+                    }
+                }
+                if updated > 0 && self.save_models() {
+                    self.edit_key = None;
+                    self.set_msg(crate::tf!("已批量更新 {} 个模型的引擎设置", updated), false);
+                }
+            }
+            if do_batch_repack_ports {
+                let active_names: std::collections::HashSet<String> = self
+                    .model_store
+                    .models
+                    .iter()
+                    .filter(|m| {
+                        let (r, l, _) = self.model_state(m);
+                        r || l
+                    })
+                    .map(|m| m.name.clone())
+                    .collect();
+                let mut used_ports: std::collections::HashSet<String> = self
+                    .scripts
+                    .iter()
+                    .map(|s| s.port.clone())
+                    .collect();
+                used_ports.insert(self.config.lan_port_chat.trim().to_string());
+                used_ports.insert(self.config.lan_port_strata.trim().to_string());
+                used_ports.insert(self.config.lan_port_draw.trim().to_string());
+                for m in &self.model_store.models {
+                    if !self.library_selected.contains(&m.name) || active_names.contains(&m.name) {
+                        used_ports.insert(m.port.clone());
+                    }
+                }
+                let mut updated = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if self.library_selected.contains(&m.name) && !active_names.contains(&m.name) {
+                        let is_s = script::resolve_engine(m) == "strata";
+                        let mut p = if is_s { 8192u16 } else { 8092u16 };
+                        while p < u16::MAX && used_ports.contains(&p.to_string()) {
+                            p += 1;
+                        }
+                        let ps = p.to_string();
+                        used_ports.insert(ps.clone());
+                        m.port = ps;
+                        updated += 1;
+                    }
+                }
+                if updated > 0 && self.save_models() {
+                    self.edit_key = None;
+                    self.set_msg(crate::tf!("已为 {} 个模型重排端口", updated), false);
+                }
+            }
+            if let Some(preset) = batch_apply_preset {
+                let mut applied = 0usize;
+                let mut skipped = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if !self.library_selected.contains(&m.name) {
+                        continue;
+                    }
+                    let eng = script::resolve_engine(m);
+                    if eng != preset.engine {
+                        skipped += 1;
+                        continue;
+                    }
+                    let mut np = preset.params.clone();
+                    if np.shard.trim().is_empty() {
+                        np.shard = m.params.shard.clone();
+                    }
+                    if np.ple_gguf.trim().is_empty() {
+                        np.ple_gguf = m.params.ple_gguf.clone();
+                    }
+                    if np.ngram.trim().is_empty() {
+                        np.ngram = m.params.ngram.clone();
+                    }
+                    m.params = np;
+                    applied += 1;
+                }
+                if applied > 0 && self.save_models() {
+                    self.edit_key = None;
+                    let msg = if skipped > 0 {
+                        crate::tf!(
+                            "已为 {} 个模型套用预设「{}」（跳过 {} 个不同引擎模型）",
+                            applied,
+                            preset.name,
+                            skipped
+                        )
+                    } else {
+                        crate::tf!("已为 {} 个模型套用预设「{}」", applied, preset.name)
+                    };
+                    self.set_msg(msg, false);
+                } else if applied == 0 {
+                    self.set_msg(i18n::t("所选模型与该预设的引擎不匹配"), true);
+                }
+            }
+            if do_batch_rescan_comp {
+                let mut linked = 0usize;
+                let mut cleared = 0usize;
+                let mut comp_linked = 0usize;
+                for m in self.model_store.models.iter_mut() {
+                    if self.library_selected.contains(&m.name) {
+                        let (l, c, cl) = rescan_model_companions(m);
+                        linked += l;
+                        cleared += c;
+                        comp_linked += cl;
+                    }
+                }
+                if (linked > 0 || cleared > 0 || comp_linked > 0) && self.save_models() {
+                    self.edit_key = None;
+                    self.set_msg(
+                        crate::tf!(
+                            "已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用",
+                            linked,
+                            comp_linked,
+                            cleared
+                        ),
+                        false,
+                    );
+                } else if linked == 0 && cleared == 0 && comp_linked == 0 {
+                    self.set_msg(i18n::t("所选模型未发现新的伴随或视觉文件"), false);
+                }
+            }
+            if do_batch_remove {
+                let mut removed = 0usize;
+                let mut keep = Vec::with_capacity(self.model_store.models.len());
+                for m in self.model_store.models.iter() {
+                    let (r, l, _) = self.model_state(m);
+                    if self.library_selected.contains(&m.name) && !r && !l {
+                        let mkey = format!("m:{}", m.name);
+                        script::clear_launch_pid(&mkey);
+                        script::clear_launch_mark(&mkey);
+                        script::clear_port_override(&mkey);
+                        self.model_states.remove(&m.name);
+                        if self.selected == Some(SelectedItem::Model(m.name.clone())) {
+                            self.selected = None;
+                        }
+                        if self
+                            .edit_key
+                            .as_deref()
+                            .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
+                        {
+                            self.edit_key = None;
+                        }
+                        removed += 1;
+                    } else {
+                        keep.push(m.clone());
+                    }
+                }
+                if removed > 0 {
+                    self.model_store.models = keep;
+                    self.library_selected.clear();
+                    if self.save_models() {
+                        self.set_msg(crate::tf!("已批量移除 {} 个模型（不删除磁盘文件）", removed), false);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+}

@@ -285,7 +285,9 @@ impl App {
                 let st = self.llama_runtime_stats(ui.ctx(), &s.port, s.running);
                 (st.prompt_speed, st.eval_speed)
             } else if s.kind == ScriptKind::Strata {
-                self.spawn_strata_probe(ui.ctx(), s);
+                if s.running {
+                    self.spawn_strata_probe(ui.ctx(), s);
+                }
                 let skey = script::script_key(s);
                 let snap = self
                     .strata_cache

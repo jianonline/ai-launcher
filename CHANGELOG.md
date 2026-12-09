@@ -5,6 +5,57 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.3.38] - 2026-12-09
+
+### 简体中文
+
+#### 新增与优化 (Added & Improved)
+- **Strata 引擎全面升级与模型识别增强**：
+  - 默认局域网端口与引擎分离：`llama` 默认 `8090`、`Strata` 默认 `8190`；新增设置页固定全局 Strata API Key，生效后所有 Strata 脚本与直启模型统一使用固定 Key。
+  - 模型库 Strata 直启自动优先复用本机已安装的 `strata-*.json`（经由 `serve/server.py` 启动，获得与原生 `run-*.bat` 一致的性能与加载项）；「打开网页」按引擎跳转对应网页入口（不再把 Strata 错打开为 llama 页）。
+  - 彻底移除每 2.5 秒轮询起 Python 监控子进程的开销，改为直接通过 HTTP `GET /v1/telemetry`（零子进程）采集 Strata 预填/解码速度、上下文长度与占用。
+  - 增强 Strata 多引擎系列识别（`src/script/tune/strata_series.rs`），精确区分 `Qwen4-35B-A3B`、`Qwen3.8-Flash-Next`、`Inkling-2-Mini`、`Hy4-Flash`、`Ling-3.2-Air`、`DeepSeek-V4.1` 等系列及底层组件（如 `strata-q4-lite` / `strata-engine`）。
+- **Qwen4 / Strata JSON 全加载项解析与模型库直编 (`src/script/tune/strata_cfg.rs`, `src/ui/tune/model_strata.rs`, `src/ui/tune/strata_config.rs`)**：
+  - 支持读取/写回 `--pack`、`--native`、`--native-dense-gguf`、`--expert-profile`、`--ple-gguf`、`qwen4_mtp` / `--mtp`、`--dflash`、`--ngram`、`thinking`、`effort`、`vram_reserve_mib`、`ui_resource_profile`、`--spec`、`--expert-cache`、`--prefill`、`tokenizer` 与顶层 `env` 环境变量，完整支持 UTF-8 BOM 与 `--flag=val`。
+  - 在模型库 Strata 调参页直接内嵌 `render_strata_config_extra_panel`：匹配到 `strata-*.json` 时可直接编辑与保存高级加载项/环境变量，无需额外切换界面；未匹配 JSON 时支持 `strata launch --thinking on|off` 与 `--effort off|low|high|xhigh`。
+  - 模型库扫描自动识别同目录 `expert-profile-*.bin`，并在同目录未找到视觉文件时按高词元重合度智能回退识别父目录共享 `mmproj`。
+- **脚本与模型库同模型双向关联与防重复 (`src/script/mod.rs`, `src/script/process.rs`, `src/ui/panels/*`)**：
+  - 统一通过 canonical 路径、GGUF 分片前缀归一化及共享 `strata-*.json` 识别「脚本 ↔ 模型库」是否为同一模型；修正 `scan_scripts_in()` 对 Strata JSON 的 `primary_model_path`、`model_files`、JSON 端口回退及关联 JSON 修改缓存失效问题，并修复模型库 Strata JSON 条目在启动器重启后的运行态识别。
+  - 「转入模型库」与 Strata JSON 导入自动查重并跳转到已有条目；脚本详情、模型详情、Strata 调参页与左侧边栏互显关联徽章/提示，且在同模型正由对端运行时主动告警提示。
+- **默认简体中文 + 外部语言包按需加载 (`src/i18n/mod.rs`, `lang/en.json`)**：
+  - 界面文案改为默认内置简体中文、零翻译查表开销；英文包外置到 `lang/en.json`（随 Release 一并发布），支持按程序目录、用户配置目录与开发目录自动发现多语言包。
+- **侧边栏多选与模块拆分重构**：
+  - 左侧列表支持多选模式、`Ctrl/Cmd+Click`、`Shift+Click` 连续区间勾选及批量删除（区分脚本与模型库安全清理）。
+  - 完成 `src/script/launch/`、`src/script/tune/`、`src/script/tests/`、`src/system/` 与 `src/ui/library/` 模块化拆分。
+
+#### 修复 (Fixed)
+- 修复 `.lan/` 临时启动副本跨分类同名脚本（如 `llama/01` 与 `strata/01`）互相覆盖、Windows `stop_script()` `AI_STOP_SP` / `AI_STOP_LAN` 匹配、`PORT_API_KEYS` 外部退出清理及 Strata 停止提示前缀等隐藏 Bug；消除全部 `cargo clippy --all-targets -- -D warnings` 告警。
+
+### English
+
+#### Added & Improved
+- **Strata Engine Enhancements & Multi-Series Identification**:
+  - Separated default LAN ports (`8090` for llama, `8190` for Strata) and added an optional fixed global Strata API key in Settings.
+  - Model Library Strata direct launch reuses installed `strata-*.json` via `serve/server.py` when matched (matching native `run-*.bat` performance) and opens the proper Strata web UI instead of llama's page.
+  - Eliminated spawning Python monitoring subprocesses every 2.5s; telemetry is now collected zero-subprocess via HTTP `GET /v1/telemetry`.
+  - Added multi-engine Strata family/component detection (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Inkling-2-Mini`, `Hy4-Flash`, `Ling-3.2-Air`, `DeepSeek-V4.1`, `strata-q4-lite`, `strata-engine`, etc.).
+- **Qwen4 / Strata JSON Full Parameter Sync & Library Editing**:
+  - Full read/write support for `--pack`, `--native`, `--native-dense-gguf`, `--expert-profile`, `--ple-gguf`, `qwen4_mtp`/`--mtp`, `--dflash`, `--ngram`, `thinking`, `effort`, `vram_reserve_mib`, `ui_resource_profile`, `--spec`, `--expert-cache`, `--prefill`, `tokenizer`, and `env` vars (with UTF-8 BOM & `--flag=val` support).
+  - Embedded direct `StrataConfigExtra` editing in the Model Library Strata Tune page when a `strata-*.json` matches, plus `--thinking` & `--effort` support for direct `strata launch`.
+  - Added companion detection for `expert-profile-*.bin` and parent-directory shared `mmproj` fallback.
+- **Same-Model Identity Linking Between Scripts and Model Library**:
+  - Unified matching across canonical paths, multi-shard GGUF stems, and shared `strata-*.json` configs; populated `primary_model_path`/`model_files`/JSON port fallback in `scan_scripts_in()` with JSON-edit cache invalidation; fixed post-restart status detection for Strata JSON-backed Model Library entries.
+  - Prevented duplicate imports on "Import to Library" and Strata JSON import, and added bidirectional jump buttons, runtime peer notices, and sidebar tooltips.
+- **Default Chinese UI & External Language Packs**:
+  - Switched built-in UI strings to Simplified Chinese by default and externalized English into `lang/en.json` (also attached as a Release asset).
+- **Sidebar Multi-Select Batch Delete & Codebase Modularization**:
+  - Added sidebar multi-select (`Ctrl/Cmd+Click`, `Shift+Click` range selection, batch delete) and split monolith modules into cohesive `src/system/`, `src/ui/library/`, `src/script/launch/`, `src/script/tune/`, and `src/script/tests/`.
+
+#### Fixed
+- Fixed `.lan/` cross-category filename collisions (`<kind_dir>__<filename>`), Windows `stop_script()` path matching, `PORT_API_KEYS` cleanup on external process exit, and cleared all `cargo clippy --all-targets -- -D warnings` lints.
+
+---
+
 ## [v1.3.37] - 2026-12-08
 
 ### 简体中文

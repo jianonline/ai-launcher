@@ -1,0 +1,347 @@
+//! system 模块单元测试。
+
+use super::*;
+use super::proc_gpu::{parse_macos_gpu_stats, parse_macos_ps, parse_macos_vm_stat, parse_windows_fallback_gpu, parse_windows_gpu_csv, smooth_windows_gpu_util};
+use super::strata::{infer_strata_root, parse_strata_version, version_from_dir};
+use super::update_net::{extract_json_string, json_path_num, json_path_str, parse_ifconfig_ipv4, pick_platform_asset};
+
+#[cfg(test)]
+mod core_tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_strata_version() {
+        // 应用版本在前，引擎 build 在括号里，两个都要报出来：
+        // 引擎日志里写的是 0.1.69，设置页只显示 0.2.22 会让人以为对不上。
+        let out = "strata 0.2.22 (build 0.1.69; python 3.12.15 at /home/x/.local/share/strata/components/control/0.1.69/python/bin/python3.12)";
+        assert_eq!(parse_strata_version(out), "0.2.22 · 引擎 0.1.69");
+        // 只有应用版本时照旧
+        assert_eq!(parse_strata_version("strata 0.2.22"), "0.2.22");
+        // 只有 build 时标出来
+        assert_eq!(parse_strata_version("strata (build 0.1.69)"), "build 0.1.69");
+        assert_eq!(parse_strata_version("nothing here"), "");
+    }
+
+    #[test]
+    fn test_infer_strata_root() {
+        // 模拟 ~/.local/share/strata/terminal/current/bin/strata
+        let bin = "/home/x/.local/share/strata/terminal/current/bin/strata";
+        let root = infer_strata_root(bin);
+        assert_eq!(root, "/home/x/.local/share/strata");
+    }
+
+    #[test]
+    fn test_json_path_and_version_from_dir() {
+        // 目录名 -> 版本号
+        assert_eq!(version_from_dir("0.1.70-windows-x86_64-cuda-cuda12"), "0.1.70");
+        assert_eq!(version_from_dir("0.1.71-windows-x86_64-cuda-cuda13"), "0.1.71");
+
+        // 模拟 `strata update --check --output json` 的关键片段
+        let json = r#"{"schema_version":1,"ok":true,"feed":{"sequence":139,"channel":"stable"},"engine":{"installed":{"version":"0.1.70","platform":"windows-x86_64"},"offered":{"version":"0.1.70"},"reasons":[]},"control":{"installed":"0.1.70","offered":"0.1.70","status":"current"},"app":{"installed":null,"offered":"0.2.23","status":"unknown-installed"}}"#;
+        assert_eq!(
+            json_path_str(json, &["\"engine\"", "\"installed\"", "\"version\""]).as_deref(),
+            Some("0.1.70")
+        );
+        assert_eq!(
+            json_path_str(json, &["\"engine\"", "\"offered\"", "\"version\""]).as_deref(),
+            Some("0.1.70")
+        );
+        assert_eq!(
+            json_path_str(json, &["\"control\"", "\"installed\""]).as_deref(),
+            Some("0.1.70")
+        );
+        assert_eq!(
+            json_path_str(json, &["\"app\"", "\"offered\""]).as_deref(),
+            Some("0.2.23")
+        );
+        assert_eq!(json_path_num(json, "\"sequence\""), Some(139));
+    }
+
+    #[test]
+    fn test_extract_json_string() {
+        let json = r#"{"url":"x","tag_name":"v0.2.22","name":"Strata 0.2.22"}"#;
+        assert_eq!(extract_json_string(json, "tag_name"), Some("v0.2.22".to_string()));
+        assert_eq!(extract_json_string(json, "name"), Some("Strata 0.2.22".to_string()));
+        assert_eq!(extract_json_string(json, "nonexistent"), None);
+    }
+
+    #[test]
+    fn test_version_sort_key_numeric() {
+        assert!(version_sort_key("0.1.100-linux") > version_sort_key("0.1.99-linux"));
+        assert!(version_sort_key("0.2.0") > version_sort_key("0.1.999"));
+        assert!(version_sort_key("0.1.10") > version_sort_key("0.1.2"));
+        assert!(is_newer_version("1.0.92", "1.0.91"));
+        assert!(is_newer_version("v1.1.0", "1.0.99"));
+        assert!(!is_newer_version("1.0.91", "1.0.91"));
+        assert!(!is_newer_version("1.0.9", "1.0.10"));
+    }
+
+    #[test]
+    fn test_pick_platform_asset() {
+        let json = r#"{"tag_name":"v1.2.3","html_url":"https://x","assets":[
+            {"name":"ai-launcher","browser_download_url":"https://x/ai-launcher","size":13404760,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"name":"ai-launcher.exe","browser_download_url":"https://x/ai-launcher.exe","size":8020480,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+            {"name":"ai-launcher-macos-arm64.zip","browser_download_url":"https://x/ai-launcher-macos-arm64.zip","size":9123456,"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+            {"name":"ai-launcher-macos-x64.zip","browser_download_url":"https://x/ai-launcher-macos-x64.zip","size":9234567,"digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+        ]}"#;
+        let root = serde_json::from_str(json).unwrap();
+        let (name, url, size, digest) = pick_platform_asset(&root);
+        if let Some(expected) = platform_asset_name() {
+            assert_eq!(name.as_deref(), Some(expected));
+            assert!(url.unwrap().contains(expected));
+            assert!(size.unwrap() > 0);
+            assert!(digest.unwrap().starts_with("sha256:"));
+        } else {
+            assert_eq!(name, None);
+            assert_eq!(url, None);
+        }
+    }
+
+    #[test]
+    fn test_macos_parsers() {
+        let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages active: 200000.\nPages wired down: 100000.\nPages occupied by compressor: 50000.\n";
+        let (used, total) = parse_macos_vm_stat(vm, 16 * 1024 * 1024 * 1024).unwrap();
+        assert_eq!(total, 16384);
+        assert!(used > 5000 && used < 6000);
+
+        let ps = "  123 llama-server /opt/homebrew/bin/llama-server --port 8092 -m /tmp/a b.gguf\n  456 python3 python3 -m serve.server\n";
+        let parsed = parse_macos_ps(ps);
+        assert!(parsed.contains("123|llama-server|/opt/homebrew/bin/llama-server --port 8092 -m /tmp/a b.gguf\n"));
+        assert!(parsed.contains("456|python3|python3 -m serve.server\n"));
+
+        let ifc = "lo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863\n\tinet 192.168.1.68 netmask 0xffffff00\n\tinet 169.254.10.2 netmask 0xffff0000\n";
+        assert_eq!(parse_ifconfig_ipv4(ifc), vec!["192.168.1.68".to_string()]);
+
+        // Apple Silicon M4 ioreg IOAccelerator 真实输出解析（含 Metal In use system memory）
+        let ioreg_m4 = r#"      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Tiler Utilization %"=48,"Renderer Utilization %"=47,"Device Utilization %"=48,"In use system memory"=711294976}"#;
+        assert_eq!(parse_macos_gpu_stats(ioreg_m4), (Some(48), None, Some(711294976)));
+        let ioreg_dgpu = r#"      "PerformanceStatistics" = {"Renderer Utilization %"=62,"Temperature(C)"=58}"#;
+        assert_eq!(parse_macos_gpu_stats(ioreg_dgpu), (Some(62), Some(58), None));
+    }
+
+    #[test]
+    fn test_windows_gpu_csv_pstate_scaling_and_smoothing() {
+        // Win11 空闲 P8（210 / 2520 MHz）时，36% 桌面/OpenGL 采样应折算为约 3%
+        let p8 = "1024, 24576, 42, 36, P8, 210, 2520\n";
+        let (vram, temp, util) = parse_windows_gpu_csv(p8).unwrap();
+        assert_eq!(vram, "1.0 / 24.0 GB");
+        assert_eq!(temp, Some(42.0));
+        assert!((util.unwrap() - 3.0).abs() < 0.05);
+
+        // 推理高负载 P2（2100 / 2520 MHz）时，98% 应保持原值不被折算压低
+        let p2 = "18432, 24576, 71, 98, P2, 2100, 2520\n";
+        let (_, _, util_p2) = parse_windows_gpu_csv(p2).unwrap();
+        assert_eq!(util_p2, Some(98.0));
+
+        // 多卡：0 号卡空闲 P8 36%（折算 3%），1 号卡推理 P0 92%，应取 92%
+        let multi = "1024, 24576, 40, 36, P8, 210, 2520\n16384, 24576, 68, 92, P0, 2520, 2520\n";
+        let (mv, mt, mu) = parse_windows_gpu_csv(multi).unwrap();
+        assert_eq!(mv, "17.0 / 48.0 GB (2x)");
+        assert_eq!(mt, Some(68.0));
+        assert_eq!(mu, Some(92.0));
+
+        // 4 列回退格式应兼容
+        let fb = "2048, 8192, 55, 44\n";
+        let (_, _, ufb) = parse_windows_gpu_csv(fb).unwrap();
+        assert_eq!(ufb, Some(44.0));
+
+        // 平滑：小幅波动做 EMA，大幅起停跳变立刻响应
+        assert!((smooth_windows_gpu_util(Some(4.0), 14.0) - 10.0).abs() < 0.01);
+        assert_eq!(smooth_windows_gpu_util(Some(4.0), 92.0), 92.0);
+        assert_eq!(smooth_windows_gpu_util(None, 7.0), 7.0);
+    }
+
+    #[test]
+    fn test_windows_fallback_gpu_parser() {
+        let (vram, temp, util) = parse_windows_fallback_gpu("4096.0|16384.0|28.5\n").unwrap();
+        assert_eq!(vram, "4.0 / 16.0 GB");
+        assert_eq!(temp, None);
+        assert_eq!(util, Some(28.5));
+
+        let (vram2, _, util2) = parse_windows_fallback_gpu("-|8192|105.0").unwrap();
+        assert_eq!(vram2, "- / 8.0 GB");
+        assert_eq!(util2, Some(100.0));
+
+        assert!(parse_windows_fallback_gpu("-|-|-").is_none());
+        assert!(parse_windows_fallback_gpu("").is_none());
+    }
+
+    #[test]
+    fn test_pick_platform_asset_empty_only() {
+        // 无匹配资产时返回 None，不 panic
+        let empty = serde_json::from_str(r#"{"assets":[{"name":"other.bin"}]}"#).unwrap();
+        let (name, url, size, digest) = pick_platform_asset(&empty);
+        assert_eq!(name, None);
+        assert_eq!(url, None);
+        assert_eq!(size, None);
+        assert_eq!(digest, None);
+    }
+
+    #[test]
+    fn test_git_head_short_unicode_and_packed_refs() {
+        // 唯一临时目录 + 失败时跳过（沙盒/权限受限环境）
+        let tmp = std::env::temp_dir().join(format!(
+            "ai-launcher-git-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        if std::fs::create_dir_all(tmp.join(".git")).is_err() {
+            eprintln!("skip: 临时目录不可用，跳过 git_head_short 测试");
+            return;
+        }
+        // 探测写入：沙盒/权限受限环境下跳过而不是 panic
+        let git_dir = tmp.join(".git");
+        if std::fs::write(git_dir.join(".probe"), b"x").is_err() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            eprintln!("skip: 临时目录不可写，跳过 git_head_short 测试");
+            return;
+        }
+        let _ = std::fs::remove_file(git_dir.join(".probe"));
+
+        // 非 ASCII 损坏 HEAD 不得 panic，应返回 None
+        std::fs::write(git_dir.join("HEAD"), "中文内容破坏字节边界").unwrap();
+        assert_eq!(git_head_short(&tmp), None);
+
+        // packed-refs 回退（无松散 refs/heads/main 文件）
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            git_dir.join("packed-refs"),
+            "# pack-refs with: peeled fully-peeled\nabcdef1234567890abcdef1234567890abcdef12 refs/heads/main\n",
+        )
+        .unwrap();
+        assert_eq!(git_head_short(&tmp).as_deref(), Some("abcdef1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+
+#[cfg(test)]
+mod strata_probe_tests {
+    #[test]
+    fn test_probe_strata() {
+        let info = super::StrataInfo::probe_with_hint(None);
+        println!("ROOT=[{}] VER=[{}] BIN=[{}]", info.root, info.version, info.bin);
+    }
+
+    #[test]
+    fn test_json_escaped_quotes_and_noise() {
+        let noisy = r#"prefix log line
+{"tag_name": "v1.2.3-\"rc1\"", "nested": {"msg": "hello \"world\""}}"#;
+        assert_eq!(
+            super::extract_json_string(noisy, "tag_name").as_deref(),
+            Some(r#"v1.2.3-"rc1""#)
+        );
+        assert_eq!(
+            super::json_path_str(noisy, &["nested", "msg"]).as_deref(),
+            Some(r#"hello "world""#)
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_run_stdout_timeout_kills_hung_command() {
+        let t0 = std::time::Instant::now();
+        let out = super::run_stdout_timeout(
+            "sleep",
+            &["5"],
+            std::time::Duration::from_millis(120),
+        );
+        assert!(out.is_empty(), "超时命令应返回空字符串");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "应在超时后快速返回，实际 {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_run_stdout_timeout_does_not_hang_on_grandchild() {
+        let t0 = std::time::Instant::now();
+        let out = super::run_stdout_timeout(
+            "sh",
+            &["-c", "sleep 5 & sleep 5"],
+            std::time::Duration::from_millis(120),
+        );
+        assert!(out.is_empty(), "孙进程继承 stdout 时超时后也应立即返回空串");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "孙进程超时不应阻塞 reader.join()，实际 {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_proxy_rejects_injection_and_unicode_quotes() {
+        let (ok1, _) = super::test_proxy("http://127.0.0.1:7890'; calc.exe");
+        assert!(!ok1, "含空格和分号的恶意代理字符串必须被拒绝");
+        let (ok2, _) = super::test_proxy("http://127.0.0.1:7890\u{2019}\nwhoami");
+        assert!(!ok2, "含 Unicode 弯引号与换行的代理字符串必须被拒绝");
+        let (ok3, _) = super::test_proxy("ftp://127.0.0.1:7890");
+        assert!(!ok3, "非 http/https/socks5 协议必须被拒绝");
+    }
+
+    #[test]
+    fn test_config_default_and_gpu_tf_format() {
+        let cfg = crate::config::Config::default();
+        assert!(cfg.comfy_pure);
+        assert_eq!(cfg.lan_port_chat, "8090");
+        assert_eq!(cfg.lan_port_strata, "8190");
+        assert_eq!(cfg.lan_port_draw, "8091");
+        assert_eq!(cfg.log_retention_days, 3);
+
+        let v = crate::tf!("{} / {} GB 显存 / 驱动 {}", "RTX 4090", "24.0", "560.94");
+        assert!(v.contains("RTX 4090"));
+        assert!(v.contains("24.0 GB"));
+        assert!(v.contains("560.94"));
+        assert!(!v.contains("{:.1}"));
+    }
+
+    #[test]
+    fn test_inspect_strata_engine_dir_and_display_names() {
+        assert_eq!(super::strata_shape_display_name(""), "Qwen3.8 / Qwen3.6 主引擎");
+        assert_eq!(super::strata_shape_display_name("q4_lite"), "Qwen4-35B-A3B (q4_lite)");
+        assert_eq!(super::strata_shape_display_name("inkling2"), "Inkling-2-Mini (inkling2)");
+        assert_eq!(super::strata_shape_display_name("hy4"), "Hy4-Flash (hy4)");
+        assert_eq!(super::strata_shape_display_name("ling32"), "Ling-3.2-Air (ling32)");
+        assert_eq!(super::strata_shape_display_name("dsv41"), "DeepSeek-V4.1 (dsv41)");
+
+        let td = std::env::temp_dir().join(format!("ai_launcher_steng_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let pkg = td.join("0.1.77-windows-x86_64-cuda-cuda13");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let exe_suffix = if cfg!(target_os = "windows") { ".exe" } else { "" };
+        let vision_p = pkg.join(format!("strata-vision{}", exe_suffix));
+        let main_p = pkg.join(format!("strata{}", exe_suffix));
+        let q4_p = pkg.join(format!("strata-q4-lite{}", exe_suffix));
+        std::fs::write(&vision_p, b"fake").unwrap();
+        std::fs::write(&main_p, b"fake").unwrap();
+        std::fs::write(&q4_p, b"fake").unwrap();
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&vision_p, &main_p, &q4_p] {
+                let _ = std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        std::fs::write(
+            pkg.join("engine-component.json"),
+            r#"{"id":"strata-q4-lite","version":"0.1.77","backend":"cuda","variant":"cuda13","shape":"q4_lite","entrypoint":"strata"}"#,
+        )
+        .unwrap();
+
+        let eng = super::inspect_strata_engine_dir(&pkg, "").expect("应识别出 q4_lite 引擎");
+        assert_eq!(eng.shape, "q4_lite");
+        assert_eq!(eng.component_id, "strata-q4-lite");
+        assert_eq!(eng.version, "0.1.77");
+        assert_eq!(eng.backend, "cuda / cuda13");
+        assert!(!eng.is_primary());
+        assert_eq!(eng.programs.len(), 2, "必须排除 strata-vision，只保留推理引擎: {:?}", eng.programs);
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+}

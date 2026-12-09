@@ -31,6 +31,11 @@ fn de_lan_port_chat<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D:
     de_lan_port(d, "8090")
 }
 
+/// Strata 对话端口：非字符串或空串回落 "8190"（与 llama.cpp 8090 隔离，防止浏览器 Service Worker 缓存串页）。
+fn de_lan_port_strata<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    de_lan_port(d, "8190")
+}
+
 /// 绘图端口：非字符串或空串回落 "8091"（旧 load 98-101 行语义）。
 fn de_lan_port_draw<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     de_lan_port(d, "8091")
@@ -85,12 +90,18 @@ pub struct Config {
     /// 用户指定的 Strata 引擎安装根目录（空 = 自动探测）
     #[serde(deserialize_with = "de_string")]
     pub strata_path: String,
+    /// 全局固定的 Strata API Key（可选）。设置后所有 Strata 启动统一使用此 key。
+    #[serde(deserialize_with = "de_string")]
+    pub strata_api_key: String,
     /// 局域网共享：开着的话服务监听 0.0.0.0，局域网内其他设备也能连
     #[serde(deserialize_with = "de_bool_false")]
     pub lan_share: bool,
     /// 局域网共享时对话类服务用的端口（默认 8090，和本机 8092 岔开）
     #[serde(deserialize_with = "de_lan_port_chat")]
     pub lan_port_chat: String,
+    /// 局域网共享时 Strata 服务用的端口（默认 8190，与 llama.cpp 8090 隔离，避免浏览器 Service Worker 缓存串页）
+    #[serde(deserialize_with = "de_lan_port_strata")]
+    pub lan_port_strata: String,
     /// 局域网共享时绘图类服务用的端口（默认 8091，和本机 8292 岔开）
     #[serde(deserialize_with = "de_lan_port_draw")]
     pub lan_port_draw: String,
@@ -100,7 +111,7 @@ pub struct Config {
     /// 出图目录（空 = 自动用 ComfyUI 的 output 文件夹）
     #[serde(deserialize_with = "de_string")]
     pub output_path: String,
-    /// 界面语言："zh" / "en"（空 = 启动时按宿主机语言自动判定）
+    /// 界面语言：默认 `"zh"`（简体中文）；存在 `lang/<代码>.json` 外部语言文件时可切换对应语言
     #[serde(deserialize_with = "de_string")]
     pub lang: String,
     /// 主题："light" / "dark"（空 = 跟随系统）
@@ -151,8 +162,10 @@ impl Default for Config {
             sd_path: String::new(),
             comfy_path: String::new(),
             strata_path: String::new(),
+            strata_api_key: String::new(),
             lan_share: false,
             lan_port_chat: "8090".to_string(),
+            lan_port_strata: "8190".to_string(),
             lan_port_draw: "8091".to_string(),
             comfy_pure: true,
             output_path: String::new(),
@@ -385,14 +398,16 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
 mod tests {
     use super::*;
 
-    /// Config 全部 22 个 JSON key（旧 21 项 + hub_download_dir）。
-    const SAVE_KEYS: [&str; 22] = [
+    /// Config 全部 24 个 JSON key（旧 22 项 + strata_api_key + lan_port_strata）。
+    const SAVE_KEYS: [&str; 24] = [
         "llama_path",
         "sd_path",
         "comfy_path",
         "strata_path",
+        "strata_api_key",
         "lan_share",
         "lan_port_chat",
+        "lan_port_strata",
         "lan_port_draw",
         "comfy_pure",
         "output_path",
@@ -430,12 +445,17 @@ mod tests {
     #[test]
     fn test_empty_port_falls_back() {
         let cfg: Config =
-            serde_json::from_str(r#"{"lan_port_chat":"","lan_port_draw":""}"#).unwrap();
+            serde_json::from_str(r#"{"lan_port_chat":"","lan_port_strata":"","lan_port_draw":""}"#)
+                .unwrap();
         assert_eq!(cfg.lan_port_chat, "8090");
+        assert_eq!(cfg.lan_port_strata, "8190");
         assert_eq!(cfg.lan_port_draw, "8091");
-        let cfg: Config =
-            serde_json::from_str(r#"{"lan_port_chat":"8095","lan_port_draw":"8096"}"#).unwrap();
+        let cfg: Config = serde_json::from_str(
+            r#"{"lan_port_chat":"8095","lan_port_strata":"8195","lan_port_draw":"8096"}"#,
+        )
+        .unwrap();
         assert_eq!(cfg.lan_port_chat, "8095");
+        assert_eq!(cfg.lan_port_strata, "8195");
         assert_eq!(cfg.lan_port_draw, "8096");
     }
 
@@ -463,6 +483,8 @@ mod tests {
     fn test_roundtrip_preserves_values() {
         let cfg = Config {
             llama_path: "D:/llama".into(),
+            strata_api_key: "sk-strata-fixed".into(),
+            lan_port_strata: "8195".into(),
             log_retention_days: 7,
             comfy_pure: false,
             lan_share: true,
@@ -481,6 +503,7 @@ mod tests {
         let bak = td.join("backup.json");
         let cfg = Config {
             llama_path: "D:/llama".into(),
+            strata_api_key: "sk-strata-fixed".into(),
             lang: "en".into(),
             ..Default::default()
         };
@@ -494,6 +517,7 @@ mod tests {
         let loaded = import_backup(&bak).unwrap();
         assert_eq!(loaded.version, 1);
         assert_eq!(loaded.config.llama_path, "D:/llama");
+        assert_eq!(loaded.config.strata_api_key, "sk-strata-fixed");
         assert_eq!(loaded.config.lang, "en");
         assert_eq!(loaded.models.models.len(), 1);
         assert_eq!(loaded.models.models[0].name, "qwen-bak");

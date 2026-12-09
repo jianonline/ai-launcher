@@ -581,12 +581,10 @@ impl App {
             let mut imported_scripts: Vec<(std::path::PathBuf, String)> = Vec::new();
             let mut strata_err: Option<String> = None;
             for jp in strata_jsons {
-                match script::import_strata_json_config(&jp, &self.scripts, &self.config.strata_path) {
-                    Ok(dst) => {
-                        imported_strata.push(dst);
-                        self.refresh();
-                    }
-                    Err(e) => strata_err = Some(e),
+                if !self.import_or_jump_strata_json(&jp, Tab::Tune) {
+                    strata_err = Some(self.message.clone());
+                } else if let Some(SelectedItem::Script(p)) = &self.selected {
+                    imported_strata.push(p.clone());
                 }
             }
             for sp in script_files {

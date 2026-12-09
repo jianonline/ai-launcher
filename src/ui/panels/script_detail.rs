@@ -20,14 +20,50 @@ impl App {
                 .size(20.0)
                 .strong(),
         );
-        ui.label(
-            egui::RichText::new(crate::tf!(
-                "{} · 端口 {}",
-                s.kind.label(),
-                s.port,
-            ))
-            .weak(),
-        );
+        let subtitle = if s.kind == ScriptKind::Strata {
+            if let Some(ref si) = s.strata_series {
+                crate::tf!("Strata · {} ({}) · 端口 {}", si.series, si.component, s.port)
+            } else {
+                crate::tf!("{} · 端口 {}", s.kind.label(), s.port)
+            }
+        } else {
+            crate::tf!("{} · 端口 {}", s.kind.label(), s.port)
+        };
+        ui.label(egui::RichText::new(subtitle).weak());
+        let linked_model_info: Option<(String, bool, bool, String)> = self
+            .find_linked_model_for_script(ctx, &s)
+            .cloned()
+            .map(|lm| {
+                let (mr, ml, mp) = self.model_state(&lm);
+                (lm.name, mr, ml, mp)
+            });
+        if let Some((ref lm_name, lm_r, lm_l, ref lm_p)) = linked_model_info {
+            let mut jump_to_model = false;
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                theme::chip(
+                    ui,
+                    &crate::tf!("关联模型库：{}", lm_name),
+                    egui::Color32::from_rgb(120, 170, 255),
+                );
+                if ui.small_button(i18n::t("跳转模型库")).clicked() {
+                    jump_to_model = true;
+                }
+                if !s.running && !s.loading && (lm_r || lm_l) {
+                    ui.colored_label(
+                        theme::WARN,
+                        crate::tf!("同模型正通过模型库「{}」运行中（:{}）", lm_name, lm_p),
+                    );
+                }
+            });
+            if jump_to_model {
+                self.selected = Some(SelectedItem::Model(lm_name.clone()));
+                self.edit_key = None;
+                self.tab = Tab::Detail;
+                self.refresh_selected_log();
+                return;
+            }
+        }
         ui.add_space(8.0);
 
         // 状态卡片（窄窗自动换行防裁切）
@@ -52,9 +88,11 @@ impl App {
         });
 
         // 运行时指标（状态下方一排小方块，一直显示，无数据 -/-）
-        // llama 从日志字段解析；strata 走 `strata monitor --once --json`。
+        // llama 从日志字段 + /metrics 解析；strata 直接通过 HTTP GET /v1/telemetry 拉取（零子进程）。
         if s.kind == ScriptKind::Strata && (s.running || s.loading) {
-            self.spawn_strata_probe(ui.ctx(), &s);
+            if s.running {
+                self.spawn_strata_probe(ui.ctx(), &s);
+            }
             let cur_skey = script::script_key(&s);
             let snap = self
                 .strata_cache
@@ -94,14 +132,19 @@ impl App {
             ui.add_space(6.0);
             let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
             if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("复制 API Token"))).clicked() {
+                let global = script::global_strata_api_key();
                 let fixed = script::read_meta(&s.path, "@api_key").unwrap_or_default();
-                if !fixed.trim().is_empty() {
+                if !global.trim().is_empty() {
+                    let k = global.trim().to_string();
+                    ui.ctx().copy_text(k.clone());
+                    self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                } else if !fixed.trim().is_empty() {
                     let k = fixed.trim().to_string();
                     ui.ctx().copy_text(k.clone());
                     self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
                 } else {
                     let s_clone = s.clone();
-                    if self.spawn_bg_ui(ui.ctx(), move || match script::strata_api_key(&s_clone) {
+                    if self.spawn_bg_ui(ui.ctx(), move || match script::resolve_strata_api_key(&s_clone) {
                         Some(k) => BgUiResult::CopyText {
                             msg: crate::tf!("已复制 API Token：{}", k),
                             text: k,
@@ -158,7 +201,7 @@ impl App {
                         let busy = self.switch_busy.clone();
                         let slot = self.switch_result.clone();
                         let ctx2 = ctx.clone();
-                        self.set_msg(crate::tf!("正在停止 {} 号…", s.num), false);
+                        self.set_msg(crate::tf!("正在停止 {} 号…", no), false);
                         std::thread::spawn(move || {
                             let _guard = proc::BusyGuard::new(busy);
                             let msg = script::stop_script(&s2);
@@ -208,7 +251,7 @@ impl App {
                     let busy = self.switch_busy.clone();
                     let slot = self.switch_result.clone();
                     let ctx2 = ctx.clone();
-                    self.set_msg(crate::tf!("正在启动 {} 号…", s.num), false);
+                    self.set_msg(crate::tf!("正在启动 {} 号…", no), false);
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(busy);
                         let res = script::start_script(
@@ -468,11 +511,7 @@ impl App {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(egui::RichText::new(i18n::t("关联组件")).weak().size(11.5));
                                         for (lbl, cpath, ok) in &comps {
-                                            let disp_lbl = match lbl.as_str() {
-                                                "模型" => i18n::t("模型"),
-                                                "视觉" => i18n::t("视觉"),
-                                                other => other,
-                                            };
+                                            let disp_lbl = companion_display_label(lbl);
                                             let (chip_txt, chip_col) = if *ok {
                                                 (format!("{} ✓", disp_lbl), egui::Color32::from_rgb(70, 200, 120))
                                             } else {
@@ -576,7 +615,18 @@ impl App {
                                 Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                             }
                         }
-                        if matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata)
+                        if let Some((ref lm_name, _, _, _)) = linked_model_info {
+                            if ui
+                                .button(i18n::t("跳转模型库"))
+                                .on_hover_text(crate::tf!("查看已关联的模型库条目：{}", lm_name))
+                                .clicked()
+                            {
+                                self.selected = Some(SelectedItem::Model(lm_name.clone()));
+                                self.edit_key = None;
+                                self.tab = Tab::Detail;
+                                self.refresh_selected_log();
+                            }
+                        } else if matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata)
                             && ui
                                 .button(i18n::t("转入模型库"))
                                 .on_hover_text(i18n::t(
@@ -589,7 +639,7 @@ impl App {
                     });
                     if s.running && matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata) {
                         let strata_opt = if s.kind == ScriptKind::Strata {
-                            Some(UsageStrata::Script(s.clone()))
+                            Some(UsageStrata::Script(Box::new(s.clone())))
                         } else {
                             None
                         };
@@ -627,7 +677,7 @@ impl App {
             }
             Tab::Usage => {
                 let strata_opt = if s.kind == ScriptKind::Strata {
-                    Some(UsageStrata::Script(s.clone()))
+                    Some(UsageStrata::Script(Box::new(s.clone())))
                 } else {
                     None
                 };
