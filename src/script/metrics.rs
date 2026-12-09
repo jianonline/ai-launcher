@@ -844,6 +844,7 @@ pub struct QuickChatReply {
     pub elapsed_ms: u64,
     pub completion_tokens: u64,
     pub tps: Option<f64>,
+    pub prompt_tps: Option<f64>,
 }
 
 /// 解析 OpenAI `/v1/chat/completions` JSON 响应体（纯函数，便于单测）。
@@ -897,6 +898,11 @@ pub fn parse_quick_chat_json(body: &str, elapsed_ms: u64) -> Result<QuickChatRep
                 None
             }
         });
+    let prompt_tps = v
+        .get("timings")
+        .and_then(|t| t.get("prompt_per_second"))
+        .and_then(|n| n.as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0);
     if content.is_empty() && reasoning.is_empty() {
         return Err(crate::i18n::t("模型返回了空内容").to_string());
     }
@@ -906,6 +912,7 @@ pub fn parse_quick_chat_json(body: &str, elapsed_ms: u64) -> Result<QuickChatRep
         elapsed_ms,
         completion_tokens,
         tps,
+        prompt_tps,
     })
 }
 

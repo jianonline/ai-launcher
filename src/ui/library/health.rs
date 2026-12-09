@@ -1,0 +1,394 @@
+//! 模型库一键体检与自动修复：检测空 -ngl、显存超限、.strata 引擎错配、失效伴随文件、模型缺失与端口冲突。
+
+use super::*;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelHealthKind {
+    MissingModelFile,
+    StrataEngineMismatch,
+    EmptyNgl,
+    MissingCompanion,
+    PortConflict,
+    VramOverflow,
+}
+
+impl ModelHealthKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MissingModelFile => i18n::t("模型缺失"),
+            Self::StrataEngineMismatch => i18n::t("引擎异常"),
+            Self::EmptyNgl => i18n::t("GPU 层数未设"),
+            Self::MissingCompanion => i18n::t("伴随失效"),
+            Self::PortConflict => i18n::t("端口冲突"),
+            Self::VramOverflow => i18n::t("显存超限"),
+        }
+    }
+
+    pub fn color(self) -> egui::Color32 {
+        match self {
+            Self::MissingModelFile | Self::StrataEngineMismatch => theme::ERR,
+            Self::VramOverflow | Self::EmptyNgl | Self::MissingCompanion | Self::PortConflict => {
+                theme::WARN
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelHealthIssue {
+    pub model_name: String,
+    pub kind: ModelHealthKind,
+    pub summary: String,
+    pub auto_fixable: bool,
+}
+
+fn effective_model_port_num(m: &LlamaModel) -> Option<u16> {
+    let raw = if m.port.trim().is_empty() {
+        script::model_default_port(m).to_string()
+    } else {
+        m.port.trim().to_string()
+    };
+    raw.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
+    let fsz = {
+        let live = total_model_file_size(Path::new(&m.path));
+        if live > 0 {
+            live
+        } else {
+            m.file_size
+        }
+    };
+    if fsz == 0 {
+        return None;
+    }
+    let is_strata = script::resolve_engine(m) == "strata";
+    let vis_gpu = !m.params.vision.trim().eq_ignore_ascii_case("off")
+        && !m.params.vision.trim().eq_ignore_ascii_case("cpu");
+    let mm_sz = if vis_gpu {
+        file_size_on_disk(&m.mmproj)
+    } else {
+        0
+    };
+    let mtp_sz = if !is_strata && m.params.spec_type.trim().eq_ignore_ascii_case("draft-mtp") {
+        520 * 1024 * 1024
+    } else {
+        0
+    };
+    let (gpu_w, _ram) = estimate_gpu_weight_bytes(m, &m.params, fsz, file_size_on_disk);
+    let meta = if script::is_strata_file(&m.path) {
+        None
+    } else {
+        script::read_gguf_meta(&m.path)
+    };
+    if let Some(meta) = meta {
+        let gpu_w = if is_strata {
+            gpu_w
+        } else {
+            apply_moe_cpu_offload_weight(gpu_w, &m.params.n_cpu_moe, meta.block_count)
+        };
+        let kv_per_tok = meta.kv_bytes_per_token();
+        if kv_per_tok > 0 {
+            let default_ctx = if is_strata {
+                if meta.context_length > 0 {
+                    meta.context_length.min(32768)
+                } else {
+                    65536
+                }
+            } else if meta.context_length > 0 {
+                meta.context_length.min(32768)
+            } else {
+                8192
+            };
+            let ctx_tokens = script::ctx_label_tokens(&m.params.ctx)
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default_ctx);
+            let parallel = m.params.parallel.trim().parse::<u64>().unwrap_or(1).max(1);
+            let kv_unified = !is_strata && m.params.kv_unified.trim().eq_ignore_ascii_case("on");
+            let kv_tag = if is_strata && m.params.kv.trim().is_empty() {
+                "int8"
+            } else {
+                m.params.kv.trim()
+            };
+            let kv_tokens = effective_kv_vram_tokens(is_strata, ctx_tokens, &m.params.kv_resident);
+            let (_, _, tot_b) = script::estimate_vram_usage(
+                gpu_w.saturating_add(mm_sz).saturating_add(mtp_sz),
+                kv_per_tok,
+                kv_tokens,
+                kv_tag,
+                parallel,
+                kv_unified,
+            );
+            return Some(tot_b as f64 / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+    let approx = gpu_w.saturating_add(mm_sz) as f64 * 1.15
+        / (1024.0 * 1024.0 * 1024.0);
+    Some(approx)
+}
+
+fn file_size_on_disk(raw: &str) -> u64 {
+    let t = raw.trim();
+    if t.is_empty() {
+        return 0;
+    }
+    std::fs::metadata(t).map(|m| m.len()).unwrap_or(0)
+}
+
+/// 扫描模型库所有条目的常见配置/文件/显存/端口异常，返回问题清单。
+pub fn audit_models(
+    models: &[LlamaModel],
+    scripts: &[ModelScript],
+    total_vram_gb: Option<f64>,
+    reserved_ports: &[String],
+) -> Vec<ModelHealthIssue> {
+    let mut issues = Vec::new();
+    let mut port_owners: HashMap<u16, Vec<String>> = HashMap::new();
+    let mut reserved_set: HashSet<u16> = HashSet::new();
+    for s in scripts {
+        if let Ok(p) = s.port.trim().parse::<u16>() {
+            if p > 0 {
+                reserved_set.insert(p);
+            }
+        }
+    }
+    for rp in reserved_ports {
+        if let Ok(p) = rp.trim().parse::<u16>() {
+            if p > 0 {
+                reserved_set.insert(p);
+            }
+        }
+    }
+
+    for m in models {
+        let mpath = Path::new(m.path.trim());
+        let model_exists = !m.path.trim().is_empty() && mpath.is_file();
+        if !model_exists {
+            issues.push(ModelHealthIssue {
+                model_name: m.name.clone(),
+                kind: ModelHealthKind::MissingModelFile,
+                summary: i18n::t("主模型文件不存在或路径失效，需在详情页重新定位").to_string(),
+                auto_fixable: false,
+            });
+        }
+        if script::is_strata_file(&m.path) && m.engine.trim().eq_ignore_ascii_case("llama") {
+            issues.push(ModelHealthIssue {
+                model_name: m.name.clone(),
+                kind: ModelHealthKind::StrataEngineMismatch,
+                summary: i18n::t(".strata 专有模型被误设为 llama 引擎，需改回 Strata").to_string(),
+                auto_fixable: true,
+            });
+        }
+        let eng = script::resolve_engine(m);
+        if eng == "llama"
+            && total_vram_gb.is_some()
+            && (m.params.ngl.trim().is_empty() || m.params.ngl.trim() == "0")
+        {
+            issues.push(ModelHealthIssue {
+                model_name: m.name.clone(),
+                kind: ModelHealthKind::EmptyNgl,
+                summary: i18n::t("llama.cpp 未设 -ngl，启动时可能退回纯 CPU 导致极慢").to_string(),
+                auto_fixable: true,
+            });
+        }
+
+        let mut broken_comps: Vec<&str> = Vec::new();
+        if !m.mmproj.trim().is_empty()
+            && !m.params.vision.trim().eq_ignore_ascii_case("off")
+            && !Path::new(m.mmproj.trim()).is_file()
+        {
+            broken_comps.push("mmproj");
+        }
+        if eng != "strata" && !m.params.shard.trim().is_empty() && !Path::new(m.params.shard.trim()).is_file() {
+            broken_comps.push("--shard");
+        }
+        if eng == "strata" && !m.params.ple_gguf.trim().is_empty() && !Path::new(m.params.ple_gguf.trim()).is_file() {
+            broken_comps.push("PLE");
+        }
+        if eng == "strata" && !m.params.ngram.trim().is_empty() && !Path::new(m.params.ngram.trim()).is_file() {
+            broken_comps.push("N-gram");
+        }
+        if !broken_comps.is_empty() {
+            issues.push(ModelHealthIssue {
+                model_name: m.name.clone(),
+                kind: ModelHealthKind::MissingCompanion,
+                summary: crate::tf!("伴随文件缺失或路径失效（{}）", broken_comps.join(" / ")),
+                auto_fixable: true,
+            });
+        }
+
+        if model_exists {
+            if let (Some(tot_gb), Some(est_gb)) = (total_vram_gb, estimate_vram_for_audit(m)) {
+                if tot_gb > 0.0 && est_gb > tot_gb * 0.95 {
+                    let already_mitigated = eng == "llama"
+                        && m.params.fit.trim().eq_ignore_ascii_case("on");
+                    if !already_mitigated {
+                        issues.push(ModelHealthIssue {
+                            model_name: m.name.clone(),
+                            kind: ModelHealthKind::VramOverflow,
+                            summary: crate::tf!(
+                                "预计显存 {} GB 超出本机 {} GB，建议省显存/降上下文/开自适应",
+                                format!("{:.1}", est_gb),
+                                format!("{:.1}", tot_gb)
+                            ),
+                            auto_fixable: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(p) = effective_model_port_num(m) {
+            port_owners.entry(p).or_default().push(m.name.clone());
+        }
+    }
+
+    for (port, owners) in port_owners {
+        let conflict_script = reserved_set.contains(&port);
+        if owners.len() > 1 || conflict_script {
+            let start_idx = if conflict_script { 0 } else { 1 };
+            for name in owners.into_iter().skip(start_idx) {
+                let reason = if conflict_script {
+                    crate::tf!("端口 :{} 与已导入脚本或局域网端口冲突", port)
+                } else {
+                    crate::tf!("端口 :{} 与模型库内其它模型重复", port)
+                };
+                issues.push(ModelHealthIssue {
+                    model_name: name,
+                    kind: ModelHealthKind::PortConflict,
+                    summary: reason,
+                    auto_fixable: true,
+                });
+            }
+        }
+    }
+
+    issues
+}
+
+/// 收集当前全部已被占用的端口集合（用于给冲突条目分配不撞车的新端口）。
+pub fn collect_used_ports(
+    models: &[LlamaModel],
+    scripts: &[ModelScript],
+    reserved_ports: &[String],
+) -> HashSet<String> {
+    let mut used = HashSet::new();
+    for s in scripts {
+        if !s.port.trim().is_empty() {
+            used.insert(s.port.trim().to_string());
+        }
+    }
+    for rp in reserved_ports {
+        if !rp.trim().is_empty() {
+            used.insert(rp.trim().to_string());
+        }
+    }
+    for m in models {
+        if let Some(p) = effective_model_port_num(m) {
+            used.insert(p.to_string());
+        }
+    }
+    used
+}
+
+/// 对单条可自动修复的问题执行原地修复；返回是否实际改动了模型数据。
+pub fn auto_fix_model_issue(
+    models: &mut [LlamaModel],
+    active_names: &HashSet<String>,
+    used_ports: &mut HashSet<String>,
+    issue: &ModelHealthIssue,
+) -> bool {
+    let Some(m) = models.iter_mut().find(|x| x.name == issue.model_name) else {
+        return false;
+    };
+    let mut changed = false;
+    match issue.kind {
+        ModelHealthKind::MissingModelFile => return false,
+        ModelHealthKind::StrataEngineMismatch => {
+            if script::is_strata_file(&m.path) && m.engine.trim().eq_ignore_ascii_case("llama") {
+                m.engine = "strata".to_string();
+                changed = true;
+            }
+        }
+        ModelHealthKind::EmptyNgl => {
+            if script::resolve_engine(m) == "llama"
+                && (m.params.ngl.trim().is_empty() || m.params.ngl.trim() == "0")
+            {
+                m.params.ngl = "99".to_string();
+                changed = true;
+            }
+        }
+        ModelHealthKind::MissingCompanion => {
+            let (l, c, cl) = rescan_model_companions(m);
+            if l > 0 || c > 0 || cl > 0 {
+                changed = true;
+            }
+        }
+        ModelHealthKind::PortConflict => {
+            if !active_names.contains(&m.name) {
+                let is_s = script::resolve_engine(m) == "strata";
+                let mut p = if is_s { 8192u16 } else { 8092u16 };
+                while p < u16::MAX && used_ports.contains(&p.to_string()) {
+                    p += 1;
+                }
+                let ps = p.to_string();
+                used_ports.insert(ps.clone());
+                if m.port != ps {
+                    m.port = ps;
+                    changed = true;
+                }
+            }
+        }
+        ModelHealthKind::VramOverflow => {
+            let is_s = script::resolve_engine(m) == "strata";
+            if !m.mmproj.trim().is_empty()
+                && !m.params.vision.trim().eq_ignore_ascii_case("cpu")
+                && !m.params.vision.trim().eq_ignore_ascii_case("off")
+            {
+                m.params.vision = "cpu".to_string();
+                changed = true;
+            }
+            if is_s {
+                if !m.params.kv.trim().eq_ignore_ascii_case("q4_0") {
+                    m.params.kv = "q4_0".to_string();
+                    changed = true;
+                }
+                if m.params.kv_offload.trim().is_empty()
+                    || m.params.kv_offload.trim().eq_ignore_ascii_case("off")
+                {
+                    m.params.kv_offload = "auto".to_string();
+                    changed = true;
+                }
+            } else {
+                if !m.params.fit.trim().eq_ignore_ascii_case("on") {
+                    m.params.fit = "on".to_string();
+                    changed = true;
+                }
+                if !m.params.kv.trim().eq_ignore_ascii_case("q4_0") {
+                    m.params.kv = "q4_0".to_string();
+                    changed = true;
+                }
+            }
+            if let Some(toks) = script::ctx_label_tokens(&m.params.ctx)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if toks > 65536 {
+                    m.params.ctx = if is_s {
+                        "64k".to_string()
+                    } else {
+                        "65536".to_string()
+                    };
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed && (m.llama_profile.is_some() || m.strata_profile.is_some()) {
+        m.sync_active_profile();
+    }
+    changed
+}

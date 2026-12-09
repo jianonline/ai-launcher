@@ -9,10 +9,10 @@ mod stop;
 
 pub use direct::{
     find_installed_strata_config_for_model, format_model_launch_command,
-    read_strata_config_api_key, start_llama_direct, start_strata_direct,
-    strata_config_matches_model_path, strata_model_preset,
+    invalidate_strata_config_match_cache, norm_path_cmp, read_strata_config_api_key,
+    start_llama_direct, start_strata_direct, strata_config_matches_model_path,
+    strata_model_preset,
 };
-pub(super) use direct::norm_path_cmp;
 pub use export::export_model_to_script;
 pub use script_run::{cleanup_stale_lan_copies, format_script_launch_command, start_script};
 pub use stop::{

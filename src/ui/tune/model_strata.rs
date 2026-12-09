@@ -11,7 +11,7 @@ impl App {
             .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(i18n::t(
-                        "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持新版 Strata 全部启动参数与加速开关。",
+                        "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持新版 Strata 全部启动参数与加速开关，修改即时自动保存。",
                     ))
                     .weak()
                     .size(12.0),
@@ -198,18 +198,36 @@ impl App {
                         } else {
                             self.m_edit.kv.trim()
                         };
-                        let comp_sz = file_size_cached(&self.edit_mmproj)
-                            .saturating_add(file_size_cached(&self.m_edit.ple_gguf))
-                            .saturating_add(file_size_cached(&self.m_edit.ngram));
+                        let vis_gpu = !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
+                            && !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu");
+                        let mmproj_sz = if vis_gpu {
+                            file_size_cached(&self.edit_mmproj)
+                        } else {
+                            0
+                        };
+                        let (gpu_w, ram_tbl) =
+                            estimate_gpu_weight_bytes(m, &self.m_edit, eff_sz, file_size_cached);
+                        let kv_tokens =
+                            effective_kv_vram_tokens(true, ctx_tokens, &self.m_edit.kv_resident);
                         let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
-                            eff_sz.saturating_add(comp_sz),
+                            gpu_w.saturating_add(mmproj_sz),
                             kv_per_tok,
-                            ctx_tokens,
+                            kv_tokens,
                             kv_eff,
                             parallel,
                             false,
                         );
                         render_vram_estimate_row(ui, &self.status.vram, w_b, kv_b, tot_b, ctx_tokens, kv_eff);
+                        if ram_tbl > 0 {
+                            ui.label(
+                                egui::RichText::new(crate::tf!(
+                                    "含内存态 PLE/N-gram 表 {}（不占显存）",
+                                    fmt_bytes(ram_tbl)
+                                ))
+                                .weak()
+                                .size(11.0),
+                            );
+                        }
                     }
                 }
 
@@ -697,29 +715,33 @@ impl App {
                     );
                     ui.add_space(8.0);
                 }
-                let save_clicked = ui.button(i18n::t("保存参数")).clicked();
-                if save_clicked || dirty {
-                    let trimmed_key = self.m_edit.api_key.trim().to_string();
-                    if !script::valid_api_key(&trimmed_key) {
-                        self.m_edit.api_key = m.params.api_key.clone();
-                        self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                ui.label(
+                    egui::RichText::new(i18n::t("修改即时自动保存，下次启动生效"))
+                        .weak()
+                        .size(11.5),
+                );
+                let mut candidate = self.m_edit.clone();
+                candidate.ctx = candidate.ctx.trim().to_string();
+                candidate.parallel = candidate.parallel.trim().to_string();
+                candidate.gpu = candidate.gpu.trim().to_string();
+                candidate.idle_unload = candidate.idle_unload.trim().to_string();
+                candidate.kv_resident = candidate.kv_resident.trim().to_string();
+                candidate.ple_gguf = candidate.ple_gguf.trim().to_string();
+                candidate.ngram = candidate.ngram.trim().to_string();
+                candidate.api_key = candidate.api_key.trim().to_string();
+                if candidate != m.params {
+                    if !script::valid_api_key(&candidate.api_key) {
+                        if dirty {
+                            self.m_edit.api_key = m.params.api_key.clone();
+                            self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                        }
                     } else {
-                        self.m_edit.ctx = self.m_edit.ctx.trim().to_string();
-                        self.m_edit.parallel = self.m_edit.parallel.trim().to_string();
-                        self.m_edit.gpu = self.m_edit.gpu.trim().to_string();
-                        self.m_edit.idle_unload = self.m_edit.idle_unload.trim().to_string();
-                        self.m_edit.kv_resident = self.m_edit.kv_resident.trim().to_string();
-                        self.m_edit.ple_gguf = self.m_edit.ple_gguf.trim().to_string();
-                        self.m_edit.ngram = self.m_edit.ngram.trim().to_string();
-                        self.m_edit.api_key = trimmed_key;
                         if let Some(entry) =
                             self.model_store.models.iter_mut().find(|x| x.name == m.name)
                         {
-                            entry.params = self.m_edit.clone();
+                            entry.params = candidate;
                         }
-                        if self.save_models() && save_clicked {
-                            self.set_msg(crate::tf!("已保存 {} 的 Strata 参数", m.name), false);
-                        }
+                        self.save_models();
                     }
                 }
             });

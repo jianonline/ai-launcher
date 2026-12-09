@@ -1,7 +1,10 @@
 //! 模型库条目一键导出为独立 `.bat` / `.sh` 启动脚本。
 
 use super::*;
-use super::direct::{build_llama_direct_args, build_strata_direct_args};
+use super::direct::{
+    build_llama_direct_args, build_strata_config_server_args, build_strata_direct_args,
+    find_installed_strata_config_for_model, resolve_installed_strata_entry,
+};
 
 /// 将模型库条目一键导出为 `scripts/<llama|strata>/NN-xxx.<bat|sh>` 独立脚本，保留完整元数据与启动参数。
 pub fn export_model_to_script(
@@ -19,6 +22,37 @@ pub(crate) fn export_model_to_script_in(
     llama_bin_dir: &str,
     strata_bin: &str,
     model: &crate::model_store::LlamaModel,
+) -> Result<PathBuf, String> {
+    let is_strata = resolve_engine(model) == "strata";
+    let matched_owned = if is_strata {
+        find_installed_strata_config_for_model(&model.path, strata_bin).and_then(|cfg| {
+            let (work_dir, python, server_py, _) = resolve_installed_strata_entry(&cfg)?;
+            Some((cfg, work_dir, python, server_py))
+        })
+    } else {
+        None
+    };
+    let matched_ref = matched_owned
+        .as_ref()
+        .map(|(c, w, p, s)| (c.as_path(), w.as_str(), p.as_str(), s.as_str()));
+    export_model_to_script_with_strata_entry(
+        root,
+        is_win,
+        llama_bin_dir,
+        strata_bin,
+        model,
+        matched_ref,
+    )
+}
+
+/// 可测试版本：显式传入已匹配 `strata-*.json` 入口 `(cfg_path, work_dir, python, server_py)` 导出脚本。
+pub(crate) fn export_model_to_script_with_strata_entry(
+    root: &Path,
+    is_win: bool,
+    llama_bin_dir: &str,
+    strata_bin: &str,
+    model: &crate::model_store::LlamaModel,
+    matched_strata: Option<(&Path, &str, &str, &str)>,
 ) -> Result<PathBuf, String> {
     let is_strata = resolve_engine(model) == "strata";
     let kind = if is_strata {
@@ -103,55 +137,100 @@ pub(crate) fn export_model_to_script_in(
     }
 
     if is_strata {
-        let mut args = build_strata_direct_args(model, "__AI_PORT__", false);
-        let mut replace_next_access = false;
-        for a in &mut args {
-            if replace_next_access {
-                *a = if is_win {
-                    "%STRATA_ACCESS%".into()
-                } else {
-                    "${STRATA_ACCESS}".into()
-                };
-                replace_next_access = false;
-            } else if a == "--access" {
-                replace_next_access = true;
-            } else if a == "__AI_PORT__" {
-                *a = if is_win { "%PORT%".into() } else { "${PORT}".into() };
-            }
-        }
-        let joined_args: String = args
-            .iter()
-            .map(|a| {
-                if !is_win && (a == "${PORT}" || a == "${STRATA_ACCESS}") {
-                    format!("\"{}\"", a)
-                } else {
-                    shell_quote_arg(a)
+        if let Some((cfg_path, work_dir, python, server_py)) = matched_strata {
+            let cfg_raw = cfg_path.display().to_string();
+            let cfg_clean = cfg_raw.strip_prefix(r"\\?\").unwrap_or(&cfg_raw).to_string();
+            let comment_prefix = if is_win { "rem" } else { "#" };
+            lines.push(format!("{} @config {}", comment_prefix, cfg_clean));
+            let global_key = crate::script::global_strata_api_key();
+            let mut args = build_strata_config_server_args(
+                server_py,
+                cfg_path,
+                "__AI_PORT__",
+                "__AI_HOST__",
+                model,
+                &global_key,
+            );
+            for a in &mut args {
+                if a == "__AI_PORT__" {
+                    *a = if is_win { "%PORT%".into() } else { "${PORT}".into() };
+                } else if a == "__AI_HOST__" {
+                    *a = if is_win { "%LAN_HOST%".into() } else { "${LAN_HOST}".into() };
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let fallback_bin = if strata_bin.trim().is_empty() {
-            "strata"
-        } else {
-            strata_bin.trim()
-        };
-        if is_win {
-            lines.push("set \"STRATA_ACCESS=local\"".to_string());
-            lines.push("if \"%LAN_HOST%\"==\"0.0.0.0\" set \"STRATA_ACCESS=lan\"".to_string());
-            lines.push("if \"%STRATA%\"==\"\" if exist \"%~dp0..\\strata-path.bat\" call \"%~dp0..\\strata-path.bat\"".to_string());
-            lines.push(format!("if \"%STRATA%\"==\"\" set \"STRATA={}\"", fallback_bin));
-            let is_cmd = fallback_bin.to_ascii_lowercase().ends_with(".cmd")
-                || fallback_bin.to_ascii_lowercase().ends_with(".bat");
-            if is_cmd {
-                lines.push(format!("call \"%STRATA%\" {}", joined_args));
+            }
+            let joined_args: String = args
+                .iter()
+                .map(|a| {
+                    if !is_win && (a == "${PORT}" || a == "${LAN_HOST}") {
+                        format!("\"{}\"", a)
+                    } else {
+                        shell_quote_arg(a)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if is_win {
+                if !work_dir.trim().is_empty() {
+                    lines.push(format!("cd /d \"{}\"", work_dir.trim()));
+                }
+                lines.push(format!("{} {}", shell_quote_arg(python), joined_args));
             } else {
-                lines.push(format!("\"%STRATA%\" {}", joined_args));
+                if !work_dir.trim().is_empty() {
+                    lines.push(format!("cd {}", shell_quote_arg(work_dir.trim())));
+                }
+                lines.push(format!("exec {} {}", shell_quote_arg(python), joined_args));
             }
         } else {
-            lines.push("STRATA_ACCESS=local".to_string());
-            lines.push("if [ \"$LAN_HOST\" = \"0.0.0.0\" ]; then STRATA_ACCESS=lan; fi".to_string());
-            lines.push(format!("STRATA_BIN=\"${{STRATA_BIN:-{}}}\"", fallback_bin));
-            lines.push(format!("exec \"$STRATA_BIN\" {}", joined_args));
+            let mut args = build_strata_direct_args(model, "__AI_PORT__", false);
+            let mut replace_next_access = false;
+            for a in &mut args {
+                if replace_next_access {
+                    *a = if is_win {
+                        "%STRATA_ACCESS%".into()
+                    } else {
+                        "${STRATA_ACCESS}".into()
+                    };
+                    replace_next_access = false;
+                } else if a == "--access" {
+                    replace_next_access = true;
+                } else if a == "__AI_PORT__" {
+                    *a = if is_win { "%PORT%".into() } else { "${PORT}".into() };
+                }
+            }
+            let joined_args: String = args
+                .iter()
+                .map(|a| {
+                    if !is_win && (a == "${PORT}" || a == "${STRATA_ACCESS}") {
+                        format!("\"{}\"", a)
+                    } else {
+                        shell_quote_arg(a)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let fallback_bin = if strata_bin.trim().is_empty() {
+                "strata"
+            } else {
+                strata_bin.trim()
+            };
+            if is_win {
+                lines.push("set \"STRATA_ACCESS=local\"".to_string());
+                lines.push("if \"%LAN_HOST%\"==\"0.0.0.0\" set \"STRATA_ACCESS=lan\"".to_string());
+                lines.push("if \"%STRATA%\"==\"\" if exist \"%~dp0..\\strata-path.bat\" call \"%~dp0..\\strata-path.bat\"".to_string());
+                lines.push(format!("if \"%STRATA%\"==\"\" set \"STRATA={}\"", fallback_bin));
+                let is_cmd = fallback_bin.to_ascii_lowercase().ends_with(".cmd")
+                    || fallback_bin.to_ascii_lowercase().ends_with(".bat");
+                if is_cmd {
+                    lines.push(format!("call \"%STRATA%\" {}", joined_args));
+                } else {
+                    lines.push(format!("\"%STRATA%\" {}", joined_args));
+                }
+            } else {
+                lines.push("STRATA_ACCESS=local".to_string());
+                lines.push("if [ \"$LAN_HOST\" = \"0.0.0.0\" ]; then STRATA_ACCESS=lan; fi".to_string());
+                lines.push(format!("STRATA_BIN=\"${{STRATA_BIN:-{}}}\"", fallback_bin));
+                lines.push(format!("exec \"$STRATA_BIN\" {}", joined_args));
+            }
         }
     } else {
         let mut args = build_llama_direct_args(model, "__AI_PORT__");
@@ -267,6 +346,64 @@ mod launch_export_tests {
         assert!(bat_text.contains("rem @kind strata"));
         assert!(bat_text.contains("rem @name Inkling-2"));
         assert!(bat_text.contains("rem @port 8195"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_export_strata_with_matched_config_uses_server_py() {
+        let base = std::env::temp_dir().join(format!(
+            "ai_launcher_export_cfg_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let cfg = base.join("strata-qwen4.json");
+        std::fs::write(&cfg, r#"{"args":[]}"#).unwrap();
+
+        let strata_m = LlamaModel {
+            name: "Qwen4-35B-GSQ".into(),
+            path: "E:/models/Qwen4-35B.gguf".into(),
+            port: "8195".into(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+
+        let bat_path = super::export_model_to_script_with_strata_entry(
+            &base,
+            true,
+            "",
+            "",
+            &strata_m,
+            Some((
+                &cfg,
+                "C:/Strata/runtime",
+                "C:/Strata/python/python.exe",
+                "C:/Strata/serve/server.py",
+            )),
+        )
+        .unwrap();
+        let bat = std::fs::read_to_string(&bat_path).unwrap();
+        assert!(bat.contains("rem @config"));
+        assert!(bat.contains("cd /d \"C:/Strata/runtime\""));
+        assert!(bat.contains("--engine strata"));
+        assert!(bat.contains("--config"));
+        assert!(bat.contains("--port %PORT%"));
+
+        let sh_path = super::export_model_to_script_with_strata_entry(
+            &base,
+            false,
+            "",
+            "",
+            &strata_m,
+            Some((&cfg, "/opt/strata", "/opt/strata/python", "/opt/strata/server.py")),
+        )
+        .unwrap();
+        let sh = std::fs::read_to_string(&sh_path).unwrap();
+        assert!(sh.contains("# @config"));
+        assert!(sh.contains("exec /opt/strata/python"));
+        assert!(sh.contains("--port \"${PORT}\""));
 
         let _ = std::fs::remove_dir_all(&base);
     }

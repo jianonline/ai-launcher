@@ -6,6 +6,7 @@ mod classify;
 mod cache;
 mod cards;
 mod dirs_bar;
+mod health;
 mod hub;
 mod scanner;
 mod tools;
@@ -14,6 +15,7 @@ mod tests;
 
 pub(crate) use classify::*;
 pub(crate) use cache::*;
+pub(crate) use health::*;
 pub(crate) use scanner::*;
 
 impl App {
@@ -67,6 +69,7 @@ impl App {
         let mut do_refresh_meta = false;
         let mut do_detect_dups = false;
         let mut do_clean_parts = false;
+        let mut do_health_audit = false;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -175,6 +178,15 @@ impl App {
                 .clicked()
             {
                 do_clean_parts = true;
+            }
+            if !self.model_store.models.is_empty()
+                && theme::pill(ui, i18n::t("一键体检"), self.show_health_panel)
+                    .on_hover_text(i18n::t(
+                        "全面扫描空 -ngl、显存超限、.strata 引擎错配、伴随失效与端口冲突，并支持一键自动修复",
+                    ))
+                    .clicked()
+            {
+                do_health_audit = true;
             }
             if scanning {
                 ui.spinner();
@@ -361,6 +373,25 @@ impl App {
                 BgUiResult::ScannedLeftoverFiles(found)
             }) {
                 self.set_msg(i18n::t("正在后台扫描残留临时文件…"), false);
+            }
+        }
+        if do_health_audit {
+            let total_gb = parse_total_vram_gb(&self.status.vram);
+            let reserved = vec![
+                self.config.lan_port_chat.clone(),
+                self.config.lan_port_strata.clone(),
+                self.config.lan_port_draw.clone(),
+            ];
+            self.health_issues =
+                audit_models(&self.model_store.models, &self.scripts, total_gb, &reserved);
+            self.show_health_panel = true;
+            if self.health_issues.is_empty() {
+                self.set_msg(i18n::t("体检通过：模型库全部状态健康 ✓"), false);
+            } else {
+                self.set_msg(
+                    crate::tf!("体检完成：发现 {} 项可优化或异常配置", self.health_issues.len()),
+                    false,
+                );
             }
         }
         ui.add_space(6.0);

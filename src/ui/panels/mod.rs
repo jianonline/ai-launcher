@@ -18,7 +18,8 @@ pub(super) struct CentralActionState {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let _probe = FrameProbe(std::time::Instant::now(), "update");
+        let frame_t0 = std::time::Instant::now();
+        let _probe = FrameProbe(frame_t0, "update");
         if self.applied_top != self.config.always_on_top {
             self.applied_top = self.config.always_on_top;
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -29,7 +30,6 @@ impl eframe::App for App {
                 },
             ));
         }
-        self.frame_ms = ctx.input(|i| i.stable_dt) * 1000.0;
         // 顶部消息几秒后自动消失（「llama.cpp 已更新到 …」这类提示不该常驻）
         if self.message != self.message_seen {
             self.message_seen = self.message.clone();
@@ -142,6 +142,8 @@ impl eframe::App for App {
         self.draw_sidebar(ctx, th);
         self.draw_central_panel(ctx, th);
         self.handle_drag_and_drop(ctx);
+        // 统计本帧 UI 实际构建耗时，而非空闲休眠间隔 stable_dt
+        self.frame_ms = frame_t0.elapsed().as_secs_f32() * 1000.0;
     }
 }
 

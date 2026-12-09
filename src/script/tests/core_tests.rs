@@ -1583,13 +1583,14 @@ fn test_absolutize_imported_script_paths_and_convert_strata() {
 
 #[test]
 fn test_parse_quick_chat_json_ok_and_error() {
-    let ok_body = r#"{"choices":[{"message":{"content":"你好！","reasoning_content":"先打招呼"}}],"usage":{"completion_tokens":12},"timings":{"predicted_per_second":84.5}}"#;
+    let ok_body = r#"{"choices":[{"message":{"content":"你好！","reasoning_content":"先打招呼"}}],"usage":{"completion_tokens":12},"timings":{"prompt_per_second":512.0,"predicted_per_second":84.5}}"#;
     let rep = parse_quick_chat_json(ok_body, 320).unwrap();
     assert_eq!(rep.content, "你好！");
     assert_eq!(rep.reasoning, "先打招呼");
     assert_eq!(rep.elapsed_ms, 320);
     assert_eq!(rep.completion_tokens, 12);
     assert_eq!(rep.tps, Some(84.5));
+    assert_eq!(rep.prompt_tps, Some(512.0));
 
     let err_body = r#"{"error":{"message":"model is still loading"}}"#;
     let err = parse_quick_chat_json(err_body, 50).unwrap_err();

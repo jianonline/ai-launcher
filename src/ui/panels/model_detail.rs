@@ -3,6 +3,79 @@
 use super::model_form::ModelFormCtx;
 use crate::*;
 
+fn parse_tps_str(raw: &str) -> Option<f64> {
+    raw.split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|x| x.is_finite() && *x > 0.0)
+}
+
+fn estimate_model_runtime_vram(
+    ctx: &egui::Context,
+    m: &LlamaModel,
+    eff_sz: u64,
+    is_strata: bool,
+) -> Option<(u64, u64, u64, u64)> {
+    if eff_sz == 0 {
+        return None;
+    }
+    let meta = if script::is_strata_file(&m.path) {
+        None
+    } else {
+        gguf_meta_cached(ctx, &m.path)
+    };
+    let vis_gpu = !m.params.vision.trim().eq_ignore_ascii_case("off")
+        && !m.params.vision.trim().eq_ignore_ascii_case("cpu");
+    let mmproj_sz = if vis_gpu {
+        file_size_cached(&m.mmproj)
+    } else {
+        0
+    };
+    let mtp_sz = if !is_strata && m.params.spec_type.trim().eq_ignore_ascii_case("draft-mtp") {
+        520 * 1024 * 1024
+    } else {
+        0
+    };
+    let (mut gpu_w, _ram) = estimate_gpu_weight_bytes(m, &m.params, eff_sz, file_size_cached);
+    if let Some(meta) = meta {
+        if !is_strata {
+            gpu_w = apply_moe_cpu_offload_weight(gpu_w, &m.params.n_cpu_moe, meta.block_count);
+        }
+        let kv_per_tok = meta.kv_bytes_per_token();
+        if kv_per_tok > 0 {
+            let default_ctx = if meta.context_length > 0 {
+                meta.context_length.min(32768)
+            } else if is_strata {
+                65536
+            } else {
+                8192
+            };
+            let ctx_tokens = script::ctx_label_tokens(&m.params.ctx)
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(default_ctx);
+            let parallel = m.params.parallel.trim().parse::<u64>().unwrap_or(1).max(1);
+            let kv_unified = !is_strata && m.params.kv_unified.trim().eq_ignore_ascii_case("on");
+            let kv_tag = if is_strata && m.params.kv.trim().is_empty() {
+                "int8"
+            } else {
+                m.params.kv.trim()
+            };
+            let kv_tokens = effective_kv_vram_tokens(is_strata, ctx_tokens, &m.params.kv_resident);
+            let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
+                gpu_w.saturating_add(mmproj_sz).saturating_add(mtp_sz),
+                kv_per_tok,
+                kv_tokens,
+                kv_tag,
+                parallel,
+                kv_unified,
+            );
+            return Some((w_b, kv_b, tot_b, ctx_tokens));
+        }
+    }
+    None
+}
+
 impl App {
     pub(super) fn draw_model_panel(
         &mut self,
@@ -47,10 +120,20 @@ impl App {
                 }
             }
             if eff_sz > 0 {
-                theme::chip(ui, &fmt_bytes(eff_sz), th.text_weak);
+                let (hdr_gpu_w, hdr_ram) =
+                    estimate_gpu_weight_bytes(&m, &m.params, eff_sz, file_size_cached);
+                let size_chip = theme::chip(ui, &fmt_bytes(eff_sz), th.text_weak);
+                if hdr_ram > 0 {
+                    size_chip.on_hover_text(crate::tf!(
+                        "磁盘总计 {}（显存权重约 {} + 内存态 N-gram/PLE 表 {}）",
+                        fmt_bytes(eff_sz),
+                        fmt_bytes(hdr_gpu_w),
+                        fmt_bytes(hdr_ram)
+                    ));
+                }
                 if let Some(total_gb) = crate::ui::library::parse_total_vram_gb(&self.status.vram) {
                     if let Some((fit, est_gb)) = crate::ui::library::estimate_model_fit(
-                        eff_sz,
+                        hdr_gpu_w,
                         total_gb,
                         cfg!(target_os = "macos"),
                     ) {
@@ -175,6 +258,7 @@ impl App {
         });
 
         // 运行时指标：Strata 走 HTTP /v1/telemetry，llama.cpp 走日志 + /metrics + /props
+        let mut live_speed: Option<(f64, f64)> = None;
         if is_strata {
             if mrunning {
                 self.spawn_strata_model_probe(ui.ctx(), &m, &mport);
@@ -198,6 +282,9 @@ impl App {
                 .answer_tok_s
                 .map(|v| format!("{:.1} t/s", v))
                 .unwrap_or_else(|| dash.clone());
+            if let Some(tg) = snap.answer_tok_s.filter(|x| x.is_finite() && *x > 0.0) {
+                live_speed = Some((snap.prefill_tok_s.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(0.0), tg));
+            }
             let ctx_s = snap
                 .context
                 .map(|c| c.to_string())
@@ -267,6 +354,9 @@ impl App {
             let dash = "-/-".to_string();
             let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };
             let ev = if stats.eval_speed.is_empty() { &dash } else { &stats.eval_speed };
+            if let Some(tg) = parse_tps_str(&stats.eval_speed) {
+                live_speed = Some((parse_tps_str(&stats.prompt_speed).unwrap_or(0.0), tg));
+            }
             let da = if stats.draft_accept.is_empty() { &dash } else { &stats.draft_accept };
             let kv = if stats.kv_ctx.is_empty() { &dash } else { &stats.kv_ctx };
             ui.add_space(4.0);
@@ -568,6 +658,265 @@ impl App {
 
         if !mactive {
             self.external_port_banner(ui, &mport);
+        }
+
+        // 启动前显存超限与空 -ngl 预警（避免无声掉回纯 CPU 跑 10 t/s）
+        if model_file_exists && !mactive {
+            let total_gb = crate::ui::library::parse_total_vram_gb(&self.status.vram);
+            let empty_ngl = !is_strata
+                && total_gb.is_some()
+                && (m.params.ngl.trim().is_empty() || m.params.ngl.trim() == "0");
+            let vram_est = estimate_model_runtime_vram(ui.ctx(), &m, eff_sz, is_strata);
+            let vram_over = match (total_gb, vram_est) {
+                (Some(tot_gb), Some((_, _, tot_b, ctx_toks))) if tot_gb > 0.0 => {
+                    let est_gb = tot_b as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let mitigated = !is_strata && m.params.fit.trim().eq_ignore_ascii_case("on");
+                    if !mitigated && est_gb > tot_gb * 0.95 {
+                        Some((est_gb, tot_gb, ctx_toks))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if empty_ngl || vram_over.is_some() {
+                let mut set_ngl_99 = false;
+                let mut enable_fit = false;
+                let mut set_vis_cpu = false;
+                let mut set_kv_q4 = false;
+                let mut set_ctx_64k = false;
+                ui.add_space(6.0);
+                egui::Frame::none()
+                    .fill(if th.dark {
+                        egui::Color32::from_rgb(56, 42, 18)
+                    } else {
+                        egui::Color32::from_rgb(254, 243, 199)
+                    })
+                    .stroke(egui::Stroke::new(1.0_f32, theme::WARN))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        if empty_ngl {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(i18n::t(
+                                        "⚠ 当前 llama.cpp 未设置 -ngl（GPU 层数），启动时可能退回纯 CPU 导致速度骤降",
+                                    ))
+                                    .size(12.0)
+                                    .color(theme::WARN),
+                                );
+                                if ui.small_button(i18n::t("一键设为 -ngl 99")).clicked() {
+                                    set_ngl_99 = true;
+                                }
+                            });
+                        }
+                        if let Some((est_gb, tot_gb, ctx_toks)) = vram_over {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(crate::tf!(
+                                        "⚠ 预计显存占用 {} GB 超出本机 {} GB，可能 OOM 或部分回退 CPU",
+                                        format!("{:.1}", est_gb),
+                                        format!("{:.1}", tot_gb)
+                                    ))
+                                    .size(12.0)
+                                    .color(theme::WARN),
+                                );
+                                if !is_strata
+                                    && !m.params.fit.trim().eq_ignore_ascii_case("on")
+                                    && ui.small_button(i18n::t("开启 --fit")).clicked()
+                                {
+                                    enable_fit = true;
+                                }
+                                if !m.mmproj.trim().is_empty()
+                                    && !m.params.vision.trim().eq_ignore_ascii_case("cpu")
+                                    && !m.params.vision.trim().eq_ignore_ascii_case("off")
+                                    && ui.small_button(i18n::t("视觉切 CPU")).clicked()
+                                {
+                                    set_vis_cpu = true;
+                                }
+                                if !m.params.kv.trim().eq_ignore_ascii_case("q4_0")
+                                    && ui.small_button(i18n::t("KV 改 q4_0")).clicked()
+                                {
+                                    set_kv_q4 = true;
+                                }
+                                if ctx_toks > 65536
+                                    && ui.small_button(i18n::t("上下文降 64K")).clicked()
+                                {
+                                    set_ctx_64k = true;
+                                }
+                            });
+                        }
+                    });
+                if set_ngl_99 || enable_fit || set_vis_cpu || set_kv_q4 || set_ctx_64k {
+                    if let Some(entry) =
+                        self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                    {
+                        if set_ngl_99 {
+                            entry.params.ngl = "99".to_string();
+                        }
+                        if enable_fit {
+                            entry.params.fit = "on".to_string();
+                        }
+                        if set_vis_cpu {
+                            entry.params.vision = "cpu".to_string();
+                        }
+                        if set_kv_q4 {
+                            entry.params.kv = "q4_0".to_string();
+                            if is_strata && entry.params.kv_offload.trim().is_empty() {
+                                entry.params.kv_offload = "auto".to_string();
+                            }
+                        }
+                        if set_ctx_64k {
+                            entry.params.ctx = if is_strata {
+                                "64k".to_string()
+                            } else {
+                                "65536".to_string()
+                            };
+                        }
+                    }
+                    if self.save_models() {
+                        self.edit_key = None;
+                        self.set_msg(crate::tf!("已优化 {} 的显存配置", m.name), false);
+                    }
+                }
+            }
+        }
+
+        // 同模型 llama.cpp vs Strata 双引擎实测对比卡
+        let llama_bench = m.llama_profile.as_ref().and_then(|p| p.bench.as_ref()).cloned();
+        let strata_bench = m.strata_profile.as_ref().and_then(|p| p.bench.as_ref()).cloned();
+        if !script::is_strata_file(&m.path)
+            && (mrunning || llama_bench.is_some() || strata_bench.is_some())
+        {
+            let mut run_std_bench = false;
+            let mut save_live_bench = false;
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("双引擎实测对比")).strong().size(12.0));
+                    let fmt_bench = |lbl: &str, b: Option<&model_store::EngineBench>| -> String {
+                        match b {
+                            Some(x) if x.pp_tps > 0.0 => crate::tf!(
+                                "{}：解码 {} t/s · 预填 {} t/s",
+                                lbl,
+                                format!("{:.1}", x.tg_tps),
+                                format!("{:.1}", x.pp_tps)
+                            ),
+                            Some(x) => crate::tf!("{}：解码 {} t/s", lbl, format!("{:.1}", x.tg_tps)),
+                            None => crate::tf!("{}：未测", lbl),
+                        }
+                    };
+                    theme::chip(
+                        ui,
+                        &fmt_bench("llama.cpp", llama_bench.as_ref()),
+                        if llama_bench.is_some() {
+                            egui::Color32::from_rgb(120, 170, 255)
+                        } else {
+                            th.text_weak
+                        },
+                    );
+                    theme::chip(
+                        ui,
+                        &fmt_bench("Strata", strata_bench.as_ref()),
+                        if strata_bench.is_some() {
+                            egui::Color32::from_rgb(80, 200, 120)
+                        } else {
+                            th.text_weak
+                        },
+                    );
+                    if let (Some(lb), Some(sb)) = (llama_bench.as_ref(), strata_bench.as_ref()) {
+                        if lb.tg_tps > 0.0 && sb.tg_tps > 0.0 {
+                            let ratio_lbl = if sb.tg_tps >= lb.tg_tps * 1.05 {
+                                crate::tf!("Strata 快 {}x", format!("{:.1}", sb.tg_tps / lb.tg_tps))
+                            } else if lb.tg_tps >= sb.tg_tps * 1.05 {
+                                crate::tf!("llama.cpp 快 {}x", format!("{:.1}", lb.tg_tps / sb.tg_tps))
+                            } else {
+                                i18n::t("两引擎速度接近").to_string()
+                            };
+                            theme::chip(ui, &ratio_lbl, egui::Color32::from_rgb(80, 200, 120));
+                        }
+                    }
+                    if mrunning {
+                        if ui
+                            .add_enabled(
+                                !self.quick_chat_busy,
+                                egui::Button::new(i18n::t("⚡ 一键测速")).small(),
+                            )
+                            .on_hover_text(i18n::t(
+                                "对当前运行中引擎发一条标准测试请求，测完自动写入当前引擎对比记录",
+                            ))
+                            .clicked()
+                        {
+                            run_std_bench = true;
+                        }
+                        if live_speed.is_some()
+                            && ui
+                                .small_button(i18n::t("记录当前速度"))
+                                .on_hover_text(i18n::t("把上面刚显示的实时吞吐速度写入当前引擎对比记录"))
+                                .clicked()
+                        {
+                            save_live_bench = true;
+                        }
+                        if self.quick_chat_busy {
+                            ui.spinner();
+                        }
+                    }
+                });
+            });
+            if save_live_bench {
+                if let Some((pp, tg)) = live_speed {
+                    if let Some(entry) =
+                        self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                    {
+                        let eng = script::resolve_engine(entry);
+                        entry.record_engine_bench(eng, pp, tg);
+                    }
+                    if self.save_models() {
+                        self.set_msg(
+                            crate::tf!(
+                                "已记录 {} 当前引擎实测速度（{} t/s）",
+                                m.name,
+                                format!("{:.1}", tg)
+                            ),
+                            false,
+                        );
+                    }
+                }
+            }
+            if run_std_bench && !self.quick_chat_busy {
+                self.quick_chat_busy = true;
+                let prompt = i18n::t("请用约100字简要介绍大语言模型推理中的 KV Cache 原理。").to_string();
+                let port_owned = mport.clone();
+                let tk = format!("m:{}", m.name);
+                let strata_target = if is_strata {
+                    Some(UsageStrata::ModelPreset {
+                        cache_id: tk.clone(),
+                        preset: script::strata_model_preset(&m),
+                    })
+                } else {
+                    None
+                };
+                let results = self.bg_ui_results.clone();
+                let ctx2 = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let bearer = match strata_target {
+                        Some(UsageStrata::ModelPreset { cache_id, preset }) => {
+                            script::port_api_key_for(&port_owned)
+                                .or_else(|| script::resolve_strata_preset_key(&cache_id, &preset))
+                        }
+                        _ => None,
+                    };
+                    let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref(), 128);
+                    if let Ok(mut g) = results.lock() {
+                        g.push(BgUiResult::QuickChatDone {
+                            target_key: tk,
+                            res,
+                        });
+                    }
+                    ctx2.request_repaint();
+                });
+                self.set_msg(crate::tf!("正在对 {} 运行标准测速…", m.name), false);
+            }
         }
         ui.add_space(8.0);
 

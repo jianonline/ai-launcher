@@ -294,8 +294,9 @@ struct App {
     usage_at: Option<(String, std::time::Instant)>,
     /// 右侧当前 tab
     tab: Tab,
-    /// 调参页：当前脚本的调参状态与缓存的原值（避免每帧读盘）
+    /// 调参页：当前脚本的调参状态、已落盘快照与缓存的原值（避免每帧读盘与光标丢失）
     tune_params: Option<TuneParams>,
+    tune_saved: Option<TuneParams>,
     tune_origin: Option<TuneParams>,
     /// 调参页：调参状态对应的脚本路径
     tune_num: Option<String>,
@@ -316,15 +317,18 @@ struct App {
     strata_tune_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Strata 调参页：结束标记（Some((脚本 key, 是否成功, 摘要文案))）
     strata_tune_done: std::sync::Arc<std::sync::Mutex<Option<(String, bool, String)>>>,
-    /// Strata 启动参数：当前脚本的编辑状态与对应脚本 key
+    /// Strata 启动参数：当前脚本的编辑状态、已落盘快照与对应脚本 key
     strata_params: Option<script::StrataTuneParams>,
+    strata_params_saved: Option<script::StrataTuneParams>,
     strata_params_num: Option<String>,
     /// Strata 启动参数：当前脚本若为导入的 server.py 包装器，参数存在 `--config` 指向的运行配置里
     strata_cfg_path: Option<std::path::PathBuf>,
-    /// Strata 运行配置里的视觉设置（启用开关、mmproj 路径、GPU/CPU）
+    /// Strata 运行配置里的视觉设置（启用开关、mmproj 路径、GPU/CPU）及已落盘快照
     strata_vision_cfg: script::StrataVisionConfig,
-    /// Strata 运行配置里的资源与投机高级参数
+    strata_vision_saved: script::StrataVisionConfig,
+    /// Strata 运行配置里的资源与投机高级参数及已落盘快照
     strata_extra_cfg: script::StrataConfigExtra,
+    strata_extra_saved: script::StrataConfigExtra,
     /// 脚本详情页 Strata JSON 路径与存在性缓存（避免每帧读盘与 is_file()）
     detail_strata_cfg_key: Option<String>,
     detail_strata_cfg_path: Option<std::path::PathBuf>,
@@ -486,6 +490,9 @@ struct App {
     dup_companions: Vec<DuplicateCompanionGroup>,
     /// 模型库后台扫描出的残留临时文件预览列表 `(路径, 字节数, 是否勾选清理)`
     leftover_files: Vec<(std::path::PathBuf, u64, bool)>,
+    /// 模型库一键体检结果与面板展开开关
+    health_issues: Vec<crate::ui::library::ModelHealthIssue>,
+    show_health_panel: bool,
     /// 后台模型目录扫描状态与已发现模型数
     import_scan_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     import_scan_found: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -526,6 +533,11 @@ struct App {
     /// 自定义调参预设名称输入缓冲
     preset_name_buf: String,
     llama_ver: Option<(String, String)>,
+    /// `llamacpp/` 下已保存的版本清单（最多 3 份轮转槽位 + 兼容旧目录），后台扫描并缓存
+    llama_versions: std::sync::Arc<std::sync::Mutex<Option<Vec<engine::LlamaInstalledVersion>>>>,
+    llama_versions_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 二次确认删除 llama.cpp 版本的临时态
+    confirm_del_llama_ver: Option<(std::path::PathBuf, std::time::Instant)>,
     sd_ver: Option<(String, String)>,
     comfy_ver: Option<(String, String)>,
     /// Strata 探测结果（后台线程写入；None = 还没探测完）
@@ -679,10 +691,13 @@ impl App {
             strata_tune_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_tune_done: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_params: None,
+            strata_params_saved: None,
             strata_params_num: None,
             strata_cfg_path: None,
             strata_vision_cfg: script::StrataVisionConfig::default(),
+            strata_vision_saved: script::StrataVisionConfig::default(),
             strata_extra_cfg: script::StrataConfigExtra::default(),
+            strata_extra_saved: script::StrataConfigExtra::default(),
             detail_strata_cfg_key: None,
             detail_strata_cfg_path: None,
             detail_strata_cfg_exists: false,
@@ -691,6 +706,7 @@ impl App {
             strata_use: "chat".to_string(),
 
             tune_params: None,
+            tune_saved: None,
             tune_origin: None,
             tune_num: None,
             comfy_edit: script::ComfyParams::default(),
@@ -785,6 +801,8 @@ impl App {
             confirm_prune_missing: None,
             dup_companions: Vec::new(),
             leftover_files: Vec::new(),
+            health_issues: Vec::new(),
+            show_health_panel: false,
             import_scan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             import_scan_found: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             show_hub_download: false,
@@ -817,6 +835,9 @@ impl App {
             quick_chat_result: None,
             preset_name_buf: String::new(),
             llama_ver: None,
+            llama_versions: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            llama_versions_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            confirm_del_llama_ver: None,
             sd_ver: None,
             comfy_ver: None,
             strata_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -1307,6 +1328,7 @@ impl App {
     }
 
     pub(crate) fn save_models(&mut self) -> bool {
+        self.model_store.sync_all_active_profiles();
         if let Err(e) = self.model_store.save() {
             self.set_msg(crate::tf!("保存失败：{}", e), true);
             false
@@ -1766,6 +1788,12 @@ impl App {
             match polled {
                 Ok(Some(Some((name, params)))) => {
                     // 把调优参数写回模型库（只更新调优测出的 6 项，完整保留用户配好的 KV/MoE/fit/API Key/开关与额外参数）
+                    let prefix = format!("m:{}|", name);
+                    let exact = format!("m:{}", name);
+                    let editing_this = self
+                        .edit_key
+                        .as_deref()
+                        .is_some_and(|k| k == exact || k.starts_with(&prefix));
                     if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
                         // 调优值另存一份：之后你自己改参数时，界面要能标出「和调优值不一样」
                         m.tuned = params.clone();
@@ -1778,18 +1806,12 @@ impl App {
                         if params.jinja {
                             m.params.jinja = true;
                         }
-                        self.m_edit = m.params.clone();
-                        let save_res = self.model_store.save();
-                        // 清空详情/调参页编辑缓冲，防止停在当前页时旧值反覆写
-                        let prefix = format!("m:{}|", name);
-                        let exact = format!("m:{}", name);
-                        if self
-                            .edit_key
-                            .as_deref()
-                            .is_some_and(|k| k == exact || k.starts_with(&prefix))
-                        {
+                        if editing_this {
+                            self.m_edit = m.params.clone();
                             self.edit_key = None;
                         }
+                        self.model_store.sync_all_active_profiles();
+                        let save_res = self.model_store.save();
                         if let Err(e) = save_res {
                             self.set_msg(crate::tf!("{} 调优完成，但保存失败：{}", name, e), true);
                         } else {
@@ -1852,7 +1874,7 @@ impl App {
         // 启动前预检已配置的视觉与伴随权重文件是否存在，避免先停掉其它健康运行中的模型后再报错退出
         let mm_path = m.mmproj.trim();
         if !mm_path.is_empty()
-            && (eng != "strata" || m.params.vision.trim() != "off")
+            && !m.params.vision.trim().eq_ignore_ascii_case("off")
             && !std::path::Path::new(mm_path).is_file()
         {
             invalidate_file_exists_cache(mm_path);
@@ -1916,7 +1938,15 @@ impl App {
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
         let ctx2 = ctx.clone();
-        self.set_msg(crate::tf!("正在启动模型 {}…", m.name), false);
+        let start_note = if eng != "strata"
+            && m.params.ngl.trim().is_empty()
+            && crate::ui::library::parse_total_vram_gb(&self.status.vram).is_some()
+        {
+            crate::tf!("正在启动模型 {}（提示：-ngl 留空可能退回纯 CPU）…", m.name)
+        } else {
+            crate::tf!("正在启动模型 {}…", m.name)
+        };
+        self.set_msg(start_note, false);
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             // 同组互斥：启动模型库模型前，先停掉正在运行或加载中的对话类脚本，避免双模型占显存 OOM

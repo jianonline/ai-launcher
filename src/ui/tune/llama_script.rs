@@ -23,6 +23,7 @@ impl App {
             let content = s.read_content();
             let parsed = TuneParams::from_content_in(&content, s.path.parent());
             self.tune_origin = Some(parsed.clone());
+            self.tune_saved = Some(parsed.clone());
             self.tune_params = Some(parsed);
         }
         let custom_llama_presets: Vec<(String, model_store::ModelParams)> = self
@@ -32,20 +33,16 @@ impl App {
             .filter(|pr| pr.engine == "llama")
             .map(|pr| (pr.name.clone(), pr.params.clone()))
             .collect();
-        let linked_model_name: Option<String> = script_model_path_cached(s).and_then(|mp| {
-            self.model_store
-                .models
-                .iter()
-                .find(|m| crate::ui::library::same_model_path(&m.path, &mp))
-                .map(|m| m.name.clone())
-        });
+        let linked_model_name: Option<String> = self
+            .find_linked_model_for_script(ui.ctx(), s)
+            .map(|m| m.name.clone());
         let mut tune_pending_msg: Option<(String, bool)> = None;
         let mut save_llama_preset: Option<(String, TuneParams)> = None;
         let mut sync_to_model: Option<(String, TuneParams)> = None;
         let params = self.tune_params.get_or_insert_with(TuneParams::default);
         let origin = self.tune_origin.clone().unwrap_or_default();
 
-        ui.label(egui::RichText::new(i18n::t("只填想改的项，留空 = 用脚本原值；改动会标黄，脚本里没有的项会自动追加")).weak());
+        ui.label(egui::RichText::new(i18n::t("只填想改的项，留空 = 用脚本原值；改动会标黄，修改即时自动保存")).weak());
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
@@ -65,7 +62,7 @@ impl App {
             }
             if ui
                 .small_button(i18n::t("Qwen4 / 3.5 推荐"))
-                .on_hover_text(i18n::t("64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发"))
+                .on_hover_text(i18n::t("-ngl 99 + draft-mtp(3) + 64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek + 缓存复用 256 + 单并发"))
                 .clicked()
             {
                 script::LlamaScenePreset::Qwen4Rec.apply_to_tune_params(params);
@@ -172,11 +169,20 @@ impl App {
                     } else {
                         origin.shard.as_str()
                     };
-                    let comp_sz = file_size_cached(mm_raw)
-                        .saturating_add(file_size_cached(sh_raw))
-                        .saturating_add(mtp_extra);
+                    let tmp_model = model_store::LlamaModel {
+                        path: mp.clone(),
+                        arch: meta.arch.clone(),
+                        ..Default::default()
+                    };
+                    let tmp_params = model_store::ModelParams {
+                        shard: sh_raw.to_string(),
+                        ..Default::default()
+                    };
+                    let (gpu_w, _ram) =
+                        estimate_gpu_weight_bytes(&tmp_model, &tmp_params, eff_sz, file_size_cached);
+                    let comp_sz = file_size_cached(mm_raw).saturating_add(mtp_extra);
                     let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
-                        eff_sz.saturating_add(comp_sz),
+                        gpu_w.saturating_add(comp_sz),
                         kv_per_tok,
                         ctx_tokens,
                         kv_raw,
@@ -525,35 +531,10 @@ impl App {
         });
 
         ui.add_space(10.0);
-        let mut tune_reset = false;
         ui.horizontal(|ui| {
-            if ui.button(i18n::t("保存并应用")).clicked() {
-                let trimmed_key = params.api_key.trim().to_string();
-                if !script::valid_api_key(&trimmed_key) {
-                    tune_pending_msg = Some((
-                        i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
-                        true,
-                    ));
-                } else {
-                    params.api_key = trimmed_key;
-                    let content = s.read_content();
-                    let new_content = script::apply_tune(&content, params);
-                    match s.write_content(&new_content) {
-                        Ok(_) => {
-                            tune_pending_msg = Some((
-                                crate::tf!("已保存 {} 号参数，下次启动生效", s.num),
-                                false,
-                            ));
-                            tune_reset = true;
-                        }
-                        Err(e) => {
-                            tune_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
-                        }
-                    }
-                }
-            }
             if ui.button(i18n::t("还原")).clicked() {
-                tune_reset = true;
+                *params = origin.clone();
+                tune_pending_msg = Some((i18n::t("已还原为进入本页时的初始参数").to_string(), false));
             }
             if let Some(ref mname) = linked_model_name {
                 if ui
@@ -564,6 +545,11 @@ impl App {
                     sync_to_model = Some((mname.clone(), params.clone()));
                 }
             }
+            ui.label(
+                egui::RichText::new(i18n::t("修改即时自动保存，下次启动生效"))
+                    .weak()
+                    .size(11.5),
+            );
         });
         ui.label(egui::RichText::new(i18n::t("注意：vision/fa 等开关改动后，需重启模型才生效")).weak());
 
@@ -622,10 +608,11 @@ impl App {
             params.ngl = ngl.to_string();
             params.fa = fa.clone();
             tune_pending_msg = Some((
-                crate::tf!("已填入最优参数 ngl={} fa={}，点「保存并应用」生效", ngl, fa),
+                crate::tf!("已填入并自动保存最优参数 ngl={} fa={}，下次启动生效", ngl, fa),
                 false,
             ));
         }
+        let params_snapshot = params.clone();
         if pick_script_mmproj {
             let sk = key.clone();
             self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForScript {
@@ -640,9 +627,32 @@ impl App {
                 path: pick_mmproj_file(),
             });
         }
-        if tune_reset {
-            self.tune_num = None;
-            invalidate_script_health_cache(&s.path);
+        if self.tune_saved.as_ref() != Some(&params_snapshot) {
+            let trimmed_key = params_snapshot.api_key.trim();
+            if script::valid_api_key(trimmed_key) {
+                let content = s.read_content();
+                let new_content = script::apply_tune(&content, &params_snapshot);
+                if new_content != content {
+                    match s.write_content(&new_content) {
+                        Ok(_) => {
+                            self.tune_saved = Some(params_snapshot);
+                            invalidate_script_health_cache(&s.path);
+                        }
+                        Err(e) => {
+                            self.tune_saved = Some(params_snapshot);
+                            tune_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
+                        }
+                    }
+                } else {
+                    self.tune_saved = Some(params_snapshot);
+                }
+            } else {
+                self.tune_saved = Some(params_snapshot);
+                tune_pending_msg = Some((
+                    i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
+                    true,
+                ));
+            }
         }
         if let Some((name, tp)) = save_llama_preset {
             self.model_store.upsert_preset(model_store::TunePreset {

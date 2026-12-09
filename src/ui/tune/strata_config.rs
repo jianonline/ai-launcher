@@ -26,10 +26,13 @@ impl App {
             self.strata_cfg_path = Some(cfg_path.to_path_buf());
             self.strata_extra_cfg =
                 script::load_strata_extra_from_config(cfg_path).unwrap_or_default();
+            self.strata_extra_saved = self.strata_extra_cfg.clone();
+            self.strata_vision_cfg =
+                script::load_strata_vision_from_config(cfg_path).unwrap_or_default();
+            self.strata_vision_saved = self.strata_vision_cfg.clone();
         }
         let cfg_path = cfg_path.to_path_buf();
         ui.add_space(6.0);
-        let mut save_extra = false;
         let mut reset_extra = false;
         let mut pick_extra_file: Option<u8> = None;
         let mut pick_extra_mtp_dir = false;
@@ -494,9 +497,6 @@ impl App {
                         });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button(i18n::t("保存高级配置")).clicked() {
-                            save_extra = true;
-                        }
                         if ui
                             .button(i18n::t("自动扫描补全"))
                             .on_hover_text(i18n::t("扫描主模型同目录及 ngram/ple/mtp 子目录，自动填入未设置的 MTP / PLE / N-gram / Tokenizer"))
@@ -507,6 +507,11 @@ impl App {
                         if ui.button(i18n::t("还原")).clicked() {
                             reset_extra = true;
                         }
+                        ui.label(
+                            egui::RichText::new(i18n::t("修改即时自动保存，下次启动生效"))
+                                .weak()
+                                .size(11.0),
+                        );
                     });
                 });
             if let Some(field) = pick_extra_file {
@@ -597,7 +602,7 @@ impl App {
                     }
                     if filled > 0 {
                         self.set_msg(
-                            crate::tf!("已自动补全 {} 项伴随文件，点「保存高级配置」生效", filled),
+                            crate::tf!("已自动补全并保存 {} 项伴随文件", filled),
                             false,
                         );
                     } else {
@@ -610,17 +615,20 @@ impl App {
             if reset_extra {
                 self.strata_extra_cfg = script::load_strata_extra_from_config(&cfg_path).unwrap_or_default();
             }
-            if save_extra {
+            if self.strata_extra_cfg != self.strata_extra_saved {
                 match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
                     Ok(_) => {
+                        self.strata_extra_saved = self.strata_extra_cfg.clone();
                         invalidate_strata_cfg_companions_cache(&cfg_path);
                         invalidate_matched_strata_cfg_cache();
                         if let Some(sp) = script_path_for_health {
                             invalidate_script_health_cache(sp);
                         }
-                        self.set_msg(i18n::t("高级配置已写回 Strata 运行配置，下次启动生效"), false);
                     }
-                    Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                    Err(e) => {
+                        self.strata_extra_saved = self.strata_extra_cfg.clone();
+                        self.set_msg(crate::tf!("保存失败：{}", e), true);
+                    }
                 }
             }
     }
@@ -690,7 +698,6 @@ impl App {
                 );
                 if let Some(cfg_path) = self.strata_cfg_path.clone() {
                     let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
-                    let mut save_vis = false;
                     let mut pick_vis_mmproj = false;
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
@@ -722,7 +729,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.strata_vision_cfg.mmproj)
-                                    .desired_width((ui.available_width() - 210.0).clamp(160.0, 340.0))
+                                    .desired_width((ui.available_width() - 160.0).clamp(160.0, 340.0))
                                     .hint_text(i18n::t("指定任意目录下的 .gguf / .strata 视觉文件路径")),
                             );
                             if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
@@ -732,9 +739,6 @@ impl App {
                                 && ui.button(i18n::t("清除")).clicked()
                             {
                                 self.strata_vision_cfg.mmproj.clear();
-                            }
-                            if ui.button(i18n::t("保存视觉配置")).clicked() {
-                                save_vis = true;
                             }
                         });
                         mmproj_missing_warn(ui, &self.strata_vision_cfg.mmproj);
@@ -746,14 +750,17 @@ impl App {
                             path: pick_mmproj_file(),
                         });
                     }
-                    if save_vis {
+                    if self.strata_vision_cfg != self.strata_vision_saved {
                         match script::save_strata_vision_to_config(&cfg_path, &self.strata_vision_cfg) {
                             Ok(_) => {
+                                self.strata_vision_saved = self.strata_vision_cfg.clone();
                                 invalidate_strata_cfg_companions_cache(&cfg_path);
                                 invalidate_script_health_cache(&s.path);
-                                self.set_msg(i18n::t("视觉配置已写回 Strata 运行配置，下次启动生效"), false);
                             }
-                            Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                            Err(e) => {
+                                self.strata_vision_saved = self.strata_vision_cfg.clone();
+                                self.set_msg(crate::tf!("保存失败：{}", e), true);
+                            }
                         }
                     }
                 } else {

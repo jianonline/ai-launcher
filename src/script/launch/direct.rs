@@ -47,9 +47,13 @@ pub(in crate::script) fn build_llama_direct_args(
         args.push(model.params.shard.trim().to_string());
     }
     let mm = model.mmproj.trim();
-    if !mm.is_empty() {
+    let vis_mode = model.params.vision.trim().to_ascii_lowercase();
+    if !mm.is_empty() && vis_mode != "off" {
         args.push("--mmproj".into());
         args.push(mm.to_string());
+        if vis_mode == "cpu" {
+            args.push("--no-mmproj-offload".into());
+        }
     }
     args.push("--port".into());
     args.push(port.to_string());
@@ -376,7 +380,7 @@ pub fn start_llama_direct(
 
 
 /// 路径比较规范化：去掉 `\\?\` 前缀与末尾分隔符，Windows 下统一反斜杠并转小写。
-pub(in crate::script) fn norm_path_cmp(p: &str) -> String {
+pub fn norm_path_cmp(p: &str) -> String {
     let mut s = p.trim();
     if let Some(rest) = s.strip_prefix(r"\\?\") {
         s = rest;
@@ -481,43 +485,60 @@ pub(in crate::script) fn strata_install_config_dirs(strata_bin: &str) -> Vec<Pat
     dirs
 }
 
-/// 判断单个 Strata 运行配置 JSON（如 `strata-*.json`）是否指向与 `model_path` 相同的模型（带轻量 mtime/size 缓存，避免 UI 帧重扫）。
+type CfgSig = Option<(Option<std::time::SystemTime>, u64)>;
+type MatchCacheMap =
+    std::collections::HashMap<(String, String), (std::time::Instant, CfgSig, bool)>;
+
+fn strata_match_cache_cell() -> &'static std::sync::Mutex<MatchCacheMap> {
+    static MATCH_CACHE: std::sync::OnceLock<std::sync::Mutex<MatchCacheMap>> =
+        std::sync::OnceLock::new();
+    MATCH_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 清空 Strata 运行配置与模型路径匹配缓存。
+pub fn invalidate_strata_config_match_cache() {
+    if let Ok(mut g) = strata_match_cache_cell().lock() {
+        g.clear();
+    }
+}
+
+/// 判断单个 Strata 运行配置 JSON（如 `strata-*.json`）是否指向与 `model_path` 相同的模型（5 秒内存 TTL + mtime/size 校验，消除每帧磁盘 stat）。
 pub fn strata_config_matches_model_path(cfg_path: &Path, model_path: &str) -> bool {
     let mp_trim = model_path.trim();
     if mp_trim.is_empty() {
         return false;
     }
-    let sig = std::fs::metadata(cfg_path)
-        .ok()
-        .map(|m| (m.modified().ok(), m.len()));
-    type CacheKey = (String, String);
-    type CacheVal = (Option<(Option<std::time::SystemTime>, u64)>, bool);
-    static MATCH_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<CacheKey, CacheVal>>,
-    > = std::sync::OnceLock::new();
     let cache_key = (
         norm_path_cmp(&cfg_path.to_string_lossy()),
         norm_path_cmp(mp_trim),
     );
-    if let Ok(g) = MATCH_CACHE
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-        .lock()
-    {
-        if let Some((csig, ans)) = g.get(&cache_key) {
-            if *csig == sig {
+    let now = std::time::Instant::now();
+    let mut stale_sig: Option<(CfgSig, bool)> = None;
+    if let Ok(g) = strata_match_cache_cell().lock() {
+        if let Some((at, csig, ans)) = g.get(&cache_key) {
+            if now.duration_since(*at) < std::time::Duration::from_secs(5) {
                 return *ans;
             }
+            stale_sig = Some((*csig, *ans));
+        }
+    }
+    let sig = std::fs::metadata(cfg_path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()));
+    if let Some((csig, ans)) = stale_sig {
+        if csig == sig {
+            if let Ok(mut g) = strata_match_cache_cell().lock() {
+                g.insert(cache_key, (now, sig, ans));
+            }
+            return ans;
         }
     }
     let ans = strata_config_matches_model_path_uncached(cfg_path, mp_trim);
-    if let Ok(mut g) = MATCH_CACHE
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-        .lock()
-    {
-        if g.len() > 256 {
+    if let Ok(mut g) = strata_match_cache_cell().lock() {
+        if g.len() > 1024 {
             g.clear();
         }
-        g.insert(cache_key, (sig, ans));
+        g.insert(cache_key, (now, sig, ans));
     }
     ans
 }
@@ -640,7 +661,7 @@ pub fn find_installed_strata_config_for_model(
 }
 
 /// 解析已匹配 `strata-*.json` 的 `(work_dir, python, server_py, json_api_key)`，确认 `server.py` 存在。
-fn resolve_installed_strata_entry(
+pub(in crate::script) fn resolve_installed_strata_entry(
     cfg_path: &Path,
 ) -> Option<(String, String, String, Option<String>)> {
     let raw = std::fs::read_to_string(cfg_path).ok()?;

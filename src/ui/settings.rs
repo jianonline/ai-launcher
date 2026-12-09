@@ -1149,7 +1149,7 @@ impl App {
         ui.label(egui::RichText::new(i18n::t("引擎")).strong());
         ui.label(
             egui::RichText::new(i18n::t(
-                "本机没有、或想升级时，直接下到程序目录的 llamacpp\\ / strata\\，装完自动改指向。",
+                "本机没有、或想升级时，直接下到程序目录的 llamacpp\\latest（最多保留 3 个版本）/ strata\\，装完自动改指向。",
             ))
             .weak()
             .size(11.5),
@@ -1164,8 +1164,52 @@ impl App {
         let mut pick_strata = false;
         let mut open_dir: Option<std::path::PathBuf> = None;
 
+        if self
+            .confirm_del_llama_ver
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() >= std::time::Duration::from_secs(6))
+        {
+            self.confirm_del_llama_ver = None;
+        }
+        if self
+            .llama_versions
+            .lock()
+            .map(|g| g.is_none())
+            .unwrap_or(false)
+            && !self
+                .llama_versions_busy
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let slot = self.llama_versions.clone();
+            let vbusy = self.llama_versions_busy.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _guard = proc::BusyGuard::new(vbusy);
+                let list = engine::list_llama_versions();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(list);
+                }
+                ctx.request_repaint();
+            });
+        }
+        let llama_vers = self
+            .llama_versions
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
+        let scanning_llama_vers = self
+            .llama_versions_busy
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let llama_running_now = self.any_llama_active();
+
         let cur_llama = script::llama_dir_resolved(&self.config.llama_path);
         let cur_tag = engine::llama_tag_of(&cur_llama);
+        let cur_llama_has_bin = !cur_llama.is_empty()
+            && !script::resolve_llama_dir(&cur_llama).is_empty();
+        let mut switch_llama_ver: Option<engine::LlamaInstalledVersion> = None;
+        let mut delete_llama_ver: Option<engine::LlamaInstalledVersion> = None;
+        let mut rescan_llama_vers = false;
         let card_fill = if th.dark {
             egui::Color32::from_rgb(36, 39, 47)
         } else {
@@ -1181,19 +1225,22 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("llama.cpp").size(13.5).strong());
-                    if cur_tag.is_empty() {
-                        ui.colored_label(warn, i18n::t("未找到"));
-                    } else {
+                    if !cur_tag.is_empty() {
                         ui.label(egui::RichText::new(format!("v{}", cur_tag)).size(12.5));
                         ui.label(egui::RichText::new(&cur_llama).weak().size(11.0));
+                    } else if cur_llama_has_bin {
+                        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), i18n::t("已就绪"));
+                        ui.label(egui::RichText::new(&cur_llama).weak().size(11.0));
+                    } else {
+                        ui.colored_label(warn, i18n::t("未找到"));
                     }
                 });
                 ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
                     let llama_hover = if cfg!(target_os = "windows") {
-                        i18n::t("拉取最新带 Windows CUDA 二进制的 pre-release，下到 llamacpp\\")
+                        i18n::t("拉取最新带 Windows CUDA 二进制的 pre-release，装到 llamacpp\\latest（旧版本自动轮转保留最多 3 份）")
                     } else {
-                        i18n::t("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），拉取最新 llama.cpp 发行版")
+                        i18n::t("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），装到 llamacpp/latest 并保留最多 3 份历史版本")
                     };
                     if ui
                         .add_enabled(!busy, egui::Button::new(i18n::t("检查并更新")))
@@ -1209,7 +1256,171 @@ impl App {
                         open_dir = Some(engine::llama_root());
                     }
                 });
+                ui.add_space(6.0);
+                let managed_cnt = llama_vers.iter().filter(|v| !v.is_legacy).count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(crate::tf!(
+                            "已保存版本（{} / {}）",
+                            managed_cnt.min(engine::MAX_LLAMA_VERSIONS),
+                            engine::MAX_LLAMA_VERSIONS
+                        ))
+                        .strong()
+                        .size(11.5),
+                    );
+                    if llama_vers.len() > managed_cnt {
+                        ui.label(
+                            egui::RichText::new(crate::tf!("+ {} 个旧目录", llama_vers.len() - managed_cnt))
+                                .weak()
+                                .size(11.0),
+                        );
+                    }
+                    if ui
+                        .add_enabled(!scanning_llama_vers, egui::Button::new("↻").small())
+                        .on_hover_text(i18n::t("重新扫描 llamacpp/ 版本列表"))
+                        .clicked()
+                    {
+                        rescan_llama_vers = true;
+                    }
+                });
+                if llama_vers.is_empty() {
+                    ui.label(
+                        egui::RichText::new(i18n::t("（llamacpp/ 目录暂无已安装版本；点「检查并更新」即可安装到 latest）"))
+                            .weak()
+                            .size(11.0),
+                    );
+                } else {
+                    for ver in &llama_vers {
+                        let active = !cur_llama.is_empty()
+                            && script::paths_same_model(&ver.path.to_string_lossy(), &cur_llama);
+                        let (slot_lbl, slot_col) = match ver.slot_name.as_str() {
+                            "latest" => (i18n::t("最新").to_string(), egui::Color32::from_rgb(80, 200, 120)),
+                            "prev-1" => (i18n::t("上一版").to_string(), egui::Color32::from_rgb(120, 170, 255)),
+                            "prev-2" => (i18n::t("更早").to_string(), ui.visuals().weak_text_color()),
+                            _ => (i18n::t("旧目录").to_string(), warn),
+                        };
+                        let ver_disp = if !ver.tag.is_empty() {
+                            ver.tag.clone()
+                        } else {
+                            ver.slot_name.clone()
+                        };
+                        let sz_disp = fmt_bytes(ver.size_bytes);
+                        let confirming = self
+                            .confirm_del_llama_ver
+                            .as_ref()
+                            .is_some_and(|(p, _)| p == &ver.path);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(6.0);
+                            theme::chip(ui, &slot_lbl, slot_col);
+                            ui.label(egui::RichText::new(&ver_disp).strong().size(12.0))
+                                .on_hover_text(ver.path.display().to_string());
+                            ui.label(
+                                egui::RichText::new(format!("({})", sz_disp))
+                                    .weak()
+                                    .size(11.0),
+                            );
+                            if active {
+                                theme::chip(ui, i18n::t("当前使用"), egui::Color32::from_rgb(80, 200, 120));
+                            } else if ui
+                                .add_enabled(!busy, egui::Button::new(i18n::t("切换")).small())
+                                .clicked()
+                            {
+                                switch_llama_ver = Some(ver.clone());
+                            }
+                            let del_disabled = busy || (active && llama_running_now);
+                            let del_lbl = if confirming {
+                                i18n::t("确认删除?")
+                            } else {
+                                i18n::t("删除")
+                            };
+                            let del_btn = if confirming {
+                                egui::Button::new(
+                                    egui::RichText::new(del_lbl).color(theme::ERR),
+                                )
+                                .small()
+                            } else {
+                                egui::Button::new(del_lbl).small()
+                            };
+                            let resp = ui.add_enabled(!del_disabled, del_btn);
+                            let resp = if active && llama_running_now {
+                                resp.on_hover_text(i18n::t("当前有 llama.cpp 模型正在运行，请先停止后再删除"))
+                            } else {
+                                resp.on_hover_text(ver.path.display().to_string())
+                            };
+                            if resp.clicked() {
+                                if confirming {
+                                    delete_llama_ver = Some(ver.clone());
+                                } else {
+                                    self.confirm_del_llama_ver =
+                                        Some((ver.path.clone(), std::time::Instant::now()));
+                                }
+                            }
+                        });
+                    }
+                }
             });
+        if rescan_llama_vers
+            && !self
+                .llama_versions_busy
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let slot = self.llama_versions.clone();
+            let vbusy = self.llama_versions_busy.clone();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _guard = proc::BusyGuard::new(vbusy);
+                let list = engine::list_llama_versions();
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(list);
+                }
+                ctx.request_repaint();
+            });
+        }
+        if let Some(ver) = switch_llama_ver {
+            let pstr = ver.path.display().to_string();
+            let label = if ver.tag.is_empty() {
+                ver.slot_name.clone()
+            } else {
+                ver.tag.clone()
+            };
+            self.config.llama_path = pstr;
+            self.llama_ver = None;
+            self.confirm_del_llama_ver = None;
+            if self.save_config() {
+                self.sync_path_env_files();
+                self.set_msg(crate::tf!("已切换 llama.cpp 到 {}", label), false);
+            }
+        }
+        if let Some(ver) = delete_llama_ver {
+            self.confirm_del_llama_ver = None;
+            let was_active = !cur_llama.is_empty()
+                && script::paths_same_model(&ver.path.to_string_lossy(), &cur_llama);
+            match engine::delete_llama_version(&ver.path) {
+                Ok(()) => {
+                    let updated_list = engine::list_llama_versions();
+                    if was_active {
+                        if let Some(next) = updated_list.first() {
+                            self.config.llama_path = next.path.display().to_string();
+                        } else {
+                            self.config.llama_path.clear();
+                        }
+                        self.llama_ver = None;
+                        let _ = self.save_config();
+                        self.sync_path_env_files();
+                    }
+                    if let Ok(mut g) = self.llama_versions.lock() {
+                        *g = Some(updated_list);
+                    }
+                    let label = if ver.tag.is_empty() {
+                        ver.slot_name.clone()
+                    } else {
+                        ver.tag.clone()
+                    };
+                    self.set_msg(crate::tf!("已删除 llama.cpp 版本 {}", label), false);
+                }
+                Err(e) => self.set_msg(e, true),
+            }
+        }
 
         ui.add_space(8.0);
 
@@ -1304,19 +1515,23 @@ impl App {
         }
 
         if act_llama {
-            match engine::spawn_llama_update() {
-                Ok(_) => {
-                    self.engine_applied = false;
-                    self.engine_job = engine::Job {
-                        running: true,
-                        kind: "llama".to_string(),
-                        phase: i18n::t("检测中…").to_string(),
-                        ..Default::default()
-                    };
-                    self.engine_poll_at = std::time::Instant::now();
-                    self.set_msg(i18n::t("已开始下载 llama.cpp，进度见下方"), false);
+            if self.any_llama_active() {
+                self.set_msg(i18n::t("请先停止正在运行的 llama.cpp 模型，再更新引擎"), true);
+            } else {
+                match engine::spawn_llama_update() {
+                    Ok(_) => {
+                        self.engine_applied = false;
+                        self.engine_job = engine::Job {
+                            running: true,
+                            kind: "llama".to_string(),
+                            phase: i18n::t("检测中…").to_string(),
+                            ..Default::default()
+                        };
+                        self.engine_poll_at = std::time::Instant::now();
+                        self.set_msg(i18n::t("已开始下载 llama.cpp，进度见下方"), false);
+                    }
+                    Err(e) => self.set_msg(crate::tf!("启动失败：{}", e), true),
                 }
-                Err(e) => self.set_msg(crate::tf!("启动失败：{}", e), true),
             }
         }
         if act_strata {
@@ -1748,7 +1963,7 @@ impl App {
             };
             ui.label(egui::RichText::new(format!("{:.1} ms", ms)).color(color).strong());
             ui.label(
-                egui::RichText::new(i18n::t("（静止时 2 秒才绘一帧，数值会到 1000 上下，正常）")).weak(),
+                egui::RichText::new(i18n::t("（单帧 UI 构建耗时，正常应 <16ms；后台空闲时不再误算休眠间隔）")).weak(),
             );
         });
 
@@ -1757,6 +1972,23 @@ impl App {
         self.about_body(ui);
     }
 
+    /// 判断当前是否有任意 llama.cpp 脚本或模型库直启实例正在运行或加载中。
+    fn any_llama_active(&self) -> bool {
+        if self.scripts.iter().any(|s| {
+            s.kind == script::ScriptKind::Llama
+                && (s.running || s.loading || self.launching.contains(&script::script_key(s)))
+        }) {
+            return true;
+        }
+        self.model_states.iter().any(|(name, (r, l, _))| {
+            (*r || *l)
+                && self
+                    .model_store
+                    .models
+                    .iter()
+                    .any(|m| m.name == *name && script::resolve_engine(m) != "strata")
+        })
+    }
 }
 
 fn strata_engine_exe_cache(

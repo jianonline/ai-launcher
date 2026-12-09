@@ -1,7 +1,7 @@
 //! 界面子模块：按功能区拆分自原 main.rs。
 
 mod helpers;
-mod library;
+pub(crate) mod library;
 mod logs;
 mod panels;
 mod settings;

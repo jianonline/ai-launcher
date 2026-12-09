@@ -16,7 +16,7 @@ pub(super) use gguf::{estimate_ctx, parse_bench_tg};
 pub(super) use strata_cfg::resolve_strata_server_entry;
 
 /// 调参参数（对齐最新 llama-server 常用参数与加速开关）。只针对 llama.cpp 组。
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct TuneParams {
     pub ctx: String,              // -c / --ctx-size
     pub kv: String,               // -ctk/-ctv
@@ -1312,7 +1312,7 @@ pub enum LlamaScenePreset {
     LongCtx,
     /// q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256 + 单并发
     CodeThink,
-    /// 64k 上下文（若未填）+ q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发
+    /// -ngl 99 + draft-mtp(3) + 64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek + 缓存复用 256 + 单并发
     Qwen4Rec,
     /// q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存
     MultiSlot,
@@ -1340,6 +1340,21 @@ impl LlamaScenePreset {
             Self::Qwen4Rec => {
                 if p.ctx.trim().is_empty() {
                     p.ctx = "65536".to_string();
+                }
+                if p.ngl.trim().is_empty() || p.ngl.trim() == "0" {
+                    p.ngl = "99".to_string();
+                }
+                if p.batch.trim().is_empty() {
+                    p.batch = "2048".to_string();
+                }
+                if p.ubatch.trim().is_empty() {
+                    p.ubatch = "256".to_string();
+                }
+                if p.spec_type.trim().is_empty() {
+                    p.spec_type = "draft-mtp".to_string();
+                }
+                if p.spec_draft_n_max.trim().is_empty() {
+                    p.spec_draft_n_max = "3".to_string();
                 }
                 p.kv = "q8_0".to_string();
                 p.fa = "on".to_string();
@@ -1380,6 +1395,21 @@ impl LlamaScenePreset {
             Self::Qwen4Rec => {
                 if p.ctx.trim().is_empty() {
                     p.ctx = "65536".to_string();
+                }
+                if p.ngl.trim().is_empty() || p.ngl.trim() == "0" {
+                    p.ngl = "99".to_string();
+                }
+                if p.batch.trim().is_empty() {
+                    p.batch = "2048".to_string();
+                }
+                if p.ubatch.trim().is_empty() {
+                    p.ubatch = "256".to_string();
+                }
+                if p.spec_type.trim().is_empty() {
+                    p.spec_type = "draft-mtp".to_string();
+                }
+                if p.spec_draft_n_max.trim().is_empty() {
+                    p.spec_draft_n_max = "3".to_string();
                 }
                 p.kv = "q8_0".to_string();
                 p.fa = "on".to_string();

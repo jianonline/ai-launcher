@@ -539,6 +539,7 @@ impl App {
             last_used: 0,
             file_size,
             tags: Vec::new(),
+            ..Default::default()
         };
         self.model_store.upsert(model);
         if self.save_models() {

@@ -457,6 +457,23 @@ impl App {
                 BgUiResult::PickedStrataTokenizerDir { dir: None, .. } => {}
                 BgUiResult::QuickChatDone { target_key, res } => {
                     self.quick_chat_busy = false;
+                    if let Some(mname) = target_key.strip_prefix("m:") {
+                        if let Ok(ref rep) = res {
+                            if let Some(tg) = rep.tps.filter(|x| x.is_finite() && *x > 0.0) {
+                                if let Some(entry) =
+                                    self.model_store.models.iter_mut().find(|x| x.name == mname)
+                                {
+                                    let eng = script::resolve_engine(entry);
+                                    entry.record_engine_bench(
+                                        eng,
+                                        rep.prompt_tps.unwrap_or(0.0),
+                                        tg,
+                                    );
+                                }
+                                let _ = self.save_models();
+                            }
+                        }
+                    }
                     self.quick_chat_result = Some((target_key, res));
                 }
                 BgUiResult::PickedStrataJsonForScript { script_path, path: Some(new_json) } => {
@@ -580,6 +597,9 @@ impl App {
                         0 | 5 => {
                             self.config.llama_path = script::resolve_llama_dir(&raw);
                             self.llama_ver = None;
+                            if let Ok(mut g) = self.llama_versions.lock() {
+                                *g = None;
+                            }
                             match self.config.save() {
                                 Ok(_) => {
                                     self.sync_path_env_files();
@@ -822,6 +842,10 @@ impl App {
                 self.engine_applied = true;
                 if job.kind == "llama" {
                     self.config.llama_path = job.new_path.clone();
+                    self.llama_ver = None;
+                    if let Ok(mut g) = self.llama_versions.lock() {
+                        *g = None;
+                    }
                     self.set_msg(crate::tf!("llama.cpp 已更新到 {}", job.version), false);
                 } else if job.kind == "strata" {
                     self.config.strata_path = job.new_path.clone();

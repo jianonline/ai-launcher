@@ -477,30 +477,34 @@ impl App {
                                     s.running,
                                 )
                             };
-                            let linked_model_tip = self
-                                .scripts
-                                .iter()
-                                .find(|full| full.path == s.path)
-                                .and_then(|full| self.find_linked_model_for_script(ctx, full))
-                                .map(|lm| {
-                                    let (mr, ml, mp) = self.model_state(lm);
-                                    if !s.running && !s.loading && (mr || ml) {
-                                        crate::tf!("关联模型库：{}（运行中 :{}）", lm.name, mp)
-                                    } else {
-                                        crate::tf!("关联模型库：{}", lm.name)
+                            if resp.hovered() {
+                                let linked_model_tip = self
+                                    .scripts
+                                    .iter()
+                                    .find(|full| full.path == s.path)
+                                    .and_then(|full| self.find_linked_model_for_script(ctx, full))
+                                    .map(|lm| {
+                                        let (mr, ml, mp) = self.model_state(lm);
+                                        if !s.running && !s.loading && (mr || ml) {
+                                            crate::tf!("关联模型库：{}（运行中 :{}）", lm.name, mp)
+                                        } else {
+                                            crate::tf!("关联模型库：{}", lm.name)
+                                        }
+                                    });
+                                match (&broken_reason, &linked_model_tip) {
+                                    (Some(reason), Some(ltip)) => {
+                                        resp = resp.on_hover_text(format!("{}\n{}", reason, ltip));
                                     }
-                                });
-                            match (&broken_reason, &linked_model_tip) {
-                                (Some(reason), Some(ltip)) => {
-                                    resp = resp.on_hover_text(format!("{}\n{}", reason, ltip));
+                                    (Some(reason), None) => {
+                                        resp = resp.on_hover_text(reason);
+                                    }
+                                    (None, Some(ltip)) => {
+                                        resp = resp.on_hover_text(ltip);
+                                    }
+                                    (None, None) => {}
                                 }
-                                (Some(reason), None) => {
-                                    resp = resp.on_hover_text(reason);
-                                }
-                                (None, Some(ltip)) => {
-                                    resp = resp.on_hover_text(ltip);
-                                }
-                                (None, None) => {}
+                            } else if let Some(reason) = &broken_reason {
+                                resp = resp.on_hover_text(reason);
                             }
                             if resp.clicked() {
                                 if shift_held {
@@ -593,30 +597,31 @@ impl App {
 
                     // 第二段：模型库模型（按解析出的实际引擎匹配「全部」「llama」「strata」筛选，支持自定义标签筛选，收藏置顶排前并透出微标）
                     if !self.model_store.models.is_empty() && !self.sidebar_broken_only {
-                        let mut models: Vec<(LlamaModel, crate::ui::library::ModelTags)> = self
+                        let mut model_rows: Vec<(usize, crate::ui::library::ModelTags)> = self
                             .model_store
                             .models
                             .iter()
-                            .filter(|m| match self.filter {
+                            .enumerate()
+                            .filter(|(_, m)| match self.filter {
                                 Filter::All => true,
                                 Filter::Kind(ScriptKind::Llama) => script::resolve_engine(m) != "strata",
                                 Filter::Kind(ScriptKind::Strata) => script::resolve_engine(m) == "strata",
                                 _ => false,
                             })
-                            .filter(|m| {
+                            .filter(|(_, m)| {
                                 !tag_filter_active
                                     || m.tags
                                         .iter()
                                         .any(|t| t.eq_ignore_ascii_case(&self.sidebar_tag_filter))
                             })
-                            .filter(|m| {
+                            .filter(|(_, m)| {
                                 if !self.sidebar_running_only {
                                     return true;
                                 }
                                 let (r, l, _) = self.model_state(m);
                                 r || l
                             })
-                            .filter_map(|m| {
+                            .filter_map(|(idx, m)| {
                                 let tags = crate::ui::library::classify_model(m);
                                 let hit = search_q.is_empty()
                                     || m.name.to_ascii_lowercase().contains(&search_q)
@@ -634,20 +639,29 @@ impl App {
                                             || si.shape.to_ascii_lowercase().contains(&search_q)
                                     });
                                 if hit {
-                                    Some((m.clone(), tags))
+                                    Some((idx, tags))
                                 } else {
                                     None
                                 }
                             })
                             .collect();
-                        models.sort_by_key(|a| std::cmp::Reverse(a.0.pinned));
-                        if !models.is_empty() {
+                        model_rows.sort_by_key(|a| std::cmp::Reverse(self.model_store.models[a.0].pinned));
+                        if !model_rows.is_empty() {
                             shown_any = true;
                             ui.add_space(6.0);
                             theme::section(ui, i18n::t("模型库"));
                             let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
-                            for (m, tags) in models.iter() {
-                                let item = SelectedItem::Model(m.name.clone());
+                            for (idx, tags) in model_rows.iter() {
+                                let (m_name, m_path, m_pinned, m_is_strata_file) = {
+                                    let m = &self.model_store.models[*idx];
+                                    (
+                                        m.name.clone(),
+                                        m.path.clone(),
+                                        m.pinned,
+                                        script::is_strata_file(&m.path),
+                                    )
+                                };
+                                let item = SelectedItem::Model(m_name.clone());
                                 if self.editing.as_ref() == Some(&item) {
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.editing_buf)
@@ -668,13 +682,13 @@ impl App {
                                 let is_sel = if self.sidebar_multi_mode {
                                     self.sidebar_selected.contains(&item)
                                 } else {
-                                    matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m.name)
+                                    matches!(&self.selected, Some(SelectedItem::Model(n)) if n == &m_name)
                                 };
                                 visible_items.push(item.clone());
                                 // 读取 refresh_state() 预计算的模型运行态与生效端口
-                                let (running, loading, mport_owned) = self.model_state(m);
+                                let (running, loading, mport_owned) = self.model_state(&self.model_store.models[*idx]);
                                 let mport = &mport_owned;
-                                let file_exists = model_file_status_cached(ui.ctx(), &m.path)
+                                let file_exists = model_file_status_cached(ui.ctx(), &m_path)
                                     .map(|(e, _)| e)
                                     .unwrap_or(true);
                                 let dot_color = if running {
@@ -689,10 +703,8 @@ impl App {
                                 let (badge, badge_color) = if !file_exists {
                                     (i18n::t("缺失").to_string(), theme::ERR)
                                 } else {
-                                    let fallback_quant = if tags.quant.is_empty()
-                                        && !script::is_strata_file(&m.path)
-                                    {
-                                        gguf_meta_cached(ui.ctx(), &m.path)
+                                    let fallback_quant = if tags.quant.is_empty() && !m_is_strata_file {
+                                        gguf_meta_cached(ui.ctx(), &m_path)
                                             .and_then(|g| g.quant_name())
                                     } else {
                                         None
@@ -708,14 +720,14 @@ impl App {
                                         }
                                         theme::model_list_row(
                                             ui,
-                                            &m.name,
+                                            &m_name,
                                             &badge,
                                             badge_color,
                                             &format!(":{}", mport),
                                             dot_color,
                                             is_sel,
                                             running,
-                                            m.pinned,
+                                            m_pinned,
                                             !file_exists,
                                         )
                                     })
@@ -723,45 +735,47 @@ impl App {
                                 } else {
                                     theme::model_list_row(
                                         ui,
-                                        &m.name,
+                                        &m_name,
                                         &badge,
                                         badge_color,
                                         &format!(":{}", mport),
                                         dot_color,
                                         is_sel,
                                         running,
-                                        m.pinned,
+                                        m_pinned,
                                         !file_exists,
                                     )
                                 };
-                                let mut tip_parts: Vec<String> = vec![
-                                    m.name.clone(),
-                                    tags.engine.to_string(),
-                                    tags.category.label().to_string(),
-                                ];
-                                if !tags.size_tag.is_empty() {
-                                    tip_parts.push(tags.size_tag.clone());
-                                }
-                                if !badge.is_empty() && file_exists {
-                                    tip_parts.push(badge.clone());
-                                }
-                                if !file_exists {
-                                    tip_parts.push(i18n::t("⚠ 文件缺失").to_string());
-                                }
-                                if let Some(ls) = self.find_linked_script_for_model(ctx, m) {
-                                    let lno = format!("{}{}", script::no_prefix(ls.kind), ls.num);
-                                    if !running && !loading && (ls.running || ls.loading) {
-                                        tip_parts.push(crate::tf!(
-                                            "关联脚本：{} · {}（运行中 :{}）",
-                                            lno,
-                                            ls.name,
-                                            ls.port
-                                        ));
-                                    } else {
-                                        tip_parts.push(crate::tf!("关联脚本：{} · {}", lno, ls.name));
+                                if resp.hovered() {
+                                    let mut tip_parts: Vec<String> = vec![
+                                        m_name.clone(),
+                                        tags.engine.to_string(),
+                                        tags.category.label().to_string(),
+                                    ];
+                                    if !tags.size_tag.is_empty() {
+                                        tip_parts.push(tags.size_tag.clone());
                                     }
+                                    if !badge.is_empty() && file_exists {
+                                        tip_parts.push(badge.clone());
+                                    }
+                                    if !file_exists {
+                                        tip_parts.push(i18n::t("⚠ 文件缺失").to_string());
+                                    }
+                                    if let Some(ls) = self.find_linked_script_for_model(ctx, &self.model_store.models[*idx]) {
+                                        let lno = format!("{}{}", script::no_prefix(ls.kind), ls.num);
+                                        if !running && !loading && (ls.running || ls.loading) {
+                                            tip_parts.push(crate::tf!(
+                                                "关联脚本：{} · {}（运行中 :{}）",
+                                                lno,
+                                                ls.name,
+                                                ls.port
+                                            ));
+                                        } else {
+                                            tip_parts.push(crate::tf!("关联脚本：{} · {}", lno, ls.name));
+                                        }
+                                    }
+                                    resp = resp.on_hover_text(tip_parts.join(" · "));
                                 }
-                                resp = resp.on_hover_text(tip_parts.join(" · "));
                                 if resp.clicked() {
                                     if shift_held {
                                         range_select_to = Some(item.clone());
@@ -770,7 +784,7 @@ impl App {
                                     } else if cmd_held {
                                         enter_multi_with = Some(item.clone());
                                     } else {
-                                        to_select = Some(SelectedItem::Model(m.name.clone()));
+                                        to_select = Some(SelectedItem::Model(m_name.clone()));
                                         self.sidebar_anchor = Some(item.clone());
                                         let now = std::time::Instant::now();
                                         let dbl = matches!(
@@ -780,7 +794,7 @@ impl App {
                                         );
                                         if dbl {
                                             self.editing = Some(item.clone());
-                                            self.editing_buf = m.name.clone();
+                                            self.editing_buf = m_name.clone();
                                             self.edit_focus = true;
                                             self.last_click = None;
                                         } else {
@@ -788,7 +802,7 @@ impl App {
                                         }
                                     }
                                 }
-                                let is_strata_m = script::resolve_engine(m) == "strata";
+                                let is_strata_m = tags.engine == "Strata";
                                 let can_start_m = file_exists && (is_strata_m || !side_llama_dir.is_empty());
                                 resp.context_menu(|ui| {
                                     let active = running || loading;
@@ -797,7 +811,7 @@ impl App {
                                             .add_enabled(!side_action_busy, egui::Button::new(i18n::t("停止")))
                                             .clicked()
                                         {
-                                            ctx_stop_model = Some(m.name.clone());
+                                            ctx_stop_model = Some(m_name.clone());
                                             ui.close_menu();
                                         }
                                     } else if ui
@@ -807,24 +821,27 @@ impl App {
                                         )
                                         .clicked()
                                     {
-                                        ctx_start_model = Some(m.name.clone());
+                                        ctx_start_model = Some(m_name.clone());
                                         ui.close_menu();
                                     }
-                                    let pin_lbl = if m.pinned {
+                                    let pin_lbl = if m_pinned {
                                         i18n::t("取消收藏")
                                     } else {
                                         i18n::t("置顶收藏")
                                     };
                                     if ui.button(pin_lbl).clicked() {
-                                        ctx_pin_model = Some(m.name.clone());
+                                        ctx_pin_model = Some(m_name.clone());
                                         ui.close_menu();
                                     }
                                     if !sidebar_custom_tags.is_empty() {
                                         ui.menu_button(i18n::t("标签"), |ui| {
                                             for (tag, _) in &sidebar_custom_tags {
-                                                let has = m.tags.iter().any(|t| t.eq_ignore_ascii_case(tag));
+                                                let has = self.model_store.models[*idx]
+                                                    .tags
+                                                    .iter()
+                                                    .any(|t| t.eq_ignore_ascii_case(tag));
                                                 if ui.selectable_label(has, format!("#{}", tag)).clicked() {
-                                                    ctx_toggle_tag_model = Some((m.name.clone(), tag.clone()));
+                                                    ctx_toggle_tag_model = Some((m_name.clone(), tag.clone()));
                                                     ui.close_menu();
                                                 }
                                             }
@@ -835,11 +852,11 @@ impl App {
                                             .add_enabled(!side_picking && !active, egui::Button::new(i18n::t("重新定位")))
                                             .clicked()
                                     {
-                                        ctx_relocate_model = Some(m.name.clone());
+                                        ctx_relocate_model = Some(m_name.clone());
                                         ui.close_menu();
                                     }
                                     if ui.button(i18n::t("查看日志")).clicked() {
-                                        ctx_log_model = Some(m.name.clone());
+                                        ctx_log_model = Some(m_name.clone());
                                         ui.close_menu();
                                     }
                                     if file_exists
@@ -849,17 +866,17 @@ impl App {
                                             .add_enabled(!active && !tune_busy, egui::Button::new(i18n::t("自动调优")))
                                             .clicked()
                                     {
-                                        ctx_tune_model = Some(m.name.clone());
+                                        ctx_tune_model = Some(m_name.clone());
                                         ui.close_menu();
                                     }
                                     ui.separator();
                                     if ui.button(i18n::t("打开所在位置")).clicked() {
-                                        reveal_target = Some(std::path::PathBuf::from(&m.path));
+                                        reveal_target = Some(std::path::PathBuf::from(&m_path));
                                         ui.close_menu();
                                     }
                                     if ui.button(i18n::t("改名")).clicked() {
                                         self.editing = Some(item.clone());
-                                        self.editing_buf = m.name.clone();
+                                        self.editing_buf = m_name.clone();
                                         self.edit_focus = true;
                                         ui.close_menu();
                                     }
@@ -869,11 +886,11 @@ impl App {
                                         ui.close_menu();
                                     }
                                     if ui.button(i18n::t("复制启动命令")).clicked() {
-                                        copy_cmd_model = Some(m.name.clone());
+                                        copy_cmd_model = Some(m_name.clone());
                                         ui.close_menu();
                                     }
                                     if ui.button(i18n::t("导出为脚本")).clicked() {
-                                        ctx_export_model = Some(m.name.clone());
+                                        ctx_export_model = Some(m_name.clone());
                                         ui.close_menu();
                                     }
                                     ui.separator();
@@ -891,7 +908,7 @@ impl App {
                                         )
                                         .clicked()
                                     {
-                                        delete_target = Some(SelectedItem::Model(m.name.clone()));
+                                        delete_target = Some(SelectedItem::Model(m_name.clone()));
                                         ui.close_menu();
                                     }
                                 });

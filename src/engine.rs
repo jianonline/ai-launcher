@@ -154,9 +154,79 @@ fn ps_quote(p: &str) -> String {
     format!("'{}'", p.replace('\'', "''"))
 }
 
-/// llama.cpp 当前目录的版本标签（`llama-b12833-windows-cuda135-x64` → `b12833`）。
+/// 自动更新保留的 llama.cpp 最大历史槽位数（`latest` + `prev-1` + `prev-2`）。
+pub const MAX_LLAMA_VERSIONS: usize = 3;
+pub const LLAMA_LATEST_DIR: &str = "latest";
+pub const LLAMA_PREV_DIRS: [&str; 2] = ["prev-1", "prev-2"];
+pub const LLAMA_VERSION_FILE: &str = "version.txt";
+
+/// 已安装在 `llamacpp/` 目录下的单个 llama.cpp 版本条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LlamaInstalledVersion {
+    /// 槽位名（`latest` / `prev-1` / `prev-2`）或旧版 `llama-b*` 目录名
+    pub slot_name: String,
+    /// 版本标签（优先读 `version.txt`，回落从目录名提取 `b<数字>`）
+    pub tag: String,
+    /// 实际引擎目录路径（含 `llama-server` 时为其所在目录）
+    pub path: PathBuf,
+    /// 占用磁盘字节数
+    pub size_bytes: u64,
+    /// 是否为旧版 `llama-b*` 命名目录
+    pub is_legacy: bool,
+}
+
+fn dir_size_bounded(dir: &std::path::Path, depth: u8) -> u64 {
+    if depth == 0 {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            total = total.saturating_add(dir_size_bounded(&entry.path(), depth - 1));
+        }
+    }
+    total
+}
+
+/// 读取目录下的 `version.txt` 第一行非空版本号；没有则返回 None。
+fn read_version_txt(dir: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(LLAMA_VERSION_FILE)).ok()?;
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())?
+        .to_string();
+    Some(line)
+}
+
+/// llama.cpp 当前目录的版本标签：优先读取目录内 `version.txt`，
+/// 否则从目录名提取 `b<数字>`（兼容旧版 `llama-b12833-windows-cuda135-x64`）。
 pub fn llama_tag_of(dir: &str) -> String {
-    let name = std::path::Path::new(dir)
+    let t = dir.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let p = std::path::Path::new(t);
+    if let Some(v) = read_version_txt(p) {
+        return v;
+    }
+    if let Some(parent) = p.parent() {
+        if let Some(v) = read_version_txt(parent) {
+            return v;
+        }
+    }
+    let name = p
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -174,6 +244,162 @@ pub fn llama_tag_of(dir: &str) -> String {
         i += 1;
     }
     String::new()
+}
+
+/// 扫描指定根目录（如 `llamacpp/`）下所有已保存的 llama.cpp 版本（固定槽位优先，兼容旧版目录）。
+pub fn list_llama_versions_in(root: &std::path::Path) -> Vec<LlamaInstalledVersion> {
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return out;
+    }
+    let push_slot = |dir: PathBuf, slot_name: String, is_legacy: bool, out: &mut Vec<LlamaInstalledVersion>| {
+        let resolved = crate::script::resolve_llama_dir(&dir.to_string_lossy());
+        if resolved.is_empty() {
+            return;
+        }
+        let resolved_p = PathBuf::from(&resolved);
+        let mut tag = llama_tag_of(&resolved);
+        if tag.is_empty() {
+            tag = llama_tag_of(&dir.to_string_lossy());
+        }
+        let size_bytes = dir_size_bounded(&dir, 4);
+        out.push(LlamaInstalledVersion {
+            slot_name,
+            tag,
+            path: resolved_p,
+            size_bytes,
+            is_legacy,
+        });
+    };
+
+    for slot in [LLAMA_LATEST_DIR, LLAMA_PREV_DIRS[0], LLAMA_PREV_DIRS[1]] {
+        let p = root.join(slot);
+        if p.is_dir() {
+            push_slot(p, slot.to_string(), false, &mut out);
+        }
+    }
+
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return out;
+    };
+    let mut legacy_dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_dir() {
+                return false;
+            }
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            !matches!(
+                name.as_str(),
+                "latest" | "prev-1" | "prev-2" | "downloads" | "_rot_latest" | "latest.old"
+            ) && !name.starts_with("_tmp-")
+                && !name.ends_with(".old")
+        })
+        .collect();
+    legacy_dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    for p in legacy_dirs {
+        let slot_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        push_slot(p, slot_name, true, &mut out);
+    }
+    out
+}
+
+/// 扫描程序默认 `llamacpp/` 目录下已保存的 llama.cpp 版本列表。
+pub fn list_llama_versions() -> Vec<LlamaInstalledVersion> {
+    list_llama_versions_in(&llama_root())
+}
+
+/// 安全删除 `root`（`llamacpp/`）下的某个版本目录（禁止删除 `downloads` 或越界路径）。
+pub fn delete_llama_version_in(root: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| crate::tf!("无法访问引擎目录：{}", e))?;
+    // target 可能指向子目录（如 build/bin），往上回溯到 root 的直接子目录再删整个版本包
+    let canon_target = std::fs::canonicalize(target)
+        .map_err(|e| crate::tf!("目标版本目录不存在：{}", e))?;
+    let rel = canon_target
+        .strip_prefix(&canon_root)
+        .map_err(|_| crate::i18n::t("拒绝删除：目标不在 llamacpp 管理目录内").to_string())?;
+    let Some(first_comp) = rel.components().next() else {
+        return Err(crate::i18n::t("拒绝删除引擎根目录本身").to_string());
+    };
+    let slot_dir = root.join(first_comp.as_os_str());
+    let slot_name = first_comp
+        .as_os_str()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if slot_name == "downloads" || slot_name.is_empty() {
+        return Err(crate::i18n::t("拒绝删除 downloads 缓存目录").to_string());
+    }
+    let meta = std::fs::symlink_metadata(&slot_dir)
+        .map_err(|e| crate::tf!("读取版本目录失败：{}", e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(crate::i18n::t("目标不是有效目录").to_string());
+    }
+    std::fs::remove_dir_all(&slot_dir)
+        .map_err(|e| crate::tf!("删除失败（请先停止占用该引擎的模型）：{}", e))
+}
+
+/// 删除程序 `llamacpp/` 目录下的指定版本。
+pub fn delete_llama_version(target: &std::path::Path) -> Result<(), String> {
+    delete_llama_version_in(&llama_root(), target)
+}
+
+/// 将新解压出的引擎目录装入 `root/latest` 并轮转最多 3 份历史版本（`latest` → `prev-1` → `prev-2`）。
+#[cfg(test)]
+pub(crate) fn rotate_llama_install_dir(
+    root: &std::path::Path,
+    src_dir: &std::path::Path,
+    tag: &str,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let dst = root.join(LLAMA_LATEST_DIR);
+    let prev1 = root.join(LLAMA_PREV_DIRS[0]);
+    let prev2 = root.join(LLAMA_PREV_DIRS[1]);
+    let bak = root.join("latest.old");
+    let rot_tmp = root.join("_rot_latest");
+    let _ = std::fs::remove_dir_all(&bak);
+    let _ = std::fs::remove_dir_all(&rot_tmp);
+
+    let old_tag = read_version_txt(&dst).unwrap_or_default();
+    let same_tag = !old_tag.is_empty() && old_tag == tag.trim();
+    if same_tag && dst.is_dir() {
+        std::fs::rename(&dst, &bak)?;
+        if let Err(e) = std::fs::rename(src_dir, &dst) {
+            let _ = std::fs::rename(&bak, &dst);
+            return Err(e);
+        }
+        let _ = std::fs::write(dst.join(LLAMA_VERSION_FILE), tag.trim().as_bytes());
+        let _ = std::fs::remove_dir_all(&bak);
+    } else {
+        let had_latest = dst.is_dir();
+        if had_latest {
+            std::fs::rename(&dst, &rot_tmp)?;
+        }
+        if let Err(e) = std::fs::rename(src_dir, &dst) {
+            if had_latest {
+                let _ = std::fs::rename(&rot_tmp, &dst);
+            }
+            return Err(e);
+        }
+        let _ = std::fs::write(dst.join(LLAMA_VERSION_FILE), tag.trim().as_bytes());
+        if had_latest && rot_tmp.is_dir() {
+            if prev1.is_dir() {
+                let _ = std::fs::remove_dir_all(&prev2);
+                let _ = std::fs::rename(&prev1, &prev2);
+            }
+            let _ = std::fs::rename(&rot_tmp, &prev1);
+        }
+    }
+    Ok(dst)
 }
 
 #[cfg(target_os = "windows")]
@@ -465,21 +691,60 @@ try {{
     throw '压缩包里没有 llama-server.exe'
   }}
   $srcDir = $exe.Directory.FullName
-  $dst = Join-Path $root ('llama-' + $pick.tag)
-  $bak = $dst + '.old'
+  $dst = Join-Path $root 'latest'
+  $prev1 = Join-Path $root 'prev-1'
+  $prev2 = Join-Path $root 'prev-2'
+  $verFile = Join-Path $dst 'version.txt'
+  $oldTag = ''
+  if (Test-Path $verFile) {{
+    $oldTag = ([IO.File]::ReadAllText($verFile).Trim())
+  }}
+  $sameTag = (-not [string]::IsNullOrEmpty($oldTag)) -and ($oldTag -eq $pick.tag)
+  $bak = Join-Path $root 'latest.old'
+  $rotTmp = Join-Path $root '_rot_latest'
   if (Test-Path $bak) {{ Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }}
-  $hadOld = Test-Path $dst
-  if ($hadOld) {{ Move-Item -LiteralPath $dst -Destination $bak -Force }}
-  try {{
-    New-Item -ItemType Directory -Force -Path $dst | Out-Null
-    Get-ChildItem -Path $srcDir -Force | Move-Item -Destination $dst -Force
-    if ($hadOld) {{ Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }}
-  }} catch {{
-    Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
-    if ($hadOld -and (Test-Path $bak)) {{ Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue }}
-    throw
+  if (Test-Path $rotTmp) {{ Remove-Item $rotTmp -Recurse -Force -ErrorAction SilentlyContinue }}
+  if ($sameTag -and (Test-Path $dst)) {{
+    Move-Item -LiteralPath $dst -Destination $bak -Force
+    try {{
+      New-Item -ItemType Directory -Force -Path $dst | Out-Null
+      Get-ChildItem -Path $srcDir -Force | Move-Item -Destination $dst -Force
+      [IO.File]::WriteAllText((Join-Path $dst 'version.txt'), $pick.tag, (New-Object System.Text.UTF8Encoding($false)))
+      if (Test-Path $bak) {{ Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }}
+    }} catch {{
+      Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
+      if (Test-Path $bak) {{ Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue }}
+      throw
+    }}
+  }} else {{
+    $hadLatest = Test-Path $dst
+    if ($hadLatest) {{ Move-Item -LiteralPath $dst -Destination $rotTmp -Force }}
+    try {{
+      New-Item -ItemType Directory -Force -Path $dst | Out-Null
+      Get-ChildItem -Path $srcDir -Force | Move-Item -Destination $dst -Force
+      [IO.File]::WriteAllText((Join-Path $dst 'version.txt'), $pick.tag, (New-Object System.Text.UTF8Encoding($false)))
+      if ($hadLatest -and (Test-Path $rotTmp)) {{
+        if (Test-Path $prev1) {{
+          if (Test-Path $prev2) {{ Remove-Item $prev2 -Recurse -Force -ErrorAction SilentlyContinue }}
+          Move-Item -LiteralPath $prev1 -Destination $prev2 -Force
+        }}
+        Move-Item -LiteralPath $rotTmp -Destination $prev1 -Force
+      }}
+    }} catch {{
+      Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
+      if ($hadLatest -and (Test-Path $rotTmp)) {{ Move-Item -LiteralPath $rotTmp -Destination $dst -Force -ErrorAction SilentlyContinue }}
+      throw
+    }}
   }}
   Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  $dlDir = Join-Path $root 'downloads'
+  if (Test-Path $dlDir) {{
+    Get-ChildItem -Path $dlDir -File -ErrorAction SilentlyContinue |
+      Where-Object {{ $_.Name -like '*.zip' -or $_.Name -like '*.tar.gz' -or $_.Name -like '*.tgz' }} |
+      Sort-Object LastWriteTimeUtc -Descending |
+      Select-Object -Skip 3 |
+      Remove-Item -Force -ErrorAction SilentlyContinue
+  }}
   SetProg '完成' 100 ('已安装 llama.cpp ' + $pick.tag) $true $true $pick.tag $dst
 }} catch {{
   SetProg '失败' 0 $_.Exception.Message $true $false '' ''
@@ -788,22 +1053,58 @@ if [ -z "$server_bin" ]; then
 fi
 
 src_dir="$(dirname "$server_bin")"
-dst="$root/llama-$tag"
-bak="${{dst}}.old"
-rm -rf "$bak"
-had_old=0
-if [ -d "$dst" ]; then
-  mv -f "$dst" "$bak" && had_old=1
+dst="$root/latest"
+prev1="$root/prev-1"
+prev2="$root/prev-2"
+bak="$root/latest.old"
+rot_tmp="$root/_rot_latest"
+old_tag=""
+if [ -f "$dst/version.txt" ]; then
+  old_tag="$(tr -d '\r\n' < "$dst/version.txt" 2>/dev/null || true)"
 fi
-if mv -f "$src_dir" "$dst"; then
-  [ "$had_old" = "1" ] && rm -rf "$bak" 2>/dev/null || true
+rm -rf "$bak" "$rot_tmp"
+if [ -n "$old_tag" ] && [ "$old_tag" = "$tag" ] && [ -d "$dst" ]; then
+  if ! mv -f "$dst" "$bak"; then
+    rm -rf "$tmpdir" 2>/dev/null || true
+    fail "备份旧版本目录 $dst 失败"
+  fi
+  if mv -f "$src_dir" "$dst"; then
+    printf '%s' "$tag" > "$dst/version.txt"
+    rm -rf "$bak" 2>/dev/null || true
+  else
+    rm -rf "$dst" 2>/dev/null || true
+    mv -f "$bak" "$dst" 2>/dev/null || true
+    rm -rf "$tmpdir" 2>/dev/null || true
+    fail "移动解压目录到 $dst 失败"
+  fi
 else
-  rm -rf "$dst" 2>/dev/null || true
-  [ "$had_old" = "1" ] && mv -f "$bak" "$dst" 2>/dev/null || true
-  rm -rf "$tmpdir" 2>/dev/null || true
-  fail "移动解压目录到 $dst 失败"
+  had_latest=0
+  if [ -d "$dst" ]; then
+    if mv -f "$dst" "$rot_tmp"; then
+      had_latest=1
+    else
+      rm -rf "$tmpdir" 2>/dev/null || true
+      fail "暂存旧版本目录 $dst 失败"
+    fi
+  fi
+  if mv -f "$src_dir" "$dst"; then
+    printf '%s' "$tag" > "$dst/version.txt"
+    if [ "$had_latest" = "1" ] && [ -d "$rot_tmp" ]; then
+      if [ -d "$prev1" ]; then
+        rm -rf "$prev2" 2>/dev/null || true
+        mv -f "$prev1" "$prev2" 2>/dev/null || true
+      fi
+      mv -f "$rot_tmp" "$prev1" 2>/dev/null || true
+    fi
+  else
+    rm -rf "$dst" 2>/dev/null || true
+    [ "$had_latest" = "1" ] && mv -f "$rot_tmp" "$dst" 2>/dev/null || true
+    rm -rf "$tmpdir" 2>/dev/null || true
+    fail "移动解压目录到 $dst 失败"
+  fi
 fi
 rm -rf "$tmpdir" 2>/dev/null || true
+(cd "$root/downloads" 2>/dev/null && ls -1t *.tar.gz *.tgz *.zip 2>/dev/null | sed -n '4,$p' | while IFS= read -r old_arc; do rm -f "$old_arc"; done) || true
 chmod +x "$dst"/llama-* 2>/dev/null || true
 if command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "$dst" 2>/dev/null || true
@@ -1172,6 +1473,10 @@ mod tests {
         assert!(sh.starts_with("#!/bin/sh\n"));
         assert!(sh.contains("llama-b*-bin-macos-arm64.tar.gz"));
         assert!(sh.contains("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20"));
+        assert!(sh.contains("dst=\"$root/latest\""));
+        assert!(sh.contains("prev1=\"$root/prev-1\""));
+        assert!(sh.contains("prev2=\"$root/prev-2\""));
+        assert!(sh.contains("version.txt"));
         assert!(sh.contains("xattr -dr com.apple.quarantine"));
         assert!(sh.contains("hb_pid=$!"));
     }
@@ -1181,5 +1486,118 @@ mod tests {
         assert!(!has_strata_cmd(""));
         assert!(!has_strata_cmd("   "));
         assert!(!has_strata_cmd("/nonexistent/strata/dir/123456"));
+    }
+
+    #[test]
+    fn llama_tag_of_prefers_version_txt_and_falls_back_to_dirname() {
+        let td = std::env::temp_dir().join(format!("ai_launcher_tag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let latest = td.join("latest");
+        std::fs::create_dir_all(&latest).unwrap();
+        std::fs::write(latest.join(LLAMA_VERSION_FILE), "b13089\n").unwrap();
+        assert_eq!(llama_tag_of(&latest.to_string_lossy()), "b13089");
+        assert_eq!(
+            llama_tag_of(r"D:\llama\llama-b12833-windows-cuda135-x64"),
+            "b12833"
+        );
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn rotate_llama_install_dir_caps_at_three_and_handles_reinstall_and_gaps() {
+        let td = std::env::temp_dir().join(format!("ai_launcher_rot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        let mk_src = |name: &str| {
+            let p = td.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            let bin = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+            std::fs::write(p.join(bin), name.as_bytes()).unwrap();
+            p
+        };
+
+        // 依次安装 b1 -> b2 -> b3 -> b4：始终最多保留 3 份，latest 总是最新
+        let s1 = mk_src("_src1");
+        let dst = rotate_llama_install_dir(&td, &s1, "b100").unwrap();
+        assert_eq!(dst, td.join("latest"));
+        assert_eq!(llama_tag_of(&td.join("latest").to_string_lossy()), "b100");
+        assert!(!td.join("prev-1").exists());
+
+        let s2 = mk_src("_src2");
+        rotate_llama_install_dir(&td, &s2, "b101").unwrap();
+        assert_eq!(llama_tag_of(&td.join("latest").to_string_lossy()), "b101");
+        assert_eq!(llama_tag_of(&td.join("prev-1").to_string_lossy()), "b100");
+
+        let s3 = mk_src("_src3");
+        rotate_llama_install_dir(&td, &s3, "b102").unwrap();
+        assert_eq!(llama_tag_of(&td.join("latest").to_string_lossy()), "b102");
+        assert_eq!(llama_tag_of(&td.join("prev-1").to_string_lossy()), "b101");
+        assert_eq!(llama_tag_of(&td.join("prev-2").to_string_lossy()), "b100");
+
+        let s4 = mk_src("_src4");
+        rotate_llama_install_dir(&td, &s4, "b103").unwrap();
+        assert_eq!(llama_tag_of(&td.join("latest").to_string_lossy()), "b103");
+        assert_eq!(llama_tag_of(&td.join("prev-1").to_string_lossy()), "b102");
+        assert_eq!(llama_tag_of(&td.join("prev-2").to_string_lossy()), "b101");
+
+        // 同版本号重装 b103：prev-1 / prev-2 保持不变，不被顶掉
+        let s4_re = mk_src("_src4_re");
+        rotate_llama_install_dir(&td, &s4_re, "b103").unwrap();
+        assert_eq!(llama_tag_of(&td.join("latest").to_string_lossy()), "b103");
+        assert_eq!(llama_tag_of(&td.join("prev-1").to_string_lossy()), "b102");
+        assert_eq!(llama_tag_of(&td.join("prev-2").to_string_lossy()), "b101");
+
+        // 手动删掉 prev-1 再升级 b104：prev-2 应原样保留，latest 进入 prev-1
+        delete_llama_version_in(&td, &td.join("prev-1")).unwrap();
+        assert!(!td.join("prev-1").exists());
+        let s5 = mk_src("_src5");
+        rotate_llama_install_dir(&td, &s5, "b104").unwrap();
+        assert_eq!(llama_tag_of(&td.join("latest").to_string_lossy()), "b104");
+        assert_eq!(llama_tag_of(&td.join("prev-1").to_string_lossy()), "b103");
+        assert_eq!(llama_tag_of(&td.join("prev-2").to_string_lossy()), "b101");
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn list_and_delete_llama_versions_safety() {
+        let td = std::env::temp_dir().join(format!("ai_launcher_list_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(td.join("downloads")).unwrap();
+        std::fs::write(td.join("downloads").join("llama.zip"), b"123").unwrap();
+
+        let bin = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+        for (dir, ver) in [
+            ("latest", Some("b200")),
+            ("prev-1", Some("b199")),
+            ("llama-b190-win", None),
+        ] {
+            let p = td.join(dir);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join(bin), b"bin").unwrap();
+            if let Some(v) = ver {
+                std::fs::write(p.join(LLAMA_VERSION_FILE), v).unwrap();
+            }
+        }
+
+        let list = list_llama_versions_in(&td);
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert_eq!(list[0].slot_name, "latest");
+        assert_eq!(list[0].tag, "b200");
+        assert!(!list[0].is_legacy);
+        assert_eq!(list[1].slot_name, "prev-1");
+        assert_eq!(list[1].tag, "b199");
+        assert!(!list[1].is_legacy);
+        assert_eq!(list[2].slot_name, "llama-b190-win");
+        assert_eq!(list[2].tag, "b190");
+        assert!(list[2].is_legacy);
+
+        assert!(delete_llama_version_in(&td, &td.join("downloads")).is_err());
+        assert!(delete_llama_version_in(&td, &td).is_err());
+        delete_llama_version_in(&td, &td.join("prev-1")).unwrap();
+        assert!(!td.join("prev-1").exists());
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

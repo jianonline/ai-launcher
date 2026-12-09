@@ -9,6 +9,130 @@ impl App {
         th: theme::Theme,
         shared_list: &[SharedCompanion],
     ) {
+        if self.show_health_panel {
+            let fixable_n = self.health_issues.iter().filter(|x| x.auto_fixable).count();
+            let mut do_re_audit = false;
+            let mut do_fix_all = false;
+            let mut do_close_health = false;
+            let mut fix_one: Option<ModelHealthIssue> = None;
+            let mut jump_model: Option<String> = None;
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let hdr = if self.health_issues.is_empty() {
+                        i18n::t("✓ 模型库体检报告：状态健康").to_string()
+                    } else {
+                        crate::tf!("🩺 模型库体检报告 ({} 项)", self.health_issues.len())
+                    };
+                    ui.label(egui::RichText::new(hdr).strong().size(13.0));
+                    if fixable_n > 0
+                        && ui
+                            .small_button(crate::tf!("一键修复全部可自动项 ({})", fixable_n))
+                            .clicked()
+                    {
+                        do_fix_all = true;
+                    }
+                    if ui.small_button(i18n::t("重新体检")).clicked() {
+                        do_re_audit = true;
+                    }
+                    if ui.small_button(i18n::t("关闭")).clicked() {
+                        do_close_health = true;
+                    }
+                });
+                if self.health_issues.is_empty() {
+                    ui.label(
+                        egui::RichText::new(i18n::t(
+                            "未检测到空 -ngl、显存超限、引擎错配、伴随失效或端口冲突。",
+                        ))
+                        .weak()
+                        .size(11.5),
+                    );
+                } else {
+                    ui.add_space(4.0);
+                    for iss in &self.health_issues {
+                        ui.horizontal_wrapped(|ui| {
+                            theme::chip(ui, iss.kind.label(), iss.kind.color());
+                            ui.label(egui::RichText::new(&iss.model_name).strong().size(11.5));
+                            ui.label(egui::RichText::new(&iss.summary).weak().size(11.5));
+                            if ui.small_button(i18n::t("定位")).clicked() {
+                                jump_model = Some(iss.model_name.clone());
+                            }
+                            if iss.auto_fixable && ui.small_button(i18n::t("修复")).clicked() {
+                                fix_one = Some(iss.clone());
+                            }
+                        });
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            if let Some(mname) = jump_model {
+                self.selected = Some(SelectedItem::Model(mname));
+                self.edit_key = None;
+                self.tab = Tab::Detail;
+            }
+            if do_close_health {
+                self.show_health_panel = false;
+            }
+            if do_fix_all || fix_one.is_some() {
+                let active_names: std::collections::HashSet<String> = self
+                    .model_store
+                    .models
+                    .iter()
+                    .filter(|m| {
+                        let (r, l, _) = self.model_state(m);
+                        r || l
+                    })
+                    .map(|m| m.name.clone())
+                    .collect();
+                let reserved = vec![
+                    self.config.lan_port_chat.clone(),
+                    self.config.lan_port_strata.clone(),
+                    self.config.lan_port_draw.clone(),
+                ];
+                let mut used_ports =
+                    collect_used_ports(&self.model_store.models, &self.scripts, &reserved);
+                let mut fixed = 0usize;
+                if let Some(iss) = fix_one {
+                    if auto_fix_model_issue(
+                        &mut self.model_store.models,
+                        &active_names,
+                        &mut used_ports,
+                        &iss,
+                    ) {
+                        fixed = 1;
+                    }
+                } else {
+                    for iss in &self.health_issues {
+                        if iss.auto_fixable
+                            && auto_fix_model_issue(
+                                &mut self.model_store.models,
+                                &active_names,
+                                &mut used_ports,
+                                iss,
+                            )
+                        {
+                            fixed += 1;
+                        }
+                    }
+                }
+                if fixed > 0 && self.save_models() {
+                    self.edit_key = None;
+                    do_re_audit = true;
+                    self.set_msg(crate::tf!("已自动修复 {} 项体检问题", fixed), false);
+                } else if fixed == 0 {
+                    self.set_msg(i18n::t("选定项暂无可自动变更的字段（运行中模型不会自动换端口）"), false);
+                }
+            }
+            if do_re_audit {
+                let total_gb = parse_total_vram_gb(&self.status.vram);
+                let reserved = vec![
+                    self.config.lan_port_chat.clone(),
+                    self.config.lan_port_strata.clone(),
+                    self.config.lan_port_draw.clone(),
+                ];
+                self.health_issues =
+                    audit_models(&self.model_store.models, &self.scripts, total_gb, &reserved);
+            }
+        }
         if !self.leftover_files.is_empty() {
             let mut reveal_lo: Option<std::path::PathBuf> = None;
             let mut do_confirm_clean = false;
@@ -507,15 +631,34 @@ impl App {
             }
             if let Some(eng) = batch_engine {
                 let mut updated = 0usize;
+                let mut skipped_strata = 0usize;
                 for m in self.model_store.models.iter_mut() {
                     if self.library_selected.contains(&m.name) {
-                        m.engine = eng.to_string();
-                        updated += 1;
+                        match m.switch_engine(eng) {
+                            model_store::EngineSwitchResult::RejectedStrataOnly => {
+                                skipped_strata += 1;
+                            }
+                            model_store::EngineSwitchResult::Unchanged => {}
+                            _ => {
+                                updated += 1;
+                            }
+                        }
                     }
                 }
                 if updated > 0 && self.save_models() {
                     self.edit_key = None;
-                    self.set_msg(crate::tf!("已批量更新 {} 个模型的引擎设置", updated), false);
+                    let msg = if skipped_strata > 0 {
+                        crate::tf!(
+                            "已批量更新 {} 个模型的引擎设置（跳过 {} 个仅支持 Strata 的 .strata 模型）",
+                            updated,
+                            skipped_strata
+                        )
+                    } else {
+                        crate::tf!("已批量更新 {} 个模型的引擎设置", updated)
+                    };
+                    self.set_msg(msg, false);
+                } else if updated == 0 && skipped_strata > 0 {
+                    self.set_msg(i18n::t(".strata 格式模型仅支持 Strata 引擎"), true);
                 }
             }
             if do_batch_repack_ports {

@@ -51,6 +51,45 @@ fn params_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ModelPara
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
+/// 单引擎最近一次测速记录（用于模型详情页对比 llama.cpp 与 Strata 的实际吞吐）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineBench {
+    pub pp_tps: f64,
+    pub tg_tps: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "string_or_number")]
+    pub ctx: String,
+    #[serde(default, deserialize_with = "u64_or_zero")]
+    pub measured_at: u64,
+}
+
+/// 单引擎（llama.cpp / Strata）独立的端口、参数与最近测速快照。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "string_or_number")]
+    pub port: String,
+    #[serde(default, deserialize_with = "params_or_default")]
+    pub params: ModelParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bench: Option<EngineBench>,
+}
+
+/// 切换引擎时的状态变化。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineSwitchResult {
+    /// 引擎设置与实际解析引擎均未变化
+    Unchanged,
+    /// 仅更新了 engine 标记（实际运行引擎未切换，无需切换参数舱）
+    EngineTagOnly,
+    /// 已切换到目标引擎并恢复了该引擎独立保存的参数舱
+    Restored(&'static str),
+    /// 首次切换到目标引擎：已智能迁移公共参数并补齐推荐参数
+    Seeded(&'static str),
+    /// `.strata` 专有格式模型不支持切换为 llama.cpp
+    RejectedStrataOnly,
+}
+
 /// 一个 llama 模型的完整信息。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -93,6 +132,420 @@ pub struct LlamaModel {
     /// 用户自定义分组标签（如「主力」「翻译」「工作」）
     #[serde(deserialize_with = "string_vec_or_empty")]
     pub tags: Vec<String>,
+    /// llama.cpp 独立参数舱（切到 Strata 时冻结保存，切回时原样恢复）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama_profile: Option<EngineProfile>,
+    /// Strata 独立参数舱（切到 llama.cpp 时冻结保存，切回时原样恢复）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strata_profile: Option<EngineProfile>,
+}
+
+fn translate_kv_to_llama(kv: &str) -> String {
+    match kv.trim().to_ascii_lowercase().as_str() {
+        "int8" | "k8v8" | "q8_0" => "q8_0".to_string(),
+        "fp16" | "f16" => "f16".to_string(),
+        "bf16" => "bf16".to_string(),
+        "q5_0" => "q5_0".to_string(),
+        "q4_0" => "q4_0".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn translate_kv_to_strata(kv: &str) -> String {
+    match kv.trim().to_ascii_lowercase().as_str() {
+        "q8_0" | "int8" | "k8v8" => "int8".to_string(),
+        "f16" | "fp16" => "fp16".to_string(),
+        "q4_0" => "q4_0".to_string(),
+        "k8v4" => "k8v4".to_string(),
+        "fp8" => "fp8".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn normalize_ctx_for_strata(raw: &str) -> String {
+    let t = raw.trim();
+    match t {
+        "8192" => "8k".to_string(),
+        "16384" => "16k".to_string(),
+        "32768" => "32k".to_string(),
+        "65536" => "64k".to_string(),
+        "131072" => "128k".to_string(),
+        "262144" => "256k".to_string(),
+        _ => t.to_string(),
+    }
+}
+
+impl LlamaModel {
+    fn sync_shared_params_to_other(
+        active_is_strata: bool,
+        is_strata_file: bool,
+        prev: &ModelParams,
+        curr: &ModelParams,
+        other: &mut ModelParams,
+    ) {
+        if prev.ctx.trim() != curr.ctx.trim() {
+            let t = curr.ctx.trim();
+            if t.is_empty() {
+                other.ctx.clear();
+            } else if active_is_strata {
+                other.ctx =
+                    crate::script::ctx_label_tokens(t).unwrap_or_else(|| t.to_string());
+            } else {
+                other.ctx = normalize_ctx_for_strata(t);
+            }
+        }
+        if prev.parallel.trim() != curr.parallel.trim() {
+            other.parallel = curr.parallel.trim().to_string();
+        }
+        if prev.kv.trim() != curr.kv.trim() {
+            if curr.kv.trim().is_empty() {
+                other.kv.clear();
+            } else if active_is_strata {
+                other.kv = translate_kv_to_llama(&curr.kv);
+            } else {
+                other.kv = translate_kv_to_strata(&curr.kv);
+            }
+        }
+        if !prev.vision.trim().eq_ignore_ascii_case(curr.vision.trim()) {
+            let v = curr.vision.trim().to_ascii_lowercase();
+            other.vision = if v == "off" {
+                "off".to_string()
+            } else if v == "cpu" {
+                "cpu".to_string()
+            } else if active_is_strata {
+                String::new()
+            } else if matches!(v.as_str(), "auto" | "on" | "gpu") {
+                v
+            } else {
+                String::new()
+            };
+        }
+        if !prev.reasoning.trim().eq_ignore_ascii_case(curr.reasoning.trim()) {
+            let r = curr.reasoning.trim().to_ascii_lowercase();
+            if matches!(r.as_str(), "" | "on" | "off" | "auto") {
+                other.reasoning = r.clone();
+                if active_is_strata && r == "on" && other.reasoning_format.trim().is_empty() {
+                    other.reasoning_format = "deepseek".to_string();
+                }
+            }
+        }
+        if !prev
+            .reasoning_effort
+            .trim()
+            .eq_ignore_ascii_case(curr.reasoning_effort.trim())
+        {
+            let e = curr.reasoning_effort.trim().to_ascii_lowercase();
+            if active_is_strata || matches!(e.as_str(), "" | "off" | "low" | "high" | "xhigh") {
+                other.reasoning_effort = e;
+            }
+        }
+        if !is_strata_file {
+            if active_is_strata {
+                if prev.ngram.trim() != curr.ngram.trim() {
+                    other.shard = curr.ngram.trim().to_string();
+                }
+            } else if prev.shard.trim() != curr.shard.trim() {
+                other.ngram = curr.shard.trim().to_string();
+            }
+        }
+        if prev.api_key.trim() != curr.api_key.trim() {
+            other.api_key = curr.api_key.trim().to_string();
+        }
+    }
+
+    /// 把当前激活引擎的 `(port, params)` 同步快照到对应的独立参数舱，并将「本次修改过的相通参数」增量同步到另一引擎的参数舱。
+    pub fn sync_active_profile(&mut self) {
+        let is_strata = crate::script::resolve_engine(self) == "strata";
+        let is_s_file = crate::script::is_strata_file(&self.path);
+        let (prev_params, prev_bench) = if is_strata {
+            self.strata_profile
+                .as_ref()
+                .map(|p| (Some(p.params.clone()), p.bench.clone()))
+                .unwrap_or((None, None))
+        } else {
+            self.llama_profile
+                .as_ref()
+                .map(|p| (Some(p.params.clone()), p.bench.clone()))
+                .unwrap_or((None, None))
+        };
+        let profile = EngineProfile {
+            port: self.port.clone(),
+            params: self.params.clone(),
+            bench: prev_bench,
+        };
+        if is_strata {
+            self.strata_profile = Some(profile);
+            if let (Some(prev), Some(other)) = (prev_params.as_ref(), self.llama_profile.as_mut()) {
+                Self::sync_shared_params_to_other(
+                    true,
+                    is_s_file,
+                    prev,
+                    &self.params,
+                    &mut other.params,
+                );
+            }
+        } else {
+            self.llama_profile = Some(profile);
+            if let (Some(prev), Some(other)) = (prev_params.as_ref(), self.strata_profile.as_mut())
+            {
+                Self::sync_shared_params_to_other(
+                    false,
+                    is_s_file,
+                    prev,
+                    &self.params,
+                    &mut other.params,
+                );
+            }
+        }
+    }
+
+    /// 记录指定引擎的实测 prefill / decode 速度（保留该引擎独立参数与端口）。
+    pub fn record_engine_bench(&mut self, engine: &str, pp_tps: f64, tg_tps: f64) {
+        if !tg_tps.is_finite() || tg_tps <= 0.0 {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let active_is_strata = crate::script::resolve_engine(self) == "strata";
+        let target_is_strata = engine.eq_ignore_ascii_case("strata");
+        let slot = if target_is_strata {
+            &mut self.strata_profile
+        } else {
+            &mut self.llama_profile
+        };
+        let profile = slot.get_or_insert_with(|| {
+            if active_is_strata == target_is_strata {
+                EngineProfile {
+                    port: self.port.clone(),
+                    params: self.params.clone(),
+                    bench: None,
+                }
+            } else {
+                EngineProfile::default()
+            }
+        });
+        let ctx_s = if active_is_strata == target_is_strata {
+            self.params.ctx.trim().to_string()
+        } else {
+            profile.params.ctx.trim().to_string()
+        };
+        profile.bench = Some(EngineBench {
+            pp_tps: if pp_tps.is_finite() && pp_tps > 0.0 {
+                pp_tps
+            } else {
+                0.0
+            },
+            tg_tps,
+            ctx: ctx_s,
+            measured_at: now,
+        });
+    }
+
+    /// 是否属于 Qwen4（或 Qwen3.5+ MTP 兼容架构，按 arch / name / path 匹配）。
+    pub fn is_qwen4_like(&self) -> bool {
+        self.arch.to_ascii_lowercase().contains("qwen4")
+            || self.name.to_ascii_lowercase().contains("qwen4")
+            || self.path.to_ascii_lowercase().contains("qwen4")
+    }
+
+    fn seed_llama_from_strata(&self, old: &ModelParams) -> ModelParams {
+        let mut np = ModelParams::default();
+        let ctx_trimmed = old.ctx.trim();
+        if !ctx_trimmed.is_empty() {
+            np.ctx = crate::script::ctx_label_tokens(ctx_trimmed)
+                .unwrap_or_else(|| ctx_trimmed.to_string());
+        }
+        // Strata 会自动分配显存与内核，而 llama.cpp 必须显式给足 -ngl / -fa / batch，否则会退回 CPU。
+        np.ngl = "99".to_string();
+        np.fa = "on".to_string();
+        np.batch = "2048".to_string();
+        np.ubatch = "256".to_string();
+        np.jinja = true;
+        if !old.parallel.trim().is_empty() {
+            np.parallel = old.parallel.trim().to_string();
+        }
+        np.kv = translate_kv_to_llama(&old.kv);
+        if !crate::script::is_strata_file(&self.path) && !old.ngram.trim().is_empty() {
+            np.shard = old.ngram.trim().to_string();
+        }
+        let vis = old.vision.trim().to_ascii_lowercase();
+        if vis == "off" {
+            np.vision = "off".to_string();
+        } else if vis == "cpu" {
+            np.vision = "cpu".to_string();
+        }
+        let rea = old.reasoning.trim().to_ascii_lowercase();
+        if matches!(rea.as_str(), "on" | "off" | "auto") {
+            np.reasoning = rea.clone();
+            if rea == "on" {
+                np.reasoning_format = "deepseek".to_string();
+            }
+        }
+        if !old.reasoning_effort.trim().is_empty() {
+            np.reasoning_effort = old.reasoning_effort.trim().to_string();
+        }
+        if !old.api_key.trim().is_empty() {
+            np.api_key = old.api_key.trim().to_string();
+        }
+        if self.is_qwen4_like()
+            && !old.drafting.trim().eq_ignore_ascii_case("off")
+            && !old.mtp.trim().eq_ignore_ascii_case("off")
+        {
+            np.spec_type = "draft-mtp".to_string();
+            np.spec_draft_n_max = "3".to_string();
+        }
+        np
+    }
+
+    fn seed_strata_from_llama(&mut self, old: &ModelParams) -> ModelParams {
+        let mut np = ModelParams::default();
+        if let Some(cfg_path) = crate::script::find_installed_strata_config_for_model(&self.path, "")
+        {
+            let _ = crate::script::apply_strata_config_to_model(
+                &cfg_path,
+                &mut np,
+                &mut self.mmproj,
+            );
+        }
+        if np.ctx.trim().is_empty() && !old.ctx.trim().is_empty() {
+            np.ctx = normalize_ctx_for_strata(&old.ctx);
+        }
+        if np.parallel.trim().is_empty() && !old.parallel.trim().is_empty() {
+            np.parallel = old.parallel.trim().to_string();
+        }
+        if np.kv.trim().is_empty() {
+            np.kv = translate_kv_to_strata(&old.kv);
+        }
+        if np.ngram.trim().is_empty() && !old.shard.trim().is_empty() {
+            np.ngram = old.shard.trim().to_string();
+        }
+        if np.vision.trim().is_empty() {
+            let vis = old.vision.trim().to_ascii_lowercase();
+            if vis == "off" || vis == "cpu" {
+                np.vision = vis;
+            }
+        }
+        if np.reasoning.trim().is_empty() {
+            let rea = old.reasoning.trim().to_ascii_lowercase();
+            if matches!(rea.as_str(), "on" | "off" | "auto") {
+                np.reasoning = rea;
+            }
+        }
+        if np.reasoning_effort.trim().is_empty() {
+            let eff = old.reasoning_effort.trim().to_ascii_lowercase();
+            if matches!(eff.as_str(), "off" | "low" | "high" | "xhigh") {
+                np.reasoning_effort = eff;
+            }
+        }
+        if np.drafting.trim().is_empty() && old.spec_type.to_ascii_lowercase().contains("mtp") {
+            np.drafting = "auto".to_string();
+        }
+        if np.api_key.trim().is_empty() && !old.api_key.trim().is_empty() {
+            np.api_key = old.api_key.trim().to_string();
+        }
+        np
+    }
+
+    /// 切换运行引擎并隔离保存/恢复各自参数舱（首次切换到另一引擎时智能迁移公共参数）。
+    pub fn switch_engine(&mut self, new_engine: &str) -> EngineSwitchResult {
+        let normalized = match new_engine.trim().to_ascii_lowercase().as_str() {
+            "llama" => "llama",
+            "strata" => "strata",
+            _ => "",
+        };
+        if normalized == "llama" && crate::script::is_strata_file(&self.path) {
+            return EngineSwitchResult::RejectedStrataOnly;
+        }
+        let old_resolved: &'static str = if crate::script::resolve_engine(self) == "strata" {
+            "strata"
+        } else {
+            "llama"
+        };
+        let prev_engine = self.engine.clone();
+        self.engine = normalized.to_string();
+        let new_resolved: &'static str = if crate::script::resolve_engine(self) == "strata" {
+            "strata"
+        } else {
+            "llama"
+        };
+        if prev_engine == self.engine && old_resolved == new_resolved {
+            return EngineSwitchResult::Unchanged;
+        }
+        if old_resolved == new_resolved {
+            if self.llama_profile.is_some() || self.strata_profile.is_some() {
+                self.sync_active_profile();
+            }
+            return EngineSwitchResult::EngineTagOnly;
+        }
+
+        // 引擎确实发生跨界切换（llama <-> strata）：先切回旧引擎标签，冻结旧引擎参数舱并同步变化过的相通参数，再正式切到目标引擎
+        self.engine = prev_engine;
+        self.sync_active_profile();
+        self.engine = normalized.to_string();
+        let old_bench = if old_resolved == "strata" {
+            self.strata_profile.as_ref().and_then(|p| p.bench.clone())
+        } else {
+            self.llama_profile.as_ref().and_then(|p| p.bench.clone())
+        };
+        let old_profile = EngineProfile {
+            port: self.port.clone(),
+            params: self.params.clone(),
+            bench: old_bench,
+        };
+        if old_resolved == "strata" {
+            self.strata_profile = Some(old_profile.clone());
+        } else {
+            self.llama_profile = Some(old_profile.clone());
+        }
+
+        let target_saved = if new_resolved == "strata" {
+            self.strata_profile.clone()
+        } else {
+            self.llama_profile.clone()
+        };
+        if let Some(saved) = target_saved {
+            self.port = saved.port;
+            self.params = saved.params;
+            if new_resolved == "strata" {
+                self.strata_profile = Some(EngineProfile {
+                    port: self.port.clone(),
+                    params: self.params.clone(),
+                    bench: saved.bench,
+                });
+            } else {
+                self.llama_profile = Some(EngineProfile {
+                    port: self.port.clone(),
+                    params: self.params.clone(),
+                    bench: saved.bench,
+                });
+            }
+            EngineSwitchResult::Restored(new_resolved)
+        } else {
+            let seeded = if new_resolved == "llama" {
+                self.seed_llama_from_strata(&old_profile.params)
+            } else {
+                self.seed_strata_from_llama(&old_profile.params)
+            };
+            self.port.clear();
+            self.params = seeded;
+            if new_resolved == "strata" {
+                self.strata_profile = Some(EngineProfile {
+                    port: self.port.clone(),
+                    params: self.params.clone(),
+                    bench: None,
+                });
+            } else {
+                self.llama_profile = Some(EngineProfile {
+                    port: self.port.clone(),
+                    params: self.params.clone(),
+                    bench: None,
+                });
+            }
+            EngineSwitchResult::Seeded(new_resolved)
+        }
+    }
 }
 
 /// llama.cpp 与 Strata 启动参数。
@@ -289,7 +742,15 @@ impl ModelStore {
                     .map(|v| v.get("models").and_then(|x| x.as_array()).is_some())
                     .unwrap_or(false);
                 if has_models_array {
-                    if let Ok(store) = serde_json::from_str::<ModelStore>(clean) {
+                    if let Ok(mut store) = serde_json::from_str::<ModelStore>(clean) {
+                        for m in &mut store.models {
+                            // 自愈历史异常：.strata 文件不可指定为 llama 引擎
+                            if crate::script::is_strata_file(&m.path)
+                                && m.engine.trim().eq_ignore_ascii_case("llama")
+                            {
+                                m.engine = "strata".to_string();
+                            }
+                        }
                         return store;
                     }
                 }
@@ -313,6 +774,15 @@ impl ModelStore {
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         crate::config::atomic_write(&path, text.as_bytes())
+    }
+
+    /// 同步所有已启用引擎隔离舱模型的当前生效配置。
+    pub fn sync_all_active_profiles(&mut self) {
+        for m in &mut self.models {
+            if m.llama_profile.is_some() || m.strata_profile.is_some() {
+                m.sync_active_profile();
+            }
+        }
     }
 
     /// 添加或更新一个模型（按 name 忽略 ASCII 大小写去重，避免 Windows/macOS 大小写不敏感路径冲突）。
@@ -535,5 +1005,204 @@ mod tests {
 
         assert!(store.remove_preset("llama", "Qwen4-128K"));
         assert!(store.presets.is_empty());
+    }
+
+    #[test]
+    fn test_engine_profile_compartments_isolate_and_seed_qwen4() {
+        let mut m = LlamaModel {
+            name: "Qwen4-35B-A3B".into(),
+            path: "E:/models/Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf".into(),
+            arch: "qwen4exp".into(),
+            engine: "strata".into(),
+            port: "8195".into(),
+            params: ModelParams {
+                ctx: "128k".into(),
+                kv: "int8".into(),
+                vision: "cpu".into(),
+                ngram: "E:/models/ngram.gguf".into(),
+                reasoning: "on".into(),
+                reasoning_effort: "high".into(),
+                extra: "--turbo".into(),
+                api_key: "sk-test".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 首次切换到 llama：自动冻结 Strata 参数舱，并智能补齐 llama.cpp 必需项（避免 CPU 回退）
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Seeded("llama"));
+        assert_eq!(m.engine, "llama");
+        assert!(m.port.is_empty(), "首次切引擎应清空旧端口以便改用目标引擎默认端口");
+        assert_eq!(m.params.ctx, "131072");
+        assert_eq!(m.params.ngl, "99");
+        assert_eq!(m.params.fa, "on");
+        assert_eq!(m.params.batch, "2048");
+        assert_eq!(m.params.ubatch, "256");
+        assert!(m.params.jinja);
+        assert_eq!(m.params.kv, "q8_0");
+        assert_eq!(m.params.shard, "E:/models/ngram.gguf");
+        assert_eq!(m.params.vision, "cpu");
+        assert_eq!(m.params.spec_type, "draft-mtp");
+        assert_eq!(m.params.spec_draft_n_max, "3");
+        assert_eq!(m.params.reasoning, "on");
+        assert_eq!(m.params.reasoning_format, "deepseek");
+        assert_eq!(m.params.reasoning_effort, "high");
+        assert_eq!(m.params.api_key, "sk-test");
+        assert!(m.params.extra.is_empty(), "禁止跨引擎污染 extra 参数");
+
+        // 在 llama 舱里独立调参
+        m.port = "8099".into();
+        m.params.ctx = "65536".into();
+        m.params.extra = "--cache-reuse 256".into();
+        m.sync_active_profile();
+
+        // 切回 Strata（auto 对 qwen4exp 解析为 strata）：恢复 Strata 专有参数/端口，同时同步在 llama 改过的相通项 ctx
+        assert_eq!(m.switch_engine(""), EngineSwitchResult::Restored("strata"));
+        assert_eq!(m.port, "8195");
+        assert_eq!(m.params.ctx, "64k");
+        assert_eq!(m.params.kv, "int8");
+        assert_eq!(m.params.extra, "--turbo");
+        assert!(m.params.ngl.is_empty());
+
+        // 再切回 llama：恢复刚刚保存的 llama 参数舱，不被 Strata 覆盖
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Restored("llama"));
+        assert_eq!(m.port, "8099");
+        assert_eq!(m.params.ctx, "65536");
+        assert_eq!(m.params.extra, "--cache-reuse 256");
+        assert_eq!(m.params.ngl, "99");
+
+        // JSON 往返必须保留双引擎隔离舱，同时空舱模型仍向后兼容
+        let json = serde_json::to_string(&m).unwrap();
+        let back: LlamaModel = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn test_strata_file_rejects_switch_to_llama_and_tag_only_switch() {
+        let mut s_model = LlamaModel {
+            name: "Inkling".into(),
+            path: "E:/models/Inkling.strata".into(),
+            engine: "".into(),
+            port: "8192".into(),
+            params: ModelParams {
+                ctx: "64k".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            s_model.switch_engine("llama"),
+            EngineSwitchResult::RejectedStrataOnly
+        );
+        assert_eq!(s_model.engine, "");
+        assert_eq!(s_model.params.ctx, "64k");
+
+        let mut g_model = LlamaModel {
+            name: "Qwen3-8B".into(),
+            path: "E:/models/Qwen3-8B.gguf".into(),
+            arch: "qwen3".into(),
+            engine: "".into(),
+            port: "8095".into(),
+            params: ModelParams {
+                ctx: "32768".into(),
+                ngl: "99".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // auto 对 qwen3 本就解析为 llama，钉死为 llama 仅更新 engine 标记，不动参数
+        assert_eq!(g_model.switch_engine("llama"), EngineSwitchResult::EngineTagOnly);
+        assert_eq!(g_model.engine, "llama");
+        assert_eq!(g_model.port, "8095");
+        assert_eq!(g_model.params.ngl, "99");
+    }
+
+    #[test]
+    fn test_shared_params_sync_across_engines_without_touching_isolated_fields() {
+        let mut m = LlamaModel {
+            name: "Qwen4-35B-SharedSync".into(),
+            path: "E:/models/Qwen4-35B.gguf".into(),
+            arch: "qwen4exp".into(),
+            engine: "strata".into(),
+            port: "8190".into(),
+            params: ModelParams {
+                ctx: "64k".into(),
+                kv: "int8".into(),
+                vision: "cpu".into(),
+                parallel: "1".into(),
+                ngram: "E:/models/ng-old.gguf".into(),
+                turbo: "turbo".into(),
+                extra: "--strata-only".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 首次切到 llama：建立双舱，在 llama 舱里设置专有 extra/ngl/port
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Seeded("llama"));
+        m.port = "8091".into();
+        m.params.extra = "--llama-only".into();
+        m.params.ngl = "99".into();
+        m.sync_active_profile();
+
+        // 在 llama 舱里修改相通参数 ctx / kv / vision / parallel / shard / reasoning / api_key
+        m.params.ctx = "131072".into();
+        m.params.kv = "q4_0".into();
+        m.params.vision = "off".into();
+        m.params.parallel = "2".into();
+        m.params.shard = "E:/models/ng-new.gguf".into();
+        m.params.reasoning = "on".into();
+        m.params.api_key = "sk-shared".into();
+        m.sync_active_profile();
+
+        // 切回 Strata：改变的相通参数已同步过来，而专有参数（extra / turbo / port）原封不动
+        assert_eq!(m.switch_engine("strata"), EngineSwitchResult::Restored("strata"));
+        assert_eq!(m.port, "8190");
+        assert_eq!(m.params.ctx, "128k");
+        assert_eq!(m.params.kv, "q4_0");
+        assert_eq!(m.params.vision, "off");
+        assert_eq!(m.params.parallel, "2");
+        assert_eq!(m.params.ngram, "E:/models/ng-new.gguf");
+        assert_eq!(m.params.reasoning, "on");
+        assert_eq!(m.params.api_key, "sk-shared");
+        assert_eq!(m.params.turbo, "turbo");
+        assert_eq!(m.params.extra, "--strata-only");
+
+        // 反方向：在 Strata 里把 ctx 改成 256k、kv 改成 int8，切回 llama 同样实时同步，extra/ngl 保留
+        m.params.ctx = "256k".into();
+        m.params.kv = "int8".into();
+        m.sync_active_profile();
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Restored("llama"));
+        assert_eq!(m.port, "8091");
+        assert_eq!(m.params.ctx, "262144");
+        assert_eq!(m.params.kv, "q8_0");
+        assert_eq!(m.params.extra, "--llama-only");
+        assert_eq!(m.params.ngl, "99");
+    }
+
+    #[test]
+    fn test_record_engine_bench_isolated_per_engine() {
+        let mut m = LlamaModel {
+            name: "Qwen4-Bench".into(),
+            path: "E:/models/Qwen4.gguf".into(),
+            arch: "qwen4exp".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                ctx: "128k".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        m.record_engine_bench("strata", 1400.0, 209.5);
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Seeded("llama"));
+        m.record_engine_bench("llama", 480.0, 112.0);
+        // 切回 Strata 必须仍然保留双引擎各自的 bench 数据
+        assert_eq!(m.switch_engine("strata"), EngineSwitchResult::Restored("strata"));
+        assert_eq!(m.strata_profile.as_ref().unwrap().bench.as_ref().unwrap().tg_tps, 209.5);
+        assert_eq!(m.llama_profile.as_ref().unwrap().bench.as_ref().unwrap().tg_tps, 112.0);
+
+        let json = serde_json::to_string(&m).unwrap();
+        let back: LlamaModel = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.strata_profile.as_ref().unwrap().bench.as_ref().unwrap().pp_tps, 1400.0);
     }
 }

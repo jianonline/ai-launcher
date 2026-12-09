@@ -610,6 +610,7 @@ impl App {
                 last_used: 0,
                 file_size: item.file_size,
                 tags: Vec::new(),
+                ..Default::default()
             };
             self.model_store.upsert(model);
             added.push((name, path_str, port.to_string(), is_strata, has_mmproj));

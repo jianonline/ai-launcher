@@ -49,11 +49,13 @@ impl App {
                 .as_deref()
                 .and_then(script::load_strata_vision_from_config)
                 .unwrap_or_default();
+            self.strata_vision_saved = self.strata_vision_cfg.clone();
             self.strata_extra_cfg = self
                 .strata_cfg_path
                 .as_deref()
                 .and_then(script::load_strata_extra_from_config)
                 .unwrap_or_default();
+            self.strata_extra_saved = self.strata_extra_cfg.clone();
         }
         // 轮询后台「查看调参计划」输出
         if let Some((plan_key, plan_out)) =
@@ -97,10 +99,12 @@ impl App {
                 .strata_cfg_path
                 .as_deref()
                 .and_then(script::load_strata_params_from_config);
-            self.strata_params = Some(match from_cfg {
+            let parsed = match from_cfg {
                 Some(p) => p,
                 None => script::StrataTuneParams::from_content(&s.read_content()),
-            });
+            };
+            self.strata_params_saved = Some(parsed.clone());
+            self.strata_params = Some(parsed);
         }
         let custom_strata_presets: Vec<(String, model_store::ModelParams)> = self
             .model_store
@@ -131,9 +135,9 @@ impl App {
         ui.separator();
         ui.add_space(4.0);
         let params_title = if self.strata_cfg_path.is_some() {
-            i18n::t("启动参数（保存后写回 Strata 运行配置，下次启动生效）")
+            i18n::t("启动参数（修改即时自动写回 Strata 运行配置，下次启动生效）")
         } else {
-            i18n::t("启动参数（保存后写回脚本，下次启动生效）")
+            i18n::t("启动参数（修改即时自动写回脚本，下次启动生效）")
         };
         ui.label(egui::RichText::new(params_title).strong());
         ui.add_space(4.0);
@@ -482,58 +486,9 @@ impl App {
         });
         ui.add_space(4.0);
         let mut strata_reset = false;
-        ui.horizontal(|ui| {
-            if ui.button(i18n::t("保存启动参数")).clicked() {
-                if let Some(cfg) = self.strata_cfg_path.clone() {
-                    // 导入脚本：写进 Strata 运行配置的 user_args（引擎启动时覆盖 args）
-                    match script::save_strata_params_to_config(&cfg, p) {
-                        Ok(ignored) => {
-                            let note = if ignored.is_empty() {
-                                String::new()
-                            } else {
-                                crate::tf!("；该脚本形态不支持：{}", ignored.join("、"))
-                            };
-                            strata_pending_msg = Some((
-                                crate::tf!(
-                                    "已保存 {} 号启动参数到 {}，下次启动生效{}",
-                                    s.num,
-                                    cfg.display(),
-                                    note
-                                ),
-                                false,
-                            ));
-                            strata_reset = true;
-                        }
-                        Err(e) => strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true)),
-                    }
-                } else {
-                    let content = s.read_content();
-                    let fresh = script::apply_strata_tune(&content, p);
-                    if fresh == content {
-                        let has_launch = script::has_launch_line(&content);
-                        let msg = if has_launch {
-                            i18n::t("参数没有变化，无需保存").to_string()
-                        } else {
-                            i18n::t("这个脚本里没有可写回的 launch 行，也没有 --config 运行配置，参数存不了")
-                                .to_string()
-                        };
-                        strata_pending_msg = Some((msg, !has_launch));
-                    } else {
-                        match s.write_content(&fresh) {
-                            Ok(_) => {
-                                strata_pending_msg = Some((
-                                    crate::tf!("已保存 {} 号启动参数，下次启动生效", s.num),
-                                    false,
-                                ));
-                                strata_reset = true;
-                            }
-                            Err(e) => {
-                                strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true))
-                            }
-                        }
-                    }
-                }
-            }
+        let can_write_script_launch =
+            self.strata_cfg_path.is_some() || script::has_launch_line(&s.read_content());
+        ui.horizontal_wrapped(|ui| {
             if ui.button(i18n::t("还原")).clicked() {
                 strata_reset = true;
             }
@@ -547,14 +502,46 @@ impl App {
                 }
             }
             ui.label(
-                egui::RichText::new(i18n::t("上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认"))
+                egui::RichText::new(i18n::t("修改即时自动保存；上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认"))
                     .weak()
                     .size(12.0),
             );
         });
+        if !can_write_script_launch {
+            ui.colored_label(
+                theme::WARN,
+                i18n::t("这个脚本里没有可写回的 launch 行，也没有 --config 运行配置，参数存不了"),
+            );
+        }
+        let p_snapshot = p.clone();
         if strata_reset {
             self.strata_params_num = None;
             invalidate_script_health_cache(&s.path);
+        } else if self.strata_params_saved.as_ref() != Some(&p_snapshot) {
+            if let Some(cfg) = self.strata_cfg_path.clone() {
+                match script::save_strata_params_to_config(&cfg, &p_snapshot) {
+                    Ok(_) => {
+                        self.strata_params_saved = Some(p_snapshot);
+                        invalidate_matched_strata_cfg_cache();
+                        invalidate_script_health_cache(&s.path);
+                    }
+                    Err(e) => strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true)),
+                }
+            } else if can_write_script_launch {
+                let content = s.read_content();
+                let fresh = script::apply_strata_tune(&content, &p_snapshot);
+                if fresh != content {
+                    match s.write_content(&fresh) {
+                        Ok(_) => {
+                            self.strata_params_saved = Some(p_snapshot);
+                            invalidate_script_health_cache(&s.path);
+                        }
+                        Err(e) => strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true)),
+                    }
+                } else {
+                    self.strata_params_saved = Some(p_snapshot);
+                }
+            }
         }
         if let Some((mname, sp)) = sync_strata_to_model {
             if let Some(entry) = self

@@ -141,8 +141,14 @@ impl App {
                             if eff_size > 0 {
                                 theme::chip(ui, &fmt_bytes(eff_size), th.text_weak);
                                 if let Some(total_gb) = total_vram_gb {
-                                    if let Some((fit, est_gb)) = estimate_model_fit(
+                                    let (card_gpu_w, _) = estimate_gpu_weight_bytes(
+                                        m,
+                                        &m.params,
                                         eff_size,
+                                        file_size_cached,
+                                    );
+                                    if let Some((fit, est_gb)) = estimate_model_fit(
+                                        card_gpu_w,
                                         total_gb,
                                         cfg!(target_os = "macos"),
                                     ) {

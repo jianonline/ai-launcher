@@ -705,6 +705,106 @@ pub(crate) fn model_has_external_shard(m: &model_store::LlamaModel) -> bool {
             .any(|t| t == "--shard" || t.starts_with("--shard="))
 }
 
+/// 文件名是否属于「常驻内存的查表类伴随文件」（N-gram 预测表 / PLE 逐层嵌入表），这类文件不占显存。
+pub(crate) fn is_ram_table_companion_path(path: &str) -> bool {
+    let name = std::path::Path::new(path.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name.contains("ngram") || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "ple")
+}
+
+/// 估算真正占 GPU 显存的权重字节与常驻主机内存的查表字节：`(gpu_weight_bytes, host_ram_table_bytes)`。
+/// 双分片 Qwen4 这类模型的第 2 分片（PLE / N-gram 表）与 `--ple-gguf` / `--ngram` / `--shard` 均只放内存，
+/// 不再被重复累加为显存。`params` 传入当前生效（或编辑中）的参数。
+pub(crate) fn estimate_gpu_weight_bytes(
+    m: &model_store::LlamaModel,
+    params: &model_store::ModelParams,
+    total_disk_bytes: u64,
+    file_size_of: impl Fn(&str) -> u64,
+) -> (u64, u64) {
+    let mut gpu_w = total_disk_bytes;
+    let mut ram_tbl = 0u64;
+    let mut shard1_norm = String::new();
+    let mut shard2_norm = String::new();
+    if let Some(fname) = std::path::Path::new(&m.path).file_name().and_then(|n| n.to_str()) {
+        if let Some((prefix, _, total, width, ext)) = parse_gguf_shard_parts(fname) {
+            if total == 2 {
+                if let Some(dir) = std::path::Path::new(&m.path).parent() {
+                    let mk = |i: u32| {
+                        dir.join(format!("{}-{:0width$}-of-{:0width$}{}", prefix, i, total, ext, width = width))
+                            .to_string_lossy()
+                            .to_string()
+                    };
+                    let (p1, p2) = (mk(1), mk(2));
+                    let (s1, s2) = (file_size_of(&p1), file_size_of(&p2));
+                    shard1_norm = script::norm_path_cmp(&p1);
+                    shard2_norm = script::norm_path_cmp(&p2);
+                    if s1 > 0 && s2 > 0 {
+                        let arch = m.arch.to_ascii_lowercase();
+                        let named_ram = [&params.ple_gguf, &params.ngram]
+                            .iter()
+                            .any(|p| !p.trim().is_empty() && script::norm_path_cmp(p) == shard2_norm)
+                            || (!params.ngram.trim().is_empty() && file_size_of(&params.ngram) == s2)
+                            || (is_ram_table_companion_path(&params.shard)
+                                && file_size_of(&params.shard) == s2);
+                        let family_ram = (m.is_qwen4_like() || arch.contains("qwen3.8") || arch.contains("gemma4"))
+                            && s2 > s1;
+                        if named_ram || family_ram {
+                            gpu_w = s1;
+                            ram_tbl = s2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for p in [&params.ple_gguf, &params.ngram] {
+        if !p.trim().is_empty() {
+            ram_tbl = ram_tbl.max(file_size_of(p));
+        }
+    }
+    let sh = params.shard.trim();
+    if !sh.is_empty() {
+        if is_ram_table_companion_path(sh) {
+            ram_tbl = ram_tbl.max(file_size_of(sh));
+        } else {
+            let n = script::norm_path_cmp(sh);
+            if n != shard1_norm && n != shard2_norm {
+                gpu_w = gpu_w.saturating_add(file_size_of(sh));
+            }
+        }
+    }
+    (gpu_w, ram_tbl)
+}
+
+/// `--n-cpu-moe N`：前 N 层专家权重放内存，按 MoE 专家约占 78% 权重折算显存权重。
+pub(crate) fn apply_moe_cpu_offload_weight(gpu_weight_bytes: u64, n_cpu_moe: &str, block_count: u64) -> u64 {
+    let n = n_cpu_moe.trim().parse::<u64>().unwrap_or(0);
+    if n == 0 || block_count == 0 {
+        return gpu_weight_bytes;
+    }
+    let ratio = (n.min(block_count) as f64 / block_count as f64) * 0.78;
+    (gpu_weight_bytes as f64 * (1.0 - ratio)) as u64
+}
+
+/// Strata `kv-resident`：只有常驻 token 的 KV 占显存，其余流式放内存。
+pub(crate) fn effective_kv_vram_tokens(is_strata: bool, ctx_tokens: u64, kv_resident: &str) -> u64 {
+    if !is_strata {
+        return ctx_tokens;
+    }
+    let r = script::ctx_label_tokens(kv_resident)
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| kv_resident.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    if r > 0 && r < ctx_tokens {
+        r
+    } else {
+        ctx_tokens
+    }
+}
+
 /// 缓存单个文件的字节大小（10 秒 TTL），供显存估算计入 `--mmproj` / `--shard` / `--ple-gguf` / `--ngram` 体积。
 pub(crate) fn file_size_cached(path: &str) -> u64 {
     use std::collections::HashMap;
@@ -1040,6 +1140,7 @@ fn matched_strata_cfg_cell() -> &'static std::sync::Mutex<MatchedStrataCfgMap> {
 }
 
 pub(crate) fn invalidate_matched_strata_cfg_cache() {
+    script::invalidate_strata_config_match_cache();
     if let Ok(mut g) = matched_strata_cfg_cell().lock() {
         g.clear();
     }
@@ -1739,7 +1840,12 @@ mod ps_tests {
 
 #[cfg(test)]
 mod helpers_tests {
-    use super::{check_gguf_shards, check_script_health, format_missing_shards, total_model_file_size};
+    use super::{
+        apply_moe_cpu_offload_weight, check_gguf_shards, check_script_health, effective_kv_vram_tokens,
+        estimate_gpu_weight_bytes, format_missing_shards, is_ram_table_companion_path,
+        total_model_file_size,
+    };
+    use crate::{model_store, script};
     use crate::script::ScriptKind;
 
     #[test]
@@ -1787,6 +1893,53 @@ mod helpers_tests {
         assert!(err_mtp.is_some());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_estimate_gpu_weight_qwen4_excludes_ram_ngram_and_ple() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let base = std::path::PathBuf::from(if cfg!(windows) { r"E:\m\q4" } else { "/m/q4" });
+        let s1 = base.join("Q4-IQ3_XXS-00001-of-00002.gguf").to_string_lossy().to_string();
+        let s2 = base.join("Q4-IQ3_XXS-00002-of-00002.gguf").to_string_lossy().to_string();
+        let ng = base.join("ngram").join("Q4-ngram-Q8_0.gguf").to_string_lossy().to_string();
+        let (s1c, s2c, ngc) = (s1.clone(), s2.clone(), ng.clone());
+        let sizes = move |p: &str| -> u64 {
+            if p == s1c { 14 * GB } else if p == s2c || p == ngc { 20 * GB } else { 0 }
+        };
+        let m = model_store::LlamaModel {
+            name: "Qwen4-35B-A3B-GSQ-RCO".into(),
+            path: s1.clone(),
+            arch: "qwen4exp".into(),
+            ..Default::default()
+        };
+        let params = model_store::ModelParams {
+            ple_gguf: s2.clone(),
+            ngram: ng.clone(),
+            shard: ng.clone(),
+            kv_resident: "32768".into(),
+            ..Default::default()
+        };
+        let (gpu_w, ram) = estimate_gpu_weight_bytes(&m, &params, 34 * GB, &sizes);
+        assert_eq!(gpu_w, 14 * GB, "RAM 表不应计入显存权重");
+        assert_eq!(ram, 20 * GB);
+        // 128K ctx + int8 KV + kv-resident 32K：KV 只按常驻 token 计
+        let kv_tok = effective_kv_vram_tokens(true, 131072, "32768");
+        assert_eq!(kv_tok, 32768);
+        let (_, _, tot) = script::estimate_vram_usage(gpu_w, 20 * 1024, kv_tok, "int8", 1, false);
+        assert!(tot < 18 * GB + GB / 2, "估算应 <18.5GB，实际 {}", tot as f64 / GB as f64);
+    }
+
+    #[test]
+    fn test_effective_kv_vram_tokens_and_moe_offload() {
+        assert_eq!(effective_kv_vram_tokens(true, 131072, "32768"), 32768);
+        assert_eq!(effective_kv_vram_tokens(true, 16384, "32768"), 16384);
+        assert_eq!(effective_kv_vram_tokens(false, 131072, "32768"), 131072);
+        assert_eq!(apply_moe_cpu_offload_weight(1000, "", 40), 1000);
+        let w = apply_moe_cpu_offload_weight(1000, "40", 40);
+        assert!(w < 300 && w > 200, "got {}", w);
+        assert!(is_ram_table_companion_path("D:/x/Qwen4-ngram-Q8_0.gguf"));
+        assert!(is_ram_table_companion_path("D:/x/foo-PLE-bf16.gguf"));
+        assert!(!is_ram_table_companion_path("D:/x/sample-model.gguf"));
     }
 
     #[test]

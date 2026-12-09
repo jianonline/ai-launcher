@@ -165,30 +165,66 @@ impl App {
                 ui.label(egui::RichText::new(why).weak().size(11.0));
             });
             if let Some(v) = engine_pick {
-                let mut copied_shard: Option<String> = None;
-                if let Some(entry) =
+                let mkey = format!("m:{}", m.name);
+                let editing_this = self.edit_key.as_deref() == Some(mkey.as_str());
+                let switch_res = if let Some(entry) =
                     self.model_store.models.iter_mut().find(|x| x.name == m.name)
                 {
-                    entry.engine = v.clone();
-                    if v == "llama"
-                        && !script::is_strata_file(&entry.path)
-                        && entry.params.shard.trim().is_empty()
-                        && !entry.params.ngram.trim().is_empty()
-                    {
-                        entry.params.shard = entry.params.ngram.clone();
-                        copied_shard = Some(entry.params.shard.clone());
+                    if editing_this {
+                        entry.params = self.m_edit.clone();
+                        let ep = self.edit_port.trim();
+                        let def_p = script::model_default_port(entry).to_string();
+                        if !entry.port.is_empty() || ep != def_p {
+                            if let Ok(n) = ep.parse::<u16>() {
+                                if n > 0 {
+                                    entry.port = ep.to_string();
+                                }
+                            } else if ep.is_empty() {
+                                entry.port.clear();
+                            }
+                        }
                     }
-                }
-                if let Some(sh) = copied_shard {
-                    self.m_edit.shard = sh;
-                }
-                if self.save_models() {
-                    let shown = match v.as_str() {
-                        "llama" => "llama.cpp",
-                        "strata" => "Strata",
-                        _ => i18n::t("自动"),
-                    };
-                    self.set_msg(crate::tf!("{} 的引擎已设为 {}", m.name, shown), false);
+                    let res = entry.switch_engine(&v);
+                    if res != model_store::EngineSwitchResult::RejectedStrataOnly {
+                        self.m_edit = entry.params.clone();
+                        self.edit_mmproj = entry.mmproj.clone();
+                        self.edit_port = if entry.port.is_empty() {
+                            script::model_default_port(entry).to_string()
+                        } else {
+                            entry.port.clone()
+                        };
+                        self.edit_key = None;
+                    }
+                    Some(res)
+                } else {
+                    None
+                };
+                match switch_res {
+                    Some(model_store::EngineSwitchResult::RejectedStrataOnly) => {
+                        self.set_msg(i18n::t(".strata 格式模型仅支持 Strata 引擎"), true);
+                    }
+                    Some(res) if self.save_models() => {
+                        let shown = match v.as_str() {
+                            "llama" => "llama.cpp",
+                            "strata" => "Strata",
+                            _ => i18n::t("自动"),
+                        };
+                        let msg = match res {
+                            model_store::EngineSwitchResult::Restored(_) => crate::tf!(
+                                "{} 已切至 {}（已恢复该引擎独立参数）",
+                                m.name,
+                                shown
+                            ),
+                            model_store::EngineSwitchResult::Seeded(_) => crate::tf!(
+                                "{} 已切至 {}（已自动迁移并补齐推荐参数）",
+                                m.name,
+                                shown
+                            ),
+                            _ => crate::tf!("{} 的引擎已设为 {}", m.name, shown),
+                        };
+                        self.set_msg(msg, false);
+                    }
+                    _ => {}
                 }
             }
             ui.horizontal(|ui| {

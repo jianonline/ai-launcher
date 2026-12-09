@@ -11,7 +11,7 @@ impl App {
             .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(i18n::t(
-                        "支持最新版 llama-server 常用参数与加速开关；留空表示交由引擎默认决定，保存后下次启动生效。",
+                        "支持最新版 llama-server 常用参数与加速开关；修改即时自动保存，留空表示交由引擎默认决定，下次启动生效。",
                     ))
                     .weak()
                     .size(12.0),
@@ -55,7 +55,7 @@ impl App {
                     }
                     if ui
                         .small_button(i18n::t("Qwen4 / 3.5 推荐"))
-                        .on_hover_text(i18n::t("64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek 思考格式 + 缓存复用 256 + 单并发"))
+                        .on_hover_text(i18n::t("-ngl 99 + draft-mtp(3) + 64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek + 缓存复用 256 + 单并发"))
                         .clicked()
                     {
                         script::LlamaScenePreset::Qwen4Rec.apply_to_model_params(&mut self.m_edit);
@@ -105,11 +105,23 @@ impl App {
                         } else {
                             0
                         };
-                        let comp_sz = file_size_cached(&self.edit_mmproj)
-                            .saturating_add(file_size_cached(&self.m_edit.shard))
-                            .saturating_add(mtp_extra);
+                        let vis_gpu = !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
+                            && !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu");
+                        let mmproj_sz = if vis_gpu {
+                            file_size_cached(&self.edit_mmproj)
+                        } else {
+                            0
+                        };
+                        let (gpu_w, _ram) =
+                            estimate_gpu_weight_bytes(m, &self.m_edit, eff_sz, file_size_cached);
+                        let gpu_w = apply_moe_cpu_offload_weight(
+                            gpu_w,
+                            &self.m_edit.n_cpu_moe,
+                            meta.block_count,
+                        );
+                        let comp_sz = mmproj_sz.saturating_add(mtp_extra);
                         let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
-                            eff_sz.saturating_add(comp_sz),
+                            gpu_w.saturating_add(comp_sz),
                             kv_per_tok,
                             ctx_tokens,
                             &self.m_edit.kv,
@@ -160,6 +172,33 @@ impl App {
                             mmproj_missing_warn(ui, &self.edit_mmproj);
                         });
                         ui.end_row();
+
+                        if !self.edit_mmproj.trim().is_empty() {
+                            param_label(
+                                ui,
+                                i18n::t("视觉加载模式"),
+                                i18n::t("GPU 默认将视觉编码器放显存；CPU (--no-mmproj-offload) 省约 0.9GB 显存；关闭则不加载 --mmproj 以保留 --cache-reuse"),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("GPU (默认)")),
+                                    ("cpu", i18n::t("CPU (--no-mmproj-offload)")),
+                                    ("off", i18n::t("关闭 (不加载)")),
+                                ] {
+                                    let active = if v.is_empty() {
+                                        !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu")
+                                            && !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
+                                    } else {
+                                        self.m_edit.vision.trim().eq_ignore_ascii_case(v)
+                                    };
+                                    if theme::pill(ui, l, active).clicked() {
+                                        self.m_edit.vision = v.to_string();
+                                        dirty = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        }
 
                         param_label(
                             ui,
@@ -740,11 +779,7 @@ impl App {
                 let (mrunning, mloading, _) = self.model_state(m);
                 let mactive = mrunning || mloading;
                 let tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
-                let mut save_clicked = false;
                 ui.horizontal(|ui| {
-                    if ui.button(i18n::t("保存参数")).clicked() {
-                        save_clicked = true;
-                    }
                     if ui
                         .add_enabled(!mactive && !tuning, egui::Button::new(i18n::t("重新自动调优")))
                         .clicked()
@@ -766,24 +801,31 @@ impl App {
                     if tuning {
                         ui.spinner();
                     }
+                    ui.label(
+                        egui::RichText::new(i18n::t("修改即时自动保存，下次启动生效"))
+                            .weak()
+                            .size(11.5),
+                    );
                 });
 
-                if save_clicked || dirty {
-                    let trimmed_key = self.m_edit.api_key.trim().to_string();
-                    if !script::valid_api_key(&trimmed_key) {
-                        self.m_edit.api_key = m.params.api_key.clone();
-                        self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                let mut candidate = self.m_edit.clone();
+                candidate.api_key = candidate.api_key.trim().to_string();
+                candidate.shard = candidate.shard.trim().to_string();
+                let nmmproj = self.edit_mmproj.trim().to_string();
+                if candidate != m.params || nmmproj != m.mmproj {
+                    if !script::valid_api_key(&candidate.api_key) {
+                        if dirty {
+                            self.m_edit.api_key = m.params.api_key.clone();
+                            self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                        }
                     } else {
-                        self.m_edit.api_key = trimmed_key;
-                        self.m_edit.shard = self.m_edit.shard.trim().to_string();
-                        let nmmproj = self.edit_mmproj.trim().to_string();
-                        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
-                            entry.params = self.m_edit.clone();
+                        if let Some(entry) =
+                            self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                        {
+                            entry.params = candidate;
                             entry.mmproj = nmmproj;
                         }
-                        if self.save_models() && save_clicked {
-                            self.set_msg(crate::tf!("已保存 {} 的 llama.cpp 参数", m.name), false);
-                        }
+                        self.save_models();
                     }
                 }
             });

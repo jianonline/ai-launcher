@@ -205,4 +205,64 @@ mod library_tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_audit_models_and_auto_fix() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-health-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let g1 = base.join("Qwen3-8B.gguf");
+        let s1 = base.join("Inkling.strata");
+        std::fs::write(&g1, b"GGUF_FAKE").unwrap();
+        std::fs::write(&s1, b"STRATA_FAKE").unwrap();
+
+        let mut models = vec![
+            LlamaModel {
+                name: "Qwen3-EmptyNgl".into(),
+                path: g1.display().to_string(),
+                engine: "llama".into(),
+                port: "8090".into(),
+                mmproj: base.join("missing-mmproj.gguf").display().to_string(),
+                params: crate::model_store::ModelParams {
+                    ctx: "65536".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            LlamaModel {
+                name: "Inkling-Mismatch".into(),
+                path: s1.display().to_string(),
+                engine: "llama".into(),
+                port: "8090".into(),
+                ..Default::default()
+            },
+        ];
+
+        let issues = audit_models(&models, &[], Some(20.0), &[]);
+        assert!(issues.iter().any(|i| i.model_name == "Qwen3-EmptyNgl" && i.kind == ModelHealthKind::EmptyNgl));
+        assert!(issues.iter().any(|i| i.model_name == "Qwen3-EmptyNgl" && i.kind == ModelHealthKind::MissingCompanion));
+        assert!(issues.iter().any(|i| i.model_name == "Inkling-Mismatch" && i.kind == ModelHealthKind::StrataEngineMismatch));
+        assert!(issues.iter().any(|i| i.kind == ModelHealthKind::PortConflict));
+
+        let active = std::collections::HashSet::new();
+        let mut used = collect_used_ports(&models, &[], &[]);
+        for iss in &issues {
+            if iss.auto_fixable {
+                let _ = auto_fix_model_issue(&mut models, &active, &mut used, iss);
+            }
+        }
+        let after = audit_models(&models, &[], Some(20.0), &[]);
+        assert!(after.is_empty(), "全部可自动项修复后不应留存异常：{:?}", after);
+        assert_eq!(models[0].params.ngl, "99");
+        assert!(models[0].mmproj.is_empty());
+        assert_eq!(models[1].engine, "strata");
+        assert_ne!(models[0].port, models[1].port);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

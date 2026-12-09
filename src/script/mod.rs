@@ -1437,7 +1437,15 @@ pub fn llama_current_pointer() -> Option<String> {
             break;
         }
     }
-    // macOS / Linux：若未配置路径且无 current.txt，自动探测 Homebrew / 系统 PATH 中的 llama-server
+    // 若未命中 current.txt，自动回落到程序自带的 llamacpp/latest 槽位
+    if found.is_none() {
+        let latest_dir = crate::engine::llama_root().join(crate::engine::LLAMA_LATEST_DIR);
+        let resolved = resolve_llama_dir(&latest_dir.to_string_lossy());
+        if !resolved.is_empty() {
+            found = Some(resolved);
+        }
+    }
+    // macOS / Linux：若未配置路径且无 current.txt / latest，自动探测 Homebrew / 系统 PATH 中的 llama-server
     #[cfg(not(target_os = "windows"))]
     if found.is_none() {
         for cand in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
@@ -1452,7 +1460,7 @@ pub fn llama_current_pointer() -> Option<String> {
     found
 }
 
-/// 实际使用的 llama.cpp 目录：配置里填了就用手填的，留空则跟随 `current.txt`。
+/// 实际使用的 llama.cpp 目录：配置里填了就用手填的，留空则跟随 `current.txt` 或 `llamacpp/latest`。
 pub fn llama_dir_resolved(configured: &str) -> String {
     let c = configured.trim();
     if !c.is_empty() {
@@ -2001,20 +2009,7 @@ pub fn run_strata_cli(bin: &str, args: &[&str]) -> String {
     out
 }
 
-/// 比较两个模型文件路径是否指向同一模型（支持跨斜杠、大小写、`\\?\`、canonical 路径以及 GGUF 多分片前缀同目录归并）。
-pub fn paths_same_model(a: &str, b: &str) -> bool {
-    let norm = |p: &str| -> String {
-        let t = p.trim().trim_matches('"').trim_matches('\'');
-        if t.is_empty() {
-            return String::new();
-        }
-        if let Ok(canon) = std::fs::canonicalize(t) {
-            return launch::norm_path_cmp(&canon.to_string_lossy());
-        }
-        launch::norm_path_cmp(t)
-    };
-    let na = norm(a);
-    let nb = norm(b);
+fn same_model_norm(na: &str, nb: &str) -> bool {
     if na.is_empty() || nb.is_empty() {
         return false;
     }
@@ -2022,8 +2017,8 @@ pub fn paths_same_model(a: &str, b: &str) -> bool {
         return true;
     }
     // 若双方都是多分片 GGUF（如 *-00001-of-00002.gguf 与 *-00002-of-00002.gguf），同一目录且分片前缀相同也视为同一模型
-    let pa = Path::new(&na);
-    let pb = Path::new(&nb);
+    let pa = Path::new(na);
+    let pb = Path::new(nb);
     if let (Some(da), Some(db), Some(fa), Some(fb)) = (
         pa.parent(),
         pb.parent(),
@@ -2040,6 +2035,50 @@ pub fn paths_same_model(a: &str, b: &str) -> bool {
         }
     }
     false
+}
+
+fn canonicalize_norm_cached(cleaned: &str) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = launch::norm_path_cmp(cleaned);
+    let now = Instant::now();
+    if let Ok(g) = cell.lock() {
+        if let Some((at, canon)) = g.get(&key) {
+            if now.duration_since(*at) < Duration::from_secs(30) {
+                return canon.clone();
+            }
+        }
+    }
+    let resolved = std::fs::canonicalize(cleaned)
+        .map(|c| launch::norm_path_cmp(&c.to_string_lossy()))
+        .unwrap_or_else(|_| key.clone());
+    if let Ok(mut g) = cell.lock() {
+        if g.len() > 1024 {
+            g.clear();
+        }
+        g.insert(key, (now, resolved.clone()));
+    }
+    resolved
+}
+
+/// 比较两个模型文件路径是否指向同一模型（先走零 IO 字符串快速路径，不命中再查带 30 秒 TTL 的 canonicalize 缓存）。
+pub fn paths_same_model(a: &str, b: &str) -> bool {
+    let ca = a.trim().trim_matches('"').trim_matches('\'');
+    let cb = b.trim().trim_matches('"').trim_matches('\'');
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    let na = launch::norm_path_cmp(ca);
+    let nb = launch::norm_path_cmp(cb);
+    if same_model_norm(&na, &nb) {
+        return true;
+    }
+    let ra = canonicalize_norm_cached(ca);
+    let rb = canonicalize_norm_cached(cb);
+    same_model_norm(&ra, &rb)
 }
 
 /// 判断启动脚本与模型库条目是否指向同一模型（覆盖 llama.cpp 直连路径、Strata JSON 共享配置与多分片匹配）。

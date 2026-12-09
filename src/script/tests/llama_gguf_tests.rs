@@ -768,3 +768,49 @@ fn test_scene_presets_and_param_sync_roundtrip() {
     assert_eq!(model.params.reasoning, "on");
     assert!(model.params.jinja);
 }
+
+#[test]
+fn test_llama_direct_args_vision_modes() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4-VL".into(),
+        path: "D:/models/qwen4.gguf".into(),
+        mmproj: "D:/models/mmproj.gguf".into(),
+        ..Default::default()
+    };
+
+    // 默认 GPU 模式：带 --mmproj 且不加 --no-mmproj-offload
+    let a_gpu = super::build_llama_direct_args(&m, "8090");
+    assert!(a_gpu.windows(2).any(|w| w == ["--mmproj", "D:/models/mmproj.gguf"]));
+    assert!(!a_gpu.iter().any(|x| x == "--no-mmproj-offload"));
+
+    // CPU 模式：带 --mmproj 与 --no-mmproj-offload
+    m.params.vision = "cpu".into();
+    let a_cpu = super::build_llama_direct_args(&m, "8090");
+    assert!(a_cpu.windows(2).any(|w| w == ["--mmproj", "D:/models/mmproj.gguf"]));
+    assert!(a_cpu.iter().any(|x| x == "--no-mmproj-offload"));
+
+    // 关闭模式：完全不传 --mmproj
+    m.params.vision = "off".into();
+    let a_off = super::build_llama_direct_args(&m, "8090");
+    assert!(!a_off.iter().any(|x| x == "--mmproj"));
+    assert!(!a_off.iter().any(|x| x == "--no-mmproj-offload"));
+}
+
+#[test]
+fn test_qwen4_rec_preset_sets_ngl_and_mtp() {
+    let mut p = crate::model_store::ModelParams::default();
+    LlamaScenePreset::Qwen4Rec.apply_to_model_params(&mut p);
+    assert_eq!(p.ctx, "65536");
+    assert_eq!(p.ngl, "99");
+    assert_eq!(p.batch, "2048");
+    assert_eq!(p.ubatch, "256");
+    assert_eq!(p.spec_type, "draft-mtp");
+    assert_eq!(p.spec_draft_n_max, "3");
+    assert_eq!(p.kv, "q8_0");
+    assert_eq!(p.fa, "on");
+    assert_eq!(p.reasoning, "on");
+    assert_eq!(p.reasoning_format, "deepseek");
+    assert!(p.jinja);
+    assert_eq!(p.cache_reuse, "256");
+    assert_eq!(p.parallel, "1");
+}
