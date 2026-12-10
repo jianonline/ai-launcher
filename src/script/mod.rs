@@ -18,9 +18,6 @@ pub use tune::*;
 
 // 供兄弟子模块（及测试）共享的内部辅助函数
 use comfy::inject_extra_args;
-#[cfg(not(target_os = "windows"))]
-#[allow(unused_imports)]
-use process::port_pid;
 #[cfg(test)]
 use metrics::{
     apply_usage_sample, parse_llama_metrics_text, parse_strata_telemetry_json,

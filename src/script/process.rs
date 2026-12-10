@@ -1370,50 +1370,6 @@ pub fn port_owner(port: &str) -> String {
     String::new()
 }
 
-/// 查出监听某个端口的进程 PID（Linux：ss -ltnp；macOS：lsof）。
-#[cfg(not(target_os = "windows"))]
-pub(super) fn port_pid(port: &str) -> Option<String> {
-    let want = port.trim();
-    if want.is_empty() {
-        return None;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        lsof_listening_entries()
-            .into_iter()
-            .find(|(p, pid, _)| p == want && *pid != 0)
-            .map(|(_, pid, _)| pid.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let mut cmd = crate::proc::hidden("ss");
-        cmd.args(["-ltnp"]);
-        let (_, out) = crate::system::run_cmd_timeout(
-            cmd,
-            std::time::Duration::from_secs(5),
-            false,
-        );
-        for line in out.lines() {
-            let mut it = line.split_whitespace();
-            if it.next() != Some("LISTEN") {
-                continue;
-            }
-            let _ = it.next();
-            let _ = it.next();
-            if it.next().and_then(|local| local.rsplit(':').next()) != Some(want) {
-                continue;
-            }
-            if let Some(i) = line.find("pid=") {
-                let pid: String = line[i + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
-                if !pid.is_empty() {
-                    return Some(pid);
-                }
-            }
-        }
-        None
-    }
-}
-
 /// 外部占用端口的进程摘要（零子进程开销，直接从端口缓存 + 进程快照解析）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalPortOccupant {
