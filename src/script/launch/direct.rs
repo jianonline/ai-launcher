@@ -19,6 +19,11 @@ fn sanitize_llama_kv(raw: &str) -> Option<String> {
     }
 }
 
+fn llama_kv_is_quantized(kv: &str) -> bool {
+    let s = kv.trim().to_ascii_lowercase();
+    !s.is_empty() && !matches!(s.as_str(), "f32" | "f16" | "bf16")
+}
+
 /// 跨引擎切换时把 KV cache 类型规范化为 Strata 认识的值（不兼容项直接跳过）。
 fn sanitize_strata_kv(raw: &str) -> Option<String> {
     let s = raw.trim().to_ascii_lowercase();
@@ -74,11 +79,17 @@ pub(in crate::script) fn build_llama_direct_args(
         args.push("-ngl".into());
         args.push(p.ngl.trim().to_string());
     }
-    if !p.fa.trim().is_empty() {
+    let eff_kv = sanitize_llama_kv(&p.kv);
+    let kv_quantized = eff_kv.as_deref().is_some_and(llama_kv_is_quantized);
+    // llama.cpp 硬性要求：启用量化 V Cache（如 q8_0 / q4_0）时必须开启 FlashAttention，否则拒绝创建上下文
+    if kv_quantized && (p.fa.trim().is_empty() || p.fa.trim().eq_ignore_ascii_case("off")) {
+        args.push("-fa".into());
+        args.push("on".into());
+    } else if !p.fa.trim().is_empty() {
         args.push("-fa".into());
         args.push(p.fa.trim().to_string());
     }
-    if let Some(kv) = sanitize_llama_kv(&p.kv) {
+    if let Some(kv) = eff_kv {
         args.push("-ctk".into());
         args.push(kv.clone());
         args.push("-ctv".into());
@@ -898,7 +909,25 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         args.push(effort);
     }
     // 注意：`strata launch` CLI 不支持 --ple-gguf / --expert-profile / --ngram（它们是底层引擎 strata-*.json 参数），
-    // 传给 strata launch 会直接报错退出；Strata 会自动发现同目录伴随文件与分片。
+    // 传给 strata launch 会直接报错退出；当用户绑定了外部 PLE 权重文件且 extra 未显式指定 --ple 时，
+    // 按文件名自动推断 `--ple q4|q8` 并由启动器在模型目录创建 0 字节硬链接供 strata launch 发现。
+    let has_user_ple = extra_tokens
+        .iter()
+        .any(|t| t == "--ple" || t.starts_with("--ple="));
+    if !has_user_ple && !m.params.ple_gguf.trim().is_empty() {
+        let ple_fname = Path::new(m.params.ple_gguf.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ple_fname.contains("ple-q4") || ple_fname.contains("ple_q4") {
+            args.push("--ple".into());
+            args.push("q4".into());
+        } else if ple_fname.contains("ple-q8") || ple_fname.contains("ple_q8") {
+            args.push("--ple".into());
+            args.push("q8".into());
+        }
+    }
     push_opt(&mut args, "--split-engine", &m.params.split_engine);
     push_opt(&mut args, "--gpu", &m.params.gpu);
 
@@ -976,6 +1005,57 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
 
 /// 用 Strata 引擎直启模型库里的模型。
 ///
+/// 当用户在模型库为 `strata launch` 指定了其他目录下的共享 PLE 文件时，
+/// 在模型同目录创建 0 字节占用硬链接（失败再回退符号链接）并同步 `.done` 校验标记，
+/// 避免 `strata launch` 因只在模型文件夹内查找而报错且不重复校验 21GB 文件。
+pub(in crate::script) fn stage_strata_ple_into_model_dir(
+    model_path: &str,
+    ple_path: &str,
+) -> Result<Option<PathBuf>, String> {
+    let ple_trim = ple_path.trim();
+    if ple_trim.is_empty() {
+        return Ok(None);
+    }
+    let ple_src = Path::new(ple_trim);
+    if !ple_src.is_file() {
+        return Err(crate::tf!(
+            "PLE 权重文件不存在：{}（请在详情页清除或重新选择）",
+            ple_trim
+        ));
+    }
+    let Some(model_dir) = Path::new(model_path.trim()).parent() else {
+        return Ok(None);
+    };
+    let Some(ple_fname) = ple_src.file_name() else {
+        return Ok(None);
+    };
+    let dst = model_dir.join(ple_fname);
+    if norm_path_cmp(&ple_src.to_string_lossy()) == norm_path_cmp(&dst.to_string_lossy())
+        || dst.is_file()
+    {
+        return Ok(Some(dst));
+    }
+    if std::fs::hard_link(ple_src, &dst).is_err() {
+        #[cfg(target_os = "windows")]
+        let sym_res = std::os::windows::fs::symlink_file(ple_src, &dst);
+        #[cfg(not(target_os = "windows"))]
+        let sym_res = std::os::unix::fs::symlink(ple_src, &dst);
+        if sym_res.is_err() {
+            return Err(crate::tf!(
+                "无法将 PLE 文件链接到模型目录（可能跨盘或缺少符号链接权限）：请将 {} 放到同盘或手动复制到 {}",
+                ple_src.display(),
+                dst.display()
+            ));
+        }
+    }
+    let done_src = PathBuf::from(format!("{}.done", ple_src.display()));
+    let done_dst = PathBuf::from(format!("{}.done", dst.display()));
+    if done_src.is_file() && !done_dst.exists() {
+        let _ = std::fs::copy(&done_src, &done_dst);
+    }
+    Ok(Some(dst))
+}
+
 /// 优先复用本机 Strata 已安装的 `strata-*.json` 运行配置（与 `run-*.bat` 一致直跑 `serve/server.py`），
 /// 未匹配时走 `strata launch`（Qwen4-35B-A3B GGUF 自动补全 `--family qwen4-35b-a3b --model <build>`）。
 pub fn start_strata_direct(
@@ -1016,6 +1096,15 @@ pub fn start_strata_direct_with_override(
         && !std::path::Path::new(mm).is_file()
     {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
+    }
+    if matched_cfg.is_none() {
+        let ple = m.params.ple_gguf.trim();
+        if !ple.is_empty() && !std::path::Path::new(ple).is_file() {
+            return Err(crate::tf!(
+                "PLE 权重文件不存在：{}（请在详情页清除或重新选择）",
+                ple
+            ));
+        }
     }
 
     let port = port_override
@@ -1095,13 +1184,19 @@ pub fn start_strata_direct_with_override(
         } else {
             cfg_path.clone()
         };
-        if super::tune::repair_stale_strata_config_cwd(&eff_cfg_path, &work_dir)
-            && eff_cfg_path == cfg_path
-        {
+        let repaired_cwd = super::tune::repair_stale_strata_config_cwd(&eff_cfg_path, &work_dir);
+        let repaired_tok = super::tune::repair_missing_strata_config_tokenizer(&eff_cfg_path);
+        let repaired_args = super::tune::repair_incompatible_strata_config_args(&eff_cfg_path);
+        if (repaired_cwd || repaired_tok || repaired_args) && eff_cfg_path == cfg_path {
             invalidate_strata_config_match_cache();
         }
-        // 原配置若因只读或权限未能写回导致 cwd 依然无效，复制到临时 JSON 再修复 cwd 后启动
-        if !override_cfg_params && eff_cfg_path == cfg_path && !strata_config_cwd_is_valid(&eff_cfg_path) {
+        // 原配置若因只读或权限未能写回导致 cwd、tokenizer 或 CLI 参数依然不兼容，复制到临时 JSON 再修复后启动
+        if !override_cfg_params
+            && eff_cfg_path == cfg_path
+            && (!strata_config_cwd_is_valid(&eff_cfg_path)
+                || !super::tune::strata_config_tokenizer_is_valid(&eff_cfg_path)
+                || !super::tune::strata_config_args_are_compatible(&eff_cfg_path))
+        {
             let (safe_name, h32) = safe_tmp_tag();
             let tmp_cfg = std::env::temp_dir().join(format!(
                 "ai-launcher-strata-cwd-{}-{:08x}.json",
@@ -1109,7 +1204,28 @@ pub fn start_strata_direct_with_override(
             ));
             if std::fs::copy(&cfg_path, &tmp_cfg).is_ok() {
                 let _ = super::tune::repair_stale_strata_config_cwd(&tmp_cfg, &work_dir);
+                let _ = super::tune::repair_missing_strata_config_tokenizer(&tmp_cfg);
+                let _ = super::tune::repair_incompatible_strata_config_args(&tmp_cfg);
                 eff_cfg_path = tmp_cfg;
+            }
+        }
+        // 自定义 Qwen4 .strata 若使用非官方 model_name/文件名，在临时启动副本里归一化 model_name，
+        // 让 server.py 的 qwen4_kind.is_strata_build 放行 --vision 而不改写原安装 JSON
+        if let Some(canon_name) =
+            super::tune::canonical_q4_lite_model_name_for_custom_cfg(&eff_cfg_path)
+        {
+            if eff_cfg_path == cfg_path {
+                let (safe_name, h32) = safe_tmp_tag();
+                let tmp_cfg = std::env::temp_dir().join(format!(
+                    "ai-launcher-strata-launch-{}-{:08x}.json",
+                    safe_name, h32
+                ));
+                if std::fs::copy(&cfg_path, &tmp_cfg).is_ok() {
+                    eff_cfg_path = tmp_cfg;
+                }
+            }
+            if eff_cfg_path != cfg_path {
+                let _ = super::tune::rewrite_strata_config_model_name(&eff_cfg_path, &canon_name);
             }
         }
         let server_args = build_strata_config_server_args(
@@ -1134,6 +1250,7 @@ pub fn start_strata_direct_with_override(
         c
     } else {
         json_api_key = None;
+        let _ = stage_strata_ple_into_model_dir(&m.path, &m.params.ple_gguf)?;
         let launch_args = build_strata_direct_args_with_key(m, &port, lan_share(), &global_key);
         #[cfg(target_os = "windows")]
         let c = {

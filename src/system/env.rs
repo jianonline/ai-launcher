@@ -83,14 +83,11 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
     #[cfg(not(target_os = "macos"))]
     {
         // ── 显卡 ───────────────────────────────────────────────────
-        let gpu = run_stdout(
-            "nvidia-smi",
-            &[
-                "--query-gpu=name,memory.total,driver_version",
-                "--format=csv,noheader,nounits",
-            ],
-        );
-        let gpu = gpu.trim();
+        let (nv_q_ok, gpu_raw) = run_nvidia_smi(&[
+            "--query-gpu=name,memory.total,driver_version",
+            "--format=csv,noheader,nounits",
+        ]);
+        let gpu = if nv_q_ok { gpu_raw.trim() } else { "" };
         let has_nv = !gpu.is_empty();
         if has_nv {
             let count = gpu.lines().count();
@@ -112,7 +109,7 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
         // ── CUDA ───────────────────────────────────────────────────
         if has_nv {
             // nvidia-smi 头部那行写着驱动支持的最高 CUDA 版本
-            let head = run_stdout("nvidia-smi", &[]);
+            let (_, head) = run_nvidia_smi(&[]);
             // 新驱动（621.x 起）把表头改叫 "CUDA UMD Version:"，老驱动是 "CUDA Version:"，两种都认
             let cuda = head
                 .split("CUDA UMD Version:")
@@ -266,14 +263,44 @@ pub fn detect_amd_hip_version() -> Option<String> {
     None
 }
 
+/// 调用 `nvidia-smi`：优先走 PATH，Windows 上不在 PATH 时兜底常见驱动安装路径。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn run_nvidia_smi(args: &[&str]) -> (bool, String) {
+    let mut c = crate::proc::hidden("nvidia-smi");
+    c.args(args);
+    let (ok, out) = run_cmd_timeout(c, std::time::Duration::from_secs(10), false);
+    if ok {
+        return (true, out);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cands: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(sr) = std::env::var("SystemRoot") {
+            cands.push(std::path::PathBuf::from(sr).join("System32").join("nvidia-smi.exe"));
+        }
+        cands.push(std::path::PathBuf::from(
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
+        ));
+        for bin in cands {
+            if bin.is_file() {
+                let mut fb = crate::proc::hidden(&bin);
+                fb.args(args);
+                let (fb_ok, fb_out) =
+                    run_cmd_timeout(fb, std::time::Duration::from_secs(10), false);
+                if fb_ok {
+                    return (true, fb_out);
+                }
+            }
+        }
+    }
+    (false, out)
+}
+
 /// 根据本机显卡与驱动自动选择 llama.cpp 下载包后端：
 /// NVIDIA -> CUDA 13/12；AMD + HIP -> HIP(Radeon)；其他独显/A 卡无 HIP -> Vulkan；无独显 -> CPU。
 pub fn detect_llama_download_backend() -> LlamaDownloadBackend {
     // 1. NVIDIA CUDA（必须退出码为 0 且成功解析出 CUDA 版本行，防止错误信息误判为 CUDA 12）
-    let (nv_ok, nv_head) = {
-        let c = crate::proc::hidden("nvidia-smi");
-        run_cmd_timeout(c, std::time::Duration::from_secs(10), false)
-    };
+    let (nv_ok, nv_head) = run_nvidia_smi(&[]);
     if nv_ok {
         if let Some(cuda_raw) = nv_head
             .split("CUDA UMD Version:")

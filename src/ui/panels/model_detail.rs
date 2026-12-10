@@ -82,7 +82,7 @@ impl App {
         ctx: &egui::Context,
         ui: &mut egui::Ui,
         th: theme::Theme,
-        m: LlamaModel,
+        mut m: LlamaModel,
     ) {
         // 选中模型库模型：和脚本一样有状态卡 / 指标 / 调参
         let (model_file_exists, live_sz) =
@@ -110,6 +110,7 @@ impl App {
                     entry.pinned = !entry.pinned;
                     let now_pinned = entry.pinned;
                     if self.save_models() {
+                        m.pinned = now_pinned;
                         let msg = if now_pinned {
                             crate::tf!("已收藏置顶 {}", m.name)
                         } else {
@@ -769,6 +770,11 @@ impl App {
                             entry.params.kv = "q4_0".to_string();
                             if is_strata && entry.params.kv_offload.trim().is_empty() {
                                 entry.params.kv_offload = "auto".to_string();
+                            } else if !is_strata
+                                && (entry.params.fa.trim().is_empty()
+                                    || entry.params.fa.trim().eq_ignore_ascii_case("off"))
+                            {
+                                entry.params.fa = "on".to_string();
                             }
                         }
                         if set_ctx_64k {
@@ -780,6 +786,16 @@ impl App {
                         }
                     }
                     if self.save_models() {
+                        if let Some(fresh) = self
+                            .model_store
+                            .models
+                            .iter()
+                            .find(|x| x.name == m.name)
+                            .cloned()
+                        {
+                            m = fresh;
+                        }
+                        self.m_edit = m.params.clone();
                         self.edit_key = None;
                         self.set_msg(crate::tf!("已优化 {} 的显存配置", m.name), false);
                     }

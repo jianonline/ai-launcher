@@ -24,7 +24,7 @@ pub use stop::{
 pub(super) use direct::{
     build_llama_direct_args, build_strata_config_server_args, build_strata_direct_args,
     build_strata_direct_args_with_key, find_installed_strata_config_in_dirs,
-    infer_strata_family_model,
+    infer_strata_family_model, stage_strata_ple_into_model_dir,
 };
 #[cfg(test)]
 pub(super) use script_run::{

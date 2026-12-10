@@ -611,6 +611,75 @@ impl App {
                         });
                         ui.end_row();
 
+                        param_label(
+                            ui,
+                            i18n::t("PLE 权重 (--ple-gguf)"),
+                            i18n::t("Qwen4 等模型所需的 Per-Layer Embeddings 权重（*-PLE-*.gguf）；若在其他模型目录，启动 Strata 时会自动在当前模型目录创建 0 空间硬链接"),
+                        );
+                        ui.vertical(|ui| {
+                            let picking_ple =
+                                self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                            ui.horizontal(|ui| {
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(&mut self.m_edit.ple_gguf)
+                                        .desired_width((ui.available_width() - 200.0).clamp(150.0, 320.0))
+                                        .hint_text(i18n::t("可选，如 *-PLE-Q8_0.gguf")),
+                                );
+                                if r.lost_focus()
+                                    || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                {
+                                    dirty = true;
+                                }
+                                if ui.add_enabled(!picking_ple, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                    let model_name = m.name.clone();
+                                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedPleForModel {
+                                        model_name,
+                                        path: pick_gguf_file(),
+                                    });
+                                }
+                                if ui
+                                    .button(i18n::t("自动查找"))
+                                    .on_hover_text(i18n::t(
+                                        "扫描当前目录、兄弟模型目录及已配置模型目录中共享的 *-PLE-*.gguf",
+                                    ))
+                                    .clicked()
+                                {
+                                    if let Some(found_ple) =
+                                        script::find_shared_ple_file(&m.path, &self.config.model_dirs)
+                                    {
+                                        invalidate_file_exists_cache(&self.m_edit.ple_gguf);
+                                        invalidate_file_exists_cache(&found_ple);
+                                        self.m_edit.ple_gguf = found_ple.clone();
+                                        dirty = true;
+                                        let fname = std::path::Path::new(&found_ple)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(&found_ple);
+                                        self.set_msg(crate::tf!("已自动绑定 PLE 权重：{}", fname), false);
+                                    } else {
+                                        self.set_msg(
+                                            i18n::t("未在同目录或模型目录中发现 *-PLE-*.gguf 文件"),
+                                            false,
+                                        );
+                                    }
+                                }
+                                if !self.m_edit.ple_gguf.trim().is_empty()
+                                    && ui.button(i18n::t("清除")).clicked()
+                                {
+                                    self.m_edit.ple_gguf.clear();
+                                    dirty = true;
+                                }
+                            });
+                            let ple_check = self.m_edit.ple_gguf.trim().to_string();
+                            if !ple_check.is_empty() && !file_exists_cached(&ple_check) {
+                                ui.colored_label(
+                                    theme::ERR,
+                                    i18n::t("⚠ PLE 权重文件不存在（可能已被移动或删除）"),
+                                );
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("API Key (--api-key)");
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
@@ -642,7 +711,7 @@ impl App {
                     });
                 ui.label(
                     egui::RichText::new(i18n::t(
-                        "提示：strata launch 会自动识别同目录下的分片与伴随权重（PLE / MTP / N-gram）；如需手动覆盖 --ple-gguf 或 --ngram，请导入 Strata 运行配置 (.json)。",
+                        "提示：PLE 权重可直接在上方浏览或自动查找（启动时自动硬链接至模型目录）；如需手动覆盖 --ngram 或自定义其它伴随参数，请导入 Strata 运行配置 (.json)。",
                     ))
                     .weak()
                     .size(11.0),

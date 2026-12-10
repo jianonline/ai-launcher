@@ -427,6 +427,22 @@ impl App {
                     }
                 }
                 BgUiResult::PickedShardForModel { path: None, .. } => {}
+                BgUiResult::PickedPleForModel { model_name, path: Some(p) } => {
+                    let ps = p.display().to_string();
+                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
+                        invalidate_file_exists_cache(&entry.params.ple_gguf);
+                        invalidate_file_exists_cache(&ps);
+                        entry.params.ple_gguf = ps.clone();
+                    }
+                    let mkey = format!("m:{}", model_name);
+                    if self.edit_key.as_deref() == Some(mkey.as_str()) {
+                        self.m_edit.ple_gguf = ps.clone();
+                    }
+                    if self.save_models() {
+                        self.set_msg(crate::tf!("已为 {} 设置 PLE 权重文件", model_name), false);
+                    }
+                }
+                BgUiResult::PickedPleForModel { path: None, .. } => {}
                 BgUiResult::PickedShardForScript { script_key, path: Some(p) } => {
                     if self.tune_num.as_deref() == Some(script_key.as_str()) {
                         let tp = self.tune_params.get_or_insert_with(TuneParams::default);

@@ -13,7 +13,12 @@ pub use strata_series::*;
 
 #[cfg(test)]
 pub(super) use gguf::{estimate_ctx, parse_bench_tg};
-pub(super) use strata_cfg::{repair_stale_strata_config_cwd, resolve_strata_server_entry};
+pub(super) use strata_cfg::{
+    canonical_q4_lite_model_name_for_custom_cfg, repair_incompatible_strata_config_args,
+    repair_missing_strata_config_tokenizer, repair_stale_strata_config_cwd,
+    resolve_strata_server_entry, rewrite_strata_config_model_name,
+    strata_config_args_are_compatible, strata_config_tokenizer_is_valid,
+};
 
 /// 调参参数（对齐最新 llama-server 常用参数与加速开关）。只针对 llama.cpp 组。
 #[derive(Clone, Default, PartialEq)]

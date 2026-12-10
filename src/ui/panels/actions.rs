@@ -273,7 +273,7 @@ impl App {
                 let mut clear_img = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("max_tokens").weak().size(11.0));
-                    for n in [64u32, 128, 256, 512] {
+                    for n in [128u32, 256, 512, 1024, 2048] {
                         if theme::pill(ui, &n.to_string(), self.quick_chat_max_tokens == n).clicked() {
                             self.quick_chat_max_tokens = n;
                         }
@@ -411,10 +411,12 @@ impl App {
                                             );
                                         });
                                 }
-                                let reply_txt = if rep.content.trim().is_empty() {
-                                    i18n::t("（无正文输出）")
-                                } else {
+                                let reply_txt = if !rep.content.trim().is_empty() {
                                     rep.content.trim()
+                                } else if !rep.reasoning.trim().is_empty() {
+                                    i18n::t("（思考过程占满了 max_tokens，请调大上方 max_tokens 后重试，或展开上方「思考过程」查看）")
+                                } else {
+                                    i18n::t("（无正文输出）")
                                 };
                                 ui.label(reply_txt);
                             }

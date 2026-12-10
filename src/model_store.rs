@@ -216,6 +216,12 @@ impl LlamaModel {
                 other.kv.clear();
             } else if active_is_strata {
                 other.kv = translate_kv_to_llama(&curr.kv);
+                if !other.kv.is_empty()
+                    && !matches!(other.kv.as_str(), "f32" | "f16" | "bf16")
+                    && (other.fa.trim().is_empty() || other.fa.trim().eq_ignore_ascii_case("off"))
+                {
+                    other.fa = "on".to_string();
+                }
             } else {
                 other.kv = translate_kv_to_strata(&curr.kv);
             }

@@ -406,6 +406,13 @@ impl App {
                             ] {
                                 if theme::pill(ui, l, self.m_edit.kv.trim().eq_ignore_ascii_case(v)).clicked() {
                                     self.m_edit.kv = v.to_string();
+                                    if !v.is_empty()
+                                        && !matches!(v, "f16" | "bf16" | "f32")
+                                        && (self.m_edit.fa.trim().is_empty()
+                                            || self.m_edit.fa.trim().eq_ignore_ascii_case("off"))
+                                    {
+                                        self.m_edit.fa = "on".to_string();
+                                    }
                                     dirty = true;
                                 }
                             }

@@ -149,7 +149,7 @@ pub fn clear_job() {
     let _ = std::fs::remove_file(job_file());
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn ps_quote(p: &str) -> String {
     format!("'{}'", p.replace('\'', "''"))
 }
@@ -273,6 +273,103 @@ pub fn llama_tag_of_cached(dir: &str) -> String {
         g.insert(key.to_string(), (now, tag.clone()));
     }
     tag
+}
+
+/// 检查指定目录集合中是否存在某一前缀/后缀模式的 DLL（大小写不敏感）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn has_dll_matching(dirs: &[&std::path::Path], prefix: &str, suffix: &str) -> bool {
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_ascii_lowercase) else {
+                continue;
+            };
+            if name.starts_with(prefix) && name.ends_with(suffix) && entry.path().is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 检查给定 llama.cpp 目录是否具备所需的 CUDA 运行库 DLL。
+/// 非 CUDA 构建（无 `ggml-cuda.dll`）视为已就绪；存在 `ggml-cuda.dll` 时，
+/// 需要本目录或额外搜索目录（如 `CUDA_PATH\bin` / `PATH`）中同时具备
+/// `cudart64_*.dll`、`cublas64_*.dll` 与 `cublasLt64_*.dll`，否则运行时会退回纯 CPU。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn llama_dir_cuda_runtime_ok_in(
+    dir: &std::path::Path,
+    extra_search_dirs: &[PathBuf],
+) -> bool {
+    if !dir.join("ggml-cuda.dll").is_file() {
+        return true;
+    }
+    let mut dirs: Vec<&std::path::Path> = Vec::with_capacity(1 + extra_search_dirs.len());
+    dirs.push(dir);
+    for d in extra_search_dirs {
+        dirs.push(d.as_path());
+    }
+    has_dll_matching(&dirs, "cudart64_", ".dll")
+        && has_dll_matching(&dirs, "cublas64_", ".dll")
+        && has_dll_matching(&dirs, "cublaslt64_", ".dll")
+}
+
+/// Windows 检查当前配置/解析后的 llama.cpp 目录是否缺少 CUDA 运行库 DLL（带 5 秒缓存）。
+pub fn llama_cuda_runtime_ok_cached(dir: &str) -> bool {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dir;
+        true
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+        let key = dir.trim();
+        if key.is_empty() {
+            return true;
+        }
+        static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
+        let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let now = Instant::now();
+        if let Ok(g) = cell.lock() {
+            if let Some((at, ok)) = g.get(key) {
+                if now.duration_since(*at) < Duration::from_secs(5) {
+                    return *ok;
+                }
+            }
+        }
+        let resolved = crate::script::resolve_llama_dir(key);
+        let ok = if resolved.is_empty() {
+            true
+        } else {
+            let mut extra: Vec<PathBuf> = Vec::new();
+            if let Ok(cp) = std::env::var("CUDA_PATH") {
+                let p = PathBuf::from(cp.trim()).join("bin");
+                if p.is_dir() {
+                    extra.push(p);
+                }
+            }
+            if let Ok(path_env) = std::env::var("PATH") {
+                for seg in std::env::split_paths(&path_env) {
+                    if seg.is_dir() {
+                        extra.push(seg);
+                    }
+                }
+            }
+            llama_dir_cuda_runtime_ok_in(std::path::Path::new(&resolved), &extra)
+        };
+        if let Ok(mut g) = cell.lock() {
+            if g.len() > 64 {
+                g.clear();
+            }
+            g.insert(key.to_string(), (now, ok));
+        }
+        ok
+    }
 }
 
 /// 扫描指定根目录（如 `llamacpp/`）下所有已保存的 llama.cpp 版本（固定槽位优先，兼容旧版目录）。
@@ -506,7 +603,7 @@ fn run_hidden(script: &PathBuf) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn progress_fn(kind: &str) -> String {
     format!(
         r#"
@@ -542,7 +639,7 @@ pub fn set_proxy(p: &str) {
 }
 
 /// 通用的分块下载（每 1 MB 回一次进度）。有代理就走代理。
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn download_fn() -> &'static str {
     r#"
 function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [string]$ver) {
@@ -640,9 +737,9 @@ fn spawn_llama_update_worker() -> std::io::Result<()> {
             "CUDA 12".to_string(),
         ),
         crate::system::LlamaDownloadBackend::AmdHip(ver) => (
-            "@('llama-b*-bin-win-hip-radeon-x64.zip', 'llama-b*-bin-win-hip-*-x64.zip', 'llama-b*-bin-win-vulkan-x64.zip', 'llama-b*-bin-win-cpu-x64.zip')",
+            "@('llama-b*-bin-win-hip-radeon-x64.zip', 'llama-b*-bin-win-rocm-*-x64.zip', 'llama-b*-bin-win-hip-*-x64.zip', 'llama-b*-bin-win-vulkan-x64.zip', 'llama-b*-bin-win-cpu-x64.zip')",
             if ver.is_empty() {
-                "AMD HIP".to_string()
+                "AMD HIP / ROCm".to_string()
             } else {
                 format!("AMD HIP {}", ver)
             },
@@ -656,16 +753,52 @@ fn spawn_llama_update_worker() -> std::io::Result<()> {
             "CPU".to_string(),
         ),
     };
-    let prog = ps_quote(&job_file().to_string_lossy());
-    let root = ps_quote(&llama_root().to_string_lossy());
-    let check_msg = ps_quote(&format!("正在读取 llama.cpp 的 release 列表（目标：{}）", backend_desc));
-    let body = format!(
+    let body = build_win_llama_update_script(
+        &job_file().to_string_lossy(),
+        &llama_root().to_string_lossy(),
+        pats_ps,
+        &backend_desc,
+    );
+    let script = write_script("engine-llama.ps1", &body)?;
+    run_hidden(&script)?;
+    Ok(())
+}
+
+/// 构造 Windows 的 llama.cpp 自动下载与更新脚本（纯函数，便于单测）。
+/// 选中 CUDA 构建时，会同步配对同一 release 下的 `cudart-llama-bin-win-cuda-*.zip`
+/// （含 `cublas64_*.dll` / `cublasLt64_*.dll` / `cudart64_*.dll`）并缓存于 `downloads/`。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_win_llama_update_script(
+    prog_path: &str,
+    root_path: &str,
+    pats_ps: &str,
+    backend_desc: &str,
+) -> String {
+    let prog = ps_quote(prog_path);
+    let root = ps_quote(root_path);
+    let check_msg = ps_quote(&format!(
+        "正在读取 llama.cpp 的 release 列表（目标：{}）",
+        backend_desc
+    ));
+    format!(
         r#"$ErrorActionPreference = 'Stop'
 $prog = {prog}
 $root = {root}
-New-Item -ItemType Directory -Force -Path (Join-Path $root 'downloads') | Out-Null
+$dlDir = Join-Path $root 'downloads'
+New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 $HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
 {progress}{download}
+function Test-FileSha256([string]$path, [string]$digest, [string]$phase, [string]$tag) {{
+  if ($digest -match '^sha256:([0-9a-fA-F]{{64}})$') {{
+    SetProg $phase 100 '正在校验 sha256' $false $false $tag ''
+    $wantHash = $Matches[1].ToLower()
+    $gotHash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLower()
+    if ($gotHash -ne $wantHash) {{
+      return $false
+    }}
+  }}
+  return $true
+}}
 try {{
   [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
   if ($env:AI_LAUNCHER_PROXY -and ($env:AI_LAUNCHER_PROXY -match '^socks5h?://')) {{
@@ -677,32 +810,75 @@ try {{
   $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20' -Headers $HDR -TimeoutSec 40 @HT
   $pats = {pats_ps}
   $pick = $null
+  $pickRel = $null
   foreach ($r in $rels) {{
     if ($r.draft) {{ continue }}
     foreach ($pat in $pats) {{
       $a = $r.assets | Where-Object {{ $_.name -like $pat }} | Select-Object -First 1
-      if ($a) {{ $pick = [ordered]@{{ tag = $r.tag_name; name = $a.name; url = $a.browser_download_url; size = [int64]$a.size; digest = [string]$a.digest }}; break }}
+      if ($a) {{
+        $pick = [ordered]@{{ tag = $r.tag_name; name = $a.name; url = $a.browser_download_url; size = [int64]$a.size; digest = [string]$a.digest }}
+        $pickRel = $r
+        break
+      }}
     }}
     if ($pick) {{ break }}
   }}
   if (-not $pick) {{ throw '上游没有找到 Windows 版 llama.cpp 二进制包' }}
-  $zip = Join-Path (Join-Path $root 'downloads') $pick.name
+  $zip = Join-Path $dlDir $pick.name
   $ok = $false
   if ((Test-Path $zip) -and ((Get-Item $zip).Length -eq $pick.size)) {{
-    $ok = $true
-    SetProg '下载' 100 '压缩包已存在，跳过下载' $false $false $pick.tag ''
+    if (Test-FileSha256 $zip $pick.digest '校验' $pick.tag) {{
+      $ok = $true
+      (Get-Item $zip).LastWriteTimeUtc = [DateTime]::UtcNow
+      SetProg '下载' 100 '压缩包已存在，跳过下载' $false $false $pick.tag ''
+    }} else {{
+      Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    }}
   }}
   if (-not $ok) {{
     SetProg '下载' 0 $pick.name $false $false $pick.tag ''
     Get-File $pick.url $zip $pick.size '下载' $pick.tag
-  }}
-  if ($pick.digest -match '^sha256:([0-9a-fA-F]{{64}})$') {{
-    SetProg '校验' 100 '正在校验 sha256' $false $false $pick.tag ''
-    $wantHash = $Matches[1].ToLower()
-    $gotHash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
-    if ($gotHash -ne $wantHash) {{
+    if (-not (Test-FileSha256 $zip $pick.digest '校验' $pick.tag)) {{
       Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
-      throw ('sha256 不匹配：' + $gotHash)
+      throw ('sha256 不匹配：' + $pick.name)
+    }}
+  }}
+  $cudartPick = $null
+  $cudartZip = $null
+  if ($pick.name -match '-bin-win-(cuda-[^-]+)-(x64|arm64)\.zip$') {{
+    $cudaFlavor = $Matches[1]
+    $cudaArch = $Matches[2]
+    $exactCudart = 'cudart-llama-bin-win-' + $cudaFlavor + '-' + $cudaArch + '.zip'
+    $ca = $pickRel.assets | Where-Object {{ $_.name -eq $exactCudart }} | Select-Object -First 1
+    if ((-not $ca) -and ($cudaFlavor -match '^cuda-(\d+)')) {{
+      $majorPat = 'cudart-llama-bin-win-cuda-' + $Matches[1] + '.*-' + $cudaArch + '.zip'
+      $ca = $pickRel.assets | Where-Object {{ $_.name -like $majorPat }} | Select-Object -First 1
+    }}
+    if ($ca) {{
+      $cudartPick = [ordered]@{{ name = $ca.name; url = $ca.browser_download_url; size = [int64]$ca.size; digest = [string]$ca.digest }}
+      $cudartZip = Join-Path $dlDir $cudartPick.name
+      $legacyCudart = Join-Path $root $cudartPick.name
+      if ((-not (Test-Path $cudartZip)) -and (Test-Path $legacyCudart) -and ((Get-Item $legacyCudart).Length -eq $cudartPick.size)) {{
+        Move-Item -LiteralPath $legacyCudart -Destination $cudartZip -Force
+      }}
+      $rtOk = $false
+      if ((Test-Path $cudartZip) -and ((Get-Item $cudartZip).Length -eq $cudartPick.size)) {{
+        if (Test-FileSha256 $cudartZip $cudartPick.digest '校验 CUDA 运行库' $pick.tag) {{
+          $rtOk = $true
+          (Get-Item $cudartZip).LastWriteTimeUtc = [DateTime]::UtcNow
+          SetProg '下载 CUDA 运行库' 100 'CUDA 运行库压缩包已存在，跳过下载' $false $false $pick.tag ''
+        }} else {{
+          Remove-Item -LiteralPath $cudartZip -Force -ErrorAction SilentlyContinue
+        }}
+      }}
+      if (-not $rtOk) {{
+        SetProg '下载 CUDA 运行库' 0 $cudartPick.name $false $false $pick.tag ''
+        Get-File $cudartPick.url $cudartZip $cudartPick.size '下载 CUDA 运行库' $pick.tag
+        if (-not (Test-FileSha256 $cudartZip $cudartPick.digest '校验 CUDA 运行库' $pick.tag)) {{
+          Remove-Item -LiteralPath $cudartZip -Force -ErrorAction SilentlyContinue
+          throw ('CUDA 运行库 sha256 不匹配：' + $cudartPick.name)
+        }}
+      }}
     }}
   }}
   SetProg '解压' 100 '正在展开压缩包' $false $false $pick.tag ''
@@ -720,6 +896,19 @@ try {{
     throw '压缩包里没有 llama-server.exe'
   }}
   $srcDir = $exe.Directory.FullName
+  if ($cudartZip -and (Test-Path $cudartZip)) {{
+    SetProg '解压 CUDA 运行库' 100 ('正在注入 ' + $cudartPick.name) $false $false $pick.tag ''
+    $rtTmp = Join-Path $tmp '_cudart'
+    if (Test-Path $rtTmp) {{ Remove-Item $rtTmp -Recurse -Force }}
+    try {{
+      Expand-Archive -Path $cudartZip -DestinationPath $rtTmp -Force
+    }} catch {{
+      Remove-Item -LiteralPath $cudartZip -Force -ErrorAction SilentlyContinue
+      throw
+    }}
+    Get-ChildItem -Path $rtTmp -Recurse -File -Filter '*.dll' | Move-Item -Destination $srcDir -Force
+    Remove-Item $rtTmp -Recurse -Force -ErrorAction SilentlyContinue
+  }}
   $dst = Join-Path $root 'latest'
   $prev1 = Join-Path $root 'prev-1'
   $prev2 = Join-Path $root 'prev-2'
@@ -766,15 +955,20 @@ try {{
     }}
   }}
   Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-  $dlDir = Join-Path $root 'downloads'
   if (Test-Path $dlDir) {{
     Get-ChildItem -Path $dlDir -File -ErrorAction SilentlyContinue |
-      Where-Object {{ $_.Name -like '*.zip' -or $_.Name -like '*.tar.gz' -or $_.Name -like '*.tgz' }} |
+      Where-Object {{ ($_.Name -like 'llama-*') -and ($_.Name -like '*.zip' -or $_.Name -like '*.tar.gz' -or $_.Name -like '*.tgz') }} |
       Sort-Object LastWriteTimeUtc -Descending |
       Select-Object -Skip 3 |
       Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -Path $dlDir -File -ErrorAction SilentlyContinue |
+      Where-Object {{ ($_.Name -like 'cudart-*') -and ($_.Name -like '*.zip') }} |
+      Sort-Object LastWriteTimeUtc -Descending |
+      Select-Object -Skip 2 |
+      Remove-Item -Force -ErrorAction SilentlyContinue
   }}
-  SetProg '完成' 100 ('已安装 llama.cpp ' + $pick.tag) $true $true $pick.tag $dst
+  $doneDetail = if ($cudartPick) {{ '已安装 llama.cpp ' + $pick.tag + '（含 CUDA 运行库）' }} else {{ '已安装 llama.cpp ' + $pick.tag }}
+  SetProg '完成' 100 $doneDetail $true $true $pick.tag $dst
 }} catch {{
   SetProg '失败' 0 $_.Exception.Message $true $false '' ''
 }}
@@ -785,10 +979,7 @@ try {{
         pats_ps = pats_ps,
         progress = progress_fn("llama"),
         download = download_fn()
-    );
-    let script = write_script("engine-llama.ps1", &body)?;
-    run_hidden(&script)?;
-    Ok(())
+    )
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1626,6 +1817,48 @@ mod tests {
         assert!(delete_llama_version_in(&td, &td).is_err());
         delete_llama_version_in(&td, &td.join("prev-1")).unwrap();
         assert!(!td.join("prev-1").exists());
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn win_llama_update_script_pairs_cuda_runtime_and_caches_separately() {
+        let ps = build_win_llama_update_script(
+            r"C:\Users\demo\AppData\Local\ai-launcher\engine-job.json",
+            r"D:\ai-launcher\llamacpp",
+            "@('llama-b*-bin-win-cuda-13.*-x64.zip', 'llama-b*-bin-win-cuda-12.*-x64.zip')",
+            "CUDA 13+",
+        );
+        assert!(ps.contains("cudart-llama-bin-win-"));
+        assert!(ps.contains("-bin-win-(cuda-[^-]+)-(x64|arm64)\\.zip$"));
+        assert!(ps.contains("$cudartZip"));
+        assert!(ps.contains("Expand-Archive -Path $cudartZip -DestinationPath $rtTmp -Force"));
+        assert!(ps.contains("$_.Name -like 'llama-*'"));
+        assert!(ps.contains("$_.Name -like 'cudart-*'"));
+    }
+
+    #[test]
+    fn llama_cuda_runtime_ok_detects_missing_and_present_dlls() {
+        let td = std::env::temp_dir().join(format!("ai_launcher_cudart_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        // 非 CUDA 构建（无 ggml-cuda.dll）直接视为就绪
+        std::fs::write(td.join("llama-server.exe"), b"bin").unwrap();
+        assert!(llama_dir_cuda_runtime_ok_in(&td, &[]));
+
+        // 存在 ggml-cuda.dll 但缺少 cublas64 / cublasLt64 / cudart64 时返回 false
+        std::fs::write(td.join("ggml-cuda.dll"), b"cuda").unwrap();
+        assert!(!llama_dir_cuda_runtime_ok_in(&td, &[]));
+
+        // 只放部分 DLL 仍算不完整
+        std::fs::write(td.join("cudart64_13.dll"), b"rt").unwrap();
+        assert!(!llama_dir_cuda_runtime_ok_in(&td, &[]));
+
+        // 三件套齐备（同目录）则返回 true
+        std::fs::write(td.join("cublas64_13.dll"), b"bl").unwrap();
+        std::fs::write(td.join("cublasLt64_13.dll"), b"lt").unwrap();
+        assert!(llama_dir_cuda_runtime_ok_in(&td, &[]));
 
         let _ = std::fs::remove_dir_all(&td);
     }

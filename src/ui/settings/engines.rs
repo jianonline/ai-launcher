@@ -877,10 +877,22 @@ impl App {
                         ui.colored_label(warn, i18n::t("未找到"));
                     }
                 });
+                let cur_cuda_rt_ok = if cfg!(target_os = "windows") && !cur_llama.is_empty() {
+                    engine::llama_cuda_runtime_ok_cached(&cur_llama)
+                } else {
+                    true
+                };
+                if !cur_cuda_rt_ok {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        warn,
+                        i18n::t("当前 CUDA 版 llama.cpp 缺少运行库 DLL（cublas64 / cudart64），运行将退回 CPU；点「检查并更新」可自动补齐"),
+                    );
+                }
                 ui.add_space(5.0);
                 ui.horizontal_wrapped(|ui| {
                     let llama_hover = if cfg!(target_os = "windows") {
-                        i18n::t("拉取最新带 Windows CUDA 二进制的 pre-release，装到 llamacpp\\latest（旧版本自动轮转保留最多 3 份）")
+                        i18n::t("自动匹配本机显卡与 CUDA 版本，拉取最新 llama.cpp 及对应 CUDA 运行库（cudart），装到 llamacpp\\latest（旧版本自动轮转保留最多 3 份）")
                     } else {
                         i18n::t("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），装到 llamacpp/latest 并保留最多 3 份历史版本")
                     };

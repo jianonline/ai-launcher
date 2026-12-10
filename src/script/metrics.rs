@@ -1007,10 +1007,10 @@ pub fn quick_chat_messages_test(
     let t0 = Instant::now();
     let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(2))
         .map_err(|e| crate::tf!("连接 127.0.0.1:{} 失败：{}", p, e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let max_tok = max_tokens.clamp(16, 1024);
+    let max_tok = max_tokens.clamp(16, 4096);
     let payload = serde_json::json!({
         "model": "local",
         "messages": messages,

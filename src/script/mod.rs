@@ -95,7 +95,9 @@ impl ScriptKind {
 ///
 /// 为什么需要它：Strata 自己生成的 run-*.bat 没有 @kind 注释，
 /// 只认 @kind 会把 `--engine strata` 的脚本全塞进 llama 组。
-/// 特征按特异性排序：strata → ComfyUI → diffusers → llama.cpp；
+/// 特征按特异性排序：strata → llama.cpp 明确可执行名 → ComfyUI / diffusers → llama.cpp 弱特征；
+/// 把 `llama-server` / `llama-cli` 等明确可执行名排在 `comfyui` 前面，避免 llama 脚本里
+/// `torch\lib` 或工具路径顺带提到 `ComfyUI` 时被误归进 ComfyUI 组。
 /// 全不命中返回 None，调用方再按所在目录或 Llama 兜底。
 pub fn detect_kind_from_content(content: &str) -> Option<ScriptKind> {
     let low = content.to_ascii_lowercase();
@@ -115,17 +117,21 @@ pub fn detect_kind_from_content(content: &str) -> Option<ScriptKind> {
     {
         return Some(ScriptKind::Strata);
     }
+    if low.contains("llama-server")
+        || low.contains("llama-cli")
+        || low.contains("llama-bench")
+        || low.contains("llama-completion")
+        || low.contains("llama-mtmd-cli")
+    {
+        return Some(ScriptKind::Llama);
+    }
     if low.contains("comfyui") || low.contains("comfy_ui") || low.contains("comfy-ui") {
         return Some(ScriptKind::Sd);
     }
     if low.contains("diffusers") {
         return Some(ScriptKind::Diffusers);
     }
-    if low.contains("llama-server")
-        || low.contains("llama-cli")
-        || low.contains("llama-bench")
-        || low.contains("llamacpp")
-    {
+    if low.contains("llamacpp") {
         return Some(ScriptKind::Llama);
     }
     None
@@ -1948,6 +1954,118 @@ pub fn find_model_companions(model_path: &str) -> ModelCompanions {
     out.ngram = ngram_cands.into_iter().next().map(|(_, _, _, p)| p);
 
     out
+}
+
+/// 在同目录、父目录的兄弟模型目录以及用户配置的 `extra_dirs`（及其一级子目录）中
+/// 查找与 `model_path` 匹配的共享 PLE 权重文件（如 `*-PLE-Q8_0.gguf`），按词元重合度与 Q8 优先排序。
+pub fn find_shared_ple_file(model_path: &str, extra_dirs: &[String]) -> Option<String> {
+    if let Some(local) = find_model_companions(model_path).ple_gguf {
+        return Some(local);
+    }
+    let model = Path::new(model_path.trim());
+    let model_name_low = model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let model_stem_low = model
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let model_tokens: std::collections::HashSet<&str> = model_stem_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .collect();
+
+    let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut scan_dirs: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |d: PathBuf| {
+        if !d.is_dir() {
+            return;
+        }
+        let key = norm_path_cmp(&d.to_string_lossy());
+        if seen_dirs.insert(key) {
+            scan_dirs.push(d);
+        }
+    };
+
+    if let Some(parent_root) = model.parent().and_then(|d| d.parent()) {
+        if let Ok(rd) = std::fs::read_dir(parent_root) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    push_dir(p);
+                }
+            }
+        }
+    }
+    for raw in extra_dirs {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let base = PathBuf::from(t);
+        push_dir(base.clone());
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    push_dir(p);
+                }
+            }
+        }
+    }
+
+    let mut cands: Vec<(usize, u8, String, String)> = Vec::new();
+    for dir in scan_dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let fname_low = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if fname_low == model_name_low || fname_low.ends_with(".part") || fname_low.ends_with(".done") {
+                continue;
+            }
+            let ext_ok = p
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("gguf"));
+            if !ext_ok {
+                continue;
+            }
+            if !(fname_low.contains("ple-") || fname_low.contains("-ple") || fname_low.contains("_ple")) {
+                continue;
+            }
+            let stem_low = p
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let overlap = stem_low
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| t.len() >= 2 && model_tokens.contains(*t))
+                .count();
+            let q8_rank: u8 = if fname_low.contains("q8") { 1 } else { 0 };
+            let path_str = p.display().to_string();
+            let path_low = path_str.to_ascii_lowercase();
+            cands.push((overlap, q8_rank, path_low, path_str));
+        }
+    }
+    cands.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    cands.into_iter().next().map(|(_, _, _, p)| p)
 }
 
 /// 从 strata 脚本内容里解析 `--model XXX`（`strata tune auto` 的 target）。

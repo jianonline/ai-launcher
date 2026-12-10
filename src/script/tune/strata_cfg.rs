@@ -281,6 +281,69 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
 /// 把启动参数写进运行配置的 `user_args`（Strata 官方给手工修改留的覆盖层），
 /// 引擎下次启动按 user_args 覆盖 args 生效；若用户明确清空了原本写在 `args` 里的可调开关，也一并从 `args` 移除。
 /// 返回“这份脚本形态没有对应引擎开关、没能写入”的参数名。
+fn strata_cfg_is_q4_lite_standalone(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let exe = obj
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    exe.contains("strata-q4-lite/strata-q4-lite")
+        || exe.ends_with("/strata-q4-lite")
+        || exe.ends_with("/strata-q4-lite.exe")
+}
+
+fn strata_cfg_is_qwen4_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let arch = obj.get("arch").and_then(|a| a.as_str()).unwrap_or("").trim();
+    let exe = obj
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    arch.eq_ignore_ascii_case("qwen4exp_q4_lite") || exe.contains("strata-q4-lite")
+}
+
+fn strata_cfg_is_inkling_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let arch = obj
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let exe = obj
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    arch.contains("inkling") || exe.contains("inkling")
+}
+
+fn incompatible_user_flags_for(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> &'static [&'static str] {
+    if strata_cfg_is_q4_lite_standalone(obj) {
+        &[
+            "--kv-offload",
+            "--kv-resident",
+            "--turbo",
+            "--turbo-max",
+            "--fast-kernels",
+            "--kv-prealloc",
+        ]
+    } else if strata_cfg_is_qwen4_engine(obj) && !strata_cfg_is_inkling_engine(obj) {
+        &[
+            "--kv-offload",
+            "--turbo",
+            "--turbo-max",
+            "--fast-kernels",
+            "--kv-prealloc",
+        ]
+    } else {
+        &[]
+    }
+}
+
+/// 将用户修改后的通用参数写入 `strata-*.json`（`user_args` 与顶层字段）。
 pub fn save_strata_params_to_config(
     path: &Path,
     p: &StrataTuneParams,
@@ -373,49 +436,67 @@ pub fn save_strata_params_to_config(
         }
     }
 
-    // 加速模式：--turbo / --turbo-max 互斥
+    let is_q4_standalone = strata_cfg_is_q4_lite_standalone(obj);
+    let is_qwen4 = strata_cfg_is_qwen4_engine(obj);
+    let allow_inkling_flags =
+        strata_cfg_is_inkling_engine(obj) || (!is_q4_standalone && !is_qwen4);
+    let allow_kv_resident = !is_q4_standalone;
+
+    // 加速模式：--turbo / --turbo-max 互斥（仅 Inkling / 兼容引擎支持，q4-lite 会报 unknown option）
     set_group(&mut groups, "--turbo", None);
     set_group(&mut groups, "--turbo-max", None);
-    match p.turbo.trim() {
-        "turbo" => groups.push(vec!["--turbo".to_string()]),
-        "turbo-max" => groups.push(vec!["--turbo-max".to_string()]),
-        _ => {
-            clear_base(&mut base_groups, &mut base_changed, "--turbo");
-            clear_base(&mut base_groups, &mut base_changed, "--turbo-max");
+    clear_base(&mut base_groups, &mut base_changed, "--turbo");
+    clear_base(&mut base_groups, &mut base_changed, "--turbo-max");
+    if allow_inkling_flags {
+        match p.turbo.trim() {
+            "turbo" => groups.push(vec!["--turbo".to_string()]),
+            "turbo-max" => groups.push(vec!["--turbo-max".to_string()]),
+            _ => {}
         }
+    } else if !p.turbo.trim().is_empty() {
+        ignored.push("专家剪枝加速 (--turbo)".to_string());
     }
 
-    // 独立布尔开关
+    // 独立布尔开关（仅 Inkling 等支持的引擎保留）
     for (flag, on) in [
         ("--fast-kernels", p.fast_kernels),
         ("--kv-prealloc", p.kv_prealloc),
     ] {
         set_group(&mut groups, flag, None);
-        if on {
-            groups.push(vec![flag.to_string()]);
-        } else {
-            clear_base(&mut base_groups, &mut base_changed, flag);
+        clear_base(&mut base_groups, &mut base_changed, flag);
+        if allow_inkling_flags {
+            if on {
+                groups.push(vec![flag.to_string()]);
+            }
+        } else if on {
+            ignored.push(flag.to_string());
         }
     }
 
     // KV 卸载策略 & 流式 KV 常驻显存
     set_group(&mut groups, "--kv-offload", None);
+    clear_base(&mut base_groups, &mut base_changed, "--kv-offload");
     let kvo = p.kv_offload.trim();
-    if !kvo.is_empty() {
-        set_group(&mut groups, "--kv-offload", Some(kvo.to_string()));
-    } else {
-        clear_base(&mut base_groups, &mut base_changed, "--kv-offload");
+    if allow_inkling_flags {
+        if !kvo.is_empty() {
+            set_group(&mut groups, "--kv-offload", Some(kvo.to_string()));
+        }
+    } else if !kvo.is_empty() {
+        ignored.push("KV 卸载 (--kv-offload)".to_string());
     }
     set_group(&mut groups, "--kv-resident", None);
+    clear_base(&mut base_groups, &mut base_changed, "--kv-resident");
     let kvr = p.kv_resident.trim();
-    if !kvr.is_empty() {
-        if let Some(tokens) = ctx_label_tokens(kvr) {
-            set_group(&mut groups, "--kv-resident", Some(tokens));
-        } else {
-            ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
+    if allow_kv_resident {
+        if !kvr.is_empty() {
+            if let Some(tokens) = ctx_label_tokens(kvr) {
+                set_group(&mut groups, "--kv-resident", Some(tokens));
+            } else {
+                ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
+            }
         }
-    } else {
-        clear_base(&mut base_groups, &mut base_changed, "--kv-resident");
+    } else if !kvr.is_empty() {
+        ignored.push("流式 KV 常驻 (--kv-resident)".to_string());
     }
 
     // 按需延迟加载（server.py 顶层 lazy_load 布尔字段）
@@ -458,10 +539,6 @@ pub fn save_strata_params_to_config(
     }
 
     // 顶层 drafting 字段（Strata 0.2.29+ Qwen4 等运行配置原生支持 mtp / dflash2 / auto / off）
-    let is_qwen4 = obj
-        .get("arch")
-        .and_then(|a| a.as_str())
-        .is_some_and(|a| a.eq_ignore_ascii_case("qwen4exp_q4_lite"));
     let supports_top_drafting = is_qwen4
         || obj.contains_key("drafting")
         || matches!(p.drafting.trim(), "dflash2" | "mtp" | "auto" | "off");
@@ -1402,6 +1479,8 @@ pub fn convert_script_to_strata_config(
     let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
     let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
     let _ = repair_stale_strata_config_cwd(cfg_json, &work_dir);
+    let _ = repair_missing_strata_config_tokenizer(cfg_json);
+    let _ = repair_incompatible_strata_config_args(cfg_json);
     let abs_json = std::fs::canonicalize(cfg_json)
         .unwrap_or_else(|_| cfg_json.to_path_buf())
         .display()
@@ -1851,6 +1930,350 @@ pub(in crate::script) fn repair_stale_strata_config_cwd(
     crate::config::atomic_write(cfg_path, format!("{}\n", out).as_bytes()).is_ok()
 }
 
+/// 检查 Strata 运行配置 JSON 的 `tokenizer` 目录是否有效（缺少或为空视为不指定，非空且含 `vocab.json` 为有效）。
+pub(in crate::script) fn strata_config_tokenizer_is_valid(cfg_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(v) = parse_json_str(&raw) else {
+        return false;
+    };
+    match v.get("tokenizer").and_then(|s| s.as_str()).map(str::trim) {
+        Some(tok) if !tok.is_empty() => Path::new(tok).join("vocab.json").is_file(),
+        _ => true,
+    }
+}
+
+/// 若 Strata 运行配置 JSON 的 `tokenizer` 目录缺失 `vocab.json`（常见于自定义微调 `.strata` 由 setup 生成的
+/// `*-custom-*` 配置未写入词表），自动从同家族已安装的 packs 目录、同架构 `strata-*.json` 或模型同目录补齐有效词表目录。
+pub(in crate::script) fn repair_missing_strata_config_tokenizer(cfg_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(mut v) = parse_json_str(&raw) else {
+        return false;
+    };
+    let tok_raw = v
+        .get("tokenizer")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if tok_raw.is_empty() {
+        return false;
+    }
+    let has_vocab = |dir: &Path| -> bool { dir.join("vocab.json").is_file() };
+    if has_vocab(Path::new(tok_raw)) {
+        return false;
+    }
+
+    let base_family = v
+        .get("base_family")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let base_model = v
+        .get("base_model")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let model_name = v
+        .get("model_name")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let arch = v
+        .get("arch")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let family_prefix = if !base_family.is_empty() {
+        base_family.clone()
+    } else if let Some((pfx, _)) = model_name.split_once("-custom-") {
+        pfx.to_string()
+    } else {
+        String::new()
+    };
+
+    let mut replacement: Option<PathBuf> = None;
+
+    // 1. 优先查 packs_root（如 E:\Moden\packs）下同家族词表目录
+    if let Some(packs_root) = Path::new(tok_raw).parent().and_then(|p| p.parent()) {
+        if packs_root.is_dir() {
+            if !base_family.is_empty() && !base_model.is_empty() {
+                let exact = packs_root
+                    .join(format!("{}-{}", base_family, base_model))
+                    .join("tokenizer");
+                if has_vocab(&exact) {
+                    replacement = Some(exact);
+                }
+            }
+            if replacement.is_none() && !family_prefix.is_empty() {
+                if let Ok(rd) = std::fs::read_dir(packs_root) {
+                    let mut dirs: Vec<PathBuf> =
+                        rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+                    dirs.sort();
+                    for sub in dirs {
+                        let fname = sub
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if fname.starts_with(&family_prefix) {
+                            let cand = sub.join("tokenizer");
+                            if has_vocab(&cand) {
+                                replacement = Some(cand);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 回退同安装目录下同架构 / 同家族的 peer strata-*.json
+    if replacement.is_none() {
+        if let Some(install_dir) = cfg_path.parent().filter(|p| p.is_dir()) {
+            if let Ok(rd) = std::fs::read_dir(install_dir) {
+                let mut peers: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && *p != cfg_path
+                            && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                let low = n.to_ascii_lowercase();
+                                low.starts_with("strata-") && low.ends_with(".json")
+                            })
+                    })
+                    .collect();
+                peers.sort();
+                for peer in peers {
+                    let Ok(praw) = std::fs::read_to_string(&peer) else {
+                        continue;
+                    };
+                    let Ok(pv) = parse_json_str(&praw) else {
+                        continue;
+                    };
+                    let p_arch = pv
+                        .get("arch")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let p_fam = pv
+                        .get("base_family")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let p_mname = pv
+                        .get("model_name")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let matched = (!arch.is_empty() && p_arch == arch)
+                        || (!family_prefix.is_empty()
+                            && (p_fam == family_prefix || p_mname.starts_with(&family_prefix)));
+                    if !matched {
+                        continue;
+                    }
+                    if let Some(ptok) = pv
+                        .get("tokenizer")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let pdir = PathBuf::from(ptok);
+                        if has_vocab(&pdir) {
+                            replacement = Some(pdir);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 回退主模型文件所在目录或同级 tokenizer 子目录
+    if replacement.is_none() {
+        if let Some(mfile) = strata_primary_model_file_from_config(cfg_path) {
+            if let Some(mdir) = Path::new(&mfile).parent() {
+                let sub = mdir.join("tokenizer");
+                if has_vocab(&sub) {
+                    replacement = Some(sub);
+                } else if has_vocab(mdir) {
+                    replacement = Some(mdir.to_path_buf());
+                }
+            }
+        }
+    }
+
+    let Some(found_dir) = replacement else {
+        return false;
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return false;
+    };
+    obj.insert(
+        "tokenizer".to_string(),
+        serde_json::Value::String(found_dir.display().to_string()),
+    );
+    let Ok(out) = serde_json::to_string_pretty(&v) else {
+        return false;
+    };
+    crate::config::atomic_write(cfg_path, format!("{}\n", out).as_bytes()).is_ok()
+}
+
+/// 检查 `strata-*.json` 的 `user_args` 是否包含当前引擎二进制不识别的 flag（如给 `strata-q4-lite` 写了 `--kv-offload`）。
+pub(in crate::script) fn strata_config_args_are_compatible(cfg_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(v) = parse_json_str(&raw) else {
+        return false;
+    };
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    let bad_flags = incompatible_user_flags_for(obj);
+    if bad_flags.is_empty() {
+        return true;
+    }
+    let user = json_arg_list(obj.get("user_args"));
+    !arg_groups(&user)
+        .iter()
+        .any(|g| group_flag(g).is_some_and(|f| bad_flags.contains(&f)))
+}
+
+/// 从 `strata-*.json` 的 `user_args` 中自动剥离目标引擎不认识的命令行参数（如向 `strata-q4-lite` 误写入的
+/// `--kv-offload` / `--kv-resident` / `--turbo` / `--fast-kernels` / `--kv-prealloc`），防止启动报 unknown option。
+pub(in crate::script) fn repair_incompatible_strata_config_args(cfg_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(mut v) = parse_json_str(&raw) else {
+        return false;
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return false;
+    };
+    let bad_flags = incompatible_user_flags_for(obj);
+    if bad_flags.is_empty() {
+        return false;
+    }
+    let user = json_arg_list(obj.get("user_args"));
+    let mut groups = arg_groups(&user);
+    let before = groups.len();
+    groups.retain(|g| group_flag(g).is_none_or(|f| !bad_flags.contains(&f)));
+    if groups.len() == before {
+        return false;
+    }
+    let flat: Vec<serde_json::Value> = groups
+        .iter()
+        .flatten()
+        .map(|s| serde_json::Value::String(s.clone()))
+        .collect();
+    obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+    let Ok(out) = serde_json::to_string_pretty(&v) else {
+        return false;
+    };
+    crate::config::atomic_write(cfg_path, format!("{}\n", out).as_bytes()).is_ok()
+}
+
+/// 检测自定义 Qwen4 `.strata` 配置（`strata-q4-lite` 独立引擎，但 `model_name` 与 `--model` 文件名
+/// 均非官方 `Compact`/`Balanced`/`Ultra` 规范名）：Strata 的 `qwen4_kind.is_strata_build` 只认规范名，
+/// 否则会误走 GGUF 分支并强制剥离 `--vision`。返回对应的规范 `model_name`（如 `"qwen4-35b-a3b-balanced"`）
+/// 供临时启动副本覆写，不改写原安装 JSON 中的 `model_name`。
+pub(in crate::script) fn canonical_q4_lite_model_name_for_custom_cfg(
+    cfg_path: &Path,
+) -> Option<String> {
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let v = parse_json_str(&raw).ok()?;
+    let obj = v.as_object()?;
+    if !strata_cfg_is_q4_lite_standalone(obj) {
+        return None;
+    }
+    let mname = obj
+        .get("model_name")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        mname.as_str(),
+        "qwen4-35b-a3b"
+            | "qwen4-35b-a3b-compact"
+            | "qwen4-35b-a3b-balanced"
+            | "qwen4-35b-a3b-ultra"
+    ) {
+        return None;
+    }
+    let args = json_arg_list(obj.get("args"));
+    let model_fname = flag_value(&args, "--model")
+        .and_then(|p| {
+            Path::new(&p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    if matches!(
+        model_fname.as_str(),
+        "qwen4-35b-a3b-compact.strata"
+            | "qwen4-35b-a3b-balanced.strata"
+            | "qwen4-35b-a3b-ultra.strata"
+    ) {
+        return None;
+    }
+
+    let base_model = obj
+        .get("base_model")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let tier = if matches!(base_model.as_str(), "compact" | "balanced" | "ultra") {
+        base_model.as_str()
+    } else if mname.contains("compact") || model_fname.contains("compact") {
+        "compact"
+    } else if mname.contains("ultra") || model_fname.contains("ultra") {
+        "ultra"
+    } else {
+        "balanced"
+    };
+    Some(format!("qwen4-35b-a3b-{}", tier))
+}
+
+/// 仅用于临时启动副本：覆写 `model_name` 以让 Strata `qwen4_kind.is_strata_build` 识别为 `.strata` 独立引擎。
+pub(in crate::script) fn rewrite_strata_config_model_name(
+    cfg_path: &Path,
+    new_model_name: &str,
+) -> bool {
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return false;
+    };
+    let Ok(mut v) = parse_json_str(&raw) else {
+        return false;
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return false;
+    };
+    obj.insert(
+        "model_name".to_string(),
+        serde_json::Value::String(new_model_name.to_string()),
+    );
+    let Ok(out) = serde_json::to_string_pretty(&v) else {
+        return false;
+    };
+    crate::config::atomic_write(cfg_path, format!("{}\n", out).as_bytes()).is_ok()
+}
+
 /// 将 Strata 运行配置 JSON（如 `strata-iq3_xxs.json`）导入为 `scripts/strata/` 下的启动包装脚本。
 /// 保留原 JSON 的全部参数（--pack / --ple-gguf / --mtp / vision 等），并无缝接入启动器的端口、参数与视觉编辑。
 pub fn import_strata_json_config(
@@ -1885,6 +2308,8 @@ pub fn import_strata_json_config(
     let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
     let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
     let _ = repair_stale_strata_config_cwd(src, &work_dir);
+    let _ = repair_missing_strata_config_tokenizer(src);
+    let _ = repair_incompatible_strata_config_args(src);
 
     // 获取规范化的绝对路径（Windows 下去掉 \\?\ 前缀，避免 cmd/python 不认）
     let abs_json = std::fs::canonicalize(src)

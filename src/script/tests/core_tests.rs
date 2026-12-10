@@ -1067,9 +1067,28 @@ fn test_detect_kind_from_content() {
         detect_kind_from_content("llama-server.exe -m model.gguf -c 8192"),
         Some(ScriptKind::Llama)
     );
-    // ComfyUI
+    // llama-server 脚本若顺带从 ComfyUI 目录拷贝 CUDA 运行库，仍应归类为 Llama，不能被劫持进 ComfyUI
+    let llama_copy_comfy_cuda = concat!(
+        "@echo off\r\n",
+        "set \"LLAMA=D:\\llamacpp\\llama-b13089\"\r\n",
+        "set \"EXE=%LLAMA%\\llama-server.exe\"\r\n",
+        "if exist \"D:\\Program Files\\ComfyUI_windows_portable\\python_embeded\\Lib\\site-packages\\torch\\lib\\cublas64_13.dll\" (\r\n",
+        "  copy /Y \"D:\\Program Files\\ComfyUI_windows_portable\\python_embeded\\Lib\\site-packages\\torch\\lib\\cublas64_13.dll\" \"%LLAMA%\\\" >nul\r\n",
+        ")\r\n",
+        "\"%EXE%\" -m model.gguf -c 131072 -ngl 99\r\n",
+    );
+    assert_eq!(
+        detect_kind_from_content(llama_copy_comfy_cuda),
+        Some(ScriptKind::Llama),
+        "启动 llama-server.exe 的脚本不能因 DLL 拷贝路径含 ComfyUI 而误判为 ComfyUI"
+    );
+    // ComfyUI（含提到 llamacpp 自定义节点目录但不启动 llama-server 的场景仍应归 ComfyUI）
     assert_eq!(
         detect_kind_from_content("python main.py --port 8292 rem ComfyUI"),
+        Some(ScriptKind::Sd)
+    );
+    assert_eq!(
+        detect_kind_from_content("python D:\\ComfyUI\\main.py rem ComfyUI\\custom_nodes\\llamacpp"),
         Some(ScriptKind::Sd)
     );
     // diffusers

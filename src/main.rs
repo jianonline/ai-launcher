@@ -209,6 +209,10 @@ pub(crate) enum BgUiResult {
         model_name: String,
         path: Option<std::path::PathBuf>,
     },
+    PickedPleForModel {
+        model_name: String,
+        path: Option<std::path::PathBuf>,
+    },
     PickedShardForScript {
         script_key: String,
         path: Option<std::path::PathBuf>,
@@ -893,7 +897,7 @@ impl App {
             quick_chat_history: (String::new(), Vec::new()),
             quick_chat_image: None,
             quick_chat_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            quick_chat_max_tokens: 128,
+            quick_chat_max_tokens: 1024,
             quick_chat_result: None,
             github_token_buf,
             hf_token_buf,

@@ -5,6 +5,48 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.2] - 2026-12-10
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **Windows `llama.cpp` 自动更新配对下载并注入 CUDA 运行库 (`src/engine.rs`, `src/system/env.rs`, `src/ui/settings/engines.rs`, `lang/en.json`)**：
+  - 修复自动下载 Windows CUDA 版 `llama.cpp` 时仅拉取主压缩包（含 `ggml-cuda.dll`）却缺少配套 `cudart-llama-bin-win-cuda-*.zip`（`cublas64` / `cublasLt64` / `cudart64`）导致运行时加载 CUDA 失败并静默退回纯 CPU 的问题：现自动配对同一 Release 下的 `cudart` 运行库包、优先复用并独立缓存于 `downloads/`（与 `llama-*` 分开清理），解压注入后再轮转至 `latest`。
+  - 补充 `nvidia-smi` 在 Windows 常见驱动目录（`System32` / `NVSMI`）的兜底探测与 AMD ROCm Windows 资源匹配模式（`llama-b*-bin-win-rocm-*-x64.zip`）。
+  - 设置页 `llama.cpp` 卡片新增缺失 CUDA 运行库 DLL 检测与提醒，提示一键「检查并更新」自动补齐。
+- **修复 `llama.cpp` 启动脚本导入被误归入 `ComfyUI` 分类 (`src/script/mod.rs`)**：
+  - `detect_kind_from_content` 将 `llama-server` / `llama-cli` / `llama-bench` / `llama-completion` / `llama-mtmd-cli` 等明确可执行名特征优先于 `comfyui` 子串判断，避免因脚本内包含从 `ComfyUI` 目录拷贝 CUDA DLL 的辅助命令而被误判归组。
+- **强制 `llama.cpp` 量化 KV 缓存启用 `-fa on` (`src/script/launch/direct.rs`, `src/model_store.rs`, `src/ui/panels/model_detail.rs`, `src/ui/tune/model_llama.rs`)**：
+  - 当 KV 缓存使用量化格式（如 `q8_0` / `q4_0`）时，启动参数构造、双引擎参数同步与调参 UI 自动开启并强制保留 `-fa on`，避免 `llama-server` 因未开 Flash Attention 报错退出。
+- **修复快捷修改按钮被同帧旧快照回滚 (`src/ui/panels/model_detail.rs`, `src/ui/panels/model_form.rs`)**：
+  - 修复「一键设为 -ngl 99」等快捷修正按钮写入后下一帧被 `m_edit` / 自动保存旧快照覆写回退的问题。
+- **完善 Qwen4 `.strata` 模型支持：PLE 表挂载、Tokenizer 自愈、参数兼容过滤与视觉保留 (`src/script/mod.rs`, `src/script/tune/strata_cfg.rs`, `src/script/launch/direct.rs`, `src/script/launch/script_run.rs`, `src/ui/panels/model_form.rs`, `src/ui/tune/model_strata.rs`, `src/ui/panels/bg_results.rs`, `src/main.rs`)**：
+  - 新增 Qwen4 `.strata` 的 `PLE` 辅助文件选择器、同目录自动发现、硬链接/兜底挂载进模型目录，以及 `--ple q4|q8` 自动推断。
+  - 启动与配置加载时自动从同族 pack / 同目录 `strata-*.json` 修复缺失的 `tokenizer\vocab.json`。
+  - 自动剥离 `strata-q4-lite` 不支持的 `--kv-offload` / `--kv-resident` 参数，并在临时启动配置中将自定义 Qwen4 `.strata` 的 `model_name` 映射为标准名称，避免 `server.py` 剥离 `--vision` 视觉能力。
+- **优化快捷对话思考链 token 预算 (`src/main.rs`, `src/script/metrics.rs`, `src/ui/panels/actions.rs`)**：
+  - 将快捷对话默认 `max_tokens` 提升至 `1024`（支持滑档至 `2048`、上限 `4096`、超时放宽至 `120s`），并在思考过程耗尽 `max_tokens` 时给出明确提示。
+
+### English
+
+#### Fixed & Improved
+- **Pair and cache Windows CUDA runtime DLLs for `llama.cpp` updates (`src/engine.rs`, `src/system/env.rs`, `src/ui/settings/engines.rs`, `lang/en.json`)**:
+  - Windows CUDA `llama.cpp` downloads now automatically match, verify, cache (separately from `llama-*` archives), and extract the corresponding `cudart-llama-bin-win-cuda-*.zip` (`cublas64` / `cublasLt64` / `cudart64`) alongside `ggml-cuda.dll` before rotating into `latest`, preventing silent CPU fallback.
+  - Added Windows fallback paths for `nvidia-smi`, Windows ROCm asset matching (`llama-b*-bin-win-rocm-*-x64.zip`), and a Settings UI warning when an installed CUDA `llama.cpp` directory is missing runtime DLLs.
+- **Fix `llama.cpp` scripts misclassified as `ComfyUI` on import (`src/script/mod.rs`)**:
+  - Prioritized explicit `llama.cpp` executable markers (`llama-server`, `llama-cli`, `llama-bench`, `llama-completion`, `llama-mtmd-cli`) over bare `comfyui` substrings in `detect_kind_from_content` so scripts referencing a `ComfyUI` folder in DLL-copy helpers classify as `Llama`.
+- **Enforce `-fa on` with quantized `llama.cpp` KV caches (`src/script/launch/direct.rs`, `src/model_store.rs`, `src/ui/panels/model_detail.rs`, `src/ui/tune/model_llama.rs`)**:
+  - Automatically enable `-fa on` during launch argument construction, cross-engine parameter sync, and tune presets whenever quantized KV cache formats (`q8_0`, `q4_0`, etc.) are active.
+- **Fix one-click quick-fix buttons reverting on the next frame (`src/ui/panels/model_detail.rs`, `src/ui/panels/model_form.rs`)**:
+  - Refresh live `model_store` state and guard same-frame auto-save so quick actions like setting `-ngl 99` persist reliably.
+- **Enhance Qwen4 `.strata` support: PLE picking/staging, tokenizer repair, arg filtering, and vision retention (`src/script/mod.rs`, `src/script/tune/strata_cfg.rs`, `src/script/launch/direct.rs`, `src/script/launch/script_run.rs`, `src/ui/panels/model_form.rs`, `src/ui/tune/model_strata.rs`, `src/ui/panels/bg_results.rs`, `src/main.rs`)**:
+  - Added PLE file picker, sibling auto-discovery, zero-copy hard-link staging, and `--ple q4|q8` inference for `.strata` models.
+  - Self-heal missing `tokenizer/vocab.json` paths from sibling packs or peer configs; strip `strata-q4-lite`-incompatible `--kv-offload`/`--kv-resident` flags; rewrite custom Qwen4 `.strata` `model_name` in temp launch configs so `--vision` is preserved.
+- **Increase Quick Chat token budget for thinking models (`src/main.rs`, `src/script/metrics.rs`, `src/ui/panels/actions.rs`)**:
+  - Raised default Quick Chat `max_tokens` to `1024` (with selectable presets up to `2048`, clamped at `4096`, `120s` timeout) and added clear diagnostics when thinking exhausts `max_tokens`.
+
+---
+
 ## [v1.4.1] - 2026-12-09
 
 ### 简体中文

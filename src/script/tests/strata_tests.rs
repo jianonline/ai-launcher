@@ -1613,3 +1613,323 @@ fn test_strata_config_prefers_live_cwd_and_repairs_stale_cwd() {
 
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[test]
+fn test_find_shared_ple_file_and_stage_hardlink() {
+    let Some(td) = test_tmp_dir("shared_ple_stage") else {
+        return;
+    };
+    let shared_dir = td.join("qwen4-shared");
+    let ablit_dir = td.join("qwen4-abliterated");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::create_dir_all(&ablit_dir).unwrap();
+
+    let model_file = ablit_dir.join("Qwen4-35B-A3B-Balanced-abliterated.strata");
+    std::fs::write(&model_file, b"STRA").unwrap();
+
+    let ple_src = shared_dir.join("Qwen4-35B-A3B-PLE-Q8_0.gguf");
+    let ple_done = shared_dir.join("Qwen4-35B-A3B-PLE-Q8_0.gguf.done");
+    std::fs::write(&ple_src, b"PLE_DATA_12345").unwrap();
+    std::fs::write(&ple_done, b"sha256 deadbeef\n").unwrap();
+
+    // 应能从兄弟目录发现 Qwen4-35B-A3B-PLE-Q8_0.gguf（且忽略 .done）
+    let found = find_shared_ple_file(&model_file.display().to_string(), &[]);
+    assert_eq!(found.as_deref(), Some(ple_src.to_string_lossy().as_ref()));
+
+    // 首次链接应创建同目录硬链接与 .done 校验标记
+    let staged = launch::stage_strata_ple_into_model_dir(
+        &model_file.display().to_string(),
+        &ple_src.display().to_string(),
+    )
+    .unwrap();
+    let expected_dst = ablit_dir.join("Qwen4-35B-A3B-PLE-Q8_0.gguf");
+    assert_eq!(staged.as_deref(), Some(expected_dst.as_path()));
+    assert_eq!(std::fs::read(&expected_dst).unwrap(), b"PLE_DATA_12345");
+    assert!(ablit_dir.join("Qwen4-35B-A3B-PLE-Q8_0.gguf.done").is_file());
+
+    // 二次调用幂等
+    let staged2 = launch::stage_strata_ple_into_model_dir(
+        &model_file.display().to_string(),
+        &ple_src.display().to_string(),
+    )
+    .unwrap();
+    assert_eq!(staged2.as_deref(), Some(expected_dst.as_path()));
+
+    // 源文件路径不存在时报错拒绝
+    let missing = td.join("missing-PLE-Q8_0.gguf");
+    let err = launch::stage_strata_ple_into_model_dir(
+        &model_file.display().to_string(),
+        &missing.display().to_string(),
+    );
+    assert!(err.is_err());
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_strata_direct_args_infers_ple_quant_without_passing_ple_gguf() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4-35B-A3B-Balanced-abliterated".into(),
+        path: r"E:\Moden\models\Qwen4-35B-A3B-abliterated-Strata\Qwen4-35B-A3B-Balanced-abliterated.strata".into(),
+        engine: "strata".into(),
+        ..Default::default()
+    };
+    m.params.ple_gguf = r"E:\Moden\models\qwen4-35b-a3b\Qwen4-35B-A3B-PLE-Q8_0.gguf".into();
+    let args_q8 = launch::build_strata_direct_args_with_key(&m, "8194", false, "");
+    assert!(args_q8.windows(2).any(|w| w == ["--ple", "q8"]), "{args_q8:?}");
+    assert!(!args_q8.iter().any(|a| a == "--ple-gguf"), "{args_q8:?}");
+
+    m.params.ple_gguf = r"E:\Moden\models\qwen4-35b-a3b\Qwen4-35B-A3B-PLE-Q4_K_M.gguf".into();
+    let args_q4 = launch::build_strata_direct_args_with_key(&m, "8194", false, "");
+    assert!(args_q4.windows(2).any(|w| w == ["--ple", "q4"]), "{args_q4:?}");
+    assert!(!args_q4.iter().any(|a| a == "--ple-gguf"), "{args_q4:?}");
+
+    // 用户 extra 显式指定 --ple 时不重复追加
+    m.params.extra = "--ple q4".into();
+    m.params.ple_gguf = r"E:\Moden\models\qwen4-35b-a3b\Qwen4-35B-A3B-PLE-Q8_0.gguf".into();
+    let args_override = launch::build_strata_direct_args_with_key(&m, "8194", false, "");
+    assert_eq!(args_override.iter().filter(|a| a.as_str() == "--ple").count(), 1, "{args_override:?}");
+}
+
+#[test]
+fn test_repair_missing_strata_config_tokenizer_from_sibling_pack_and_peer_json() {
+    let Some(td) = test_tmp_dir("strata_tok_repair") else {
+        return;
+    };
+    let packs = td.join("packs");
+    let balanced_tok = packs.join("qwen4-35b-a3b-balanced").join("tokenizer");
+    let custom_tok_missing = packs
+        .join("qwen4-35b-a3b-custom-qwen4-35b-a3b-balanced")
+        .join("tokenizer");
+    let install_dir = td.join("install");
+    std::fs::create_dir_all(&balanced_tok).unwrap();
+    std::fs::create_dir_all(&install_dir).unwrap();
+    std::fs::write(balanced_tok.join("vocab.json"), b"{}").unwrap();
+
+    // Case 1: 同家族 pack 命中并自动修复，二次调用幂等返回 false
+    let custom_cfg = install_dir.join("strata-qwen4-35b-a3b-custom-qwen4-35b-a3b-balanced.json");
+    let custom_json = serde_json::json!({
+        "arch": "qwen4exp_q4_lite",
+        "args": ["--model", "E:/m/q4.strata"],
+        "base_family": "qwen4-35b-a3b",
+        "base_model": "Balanced",
+        "model_name": "qwen4-35b-a3b-custom-qwen4-35b-a3b-balanced",
+        "tokenizer": custom_tok_missing.display().to_string(),
+    });
+    std::fs::write(&custom_cfg, serde_json::to_string_pretty(&custom_json).unwrap()).unwrap();
+    assert!(!tune::strata_config_tokenizer_is_valid(&custom_cfg));
+    assert!(tune::repair_missing_strata_config_tokenizer(&custom_cfg));
+    assert!(tune::strata_config_tokenizer_is_valid(&custom_cfg));
+    let repaired: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&custom_cfg).unwrap()).unwrap();
+    assert_eq!(
+        repaired.get("tokenizer").and_then(|s| s.as_str()),
+        Some(balanced_tok.display().to_string().as_str())
+    );
+    assert!(
+        !tune::repair_missing_strata_config_tokenizer(&custom_cfg),
+        "已修复后再次调用应幂等返回 false"
+    );
+
+    // Case 2: 不相关家族 (inkling-2-mini) 不应错用 qwen4-35b-a3b 的词表
+    let ink_cfg = install_dir.join("strata-inkling-2-mini-custom.json");
+    let ink_json = serde_json::json!({
+        "arch": "inkling2_loop",
+        "args": ["--native", "E:/m/ink.gguf"],
+        "base_family": "inkling-2-mini",
+        "model_name": "inkling-2-mini-custom",
+        "tokenizer": packs.join("inkling-2-mini-custom").join("tokenizer").display().to_string(),
+    });
+    std::fs::write(&ink_cfg, serde_json::to_string_pretty(&ink_json).unwrap()).unwrap();
+    assert!(!tune::repair_missing_strata_config_tokenizer(&ink_cfg));
+
+    // Case 3: packs 下无匹配时，回退从同安装目录下同 arch 的 peer strata-*.json 补齐
+    let install_peer = td.join("install_peer");
+    std::fs::create_dir_all(&install_peer).unwrap();
+    let other_tok = td.join("alt_qwen_tok");
+    std::fs::create_dir_all(&other_tok).unwrap();
+    std::fs::write(other_tok.join("vocab.json"), b"{}").unwrap();
+    let peer_cfg = install_peer.join("strata-qwen4-35b-a3b-peer.json");
+    let peer_json = serde_json::json!({
+        "arch": "qwen4exp_q4_lite",
+        "args": ["--model", "E:/m/peer.strata"],
+        "model_name": "qwen4-peer",
+        "tokenizer": other_tok.display().to_string(),
+    });
+    std::fs::write(&peer_cfg, serde_json::to_string_pretty(&peer_json).unwrap()).unwrap();
+
+    let orphan_cfg = install_peer.join("strata-qwen4-35b-a3b-orphan.json");
+    let orphan_json = serde_json::json!({
+        "arch": "qwen4exp_q4_lite",
+        "args": ["--model", "E:/m/orphan.strata"],
+        "model_name": "qwen4-orphan",
+        "tokenizer": td.join("nonexistent_packs").join("orphan").join("tokenizer").display().to_string(),
+    });
+    std::fs::write(&orphan_cfg, serde_json::to_string_pretty(&orphan_json).unwrap()).unwrap();
+    assert!(tune::repair_missing_strata_config_tokenizer(&orphan_cfg));
+    let repaired_orphan: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&orphan_cfg).unwrap()).unwrap();
+    assert_eq!(
+        repaired_orphan.get("tokenizer").and_then(|s| s.as_str()),
+        Some(other_tok.display().to_string().as_str())
+    );
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_q4_lite_strips_incompatible_kv_offload_and_resident_flags() {
+    let Some(td) = test_tmp_dir("q4_lite_flags") else {
+        return;
+    };
+    let q4_cfg = td.join("strata-qwen4-35b-a3b-custom-balanced.json");
+    let q4_json = serde_json::json!({
+        "exe": "component:strata-q4-lite/strata-q4-lite",
+        "arch": "qwen4exp_q4_lite",
+        "args": ["--model", "E:/m/q4.strata", "--ple-gguf", "E:/m/ple.gguf", "--max-ctx", "131072", "--kv", "int8"],
+        "user_args": ["--max-ctx", "131072", "--parallel", "1", "--kv", "int8", "--kv-offload", "auto", "--kv-resident", "8192", "--turbo"],
+        "port": 8080
+    });
+    std::fs::write(&q4_cfg, serde_json::to_string_pretty(&q4_json).unwrap()).unwrap();
+
+    assert!(!tune::strata_config_args_are_compatible(&q4_cfg));
+    assert!(tune::repair_incompatible_strata_config_args(&q4_cfg));
+    assert!(tune::strata_config_args_are_compatible(&q4_cfg));
+
+    let reloaded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&q4_cfg).unwrap()).unwrap();
+    let uargs: Vec<String> = reloaded["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(uargs, vec!["--max-ctx", "131072", "--parallel", "1", "--kv", "int8"]);
+    assert!(
+        !tune::repair_incompatible_strata_config_args(&q4_cfg),
+        "清理完成后二次调用应幂等返回 false"
+    );
+
+    // 后续调用 save_strata_params_to_config 即使带 Inkling 参数也绝不能写回 q4-lite user_args
+    let mut sp = load_strata_params_from_config(&q4_cfg).unwrap();
+    sp.kv_offload = "auto".into();
+    sp.kv_resident = "8k".into();
+    sp.turbo = "turbo".into();
+    sp.fast_kernels = true;
+    sp.kv_prealloc = true;
+    let ignored = save_strata_params_to_config(&q4_cfg, &sp).unwrap();
+    assert!(!ignored.is_empty());
+    assert!(tune::strata_config_args_are_compatible(&q4_cfg));
+    let after_save: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&q4_cfg).unwrap()).unwrap();
+    let uargs2: Vec<String> = after_save["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !uargs2.iter().any(|a| matches!(a.as_str(), "--kv-offload" | "--kv-resident" | "--turbo" | "--turbo-max" | "--fast-kernels" | "--kv-prealloc")),
+        "{uargs2:?}"
+    );
+
+    // 对照：Inkling 引擎应正常保留 --kv-offload auto 和 --turbo
+    let ink_cfg = td.join("strata-inkling.json");
+    let ink_json = serde_json::json!({
+        "exe": "component:strata-inkling",
+        "arch": "inkling2_loop",
+        "args": ["--native", "E:/m/ink.gguf"],
+        "port": 8080
+    });
+    std::fs::write(&ink_cfg, serde_json::to_string_pretty(&ink_json).unwrap()).unwrap();
+    let ink_sp = StrataTuneParams {
+        kv_offload: "auto".into(),
+        turbo: "turbo".into(),
+        ..Default::default()
+    };
+    let ink_ignored = save_strata_params_to_config(&ink_cfg, &ink_sp).unwrap();
+    assert!(ink_ignored.is_empty(), "{ink_ignored:?}");
+    let ink_saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ink_cfg).unwrap()).unwrap();
+    let ink_uargs: Vec<String> = ink_saved["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect();
+    assert!(ink_uargs.windows(2).any(|w| w == ["--kv-offload", "auto"]));
+    assert!(ink_uargs.iter().any(|a| a == "--turbo"));
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_canonical_q4_lite_model_name_for_custom_cfg() {
+    let Some(td) = test_tmp_dir("q4_canon_name") else {
+        return;
+    };
+
+    // 1. 自定义 Qwen4 .strata（custom model_name + base_model=Balanced）-> 应映射为 qwen4-35b-a3b-balanced
+    let custom_cfg = td.join("strata-q4-custom.json");
+    let custom_json = serde_json::json!({
+        "exe": "component:strata-q4-lite/strata-q4-lite",
+        "arch": "qwen4exp_q4_lite",
+        "base_model": "Balanced",
+        "model_name": "qwen4-35b-a3b-custom-qwen4-35b-a3b-balanced",
+        "args": ["--model", "E:/Moden/Qwen4-35B-A3B-Balanced-abliterated.strata", "--vision", "E:/Moden/Qwen4-35B-A3B-Vision.strata"]
+    });
+    std::fs::write(&custom_cfg, serde_json::to_string_pretty(&custom_json).unwrap()).unwrap();
+    assert_eq!(
+        tune::canonical_q4_lite_model_name_for_custom_cfg(&custom_cfg).as_deref(),
+        Some("qwen4-35b-a3b-balanced")
+    );
+
+    // 2. rewrite_strata_config_model_name 写回后再次检测应返回 None（已规范）
+    assert!(tune::rewrite_strata_config_model_name(&custom_cfg, "qwen4-35b-a3b-balanced"));
+    assert_eq!(tune::canonical_q4_lite_model_name_for_custom_cfg(&custom_cfg), None);
+
+    // 3. 无 base_model 时从文件名推断 compact
+    let compact_cfg = td.join("strata-q4-compact.json");
+    let compact_json = serde_json::json!({
+        "exe": "component:strata-q4-lite/strata-q4-lite",
+        "arch": "qwen4exp_q4_lite",
+        "model_name": "my-qwen4-finetune",
+        "args": ["--model", "E:/Moden/Qwen4-35B-A3B-Compact-abliterated.strata"]
+    });
+    std::fs::write(&compact_cfg, serde_json::to_string_pretty(&compact_json).unwrap()).unwrap();
+    assert_eq!(
+        tune::canonical_q4_lite_model_name_for_custom_cfg(&compact_cfg).as_deref(),
+        Some("qwen4-35b-a3b-compact")
+    );
+
+    // 4. 官方规范文件名即使 model_name 不同也返回 None
+    let official_cfg = td.join("strata-q4-ultra.json");
+    let official_json = serde_json::json!({
+        "exe": "component:strata-q4-lite/strata-q4-lite",
+        "model_name": "custom-bench",
+        "args": ["--model", "E:/Moden/Qwen4-35B-A3B-Ultra.strata"]
+    });
+    std::fs::write(&official_cfg, serde_json::to_string_pretty(&official_json).unwrap()).unwrap();
+    assert_eq!(tune::canonical_q4_lite_model_name_for_custom_cfg(&official_cfg), None);
+
+    // 5. GGUF 与 Inkling 均不受影响
+    let gguf_cfg = td.join("strata-q4-gguf.json");
+    let gguf_json = serde_json::json!({
+        "exe": "component:strata-q4-lite",
+        "model_name": "qwen4-custom-gguf",
+        "args": ["--native", "E:/Moden/Qwen4-35B-A3B-IQ4_XS.gguf"]
+    });
+    std::fs::write(&gguf_cfg, serde_json::to_string_pretty(&gguf_json).unwrap()).unwrap();
+    assert_eq!(tune::canonical_q4_lite_model_name_for_custom_cfg(&gguf_cfg), None);
+
+    let ink_cfg = td.join("strata-ink.json");
+    let ink_json = serde_json::json!({
+        "exe": "component:strata-inkling",
+        "model_name": "inkling-custom",
+        "args": ["--native", "E:/Moden/Inkling-2-Mini.gguf"]
+    });
+    std::fs::write(&ink_cfg, serde_json::to_string_pretty(&ink_json).unwrap()).unwrap();
+    assert_eq!(tune::canonical_q4_lite_model_name_for_custom_cfg(&ink_cfg), None);
+
+    let _ = std::fs::remove_dir_all(&td);
+}

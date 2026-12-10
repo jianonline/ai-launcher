@@ -437,6 +437,8 @@ pub fn start_script(
                         let (work_dir, _, _) =
                             super::tune::resolve_strata_server_entry(cfg_cwd, &paths.strata);
                         let _ = super::tune::repair_stale_strata_config_cwd(cp, &work_dir);
+                        let _ = super::tune::repair_missing_strata_config_tokenizer(cp);
+                        let _ = super::tune::repair_incompatible_strata_config_args(cp);
                     }
                 }
             }

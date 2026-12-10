@@ -840,3 +840,52 @@ fn test_llama_direct_args_skips_strata_vision_file() {
     );
     assert!(args_gguf_mm.iter().any(|a| a == "--no-mmproj-offload"));
 }
+
+#[test]
+fn test_llama_quantized_kv_forces_flash_attn_on() {
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4-35B-A3B-GSQ-RCO".into(),
+        path: "E:/Moden/models/Qwen4-35B-A3B-GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".into(),
+        engine: "llama".into(),
+        ..Default::default()
+    };
+
+    // 1. q8_0 + fa=off -> 必须强制传 -fa on
+    m.params.kv = "q8_0".into();
+    m.params.fa = "off".into();
+    let a1 = super::build_llama_direct_args(&m, "8090");
+    assert!(a1.windows(2).any(|w| w == ["-fa", "on"]), "{a1:?}");
+    assert!(!a1.windows(2).any(|w| w == ["-fa", "off"]), "{a1:?}");
+    assert!(a1.windows(2).any(|w| w == ["-ctk", "q8_0"]), "{a1:?}");
+    assert!(a1.windows(2).any(|w| w == ["-ctv", "q8_0"]), "{a1:?}");
+
+    // 2. q4_0 + fa="" -> 也必须补上 -fa on
+    m.params.kv = "q4_0".into();
+    m.params.fa.clear();
+    let a2 = super::build_llama_direct_args(&m, "8090");
+    assert!(a2.windows(2).any(|w| w == ["-fa", "on"]), "{a2:?}");
+
+    // 3. 非量化 f16 + fa=off -> 保留用户自己的 -fa off
+    m.params.kv = "f16".into();
+    m.params.fa = "off".into();
+    let a3 = super::build_llama_direct_args(&m, "8090");
+    assert!(a3.windows(2).any(|w| w == ["-fa", "off"]), "{a3:?}");
+
+    // 4. Strata 切成量化 KV int8 后同步给 fa=off 的 llama 舱时自动升级 fa=on
+    let mut sync_m = crate::model_store::LlamaModel {
+        name: "SyncCheck".into(),
+        path: "E:/models/qwen4.gguf".into(),
+        arch: "qwen4exp".into(),
+        engine: "llama".into(),
+        ..Default::default()
+    };
+    sync_m.params.kv = "f16".into();
+    sync_m.params.fa = "off".into();
+    sync_m.sync_active_profile();
+    assert_eq!(sync_m.switch_engine("strata"), crate::model_store::EngineSwitchResult::Seeded("strata"));
+    sync_m.params.kv = "int8".into();
+    sync_m.sync_active_profile();
+    assert_eq!(sync_m.switch_engine("llama"), crate::model_store::EngineSwitchResult::Restored("llama"));
+    assert_eq!(sync_m.params.kv, "q8_0");
+    assert_eq!(sync_m.params.fa, "on");
+}

@@ -25,21 +25,29 @@ impl App {
         } = fctx;
         egui::ScrollArea::vertical().show(ui, |ui| {
             // key 里带上生效参数与基础字段：调优/保存后变了就重新预填，
-            // 用户手动改输入框不会动 m，所以不会被打断。
+            // 用户手动改输入框不会动 m，所以不会被打断；优先读取 model_store 实时快照防止同帧旧拷贝回填。
             let key = format!("m:{}", m.name);
+            let mut saved_in_frame = false;
             if self.edit_key.as_deref() != Some(key.as_str()) {
+                let live_init = self
+                    .model_store
+                    .models
+                    .iter()
+                    .find(|x| x.name == m.name)
+                    .cloned()
+                    .unwrap_or_else(|| m.clone());
                 self.edit_key = Some(key);
-                self.edit_path = m.path.clone();
-                self.edit_mmproj = m.mmproj.clone();
+                self.edit_path = live_init.path.clone();
+                self.edit_mmproj = live_init.mmproj.clone();
                 // 端口输入框预填模型自身配置的端口，避免把临时局域网共享端口写死进配置
-                self.edit_port = if m.port.is_empty() {
-                    script::model_default_port(m).to_string()
+                self.edit_port = if live_init.port.is_empty() {
+                    script::model_default_port(&live_init).to_string()
                 } else {
-                    m.port.clone()
+                    live_init.port.clone()
                 };
-                self.edit_note = m.note.clone();
-                self.edit_tags = m.tags.join(", ");
-                self.m_edit = m.params.clone();
+                self.edit_note = live_init.note.clone();
+                self.edit_tags = live_init.tags.join(", ");
+                self.m_edit = live_init.params.clone();
             }
 
             // 接口地址（点击复制）
@@ -226,6 +234,9 @@ impl App {
                         self.set_msg(i18n::t(".strata 格式模型仅支持 Strata 引擎"), true);
                     }
                     Some(res) if self.save_models() => {
+                        if !matches!(res, model_store::EngineSwitchResult::Unchanged) {
+                            saved_in_frame = true;
+                        }
                         let shown = match v.as_str() {
                             "llama" => "llama.cpp",
                             "strata" => "Strata",
@@ -334,6 +345,7 @@ impl App {
                             entry.mmproj = smp.clone();
                         }
                         if self.save_models() {
+                            saved_in_frame = true;
                             let fname = std::path::Path::new(&smp)
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -362,6 +374,7 @@ impl App {
                             entry.mmproj.clear();
                         }
                         if self.save_models() {
+                            saved_in_frame = true;
                             self.set_msg(i18n::t("已清理失效视觉文件引用"), false);
                         }
                     }
@@ -414,7 +427,9 @@ impl App {
                             }
                         }
                         if found_any {
-                            self.save_models();
+                            if self.save_models() {
+                                saved_in_frame = true;
+                            }
                             self.set_msg(i18n::t("已自动扫描并绑定伴随文件"), false);
                         } else {
                             self.set_msg(i18n::t("未发现可自动绑定的 ngram / 视觉文件"), false);
@@ -482,6 +497,79 @@ impl App {
                                 ),
                             );
                         }
+                    }
+                }
+            } else {
+                let picking_ple = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let mut auto_find_ple = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(i18n::t("PLE 权重 (--ple-gguf)")).weak())
+                        .on_hover_text(i18n::t(
+                            "Qwen4 等模型所需的 Per-Layer Embeddings 权重（*-PLE-*.gguf）；若在其他模型目录，启动 Strata 时会自动在当前模型目录创建 0 空间硬链接",
+                        ));
+                    let ple_w = ui.available_width().clamp(180.0, 430.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.m_edit.ple_gguf)
+                            .desired_width(ple_w)
+                            .hint_text(i18n::t("可选，如 *-PLE-Q8_0.gguf")),
+                    );
+                    if ui.add_enabled(!picking_ple, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                        let model_name = m.name.clone();
+                        self.spawn_picker(ui.ctx(), move || BgUiResult::PickedPleForModel {
+                            model_name,
+                            path: pick_gguf_file(),
+                        });
+                    }
+                    if ui
+                        .button(i18n::t("自动查找"))
+                        .on_hover_text(i18n::t("扫描当前目录、兄弟模型目录及已配置模型目录中共享的 *-PLE-*.gguf"))
+                        .clicked()
+                    {
+                        auto_find_ple = true;
+                    }
+                    if !self.m_edit.ple_gguf.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                        self.m_edit.ple_gguf.clear();
+                    }
+                });
+                if auto_find_ple {
+                    if let Some(found_ple) =
+                        script::find_shared_ple_file(&self.edit_path, &self.config.model_dirs)
+                    {
+                        invalidate_file_exists_cache(&self.m_edit.ple_gguf);
+                        invalidate_file_exists_cache(&found_ple);
+                        self.m_edit.ple_gguf = found_ple.clone();
+                        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+                            entry.params.ple_gguf = found_ple.clone();
+                        }
+                        if self.save_models() {
+                            saved_in_frame = true;
+                        }
+                        let fname = std::path::Path::new(&found_ple)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&found_ple);
+                        self.set_msg(crate::tf!("已自动绑定 PLE 权重：{}", fname), false);
+                    } else {
+                        self.set_msg(i18n::t("未在同目录或模型目录中发现 *-PLE-*.gguf 文件"), false);
+                    }
+                }
+                let ple_check = self.m_edit.ple_gguf.trim().to_string();
+                if !ple_check.is_empty() && !file_exists_cached(&ple_check) {
+                    ui.colored_label(
+                        theme::ERR,
+                        i18n::t("⚠ PLE 权重文件不存在（可能已被移动或删除）"),
+                    );
+                } else if !ple_check.is_empty() {
+                    let ple_dir = std::path::Path::new(&ple_check).parent();
+                    let mod_dir = std::path::Path::new(self.edit_path.trim()).parent();
+                    if ple_dir.is_some() && mod_dir.is_some() && ple_dir != mod_dir {
+                        ui.label(
+                            egui::RichText::new(i18n::t(
+                                "启动 Strata 时将自动在模型目录创建硬链接（0 额外磁盘占用）供 strata launch 识别",
+                            ))
+                            .weak()
+                            .size(11.5),
+                        );
                     }
                 }
             }
@@ -649,6 +737,7 @@ impl App {
                                 self.m_edit = entry.params.clone();
                                 self.edit_mmproj = entry.mmproj.clone();
                                 if self.save_models() {
+                                    saved_in_frame = true;
                                     invalidate_matched_strata_cfg_cache();
                                     invalidate_strata_cfg_companions_cache(&cfg_path);
                                     self.set_msg(
@@ -713,7 +802,9 @@ impl App {
                 {
                     entry.params = self.m_edit.clone();
                 }
-                self.save_models();
+                if self.save_models() {
+                    saved_in_frame = true;
+                }
             }
             egui::Grid::new("model_param_grid")
                 .num_columns(3)
@@ -779,17 +870,27 @@ impl App {
             nparams.shard = nparams.shard.trim().to_string();
             nparams.ple_gguf = nparams.ple_gguf.trim().to_string();
             nparams.ngram = nparams.ngram.trim().to_string();
-            let eff_old_port = if m.port.is_empty() {
-                script::model_default_port(m).to_string()
+            let live_cur = self
+                .model_store
+                .models
+                .iter()
+                .find(|x| x.name == m.name)
+                .unwrap_or(m);
+            let eff_old_port = if live_cur.port.is_empty() {
+                script::model_default_port(live_cur).to_string()
             } else {
-                m.port.clone()
+                live_cur.port.clone()
             };
             let non_path_changed = np != eff_old_port
-                || nmmproj != m.mmproj
-                || self.edit_note != m.note
-                || ntags != m.tags
-                || nparams != m.params;
-            let do_auto_save = !manual_save && non_path_changed && port_ok && self.autosave_ready(ui.ctx());
+                || nmmproj != live_cur.mmproj
+                || self.edit_note != live_cur.note
+                || ntags != live_cur.tags
+                || nparams != live_cur.params;
+            let do_auto_save = !manual_save
+                && !saved_in_frame
+                && non_path_changed
+                && port_ok
+                && self.autosave_ready(ui.ctx());
             if manual_save || do_auto_save {
                 if !port_ok {
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
