@@ -219,9 +219,14 @@ impl App {
                     if !self.sidebar_multi_mode
                         && ui
                             .add_enabled(
-                                self.selected.is_some(),
+                                self.selected.is_some() && !side_action_busy,
                                 egui::Button::new(egui::RichText::new(i18n::t("删除选中")).size(12.0)),
                             )
+                            .on_hover_text(if side_action_busy {
+                                i18n::t("正在启动或切换中，稍后再删除")
+                            } else {
+                                ""
+                            })
                             .clicked()
                     {
                         delete_target = self.selected.clone();
@@ -577,7 +582,7 @@ impl App {
                                 ui.separator();
                                 if ui
                                     .add_enabled(
-                                        !active,
+                                        !active && !side_action_busy,
                                         egui::Button::new(
                                             egui::RichText::new(i18n::t("删除")).color(if active {
                                                 th.text_weak
@@ -894,7 +899,7 @@ impl App {
                                         ui.close_menu();
                                     }
                                     ui.separator();
-                                    let locked = active || tune_busy;
+                                    let locked = active || tune_busy || side_action_busy;
                                     if ui
                                         .add_enabled(
                                             !locked,

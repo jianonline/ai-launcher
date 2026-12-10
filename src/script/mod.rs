@@ -1451,9 +1451,13 @@ pub fn llama_current_pointer() -> Option<String> {
     }
     for root in roots {
         let ptr = root.join("current.txt");
-        let Ok(text) = std::fs::read_to_string(&ptr) else {
+        // 按字节读入：记事本可能存成 ANSI/GBK，或 UTF-8 带 BOM；
+        // 直接 read_to_string 遇 GBK 会 Err 静默回落、带 BOM 时首字符 \u{feff} 不被 trim 去掉 → 配置静默失效
+        let Ok(raw) = std::fs::read(&ptr) else {
             continue;
         };
+        let raw = raw.strip_prefix(&[0xEFu8, 0xBB, 0xBF]).unwrap_or(&raw);
+        let text = String::from_utf8_lossy(raw);
         let name = text.trim().trim_matches('"');
         if name.is_empty() {
             continue;

@@ -381,7 +381,9 @@ mod helpers_tests {
         };
         let (gpu_w, ram) = estimate_gpu_weight_bytes(&m, &params, 34 * GB, &sizes);
         assert_eq!(gpu_w, 14 * GB, "RAM 表不应计入显存权重");
-        assert_eq!(ram, 20 * GB);
+        // PLE 分片2（s2，20GB）与独立 ngram 表（ng，20GB）是两个不同路径的文件，
+        // 必须各自计入 RAM（不能再按「字节数相等」判镜像导致 RAM 低估）。
+        assert_eq!(ram, 40 * GB, "PLE 分片2 + 独立 ngram 表各 20GB 都应计入 RAM");
         // 128K ctx + int8 KV + kv-resident 32K：KV 只按常驻 token 计
         let kv_tok = effective_kv_vram_tokens(true, 131072, "32768");
         assert_eq!(kv_tok, 32768);

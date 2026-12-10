@@ -847,11 +847,6 @@ impl ModelStore {
         }
     }
 
-    /// 删除一个模型（按 name）。
-    pub fn remove(&mut self, name: &str) {
-        self.models.retain(|m| !m.name.eq_ignore_ascii_case(name));
-    }
-
     /// 重命名模型（name 是主键，重名则不生效；允许仅调整自身大小写）。
     pub fn rename(&mut self, old: &str, new: &str) -> bool {
         let new = new.trim();

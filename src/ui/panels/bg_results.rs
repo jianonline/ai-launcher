@@ -342,15 +342,21 @@ impl App {
                                 linked_mm = true;
                             }
                         }
-                    }
-                    if self.save_models() {
-                        self.edit_key = None;
-                        let msg = if linked_mm {
-                            crate::tf!("已重新定位 {}（并自动关联同目录视觉文件）", model_name)
-                        } else {
-                            crate::tf!("已重新定位 {}：{}", model_name, npath)
-                        };
-                        self.set_msg(msg, false);
+                        if self.save_models() {
+                            self.edit_key = None;
+                            let msg = if linked_mm {
+                                crate::tf!("已重新定位 {}（并自动关联同目录视觉文件）", model_name)
+                            } else {
+                                crate::tf!("已重新定位 {}：{}", model_name, npath)
+                            };
+                            self.set_msg(msg, false);
+                        }
+                    } else {
+                        // 选择器打开期间模型被改名/删除：找不到就明确提示，别静默吞掉
+                        self.set_msg(
+                            crate::tf!("模型 {} 不存在（可能已被改名或删除），重定位未生效", model_name),
+                            true,
+                        );
                     }
                 }
                 BgUiResult::PickedModelRelocate { path: None, .. } => {}
@@ -393,6 +399,11 @@ impl App {
                         if self.save_models() {
                             self.set_msg(crate::tf!("已为 {} 指定视觉文件：{}", model_name, mm), false);
                         }
+                    } else {
+                        self.set_msg(
+                            crate::tf!("模型 {} 不存在（可能已被改名或删除），视觉文件未关联", model_name),
+                            true,
+                        );
                     }
                 }
                 BgUiResult::PickedMmprojForModel { path: None, .. } => {}
@@ -413,33 +424,51 @@ impl App {
                 BgUiResult::PickedMmprojForStrataCfg { path: None, .. } => {}
                 BgUiResult::PickedShardForModel { model_name, path: Some(p) } => {
                     let ps = p.display().to_string();
+                    let mut found = false;
                     if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
                         invalidate_file_exists_cache(&entry.params.shard);
                         invalidate_file_exists_cache(&ps);
                         entry.params.shard = ps.clone();
+                        found = true;
                     }
                     let mkey = format!("m:{}", model_name);
                     if self.edit_key.as_deref() == Some(mkey.as_str()) {
                         self.m_edit.shard = ps.clone();
                     }
-                    if self.save_models() {
-                        self.set_msg(crate::tf!("已为 {} 设置 --shard 伴随分片", model_name), false);
+                    if found {
+                        if self.save_models() {
+                            self.set_msg(crate::tf!("已为 {} 设置 --shard 伴随分片", model_name), false);
+                        }
+                    } else {
+                        self.set_msg(
+                            crate::tf!("模型 {} 不存在（可能已被改名或删除），--shard 未设置", model_name),
+                            true,
+                        );
                     }
                 }
                 BgUiResult::PickedShardForModel { path: None, .. } => {}
                 BgUiResult::PickedPleForModel { model_name, path: Some(p) } => {
                     let ps = p.display().to_string();
+                    let mut found = false;
                     if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
                         invalidate_file_exists_cache(&entry.params.ple_gguf);
                         invalidate_file_exists_cache(&ps);
                         entry.params.ple_gguf = ps.clone();
+                        found = true;
                     }
                     let mkey = format!("m:{}", model_name);
                     if self.edit_key.as_deref() == Some(mkey.as_str()) {
                         self.m_edit.ple_gguf = ps.clone();
                     }
-                    if self.save_models() {
-                        self.set_msg(crate::tf!("已为 {} 设置 PLE 权重文件", model_name), false);
+                    if found {
+                        if self.save_models() {
+                            self.set_msg(crate::tf!("已为 {} 设置 PLE 权重文件", model_name), false);
+                        }
+                    } else {
+                        self.set_msg(
+                            crate::tf!("模型 {} 不存在（可能已被改名或删除），PLE 权重未设置", model_name),
+                            true,
+                        );
                     }
                 }
                 BgUiResult::PickedPleForModel { path: None, .. } => {}

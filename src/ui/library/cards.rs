@@ -472,24 +472,15 @@ impl App {
                     self.refresh_selected_log();
                 }
                 "delete" => {
-                    if self.selected == Some(SelectedItem::Model(m.name.clone())) {
-                        self.selected = None;
-                    }
-                    let mkey = format!("m:{}", m.name);
-                    script::clear_launch_pid(&mkey);
-                    script::clear_launch_mark(&mkey);
-                    script::clear_port_override(&mkey);
-                    self.model_states.remove(&m.name);
-                    if self
-                        .edit_key
-                        .as_deref()
-                        .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
-                    {
-                        self.edit_key = None;
-                    }
-                    self.model_store.remove(&m.name);
-                    if self.save_models() {
-                        self.set_msg(crate::tf!("已删除 {}", m.name), false);
+                    let name = m.name.clone();
+                    if let Some(removed) = self.purge_model_ui_state(&name) {
+                        if self.save_models() {
+                            self.set_msg(crate::tf!("已删除 {}", name), false);
+                        } else {
+                            // 写盘失败：把条目放回内存，保持界面与 models.json 一致，避免重启后"复活"
+                            self.model_store.models.push(removed);
+                            self.set_msg(crate::tf!("删除 {} 失败：无法写入 models.json", name), true);
+                        }
                     }
                 }
                 "add_vision" => {

@@ -213,7 +213,7 @@ impl App {
                         let (kv_per_tok, default_ctx) = if let Some(ref meta) = meta_opt {
                             let k = meta.kv_bytes_per_token();
                             let dc = if meta.context_length > 0 {
-                                meta.context_length.min(32768)
+                                meta.context_length
                             } else {
                                 32768
                             };

@@ -34,6 +34,11 @@ pub fn render_comfy_script(root: &str, num: &str) -> String {
     let (py, main) = comfy_entry(root);
     let name = "出图-ComfyUI";
     if cfg!(windows) {
+        // .bat 里字面 % 会被 cmd 当变量展开；路径/可执行路径含 % 时转义成 %%（模板里的
+        // %LAN_HOST%/%PORT%/%WORK_DIR% 是真变量，替换发生在转义之前，天然不受影响）
+        let root = root.replace('%', "%%");
+        let py = py.replace('%', "%%");
+        let main = main.replace('%', "%%");
         format!(
 "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind comfyui\r\nrem @port 8292\r\nrem @note 由「设置 - ComfyUI 路径」自动生成，端口和参数在详情页改\r\n\r\nset \"WORK_DIR={root}\"\r\nset \"PORT=8292\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\ncd /d \"%WORK_DIR%\"\r\n\"{py}\" -s \"{main}\" --listen %LAN_HOST% --port %PORT%\r\n"
         )

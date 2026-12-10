@@ -98,12 +98,12 @@ fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
         if kv_per_tok > 0 {
             let default_ctx = if is_strata {
                 if meta.context_length > 0 {
-                    meta.context_length.min(32768)
+                    meta.context_length
                 } else {
                     65536
                 }
             } else if meta.context_length > 0 {
-                meta.context_length.min(32768)
+                meta.context_length
             } else {
                 8192
             };

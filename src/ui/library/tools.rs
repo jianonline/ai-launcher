@@ -579,7 +579,17 @@ impl App {
                         )
                         .small()
                     };
-                    if ui.add_enabled(sel_n > 0, rem_btn).clicked() {
+                    let switch_busy_now =
+                        self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    if ui
+                        .add_enabled(sel_n > 0 && !switch_busy_now, rem_btn)
+                        .on_hover_text(if switch_busy_now {
+                            i18n::t("正在启动或切换中，稍后再批量移除")
+                        } else {
+                            ""
+                        })
+                        .clicked()
+                    {
                         if confirming_rem {
                             do_batch_remove = true;
                             self.confirm_batch_remove = None;
@@ -780,36 +790,36 @@ impl App {
                 }
             }
             if do_batch_remove {
-                let mut removed = 0usize;
-                let mut keep = Vec::with_capacity(self.model_store.models.len());
+                // 启动/切换线程进行中时，运行态标志尚未置位，跳过运行检查会误删刚点「启动」的模型
+                if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.set_msg(i18n::t("正在启动或切换中，稍后再批量移除"), true);
+                    return true;
+                }
+                let mut targets: Vec<String> = Vec::new();
                 for m in self.model_store.models.iter() {
                     let (r, l, _) = self.model_state(m);
                     if self.library_selected.contains(&m.name) && !r && !l {
-                        let mkey = format!("m:{}", m.name);
-                        script::clear_launch_pid(&mkey);
-                        script::clear_launch_mark(&mkey);
-                        script::clear_port_override(&mkey);
-                        self.model_states.remove(&m.name);
-                        if self.selected == Some(SelectedItem::Model(m.name.clone())) {
-                            self.selected = None;
-                        }
-                        if self
-                            .edit_key
-                            .as_deref()
-                            .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
-                        {
-                            self.edit_key = None;
-                        }
+                        targets.push(m.name.clone());
+                    }
+                }
+                let mut removed = 0usize;
+                for name in &targets {
+                    if self.purge_model_ui_state(name).is_some() {
                         removed += 1;
-                    } else {
-                        keep.push(m.clone());
                     }
                 }
                 if removed > 0 {
-                    self.model_store.models = keep;
                     self.library_selected.clear();
                     if self.save_models() {
                         self.set_msg(crate::tf!("已批量移除 {} 个模型（不删除磁盘文件）", removed), false);
+                    } else {
+                        self.set_msg(
+                            crate::tf!(
+                                "已从界面移除 {} 个条目，但写入 models.json 失败，重启后会恢复",
+                                removed
+                            ),
+                            true,
+                        );
                     }
                 }
                 return true;

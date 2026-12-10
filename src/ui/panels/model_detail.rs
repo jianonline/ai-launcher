@@ -44,7 +44,7 @@ fn estimate_model_runtime_vram(
         let kv_per_tok = meta.kv_bytes_per_token();
         if kv_per_tok > 0 {
             let default_ctx = if meta.context_length > 0 {
-                meta.context_length.min(32768)
+                meta.context_length
             } else if is_strata {
                 65536
             } else {
@@ -1020,7 +1020,8 @@ impl App {
                             std::thread::sleep(std::time::Duration::from_millis(400));
                         }
                         if !ready {
-                            script::kill_owned_model_pids();
+                            // 只停掉本次对比启动的引擎，绝不 kill_owned_model_pids() 误杀用户手动启动的其他模型
+                            let _ = script::stop_llama_direct(&m_eng);
                             if exited_early {
                                 let tail = script::read_model_log_tail(&m_eng, 8);
                                 let brief: String = tail
@@ -1062,7 +1063,6 @@ impl App {
                         let (peak_vram, _) =
                             crate::ui::panels::telemetry_chart::parse_vram_pair(&sys_st.vram);
                         let _ = script::stop_llama_direct(&m_eng);
-                        script::kill_owned_model_pids();
                         std::thread::sleep(std::time::Duration::from_millis(600));
                         let r = res?;
                         Ok(model_store::EngineBench {

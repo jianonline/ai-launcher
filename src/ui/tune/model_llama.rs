@@ -112,12 +112,10 @@ impl App {
                         let ctx_tokens = script::ctx_label_tokens(&self.m_edit.ctx)
                             .and_then(|s| s.parse::<u64>().ok())
                             .filter(|&v| v > 0)
-                            .unwrap_or_else(|| {
-                                if meta.context_length > 0 {
-                                    meta.context_length.min(32768)
-                                } else {
-                                    8192
-                                }
+                            .unwrap_or(if meta.context_length > 0 {
+                                meta.context_length
+                            } else {
+                                8192
                             });
                         let parallel = self
                             .m_edit

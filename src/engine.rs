@@ -124,10 +124,14 @@ pub fn read_job_checked(prev: &Job) -> Job {
     if running {
         if let Ok(meta) = std::fs::metadata(&path) {
             if let Ok(mtime) = meta.modified() {
-                if let Ok(age) = mtime.elapsed() {
-                    if age > std::time::Duration::from_secs(180) {
-                        running = false;
-                    }
+                // mtime 位于未来（时钟回拨/复制时间戳）时 elapsed() 返回 Err，
+                // 原写法会跳过看门狗导致 UI 永久卡「下载中」：未来时间戳直接视为已失活
+                let stale = match mtime.elapsed() {
+                    Ok(age) => age > std::time::Duration::from_secs(180),
+                    Err(_) => true,
+                };
+                if stale {
+                    running = false;
                 }
             }
         }
@@ -658,29 +662,55 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
   $fs = $null
   try {
     $client.Timeout = [TimeSpan]::FromHours(3)
-    $resp = $client.GetAsync($url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+    # 断点续传：已存在半截文件时发 Range 请求从断点继续（416 = 已完整）
+    $exist = 0
+    if ([IO.File]::Exists($out)) { $exist = (Get-Item -LiteralPath $out).Length }
+    $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $url)
+    if ($exist -gt 0) { $req.Headers.Range = [System.Net.Http.Headers.RangeHeaderValue]::FromToString(('bytes=' + $exist + '-'), $null) }
+    $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+    if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable) {
+      $resp.Dispose(); return
+    }
     $resp.EnsureSuccessStatusCode() | Out-Null
-    if ($size -le 0 -and $resp.Content.Headers.ContentLength) { $size = [int64]$resp.Content.Headers.ContentLength }
+    $resume = $resp.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent
+    if (-not $resume -and $exist -gt 0) { $exist = 0 }
+    if ($size -le 0 -and $resp.Content.Headers.ContentLength) { $size = [int64]$resp.Content.Headers.ContentLength + $exist }
     $src = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-    $fs = [IO.File]::Create($out)
+    if ($resume -and $exist -gt 0) {
+      $fs = New-Object IO.FileStream($out, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    } else {
+      $fs = [IO.File]::Create($out)
+    }
     $buf = New-Object byte[] (1048576)
-    $got = 0
+    $got = $exist
     $last = -10.0
     $lastBytes = -1048576
+    $lastBeat = -999.0
+    $last_d = ''
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
       $fs.Write($buf, 0, $n)
       $got += $n
+      $pct = 0.0
+      $d = ''
       if ($size -gt 0) {
         $pct = [math]::Round($got * 100.0 / $size, 1)
         if (($pct - $last) -ge 1.0) {
           $d = ('{0:N0} / {1:N0} MB' -f ($got / 1MB), ($size / 1MB))
-          SetProg $phase $pct $d $false $false $ver ''
-          $last = $pct
         }
       } elseif (($got - $lastBytes) -ge 1048576) {
         $d = ('{0:N0} MB' -f ($got / 1MB))
-        SetProg $phase 0.0 $d $false $false $ver ''
-        $lastBytes = $got
+      }
+      if ($d -ne '') {
+        $last_d = $d
+        if ($size -gt 0) { $last = $pct } else { $lastBytes = $got }
+      }
+      # 即使进度未跨步也每 30 秒强制心跳一次：网络慢时 job 文件 mtime 若超 180 秒
+      # 不刷新，会被 read_job_checked 看门狗误判已死并放行第二个下载进程
+      $now = $sw.Elapsed.TotalSeconds
+      if (($d -ne '') -or (($now - $lastBeat) -ge 30.0)) {
+        SetProg $phase $pct $last_d $false $false $ver ''
+        $lastBeat = $now
       }
     }
     if ($size -gt 0 -and $got -ne $size) {
@@ -1464,8 +1494,9 @@ set_prog true "安装" 35 "正在运行 Strata 官方安装程序（首次将下
 ) &
 hb_pid=$!
 
-if ! sh "$installer" >"$logf" 2>&1; then
-  rc=$?
+sh "$installer" >"$logf" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
   msg="$(tail -n 4 "$logf" 2>/dev/null | tr '\r\n' '  ')"
   [ -n "$msg" ] || msg="Strata 官方安装脚本返回退出码 $rc"
   fail "$msg"

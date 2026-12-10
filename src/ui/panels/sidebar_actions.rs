@@ -294,6 +294,26 @@ impl App {
                         self.set_msg(i18n::t("模型正在运行或调优，请先停止再改名"), true);
                     } else if self.model_store.rename(old, &new) {
                         self.model_states.remove(old);
+                        // 同步依赖模型名的其它 UI 状态：健康体检条目、重复伴随组、库内/侧栏选中集
+                        // （不改的话，改名后健康面板「定位」会跳到不存在的模型、重复文件组漏掉它）
+                        for iss in self.health_issues.iter_mut() {
+                            if iss.model_name == *old {
+                                iss.model_name = new.clone();
+                            }
+                        }
+                        for g in self.dup_companions.iter_mut() {
+                            for n in g.models.iter_mut() {
+                                if n == old {
+                                    *n = new.clone();
+                                }
+                            }
+                        }
+                        if self.library_selected.remove(old) {
+                            self.library_selected.insert(new.clone());
+                        }
+                        if self.sidebar_selected.remove(&SelectedItem::Model(old.clone())) {
+                            self.sidebar_selected.insert(SelectedItem::Model(new.clone()));
+                        }
                         if self.save_models() {
                             if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == old) {
                                 self.selected = Some(SelectedItem::Model(new.clone()));
@@ -323,6 +343,10 @@ impl App {
     }
 
     fn delete_sidebar_script(&mut self, path: &std::path::Path) -> Result<String, String> {
+        // 启动/切换线程可能正停同组脚本（文件即将被读写），此时删文件有竞态
+        if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(i18n::t("正在启动或切换中，稍后再删除").to_string());
+        }
         let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() else {
             return Err(i18n::t("删除失败：脚本不存在").to_string());
         };
@@ -366,48 +390,39 @@ impl App {
     }
 
     fn delete_sidebar_model(&mut self, name: &str) -> Result<(), String> {
-        let (is_running, mport) = self
+        // 启动/切换线程进行中（预检→停同组脚本→Strata 探测的窗口里运行态仍是 false），
+        // 此时删除会让引擎起来后条目已不存在，必须一并拒绝
+        if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(i18n::t("正在启动或切换中，稍后再删除").to_string());
+        }
+        let is_running = self
             .model_store
             .models
             .iter()
             .find(|x| x.name == name)
-            .map(|m| {
-                let (r, l, p) = self.model_state(m);
-                (r || l, p)
-            })
-            .unwrap_or((false, String::new()));
+            .is_some_and(|m| {
+                let (r, l, _) = self.model_state(m);
+                r || l
+            });
         let is_tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
         if is_running || is_tuning {
             return Err(i18n::t("模型在运行，先停止再删除").to_string());
         }
-        let mkey = format!("m:{}", name);
-        script::clear_launch_pid(&mkey);
-        script::clear_launch_mark(&mkey);
-        script::clear_port_override(&mkey);
-        if !mport.is_empty() {
-            script::clear_port_api_key(&mport);
+        // 统一清理：运行态记录、端口 api key、model_states、last_launch、edit_key、
+        // selected、sidebar_selected、library_selected、health_issues、dup_companions
+        if self.purge_model_ui_state(name).is_none() {
+            return Err(i18n::t("删除失败：模型不存在").to_string());
         }
-        self.model_states.remove(name);
-        if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &mkey) {
-            self.last_launch = None;
-        }
-        if self
-            .edit_key
-            .as_deref()
-            .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
-        {
-            self.edit_key = None;
-        }
-        self.model_store.remove(name);
-        if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == name) {
-            self.selected = None;
-        }
-        self.sidebar_selected
-            .remove(&SelectedItem::Model(name.to_string()));
         Ok(())
     }
 
     fn delete_sidebar_selected_batch(&mut self) {
+        // 与单删同理：启动/切换线程进行中时批量删除可能命中「尚未标运行」的条目
+        if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
+            self.set_msg(i18n::t("正在启动或切换中，稍后再批量删除"), true);
+            self.confirm_sidebar_batch_delete = None;
+            return;
+        }
         let targets: Vec<SelectedItem> = self.sidebar_selected.iter().cloned().collect();
         if targets.is_empty() {
             return;

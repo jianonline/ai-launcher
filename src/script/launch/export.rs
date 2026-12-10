@@ -125,12 +125,13 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     if is_win {
         lines.push("@echo off".to_string());
         lines.push(format!("rem @kind {}", kind.meta_token()));
-        lines.push(format!("rem @name {}", name_clean));
-        lines.push(format!("rem @port {}", port));
+        // rem 注释与 set 值里的字面 % 同样会被 cmd 展开，全部转成 %%
+        lines.push(format!("rem @name {}", name_clean.replace('%', "%%")));
+        lines.push(format!("rem @port {}", port.replace('%', "%%")));
         if !note_clean.is_empty() {
-            lines.push(format!("rem @note {}", note_clean));
+            lines.push(format!("rem @note {}", note_clean.replace('%', "%%")));
         }
-        lines.push(format!("set \"PORT={}\"", port));
+        lines.push(format!("set \"PORT={}\"", port.replace('%', "%%")));
         lines.push("if \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"".to_string());
     } else {
         lines.push("#!/usr/bin/env bash".to_string());
@@ -159,6 +160,12 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 model,
                 &global_key,
             );
+            // Windows batch 里字面 % 必须写成 %%（先转义用户数据，再替换 %PORT% 等占位符，互不影响）
+            if is_win {
+                for a in &mut args {
+                    *a = a.replace('%', "%%");
+                }
+            }
             for a in &mut args {
                 if a == "__AI_PORT__" {
                     *a = if is_win { "%PORT%".into() } else { "${PORT}".into() };
@@ -179,9 +186,9 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 .join(" ");
             if is_win {
                 if !work_dir.trim().is_empty() {
-                    lines.push(format!("cd /d \"{}\"", work_dir.trim()));
+                    lines.push(format!("cd /d \"{}\"", work_dir.trim().replace('%', "%%")));
                 }
-                lines.push(format!("{} {}", shell_quote_arg(python), joined_args));
+                lines.push(format!("{} {}", shell_quote_arg(&python.replace('%', "%%")), joined_args));
             } else {
                 if !work_dir.trim().is_empty() {
                     lines.push(format!("cd {}", shell_quote_arg(work_dir.trim())));
@@ -190,6 +197,12 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             }
         } else {
             let mut args = build_strata_direct_args(model, "__AI_PORT__", false);
+            // Windows batch：字面 % 转义（占位符替换在后，不受影响）
+            if is_win {
+                for a in &mut args {
+                    *a = a.replace('%', "%%");
+                }
+            }
             let mut replace_next_access = false;
             for a in &mut args {
                 if replace_next_access {
@@ -225,7 +238,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 lines.push("set \"STRATA_ACCESS=local\"".to_string());
                 lines.push("if \"%LAN_HOST%\"==\"0.0.0.0\" set \"STRATA_ACCESS=lan\"".to_string());
                 lines.push("if \"%STRATA%\"==\"\" if exist \"%~dp0..\\strata-path.bat\" call \"%~dp0..\\strata-path.bat\"".to_string());
-                lines.push(format!("if \"%STRATA%\"==\"\" set \"STRATA={}\"", fallback_bin));
+                lines.push(format!("if \"%STRATA%\"==\"\" set \"STRATA={}\"", fallback_bin.replace('%', "%%")));
                 let is_cmd = fallback_bin.to_ascii_lowercase().ends_with(".cmd")
                     || fallback_bin.to_ascii_lowercase().ends_with(".bat");
                 if is_cmd {
@@ -242,6 +255,12 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         }
     } else {
         let mut args = build_llama_direct_args(model, "__AI_PORT__");
+        // Windows batch：字面 % 转义（占位符替换在后，不受影响）
+        if is_win {
+            for a in &mut args {
+                *a = a.replace('%', "%%");
+            }
+        }
         let mut replace_next_host = false;
         for a in &mut args {
             if replace_next_host {
@@ -273,7 +292,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             if !llama_bin_dir.trim().is_empty() {
                 lines.push(format!(
                     "if \"%LLAMA_DIR%\"==\"\" set \"LLAMA_DIR={}\"",
-                    llama_bin_dir.trim()
+                    llama_bin_dir.trim().replace('%', "%%")
                 ));
             }
             // LLAMA_DIR 为空时回退 PATH 中的 llama-server.exe，避免拼出 "\llama-server.exe" 必败

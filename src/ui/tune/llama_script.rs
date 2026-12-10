@@ -138,12 +138,10 @@ impl App {
                     let ctx_tokens = script::ctx_label_tokens(ctx_raw)
                         .and_then(|s| s.parse::<u64>().ok())
                         .filter(|&v| v > 0)
-                        .unwrap_or_else(|| {
-                            if meta.context_length > 0 {
-                                meta.context_length.min(32768)
-                            } else {
-                                8192
-                            }
+                        .unwrap_or(if meta.context_length > 0 {
+                            meta.context_length
+                        } else {
+                            8192
                         });
                     let parallel = par_raw.trim().parse::<u64>().unwrap_or(1).max(1);
                     let kv_unified = uni_raw.trim().eq_ignore_ascii_case("on");

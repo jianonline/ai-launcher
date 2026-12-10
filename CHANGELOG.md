@@ -5,6 +5,48 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.3] - 2026-12-10
+
+### 简体中文
+
+#### 新功能 (Added)
+- **模型库「一键清除缺失」(`src/ui/library/mod.rs`, `src/main.rs`)**：
+  - 工具栏新增「⚠ 一键清除缺失 (N)」按钮（6 秒二次确认防误删），批量清除「文件已缺失、未运行、未加载」的模型条目，并同步清理侧栏选中、健康问题、重复项等残留 UI 状态后持久化落盘；「文件缺失」筛选下清空后自动回到「全部」。
+
+#### 修复与优化 (Fixed & Improved)
+- **下载断点续传与看门狗自愈 (`src/update.rs`, `src/engine.rs`, `src/model_hub.rs`)**：
+  - 应用自更新与 PowerShell 下载引擎支持 `Range` 断点续传；`.part` 已写满但未来得及改名（进程被杀/断电）时先补改名再走哈希校验，避免 `curl -C -` 收到 416 永久失败；自更新下载超时 300→900 秒、最多 3 次续传尝试。
+  - `mtime` 位于未来（时钟回拨/复制时间戳）导致 `elapsed()` 返回 Err 时不再跳过看门狗（原会永久卡「下载中」）；慢速下载每 30 秒强制心跳一次，防看门狗误判失活后放行第二个下载进程。
+  - 修复 Strata 安装脚本退出码捕获、macOS `osascript` 升级路径引号、`Invoke-RestMethod | ConvertTo-Json` 默认深度截断（补 `-Depth 10`）。
+- **进程 PID 复用误杀防护与加载态自愈 (`src/script/process.rs`, `src/script/launch/stop.rs`)**：
+  - 记录进程创建时间指纹（Windows FILETIME / macOS `etimes` / Linux `starttime`），杀进程前比对，防旧 PID 被新进程占走误杀。
+  - 引擎在 400ms 早退检测之后、90 秒加载窗口内悄悄退出时，自动清理加载标记与端口覆盖、立即结束「加载中」，不再卡满 90 秒。
+- **显存/内存估算修正 (`src/ui/helpers/vram.rs`, `src/ui/helpers/mod.rs`, `src/ui/library/health.rs`, `src/ui/panels/model_detail.rs`, `src/ui/tune/*`)**：
+  - RAM 表去重从「按字节数相等」改为「按归一化路径」，两个不同文件恰好同大小时不再被误判为镜像导致 RAM 低估。
+  - 删除按「模型族 + 大小」猜测权重分片的 `family_ram` 逻辑（显存低估比高估危险：用户以为跑得下、实际 OOM）。
+  - 默认上下文估算去掉 `.min(32768)` 钳制，与实际启动一致（不再低估 KV 数倍）。
+- **脚本生成 `%` 转义 (`src/script/launch/export.rs`, `src/script/comfy.rs`)**：Windows `.bat` 中模型路径 / Python 路径 / 提示词含字面 `%` 时转义为 `%%`，防 cmd 当变量展开。
+- **模型改名状态同步 (`src/ui/panels/sidebar_actions.rs`)**：改名成功后同步健康问题、重复项、侧栏/库选中等残留引用，避免指向旧名。
+- **双引擎对比不再误杀 (`src/ui/panels/model_detail.rs`)**：自动对比超时/失败路径只停止本次引擎，不再全杀用户其他运行中的模型。
+- **删除/启动/切换并发门控 (`src/ui/panels/sidebar.rs`, `src/ui/panels/sidebar_actions.rs`, `src/ui/library/tools.rs`, `src/main.rs`)**：忙锁占用时给出明确提示而非静默返回，避免同帧竞态。
+- **异步文件选择 miss 提示 (`src/ui/panels/bg_results.rs`)**：重定位 / mmproj / shard / PLE 选择器目标模型不存在时给出明确提示，不再静默。
+- **模型中心文件名安全校验 (`src/model_hub.rs`)**：新增路径穿越防护（拒绝 `..`、路径分隔符、Windows 保留名、尾空格/点），HF 树与 ModelScope 列表解析均过滤。
+- **`llama_current_pointer` 编码兼容 (`src/script/mod.rs`)**：按字节读入并剥离 UTF-8 BOM，兼容 GBK/ANSI 编码的 `current.txt`（原 `read_to_string` 遇 GBK 会静默失效）。
+
+### English
+
+#### Added
+- **Model library "one-click clear missing" (`src/ui/library/mod.rs`, `src/main.rs`)**: a "⚠ Clear missing (N)" toolbar button (with a 6-second confirm) removes library entries whose files are missing, not running, and not loading, purging leftover sidebar-selection/health/duplicate UI state before persisting.
+
+#### Fixed & Improved
+- **Resumable downloads & watchdog self-heal (`src/update.rs`, `src/engine.rs`, `src/model_hub.rs`)**: `Range` resume for self-update and the PowerShell downloader; a fully-written-but-not-renamed `.part` is renamed first (avoiding a permanent 416 on `curl -C -`); self-update timeout raised 300→900 s with up to 3 resume attempts; future `mtime` (clock skew) no longer skips the watchdog; a 30-second heartbeat prevents false dead-lockouts; fixed Strata installer exit-code capture, macOS `osascript` quoting, and `ConvertTo-Json` depth truncation.
+- **PID-reuse kill guard & loading-state self-heal (`src/script/process.rs`, `src/script/launch/stop.rs`)**: process-creation-time fingerprinting before kill; an engine that dies silently after the early-exit probe now clears its loading state immediately instead of pinning "loading" for 90 s.
+- **VRAM/RAM estimation fixes (`src/ui/helpers/vram.rs` + others)**: RAM-table de-duplication now keys on normalized path (not byte size); removed `family_ram` guessing; default-context estimation no longer clamps to 32K.
+- **`%` escaping in generated `.bat` scripts (`src/script/launch/export.rs`, `src/script/comfy.rs`)**.
+- **Model rename state sync (`src/ui/panels/sidebar_actions.rs`)**, **dual-engine bench no longer kills unrelated models (`src/ui/panels/model_detail.rs`)**, **delete/launch/switch concurrency gating**, **async file-picker miss toasts (`src/ui/panels/bg_results.rs`)**, **model-hub filename path-traversal guard (`src/model_hub.rs`)**, and **GBK/BOM-tolerant `current.txt` reading (`src/script/mod.rs`)**.
+
+---
+
 ## [v1.4.2] - 2026-12-10
 
 ### 简体中文

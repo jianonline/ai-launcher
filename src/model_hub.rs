@@ -270,6 +270,25 @@ pub(crate) fn safe_repo_subdir(repo_id: &str) -> String {
     }
 }
 
+/// 校验仓库文件名是否可作为安全的本地落盘文件名（防路径穿越：`..`、含分隔符、Windows 保留名等）。
+pub(crate) fn safe_hub_file_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        return false;
+    }
+    !name.ends_with(' ') && !name.ends_with('.')
+}
+
 /// 解析 HuggingFace `/api/models/{repo}/tree/main?recursive=true` JSON 响应。
 pub(crate) fn parse_hf_tree_json(
     raw_json: &str,
@@ -312,6 +331,9 @@ pub(crate) fn parse_hf_tree_json(
             .and_then(|n| n.to_str())
             .unwrap_or(path)
             .to_string();
+        if !safe_hub_file_name(&name) {
+            continue;
+        }
         let is_vision = crate::script::is_vision_projector_file(Path::new(&name));
         let shard_group = crate::ui::parse_gguf_shard_parts(&name).map(|(p, i, t, _, _)| (p, i, t));
         let url = format!("https://{}/{}/resolve/main/{}", host, repo_id, encode_url_path(path));
@@ -361,6 +383,9 @@ pub(crate) fn parse_ms_files_json(raw_json: &str, repo_id: &str) -> Result<Vec<H
             .and_then(|n| n.to_str())
             .unwrap_or(path)
             .to_string();
+        if !safe_hub_file_name(&name) {
+            continue;
+        }
         let is_vision = crate::script::is_vision_projector_file(Path::new(&name));
         let shard_group = crate::ui::parse_gguf_shard_parts(&name).map(|(p, i, t, _, _)| (p, i, t));
         let sha256 = item
@@ -680,10 +705,27 @@ pub(crate) fn download_file_resumable(
             .map_err(|e| crate::tf!("创建模型下载目录失败：{}", e))?;
     }
     let part = PathBuf::from(format!("{}.part", dest.display()));
-    // 若旧断点文件已大于预期大小（上游文件变更或先前服务端忽略 Range 追加），先清理重下
+    // 若旧断点文件不小于预期大小：等于 → 上次下载字节已写满但未来得及改名（进程被杀/断电），
+    // 直接补改名交给复用路径的哈希校验兜底；大于 → 上游文件变更或服务端曾忽略 Range 追加，清理重下。
+    // 否则 .part == expected_size 时 curl -C - 会发 Range: bytes={N}- 拿到 416，每次重试都永久失败。
     if expected_size > 0 && part.is_file() {
         let part_sz = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        if part_sz > expected_size {
+        if part_sz == expected_size {
+            if std::fs::rename(&part, dest).is_ok() {
+                return download_file_resumable(
+                    url,
+                    dest,
+                    expected_size,
+                    expected_sha256,
+                    completed_before,
+                    proxy,
+                    hf_token,
+                    cancel,
+                    progress,
+                    ctx,
+                );
+            }
+        } else if part_sz > expected_size {
             let _ = std::fs::remove_file(&part);
         }
     }

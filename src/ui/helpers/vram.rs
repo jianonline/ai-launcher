@@ -107,16 +107,14 @@ pub(crate) fn estimate_gpu_weight_bytes(
                     shard1_norm = script::norm_path_cmp(&p1);
                     shard2_norm = script::norm_path_cmp(&p2);
                     if s1 > 0 && s2 > 0 {
-                        let arch = m.arch.to_ascii_lowercase();
+                        // 只有当用户把 shard2 文件路径显式填进 ple_gguf/ngram 字段时，才认定
+                        // shard2 是常驻内存表并把它从 GPU 权重里拆出来。不再按「模型族 + 大小」
+                        // 或「字节数相等」猜测——那会把正常的第二权重分片误判成 RAM 表，
+                        // 导致显存低估（比高估更危险：用户以为跑得下、实际 OOM）。
                         let named_ram = [&params.ple_gguf, &params.ngram]
                             .iter()
-                            .any(|p| !p.trim().is_empty() && script::norm_path_cmp(p) == shard2_norm)
-                            || (!params.ngram.trim().is_empty() && file_size_of(&params.ngram) == s2)
-                            || (is_ram_table_companion_path(&params.shard)
-                                && file_size_of(&params.shard) == s2);
-                        let family_ram = (m.is_qwen4_like() || arch.contains("qwen3.8") || arch.contains("gemma4"))
-                            && s2 > s1;
-                        if named_ram || family_ram {
+                            .any(|p| !p.trim().is_empty() && script::norm_path_cmp(p) == shard2_norm);
+                        if named_ram {
                             gpu_w = s1;
                             ram_tbl = s2;
                         }
@@ -125,9 +123,10 @@ pub(crate) fn estimate_gpu_weight_bytes(
             }
         }
     }
-    // 累加所有互不重复的常驻内存表伴随文件（如 ple_gguf + ngram 为不同文件时累加；
-    // 若 shard2 已作为内存表计入，跳过与 shard2 同路径或同大小的镜像副本避免重复翻倍）
-    let shard2_ram_sz = ram_tbl;
+    // 累加所有互不重复的常驻内存表伴随文件（如 ple_gguf + ngram 为不同文件时累加）；
+    // 去重只按归一化路径：shard2 若已作为内存表计入，先 push 进 counted_ram，
+    // 后续同路径的 ple/ngram/shard 自然被挡；绝不能按「字节数相同」判镜像——
+    // 两个不同的 RAM 表文件若恰好同大小会被误跳过，导致 RAM 低估。
     let mut counted_ram: Vec<String> = Vec::new();
     if ram_tbl > 0 && !shard2_norm.is_empty() {
         counted_ram.push(shard2_norm.clone());
@@ -137,8 +136,7 @@ pub(crate) fn estimate_gpu_weight_bytes(
         if !trimmed.is_empty() {
             let np = script::norm_path_cmp(trimmed);
             let sz = file_size_of(trimmed);
-            let is_shard2_mirror = shard2_ram_sz > 0 && sz == shard2_ram_sz;
-            if !is_shard2_mirror && !counted_ram.contains(&np) {
+            if !counted_ram.contains(&np) {
                 counted_ram.push(np);
                 ram_tbl = ram_tbl.saturating_add(sz);
             }
@@ -149,8 +147,7 @@ pub(crate) fn estimate_gpu_weight_bytes(
         if is_ram_table_companion_path(sh) {
             let np = script::norm_path_cmp(sh);
             let sz = file_size_of(sh);
-            let is_shard2_mirror = shard2_ram_sz > 0 && sz == shard2_ram_sz;
-            if !is_shard2_mirror && !counted_ram.contains(&np) {
+            if !counted_ram.contains(&np) {
                 counted_ram.push(np);
                 ram_tbl = ram_tbl.saturating_add(sz);
             }

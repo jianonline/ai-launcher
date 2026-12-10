@@ -159,30 +159,61 @@ pub fn download_asset(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-
-    // 两端都用 curl：Windows 10 1803+ 自带 System32\curl.exe，且 curl 会
-    // 正确读取 HTTPS_PROXY 环境变量。公开 Release 资产下载不附加认证头，
-    // 既避免凭据暴露在命令行，也防止重定向到对象存储时触发 400 拒绝。
-    let mut cmd = hidden(sys_tool("curl"));
-    cmd.args([
-        "-sSL", "--fail", "--retry", "2", "--retry-delay", "2",
-        "--max-time", "290",
-    ]);
-    cmd.args(["-o", &dest.to_string_lossy(), url]);
-    if let Some(p) = proxy.filter(|s| !s.is_empty()) {
-        cmd.env("HTTPS_PROXY", p).env("https_proxy", p);
-    }
-    let (ok, out) = crate::system::run_cmd_timeout(cmd, Duration::from_secs(DOWNLOAD_TIMEOUT_SECS), true);
-    if !ok {
-        let _ = std::fs::remove_file(dest);
-        let detail = out.trim();
-        if detail.is_empty() {
-            return Err("下载失败（进程无输出或超时）".to_string());
+    // 断点续传：先写 .part，curl -C - 从断点继续；只有校验失败（数据损坏）才清理。
+    // 网络中断/超时保留 .part，下一次重试或用户重试都从断点继续，不再从零开始。
+    let part = PathBuf::from(format!("{}.part", dest.display()));
+    // 上次下载字节已写满但未来得及改名（进程被杀/断电）：先补改名，直接进下方校验，
+    // 否则 curl -C - 会发 Range: bytes={N}- 收到 416 永久失败。
+    if let Some(want) = expected_size.filter(|&n| n > 0) {
+        if part.is_file() {
+            let part_sz = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            if part_sz == want {
+                let _ = std::fs::rename(&part, dest);
+            }
         }
-        return Err(format!("下载失败: {}", detail));
+    }
+    if !dest.exists() {
+        // 两端都用 curl：Windows 10 1803+ 自带 System32\curl.exe，且 curl 会
+        // 正确读取 HTTPS_PROXY 环境变量。公开 Release 资产下载不附加认证头，
+        // 既避免凭据暴露在命令行，也防止重定向到对象存储时触发 400 拒绝。
+        // 最多 3 次尝试，每次都是断点续传（累计下载时间而非从零重下）。
+        let mut last_err = String::from("下载失败（未执行）");
+        let mut downloaded = false;
+        for _attempt in 0..3u32 {
+            let mut cmd = hidden(sys_tool("curl"));
+            cmd.args([
+                "-sSL", "--fail", "--retry", "2", "--retry-delay", "2",
+                "-C", "-",
+            ]);
+            cmd.args(["-o", &part.to_string_lossy(), url]);
+            if let Some(p) = proxy.filter(|s| !s.is_empty()) {
+                cmd.env("HTTPS_PROXY", p).env("https_proxy", p);
+            }
+            let (ok, out) = crate::system::run_cmd_timeout(
+                cmd,
+                Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
+                true,
+            );
+            if ok {
+                match std::fs::rename(&part, dest) {
+                    Ok(_) => {
+                        downloaded = true;
+                        break;
+                    }
+                    Err(e) => last_err = format!("写入下载文件失败: {}", e),
+                }
+            } else {
+                let detail = out.trim();
+                last_err = if detail.is_empty() {
+                    "下载失败（进程无输出或超时）".to_string()
+                } else {
+                    format!("下载失败: {}", detail)
+                };
+            }
+        }
+        if !downloaded {
+            return Err(last_err);
+        }
     }
 
     let meta = dest.metadata().map_err(|e| e.to_string())?;
@@ -324,7 +355,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                        fi; \
                      else \
                        echo \"direct replace failed, requesting macOS administrator privileges\"; \
-                       if osascript -e \"on run argv\" -e \"do shell script (item 1 of argv) with administrator privileges\" -e \"end run\" \"rm -rf '\"$bak\"' && mv -f '{app}' '\"$bak\"' && (mv -f '\"$newapp\"' '{app}' || ditto '\"$newapp\"' '{app}') && xattr -dr com.apple.quarantine '{app}'\"; then \
+                       if osascript -e \"on run argv\" -e \"do shell script (item 1 of argv) with administrator privileges\" -e \"end run\" \"rm -rf '$bak' && mv -f '{app}' '$bak' && (mv -f '$newapp' '{app}' || ditto '$newapp' '{app}') && xattr -dr com.apple.quarantine '{app}'\"; then \
                          replaced=1; \
                        fi; \
                      fi; \
@@ -469,7 +500,7 @@ pub fn spawn_helper(tmp_exe: &Path, current_exe: &Path) -> std::io::Result<()> {
 }
 
 /// 下载最长时间（秒）。
-pub const DOWNLOAD_TIMEOUT_SECS: u64 = 300;
+pub const DOWNLOAD_TIMEOUT_SECS: u64 = 900;
 
 #[cfg(test)]
 mod tests {

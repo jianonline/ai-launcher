@@ -19,6 +19,50 @@ pub(crate) use health::*;
 pub(crate) use scanner::*;
 
 impl App {
+    /// 从模型库移除一个条目时统一清理全部关联状态（所有移除路径必须走这里）：
+    /// 运行态记录（launch pid/mark/port_override/port api key）、model_states、
+    /// last_launch、edit_key、selected、sidebar_selected、library_selected、
+    /// health_issues、dup_companions 参与记录。
+    /// 返回被移除的条目（供调用方在写盘失败时回滚，避免重启后条目复活）。
+    pub(crate) fn purge_model_ui_state(&mut self, name: &str) -> Option<LlamaModel> {
+        let idx = self
+            .model_store
+            .models
+            .iter()
+            .position(|m| m.name == name)?;
+        let m = self.model_store.models.remove(idx);
+        let mkey = format!("m:{}", name);
+        script::clear_launch_pid(&mkey);
+        script::clear_launch_mark(&mkey);
+        script::clear_port_override(&mkey);
+        if !m.port.is_empty() {
+            script::clear_port_api_key(&m.port);
+        }
+        self.model_states.remove(name);
+        if self.last_launch.as_ref().is_some_and(|(k, _)| k == &mkey) {
+            self.last_launch = None;
+        }
+        if self
+            .edit_key
+            .as_deref()
+            .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
+        {
+            self.edit_key = None;
+        }
+        if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == name) {
+            self.selected = None;
+        }
+        self.sidebar_selected
+            .remove(&SelectedItem::Model(name.to_string()));
+        self.library_selected.remove(name);
+        self.health_issues.retain(|x| x.model_name != name);
+        for g in self.dup_companions.iter_mut() {
+            g.models.retain(|n| n != name);
+        }
+        self.dup_companions.retain(|g| g.models.len() >= 2);
+        Some(m)
+    }
+
     pub(crate) fn library_tab(&mut self, ui: &mut egui::Ui) {
         let th = theme::Theme::from_ctx(ui.ctx());
         ui.label(egui::RichText::new(i18n::t("管理本地模型")).strong());
@@ -70,6 +114,14 @@ impl App {
         let mut do_detect_dups = false;
         let mut do_clean_parts = false;
         let mut do_health_audit = false;
+        let mut do_prune_missing = false;
+        // 缺失条目计数（与下方卡片区的异步探测共享缓存，不产生额外探测开销）
+        let missing_top_n = self
+            .model_store
+            .models
+            .iter()
+            .filter(|m| !model_file_status_cached(ui.ctx(), &m.path).unwrap_or((true, 0)).0)
+            .count();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
@@ -178,6 +230,38 @@ impl App {
                 .clicked()
             {
                 do_clean_parts = true;
+            }
+            if missing_top_n > 0 {
+                let confirming = self.confirm_prune_missing.is_some();
+                let btn = if confirming {
+                    egui::Button::new(
+                        egui::RichText::new(crate::tf!(
+                            "确认清除 {} 个缺失模型？",
+                            missing_top_n
+                        ))
+                        .color(theme::ERR)
+                        .strong(),
+                    )
+                } else {
+                    egui::Button::new(
+                        egui::RichText::new(crate::tf!("⚠ 一键清除缺失 ({})", missing_top_n))
+                            .color(theme::ERR),
+                    )
+                };
+                if ui
+                    .add(btn)
+                    .on_hover_text(i18n::t(
+                        "连续点击两次，从模型库中移除磁盘上已不存在的条目（不会删除任何文件，运行/加载中的条目会跳过）",
+                    ))
+                    .clicked()
+                {
+                    if confirming {
+                        do_prune_missing = true;
+                        self.confirm_prune_missing = None;
+                    } else {
+                        self.confirm_prune_missing = Some(std::time::Instant::now());
+                    }
+                }
             }
             if !self.model_store.models.is_empty()
                 && theme::pill(ui, i18n::t("一键体检"), self.show_health_panel)
@@ -553,14 +637,13 @@ impl App {
             });
         }
 
-        // 排序栏 + 缺失模型二次确认清理
+        // 排序栏
         if self
             .confirm_prune_missing
             .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(6))
         {
             self.confirm_prune_missing = None;
         }
-        let mut do_prune_missing = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("排序")).weak().size(11.5));
             for (sid, label) in [
@@ -574,69 +657,38 @@ impl App {
                     self.library_sort = sid;
                 }
             }
-            if missing_n > 0 {
-                ui.add_space(8.0);
-                let confirming = self.confirm_prune_missing.is_some();
-                let btn = if confirming {
-                    egui::Button::new(
-                        egui::RichText::new(crate::tf!("确认移除 {} 个缺失模型？", missing_n))
-                            .color(theme::ERR)
-                            .strong(),
-                    )
-                    .small()
-                } else {
-                    egui::Button::new(
-                        egui::RichText::new(crate::tf!("清理缺失 ({})", missing_n))
-                            .color(theme::ERR),
-                    )
-                    .small()
-                };
-                if ui
-                    .add(btn)
-                    .on_hover_text(i18n::t("连续点击两次，从模型库中移除磁盘上已不存在的条目（不会删除任何文件）"))
-                    .clicked()
-                {
-                    if confirming {
-                        do_prune_missing = true;
-                        self.confirm_prune_missing = None;
-                    } else {
-                        self.confirm_prune_missing = Some(std::time::Instant::now());
-                    }
-                }
-            }
         });
 
         if do_prune_missing {
-            let mut removed = 0usize;
-            let mut keep: Vec<LlamaModel> = Vec::with_capacity(self.model_store.models.len());
+            let mut targets: Vec<String> = Vec::new();
             for (idx, m) in self.model_store.models.iter().enumerate() {
                 let (exists, _) = status_all[idx];
                 let (mrunning, mloading, _) = self.model_state(m);
                 if !exists && !mrunning && !mloading {
-                    let mkey = format!("m:{}", m.name);
-                    script::clear_launch_pid(&mkey);
-                    script::clear_launch_mark(&mkey);
-                    script::clear_port_override(&mkey);
-                    self.model_states.remove(&m.name);
-                    if self.selected == Some(SelectedItem::Model(m.name.clone())) {
-                        self.selected = None;
-                    }
-                    if self
-                        .edit_key
-                        .as_deref()
-                        .is_some_and(|k| k == mkey || k.starts_with(&format!("{}|", mkey)))
-                    {
-                        self.edit_key = None;
-                    }
+                    targets.push(m.name.clone());
+                }
+            }
+            let mut removed = 0usize;
+            for name in &targets {
+                if self.purge_model_ui_state(name).is_some() {
                     removed += 1;
-                } else {
-                    keep.push(m.clone());
                 }
             }
             if removed > 0 {
-                self.model_store.models = keep;
+                // 「文件缺失」筛选下清空后列表会变空，自动回到「全部」
+                if self.library_filter == 7 {
+                    self.library_filter = 0;
+                }
                 if self.save_models() {
-                    self.set_msg(crate::tf!("已清理 {} 个文件缺失的模型条目", removed), false);
+                    self.set_msg(crate::tf!("已清除 {} 个文件缺失的模型条目", removed), false);
+                } else {
+                    self.set_msg(
+                        crate::tf!(
+                            "已从界面清除 {} 个条目，但写入 models.json 失败，重启后会恢复",
+                            removed
+                        ),
+                        true,
+                    );
                 }
                 return;
             }

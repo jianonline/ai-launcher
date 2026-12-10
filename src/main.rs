@@ -2006,6 +2006,7 @@ impl App {
             }
         }
         if self.switch_busy.swap(true, Ordering::SeqCst) {
+            self.set_msg(i18n::t("正在启动或切换其它模型，请稍候"), false);
             return;
         }
         self.last_launch = None;
@@ -2100,6 +2101,7 @@ impl App {
     pub(crate) fn spawn_model_stop(&mut self, ctx: &egui::Context, m: model_store::LlamaModel) {
         use std::sync::atomic::Ordering;
         if self.switch_busy.swap(true, Ordering::SeqCst) {
+            self.set_msg(i18n::t("正在启动或切换其它模型，请稍候"), false);
             return;
         }
         self.last_launch = None;

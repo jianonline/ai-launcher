@@ -56,7 +56,7 @@ pub(crate) fn is_killable_engine_proc(
 }
 
 /// 从 `system::all_processes()` 快照中提取指定 PID 的完整命令行。
-fn find_cmdline_for_pid(procs_snap: &str, pid: u32) -> String {
+pub(crate) fn find_cmdline_for_pid(procs_snap: &str, pid: u32) -> String {
     let pid_str = pid.to_string();
     for line in procs_snap.lines() {
         let trimmed = line.trim();

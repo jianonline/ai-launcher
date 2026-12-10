@@ -177,7 +177,7 @@ fn fetch_github_json(url: &str, token: Option<&str>) -> Option<String> {
              if ($env:AI_LAUNCHER_GH_TOKEN) {{ $h['Authorization'] = 'Bearer ' + $env:AI_LAUNCHER_GH_TOKEN }}; \
              $ht = @{{ Uri='{}'; Headers=$h; TimeoutSec=12 }}; \
              if ($env:AI_LAUNCHER_PROXY) {{ $ht['Proxy'] = $env:AI_LAUNCHER_PROXY }}; \
-             try {{ (Invoke-RestMethod @ht) | ConvertTo-Json -Compress }} catch {{ exit 1 }}",
+             try {{ (Invoke-RestMethod @ht) | ConvertTo-Json -Compress -Depth 10 }} catch {{ exit 1 }}",
             url
         );
         let mut cmd = crate::proc::hidden(crate::proc::sys_tool("powershell"));

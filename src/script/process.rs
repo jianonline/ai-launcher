@@ -110,8 +110,18 @@ pub fn launch_in_flight(key: &str) -> bool {
 /// 「端口在监听」不等于「这个条目在跑」：8091 上只有一个 ComfyUI，但 D01/D02
 /// 都记着 8091 的端口覆盖。光凭覆盖记录去认领，会变成「点 D02、结果 D01 变绿」。
 /// 只有真正点过启动、并且那个 cmd 进程还活着，才算这个脚本认领了这个端口。
+///
+/// `start_ref` 是记录时的进程启动身份（创建时间类指纹）：杀进程前重新查一次，
+/// 两者不一致说明 PID 已被系统复用给了无关进程，必须拒绝误杀。
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct LaunchPidRec {
+    pid: u32,
+    #[serde(default)]
+    start_ref: String,
+}
+
 static LAUNCH_PIDS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, u32>>,
+    std::sync::Mutex<std::collections::HashMap<String, LaunchPidRec>>,
 > = std::sync::OnceLock::new();
 
 fn launch_pids_file() -> std::path::PathBuf {
@@ -121,26 +131,101 @@ fn launch_pids_file() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("launch_pids.json"))
 }
 
-fn load_launch_pids() -> std::collections::HashMap<String, u32> {
-    std::fs::read_to_string(launch_pids_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+fn load_launch_pids() -> std::collections::HashMap<String, LaunchPidRec> {
+    let Ok(t) = std::fs::read_to_string(launch_pids_file()) else {
+        return Default::default();
+    };
+    // 新格式：{key: {pid, start_ref}}
+    if let Ok(m) = serde_json::from_str::<std::collections::HashMap<String, LaunchPidRec>>(&t) {
+        return m;
+    }
+    // 旧格式（升级前）：{key: pid}，无身份指纹，杀前仅做存活校验
+    serde_json::from_str::<std::collections::HashMap<String, u32>>(&t)
         .unwrap_or_default()
+        .into_iter()
+        .map(|(k, pid)| {
+            (
+                k,
+                LaunchPidRec {
+                    pid,
+                    start_ref: String::new(),
+                },
+            )
+        })
+        .collect()
 }
 
-fn save_launch_pids(g: &std::collections::HashMap<String, u32>) {
+fn save_launch_pids(g: &std::collections::HashMap<String, LaunchPidRec>) {
     if let Ok(t) = serde_json::to_string_pretty(g) {
         let _ = crate::config::atomic_write(&launch_pids_file(), t.as_bytes());
     }
 }
 
-fn launch_pids() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+fn launch_pids() -> &'static std::sync::Mutex<std::collections::HashMap<String, LaunchPidRec>> {
     LAUNCH_PIDS.get_or_init(|| std::sync::Mutex::new(load_launch_pids()))
 }
 
+/// 查询某 PID 的进程启动身份指纹（记录与杀前比对，防 PID 复用误杀）：
+/// Windows=进程创建时间 FILETIME；macOS=`ps etimes` 秒数；Linux=/proc stat 的 starttime ticks。
+/// 查不到（进程已退出）返回 None。
+fn process_start_ref(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let (mut created, mut exited, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
+                std::mem::zeroed();
+            let ok = GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user);
+            CloseHandle(h);
+            if ok == 0 {
+                return None;
+            }
+            // 保留 FILETIME 原始 64 位值作指纹（仅用于前后比对，不换算成 epoch）
+            let ft: u64 =
+                ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+            Some(ft.to_string())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = crate::proc::hidden("ps");
+        cmd.args(["-o", "etimes=", "-p", &pid.to_string()]);
+        let (_, out) = crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(2), false);
+        out.trim().parse::<u64>().ok().map(|s| s.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // /proc/<pid>/stat 的第 22 字段 starttime；comm 可能含空格，取最后一个 ')' 之后，
+        // 该段从第 3 字段 state 开始，故 starttime 是其后第 19 个 token（下标 18）。
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+        let after = stat.rsplit_once(')')?.1;
+        after
+            .split_whitespace()
+            .nth(18)
+            .map(|s| s.to_string())
+    }
+}
+
 pub fn record_launch_pid(key: &str, pid: u32) {
+    let start_ref = process_start_ref(pid).unwrap_or_default();
     let snap = launch_pids().lock().ok().map(|mut g| {
-        g.insert(key.to_string(), pid);
+        g.insert(
+            key.to_string(),
+            LaunchPidRec {
+                pid,
+                start_ref,
+            },
+        );
         g.clone()
     });
     if let Some(s) = snap {
@@ -154,6 +239,21 @@ pub fn clear_launch_pid(key: &str) {
     });
     if let Some(s) = snap {
         save_launch_pids(&s);
+    }
+}
+
+/// 校验「记录的 PID 是否仍是当初启动的那个进程」：PID 复用（旧进程退出后系统把
+/// 同一 PID 发给了无关进程）时返回 false，调用方必须拒绝执行 kill。
+fn launch_pid_still_ours(rec: &LaunchPidRec) -> bool {
+    if !rec.start_ref.is_empty() {
+        // 有身份指纹：重新查当前身份，必须完全一致
+        match process_start_ref(rec.pid) {
+            Some(cur) => cur == rec.start_ref,
+            None => false, // 查不到 → 进程已退出
+        }
+    } else {
+        // 旧记录无指纹（升级前写入）：至少确认进程还活着，降低误杀概率
+        pid_alive(rec.pid)
     }
 }
 
@@ -253,8 +353,9 @@ pub fn kill_pid_tree(pid: u32) {
 }
 
 /// 停止由本启动器记录的某个条目（脚本或模型库直启）对应的进程树，并清理其 PID 记录。
+/// 返回是否真的执行了 kill（PID 复用 / 进程已退出时不杀，只清记录）。
 pub fn kill_launch_pid(key: &str) -> bool {
-    let (pid, snap) = match launch_pids().lock() {
+    let (rec, snap) = match launch_pids().lock() {
         Ok(mut g) => {
             let p = g.remove(key);
             let s = if p.is_some() { Some(g.clone()) } else { None };
@@ -265,24 +366,23 @@ pub fn kill_launch_pid(key: &str) -> bool {
     if let Some(s) = snap {
         save_launch_pids(&s);
     }
-    if let Some(p) = pid {
-        kill_pid_tree(p);
-        true
-    } else {
-        false
+    match rec {
+        Some(p) if launch_pid_still_ours(&p) => {
+            kill_pid_tree(p.pid);
+            true
+        }
+        _ => false,
     }
 }
 
 /// 若该条目记录了监听端口，顺带收掉仍占着该端口的子服务进程（解决 Strata cmd 退出后子服务残留）。
+/// 杀前校验进程指纹（引擎二进制名 / 命令行命中 AI 引擎特征），绝不误杀恰好占用该端口的外部服务。
 fn kill_recorded_port_owner(key: &str) {
     if let Some(port) = port_override_for(key) {
-        #[cfg(target_os = "windows")]
-        if let Some((pid, _)) = port_proc(&port) {
-            kill_pid_tree(pid);
-        }
-        #[cfg(not(target_os = "windows"))]
-        if let Some(pid_str) = port_pid(&port) {
-            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+        if let Some((pid, pname)) = port_proc(&port) {
+            let snap = crate::system::all_processes();
+            let cmdline = super::launch::find_cmdline_for_pid(&snap, pid);
+            if super::launch::is_killable_engine_proc(&pname, &cmdline, None) {
                 kill_pid_tree(pid);
             }
         }
@@ -324,9 +424,11 @@ pub fn kill_owned_model_pids_except(keep_names: &[String]) {
     if let Some(s) = snap {
         save_launch_pids(&s);
     }
-    for (k, p) in pids {
+    for (k, rec) in pids {
         let prev_port = port_override_for(&k);
-        kill_pid_tree(p);
+        if launch_pid_still_ours(&rec) {
+            kill_pid_tree(rec.pid);
+        }
         kill_recorded_port_owner(&k);
         clear_port_override(&k);
         clear_launch_mark(&k);
@@ -343,7 +445,7 @@ pub fn kill_all_owned_pids() {
         .lock()
         .ok()
         .map(|mut g| {
-            let out: Vec<(String, u32)> = g.drain().collect();
+            let out: Vec<(String, LaunchPidRec)> = g.drain().collect();
             let snap = if out.is_empty() { None } else { Some(g.clone()) };
             (out, snap)
         })
@@ -351,9 +453,11 @@ pub fn kill_all_owned_pids() {
     if let Some(s) = snap {
         save_launch_pids(&s);
     }
-    for (k, p) in pids {
+    for (k, rec) in pids {
         let prev_port = port_override_for(&k);
-        kill_pid_tree(p);
+        if launch_pid_still_ours(&rec) {
+            kill_pid_tree(rec.pid);
+        }
         if !k.starts_with("tune:") {
             kill_recorded_port_owner(&k);
         }
@@ -370,7 +474,7 @@ pub fn kill_all_owned_pids() {
 pub fn launch_pid_alive(key: &str) -> bool {
     let pid = match launch_pids().lock() {
         Ok(g) => match g.get(key) {
-            Some(p) => *p,
+            Some(rec) => rec.pid,
             None => return false,
         },
         Err(_) => return false,
@@ -506,8 +610,8 @@ pub fn transfer_script_key(old: &str, new: &str) {
         return;
     }
     let pid_snap = launch_pids().lock().ok().and_then(|mut g| {
-        let pid = g.remove(old)?;
-        g.insert(new.to_string(), pid);
+        let rec = g.remove(old)?;
+        g.insert(new.to_string(), rec.clone());
         Some(g.clone())
     });
     if let Some(s) = pid_snap {
@@ -1471,6 +1575,21 @@ pub fn model_loading(model: &crate::model_store::LlamaModel, procs: &str) -> boo
         return false;
     }
     let key = format!("m:{}", model.name);
+    // 自愈：有记录的启动 PID 但已死、且已过 4 秒「在途」窗口、端口也未监听（上面
+    // model_running==false 已保证）——说明引擎在 400ms 早退检测之后悄悄退出，mark 没有任何
+    // 路径清理。立即清掉 mark/override 并结束「加载中」，别让 UI 卡满 90 秒。
+    let has_dead_pid = launch_pids()
+        .lock()
+        .ok()
+        .map(|g| g.contains_key(&key))
+        .unwrap_or(false)
+        && !launch_pid_alive(&key)
+        && !launch_in_flight(&key);
+    if has_dead_pid {
+        clear_launch_mark(&key);
+        clear_port_override(&key);
+        return false;
+    }
     launch_pid_alive(&key) || launch_recent(&key)
 }
 
