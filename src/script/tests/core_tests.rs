@@ -1615,3 +1615,44 @@ fn test_parse_quick_chat_json_ok_and_error() {
     let err = parse_quick_chat_json(err_body, 50).unwrap_err();
     assert!(err.contains("model is still loading"));
 }
+
+#[test]
+fn test_read_meta_update_port_find_exec_dir_and_abs_paths_edge_cases() {
+    // 1. update_port 支持大小写不敏感的 SET "port=..."
+    let bat = "SET \"port=8080\"\r\nSet Port=8080\r\n";
+    let upd = update_port(bat, "8199");
+    assert_eq!(upd, "SET \"port=8199\"\r\nSet Port=8199\r\n");
+
+    // 2. abs_paths 拒绝非字母盘符（如 1:\foo）并保留合法盘符
+    let paths = abs_paths(r#"echo 1:\not_a_drive "D:\llama\bin" C:\models\a.gguf"#);
+    assert!(!paths.iter().any(|p| p.starts_with("1:")), "{:?}", paths);
+    assert!(paths.iter().any(|p| p == r"D:\llama\bin"), "{:?}", paths);
+    assert!(paths.iter().any(|p| p == r"C:\models\a.gguf"), "{:?}", paths);
+
+    // 3. read_meta 忽略非注释行并支持大小写混合的 rem + 制表符
+    let Some(tmp) = test_tmp_dir("round3_edges") else {
+        return;
+    };
+    let f = tmp.join("01-edge.bat");
+    std::fs::write(
+        &f,
+        "@echo off\r\necho @name 误匹配\r\nrEm\t@name 真实名称\r\n",
+    )
+    .unwrap();
+    assert_eq!(read_meta(&f, "@name").as_deref(), Some("真实名称"));
+
+    // 4. find_exec_dir 忽略与可执行文件同名的目录，只匹配真实文件
+    let exec_root = tmp.join("exec_root");
+    std::fs::create_dir_all(exec_root.join("llama-server")).unwrap();
+    std::fs::create_dir_all(exec_root.join("bin")).unwrap();
+    let real_bin = exec_root.join("bin").join("llama-server");
+    std::fs::write(&real_bin, b"x").unwrap();
+    let found = find_exec_dir(&exec_root.display().to_string(), "llama-server");
+    assert_eq!(
+        std::path::PathBuf::from(&found),
+        exec_root.join("bin"),
+        "应跳过同名目录并定位到真实文件所在目录"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

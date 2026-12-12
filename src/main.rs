@@ -1841,6 +1841,7 @@ impl App {
             self.bench_msg = i18n::t("基准测试已在运行中").to_string();
             return;
         }
+        self.router.clear_all();
         self.bench_running = true;
         self.bench_msg = i18n::t("正在跑基准测试（先停模型释放显存，约需 1~3 分钟）…").to_string();
         self.bench_results = None;
@@ -1967,6 +1968,7 @@ impl App {
                         if let Err(e) = save_res {
                             self.set_msg(crate::tf!("{} 调优完成，但保存失败：{}", name, e), true);
                         } else {
+                            self.sync_router();
                             self.set_msg(crate::tf!("{} 调优完成，参数已保存", name), false);
                         }
                     }
@@ -2059,6 +2061,8 @@ impl App {
             .any(|r| r.eq_ignore_ascii_case(&m.name));
         if !is_resident {
             self.router.clear_active();
+        } else {
+            self.router.clear_resident(&m.name);
         }
         if let Ok(mut g) = self.llama_stats_cache.lock() {
             *g = None;
@@ -2193,6 +2197,8 @@ impl App {
             .any(|r| r.eq_ignore_ascii_case(&m.name));
         if !is_resident {
             self.router.clear_active();
+        } else {
+            self.router.clear_resident(&m.name);
         }
         if let Ok(mut g) = self.llama_stats_cache.lock() {
             *g = None;

@@ -135,13 +135,28 @@ impl RouterHandle {
         }
     }
 
-    /// 主动清空活动模型与常驻档位记录（例如用户从 UI 点击停止时立即同步顶部栏状态）。
+    /// 主动清空活动模型记录（保留仍在运行的常驻小模型档位记录，避免启停普通模型误清常驻状态）。
     pub fn clear_active(&self) {
+        if let Ok(mut g) = self.inner.active.lock() {
+            *g = None;
+        }
+    }
+
+    /// 清空全部运行态追踪（含活动模型与常驻小模型档位记录，适用于一键停止或切脚本全停）。
+    pub fn clear_all(&self) {
         if let Ok(mut g) = self.inner.active.lock() {
             *g = None;
         }
         if let Ok(mut g) = self.inner.resident_presets.lock() {
             g.clear();
+        }
+    }
+
+    /// 清除指定常驻小模型的运行档位记录（从 UI 手动停止或重启该常驻模型时调用）。
+    pub fn clear_resident(&self, model_name: &str) {
+        let key = model_name.trim().to_ascii_lowercase();
+        if let Ok(mut g) = self.inner.resident_presets.lock() {
+            g.remove(&key);
         }
     }
 
@@ -288,15 +303,18 @@ fn prune_dead_active(inner: &RouterInner) {
     if inner.in_flight.load(Ordering::Relaxed) > 0 {
         return;
     }
-    let port_opt = inner
+    let active_opt = inner
         .active
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|a| a.port.clone()));
-    if let Some(port) = port_opt {
-        if !script::port_listening_fresh(&port) {
+        .and_then(|g| g.as_ref().map(|a| (a.model_name.clone(), a.port.clone())));
+    if let Some((model_name, port)) = active_opt {
+        let mkey = format!("m:{}", model_name);
+        if !script::port_listening_fresh(&port) || !script::launch_pid_alive(&mkey) {
             if let Ok(mut g) = inner.active.lock() {
-                if g.as_ref().is_some_and(|a| a.port == port) {
+                if g.as_ref()
+                    .is_some_and(|a| a.port == port && a.model_name == model_name)
+                {
                     *g = None;
                 }
             }
@@ -556,7 +574,7 @@ fn read_full_http_request(stream: &mut TcpStream) -> Option<(ParsedRequestHead, 
                 ChunkDecode::Invalid => return None,
                 ChunkDecode::NeedMore => {}
             }
-            if raw_body.len() > MAX_BODY_BYTES {
+            if raw_body.len() > MAX_BODY_BYTES + MAX_HEADER_BYTES {
                 return None;
             }
             let n = read_stream_retry(stream, &mut tmp)?;
@@ -749,8 +767,25 @@ impl<R: Read> Read for ChunkedReader<R> {
             }
             if self.remaining == 0 {
                 if self.need_crlf {
-                    let _ = self.read_line_crlf()?;
-                    self.need_crlf = false;
+                    match self.read_line_crlf()? {
+                        Some(crlf) if crlf == "\r\n" || crlf == "\n" => {
+                            self.need_crlf = false;
+                        }
+                        Some(_) => {
+                            self.eof = true;
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "missing CRLF after chunk data",
+                            ));
+                        }
+                        None => {
+                            self.eof = true;
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "truncated chunk terminator",
+                            ));
+                        }
+                    }
                 }
                 let Some(size_line) = self.read_line_crlf()? else {
                     self.eof = true;
@@ -993,13 +1028,14 @@ fn ensure_backend_ready(
             && a.port == port
             && a.preset_tag == preset_norm
     };
+    let mkey = format!("m:{}", target.name);
     let already_active = inner
         .active
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(matches_active))
         .unwrap_or(false);
-    if already_active && script::port_listening_fresh(&port) {
+    if already_active && script::launch_pid_alive(&mkey) && script::port_listening_fresh(&port) {
         if let Ok(mut g) = inner.active.lock() {
             if let Some(a) = g.as_mut() {
                 a.last_used = Instant::now();
@@ -1025,7 +1061,7 @@ fn ensure_backend_ready(
         .ok()
         .and_then(|g| g.as_ref().map(matches_active))
         .unwrap_or(false);
-    if still_active && script::port_listening_fresh(&port) {
+    if still_active && script::launch_pid_alive(&mkey) && script::port_listening_fresh(&port) {
         let b = resolve_bearer(&port);
         return Ok((port, b, false));
     }
@@ -1039,7 +1075,6 @@ fn ensure_backend_ready(
     }
 
     // 同模型换档位（如 @fast -> @longctx，或 UI 手动起的无档位模型切到 @longctx）需要先停掉旧进程，避免防重入直接跳过
-    let mkey = format!("m:{}", target.name);
     let resident_preset_changed = is_resident
         && !resident_preset_matches()
         && (script::launch_pid_alive(&mkey) || script::port_listening_fresh(&port));
@@ -1686,6 +1721,26 @@ mod tests {
     }
 
     #[test]
+    fn test_chunked_reader_rejects_bad_or_truncated_crlf() {
+        // 块数据后缺少 CRLF 应返回 InvalidData 而非静默吞掉
+        let bad_term = b"5\r\nhelloXX\r\n0\r\n\r\n";
+        let mut cr = ChunkedReader::new(&bad_term[..]);
+        let mut buf = [0u8; 16];
+        let n = cr.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        let err = cr.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // 块数据后直接截断（无 CRLF）应返回 UnexpectedEof
+        let trunc = b"5\r\nhello";
+        let mut cr2 = ChunkedReader::new(&trunc[..]);
+        let n2 = cr2.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"hello");
+        let err2 = cr2.read(&mut buf).unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
     fn test_parse_model_with_preset_and_apply() {
         assert_eq!(parse_model_with_preset("Qwen4-35B@longctx"), ("Qwen4-35B", Some("longctx")));
         assert_eq!(parse_model_with_preset("Qwen4-35B@fast"), ("Qwen4-35B", Some("fast")));
@@ -1804,5 +1859,49 @@ mod tests {
 
         proxy_t.join().unwrap();
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_router_clear_active_resident_and_all() {
+        let h = RouterHandle::new();
+        {
+            let mut act = h.inner.active.lock().unwrap();
+            *act = Some(ActiveBackend {
+                model_name: "MainModel".into(),
+                preset_tag: Some("fast".into()),
+                port: "8092".into(),
+                last_used: Instant::now(),
+            });
+            let mut res = h.inner.resident_presets.lock().unwrap();
+            res.insert("embed-small".into(), Some("fast".into()));
+            res.insert("rerank-mini".into(), None);
+        }
+
+        // clear_active 只清主模型，保留常驻小模型档位
+        h.clear_active();
+        assert!(h.inner.active.lock().unwrap().is_none());
+        assert_eq!(h.inner.resident_presets.lock().unwrap().len(), 2);
+
+        // clear_resident 按不区分大小写只清目标常驻模型
+        h.clear_resident("Embed-Small");
+        {
+            let res = h.inner.resident_presets.lock().unwrap();
+            assert!(!res.contains_key("embed-small"));
+            assert!(res.contains_key("rerank-mini"));
+        }
+
+        // clear_all 同时清空主模型与全部常驻模型
+        {
+            let mut act = h.inner.active.lock().unwrap();
+            *act = Some(ActiveBackend {
+                model_name: "MainModel".into(),
+                preset_tag: None,
+                port: "8092".into(),
+                last_used: Instant::now(),
+            });
+        }
+        h.clear_all();
+        assert!(h.inner.active.lock().unwrap().is_none());
+        assert!(h.inner.resident_presets.lock().unwrap().is_empty());
     }
 }

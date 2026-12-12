@@ -748,6 +748,9 @@ impl App {
                                 &mut entry.params,
                                 &mut entry.mmproj,
                             ) {
+                                if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                                    entry.sync_active_profile();
+                                }
                                 self.m_edit = entry.params.clone();
                                 self.edit_mmproj = entry.mmproj.clone();
                                 true
@@ -828,6 +831,9 @@ impl App {
                     self.model_store.models.iter_mut().find(|x| x.name == m.name)
                 {
                     entry.params = self.m_edit.clone();
+                    if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                        entry.sync_active_profile();
+                    }
                 }
                 if self.save_models() {
                     saved_in_frame = true;
@@ -946,6 +952,9 @@ impl App {
                         entry.note = nnote;
                         entry.tags = ntags;
                         entry.params = nparams;
+                        if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                            entry.sync_active_profile();
+                        }
                         if mmproj_edited {
                             invalidate_file_exists_cache(&old_mmproj);
                             invalidate_file_exists_cache(&nmmproj);

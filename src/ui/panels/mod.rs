@@ -38,7 +38,7 @@ impl eframe::App for App {
                             .switch_busy
                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                     {
-                        self.router.clear_active();
+                        self.router.clear_all();
                         if let Ok(mut g) = self.llama_stats_cache.lock() {
                             *g = None;
                         }
@@ -604,7 +604,7 @@ impl App {
                                             .switch_busy
                                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                                         {
-                                            self.router.clear_active();
+                                            self.router.clear_all();
                                             if let Ok(mut g) = self.llama_stats_cache.lock() {
                                                 *g = None;
                                             }
@@ -707,7 +707,7 @@ impl App {
                     {
                         self.set_msg(i18n::t("正在切换模型，请稍候…"), false);
                     } else {
-                        self.router.clear_active();
+                        self.router.clear_all();
                         if let Ok(mut g) = self.llama_stats_cache.lock() {
                             *g = None;
                         }

@@ -320,6 +320,7 @@ impl App {
                         if self.save_models() {
                             let old_key = format!("m:{}", old);
                             let new_key = format!("m:{}", new);
+                            self.router.clear_resident(old);
                             script::clear_launch_pid(&old_key);
                             script::clear_launch_mark(&old_key);
                             script::clear_port_override(&old_key);

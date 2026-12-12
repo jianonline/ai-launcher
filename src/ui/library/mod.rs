@@ -72,6 +72,14 @@ impl App {
         if eff_port.trim() != m.port.trim() {
             self.clear_port_api_key_if_unused(&eff_port);
         }
+        self.router.clear_resident(name);
+        let prev_res_len = self.config.router_resident_models.len();
+        self.config
+            .router_resident_models
+            .retain(|x| !x.eq_ignore_ascii_case(name));
+        if self.config.router_resident_models.len() != prev_res_len {
+            let _ = self.save_config();
+        }
         self.model_states.remove(name);
         if self.last_launch.as_ref().is_some_and(|(k, _)| k == &mkey) {
             self.last_launch = None;

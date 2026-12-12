@@ -1128,8 +1128,12 @@ impl App {
                             }
                         }
                     }
-                    if affects_dialog {
+                    if keys.is_empty() {
+                        self.router.clear_all();
+                    } else if affects_dialog {
                         self.router.clear_active();
+                    }
+                    if affects_dialog {
                         self.strata_probe_at = None;
                         self.strata_probe_fails
                             .store(0, std::sync::atomic::Ordering::Relaxed);

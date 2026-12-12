@@ -334,6 +334,8 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
             || line.contains("$STRATA")
             || line.contains("${STRATA}")
             || tl.contains("strata ")
+            || tl.contains("strata\"")
+            || tl.contains("strata'")
             || tl.contains("strata.exe")
             || tl.contains("strata.cmd"))
             && line.contains("launch");

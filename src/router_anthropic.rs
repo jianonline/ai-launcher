@@ -508,8 +508,9 @@ pub(crate) fn proxy_anthropic_stream(
         Box::new(reader)
     };
     if !(200..300).contains(&status_code) {
-        let mut err_body = String::new();
-        let _ = body_reader.read_to_string(&mut err_body);
+        let mut err_bytes = Vec::new();
+        let _ = body_reader.take(64 * 1024).read_to_end(&mut err_bytes);
+        let err_body = String::from_utf8_lossy(&err_bytes);
         let err_json = serde_json::json!({
             "type": "error",
             "error": {"type": "api_error", "message": err_body.trim()}

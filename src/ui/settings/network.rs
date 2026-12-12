@@ -228,6 +228,8 @@ impl App {
                             .retain(|x| !x.eq_ignore_ascii_case(&m.name));
                         if is_res {
                             self.config.router_resident_models.push(m.name.clone());
+                        } else {
+                            self.router.clear_resident(&m.name);
                         }
                         changed = true;
                     }

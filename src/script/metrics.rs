@@ -833,6 +833,7 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
                     break;
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -857,9 +858,12 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
     }
 }
 
-/// 判断 HTTP/1.1 chunked 响应体是否已收到结束块（`0\r\n\r\n`）。
+/// 判断 HTTP/1.1 chunked 响应体是否已完整收到（兼容 chunk 扩展与 HTTP Trailer）。
 pub(super) fn chunked_body_complete(body: &[u8]) -> bool {
-    body == b"0\r\n\r\n" || body.ends_with(b"\r\n0\r\n\r\n")
+    matches!(
+        crate::router::decode_chunked_bytes(body, 4 * 1024 * 1024),
+        crate::router::ChunkDecode::Complete(_)
+    )
 }
 
 /// 解析一行 Prometheus 指标，支持 `{label="带空格"}` 标签。
@@ -1142,6 +1146,7 @@ pub fn quick_chat_messages_test(
                     break;
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -2796,6 +2801,16 @@ mod sse_bench_tests {
         assert_eq!(snap.answer_tok_s, Some(62.5));
         assert_eq!(snap.active, Some(1));
         assert_eq!(snap.slots, Some(4));
+    }
+
+    #[test]
+    fn test_chunked_body_complete_variants() {
+        assert!(super::chunked_body_complete(b"0\r\n\r\n"));
+        assert!(super::chunked_body_complete(b"5\r\nhello\r\n0\r\n\r\n"));
+        assert!(super::chunked_body_complete(b"5\r\nhello\r\n0;ext=1\r\n\r\n"));
+        assert!(super::chunked_body_complete(b"5\r\nhello\r\n0\r\nX-Trail: ok\r\n\r\n"));
+        assert!(!super::chunked_body_complete(b"5\r\nhello\r\n0\r\nX-Trail: ok\r\n"));
+        assert!(!super::chunked_body_complete(b"5\r\nhel"));
     }
 }
 

@@ -994,7 +994,7 @@ fn abs_paths(text: &str) -> Vec<String> {
     let mut i = 0usize;
     while i + 2 < cs.len() {
         let c = cs[i];
-        let is_drive = (c.is_ascii_alphabetic() || c.is_ascii_digit())
+        let is_drive = c.is_ascii_alphabetic()
             && cs[i + 1] == ':'
             && (cs[i + 2] == '\\' || cs[i + 2] == '/');
         // 排除 `http://` 之类：前一个字符不能是字母（否则是协议名的一部分）
@@ -1187,20 +1187,7 @@ fn ensure_utf8_script(path: &Path) -> std::io::Result<()> {
 /// 读取脚本的元数据注释行值（`@name` / `@note` 等）。
 pub fn read_meta(path: &std::path::Path, key: &str) -> Option<String> {
     let content = read_script_text(path)?;
-    for line in content.lines() {
-        let mut rest = line.trim();
-        for pre in ["#", "rem ", "REM ", "Rem ", "::"] {
-            if let Some(r) = rest.strip_prefix(pre) {
-                rest = r.trim_start();
-            }
-        }
-        if let Some(v) = strip_meta_key(rest, key) {
-            if !v.is_empty() {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+    parse_meta(&content, key).filter(|v| !v.is_empty())
 }
 
 /// 写入或替换脚本的元数据注释行（`@name` / `@note` 等）。
@@ -1266,7 +1253,7 @@ pub fn update_port(content: &str, new_port: &str) -> String {
     });
     // .bat: `set "PORT=8292"` / `set PORT=8292`
     let re_bat = RE_BAT.get_or_init(|| {
-        Regex::new(r#"^(?P<pfx>\s*(?i:set)\s+"?PORT=)\d+(?P<sfx>"?\s*)$"#)
+        Regex::new(r#"^(?P<pfx>\s*(?i:set\s+"?PORT=))\d+(?P<sfx>"?\s*)$"#)
             .expect("valid bat port regex")
     });
     // .sh: `PORT=8092` / `export PORT=8092` / `PORT="8092"`
@@ -1363,7 +1350,7 @@ pub fn find_exec_dir(root: &str, exe: &str) -> String {
     }
 
     // 1. 根目录本身
-    if root_path.join(exe).exists() {
+    if root_path.join(exe).is_file() {
         return root.to_string();
     }
 
@@ -1384,7 +1371,7 @@ pub fn find_exec_dir(root: &str, exe: &str) -> String {
             if !p.is_dir() {
                 continue;
             }
-            if p.join(exe).exists() {
+            if p.join(exe).is_file() {
                 let is_bin = p.file_name().map(|n| n == "bin").unwrap_or(false);
                 if is_bin && found_bin.is_none() {
                     found_bin = Some(p.clone());

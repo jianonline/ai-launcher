@@ -250,6 +250,11 @@ pub fn clear_launch_pid(key: &str) {
 /// 校验「记录的 PID 是否仍是当初启动的那个进程」：PID 复用（旧进程退出后系统把
 /// 同一 PID 发给了无关进程）时返回 false，调用方必须拒绝执行 kill。
 fn launch_pid_still_ours(rec: &LaunchPidRec) -> bool {
+    // 先确认进程仍处于非僵尸存活状态：macOS ps lstart / Linux /proc stat / Windows 残留句柄
+    // 在进程已退出或僵尸态时仍可能返回旧创建时间，直接比对 start_ref 会误判存活。
+    if !pid_alive(rec.pid) {
+        return false;
+    }
     if !rec.start_ref.is_empty() {
         // 有身份指纹：重新查当前身份，必须完全一致
         match process_start_ref(rec.pid) {
@@ -257,8 +262,7 @@ fn launch_pid_still_ours(rec: &LaunchPidRec) -> bool {
             None => false, // 查不到 → 进程已退出
         }
     } else {
-        // 旧记录无指纹（升级前写入）：至少确认进程还活着，降低误杀概率
-        pid_alive(rec.pid)
+        true
     }
 }
 
@@ -355,6 +359,7 @@ pub fn kill_pid_tree(pid: u32) {
             run_quick("kill", &["-KILL", &s]);
         }
     }
+    invalidate_launch_pid_cache(pid);
     invalidate_port_cache();
 }
 
@@ -560,11 +565,21 @@ pub fn launch_pid_alive(key: &str) -> bool {
 type LaunchPidAliveCache =
     std::sync::Mutex<std::collections::HashMap<(u32, String), (std::time::Instant, bool)>>;
 
-fn launch_pid_still_ours_cached(rec: &LaunchPidRec) -> bool {
+fn launch_pid_alive_cache() -> &'static LaunchPidAliveCache {
     static CACHE: std::sync::OnceLock<LaunchPidAliveCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()))
+}
+
+fn invalidate_launch_pid_cache(pid: u32) {
+    if let Ok(mut g) = launch_pid_alive_cache().lock() {
+        g.retain(|(p, _), _| *p != pid);
+    }
+}
+
+fn launch_pid_still_ours_cached(rec: &LaunchPidRec) -> bool {
     let now = std::time::Instant::now();
     let cache_key = (rec.pid, rec.start_ref.clone());
-    let c = CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let c = launch_pid_alive_cache();
     if let Ok(g) = c.lock() {
         // 2 秒内同一个 (pid, start_ref) 只查一次
         if let Some((t, v)) = g.get(&cache_key) {

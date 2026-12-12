@@ -564,6 +564,7 @@ fn pump<R: std::io::Read>(mut reader: BufReader<R>, state: Arc<Mutex<State>>, po
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
         for &b in &buf[..n] {

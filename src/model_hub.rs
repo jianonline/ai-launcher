@@ -367,9 +367,10 @@ pub(crate) fn parse_hf_tree_json(
         if item.get("type").and_then(|t| t.as_str()) != Some("file") {
             continue;
         }
-        let Some(path) = item.get("path").and_then(|p| p.as_str()) else {
+        let Some(raw_path) = item.get("path").and_then(|p| p.as_str()) else {
             continue;
         };
+        let path = raw_path.trim_start_matches('/');
         if !is_model_ext(path) {
             continue;
         }
@@ -436,9 +437,10 @@ pub(crate) fn parse_ms_files_json(
         if typ == "tree" {
             continue;
         }
-        let Some(path) = item.get("Path").and_then(|p| p.as_str()) else {
+        let Some(raw_path) = item.get("Path").and_then(|p| p.as_str()) else {
             continue;
         };
+        let path = raw_path.trim_start_matches('/');
         if !is_model_ext(path) {
             continue;
         }
@@ -1174,14 +1176,23 @@ mod hub_tests {
         assert_eq!(q[2].name, "mmproj-F16.gguf");
 
         let ms_json = r#"{"Data":{"Files":[
-            {"Type":"blob","Path":"Inkling-2.strata","Size":4096},
+            {"Type":"blob","Path":"/Inkling-2.strata","Size":4096},
             {"Type":"blob","Path":"Inkling-2-vision.strata","Size":512}
         ]}}"#;
         let ms_files = parse_ms_files_json(ms_json, "org/inkling", "v1.2").unwrap();
         assert_eq!(ms_files.len(), 2);
-        assert!(ms_files[0].url.contains("/resolve/v1.2/"));
+        assert_eq!(ms_files[0].path, "Inkling-2-vision.strata");
+        assert_eq!(ms_files[1].path, "Inkling-2.strata");
+        assert!(ms_files[1].url.ends_with("/resolve/v1.2/Inkling-2.strata"));
+        assert!(!ms_files[1].url.contains("/resolve/v1.2//"));
         assert_eq!(visible_model_files(&ms_files).len(), 1);
         assert_eq!(visible_vision_files(&ms_files).len(), 1);
+
+        let hf_slash = r#"[{"type":"file","path":"/sub/model.gguf","lfs":{"size":100}}]"#;
+        let hf_slash_files = parse_hf_tree_json(hf_slash, "huggingface.co", "org/m", "main").unwrap();
+        assert_eq!(hf_slash_files.len(), 1);
+        assert_eq!(hf_slash_files[0].path, "sub/model.gguf");
+        assert!(hf_slash_files[0].url.ends_with("/resolve/main/sub/model.gguf"));
     }
 
     #[test]

@@ -5,6 +5,46 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.5] - 2026-12-12
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **统一模型路由代理与常驻模型状态一致性 (`src/router.rs`, `src/router_anthropic.rs`, `src/main.rs`, `src/ui/panels/*`, `src/ui/settings/network.rs`, `src/ui/library/mod.rs`)**：
+  - 拆分 `RouterHandle::clear_active()`（保留常驻模型预设映射）、`clear_resident(model_name)` 与 `clear_all()`（清空当前活动与全部常驻状态），修复普通对话模型切换或停止时误清空常驻模型 `@preset` 追踪、以及一键停止/托盘停止/脚本切换/双引擎对比（`start_bench`）/改名/取消勾选常驻/移除模型时残留过期路由映射的问题。
+  - 在 `prune_dead_active` 与 `ensure_backend_ready` 中补充 `script::launch_pid_alive` 探活校验，防止已退出后端被误判存活；限制 Chunked 请求体与 Anthropic 上游错误响应读取上限（64 KiB），并在 `ChunkedReader` 中严格校验 CRLF 边界。
+  - 在 `poll_tune_result` 自动调优落盘后主动调用 `sync_router()`，使统一路由立即同步最新调优参数。
+- **进程生命周期、`--wrap`、遥测解析与 ComfyUI 参数注入 (`src/script/process.rs`, `src/wrap.rs`, `src/script/metrics.rs`, `src/script/comfy.rs`)**：
+  - `launch_pid_still_ours` 补齐 `pid_alive` 校验；`kill_pid_tree` 内主动调用 `invalidate_launch_pid_cache` 避免僵尸/已回收 PID 缓存残留。
+  - 为 `wrap.rs` 的 `pump` 与 `metrics.rs` 补齐 `EINTR` 重试循环；`chunked_body_complete` 统一委托 `router::decode_chunked_bytes` 消除协议判定分叉。
+  - 修复 `comfy.rs` `inject_extra_args` 对带引号 `strata"` / `strata'` 命令行的识别遗漏。
+- **脚本解析、双引擎配置同步与模型中心路径归一化 (`src/script/mod.rs`, `src/model_hub.rs`, `src/ui/panels/model_form.rs`)**：
+  - `abs_paths` 收紧 Windows 盘符判定为 `is_ascii_alphabetic()`；`read_meta` 委托 `parse_meta`（跳过非注释行并兼容大小写 `rem\t`）；`update_port` 支持不区分大小写匹配 `set PORT=`；`find_exec_dir` 改为 `.is_file()` 避免将同名目录误当可执行文件。
+  - 归一化 HuggingFace / ModelScope 仓库文件树路径前导 `/`。
+  - 在 `model_form.rs` 全部参数保存路径（`sync_from_json`、自定义预设与手动/自动保存）同步调用 `entry.sync_active_profile()`，防止 `llama_profile` / `strata_profile` 与主参数漂移。
+- **回归测试 (`src/router.rs`, `src/script/metrics.rs`, `src/script/tests/core_tests.rs`)**：
+  - 新增 `test_chunked_reader_rejects_bad_or_truncated_crlf`、`test_router_clear_active_resident_and_all`、`test_chunked_body_complete_variants` 与 `test_read_meta_update_port_find_exec_dir_and_abs_paths_edge_cases`。
+
+### English
+
+#### Fixed & Improved
+- **Unified Router & resident-model state consistency (`src/router.rs`, `src/router_anthropic.rs`, `src/main.rs`, `src/ui/panels/*`, `src/ui/settings/network.rs`, `src/ui/library/mod.rs`)**:
+  - Separated `RouterHandle::clear_active()` (preserving resident `@preset` tracking), `clear_resident(model_name)`, and `clear_all()` (clearing both active and resident state), preventing stale router state across stop-all, tray stop, script switch, dual-engine bench (`start_bench`), model rename, resident uncheck, and model purge.
+  - Added `script::launch_pid_alive` checks to `prune_dead_active` and `ensure_backend_ready`, bounded chunked request buffers and Anthropic upstream error body reads (64 KiB), and enforced strict CRLF validation in `ChunkedReader`.
+  - Called `sync_router()` after `poll_tune_result` saves updated model parameters so the router reflects tuned settings immediately.
+- **Process lifecycle, `--wrap`, metrics & ComfyUI injection (`src/script/process.rs`, `src/wrap.rs`, `src/script/metrics.rs`, `src/script/comfy.rs`)**:
+  - Added `pid_alive` validation in `launch_pid_still_ours` and invalidated `launch_pid` cache inside `kill_pid_tree`.
+  - Added `EINTR` retry loops in `wrap.rs` `pump` and `metrics.rs`, and unified `chunked_body_complete` onto `router::decode_chunked_bytes`.
+  - Fixed quoted `strata"` / `strata'` detection in `comfy.rs` `inject_extra_args`.
+- **Script parsing, dual-engine profile sync & Model Hub paths (`src/script/mod.rs`, `src/model_hub.rs`, `src/ui/panels/model_form.rs`)**:
+  - Restricted Windows drive letters in `abs_paths` to `is_ascii_alphabetic()`, delegated `read_meta` to `parse_meta`, made `update_port` match `set PORT=` case-insensitively, and tightened `find_exec_dir` to `.is_file()`.
+  - Normalized leading `/` in HuggingFace and ModelScope repo file paths.
+  - Called `entry.sync_active_profile()` across all parameter-saving paths in `model_form.rs` to keep `llama_profile` / `strata_profile` in sync.
+- **Regression tests (`src/router.rs`, `src/script/metrics.rs`, `src/script/tests/core_tests.rs`)**:
+  - Added `test_chunked_reader_rejects_bad_or_truncated_crlf`, `test_router_clear_active_resident_and_all`, `test_chunked_body_complete_variants`, and `test_read_meta_update_port_find_exec_dir_and_abs_paths_edge_cases`.
+
+---
+
 ## [v1.4.4] - 2026-12-12
 
 ### 简体中文
