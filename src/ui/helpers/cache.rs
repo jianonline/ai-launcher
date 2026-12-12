@@ -37,6 +37,22 @@ pub(crate) fn file_exists_cached(path: &str) -> bool {
     exists
 }
 
+fn path_exists_cache_cell(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_size_cache_cell(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u64)>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, (std::time::Instant, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) fn invalidate_file_exists_cache(path: &str) {
     let key = path.trim();
     if key.is_empty() {
@@ -45,19 +61,22 @@ pub(crate) fn invalidate_file_exists_cache(path: &str) {
     if let Ok(mut g) = file_exists_cache_cell().lock() {
         g.remove(key);
     }
+    if let Ok(mut g) = path_exists_cache_cell().lock() {
+        g.remove(key);
+    }
+    if let Ok(mut g) = file_size_cache_cell().lock() {
+        g.remove(key);
+    }
 }
 
 /// 带 4 秒 TTL 的路径存在性检查缓存（同时兼容文件与目录，如 Strata 0.2.29 的 `mtp-rt-blk40/` 与 `tokenizer/` 目录）。
 pub(crate) fn path_exists_cached(path: &str) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = path.trim();
     if key.is_empty() {
         return false;
     }
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
-    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cell = path_exists_cache_cell();
     let now = Instant::now();
     if let Ok(g) = cell.lock() {
         if let Some((at, exists)) = g.get(key) {
@@ -171,15 +190,12 @@ pub(crate) fn invalidate_model_file_status_cache(path: &str) {
 
 /// 缓存单个文件的字节大小（10 秒 TTL），供显存估算计入 `--mmproj` / `--shard` / `--ple-gguf` / `--ngram` 体积。
 pub(crate) fn file_size_cached(path: &str) -> u64 {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = path.trim();
     if key.is_empty() {
         return 0;
     }
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, u64)>>> = OnceLock::new();
-    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cell = file_size_cache_cell();
     let now = Instant::now();
     if let Ok(g) = cell.lock() {
         if let Some(&(at, sz)) = g.get(key) {

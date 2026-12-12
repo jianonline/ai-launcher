@@ -335,10 +335,15 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), seq));
 
-    {
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
         let _ = f.sync_all();
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     #[cfg(unix)]
     if let Ok(meta) = std::fs::metadata(path) {
@@ -472,7 +477,7 @@ pub fn snapshot_before_import(
 
 /// 从备份 JSON 文件读取配置与模型库快照（兼容 UTF-8 BOM）。
 pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
-    let raw = std::fs::read_to_string(path)?;
+    let raw = read_to_string_retry(path)?;
     let clean = raw.trim_start_matches('\u{FEFF}');
     let v: serde_json::Value = serde_json::from_str(clean)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

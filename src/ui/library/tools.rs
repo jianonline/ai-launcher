@@ -772,12 +772,14 @@ impl App {
                             p += 1;
                         }
                         let ps = p.to_string();
-                        used_ports.insert(ps.clone());
-                        m.port = ps;
-                        if m.llama_profile.is_some() || m.strata_profile.is_some() {
-                            m.sync_active_profile();
+                        if !used_ports.contains(&ps) {
+                            used_ports.insert(ps.clone());
+                            m.port = ps;
+                            if m.llama_profile.is_some() || m.strata_profile.is_some() {
+                                m.sync_active_profile();
+                            }
+                            updated += 1;
                         }
-                        updated += 1;
                     }
                 }
                 if updated > 0 {

@@ -391,7 +391,7 @@ pub(crate) fn parse_hf_tree_json(
             .and_then(|n| n.to_str())
             .unwrap_or(path)
             .to_string();
-        if !safe_hub_file_name(&name) {
+        if !safe_hub_file_name(&name) || path.split('/').any(|s| s == ".." || s == ".") {
             continue;
         }
         let is_vision = crate::script::is_vision_projector_file(Path::new(&name));
@@ -450,7 +450,7 @@ pub(crate) fn parse_ms_files_json(
             .and_then(|n| n.to_str())
             .unwrap_or(path)
             .to_string();
-        if !safe_hub_file_name(&name) {
+        if !safe_hub_file_name(&name) || path.split('/').any(|s| s == ".." || s == ".") {
             continue;
         }
         let is_vision = crate::script::is_vision_projector_file(Path::new(&name));
@@ -698,8 +698,14 @@ pub(crate) fn scan_part_files(dirs: &[PathBuf]) -> Vec<(PathBuf, u64)> {
             return;
         };
         for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if ft.is_dir() {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if !name.starts_with('.')
                     && !name.eq_ignore_ascii_case("node_modules")
@@ -708,7 +714,7 @@ pub(crate) fn scan_part_files(dirs: &[PathBuf]) -> Vec<(PathBuf, u64)> {
                 {
                     walk(&p, depth + 1, seen, out);
                 }
-            } else if p.is_file() {
+            } else if ft.is_file() {
                 let low = p
                     .file_name()
                     .and_then(|n| n.to_str())

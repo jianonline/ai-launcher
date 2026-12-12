@@ -366,6 +366,8 @@ fn start_llama_direct_inner(
             Ok(f) => {
                 if let Ok(f2) = f.try_clone() {
                     cmd.stdout(std::process::Stdio::from(f2));
+                } else {
+                    cmd.stdout(std::process::Stdio::null());
                 }
                 cmd.stderr(std::process::Stdio::from(f));
             }
@@ -385,6 +387,8 @@ fn start_llama_direct_inner(
             Ok(f) => {
                 if let Ok(f2) = f.try_clone() {
                     cmd.stdout(std::process::Stdio::from(f2));
+                } else {
+                    cmd.stdout(std::process::Stdio::null());
                 }
                 cmd.stderr(std::process::Stdio::from(f));
             }

@@ -95,10 +95,19 @@ fn walk_model_dir(
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for child in entries {
-        if child.is_dir() {
+    let mut entries: Vec<(std::path::PathBuf, std::io::Result<std::fs::FileType>)> = rd
+        .flatten()
+        .map(|e| (e.path(), e.file_type()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (child, ft) in entries {
+        let Ok(ft) = ft else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             let name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with('.')
                 || name.eq_ignore_ascii_case("node_modules")
@@ -253,14 +262,23 @@ fn walk_ollama_manifests(
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for child in entries {
-        if child.is_dir() {
+    let mut entries: Vec<(std::path::PathBuf, std::io::Result<std::fs::FileType>)> = rd
+        .flatten()
+        .map(|e| (e.path(), e.file_type()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (child, ft) in entries {
+        let Ok(ft) = ft else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             walk_ollama_manifests(root, &child, depth + 1, blobs_dir, out, seen);
             continue;
         }
-        if !child.is_file() {
+        if !ft.is_file() {
             continue;
         }
         let Ok(raw) = std::fs::read_to_string(&child) else {
@@ -938,7 +956,8 @@ pub(super) fn rescan_model_companions(entry: &mut LlamaModel) -> (usize, usize, 
     let mut linked = 0usize;
     let mut cleared = 0usize;
     let mut comp_linked = 0usize;
-    let mm_missing = !entry.mmproj.trim().is_empty() && !file_exists_cached(&entry.mmproj);
+    let mm_missing = !entry.mmproj.trim().is_empty()
+        && !std::path::Path::new(entry.mmproj.trim()).is_file();
     if entry.mmproj.trim().is_empty() || mm_missing {
         if let Some(found) = script::find_mmproj(&entry.path) {
             invalidate_file_exists_cache(&entry.mmproj);
@@ -955,7 +974,7 @@ pub(super) fn rescan_model_companions(entry: &mut LlamaModel) -> (usize, usize, 
     let comps = script::find_model_companions(&entry.path);
     if is_strata {
         let ple_missing = !entry.params.ple_gguf.trim().is_empty()
-            && !file_exists_cached(&entry.params.ple_gguf);
+            && !std::path::Path::new(entry.params.ple_gguf.trim()).is_file();
         if entry.params.ple_gguf.trim().is_empty() || ple_missing {
             if let Some(v) = comps.ple_gguf {
                 invalidate_file_exists_cache(&entry.params.ple_gguf);
@@ -969,7 +988,7 @@ pub(super) fn rescan_model_companions(entry: &mut LlamaModel) -> (usize, usize, 
             }
         }
         let ng_missing = !entry.params.ngram.trim().is_empty()
-            && !file_exists_cached(&entry.params.ngram);
+            && !std::path::Path::new(entry.params.ngram.trim()).is_file();
         if entry.params.ngram.trim().is_empty() || ng_missing {
             if let Some(v) = comps.ngram {
                 invalidate_file_exists_cache(&entry.params.ngram);
@@ -984,7 +1003,7 @@ pub(super) fn rescan_model_companions(entry: &mut LlamaModel) -> (usize, usize, 
         }
     } else {
         let sh_missing = !entry.params.shard.trim().is_empty()
-            && !file_exists_cached(&entry.params.shard);
+            && !std::path::Path::new(entry.params.shard.trim()).is_file();
         if entry.params.shard.trim().is_empty() || sh_missing {
             if let Some(v) = comps.ngram {
                 invalidate_file_exists_cache(&entry.params.shard);

@@ -69,13 +69,19 @@ pub(crate) fn draw_client_connect_card(
                     "messages": [{"role": "user", "content": "Hello"}],
                 })
                 .to_string();
-                let url_ep = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+                let url_ep = format!("{}/chat/completions", base_url.trim_end_matches('/'))
+                    .replace(['\r', '\n'], "");
+                let key_clean = eff_key.replace(['\r', '\n'], "");
                 let cmd = if cfg!(target_os = "windows") {
-                    let esc_win_dq = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+                    let esc_win_dq = |s: &str| {
+                        s.replace('\\', "\\\\")
+                            .replace('"', "\\\"")
+                            .replace('%', "%%")
+                    };
                     format!(
                         "curl.exe \"{}\" -H \"Content-Type: application/json\" -H \"Authorization: Bearer {}\" -d \"{}\"",
                         esc_win_dq(&url_ep),
-                        esc_win_dq(eff_key),
+                        esc_win_dq(&key_clean),
                         esc_win_dq(&payload),
                     )
                 } else {
@@ -83,7 +89,7 @@ pub(crate) fn draw_client_connect_card(
                     format!(
                         "curl '{}' -H 'Content-Type: application/json' -H 'Authorization: Bearer {}' -d '{}'",
                         esc_sh_sq(&url_ep),
-                        esc_sh_sq(eff_key),
+                        esc_sh_sq(&key_clean),
                         esc_sh_sq(&payload),
                     )
                 };
@@ -229,12 +235,16 @@ pub(crate) fn comfy_url_with_workflow(s: &ModelScript) -> String {
 }
 
 pub fn open_in_browser(url: &str) {
+    let url = url.trim();
+    if url.is_empty() || url.chars().any(|c| c.is_control()) {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         // 避免 `cmd /c start` 把 URL 中的 `&` / `|` / `^` 当作命令分隔符截断
-        let _ = crate::proc::hidden(crate::proc::sys_tool("rundll32"))
-            .args(["url.dll,FileProtocolHandler", url])
-            .spawn();
+        let mut cmd = crate::proc::hidden(crate::proc::sys_tool("rundll32"));
+        cmd.args(["url.dll,FileProtocolHandler", url]);
+        let _ = crate::proc::spawn_and_reap(&mut cmd);
     }
     #[cfg(target_os = "macos")]
     {

@@ -34,7 +34,12 @@ try { \
   if ($env:AI_LAUNCHER_TEST_PROXY) { $ht['Proxy'] = $env:AI_LAUNCHER_TEST_PROXY }; \
   $r = Invoke-WebRequest @ht; \
   Write-Output ('OK:' + [int]$r.StatusCode) \
-} catch { Write-Output ('ERR:' + $_.Exception.Message) }";
+} catch { \
+  $code = 0; \
+  if ($_.Exception.Response) { try { $code = [int]$_.Exception.Response.StatusCode } catch {} }; \
+  if ($code -ge 100 -and $code -lt 500 -and $code -ne 407) { Write-Output ('OK:' + $code) } \
+  else { Write-Output ('ERR:' + $_.Exception.Message) } \
+}";
         let mut cmd = crate::proc::hidden(crate::proc::sys_tool("powershell"));
         cmd.args([
             "-NoProfile",
@@ -497,6 +502,14 @@ pub fn lan_ips() -> Vec<String> {
 pub fn open_firewall(port_range: &str) -> (bool, String) {
     #[cfg(target_os = "windows")]
     {
+        let port_range = port_range.trim();
+        if port_range.is_empty()
+            || !port_range
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c == ',')
+        {
+            return (false, crate::tf!("端口范围格式无效：{}", port_range));
+        }
         // 先尝试原地更新现有规则（不先删后加，避免非管理员失败时把旧规则白删掉）
         let netsh = crate::proc::sys_tool("netsh");
         let port = format!("localport={}", port_range);

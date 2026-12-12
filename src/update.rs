@@ -456,8 +456,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                newbin=\"$(find \"$stage\" -maxdepth 5 -not -path '*/__MACOSX/*' -path '*/Contents/MacOS/ai-launcher' -type f | head -n 1)\"; \
                if [ -n \"$newbin\" ] && cp -f \"$newbin\" '{exe}.new' && chmod +x '{exe}.new'; then \
                  xattr -d com.apple.quarantine '{exe}.new' 2>/dev/null || true; \
-                 cp -f '{exe}' \"$bak\" 2>/dev/null || true; \
-                 if mv -f '{exe}.new' '{exe}'; then \
+                 if cp -f '{exe}' \"$bak\" 2>/dev/null && mv -f '{exe}.new' '{exe}'; then \
                    rm -f '{tmp}'; rm -rf \"$stage\"; \
                    nohup '{exe}' >/dev/null 2>&1 & newpid=$!; \
                    sleep 0.5; \
@@ -490,8 +489,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
          bak='{exe}.old'; rm -f \"$bak\"; \
          if cp -f '{tmp}' '{exe}.new' && chmod +x '{exe}.new'; then \
            xattr -d com.apple.quarantine '{exe}.new' 2>/dev/null || true; \
-           cp -f '{exe}' \"$bak\" 2>/dev/null || true; \
-           if mv -f '{exe}.new' '{exe}'; then \
+           if cp -f '{exe}' \"$bak\" 2>/dev/null && mv -f '{exe}.new' '{exe}'; then \
              rm -f '{tmp}'; \
              nohup '{exe}' >/dev/null 2>&1 & newpid=$!; \
              sleep 0.5; \

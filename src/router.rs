@@ -1595,19 +1595,27 @@ pub(crate) fn proxy_to_backend(
     let mut chunk = [0u8; 4096];
     let mut status_code: u16 = 200;
     let mut first_chunk = true;
+    let mut status_buf: Vec<u8> = Vec::with_capacity(64);
+    let mut status_parsed = false;
     loop {
         match upstream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                if first_chunk {
-                    first_chunk = false;
-                    let head_preview = String::from_utf8_lossy(&chunk[..n.min(64)]);
-                    if let Some(code) = head_preview
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|s| s.parse::<u16>().ok())
-                    {
-                        status_code = code;
+                first_chunk = false;
+                if !status_parsed {
+                    let take = (64 - status_buf.len()).min(n);
+                    status_buf.extend_from_slice(&chunk[..take]);
+                    if status_buf.len() >= 64 || status_buf.contains(&b'\n') {
+                        let head_preview = String::from_utf8_lossy(&status_buf);
+                        if let Some(code) = head_preview
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .and_then(|s| s.parse::<u16>().ok())
+                        {
+                            status_code = code;
+                        }
+                        status_parsed = true;
                     }
                 }
                 if client.write_all(&chunk[..n]).is_err() || client.flush().is_err() {
@@ -1620,6 +1628,17 @@ pub(crate) fn proxy_to_backend(
     }
     if first_chunk {
         return Err("Upstream closed connection without sending HTTP response".into());
+    }
+    if !status_parsed && !status_buf.is_empty() {
+        let head_preview = String::from_utf8_lossy(&status_buf);
+        if let Some(code) = head_preview
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            status_code = code;
+        }
     }
     Ok(status_code)
 }

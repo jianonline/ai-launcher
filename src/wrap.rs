@@ -354,7 +354,9 @@ fn run_wrapped(cmd: &[String]) -> i32 {
         .unwrap_or("")
         .to_ascii_lowercase();
     let poly = joined.contains("server.py")
+        || joined.contains("serve.server")
         || joined.contains("--engine strata")
+        || joined.contains("--engine=strata")
         || cmd0_name.contains("strata");
 
     let title = if poly {

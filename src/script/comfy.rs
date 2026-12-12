@@ -244,8 +244,10 @@ impl ComfyParams {
                 "--cpu" => p.vram = "cpu".into(),
                 "--reserve-vram" => {
                     if let Some(v) = toks.get(i + 1) {
-                        p.reserve = v.clone();
-                        i += 1;
+                        if !is_flag(v) {
+                            p.reserve = v.clone();
+                            i += 1;
+                        }
                     }
                 }
                 "--cache-ram" => p.cache = "ram".into(),
@@ -258,8 +260,10 @@ impl ComfyParams {
                 "--cpu-vae" => p.vae = "cpu".into(),
                 "--preview-method" => {
                     if let Some(v) = toks.get(i + 1) {
-                        p.preview = v.clone();
-                        i += 1;
+                        if !is_flag(v) {
+                            p.preview = v.clone();
+                            i += 1;
+                        }
                     }
                 }
                 "--cuda-malloc" => p.cuda_malloc = "on".into(),
@@ -642,15 +646,21 @@ pub fn open_folder(path: &str) -> Result<String, String> {
     let t = target.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
     {
-        let _ = crate::proc::hidden("explorer").arg(&t).spawn();
+        let mut cmd = crate::proc::hidden("explorer");
+        cmd.arg(&t);
+        let _ = crate::proc::spawn_and_reap(&mut cmd);
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = crate::proc::hidden("open").arg(&t).spawn();
+        let mut cmd = crate::proc::hidden("open");
+        cmd.arg(&t);
+        let _ = crate::proc::spawn_and_reap(&mut cmd);
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let _ = crate::proc::hidden("xdg-open").arg(&t).spawn();
+        let mut cmd = crate::proc::hidden("xdg-open");
+        cmd.arg(&t);
+        let _ = crate::proc::spawn_and_reap(&mut cmd);
     }
     Ok(crate::tf!("已打开 {}", t))
 }
@@ -664,14 +674,16 @@ pub fn reveal_file(path: &std::path::Path) -> Result<String, String> {
         let p = path.to_string_lossy().to_string();
         #[cfg(target_os = "windows")]
         {
-            let _ = crate::proc::hidden("explorer")
-                .arg(format!("/select,{}", p))
-                .spawn();
+            let mut cmd = crate::proc::hidden("explorer");
+            cmd.arg(format!("/select,{}", p));
+            let _ = crate::proc::spawn_and_reap(&mut cmd);
             return Ok(crate::tf!("已打开 {}", p));
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = crate::proc::hidden("open").args(["-R", &p]).spawn();
+            let mut cmd = crate::proc::hidden("open");
+            cmd.args(["-R", &p]);
+            let _ = crate::proc::spawn_and_reap(&mut cmd);
             return Ok(crate::tf!("已打开 {}", p));
         }
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -693,23 +705,23 @@ pub fn open_with_default_app(path: &std::path::Path) -> Result<String, String> {
     let p = path.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
     {
-        crate::proc::hidden(crate::proc::sys_tool("notepad"))
-            .arg(&p)
-            .spawn()
+        let mut cmd = crate::proc::hidden(crate::proc::sys_tool("notepad"));
+        cmd.arg(&p);
+        crate::proc::spawn_and_reap(&mut cmd)
             .map_err(|e| crate::tf!("打开失败：{}", e))?;
     }
     #[cfg(target_os = "macos")]
     {
-        crate::proc::hidden("open")
-            .args(["-t", &p])
-            .spawn()
+        let mut cmd = crate::proc::hidden("open");
+        cmd.args(["-t", &p]);
+        crate::proc::spawn_and_reap(&mut cmd)
             .map_err(|e| crate::tf!("打开失败：{}", e))?;
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        crate::proc::hidden("xdg-open")
-            .arg(&p)
-            .spawn()
+        let mut cmd = crate::proc::hidden("xdg-open");
+        cmd.arg(&p);
+        crate::proc::spawn_and_reap(&mut cmd)
             .map_err(|e| crate::tf!("打开失败：{}", e))?;
     }
     Ok(crate::tf!("已打开 {}", p))

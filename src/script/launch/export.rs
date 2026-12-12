@@ -169,6 +169,11 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 model,
                 &global_key,
             );
+            for a in &mut args {
+                if a.contains(['\r', '\n']) {
+                    *a = a.replace(['\r', '\n'], "");
+                }
+            }
             // Windows batch 里字面 % 必须写成 %%（先转义用户数据，再替换 %PORT% 等占位符，互不影响）
             if is_win {
                 for a in &mut args {
@@ -211,6 +216,11 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             }
         } else {
             let mut args = build_strata_direct_args(model, "__AI_PORT__", false);
+            for a in &mut args {
+                if a.contains(['\r', '\n']) {
+                    *a = a.replace(['\r', '\n'], "");
+                }
+            }
             // Windows batch：字面 % 转义（占位符替换在后，不受影响）
             if is_win {
                 for a in &mut args {
@@ -269,6 +279,11 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         }
     } else {
         let mut args = build_llama_direct_args(model, "__AI_PORT__");
+        for a in &mut args {
+            if a.contains(['\r', '\n']) {
+                *a = a.replace(['\r', '\n'], "");
+            }
+        }
         // Windows batch：字面 % 转义（占位符替换在后，不受影响）
         if is_win {
             for a in &mut args {

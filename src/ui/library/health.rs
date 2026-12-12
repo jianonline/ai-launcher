@@ -170,7 +170,11 @@ fn file_size_on_disk(raw: &str) -> u64 {
     if t.is_empty() {
         return 0;
     }
-    std::fs::metadata(t).map(|m| m.len()).unwrap_or(0)
+    std::fs::metadata(t)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 /// 对比模型库参数与关联 `strata-*.json` 是否发生漂移（ctx / kv / kv-resident / drafting / parallel）。
@@ -450,10 +454,12 @@ pub fn auto_fix_model_issue(
                     p += 1;
                 }
                 let ps = p.to_string();
-                used_ports.insert(ps.clone());
-                if m.port != ps {
-                    m.port = ps;
-                    changed = true;
+                if !used_ports.contains(&ps) {
+                    used_ports.insert(ps.clone());
+                    if m.port != ps {
+                        m.port = ps;
+                        changed = true;
+                    }
                 }
             }
         }

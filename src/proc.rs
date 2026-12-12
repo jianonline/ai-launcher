@@ -94,7 +94,7 @@ pub fn sys_tool(name: &str) -> String {
     if cfg!(windows) {
         let root = std::env::var("SystemRoot")
             .ok()
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim().trim_end_matches(['\\', '/']).to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "C:\\Windows".to_string());
         if name.eq_ignore_ascii_case("powershell") || name.eq_ignore_ascii_case("powershell.exe") {

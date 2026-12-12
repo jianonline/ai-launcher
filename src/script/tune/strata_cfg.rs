@@ -2390,12 +2390,52 @@ pub fn import_strata_json_config(
         .collect();
     let next_num = (1u32..=99).find(|n| !used.contains(n)).unwrap_or(99);
     let num = format!("{:02}", next_num);
-    let safe_name: String = model_name
+    let safe_raw: String = model_name
         .chars()
-        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
-    let safe_name = safe_name.trim().to_string();
-    let safe_name = if safe_name.is_empty() { "strata".to_string() } else { safe_name };
+    let safe_trimmed = safe_raw.trim().trim_matches('.').trim();
+    let safe_name = if safe_trimmed.is_empty() {
+        "strata".to_string()
+    } else {
+        let up = safe_trimmed.to_ascii_uppercase();
+        let reserved = matches!(
+            up.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if reserved {
+            format!("strata_{}", safe_trimmed)
+        } else {
+            safe_trimmed.to_string()
+        }
+    };
 
     let dir = scripts_dir().join(kind_dir(ScriptKind::Strata));
     std::fs::create_dir_all(&dir).map_err(|e| crate::tf!("创建脚本目录失败：{}", e))?;

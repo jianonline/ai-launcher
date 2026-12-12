@@ -871,10 +871,10 @@ try {{
   if (-not $pick) {{ throw '上游没有找到 Windows 版 llama.cpp 二进制包' }}
   $zip = Join-Path $dlDir $pick.name
   $ok = $false
-  if ((Test-Path $zip) -and ((Get-Item $zip).Length -eq $pick.size)) {{
+  if ((Test-Path -LiteralPath $zip) -and ((Get-Item -LiteralPath $zip).Length -eq $pick.size)) {{
     if (Test-FileSha256 $zip $pick.digest '校验' $pick.tag) {{
       $ok = $true
-      (Get-Item $zip).LastWriteTimeUtc = [DateTime]::UtcNow
+      (Get-Item -LiteralPath $zip).LastWriteTimeUtc = [DateTime]::UtcNow
       SetProg '下载' 100 '压缩包已存在，跳过下载' $false $false $pick.tag ''
     }} else {{
       Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
@@ -903,14 +903,14 @@ try {{
       $cudartPick = [ordered]@{{ name = $ca.name; url = $ca.browser_download_url; size = [int64]$ca.size; digest = [string]$ca.digest }}
       $cudartZip = Join-Path $dlDir $cudartPick.name
       $legacyCudart = Join-Path $root $cudartPick.name
-      if ((-not (Test-Path $cudartZip)) -and (Test-Path $legacyCudart) -and ((Get-Item $legacyCudart).Length -eq $cudartPick.size)) {{
+      if ((-not (Test-Path -LiteralPath $cudartZip)) -and (Test-Path -LiteralPath $legacyCudart) -and ((Get-Item -LiteralPath $legacyCudart).Length -eq $cudartPick.size)) {{
         Move-Item -LiteralPath $legacyCudart -Destination $cudartZip -Force
       }}
       $rtOk = $false
-      if ((Test-Path $cudartZip) -and ((Get-Item $cudartZip).Length -eq $cudartPick.size)) {{
+      if ((Test-Path -LiteralPath $cudartZip) -and ((Get-Item -LiteralPath $cudartZip).Length -eq $cudartPick.size)) {{
         if (Test-FileSha256 $cudartZip $cudartPick.digest '校验 CUDA 运行库' $pick.tag) {{
           $rtOk = $true
-          (Get-Item $cudartZip).LastWriteTimeUtc = [DateTime]::UtcNow
+          (Get-Item -LiteralPath $cudartZip).LastWriteTimeUtc = [DateTime]::UtcNow
           SetProg '下载 CUDA 运行库' 100 'CUDA 运行库压缩包已存在，跳过下载' $false $false $pick.tag ''
         }} else {{
           Remove-Item -LiteralPath $cudartZip -Force -ErrorAction SilentlyContinue
@@ -959,54 +959,54 @@ try {{
   $prev2 = Join-Path $root 'prev-2'
   $verFile = Join-Path $dst 'version.txt'
   $oldTag = ''
-  if (Test-Path $verFile) {{
+  if (Test-Path -LiteralPath $verFile) {{
     $oldTag = ([IO.File]::ReadAllText($verFile).Trim())
   }}
   $sameTag = (-not [string]::IsNullOrEmpty($oldTag)) -and ($oldTag -eq $pick.tag)
   $bak = Join-Path $root 'latest.old'
   $rotTmp = Join-Path $root '_rot_latest'
-  if (Test-Path $bak) {{ Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }}
-  if (Test-Path $rotTmp) {{ Remove-Item $rotTmp -Recurse -Force -ErrorAction SilentlyContinue }}
-  if ($sameTag -and (Test-Path $dst)) {{
+  if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }}
+  if (Test-Path -LiteralPath $rotTmp) {{ Remove-Item -LiteralPath $rotTmp -Recurse -Force -ErrorAction SilentlyContinue }}
+  if ($sameTag -and (Test-Path -LiteralPath $dst)) {{
     Move-Item -LiteralPath $dst -Destination $bak -Force
     try {{
       New-Item -ItemType Directory -Force -Path $dst | Out-Null
-      Get-ChildItem -Path $srcDir -Force | Move-Item -Destination $dst -Force
+      Get-ChildItem -LiteralPath $srcDir -Force | Move-Item -Destination $dst -Force
       [IO.File]::WriteAllText((Join-Path $dst 'version.txt'), $pick.tag, (New-Object System.Text.UTF8Encoding($false)))
-      if (Test-Path $bak) {{ Remove-Item $bak -Recurse -Force -ErrorAction SilentlyContinue }}
+      if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }}
     }} catch {{
-      Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
-      if (Test-Path $bak) {{ Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue }}
+      Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $bak) {{ Move-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue }}
       throw
     }}
   }} else {{
-    $hadLatest = Test-Path $dst
+    $hadLatest = Test-Path -LiteralPath $dst
     if ($hadLatest) {{ Move-Item -LiteralPath $dst -Destination $rotTmp -Force }}
     try {{
       New-Item -ItemType Directory -Force -Path $dst | Out-Null
-      Get-ChildItem -Path $srcDir -Force | Move-Item -Destination $dst -Force
+      Get-ChildItem -LiteralPath $srcDir -Force | Move-Item -Destination $dst -Force
       [IO.File]::WriteAllText((Join-Path $dst 'version.txt'), $pick.tag, (New-Object System.Text.UTF8Encoding($false)))
-      if ($hadLatest -and (Test-Path $rotTmp)) {{
-        if (Test-Path $prev1) {{
-          if (Test-Path $prev2) {{ Remove-Item $prev2 -Recurse -Force -ErrorAction SilentlyContinue }}
+      if ($hadLatest -and (Test-Path -LiteralPath $rotTmp)) {{
+        if (Test-Path -LiteralPath $prev1) {{
+          if (Test-Path -LiteralPath $prev2) {{ Remove-Item -LiteralPath $prev2 -Recurse -Force -ErrorAction SilentlyContinue }}
           Move-Item -LiteralPath $prev1 -Destination $prev2 -Force
         }}
         Move-Item -LiteralPath $rotTmp -Destination $prev1 -Force
       }}
     }} catch {{
-      Remove-Item $dst -Recurse -Force -ErrorAction SilentlyContinue
-      if ($hadLatest -and (Test-Path $rotTmp)) {{ Move-Item -LiteralPath $rotTmp -Destination $dst -Force -ErrorAction SilentlyContinue }}
+      Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue
+      if ($hadLatest -and (Test-Path -LiteralPath $rotTmp)) {{ Move-Item -LiteralPath $rotTmp -Destination $dst -Force -ErrorAction SilentlyContinue }}
       throw
     }}
   }}
-  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-  if (Test-Path $dlDir) {{
-    Get-ChildItem -Path $dlDir -File -ErrorAction SilentlyContinue |
+  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $dlDir) {{
+    Get-ChildItem -LiteralPath $dlDir -File -ErrorAction SilentlyContinue |
       Where-Object {{ ($_.Name -like 'llama-*') -and ($_.Name -like '*.zip' -or $_.Name -like '*.tar.gz' -or $_.Name -like '*.tgz') }} |
       Sort-Object LastWriteTimeUtc -Descending |
       Select-Object -Skip 3 |
       Remove-Item -Force -ErrorAction SilentlyContinue
-    Get-ChildItem -Path $dlDir -File -ErrorAction SilentlyContinue |
+    Get-ChildItem -LiteralPath $dlDir -File -ErrorAction SilentlyContinue |
       Where-Object {{ ($_.Name -like 'cudart-*') -and ($_.Name -like '*.zip') }} |
       Sort-Object LastWriteTimeUtc -Descending |
       Select-Object -Skip 2 |
@@ -1259,6 +1259,7 @@ if [ "$need_dl" = "1" ]; then
       sleep 2
       if [ -f "$archive" ]; then
         got="$(wc -c < "$archive" 2>/dev/null | tr -d ' ')"
+        case "$got" in ''|*[!0-9]*) got=0 ;; esac
         if [ "$size" -gt 0 ] 2>/dev/null; then
           pct=$((got * 100 / size))
           [ "$pct" -le 99 ] || pct=99
@@ -1656,9 +1657,9 @@ try {{
   $wantHash = if ($p.sha256) {{ ([string]$p.sha256).ToLower() }} else {{ '' }}
   if ([string]::IsNullOrEmpty($wantHash)) {{ throw 'Strata 发布清单缺少 sha256 校验值' }}
   $ok = $false
-  if ((Test-Path $exe) -and ((Get-Item $exe).Length -eq $size)) {{
+  if ((Test-Path -LiteralPath $exe) -and ((Get-Item -LiteralPath $exe).Length -eq $size)) {{
     SetProg '校验' 100 '正在校验缓存安装包 sha256' $false $false $ver ''
-    $cachedHash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+    $cachedHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
     if ($cachedHash -eq $wantHash) {{
       $ok = $true
       SetProg '下载' 100 '安装包已存在，跳过下载' $false $false $ver ''
@@ -1670,7 +1671,7 @@ try {{
     SetProg '下载' 0 ('Strata ' + $ver) $false $false $ver ''
     Get-File $p.url $exe $size '下载' $ver
     SetProg '校验' 100 '正在校验 sha256' $false $false $ver ''
-    $h = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+    $h = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
     if ($h -ne $wantHash) {{
       Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
       throw ('sha256 不匹配：' + $h)
@@ -1681,7 +1682,7 @@ try {{
   $proc = Start-Process -FilePath $exe -ArgumentList ('/S /D=' + $root) -Wait -PassThru
   if ($proc.ExitCode -ne 0) {{ throw ('安装器返回 ' + $proc.ExitCode) }}
   $cmd = Join-Path $root 'control\bin\strata.cmd'
-  if (-not (Test-Path $cmd)) {{ throw '安装完成但没找到 control\bin\strata.cmd' }}
+  if (-not (Test-Path -LiteralPath $cmd)) {{ throw '安装完成但没找到 control\bin\strata.cmd' }}
   Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
   SetProg '完成' 100 ('已安装 Strata ' + $ver) $true $true $ver $root
 }} catch {{

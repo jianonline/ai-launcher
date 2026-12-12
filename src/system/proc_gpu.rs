@@ -39,7 +39,10 @@ pub(super) fn parse_macos_vm_stat(vm_stat: &str, total_bytes: u64) -> Option<(u6
             _ => {}
         }
     }
-    let used_bytes = (active + wired + compressed).saturating_mul(page_size);
+    let used_bytes = active
+        .saturating_add(wired)
+        .saturating_add(compressed)
+        .saturating_mul(page_size);
     let total_mb = total_bytes / (1024 * 1024);
     let used_mb = (used_bytes / (1024 * 1024)).min(total_mb);
     Some((used_mb, total_mb))

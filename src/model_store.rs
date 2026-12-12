@@ -51,17 +51,40 @@ fn params_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ModelPara
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
+/// f64 字段：兼容浮点数、整数与数字字符串，非有限值或其它类型回落 0.0。
+fn f64_or_zero<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let v = match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    Ok(if v.is_finite() { v } else { 0.0 })
+}
+
+/// bench：对象则逐字段宽松解析，null 或非对象回落 None（防单个字段异常导致整份 models.json 被判损坏）。
+fn bench_or_none<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<EngineBench>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(v).ok())
+}
+
 /// 单引擎最近一次测速记录（用于模型详情页对比 llama.cpp 与 Strata 的实际吞吐）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EngineBench {
+    #[serde(deserialize_with = "f64_or_zero")]
     pub pp_tps: f64,
+    #[serde(deserialize_with = "f64_or_zero")]
     pub tg_tps: f64,
     /// 首字延迟（毫秒），0 表示未记录
     #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "u64_or_zero")]
     pub ttft_ms: u64,
     /// 测速期间记录的峰值显存（GB），0.0 表示未记录
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "f64_or_zero")]
     pub peak_vram_gb: f64,
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "string_or_number")]
     pub ctx: String,
@@ -85,7 +108,7 @@ pub struct EngineProfile {
     pub port: String,
     #[serde(default, deserialize_with = "params_or_default")]
     pub params: ModelParams,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "bench_or_none")]
     pub bench: Option<EngineBench>,
 }
 

@@ -254,6 +254,10 @@ impl StrataStreamHandle {
                 if let Some(reason) = g.take() {
                     match reason {
                         script::StrataStreamStop::Unsupported => {
+                            if self.unsupported_keys.len() > 64 {
+                                self.unsupported_keys
+                                    .retain(|_, t| t.elapsed() < SSE_UNSUPPORTED_COOLDOWN);
+                            }
                             self.unsupported_keys.insert(old_key, Instant::now());
                         }
                         script::StrataStreamStop::AuthRequired => {

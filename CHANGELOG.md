@@ -5,6 +5,58 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.7] - 2026-12-12
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **配置持久化、自更新回滚、模型库容错与系统工具路径 (`src/config.rs`, `src/update.rs`, `src/wrap.rs`, `src/model_store.rs`, `src/proc.rs`)**：
+  - `atomic_write` 在创建、写入或刷盘失败时自动清理残留 `.tmp` 临时文件；`import_backup` 改用 `read_to_string_retry` 提升 Windows 文件占用重试韧性。
+  - `build_unix_update_script` 裸二进制分支改用 `if cp ... && mv ...` 保证 `.old` 备份成功后才覆写主程序；`wrap::run_wrapped` 扩展 PolyStrata 判定覆盖 `serve.server` 与 `--engine=strata`。
+  - `EngineBench` / `EngineProfile` 新增 `f64_or_zero` 与 `bench_or_none` 容错反序列化，防止异常/空基准字段导致整个 `models.json` 解析失败；`proc::sys_tool` 裁剪 `SystemRoot` 末尾斜杠。
+- **路由状态码跨包读取、模型中心路径防护与引擎安装脚本加固 (`src/router.rs`, `src/model_hub.rs`, `src/engine.rs`)**：
+  - `router::proxy_to_backend` 在首个 TCP 读包较短时跨多次读取累计至多 64 字节（或直至换行）再解析上游 HTTP 状态码。
+  - `model_hub` 的 HF/ModelScope 文件树解析拒绝含 `..` / `.` 路径段；`scan_part_files` 改用 `entry.file_type()` 跳过符号链接。
+  - `engine.rs` 的 Windows PowerShell 脚本路径操作切换为 `-LiteralPath`（避免安装目录含 `[`/`]` 通配符失效）；Unix 心跳子进程在算术展开前校验 `$got` 为纯数字。
+- **启动/导出脚本安全、ComfyUI 解析与防僵尸进程 (`src/script/launch/direct.rs`, `src/script/launch/export.rs`, `src/script/comfy.rs`, `src/script/tune/strata_cfg.rs`)**：
+  - `start_llama_direct_inner` 在日志文件句柄克隆失败时显式将 `stdout` 重定向至 `Stdio::null()`；`export_model_to_script_with_strata_entry` 导出前剔除参数中的 `\r`/`\n`。
+  - `ComfyParams::from_args` 解析 `--reserve-vram` / `--preview-method` 前校验下一个 token 非开关；`open_folder` / `reveal_file` / `open_with_default_app` 统一经由 `proc::spawn_and_reap` 消除僵尸进程。
+  - `import_strata_json_config` 加固生成脚本文件名清洗（剔除控制字符、首尾点及 Windows 保留设备名 `CON`/`NUL`/`COM1-9`/`LPT1-9`）。
+- **网络/代理诊断、内存计算与界面缓存一致性 (`src/system/update_net.rs`, `src/system/proc_gpu.rs`, `src/ui/helpers/mod.rs`, `src/ui/helpers/cache.rs`)**：
+  - Windows `test_proxy` 捕获 PowerShell 异常中的 HTTP 状态码（`100..500 && != 407` 均视为代理可达，对齐 Unix `curl`）；`open_firewall` 校验端口范围仅含数字、`-` 与 `,`。
+  - `parse_macos_vm_stat` 全程改用饱和运算防止大内存加法溢出；Windows 接入卡片 `curl.exe` 命令剔除换行并转义 `%` → `%%`；`open_in_browser` 校验 URL 不含控制字符并在 Windows 侧改用 `spawn_and_reap`。
+  - `invalidate_file_exists_cache` 同步清理 `path_exists_cache` 与 `file_size_cache`，刷新或删除文件后立即生效。
+- **模型库扫描、体检、批量重排端口与 Strata 监控内存治理 (`src/ui/library/scanner.rs`, `src/ui/library/health.rs`, `src/ui/library/tools.rs`, `src/ui/panels/strata_monitor.rs`)**：
+  - `walk_model_dir` 与 `walk_ollama_manifests` 改用 `entry.file_type()` 跳过符号链接，防止目录循环或越界遍历；`rescan_model_companions` 直接以 `Path::is_file()` 校验伴随文件，避免命中 4 秒 TTL 过期缓存。
+  - `health::file_size_on_disk` 仅统计常规文件大小（排除目录 inode 大小）；`auto_fix_model_issue` 与 `do_batch_repack_ports` 在端口探寻达 `65535` 时额外校验未被占用，防止端口耗尽误覆写冲突端口。
+  - `StrataStreamHandle::ensure_running` 在 `unsupported_keys` 超过 64 条时自动回收已过期的冷却记录。
+
+### English
+
+#### Fixed & Improved
+- **Config persistence, self-update rollback, Model Store resilience & system tool paths (`src/config.rs`, `src/update.rs`, `src/wrap.rs`, `src/model_store.rs`, `src/proc.rs`)**:
+  - Cleaned up orphaned `.tmp` files on `atomic_write` errors and switched `import_backup` to `read_to_string_retry` for Windows sharing-violation resilience.
+  - Changed Unix bare-binary self-update to `if cp ... && mv ...` so the binary is never overwritten without a verified `.old` backup; extended PolyStrata detection in `wrap::run_wrapped` to match `serve.server` and `--engine=strata`.
+  - Added tolerant `f64_or_zero` and `bench_or_none` deserializers on `EngineBench` / `EngineProfile` so malformed bench fields never break `models.json`; trimmed trailing slashes from `SystemRoot` in `proc::sys_tool`.
+- **Router status-line buffering, Model Hub path guards & engine updater hardening (`src/router.rs`, `src/model_hub.rs`, `src/engine.rs`)**:
+  - Accumulated up to 64 bytes (or until `\n`) across initial TCP reads in `proxy_to_backend` before parsing upstream HTTP status codes.
+  - Rejected `..`/`.` path segments in HF/ModelScope repo trees and skipped symlinks via `entry.file_type()` in `scan_part_files`.
+  - Switched Windows PowerShell updater path cmdlets to `-LiteralPath` and validated numeric `$got` before arithmetic expansion in Unix heartbeat subshells.
+- **Launch/export script safety, ComfyUI arg parsing & zombie-process prevention (`src/script/launch/direct.rs`, `src/script/launch/export.rs`, `src/script/comfy.rs`, `src/script/tune/strata_cfg.rs`)**:
+  - Redirected `stdout` to `Stdio::null()` if log handle cloning fails in `start_llama_direct_inner`; stripped `\r`/`\n` from exported script arguments.
+  - Guarded `--reserve-vram` and `--preview-method` value consumption with `!is_flag(v)` in `ComfyParams::from_args`; routed `open_folder` / `reveal_file` / `open_with_default_app` through `proc::spawn_and_reap`.
+  - Hardened filename sanitization in `import_strata_json_config` against control chars, leading/trailing dots, and Windows reserved device names.
+- **Proxy/firewall checks, macOS memory arithmetic & UI cache invalidation (`src/system/update_net.rs`, `src/system/proc_gpu.rs`, `src/ui/helpers/mod.rs`, `src/ui/helpers/cache.rs`)**:
+  - Inspected HTTP response status codes inside PowerShell `catch` in Windows `test_proxy` (treating `100..500 && != 407` as reachable, matching Unix `curl`); validated `port_range` before passing to `netsh`.
+  - Used saturating arithmetic in `parse_macos_vm_stat`; sanitized newlines and escaped `%` -> `%%` in Windows `curl.exe` client snippets; validated URLs and used `spawn_and_reap` in `open_in_browser`.
+  - Extended `invalidate_file_exists_cache` to also clear `path_exists_cache` and `file_size_cache`.
+- **Library scanning, health checks, batch port repacking & Strata monitor cleanup (`src/ui/library/scanner.rs`, `src/ui/library/health.rs`, `src/ui/library/tools.rs`, `src/ui/panels/strata_monitor.rs`)**:
+  - Skipped symlinks via `entry.file_type()` in `walk_model_dir` and `walk_ollama_manifests`; checked `Path::is_file()` directly in `rescan_model_companions` to avoid stale 4s TTL hits.
+  - Filtered `file_size_on_disk` to regular files only; guarded `u16::MAX` port exhaustion in both `auto_fix_model_issue` and `do_batch_repack_ports`.
+  - Pruned expired cooldown entries from `StrataStreamHandle::unsupported_keys` when size exceeds 64.
+
+---
+
 ## [v1.4.6] - 2026-12-12
 
 ### 简体中文
