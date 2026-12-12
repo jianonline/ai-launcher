@@ -106,9 +106,10 @@ impl App {
                 })
                 .clicked()
             {
-                if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
-                    entry.pinned = !entry.pinned;
-                    let now_pinned = entry.pinned;
+                if let Some(idx) = self.model_store.models.iter().position(|x| x.name == m.name) {
+                    let prev_pinned = self.model_store.models[idx].pinned;
+                    let now_pinned = !prev_pinned;
+                    self.model_store.models[idx].pinned = now_pinned;
                     if self.save_models() {
                         m.pinned = now_pinned;
                         let msg = if now_pinned {
@@ -117,6 +118,8 @@ impl App {
                             crate::tf!("已取消收藏 {}", m.name)
                         };
                         self.set_msg(msg, false);
+                    } else {
+                        self.model_store.models[idx].pinned = prev_pinned;
                     }
                 }
             }
@@ -754,9 +757,14 @@ impl App {
                         }
                     });
                 if set_ngl_99 || enable_fit || set_vis_cpu || set_kv_q4 || set_ctx_64k {
-                    if let Some(entry) =
-                        self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                    if let Some(idx) = self
+                        .model_store
+                        .models
+                        .iter()
+                        .position(|x| x.name == m.name)
                     {
+                        let prev = self.model_store.models[idx].clone();
+                        let entry = &mut self.model_store.models[idx];
                         if set_ngl_99 {
                             entry.params.ngl = "99".to_string();
                         }
@@ -790,20 +798,14 @@ impl App {
                         if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
                             entry.sync_active_profile();
                         }
-                    }
-                    if self.save_models() {
-                        if let Some(fresh) = self
-                            .model_store
-                            .models
-                            .iter()
-                            .find(|x| x.name == m.name)
-                            .cloned()
-                        {
-                            m = fresh;
+                        if self.save_models() {
+                            m = self.model_store.models[idx].clone();
+                            self.m_edit = m.params.clone();
+                            self.edit_key = None;
+                            self.set_msg(crate::tf!("已优化 {} 的显存配置", m.name), false);
+                        } else {
+                            self.model_store.models[idx] = prev;
                         }
-                        self.m_edit = m.params.clone();
-                        self.edit_key = None;
-                        self.set_msg(crate::tf!("已优化 {} 的显存配置", m.name), false);
                     }
                 }
             }
@@ -1037,9 +1039,17 @@ impl App {
                                     let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(600)));
                                     let _ = s.write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
                                     let mut buf = [0u8; 128];
-                                    if let Ok(n) = s.read(&mut buf) {
+                                    let read_res = loop {
+                                        match s.read(&mut buf) {
+                                            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                            other => break other,
+                                        }
+                                    };
+                                    if let Ok(n) = read_res {
                                         let h = String::from_utf8_lossy(&buf[..n]);
-                                        if h.contains(" 200 ") || h.contains(" 401 ") || h.contains(" 403 ") {
+                                        let first_line = h.lines().next().unwrap_or("");
+                                        let code = first_line.split_whitespace().nth(1);
+                                        if matches!(code, Some("200" | "401" | "403")) {
                                             ready = true;
                                             break;
                                         }

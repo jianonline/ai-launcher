@@ -77,37 +77,48 @@ impl App {
             ui.label(egui::RichText::new(format!("（{}）", cur_theme)).weak().size(11.0));
         });
         if let Some(code) = lang_change {
+            let prev_lang = self.config.lang.clone();
             i18n::set_by_code(&code);
             self.config.lang = i18n::current_code();
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
-                i18n::t("模型启动器").to_string(),
-            ));
             let switched_msg = i18n::switched_msg_for(&self.config.lang);
             if self.save_config() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
+                    i18n::t("模型启动器").to_string(),
+                ));
                 self.set_msg(switched_msg, false);
+            } else {
+                let _ = i18n::set_by_code(&prev_lang);
+                self.config.lang = prev_lang;
             }
         }
         if let Some(key) = theme_change {
+            let prev_theme = self.config.theme.clone();
             self.config.theme = key.clone();
-            match key.as_str() {
-                "light" => ui.ctx().set_theme(egui::ThemePreference::Light),
-                "dark" => ui.ctx().set_theme(egui::ThemePreference::Dark),
-                _ => {
-                    if system::system_dark() {
-                        ui.ctx().set_theme(egui::ThemePreference::Dark);
-                    } else {
-                        ui.ctx().set_theme(egui::ThemePreference::Light);
+            if self.save_config() {
+                match key.as_str() {
+                    "light" => ui.ctx().set_theme(egui::ThemePreference::Light),
+                    "dark" => ui.ctx().set_theme(egui::ThemePreference::Dark),
+                    _ => {
+                        if system::system_dark() {
+                            ui.ctx().set_theme(egui::ThemePreference::Dark);
+                        } else {
+                            ui.ctx().set_theme(egui::ThemePreference::Light);
+                        }
                     }
                 }
+                theme::apply(ui.ctx());
+            } else {
+                self.config.theme = prev_theme;
             }
-            theme::apply(ui.ctx());
-            let _ = self.save_config();
         }
         ui.horizontal_wrapped(|ui| {
             let mut top = self.config.always_on_top;
             if ui.checkbox(&mut top, i18n::t("窗口置顶")).changed() {
+                let prev = self.config.always_on_top;
                 self.config.always_on_top = top;
-                let _ = self.save_config();
+                if !self.save_config() {
+                    self.config.always_on_top = prev;
+                }
             }
             ui.label(
                 egui::RichText::new(i18n::t("保持窗口一直在最前面"))
@@ -122,8 +133,11 @@ impl App {
                     .checkbox(&mut ctt, i18n::t("关闭窗口时最小化到系统托盘"))
                     .changed()
                 {
+                    let prev = self.config.close_to_tray;
                     self.config.close_to_tray = ctt;
-                    let _ = self.save_config();
+                    if !self.save_config() {
+                        self.config.close_to_tray = prev;
+                    }
                 }
                 ui.label(
                     egui::RichText::new(i18n::t(
@@ -140,9 +154,13 @@ impl App {
                 .checkbox(&mut ob, i18n::t("启动后自动打开浏览器"))
                 .changed()
             {
+                let prev = self.config.open_browser;
                 self.config.open_browser = ob;
-                let _ = self.save_config();
-                self.sync_path_env_files();
+                if self.save_config() {
+                    self.sync_path_env_files();
+                } else {
+                    self.config.open_browser = prev;
+                }
             }
             ui.label(
                 egui::RichText::new(i18n::t("默认关；开着时模型起来后会自己开一次网页"))
@@ -156,8 +174,11 @@ impl App {
                 .checkbox(&mut acu, i18n::t("启动时自动检查新版本"))
                 .changed()
             {
+                let prev = self.config.auto_check_update;
                 self.config.auto_check_update = acu;
-                let _ = self.save_config();
+                if !self.save_config() {
+                    self.config.auto_check_update = prev;
+                }
             }
             ui.label(
                 egui::RichText::new(i18n::t("后台静默查询 GitHub Releases，有新版会在顶部栏提示"))
@@ -171,8 +192,11 @@ impl App {
                 .checkbox(&mut au, i18n::t("检测到新版本时自动下载"))
                 .changed()
             {
+                let prev = self.config.auto_update;
                 self.config.auto_update = au;
-                let _ = self.save_config();
+                if !self.save_config() {
+                    self.config.auto_update = prev;
+                }
             }
             ui.label(
                 egui::RichText::new(i18n::t("后台下载新版本，下载完成后在「关于」页一键重启安装"))
@@ -186,8 +210,11 @@ impl App {
                 .checkbox(&mut asd, i18n::t("启动时自动同步常用模型目录"))
                 .changed()
             {
+                let prev = self.config.auto_sync_model_dirs;
                 self.config.auto_sync_model_dirs = asd;
-                let _ = self.save_config();
+                if !self.save_config() {
+                    self.config.auto_sync_model_dirs = prev;
+                }
             }
             ui.label(
                 egui::RichText::new(i18n::t("开启后每次启动在后台增量扫描已登记目录的新下载模型"))

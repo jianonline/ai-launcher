@@ -293,6 +293,7 @@ fn start_llama_direct_inner(
     keep_residents: &[String],
 ) -> Result<String, String> {
     let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let llama_bin_dir = llama_bin_dir.trim();
     let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
     let server = std::path::Path::new(llama_bin_dir).join(exe);
 
@@ -1177,10 +1178,11 @@ fn start_strata_direct_inner(
     override_cfg_params: bool,
 ) -> Result<String, String> {
     let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let strata_bin = strata_bin.trim();
     let matched_cfg = find_installed_strata_config_for_model(&m.path, strata_bin)
         .and_then(|cfg_path| resolve_installed_strata_entry(&cfg_path).map(|entry| (cfg_path, entry)));
     if matched_cfg.is_none() {
-        if strata_bin.trim().is_empty() {
+        if strata_bin.is_empty() {
             return Err(crate::i18n::t("Strata 引擎路径未知，请到设置页点「检测最新版」").to_string());
         }
         if !std::path::Path::new(strata_bin).exists() {

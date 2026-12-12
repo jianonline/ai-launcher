@@ -979,6 +979,19 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         assert!(!updated.lines().nth(2).unwrap().contains("--parallel"));
         assert!(!updated.lines().nth(2).unwrap().contains("STRATA_INK_KV_PREALLOC"));
         assert!(!updated.lines().nth(2).unwrap().contains("kv-offload"));
+
+        // 多行续行脚本（^ / \）与带引号 --set "kv-offload=auto" 的解析与清理
+        let multi = "@echo off\r\nstrata launch ^\r\n  --context ^\r\n  128k ^\r\n  --set \"kv-offload=auto\" ^\r\n  --set \"STRATA_INK_KV_PREALLOC=1\"\r\n";
+        let mp = StrataTuneParams::from_content(multi);
+        assert_eq!(mp.context, "128k");
+        assert_eq!(mp.kv_offload, "auto");
+        assert!(mp.kv_prealloc);
+        let mut cleared = mp.clone();
+        cleared.kv_offload.clear();
+        cleared.kv_prealloc = false;
+        let cleaned = apply_strata_tune(multi, &cleared);
+        assert!(!cleaned.contains("kv-offload"), "带引号 --set 应被清理: {cleaned}");
+        assert!(!cleaned.contains("STRATA_INK_KV_PREALLOC"), "带引号 --set 应被清理: {cleaned}");
     }
 
     #[test]

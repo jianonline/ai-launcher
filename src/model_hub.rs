@@ -927,6 +927,7 @@ pub(crate) fn download_file_resumable(
                                 acc.extend_from_slice(&buf[..take]);
                             }
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }

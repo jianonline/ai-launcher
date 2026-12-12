@@ -51,7 +51,7 @@ try { \
         }
         let (_, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(12), true);
         let t = out.trim();
-        if let Some(code) = t.strip_prefix("OK:") {
+        if let Some(code) = t.lines().find_map(|l| l.trim().strip_prefix("OK:")) {
             let msg = if p.is_empty() {
                 crate::tf!("直连可用（HTTP {}）", code.trim())
             } else {
@@ -90,7 +90,7 @@ try { \
         let (ok, out) = run_cmd_timeout(cmd, std::time::Duration::from_secs(12), true);
         let t = out.trim();
         if ok {
-            if let Some(code) = t.strip_prefix("OK:") {
+            if let Some(code) = t.lines().find_map(|l| l.trim().strip_prefix("OK:")) {
                 let c = code.trim();
                 if let Ok(status) = c.parse::<u16>() {
                     if (100..500).contains(&status) && status != 407 {

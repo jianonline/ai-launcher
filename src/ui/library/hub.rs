@@ -64,9 +64,16 @@ impl App {
                     if commit_dir {
                         let trimmed = self.hub_download_dir.trim().to_string();
                         if trimmed != self.config.hub_download_dir {
+                            let prev = self.config.hub_download_dir.clone();
                             self.config.hub_download_dir = trimmed.clone();
+                            if self.save_config() {
+                                self.hub_download_dir = trimmed;
+                            } else {
+                                self.config.hub_download_dir = prev.clone();
+                                self.hub_download_dir = prev;
+                            }
+                        } else {
                             self.hub_download_dir = trimmed;
-                            let _ = self.save_config();
                         }
                     }
                     if ui

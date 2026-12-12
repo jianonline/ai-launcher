@@ -732,12 +732,21 @@ impl<R: Read> ChunkedReader<R> {
                     return Ok(Some(s));
                 }
                 Ok(_) => {
-                    self.line_buf.push(byte[0]);
-                    if byte[0] == b'\n' || self.line_buf.len() >= 1024 {
+                    if byte[0] == b'\n' {
+                        self.line_buf.push(byte[0]);
                         let s = String::from_utf8_lossy(&self.line_buf).into_owned();
                         self.line_buf.clear();
                         return Ok(Some(s));
                     }
+                    if self.line_buf.len() >= 1024 {
+                        self.line_buf.clear();
+                        self.eof = true;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "chunked framing line too long",
+                        ));
+                    }
+                    self.line_buf.push(byte[0]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
@@ -1212,6 +1221,14 @@ fn ensure_backend_ready(
     Ok((port, final_bearer, switched))
 }
 
+/// 仅从 HTTP 响应首行解析状态码，避免响应头/正文中的数字误触发就绪判断。
+fn http_status_ready(head: &str) -> bool {
+    head.lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .is_some_and(|code| matches!(code, "200" | "401" | "403"))
+}
+
 /// 探测后端 HTTP 服务是否已真正能响应（防止仅 TCP listen 但模型仍在加载返回 503）。
 fn backend_http_ready(port: &str) -> bool {
     let addr = format!("127.0.0.1:{}", port.trim());
@@ -1224,11 +1241,13 @@ fn backend_http_ready(port: &str) -> bool {
     let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = s.write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     let mut buf = [0u8; 256];
-    let Ok(n) = s.read(&mut buf) else {
+    let Some(n) = read_stream_retry(&mut s, &mut buf) else {
         return false;
     };
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.contains(" 200 ") || head.contains(" 401 ") || head.contains(" 403 ")
+    if n == 0 {
+        return false;
+    }
+    http_status_ready(&String::from_utf8_lossy(&buf[..n]))
 }
 
 fn handle_client(
@@ -1738,6 +1757,22 @@ mod tests {
         assert_eq!(&buf[..n2], b"hello");
         let err2 = cr2.read(&mut buf).unwrap_err();
         assert_eq!(err2.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // 超长 chunk-size/trailer 行（>1024 字节无换行）应报错而非截断成两行破坏分块帧
+        let mut overlong = vec![b'a'; 1025];
+        overlong.extend_from_slice(b"\r\n");
+        let mut cr3 = ChunkedReader::new(&overlong[..]);
+        let err3 = cr3.read(&mut buf).unwrap_err();
+        assert_eq!(err3.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_http_status_ready_checks_status_line_only() {
+        assert!(http_status_ready("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"));
+        assert!(http_status_ready("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(http_status_ready("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(!http_status_ready("HTTP/1.1 503 Service Unavailable\r\nX-Info: 200 ok\r\n"));
+        assert!(!http_status_ready(""));
     }
 
     #[test]

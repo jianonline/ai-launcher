@@ -808,14 +808,32 @@ pub struct StrataTuneParams {
 
 impl StrataTuneParams {
     pub fn from_content(content: &str) -> Self {
-        let tokens_of = |line: &str| -> Vec<String> { split_cmd_tokens(line) };
+        // 合并行尾续行符（cmd `^` / bash `\`），避免参数名与取值分行时漏读
+        let mut non_comment_lines: Vec<Vec<String>> = Vec::new();
+        let mut cur_toks: Vec<String> = Vec::new();
+        for raw_line in content.lines() {
+            if is_script_comment(raw_line) {
+                if !cur_toks.is_empty() {
+                    non_comment_lines.push(std::mem::take(&mut cur_toks));
+                }
+                continue;
+            }
+            let mut toks = split_cmd_tokens(raw_line);
+            let continues = toks.last().is_some_and(|t| t == "^" || t == "\\");
+            if continues {
+                toks.pop();
+            }
+            cur_toks.extend(toks);
+            if !continues && !cur_toks.is_empty() {
+                non_comment_lines.push(std::mem::take(&mut cur_toks));
+            }
+        }
+        if !cur_toks.is_empty() {
+            non_comment_lines.push(cur_toks);
+        }
         let get_val = |flag: &str| -> String {
             let eq_prefix = format!("{}=", flag);
-            for line in content.lines() {
-                if is_script_comment(line) {
-                    continue;
-                }
-                let toks = tokens_of(line);
+            for toks in &non_comment_lines {
                 for (i, tok) in toks.iter().enumerate() {
                     let cand = if let Some(v) = tok.strip_prefix(&eq_prefix) {
                         v.trim_matches('"').trim_matches('\'')
@@ -832,23 +850,13 @@ impl StrataTuneParams {
             String::new()
         };
         let has_flag = |flag: &str| -> bool {
-            for line in content.lines() {
-                if is_script_comment(line) {
-                    continue;
-                }
-                if tokens_of(line).iter().any(|t| t == flag) {
-                    return true;
-                }
-            }
-            false
+            non_comment_lines
+                .iter()
+                .any(|toks| toks.iter().any(|t| t == flag))
         };
         let get_set = |key: &str| -> String {
             let k_eq = format!("{}=", key);
-            for line in content.lines() {
-                if is_script_comment(line) {
-                    continue;
-                }
-                let toks = tokens_of(line);
+            for toks in &non_comment_lines {
                 for (i, tok) in toks.iter().enumerate() {
                     let pair = if let Some(rest) = tok.strip_prefix("--set=") {
                         rest
@@ -987,14 +995,15 @@ fn remove_bool_flag_non_comment(content: &str, flag: &str) -> String {
     out
 }
 
-/// 从非注释行里删掉 `--set KEY=...` 或 `--set=KEY=...`。
+/// 从非注释行里删掉 `--set KEY=...`、`--set "KEY=..."` 或 `--set=KEY=...`。
 fn remove_set_key_non_comment(content: &str, key: &str) -> String {
     let crlf = content.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
+    let k = regex::escape(key);
     let pat = format!(
-        r#"(?i)(?:^|\s)--set(?:=|\s+){}=\S+"#,
-        regex::escape(key)
+        r#"(?i)(?:^|\s)["']?--set["']?(?:=|\s+)(?:"{k}=[^"]*"|'{k}=[^']*'|{k}=(?:"[^"]*"|'[^']*'|\S+))"#,
+        k = k
     );
     let Ok(re) = regex::Regex::new(&pat) else {
         return content.to_string();

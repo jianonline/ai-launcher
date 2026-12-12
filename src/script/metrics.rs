@@ -1267,23 +1267,36 @@ pub fn quick_chat_bench_stream(
         .write_all(req.as_bytes())
         .map_err(|e| crate::tf!("发送请求失败：{}", e))?;
 
+    let read_line_retry = |r: &mut BufReader<TcpStream>, out: &mut String| -> std::io::Result<usize> {
+        loop {
+            match r.read_line(out) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    };
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
+    let n_st = read_line_retry(&mut reader, &mut status_line)
         .map_err(|e| crate::tf!("读取响应失败：{}", e))?;
-    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+    if n_st == 0 || status_line.split_whitespace().nth(1) != Some("200") {
         return Err(crate::tf!("请求失败：{}", status_line.trim()));
     }
     // 读取响应头并检测是否 chunked 传输
     let mut resp_headers = String::new();
     loop {
         let mut h = String::new();
-        match reader.read_line(&mut h) {
+        match read_line_retry(&mut reader, &mut h) {
             Ok(0) => break,
             Ok(_) if h.trim().is_empty() => break,
-            Ok(_) => resp_headers.push_str(&h),
-            Err(_) => break,
+            Ok(_) => {
+                resp_headers.push_str(&h);
+                if resp_headers.len() > 64 * 1024 {
+                    return Err(crate::i18n::t("响应头过大").to_string());
+                }
+            }
+            Err(e) => return Err(crate::tf!("读取响应头失败：{}", e)),
         }
     }
     let mut body_reader: Box<dyn BufRead> = if crate::router::headers_have_chunked(&resp_headers) {
@@ -2379,6 +2392,9 @@ pub fn stream_strata_telemetry(
             Ok(_) => {
                 if stop.load(Ordering::Relaxed) {
                     return StrataStreamStop::Cancelled;
+                }
+                if raw_line.len() > MAX_SSE_LINE_BYTES {
+                    return StrataStreamStop::Disconnected;
                 }
                 let line = String::from_utf8_lossy(&raw_line);
                 if let Some(snap) = parse_strata_telemetry_sse_line(&line) {

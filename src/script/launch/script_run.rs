@@ -847,16 +847,12 @@ pub fn start_script_keeping(
                 ));
             }
             trace("[pass] 350ms 后仍存活");
-            let want = port_override
-                .map(|p| p.trim())
-                .filter(|p| !p.is_empty())
-                .unwrap_or(s.port.as_str());
-            set_port_override(&script_key(s), want);
+            set_port_override(&script_key(s), want_port);
             if s.kind == ScriptKind::Llama {
                 let key = TuneParams::from_content(&s.read_content()).api_key;
-                metrics::set_port_api_key(want, &key);
+                metrics::set_port_api_key(want_port, &key);
             } else if s.kind == ScriptKind::Strata {
-                metrics::set_port_api_key(want, strata_effective_key.as_deref().unwrap_or(""));
+                metrics::set_port_api_key(want_port, strata_effective_key.as_deref().unwrap_or(""));
             }
             // 记下这个脚本自己起的 cmd/setsid pid：以后靠它认领端口，并在 Linux 后台回收防止僵尸进程。
             let pid = child.id();

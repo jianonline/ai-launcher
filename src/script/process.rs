@@ -1252,10 +1252,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
         match s.kind {
             ScriptKind::Strata => procs.lines().any(|l| {
                 let (n, cmd) = split_proc_line(l);
-                let nl = n.to_ascii_lowercase();
-                nl.starts_with("strata")
-                    || ((nl.starts_with("python") || nl.starts_with("pythonw"))
-                        && (cmd.contains("strata") || cmd.contains("serve.server")))
+                proc_matches_kind(n, cmd, ScriptKind::Strata)
             }),
             ScriptKind::Sd => procs.lines().any(|l| {
                 let (n, cmd) = split_proc_line(l);

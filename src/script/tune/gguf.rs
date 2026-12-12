@@ -629,14 +629,24 @@ if ($bytes -gt 0) { Write-Output $bytes }";
         if let Some(v) = query_nvidia_smi_vram_mb() {
             return Some(v);
         }
+        let mut sum_used = 0u64;
+        let mut sum_total = 0u64;
+        let mut found = false;
         for card in 0..8 {
             let u = format!("/sys/class/drm/card{}/device/mem_info_vram_used", card);
             let t = format!("/sys/class/drm/card{}/device/mem_info_vram_total", card);
             if let (Ok(u), Ok(t)) = (std::fs::read_to_string(&u), std::fs::read_to_string(&t)) {
                 if let (Ok(u), Ok(t)) = (u.trim().parse::<u64>(), t.trim().parse::<u64>()) {
-                    return Some((u / 1048576, t / 1048576));
+                    if t > 0 {
+                        sum_used = sum_used.saturating_add(u / 1048576);
+                        sum_total = sum_total.saturating_add(t / 1048576);
+                        found = true;
+                    }
                 }
             }
+        }
+        if found {
+            return Some((sum_used, sum_total));
         }
         None
     }
@@ -775,11 +785,13 @@ pub fn estimate_vram_usage(
 /// `llama_bin_dir` 为含 llama-bench 的目录，`model_path` 为 .gguf 路径。
 /// 返回 None 表示 bench 失败（如找不到 llama-bench）。
 pub fn auto_tune_model(llama_bin_dir: &str, model_path: &str) -> Option<crate::model_store::ModelParams> {
-    if is_strata_file(model_path) {
+    let bin_dir = llama_bin_dir.trim();
+    let model_path = model_path.trim();
+    if bin_dir.is_empty() || model_path.is_empty() || is_strata_file(model_path) {
         return None;
     }
     let exe = if is_windows() { "llama-bench.exe" } else { "llama-bench" };
-    let bench = std::path::Path::new(llama_bin_dir).join(exe);
+    let bench = std::path::Path::new(bin_dir).join(exe);
     if !bench.exists() {
         return None;
     }

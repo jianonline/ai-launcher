@@ -165,8 +165,8 @@ impl TelemetryHistory {
                     .collect()
             };
 
-            // 显存曲线
-            if vram_max > 0.0 {
+            // 显存曲线（仅在有显存数据时绘制，避免纯 CPU 环境下始终在 y=0 画出一条蓝线）
+            if last.vram_total_gb > 0.0 || peak_vram > 0.0 {
                 let pts = to_points(|s| s.vram_used_gb, vram_max);
                 painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6_f32, col_vram)));
             }

@@ -441,28 +441,33 @@ impl App {
                 BgUiResult::PickedMmprojForStrataCfg { path: None, .. } => {}
                 BgUiResult::PickedShardForModel { model_name, path: Some(p) } => {
                     let ps = p.display().to_string();
-                    let mut found = false;
-                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
+                    if let Some(idx) = self
+                        .model_store
+                        .models
+                        .iter()
+                        .position(|x| x.name == model_name)
+                    {
+                        let prev = self.model_store.models[idx].clone();
+                        let entry = &mut self.model_store.models[idx];
                         invalidate_file_exists_cache(&entry.params.shard);
                         invalidate_file_exists_cache(&ps);
                         entry.params.shard = ps.clone();
                         if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
                             entry.sync_active_profile();
                         }
-                        found = true;
-                    }
-                    let mkey = format!("m:{}", model_name);
-                    let prefix = format!("{}|", mkey);
-                    if self
-                        .edit_key
-                        .as_deref()
-                        .is_some_and(|k| k == mkey || k.starts_with(&prefix))
-                    {
-                        self.m_edit.shard = ps.clone();
-                    }
-                    if found {
                         if self.save_models() {
+                            let mkey = format!("m:{}", model_name);
+                            let prefix = format!("{}|", mkey);
+                            if self
+                                .edit_key
+                                .as_deref()
+                                .is_some_and(|k| k == mkey || k.starts_with(&prefix))
+                            {
+                                self.m_edit.shard = ps;
+                            }
                             self.set_msg(crate::tf!("已为 {} 设置 --shard 伴随分片", model_name), false);
+                        } else {
+                            self.model_store.models[idx] = prev;
                         }
                     } else {
                         self.set_msg(
@@ -474,28 +479,33 @@ impl App {
                 BgUiResult::PickedShardForModel { path: None, .. } => {}
                 BgUiResult::PickedPleForModel { model_name, path: Some(p) } => {
                     let ps = p.display().to_string();
-                    let mut found = false;
-                    if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == model_name) {
+                    if let Some(idx) = self
+                        .model_store
+                        .models
+                        .iter()
+                        .position(|x| x.name == model_name)
+                    {
+                        let prev = self.model_store.models[idx].clone();
+                        let entry = &mut self.model_store.models[idx];
                         invalidate_file_exists_cache(&entry.params.ple_gguf);
                         invalidate_file_exists_cache(&ps);
                         entry.params.ple_gguf = ps.clone();
                         if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
                             entry.sync_active_profile();
                         }
-                        found = true;
-                    }
-                    let mkey = format!("m:{}", model_name);
-                    let prefix = format!("{}|", mkey);
-                    if self
-                        .edit_key
-                        .as_deref()
-                        .is_some_and(|k| k == mkey || k.starts_with(&prefix))
-                    {
-                        self.m_edit.ple_gguf = ps.clone();
-                    }
-                    if found {
                         if self.save_models() {
+                            let mkey = format!("m:{}", model_name);
+                            let prefix = format!("{}|", mkey);
+                            if self
+                                .edit_key
+                                .as_deref()
+                                .is_some_and(|k| k == mkey || k.starts_with(&prefix))
+                            {
+                                self.m_edit.ple_gguf = ps;
+                            }
                             self.set_msg(crate::tf!("已为 {} 设置 PLE 权重文件", model_name), false);
+                        } else {
+                            self.model_store.models[idx] = prev;
                         }
                     } else {
                         self.set_msg(

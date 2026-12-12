@@ -208,6 +208,8 @@ impl App {
                     .size(11.0),
                 );
                 let mut changed = false;
+                let mut cleared_residents: Vec<String> = Vec::new();
+                let prev_residents = self.config.router_resident_models.clone();
                 for m in &self.model_store.models {
                     let mut is_res = self
                         .config
@@ -229,13 +231,19 @@ impl App {
                         if is_res {
                             self.config.router_resident_models.push(m.name.clone());
                         } else {
-                            self.router.clear_resident(&m.name);
+                            cleared_residents.push(m.name.clone());
                         }
                         changed = true;
                     }
                 }
                 if changed {
-                    let _ = self.save_config();
+                    if self.save_config() {
+                        for name in cleared_residents {
+                            self.router.clear_resident(&name);
+                        }
+                    } else {
+                        self.config.router_resident_models = prev_residents;
+                    }
                 }
             });
         }

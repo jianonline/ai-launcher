@@ -426,7 +426,7 @@ pub(crate) fn proxy_anthropic_non_stream(
     let decoded_body;
     let body_bytes = if is_chunked {
         decoded_body = crate::router::try_decode_chunked_bytes(body_slice)
-            .unwrap_or_else(|| body_slice.to_vec());
+            .ok_or_else(|| "Upstream returned invalid chunked HTTP body".to_string())?;
         decoded_body.as_slice()
     } else {
         body_slice
@@ -463,6 +463,16 @@ pub(crate) fn proxy_anthropic_non_stream(
     Ok(200)
 }
 
+fn read_line_retry<R: BufRead>(reader: &mut R, buf: &mut String) -> std::io::Result<usize> {
+    loop {
+        match reader.read_line(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn write_sse_event(client: &mut TcpStream, event: &str, data: &serde_json::Value) -> bool {
     let payload = format!("event: {}\ndata: {}\n\n", event, data);
     client.write_all(payload.as_bytes()).is_ok() && client.flush().is_ok()
@@ -479,8 +489,7 @@ pub(crate) fn proxy_anthropic_stream(
     let upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
     let mut reader = BufReader::new(upstream);
     let mut status_line = String::new();
-    let n_status = reader
-        .read_line(&mut status_line)
+    let n_status = read_line_retry(&mut reader, &mut status_line)
         .map_err(|e| format!("read upstream status failed: {}", e))?;
     if n_status == 0 || status_line.trim().is_empty() {
         return Err("Upstream closed connection without sending HTTP response".into());
@@ -494,11 +503,16 @@ pub(crate) fn proxy_anthropic_stream(
     let mut resp_headers = String::new();
     loop {
         let mut h = String::new();
-        match reader.read_line(&mut h) {
+        match read_line_retry(&mut reader, &mut h) {
             Ok(0) => break,
             Ok(_) if h.trim().is_empty() => break,
-            Ok(_) => resp_headers.push_str(&h),
-            Err(_) => break,
+            Ok(_) => {
+                resp_headers.push_str(&h);
+                if resp_headers.len() > 64 * 1024 {
+                    return Err("Upstream response headers too large".into());
+                }
+            }
+            Err(e) => return Err(format!("read upstream headers failed: {}", e)),
         }
     }
     let is_chunked = crate::router::headers_have_chunked(&resp_headers);

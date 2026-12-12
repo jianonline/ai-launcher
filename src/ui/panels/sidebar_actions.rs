@@ -314,7 +314,9 @@ impl App {
                     let is_tuning = self
                         .tune_busy
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    if is_running || is_tuning || self.engine_action_busy() {
+                    if new == *old {
+                        // 名称未改动，直接结束编辑而不提示重名错误
+                    } else if is_running || is_tuning || self.engine_action_busy() {
                         self.set_msg(i18n::t("模型正在运行、切换或调优，请先停止再改名"), true);
                     } else if self.model_store.rename(old, &new) {
                         if self.save_models() {

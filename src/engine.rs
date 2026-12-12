@@ -234,11 +234,12 @@ pub fn llama_tag_of(dir: &str) -> String {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    // 抓第一段 b<数字>
+    // 抓第一段独立词边界上的 b<数字>（避免把 sub1 / lib2 误判成 b1 / b2）
     let bytes: Vec<char> = name.chars().collect();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == 'b' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary_ok && bytes[i] == 'b' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
@@ -1715,10 +1716,11 @@ try {{
 
 /// 路径里是否有 Strata 启动命令（Windows 认 `strata.cmd`，macOS/Linux 认 `strata` 或 `components/`）。
 pub fn has_strata_cmd(dir: &str) -> bool {
-    if dir.trim().is_empty() {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let base = std::path::Path::new(dir);
+    let base = std::path::Path::new(trimmed);
     #[cfg(target_os = "windows")]
     {
         base.join("control").join("bin").join("strata.cmd").is_file()
@@ -1788,6 +1790,9 @@ mod tests {
             llama_tag_of(r"D:\llama\llama-b12833-windows-cuda135-x64"),
             "b12833"
         );
+        // 目录名中的 sub1 / lib2 不应被误识别为版本号 b1 / b2
+        assert_eq!(llama_tag_of("/opt/llama/sub1"), "");
+        assert_eq!(llama_tag_of("/opt/llama/lib2"), "");
         let _ = std::fs::remove_dir_all(&td);
     }
 

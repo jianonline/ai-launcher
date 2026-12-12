@@ -74,8 +74,8 @@ pub(crate) fn extract_strata_crash_info(log: &str) -> Option<(String, Option<Str
         let low = line.to_ascii_lowercase();
         if let Some(pos) = low.find("enginedied:") {
             let msg = line[pos..].trim().to_string();
-            if let Some(see_idx) = low.find("(see ") {
-                let after = &line[see_idx + 5..];
+            if let Some(rel) = low[pos..].find("(see ") {
+                let after = &line[pos + rel + 5..];
                 if let Some(end) = after.rfind(')') {
                     let cand = after[..end].trim();
                     if !cand.is_empty() {

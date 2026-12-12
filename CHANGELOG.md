@@ -5,6 +5,46 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.6] - 2026-12-12
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **HTTP 协议解析、流式转发与下载稳定性 (`src/router.rs`, `src/router_anthropic.rs`, `src/model_hub.rs`)**：
+  - `ChunkedReader::read_line_crlf` 限制单行 chunk 大小/trailer 长度不超过 1024 字节，防止恶意或畸形上游无限占用缓冲。
+  - `backend_http_ready` 抽取 `http_status_ready` 仅校验 HTTP 状态首行（`200`/`401`/`403`）并改用带 `EINTR` 重试的 `read_stream_retry`。
+  - `proxy_anthropic_non_stream` 在收到非法 chunked 响应体时明确返回错误，不再透传损坏内容；`proxy_anthropic_stream` 为状态行与响应头补齐 `EINTR` 重试、错误传播与 64 KiB 头部上限。
+  - `model_hub::download_file_resumable` 的 `stderr` 排空线程补齐 `ErrorKind::Interrupted` (`EINTR`) 重试。
+- **遥测解析、进程识别与直启/脚本启动参数归一化 (`src/script/metrics.rs`, `src/script/process.rs`, `src/script/launch/direct.rs`, `src/script/launch/script_run.rs`)**：
+  - `quick_chat_bench_stream` 增加 `EINTR` 重试、仅校验状态首行 `200`、传播头部读错并限制 64 KiB 响应头上限；`stream_strata_telemetry` 在正常读取分支同步强制 `MAX_SSE_LINE_BYTES` 上限。
+  - `process::run_state` 将大小写敏感的 `cmd.contains("strata")` 替换为 `proc_matches_kind(..., ScriptKind::Strata)`。
+  - `start_llama_direct_inner`、`start_strata_direct_inner` 与 `start_script_keeping` 统一裁剪引擎路径与端口首尾空白，并复用校验后的 `want_port` 登记端口覆盖与 API Key。
+- **Linux 显存汇总、脚本续行/引号解析、引擎标签识别与代理测试 (`src/script/tune/gguf.rs`, `src/script/tune/mod.rs`, `src/engine.rs`, `src/system/update_net.rs`, `src/script/tests/core_tests.rs`)**：
+  - Linux DRM `vram_mb` 改为汇总 `card0..8` 全部独立显卡显存（与 `nvidia-smi` / `read_vram` 保持一致）；`auto_tune_model` 裁剪并拒绝空的二进制/模型路径。
+  - `StrataTuneParams::from_content` 补齐 `^` / `\` 跨行续行合并；`remove_set_key_non_comment` 支持带引号的 `--set "KEY=VAL"` / `"--set" "KEY=VAL"` 写法并新增回归单测。
+  - `engine::llama_tag_of` 为 `'b'` 前缀补充词边界检查（避免 `sub1`/`lib2` 误匹配），并添加单元测试；`has_strata_cmd` 裁剪路径首尾空白；`update_net::test_proxy` 按行匹配 `OK:` 避免非致命 stderr 警告干扰结果。
+- **UI 持久化失败回滚、图表与交互边界修复 (`src/ui/panels/*`, `src/ui/tune/mod.rs`, `src/ui/settings/*`, `src/ui/library/hub.rs`, `src/ui/logs.rs`)**：
+  - 为模型分片/PLE 选配、星标收藏、显存一键优化、自定义预设增删、路由常驻模型、基础设置开关与模型中心下载目录统一补齐 `save_models()` / `save_config()` 失败时的内存状态回滚（且仅在落盘成功后触发路由清理）。
+  - `TelemetryHistory::draw_card` 修复纯 CPU 机器误绘 y=0 显存平线；`sidebar_actions::commit_edit` 对模型同名提交静默结束不再误报重名错误；`model_detail` 自动双引擎对比就绪探针改为仅解析状态首行并重试 `EINTR`；`logs::extract_strata_crash_info` 从 `EngineDied:` 位置向后搜索 `(see `，避免前置文本干扰内层日志路径提取。
+
+### English
+
+#### Fixed & Improved
+- **HTTP framing, streaming proxy & download resilience (`src/router.rs`, `src/router_anthropic.rs`, `src/model_hub.rs`)**:
+  - Capped `ChunkedReader::read_line_crlf` lines at 1024 bytes; restricted `backend_http_ready` (`http_status_ready`) to the HTTP status line (`200`/`401`/`403`) with `EINTR`-retrying reads.
+  - Made `proxy_anthropic_non_stream` return an error on malformed chunked bodies; added `EINTR` retry, error propagation, and a 64 KiB header cap in `proxy_anthropic_stream`; added `EINTR` retry to the `stderr` drainer thread in `download_file_resumable`.
+- **Telemetry, process detection & launch input normalization (`src/script/metrics.rs`, `src/script/process.rs`, `src/script/launch/direct.rs`, `src/script/launch/script_run.rs`)**:
+  - Added `EINTR` retry, strict status-line `200` parsing, header error propagation, and 64 KiB header cap to `quick_chat_bench_stream`; enforced `MAX_SSE_LINE_BYTES` on normal reads in `stream_strata_telemetry`.
+  - Replaced case-sensitive `cmd.contains("strata")` in `run_state` with `proc_matches_kind(..., ScriptKind::Strata)`, trimmed binary paths in direct launchers, and reused trimmed `want_port` in `start_script_keeping`.
+- **Linux VRAM aggregation, script continuation/quoting, engine tags & proxy check (`src/script/tune/gguf.rs`, `src/script/tune/mod.rs`, `src/engine.rs`, `src/system/update_net.rs`, `src/script/tests/core_tests.rs`)**:
+  - Summed Linux DRM `card0..8` VRAM in `vram_mb` and trimmed/validated paths in `auto_tune_model`.
+  - Merged `^`/`\` continuations in `StrataTuneParams::from_content`, supported quoted `--set "KEY=VAL"` / `"--set" "KEY=VAL"` in `remove_set_key_non_comment`, enforced word boundaries in `llama_tag_of`, trimmed `has_strata_cmd`, and matched `OK:` per-line in `test_proxy` (with regression unit tests).
+- **UI save-failure rollbacks, chart & log parsing (`src/ui/panels/*`, `src/ui/tune/mod.rs`, `src/ui/settings/*`, `src/ui/library/hub.rs`, `src/ui/logs.rs`)**:
+  - Added full in-memory rollbacks on `save_models()` / `save_config()` failure across shard/PLE pickers, pinning, quick VRAM tweaks, custom presets, router resident models, basic settings, and Model Hub download directory.
+  - Fixed flat VRAM line on CPU-only hosts in `TelemetryHistory::draw_card`, no-op rename false error in `sidebar_actions::commit_edit`, HTTP readiness status-line parsing + `EINTR` retry in auto A/B bench, and relative `(see ` search in `extract_strata_crash_info`.
+
+---
+
 ## [v1.4.5] - 2026-12-12
 
 ### 简体中文

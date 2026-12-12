@@ -174,11 +174,17 @@ impl App {
             });
         });
         if let Some(name) = del_preset {
-            if self.model_store.remove_preset(engine, &name) && self.save_models() {
-                self.set_msg(crate::tf!("已删除预设：{}", name), false);
+            let prev_presets = self.model_store.presets.clone();
+            if self.model_store.remove_preset(engine, &name) {
+                if self.save_models() {
+                    self.set_msg(crate::tf!("已删除预设：{}", name), false);
+                } else {
+                    self.model_store.presets = prev_presets;
+                }
             }
         }
         if let Some(name) = save_preset_name {
+            let prev_presets = self.model_store.presets.clone();
             let mut saved_params = self.m_edit.clone();
             // 剥离模型专属伴随文件路径与独立 API Key，保证预设跨模型安全复用
             saved_params.shard.clear();
@@ -190,9 +196,11 @@ impl App {
                 engine: engine.to_string(),
                 params: saved_params,
             });
-            self.preset_name_buf.clear();
             if self.save_models() {
+                self.preset_name_buf.clear();
                 self.set_msg(crate::tf!("已保存自定义预设：{}", name), false);
+            } else {
+                self.model_store.presets = prev_presets;
             }
         }
         if let Some((name, mut pparams)) = apply_preset {
