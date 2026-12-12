@@ -261,10 +261,10 @@ impl App {
         // 运行时指标：Strata 走 HTTP /v1/telemetry，llama.cpp 走日志 + /metrics + /props
         let mut live_speed: Option<(f64, f64)> = None;
         if is_strata {
-            if mrunning {
+            let mkey = format!("m:{}", m.name);
+            if mrunning && !self.strata_stream.is_connected_for(&mkey) {
                 self.spawn_strata_model_probe(ui.ctx(), &m, &mport);
             }
-            let mkey = format!("m:{}", m.name);
             let snap = self
                 .strata_cache
                 .lock()
@@ -290,7 +290,7 @@ impl App {
                 .context
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| dash.clone());
-            let occ = match (snap.held_tokens, snap.context) {
+            let occ = match (snap.max_slot_held_tokens.or(snap.held_tokens), snap.context) {
                 (Some(h), Some(c)) if c > 0 => format!("{:.0}%", (h as f64 / c as f64) * 100.0),
                 _ => dash.clone(),
             };
@@ -573,7 +573,7 @@ impl App {
         ui.add_space(10.0);
 
         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-        let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let action_busy = self.engine_action_busy();
         let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
         let can_start = model_file_exists && (is_strata || !llama_dir.is_empty());
         ui.horizontal_wrapped(|ui| {
@@ -768,7 +768,10 @@ impl App {
                         }
                         if set_kv_q4 {
                             entry.params.kv = "q4_0".to_string();
-                            if is_strata && entry.params.kv_offload.trim().is_empty() {
+                            let is_qwen4 = strata_series.as_ref().is_some_and(|si| {
+                                si.component.eq_ignore_ascii_case("strata-q4-lite")
+                            });
+                            if is_strata && !is_qwen4 && entry.params.kv_offload.trim().is_empty() {
                                 entry.params.kv_offload = "auto".to_string();
                             } else if !is_strata
                                 && (entry.params.fa.trim().is_empty()
@@ -783,6 +786,9 @@ impl App {
                             } else {
                                 "65536".to_string()
                             };
+                        }
+                        if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                            entry.sync_active_profile();
                         }
                     }
                     if self.save_models() {
@@ -933,14 +939,38 @@ impl App {
                     }
                 });
             });
+            if run_auto_ab {
+                let any_other_chat = self
+                    .scripts
+                    .iter()
+                    .any(|x| (x.running || x.loading) && script::kind_group(x.kind) == 0)
+                    || self.model_store.models.iter().any(|om| {
+                        let (r, l, _) = self.model_state(om);
+                        r || l
+                    });
+                if any_other_chat {
+                    self.set_msg(i18n::t("当前有其他对话模型在运行，请先停止再执行双引擎对比"), true);
+                    run_auto_ab = false;
+                } else if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.set_msg(i18n::t("正在启动或切换其它模型，请稍候"), false);
+                    run_auto_ab = false;
+                }
+            }
             if run_auto_ab
                 && !self
                     .ab_bench_busy
                     .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
+                self.router.clear_active();
                 let m_clone = m.clone();
                 let llama_dir_bg = llama_dir.clone();
-                let strata_bin_bg = self.strata_bin_cached();
+                let mut strata_bin_bg = self.strata_bin_cached();
+                let strata_hint = if self.config.strata_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.config.strata_path.clone())
+                };
+                let strata_slot = self.strata_slot.clone();
                 let busy = self.ab_bench_busy.clone();
                 let st_slot = self.ab_bench_status.clone();
                 let results = self.bg_ui_results.clone();
@@ -956,7 +986,7 @@ impl App {
                 self.set_msg(crate::tf!("开始对 {} 执行全自动双引擎对比…", m.name), false);
                 std::thread::spawn(move || {
                     let _guard = proc::BusyGuard::new(busy);
-                    let run_one = |engine: &str, base: &LlamaModel| -> Result<model_store::EngineBench, String> {
+                    let mut run_one = |engine: &str, base: &LlamaModel| -> Result<model_store::EngineBench, String> {
                         let mut m_eng = base.clone();
                         if m_eng.switch_engine(engine) == model_store::EngineSwitchResult::RejectedStrataOnly {
                             return Err(i18n::t(".strata 格式模型仅支持 Strata 引擎").to_string());
@@ -976,6 +1006,13 @@ impl App {
                         }
                         ctx2.request_repaint();
                         if is_s {
+                            if strata_bin_bg.is_empty() {
+                                let info = system::StrataInfo::probe_with_hint(strata_hint.as_deref());
+                                strata_bin_bg = info.bin.clone();
+                                if let Ok(mut g) = strata_slot.lock() {
+                                    *g = Some(info);
+                                }
+                            }
                             script::start_strata_direct(&strata_bin_bg, &m_eng, Some(&port))?;
                         } else {
                             script::start_llama_direct(&llama_dir_bg, &m_eng, Some(&port))?;
@@ -1053,7 +1090,14 @@ impl App {
                             if !k.trim().is_empty() {
                                 Some(k)
                             } else {
-                                script::port_api_key_for(&port)
+                                script::port_api_key_for(&port).or_else(|| {
+                                    if m_eng.params.no_api_key {
+                                        None
+                                    } else {
+                                        let preset = script::strata_model_preset(&m_eng);
+                                        script::resolve_strata_preset_key(&mkey, &preset)
+                                    }
+                                })
                             }
                         } else {
                             script::port_api_key_for(&port)
@@ -1119,10 +1163,12 @@ impl App {
                 let prompt = i18n::t("请用约100字简要介绍大语言模型推理中的 KV Cache 原理。").to_string();
                 let port_owned = mport.clone();
                 let tk = format!("m:{}", m.name);
+                let no_api_key = m.params.no_api_key;
                 let strata_target = if is_strata {
                     Some(UsageStrata::ModelPreset {
                         cache_id: tk.clone(),
                         preset: script::strata_model_preset(&m),
+                        no_api_key,
                     })
                 } else {
                     None
@@ -1132,11 +1178,21 @@ impl App {
                 std::thread::spawn(move || {
                     let _guard = proc::BusyGuard::new(busy_q);
                     let bearer = match strata_target {
-                        Some(UsageStrata::ModelPreset { cache_id, preset }) => {
-                            script::port_api_key_for(&port_owned)
-                                .or_else(|| script::resolve_strata_preset_key(&cache_id, &preset))
+                        Some(UsageStrata::ModelPreset { cache_id, preset, no_api_key }) => {
+                            let gk = script::global_strata_api_key();
+                            if !gk.trim().is_empty() {
+                                Some(gk)
+                            } else {
+                                script::port_api_key_for(&port_owned).or_else(|| {
+                                    if no_api_key {
+                                        None
+                                    } else {
+                                        script::resolve_strata_preset_key(&cache_id, &preset)
+                                    }
+                                })
+                            }
                         }
-                        _ => None,
+                        _ => script::port_api_key_for(&port_owned),
                     };
                     let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref(), 128);
                     if let Ok(mut g) = results.lock() {
@@ -1208,7 +1264,10 @@ impl App {
                     }
                 }
                 if ui.button(i18n::t("清空日志")).clicked() {
-                    if script::clear_model_log(&m) {
+                    if self.log_show_launch {
+                        self.launch_log.clear();
+                        self.set_msg(i18n::t("操作记录已清空"), false);
+                    } else if script::clear_model_log(&m) {
                         self.log_cache.clear();
                         self.log_gen = self.log_gen.wrapping_add(1);
                         self.set_msg(i18n::t("日志已清空"), false);
@@ -1268,6 +1327,7 @@ impl App {
                 Some(UsageStrata::ModelPreset {
                     cache_id: format!("m:{}", m.name),
                     preset: script::strata_model_preset(&m),
+                    no_api_key: m.params.no_api_key,
                 })
             } else {
                 None

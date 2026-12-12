@@ -46,10 +46,17 @@ fn de_lan_port<'de, D: serde::Deserializer<'de>>(
     fallback: &'static str,
 ) -> Result<String, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
-    Ok(match v.as_str() {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => fallback.to_string(),
-    })
+    let cand = match &v {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.as_u64().map(|x| x.to_string()).unwrap_or_default(),
+        _ => String::new(),
+    };
+    if let Ok(port) = cand.parse::<u16>() {
+        if port > 0 {
+            return Ok(port.to_string());
+        }
+    }
+    Ok(fallback.to_string())
 }
 
 /// 统一路由端口：非字符串或空串回落 "8000"。
@@ -180,6 +187,9 @@ pub struct Config {
     /// 关闭主窗口时最小化到系统托盘（仅 Windows 生效，后台保持模型与路由运行）
     #[serde(deserialize_with = "de_bool_false")]
     pub close_to_tray: bool,
+    /// 右侧 Strata 原生监控面板默认展开状态（默认开）
+    #[serde(deserialize_with = "de_bool_true")]
+    pub strata_monitor_open: bool,
 }
 
 impl Default for Config {
@@ -215,6 +225,7 @@ impl Default for Config {
             router_idle_unload_min: 0,
             router_resident_models: Vec::new(),
             close_to_tray: false,
+            strata_monitor_open: true,
         }
     }
 }
@@ -273,6 +284,11 @@ impl Config {
         Config::default()
     }
 
+    /// 用户主动从备份恢复有效配置后，清除启动读取失败保护标志，允许保存新配置。
+    pub fn clear_load_io_error() {
+        CONFIG_LOAD_IO_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// 保存到 config.json。若启动时因 IO 错误未能读入原文件，拒绝用默认配置静默覆盖。
     pub fn save(&self) -> std::io::Result<()> {
         if CONFIG_LOAD_IO_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -323,6 +339,10 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
         let _ = f.sync_all();
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
 
     match std::fs::rename(&tmp, path) {
@@ -405,24 +425,33 @@ pub fn snapshot_before_import_in(
         }
     }
     export_backup(&dst, cfg, models)?;
-    // 清理过旧的回滚快照，仅保留最新 5 份避免堆积
+    // 清理过旧的回滚快照，仅保留最新 5 份避免堆积（同秒多份时按文件名倒序且永不误删刚生成的 dst）
     if let Ok(rd) = std::fs::read_dir(dir) {
-        let mut snaps: Vec<(std::time::SystemTime, PathBuf)> = rd
+        let mut snaps: Vec<(std::time::SystemTime, String, PathBuf)> = rd
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
-                let name = p.file_name()?.to_str()?;
+                let name = p.file_name()?.to_str()?.to_string();
                 if name.starts_with("backup-before-import.") && name.ends_with(".json") {
                     let mtime = e.metadata().ok()?.modified().ok()?;
-                    Some((mtime, p))
+                    Some((mtime, name, p))
                 } else {
                     None
                 }
             })
             .collect();
-        snaps.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, old) in snaps.into_iter().skip(5) {
-            let _ = std::fs::remove_file(old);
+        snaps.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let mut kept = 0usize;
+        for (_, _, p) in snaps {
+            if p == dst {
+                kept += 1;
+                continue;
+            }
+            if kept < 5 {
+                kept += 1;
+            } else {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
     Ok(dst)
@@ -453,16 +482,24 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
             "不是有效的启动器备份文件（缺少 config 或 models 字段）",
         ));
     }
-    serde_json::from_value(v)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let mut bak: AppBackup = serde_json::from_value(v)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    for m in &mut bak.models.models {
+        if crate::script::is_strata_file(&m.path)
+            && m.engine.trim().eq_ignore_ascii_case("llama")
+        {
+            m.engine = "strata".to_string();
+        }
+    }
+    Ok(bak)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Config 全部 24 个 JSON key（旧 22 项 + strata_api_key + lan_port_strata）。
-    const SAVE_KEYS: [&str; 29] = [
+    /// Config 全部 30 个 JSON key。
+    const SAVE_KEYS: [&str; 30] = [
         "llama_path",
         "sd_path",
         "comfy_path",
@@ -492,6 +529,7 @@ mod tests {
         "router_idle_unload_min",
         "router_resident_models",
         "close_to_tray",
+        "strata_monitor_open",
     ];
 
     #[test]
@@ -556,6 +594,7 @@ mod tests {
             log_retention_days: 7,
             comfy_pure: false,
             lan_share: true,
+            strata_monitor_open: false,
             ..Default::default()
         };
         let text = serde_json::to_string_pretty(&cfg).unwrap();
@@ -598,6 +637,34 @@ mod tests {
         let bad = td.join("bad.json");
         std::fs::write(&bad, r#"{"hello":"world"}"#).unwrap();
         assert!(import_backup(&bad).is_err());
+
+        // 同秒内连续生成 7 份快照，应保留最新 5 份且绝不删掉刚生成的最新快照
+        let mut last_snap = snap;
+        for _ in 0..6 {
+            last_snap = snapshot_before_import_in(&td, &cfg, &store).unwrap();
+        }
+        assert!(last_snap.is_file(), "刚生成的最新快照不应被清理");
+        let snap_cnt = std::fs::read_dir(&td)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("backup-before-import.") && n.ends_with(".json"))
+            })
+            .count();
+        assert_eq!(snap_cnt, 5);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sh = td.join("demo.sh");
+            std::fs::write(&sh, b"#!/bin/sh\necho 1\n").unwrap();
+            std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            atomic_write(&sh, b"#!/bin/sh\necho 2\n").unwrap();
+            let mode = std::fs::metadata(&sh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "atomic_write 覆写脚本时应保留可执行权限");
+        }
 
         let _ = std::fs::remove_dir_all(&td);
     }

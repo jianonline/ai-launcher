@@ -23,20 +23,36 @@ pub fn hidden<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     cmd
 }
 
+/// 检查字符串是否包含 Windows `cmd.exe` 批处理危险元字符或换行注入字符。
+pub(crate) fn has_win_cmd_meta(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '&' | '|' | '^' | '%' | '!' | '<' | '>' | '"' | '\r' | '\n'))
+}
+
 /// 组装 Windows `cmd /c` 执行 `.cmd` / `.bat` 时的完整外层双引号参数串：
 /// `cmd /c` 见到两个及以上双引号时会剥掉最外层首尾引号，因此把整条 `"batch" "arg1" ...`
-/// 再套一层外层引号，确保含空格的批处理路径与模型路径都不会被拆坏。
+/// 再套一层外层引号，确保含空格、逗号、分号、等号的批处理路径与参数都不会被拆坏。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn format_win_cmd_batch_arg<S: AsRef<str>>(batch: &str, args: &[S]) -> String {
     let quote = |s: &str| {
-        let escaped = s.replace('"', "\"\"");
-        if escaped.is_empty() || escaped.chars().any(|c| c.is_whitespace() || matches!(c, '&' | '|' | '^' | '<' | '>' | '(' | ')')) {
+        let sanitized = s.replace(['\r', '\n'], " ");
+        let escaped = sanitized.replace('"', "\"\"");
+        if escaped.is_empty()
+            || escaped.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '&' | '|' | '^' | '<' | '>' | '(' | ')' | ',' | ';' | '=' | '%' | '!' | '"'
+                    )
+            })
+        {
             format!("\"{}\"", escaped)
         } else {
             escaped
         }
     };
-    let mut inner = format!("\"{}\"", batch.replace('"', "\"\""));
+    let clean_batch = batch.replace(['\r', '\n'], "");
+    let mut inner = format!("\"{}\"", clean_batch.replace('"', "\"\""));
     for a in args {
         inner.push(' ');
         inner.push_str(&quote(a.as_ref()));

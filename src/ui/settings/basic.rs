@@ -142,6 +142,7 @@ impl App {
             {
                 self.config.open_browser = ob;
                 let _ = self.save_config();
+                self.sync_path_env_files();
             }
             ui.label(
                 egui::RichText::new(i18n::t("默认关；开着时模型起来后会自己开一次网页"))
@@ -202,17 +203,29 @@ impl App {
                 || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if commit {
                 if let Ok(v) = self.log_days_buf.trim().parse::<u32>() {
-                    if v != self.config.log_retention_days {
-                        self.config.log_retention_days = v;
-                        let _ = self.save_config();
+                    let clamped = v.min(3650);
+                    if clamped != self.config.log_retention_days {
+                        let prev = self.config.log_retention_days;
+                        self.config.log_retention_days = clamped;
+                        if self.save_config() {
+                            self.log_days_buf = clamped.to_string();
+                        } else {
+                            self.config.log_retention_days = prev;
+                            self.log_days_buf = prev.to_string();
+                        }
+                    } else {
+                        self.log_days_buf = clamped.to_string();
                     }
-                    self.log_days_buf = v.to_string();
                 } else {
                     self.log_days_buf = self.config.log_retention_days.to_string();
+                    self.set_msg(i18n::t("请输入非负整数（0 表示不清理）"), true);
                 }
             }
             if ui.button(i18n::t("清空日志")).clicked() {
                 let n = script::clear_logs();
+                self.log_cache.clear();
+                self.log_file_sig = None;
+                self.log_gen = self.log_gen.wrapping_add(1);
                 self.set_msg(crate::tf!("已清空 {} 个日志文件", n), false);
             }
             ui.label(
@@ -256,7 +269,12 @@ impl App {
             let mut bad: Vec<String> = Vec::new();
             for sc in self.scripts.clone() {
                 match script::fix_script_paths(&sc, &issues) {
-                    Ok(n) => ok += n,
+                    Ok(n) => {
+                        if n > 0 {
+                            invalidate_script_health_cache(&sc.path);
+                        }
+                        ok += n;
+                    }
                     Err(e) => bad.push(format!("{}: {}", sc.name, e)),
                 }
             }

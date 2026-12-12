@@ -106,7 +106,9 @@ impl App {
                 if let Some(reason) = check_script_health(&s.path, s.kind) {
                     invalidate_script_health_cache(&s.path);
                     self.set_msg(crate::tf!("启动失败：{}", reason), true);
-                } else if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                } else if !self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    && !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
                     let tkey = script::script_key(&s);
                     let group = script::kind_group(s.kind);
                     let stopped_keys: Vec<String> = self
@@ -130,6 +132,7 @@ impl App {
                         open_browser: self.config.open_browser,
                     };
                     let lan_port = self.lan_port_for(s.kind);
+                    let residents = self.config.router_resident_models.clone();
                     let busy = self.switch_busy.clone();
                     let slot = self.switch_result.clone();
                     let ctx2 = ctx.clone();
@@ -137,7 +140,13 @@ impl App {
                     self.set_msg(crate::tf!("正在启动 {} 号…", no), false);
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(busy);
-                        let res = script::start_script(&s, &all_scripts, &paths2, lan_port.as_deref());
+                        let res = script::start_script_keeping(
+                            &s,
+                            &all_scripts,
+                            &paths2,
+                            lan_port.as_deref(),
+                            &residents,
+                        );
                         let failed = res.is_err();
                         let msg = res.unwrap_or_else(|e| e);
                         if let Ok(mut g) = slot.lock() {
@@ -155,7 +164,9 @@ impl App {
         }
         if let Some(sp) = ctx_stop_script {
             if let Some(s) = self.scripts.iter().find(|x| x.path == sp).cloned() {
-                if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if !self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    && !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
                     let stop_key = script::script_key(&s);
                     let busy = self.switch_busy.clone();
                     let slot = self.switch_result.clone();
@@ -188,9 +199,10 @@ impl App {
             }
         }
         if let Some(mname) = ctx_pin_model {
-            if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == mname) {
-                entry.pinned = !entry.pinned;
-                let now_pinned = entry.pinned;
+            if let Some(idx) = self.model_store.models.iter().position(|x| x.name == mname) {
+                let prev_pinned = self.model_store.models[idx].pinned;
+                let now_pinned = !prev_pinned;
+                self.model_store.models[idx].pinned = now_pinned;
                 if self.save_models() {
                     let msg = if now_pinned {
                         crate::tf!("已收藏置顶 {}", mname)
@@ -198,21 +210,29 @@ impl App {
                         crate::tf!("已取消收藏 {}", mname)
                     };
                     self.set_msg(msg, false);
+                } else {
+                    self.model_store.models[idx].pinned = prev_pinned;
                 }
             }
         }
         if let Some((mname, tag)) = ctx_toggle_tag_model {
-            if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == mname) {
+            if let Some(idx) = self.model_store.models.iter().position(|x| x.name == mname) {
+                let prev_tags = self.model_store.models[idx].tags.clone();
+                let entry = &mut self.model_store.models[idx];
+                let mut at_limit = false;
                 let removed = if let Some(pos) = entry.tags.iter().position(|t| t.eq_ignore_ascii_case(&tag)) {
                     entry.tags.remove(pos);
                     true
+                } else if entry.tags.len() < 10 {
+                    entry.tags.push(tag.clone());
+                    false
                 } else {
-                    if entry.tags.len() < 10 {
-                        entry.tags.push(tag.clone());
-                    }
+                    at_limit = true;
                     false
                 };
-                if self.save_models() {
+                if at_limit {
+                    self.set_msg(i18n::t("每个模型最多添加 10 个标签"), true);
+                } else if self.save_models() {
                     self.edit_key = None;
                     let msg = if removed {
                         crate::tf!("已从 {} 移除标签 #{}", mname, tag)
@@ -220,6 +240,8 @@ impl App {
                         crate::tf!("已为 {} 添加标签 #{}", mname, tag)
                     };
                     self.set_msg(msg, false);
+                } else {
+                    self.model_store.models[idx].tags = prev_tags;
                 }
             }
         }
@@ -253,9 +275,11 @@ impl App {
                     Err(e) => self.set_msg(e, true),
                 },
                 SelectedItem::Model(name) => match self.delete_sidebar_model(&name) {
-                    Ok(()) => {
+                    Ok(removed) => {
                         if self.save_models() {
                             self.set_msg(crate::tf!("已删除模型 {}", name), false);
+                        } else {
+                            self.model_store.models.push(removed);
                         }
                     }
                     Err(e) => self.set_msg(e, true),
@@ -290,36 +314,67 @@ impl App {
                     let is_tuning = self
                         .tune_busy
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    if is_running || is_tuning {
-                        self.set_msg(i18n::t("模型正在运行或调优，请先停止再改名"), true);
+                    if is_running || is_tuning || self.engine_action_busy() {
+                        self.set_msg(i18n::t("模型正在运行、切换或调优，请先停止再改名"), true);
                     } else if self.model_store.rename(old, &new) {
-                        self.model_states.remove(old);
-                        // 同步依赖模型名的其它 UI 状态：健康体检条目、重复伴随组、库内/侧栏选中集
-                        // （不改的话，改名后健康面板「定位」会跳到不存在的模型、重复文件组漏掉它）
-                        for iss in self.health_issues.iter_mut() {
-                            if iss.model_name == *old {
-                                iss.model_name = new.clone();
+                        if self.save_models() {
+                            let old_key = format!("m:{}", old);
+                            let new_key = format!("m:{}", new);
+                            script::clear_launch_pid(&old_key);
+                            script::clear_launch_mark(&old_key);
+                            script::clear_port_override(&old_key);
+                            self.was_running.remove(&old_key);
+                            if self.last_launch.as_ref().is_some_and(|(k, _)| k == &old_key) {
+                                self.last_launch = None;
                             }
-                        }
-                        for g in self.dup_companions.iter_mut() {
-                            for n in g.models.iter_mut() {
-                                if n == old {
-                                    *n = new.clone();
+                            if self.quick_chat_history.0 == old_key {
+                                self.quick_chat_history.0 = new_key.clone();
+                            }
+                            if let Some((rk, _)) = self.quick_chat_result.as_mut() {
+                                if *rk == old_key {
+                                    *rk = new_key;
                                 }
                             }
-                        }
-                        if self.library_selected.remove(old) {
-                            self.library_selected.insert(new.clone());
-                        }
-                        if self.sidebar_selected.remove(&SelectedItem::Model(old.clone())) {
-                            self.sidebar_selected.insert(SelectedItem::Model(new.clone()));
-                        }
-                        if self.save_models() {
+                            self.model_states.remove(old);
+                            // 同步依赖模型名的其它 UI 状态：健康体检条目、重复伴随组、库内/侧栏选中集与锚点
+                            for iss in self.health_issues.iter_mut() {
+                                if iss.model_name == *old {
+                                    iss.model_name = new.clone();
+                                }
+                            }
+                            for g in self.dup_companions.iter_mut() {
+                                for n in g.models.iter_mut() {
+                                    if n == old {
+                                        *n = new.clone();
+                                    }
+                                }
+                            }
+                            if self.library_selected.remove(old) {
+                                self.library_selected.insert(new.clone());
+                            }
+                            if self.sidebar_selected.remove(&SelectedItem::Model(old.clone())) {
+                                self.sidebar_selected.insert(SelectedItem::Model(new.clone()));
+                            }
+                            if matches!(&self.sidebar_anchor, Some(SelectedItem::Model(n)) if n == old) {
+                                self.sidebar_anchor = Some(SelectedItem::Model(new.clone()));
+                            }
+                            let mut cfg_dirty = false;
+                            for rm in self.config.router_resident_models.iter_mut() {
+                                if rm.eq_ignore_ascii_case(old) {
+                                    *rm = new.clone();
+                                    cfg_dirty = true;
+                                }
+                            }
+                            if cfg_dirty {
+                                let _ = self.save_config();
+                            }
                             if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == old) {
                                 self.selected = Some(SelectedItem::Model(new.clone()));
                             }
                             self.edit_key = None;
                             self.set_msg(crate::tf!("已改名为 {}", new), false);
+                        } else {
+                            let _ = self.model_store.rename(&new, old);
                         }
                     } else {
                         self.set_msg(i18n::t("改名失败：名字为空或重名"), true);
@@ -344,7 +399,7 @@ impl App {
 
     fn delete_sidebar_script(&mut self, path: &std::path::Path) -> Result<String, String> {
         // 启动/切换线程可能正停同组脚本（文件即将被读写），此时删文件有竞态
-        if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.engine_action_busy() {
             return Err(i18n::t("正在启动或切换中，稍后再删除").to_string());
         }
         let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() else {
@@ -357,10 +412,14 @@ impl App {
             return Err(crate::tf!("删除失败：{}", e));
         }
         let skey = script::script_key(&s);
+        let eff_port = script::port_override_for(&skey).unwrap_or_else(|| s.port.clone());
         script::clear_launch_pid(&skey);
         script::clear_launch_mark(&skey);
         script::clear_port_override(&skey);
-        script::clear_port_api_key(&s.port);
+        self.clear_port_api_key_if_unused(&s.port);
+        if eff_port.trim() != s.port.trim() {
+            self.clear_port_api_key_if_unused(&eff_port);
+        }
         self.launching.remove(&skey);
         self.was_running.remove(&skey);
         if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &skey) {
@@ -389,10 +448,10 @@ impl App {
         Ok(format!("{}{}", script::no_prefix(s.kind), s.num))
     }
 
-    fn delete_sidebar_model(&mut self, name: &str) -> Result<(), String> {
+    fn delete_sidebar_model(&mut self, name: &str) -> Result<model_store::LlamaModel, String> {
         // 启动/切换线程进行中（预检→停同组脚本→Strata 探测的窗口里运行态仍是 false），
         // 此时删除会让引擎起来后条目已不存在，必须一并拒绝
-        if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.engine_action_busy() {
             return Err(i18n::t("正在启动或切换中，稍后再删除").to_string());
         }
         let is_running = self
@@ -410,15 +469,13 @@ impl App {
         }
         // 统一清理：运行态记录、端口 api key、model_states、last_launch、edit_key、
         // selected、sidebar_selected、library_selected、health_issues、dup_companions
-        if self.purge_model_ui_state(name).is_none() {
-            return Err(i18n::t("删除失败：模型不存在").to_string());
-        }
-        Ok(())
+        self.purge_model_ui_state(name)
+            .ok_or_else(|| i18n::t("删除失败：模型不存在").to_string())
     }
 
     fn delete_sidebar_selected_batch(&mut self) {
         // 与单删同理：启动/切换线程进行中时批量删除可能命中「尚未标运行」的条目
-        if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.engine_action_busy() {
             self.set_msg(i18n::t("正在启动或切换中，稍后再批量删除"), true);
             self.confirm_sidebar_batch_delete = None;
             return;
@@ -429,6 +486,7 @@ impl App {
         }
         let mut del_scripts = 0usize;
         let mut del_models = 0usize;
+        let mut removed_models: Vec<model_store::LlamaModel> = Vec::new();
         let mut skipped = 0usize;
         let mut failed = 0usize;
         let mut remaining: std::collections::HashSet<SelectedItem> =
@@ -466,7 +524,8 @@ impl App {
                     if active {
                         skipped += 1;
                         remaining.insert(item);
-                    } else if self.delete_sidebar_model(name).is_ok() {
+                    } else if let Ok(removed) = self.delete_sidebar_model(name) {
+                        removed_models.push(removed);
                         del_models += 1;
                     } else {
                         failed += 1;
@@ -481,6 +540,12 @@ impl App {
         } else {
             true
         };
+        if !models_save_ok {
+            for m in removed_models {
+                remaining.insert(SelectedItem::Model(m.name.clone()));
+                self.model_store.models.push(m);
+            }
+        }
         if del_scripts > 0 {
             self.refresh();
         }

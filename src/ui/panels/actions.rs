@@ -68,6 +68,7 @@ impl App {
             self.tab = target_tab;
             self.strata_meta_path = None;
             self.strata_params_num = None;
+            self.detail_strata_cfg_key = None;
             self.set_msg(
                 crate::tf!("该 Strata 配置已导入为脚本 {} · {}，已为你跳转", no, name),
                 false,
@@ -89,6 +90,7 @@ impl App {
                 self.tab = target_tab;
                 self.strata_meta_path = None;
                 self.strata_params_num = None;
+                self.detail_strata_cfg_key = None;
                 self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
                 self.refresh();
                 true
@@ -132,10 +134,16 @@ impl App {
         if port.is_empty() {
             return;
         }
-        let managed_on_port = self
-            .scripts
-            .iter()
-            .any(|x| (x.running || x.loading) && x.port.trim() == port)
+        let router_st = self.router.status();
+        let managed_on_port = (router_st.running && router_st.port.trim() == port)
+            || self.scripts.iter().any(|x| {
+                if !(x.running || x.loading) {
+                    return false;
+                }
+                let eff_port = script::port_override_for(&script::script_key(x))
+                    .unwrap_or_else(|| x.port.clone());
+                eff_port.trim() == port
+            })
             || self
                 .model_states
                 .values()
@@ -147,6 +155,10 @@ impl App {
         let Some(occ) = script::external_port_info(port, &procs) else {
             return;
         };
+        // 防止任何情况下将启动器自身进程当作外部占用进程并误杀自己
+        if occ.pid == std::process::id() {
+            return;
+        }
         let th = theme::Theme::from_ctx(ui.ctx());
         let banner_text = if occ.name.is_empty() {
             crate::tf!("⚠ 端口 {} 正被外部进程占用（PID {}）", port, occ.pid)
@@ -228,11 +240,23 @@ impl App {
         if let Some(pid) = kill_pid_now {
             let port_owned = port.to_string();
             if self.spawn_bg_ui(ui.ctx(), move || {
-                script::kill_pid_tree(pid);
-                script::invalidate_port_cache();
-                BgUiResult::KilledExternalPid {
-                    pid,
-                    port: port_owned,
+                if script::port_proc(&port_owned).is_some_and(|(cur_pid, _)| cur_pid == pid) {
+                    script::kill_pid_tree(pid);
+                    script::invalidate_port_cache();
+                    BgUiResult::KilledExternalPid {
+                        pid,
+                        port: port_owned,
+                    }
+                } else {
+                    script::invalidate_port_cache();
+                    BgUiResult::Toast {
+                        msg: crate::tf!(
+                            "端口 {} 已不再由 PID {} 占用，已取消结束进程",
+                            port_owned,
+                            pid
+                        ),
+                        err: false,
+                    }
                 }
             }) {
                 self.confirm_kill_pid = None;
@@ -316,6 +340,7 @@ impl App {
                 }
                 if clear_history {
                     self.quick_chat_history = (target_key.to_string(), Vec::new());
+                    self.quick_chat_pending_prompt.clear();
                     clear_res = true;
                 }
                 if pick_img && !self.picker_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -465,11 +490,21 @@ impl App {
                         script::resolve_strata_api_key(&sc)
                             .or_else(|| script::port_api_key_for(&port_owned))
                     }
-                    Some(UsageStrata::ModelPreset { cache_id, preset }) => {
-                        script::port_api_key_for(&port_owned)
-                            .or_else(|| script::resolve_strata_preset_key(&cache_id, &preset))
+                    Some(UsageStrata::ModelPreset { cache_id, preset, no_api_key }) => {
+                        let gk = script::global_strata_api_key();
+                        if !gk.trim().is_empty() {
+                            Some(gk)
+                        } else {
+                            script::port_api_key_for(&port_owned).or_else(|| {
+                                if no_api_key {
+                                    None
+                                } else {
+                                    script::resolve_strata_preset_key(&cache_id, &preset)
+                                }
+                            })
+                        }
                     }
-                    None => None,
+                    None => script::port_api_key_for(&port_owned),
                 };
                 let res = script::quick_chat_messages_test(
                     &port_owned,
@@ -530,7 +565,7 @@ impl App {
             );
             return;
         }
-        let is_strata = s.kind == ScriptKind::Strata;
+        let is_strata = s.kind == ScriptKind::Strata || script::is_strata_file(&mpath);
         let mut mmproj = String::new();
         let params = if is_strata {
             let mut p = model_store::ModelParams::default();
@@ -547,6 +582,11 @@ impl App {
                 .filter(|k| !k.is_empty())
             {
                 p.api_key = meta_key;
+                p.no_api_key = false;
+            } else if !p.no_api_key && p.api_key.trim().is_empty() {
+                if let Some(inline_key) = script::extract_inline_api_key(&content) {
+                    p.api_key = inline_key;
+                }
             }
             if !script::is_strata_file(&mpath) && p.shard.trim().is_empty() && !p.ngram.trim().is_empty() {
                 p.shard = p.ngram.clone();
@@ -554,9 +594,7 @@ impl App {
             p
         } else {
             let tp = TuneParams::from_content_in(&content, s.path.parent());
-            if tp.vision != "off" {
-                mmproj = tp.mmproj;
-            }
+            mmproj = tp.mmproj;
             model_store::ModelParams {
                 ctx: tp.ctx,
                 kv: tp.kv,
@@ -585,6 +623,7 @@ impl App {
                 spec_type: tp.spec_type,
                 spec_draft_n_max: tp.spec_draft_n_max,
                 jinja: tp.jinja,
+                vision: tp.vision,
                 no_mmap: tp.no_mmap,
                 mlock: tp.mlock,
                 no_warmup: tp.no_warmup,
@@ -642,6 +681,8 @@ impl App {
             self.edit_key = None;
             self.tab = Tab::Detail;
             self.set_msg(crate::tf!("已将「{}」转入模型库", name), false);
+        } else {
+            self.model_store.models.retain(|m| m.name != name);
         }
     }
 }

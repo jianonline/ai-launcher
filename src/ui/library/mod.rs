@@ -24,6 +24,38 @@ impl App {
     /// last_launch、edit_key、selected、sidebar_selected、library_selected、
     /// health_issues、dup_companions 参与记录。
     /// 返回被移除的条目（供调用方在写盘失败时回滚，避免重启后条目复活）。
+    /// 仅当 `port` 当前不被任何运行/加载中的脚本或模型占用时，才清除该端口的运行时 API Key，
+    /// 避免删除已停止条目时误删同端口活跃进程的鉴权密钥。
+    pub(crate) fn clear_port_api_key_if_unused(&self, port: &str) {
+        let p = port.trim();
+        if p.is_empty() {
+            return;
+        }
+        let used_by_script = self.scripts.iter().any(|sc| {
+            if !(sc.running || sc.loading) {
+                return false;
+            }
+            let sk = script::script_key(sc);
+            let eff = script::port_override_for(&sk).unwrap_or_else(|| sc.port.clone());
+            sc.port.trim() == p || eff.trim() == p
+        });
+        if used_by_script {
+            return;
+        }
+        let used_by_model = self.model_store.models.iter().any(|mm| {
+            let (r, l, _) = self.model_state(mm);
+            if !(r || l) {
+                return false;
+            }
+            let mk = format!("m:{}", mm.name);
+            let eff = script::port_override_for(&mk).unwrap_or_else(|| mm.port.clone());
+            mm.port.trim() == p || eff.trim() == p
+        });
+        if !used_by_model {
+            script::clear_port_api_key(p);
+        }
+    }
+
     pub(crate) fn purge_model_ui_state(&mut self, name: &str) -> Option<LlamaModel> {
         let idx = self
             .model_store
@@ -32,11 +64,13 @@ impl App {
             .position(|m| m.name == name)?;
         let m = self.model_store.models.remove(idx);
         let mkey = format!("m:{}", name);
+        let eff_port = script::port_override_for(&mkey).unwrap_or_else(|| m.port.clone());
         script::clear_launch_pid(&mkey);
         script::clear_launch_mark(&mkey);
         script::clear_port_override(&mkey);
-        if !m.port.is_empty() {
-            script::clear_port_api_key(&m.port);
+        self.clear_port_api_key_if_unused(&m.port);
+        if eff_port.trim() != m.port.trim() {
+            self.clear_port_api_key_if_unused(&eff_port);
         }
         self.model_states.remove(name);
         if self.last_launch.as_ref().is_some_and(|(k, _)| k == &mkey) {
@@ -461,13 +495,29 @@ impl App {
         }
         if do_health_audit {
             let total_gb = parse_total_vram_gb(&self.status.vram);
-            let reserved = vec![
+            let mut reserved = vec![
                 self.config.lan_port_chat.clone(),
                 self.config.lan_port_strata.clone(),
                 self.config.lan_port_draw.clone(),
             ];
-            self.health_issues =
-                audit_models(&self.model_store.models, &self.scripts, total_gb, &reserved);
+            if self.config.router_enabled {
+                reserved.push(self.config.router_port.clone());
+            }
+            let strata_hint = {
+                let cached = self.strata_bin_cached();
+                if cached.is_empty() {
+                    self.config.strata_path.clone()
+                } else {
+                    cached
+                }
+            };
+            self.health_issues = audit_models(
+                &self.model_store.models,
+                &self.scripts,
+                total_gb,
+                &reserved,
+                &strata_hint,
+            );
             self.show_health_panel = true;
             if self.health_issues.is_empty() {
                 self.set_msg(i18n::t("体检通过：模型库全部状态健康 ✓"), false);

@@ -312,6 +312,18 @@ impl App {
                         base_root
                     };
                     let total_all: u64 = queue.iter().map(|it| it.size).sum();
+                    if let Ok(mut g) = self.hub_dl_progress.lock() {
+                        g.active = true;
+                        g.file_idx = 1;
+                        g.total_files = queue.len();
+                        g.current_name = queue.first().map(|it| it.name.clone()).unwrap_or_default();
+                        g.current_done = 0;
+                        g.current_total = queue.first().map(|it| it.size).unwrap_or(0);
+                        g.total_done = 0;
+                        g.total_all = total_all;
+                        g.speed_bps = 0;
+                        g.eta_secs = None;
+                    }
                     let proxy = self.config.proxy.clone();
                     let hf_token = self.config.hf_token.clone();
                     let busy = self.hub_dl_busy.clone();
@@ -341,7 +353,19 @@ impl App {
                                 g.current_done = 0;
                                 g.current_total = item.size;
                             }
-                            let dest = dest_root.join(&item.name);
+                            let mut dest_dir = dest_root.clone();
+                            if let Some(parent) = std::path::Path::new(&item.path).parent() {
+                                for comp in parent.components() {
+                                    if let std::path::Component::Normal(seg) = comp {
+                                        if let Some(s) = seg.to_str() {
+                                            if crate::model_hub::safe_hub_file_name(s) {
+                                                dest_dir.push(s);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let dest = dest_dir.join(&item.name);
                             match crate::model_hub::download_file_resumable(
                                 &item.url,
                                 &dest,

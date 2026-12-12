@@ -56,15 +56,19 @@ pub(crate) fn is_secondary_gguf_shard(p: &std::path::Path) -> bool {
     idx_str.parse::<u32>().is_ok_and(|idx| idx > 1)
 }
 
-/// 路径归一化去重键（统一分隔符；Windows / macOS 按不区分大小写比较）。
+/// 路径归一化去重键（统一分隔符、去除末尾多余斜杠；Windows / macOS 按不区分大小写比较）。
 fn normalized_path_key(p: &str) -> String {
     let resolved = std::fs::canonicalize(p)
         .map(|c| c.display().to_string())
         .unwrap_or_else(|_| p.trim().to_string());
-    let cleaned = resolved
+    let mut cleaned = resolved
         .strip_prefix(r"\\?\")
         .unwrap_or(&resolved)
         .replace('\\', "/");
+    let min_len = if cfg!(windows) { 3 } else { 1 };
+    while cleaned.len() > min_len && cleaned.ends_with('/') {
+        cleaned.pop();
+    }
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         cleaned.to_ascii_lowercase()
     } else {
@@ -280,7 +284,13 @@ fn walk_ollama_manifests(
         let Some(digest) = model_digest else {
             continue;
         };
-        let blob_name = digest.replace(':', "-");
+        let Some(hex) = digest.strip_prefix("sha256:") else {
+            continue;
+        };
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let blob_name = format!("sha256-{}", hex);
         let blob_path = blobs_dir.join(&blob_name);
         if !blob_path.is_file() || !is_gguf_header(&blob_path) {
             continue;
@@ -503,6 +513,7 @@ impl App {
         items: Vec<ScannedModel>,
         llama_dir: &str,
     ) {
+        let prev_models = self.model_store.models.clone();
         let mut added: Vec<(String, String, String, bool, bool)> = Vec::new();
         for item in items {
             let model_path = item.path;
@@ -561,19 +572,26 @@ impl App {
             let is_strata_ext = script::is_strata_file(&path_str);
             let is_strata = is_strata_ext
                 || (!item.arch.is_empty() && script::engine_for_arch(&item.arch) == "strata");
-            // 端口自动避开已占用的（Strata 从 8192 起，llama.cpp 从 8092 起，同时避开脚本与局域网端口）
+            // 端口自动避开已占用的（Strata 从 8192 起，llama.cpp 从 8092 起，同时避开留空默认端口、脚本与局域网端口）
             let mut port = if is_strata { 8192u16 } else { 8092u16 };
-            while port < u16::MAX
-                && (self
-                    .model_store
-                    .models
-                    .iter()
-                    .any(|m| m.port == port.to_string())
-                    || self.scripts.iter().any(|s| s.port == port.to_string())
-                    || self.config.lan_port_chat.trim() == port.to_string()
-                    || self.config.lan_port_strata.trim() == port.to_string()
-                    || self.config.lan_port_draw.trim() == port.to_string())
-            {
+            while port < u16::MAX {
+                let ps = port.to_string();
+                let taken = self.model_store.models.iter().any(|m| {
+                    let mp = if m.port.trim().is_empty() {
+                        script::model_default_port(m)
+                    } else {
+                        m.port.trim()
+                    };
+                    mp == ps
+                }) || self.scripts.iter().any(|s| s.port.trim() == ps)
+                    || self.config.lan_port_chat.trim() == ps
+                    || self.config.lan_port_strata.trim() == ps
+                    || self.config.lan_port_draw.trim() == ps
+                    || (self.config.router_enabled
+                        && self.config.router_port.trim() == ps);
+                if !taken {
+                    break;
+                }
                 port += 1;
             }
             let mut mmproj = item.mmproj;
@@ -621,15 +639,16 @@ impl App {
             return;
         }
         let saved_ok = self.save_models();
+        if !saved_ok {
+            self.model_store.models = prev_models;
+            return;
+        }
         if added.len() == 1 {
             self.selected = Some(SelectedItem::Model(added[0].0.clone()));
             self.edit_key = None;
             if self.tab == Tab::Settings {
                 self.tab = Tab::Detail;
             }
-        }
-        if !saved_ok {
-            return;
         }
 
         let vision_n = added.iter().filter(|x| x.4).count();
@@ -717,7 +736,38 @@ fn file_head_tail_fingerprint(p: &std::path::Path, size: u64) -> Option<(Vec<u8>
     Some((head, tail))
 }
 
-/// 后台检测内容完全一致但路径不同的重复伴随文件组（按文件大小 + 首尾 64 KiB 指纹精确匹配）。
+/// 读取文件底层物理标识（用于识别跨目录硬链接，避免把同一物理文件误报为重复副本）。
+fn file_identity(p: &std::path::Path, meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let _ = p;
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let f = std::fs::File::open(p).ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0 {
+            let index = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+            Some((info.dwVolumeSerialNumber as u64, index))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (p, meta);
+        None
+    }
+}
+
+/// 后台检测内容完全一致但路径不同的重复伴随文件组（按文件大小 + 首尾 64 KiB 指纹精确匹配，自动合并硬链接）。
 pub(crate) fn detect_duplicate_companions(
     entries: Vec<(&'static str, String, String)>,
 ) -> Vec<DuplicateCompanionGroup> {
@@ -738,12 +788,37 @@ pub(crate) fn detect_duplicate_companions(
         }
     }
     let mut by_size: HashMap<u64, Vec<UniqueEntry>> = HashMap::new();
-    for (_, item) in unique {
-        let Ok(meta) = std::fs::metadata(&item.1) else {
+    let mut seen_inode: HashMap<(u64, u64), (u64, usize)> = HashMap::new();
+    let mut sorted_unique: Vec<(String, UniqueEntry)> = unique.into_iter().collect();
+    sorted_unique.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, item) in sorted_unique {
+        let path_ref = std::path::Path::new(&item.1);
+        let Ok(meta) = std::fs::metadata(path_ref) else {
             continue;
         };
-        if meta.is_file() && meta.len() > 0 {
-            by_size.entry(meta.len()).or_default().push(item);
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let sz = meta.len();
+        if let Some(fid) = file_identity(path_ref, &meta) {
+            if let Some(&(prev_sz, idx)) = seen_inode.get(&fid) {
+                if let Some(bucket) = by_size.get_mut(&prev_sz) {
+                    if let Some(existing) = bucket.get_mut(idx) {
+                        for mn in item.2 {
+                            if !existing.2.iter().any(|x| x == &mn) {
+                                existing.2.push(mn);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let bucket = by_size.entry(sz).or_default();
+            let idx = bucket.len();
+            bucket.push(item);
+            seen_inode.insert(fid, (sz, idx));
+        } else {
+            by_size.entry(sz).or_default().push(item);
         }
     }
     let mut groups: Vec<DuplicateCompanionGroup> = Vec::new();
@@ -922,6 +997,11 @@ pub(super) fn rescan_model_companions(entry: &mut LlamaModel) -> (usize, usize, 
                 cleared += 1;
             }
         }
+    }
+    if (linked > 0 || cleared > 0 || comp_linked > 0)
+        && (entry.llama_profile.is_some() || entry.strata_profile.is_some())
+    {
+        entry.sync_active_profile();
     }
     (linked, cleared, comp_linked)
 }

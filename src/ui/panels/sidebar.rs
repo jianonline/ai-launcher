@@ -192,7 +192,7 @@ impl App {
                 let mut ctx_log_model: Option<String> = None;
                 let mut do_import_model = false;
                 let mut do_import = false;
-                let side_action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let side_action_busy = self.engine_action_busy();
                 let side_picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let side_llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 ui.horizontal_wrapped(|ui| {

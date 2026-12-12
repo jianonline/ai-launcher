@@ -92,13 +92,21 @@ try { \
         if ok {
             if let Some(code) = t.strip_prefix("OK:") {
                 let c = code.trim();
-                if !c.is_empty() && c != "000" {
+                if let Ok(status) = c.parse::<u16>() {
+                    if (100..500).contains(&status) && status != 407 {
+                        let msg = if p.is_empty() {
+                            crate::tf!("直连可用（HTTP {}）", status)
+                        } else {
+                            crate::tf!("代理可用（HTTP {}）", status)
+                        };
+                        return (true, msg);
+                    }
                     let msg = if p.is_empty() {
-                        crate::tf!("直连可用（HTTP {}）", c)
+                        crate::tf!("直连失败（HTTP {}）", status)
                     } else {
-                        crate::tf!("代理可用（HTTP {}）", c)
+                        crate::tf!("代理失败（HTTP {}）", status)
                     };
-                    return (true, msg);
+                    return (false, msg);
                 }
             }
         }
@@ -242,7 +250,10 @@ fn check_strata_latest_github(token: Option<&str>) -> Option<StrataLatest> {
         token,
     )?;
     let tag = extract_json_string(&body, "tag_name")?;
-    let version = tag.trim_start_matches('v').to_string();
+    let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    if version.is_empty() {
+        return None;
+    }
     Some(StrataLatest {
         app_offered: version,
         via: "github api".to_string(),

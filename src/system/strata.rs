@@ -97,9 +97,12 @@ pub(super) fn find_strata_bin(hint: Option<&str>) -> Option<String> {
             }
         }
     }
+    let gen0 = STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let found = find_strata_bin_uncached(hint);
-    if let Ok(mut g) = strata_bin_cache().write() {
-        *g = Some((hint_key, found.clone()));
+    if STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen0 {
+        if let Ok(mut g) = strata_bin_cache().write() {
+            *g = Some((hint_key, found.clone()));
+        }
     }
     found
 }
@@ -348,10 +351,38 @@ pub struct StrataLatest {
 
 impl StrataLatest {
     pub fn engine_outdated(&self) -> bool {
-        !self.engine_offered.is_empty() && self.engine_offered != self.engine_installed
+        let off = self.engine_offered.trim();
+        let ins = self.engine_installed.trim();
+        if off.is_empty() {
+            return false;
+        }
+        if ins.is_empty() {
+            return true;
+        }
+        if is_newer_version(off, ins) {
+            return true;
+        }
+        if is_newer_version(ins, off) {
+            return false;
+        }
+        off.trim_start_matches(['v', 'V']) != ins.trim_start_matches(['v', 'V'])
     }
     pub fn control_outdated(&self) -> bool {
-        !self.control_offered.is_empty() && self.control_offered != self.control_installed
+        let off = self.control_offered.trim();
+        let ins = self.control_installed.trim();
+        if off.is_empty() {
+            return false;
+        }
+        if ins.is_empty() {
+            return true;
+        }
+        if is_newer_version(off, ins) {
+            return true;
+        }
+        if is_newer_version(ins, off) {
+            return false;
+        }
+        off.trim_start_matches(['v', 'V']) != ins.trim_start_matches(['v', 'V'])
     }
 }
 
@@ -793,7 +824,7 @@ pub fn strata_engine_exe() -> Option<std::path::PathBuf> {
     } else {
         "strata"
     };
-    let mut best: Option<(Vec<u64>, std::path::PathBuf)> = None;
+    let mut best: Option<(Vec<u64>, String, std::path::PathBuf)> = None;
     for e in std::fs::read_dir(&engines).ok()?.flatten() {
         if !e.path().is_dir() {
             continue;
@@ -802,14 +833,18 @@ pub fn strata_engine_exe() -> Option<std::path::PathBuf> {
         if !exe.is_file() {
             continue;
         }
-        // 目录名形如 0.1.70-windows-x86_64-cuda-cuda12，按数值版本号比较
+        // 目录名形如 0.1.70-windows-x86_64-cuda-cuda12，按数值版本号降序并以目录名打破平局
         let name = e.file_name().to_string_lossy().to_string();
         let ver = version_sort_key(&name);
-        if best.as_ref().map(|(v, _)| ver > *v).unwrap_or(true) {
-            best = Some((ver, exe));
+        if best
+            .as_ref()
+            .map(|(bv, bn, _)| (&ver, &name) > (bv, bn))
+            .unwrap_or(true)
+        {
+            best = Some((ver, name, exe));
         }
     }
-    best.map(|(_, p)| p)
+    best.map(|(_, _, p)| p)
 }
 
 /// Strata 引擎到底支持哪些 gguf 架构（`general.architecture` 的值）。
@@ -878,18 +913,23 @@ fn compute_strata_supported_archs() -> Vec<String> {
                 // 扫描 shape 下的最新 strata.exe（例如 q4_lite 0.1.77 自带的 strata.exe 支持 hy_v4_flash 等）
                 let eng = e.path().join("engine");
                 if let Ok(rd2) = std::fs::read_dir(&eng) {
-                    let mut best: Option<(Vec<u64>, std::path::PathBuf)> = None;
+                    let mut best: Option<(Vec<u64>, String, std::path::PathBuf)> = None;
                     for v in rd2.flatten() {
                         let p = v.path().join(exe_name);
                         if !p.is_file() {
                             continue;
                         }
-                        let ver = version_sort_key(&v.file_name().to_string_lossy());
-                        if best.as_ref().map(|(bv, _)| ver > *bv).unwrap_or(true) {
-                            best = Some((ver, p));
+                        let vname = v.file_name().to_string_lossy().to_string();
+                        let ver = version_sort_key(&vname);
+                        if best
+                            .as_ref()
+                            .map(|(bv, bn, _)| (&ver, &vname) > (bv, bn))
+                            .unwrap_or(true)
+                        {
+                            best = Some((ver, vname, p));
                         }
                     }
-                    if let Some((_, shape_strata)) = best {
+                    if let Some((_, _, shape_strata)) = best {
                         collect_families_from_exe(&shape_strata, &mut set);
                     }
                 }

@@ -1,7 +1,7 @@
 //! system 模块单元测试。
 
 use super::*;
-use super::proc_gpu::{parse_macos_gpu_stats, parse_macos_ps, parse_macos_vm_stat, parse_windows_fallback_gpu, parse_windows_gpu_csv, smooth_windows_gpu_util};
+use super::proc_gpu::{parse_macos_gpu_stats, parse_macos_ps, parse_macos_vm_stat, parse_windows_fallback_gpu, parse_windows_gpu_csv, resolve_linux_gpu_status, smooth_windows_gpu_util};
 use super::strata::{infer_strata_root, parse_strata_version, version_from_dir};
 use super::update_net::{extract_json_string, json_path_num, json_path_str, parse_ifconfig_ipv4, pick_platform_asset};
 
@@ -164,6 +164,33 @@ mod core_tests {
 
         assert!(parse_windows_fallback_gpu("-|-|-").is_none());
         assert!(parse_windows_fallback_gpu("").is_none());
+    }
+
+    #[test]
+    fn test_linux_gpu_sysfs_and_nvidia_fallback() {
+        // AMD ROCm sysfs 有数据时优先采用 sysfs，不被 nvidia-smi 覆盖
+        let amd = resolve_linux_gpu_status(
+            ("12.0 / 24.0 GB".to_string(), "62°C".to_string(), "85%".to_string()),
+            Some("1024, 24576, 40, 10, P8, 210, 2520\n"),
+        );
+        assert_eq!(amd.vram, "12.0 / 24.0 GB");
+        assert_eq!(amd.temp, "62°C");
+        assert_eq!(amd.util, "85%");
+
+        // 无 AMD sysfs（"?", "-", "-"）时自动回退到 nvidia-smi CSV
+        let nv = resolve_linux_gpu_status(
+            ("?".to_string(), "-".to_string(), "-".to_string()),
+            Some("18432, 24576, 71, 98, P2, 2100, 2520\n"),
+        );
+        assert_eq!(nv.vram, "18.0 / 24.0 GB");
+        assert_eq!(nv.temp, "71°C");
+        assert_eq!(nv.util, "98%");
+
+        // 两者均不可用时返回默认占位符
+        let none = resolve_linux_gpu_status(("?".to_string(), "-".to_string(), "-".to_string()), None);
+        assert_eq!(none.vram, "-");
+        assert_eq!(none.temp, "-");
+        assert_eq!(none.util, "-");
     }
 
     #[test]

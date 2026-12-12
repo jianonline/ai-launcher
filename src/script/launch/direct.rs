@@ -46,7 +46,7 @@ pub(in crate::script) fn build_llama_direct_args(
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     args.push("-m".into());
-    args.push(model.path.clone());
+    args.push(model.path.trim().to_string());
     if !model.params.shard.trim().is_empty() {
         args.push("--shard".into());
         args.push(model.params.shard.trim().to_string());
@@ -296,7 +296,7 @@ fn start_llama_direct_inner(
     let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
     let server = std::path::Path::new(llama_bin_dir).join(exe);
 
-    if !server.exists() {
+    if !server.is_file() {
         return Err(crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display()));
     }
     if !std::path::Path::new(&model.path).is_file() {
@@ -330,6 +330,9 @@ fn start_llama_direct_inner(
         let _ = std::fs::create_dir_all(dir);
     }
 
+    if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+        return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", port));
+    }
     // 防重入：同一模型仍在启动或运行中时不自杀重启
     let mkey = format!("m:{}", model.name);
     if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
@@ -437,7 +440,8 @@ pub fn norm_path_cmp(p: &str) -> String {
     } else {
         s.to_string()
     };
-    while out.len() > 3 && (out.ends_with('\\') || out.ends_with('/')) {
+    let min_len = if cfg!(windows) { 3 } else { 1 };
+    while out.len() > min_len && (out.ends_with('\\') || out.ends_with('/')) {
         out.pop();
     }
     out
@@ -626,18 +630,47 @@ fn strata_config_matches_model_path_uncached(cfg_path: &Path, mp_trim: &str) -> 
         }
     }
 
-    // 2. 精确匹配 args 里的 --native / --model / --model-path 参数
-    let strs: Vec<&str> = args.iter().filter_map(|x| x.as_str()).collect();
-    for pair in strs.windows(2) {
-        if matches!(pair[0], "--native" | "--model" | "--model-path") {
-            let raw_p = pair[1].trim();
-            let resolved = if !cwd.is_empty() && !Path::new(raw_p).is_absolute() {
-                Path::new(cwd).join(raw_p).to_string_lossy().to_string()
+    // 2. 精确匹配 args 与 user_args 里的 --native / --model / --model-path 参数（兼容 = 写法）
+    let mut has_explicit_model_arg = false;
+    let mut check_model_arg = |raw_p: &str| -> bool {
+        let raw_p = raw_p.trim();
+        if raw_p.is_empty() {
+            return false;
+        }
+        has_explicit_model_arg = true;
+        let resolved = if !cwd.is_empty() && !Path::new(raw_p).is_absolute() {
+            Path::new(cwd).join(raw_p).to_string_lossy().to_string()
+        } else {
+            raw_p.to_string()
+        };
+        norm_path_cmp(&resolved) == target_norm
+    };
+    for arr_opt in [Some(args), v.get("user_args").and_then(|a| a.as_array())] {
+        let Some(arr) = arr_opt else { continue };
+        let strs: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+        let mut idx = 0usize;
+        while idx < strs.len() {
+            let cur = strs[idx];
+            if let Some(val) = cur
+                .strip_prefix("--native=")
+                .or_else(|| cur.strip_prefix("--model="))
+                .or_else(|| cur.strip_prefix("--model-path="))
+            {
+                if check_model_arg(val) {
+                    return true;
+                }
+                idx += 1;
+            } else if matches!(cur, "--native" | "--model" | "--model-path") {
+                if idx + 1 < strs.len() {
+                    if check_model_arg(strs[idx + 1]) {
+                        return true;
+                    }
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
             } else {
-                raw_p.to_string()
-            };
-            if norm_path_cmp(&resolved) == target_norm {
-                return true;
+                idx += 1;
             }
         }
     }
@@ -650,7 +683,7 @@ fn strata_config_matches_model_path_uncached(cfg_path: &Path, mp_trim: &str) -> 
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.eq_ignore_ascii_case(target_fname)),
-                _ => true,
+                _ => !has_explicit_model_arg,
             };
             if shard_ok {
                 return true;
@@ -805,12 +838,33 @@ pub(in crate::script) fn infer_strata_family_model(
 }
 
 /// 模型库直启 Strata 时使用的 preset 名（启动、读取 API Token 与实时监控共用）。
+/// 清洗路径分隔符与 Windows/POSIX 非法文件名字符（如 `:`、`/`、`\`），避免 `strata launch --save-preset` 落盘失败。
 pub fn strata_model_preset(m: &crate::model_store::LlamaModel) -> String {
-    let ctx = {
-        let v = m.params.ctx.trim();
-        if v.is_empty() { "128k" } else { v }
+    let sanitize = |raw: &str, fallback: &str| -> String {
+        let s: String = raw
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let trimmed = s.trim_matches(|c| c == '.' || c == '-');
+        if trimmed.is_empty() {
+            fallback.to_string()
+        } else {
+            trimmed.to_string()
+        }
     };
-    format!("{}-{}", m.name.replace(' ', "-"), ctx)
+    let name = sanitize(&m.name, "model");
+    let ctx = sanitize(&m.params.ctx, "128k");
+    format!("{}-{}", name, ctx)
 }
 
 /// 组装模型库 Strata 直启参数（对齐 Strata v0.2.25 `strata launch` CLI）。
@@ -931,34 +985,42 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
     push_opt(&mut args, "--split-engine", &m.params.split_engine);
     push_opt(&mut args, "--gpu", &m.params.gpu);
 
-    let gk = global_key.trim();
-    if !gk.is_empty() && valid_api_key(gk) {
-        args.push("--api-key".into());
-        args.push(gk.to_string());
-        // 全局固定 key 生效时，剥离 extra 里手动加的 --api-key / --no-api-key，防止冲突
-        let mut filtered: Vec<String> = Vec::with_capacity(extra_tokens.len());
+    let strip_api_key_flags = |tokens: Vec<String>| -> Vec<String> {
+        let mut filtered: Vec<String> = Vec::with_capacity(tokens.len());
         let mut i = 0usize;
-        while i < extra_tokens.len() {
-            let low = extra_tokens[i].to_ascii_lowercase();
+        while i < tokens.len() {
+            let low = tokens[i].to_ascii_lowercase();
             if low == "--no-api-key" || low.starts_with("--api-key=") {
                 i += 1;
                 continue;
             }
             if low == "--api-key" {
-                i += 2;
+                if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
-            filtered.push(extra_tokens[i].clone());
+            filtered.push(tokens[i].clone());
             i += 1;
         }
-        extra_tokens = filtered;
+        filtered
+    };
+    let gk = global_key.trim();
+    if !gk.is_empty() && valid_api_key(gk) {
+        args.push("--api-key".into());
+        args.push(gk.to_string());
+        extra_tokens = strip_api_key_flags(extra_tokens);
     } else if m.params.no_api_key {
         args.push("--no-api-key".into());
+        extra_tokens = strip_api_key_flags(extra_tokens);
     } else {
         let key = m.params.api_key.trim();
         if !key.is_empty() && valid_api_key(key) {
             args.push("--api-key".into());
             args.push(key.to_string());
+            extra_tokens = strip_api_key_flags(extra_tokens);
         }
     }
 
@@ -1035,6 +1097,9 @@ pub(in crate::script) fn stage_strata_ple_into_model_dir(
     {
         return Ok(Some(dst));
     }
+    if dst.symlink_metadata().is_ok() && !dst.is_file() {
+        let _ = std::fs::remove_file(&dst);
+    }
     if std::fs::hard_link(ple_src, &dst).is_err() {
         #[cfg(target_os = "windows")]
         let sym_res = std::os::windows::fs::symlink_file(ple_src, &dst);
@@ -1073,6 +1138,41 @@ pub fn start_strata_direct_with_override(
     strata_bin: &str,
     m: &crate::model_store::LlamaModel,
     port_override: Option<&str>,
+    keep_residents: &[String],
+    override_cfg_params: bool,
+) -> Result<String, String> {
+    start_strata_direct_inner(
+        strata_bin,
+        m,
+        port_override,
+        true,
+        keep_residents,
+        override_cfg_params,
+    )
+}
+
+/// 常驻 Strata 小模型直启：不清理当前已运行的主大模型进程，让常驻模型在独立端口并存。
+pub fn start_strata_direct_resident(
+    strata_bin: &str,
+    m: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+    override_cfg_params: bool,
+) -> Result<String, String> {
+    start_strata_direct_inner(
+        strata_bin,
+        m,
+        port_override,
+        false,
+        &[],
+        override_cfg_params,
+    )
+}
+
+fn start_strata_direct_inner(
+    strata_bin: &str,
+    m: &crate::model_store::LlamaModel,
+    port_override: Option<&str>,
+    kill_others: bool,
     keep_residents: &[String],
     override_cfg_params: bool,
 ) -> Result<String, String> {
@@ -1119,13 +1219,18 @@ pub fn start_strata_direct_with_override(
             }
         });
 
+    if !port.parse::<u16>().is_ok_and(|p| p > 0) {
+        return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", port));
+    }
     // 防重入：同一模型仍在启动或运行中时不自杀重启
     let mkey = format!("m:{}", m.name);
     if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
         return Ok(crate::tf!("{} 正在启动或运行中，要重来请先点「停止」", m.name));
     }
-    // 同组互斥：先清理本启动器拉起的非常驻模型库进程，再轮询等待端口释放后做冲突检查
-    kill_owned_model_pids_except(keep_residents);
+    // 同组互斥：先清理本启动器拉起的非常驻模型库进程，再轮询等待端口释放后做冲突检查；常驻模式不杀主模型
+    if kill_others {
+        kill_owned_model_pids_except(keep_residents);
+    }
     for _ in 0..6 {
         if !port_listening_fresh(&port) {
             break;
@@ -1256,6 +1361,14 @@ pub fn start_strata_direct_with_override(
         let c = {
             let low = strata_bin.to_ascii_lowercase();
             let mut c = if low.ends_with(".cmd") || low.ends_with(".bat") {
+                if crate::proc::has_win_cmd_meta(strata_bin)
+                    || launch_args.iter().any(|a| crate::proc::has_win_cmd_meta(a))
+                {
+                    return Err(crate::i18n::t(
+                        "Strata 路径或启动参数包含 cmd 特殊字符，已拒绝通过 .cmd/.bat 启动",
+                    )
+                    .to_string());
+                }
                 crate::proc::win_cmd_batch(strata_bin, &launch_args)
             } else {
                 let mut c = crate::proc::hidden(strata_bin);
@@ -1278,7 +1391,13 @@ pub fn start_strata_direct_with_override(
         if let Ok(f2) = f.try_clone() {
             cmd.stdout(f2);
             cmd.stderr(f);
+        } else {
+            cmd.stdout(std::process::Stdio::null());
+            cmd.stderr(f);
         }
+    } else {
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::null());
     }
 
     match cmd.spawn() {

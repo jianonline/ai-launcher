@@ -31,18 +31,37 @@ pub fn comfy_entry(root: &str) -> (String, String) {
 
 /// 生成 ComfyUI 启动脚本正文（纯函数，方便单测）
 pub fn render_comfy_script(root: &str, num: &str) -> String {
-    let (py, main) = comfy_entry(root);
+    let root_sanitized = root.replace(['\r', '\n', '"'], "");
+    let root_clean = {
+        let trimmed = root_sanitized.trim();
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        if stripped.is_empty() {
+            trimmed
+        } else {
+            stripped
+        }
+    };
+    let (py, main) = comfy_entry(root_clean);
     let name = "出图-ComfyUI";
     if cfg!(windows) {
         // .bat 里字面 % 会被 cmd 当变量展开；路径/可执行路径含 % 时转义成 %%（模板里的
         // %LAN_HOST%/%PORT%/%WORK_DIR% 是真变量，替换发生在转义之前，天然不受影响）
-        let root = root.replace('%', "%%");
-        let py = py.replace('%', "%%");
-        let main = main.replace('%', "%%");
+        let root = root_clean.replace('%', "%%");
+        let py = py.replace(['\r', '\n', '"'], "").replace('%', "%%");
+        let main = main.replace(['\r', '\n', '"'], "").replace('%', "%%");
         format!(
 "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind comfyui\r\nrem @port 8292\r\nrem @note 由「设置 - ComfyUI 路径」自动生成，端口和参数在详情页改\r\n\r\nset \"WORK_DIR={root}\"\r\nset \"PORT=8292\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\ncd /d \"%WORK_DIR%\"\r\n\"{py}\" -s \"{main}\" --listen %LAN_HOST% --port %PORT%\r\n"
         )
     } else {
+        let sh_esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "\\$")
+                .replace('`', "\\`")
+        };
+        let root = sh_esc(root_clean);
+        let py = sh_esc(&py);
+        let main = sh_esc(&main);
         format!(
 "#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind comfyui\n# @port 8292\n# @note 由「设置 - ComfyUI 路径」自动生成\n\nif [ \"${{1:-}}\" = \"--stop\" ]; then exit 0; fi\nWORK_DIR=\"{root}\"\nPORT=8292\ncd \"$WORK_DIR\" || exit 1\n\"{py}\" -s \"{main}\" --listen \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
         )
@@ -258,7 +277,13 @@ impl ComfyParams {
                     }
                 }
                 other => {
-                    if let Some(a) = other
+                    if other.starts_with("--port=") || other.starts_with("--listen=") {
+                        // 端口和监听地址由启动器单独管理，等号形式一并跳过
+                    } else if let Some(v) = other.strip_prefix("--reserve-vram=") {
+                        p.reserve = v.to_string();
+                    } else if let Some(v) = other.strip_prefix("--preview-method=") {
+                        p.preview = v.to_string();
+                    } else if let Some(a) = other
                         .strip_prefix("--use-")
                         .and_then(|rest| rest.strip_suffix("-attention"))
                     {
@@ -315,13 +340,18 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
         // 导入的 Strata 脚本是 `serve\server.py --engine strata ...` 包装器，
         // 启动器追加的额外参数（--api-key）应该落在这一行上。
         // 只认带 serve 路径/strata 特征的 server.py，别误改别的项目里同名文件。
+        let is_assign = tl.starts_with("set ")
+            || tl.starts_with("set\t")
+            || tl.starts_with("export ")
+            || tl.starts_with("export\t");
         let is_server_py = !is_comment
+            && !is_assign
             && tl.contains("server.py")
             && (tl.contains("strata")
                 || tl.contains("serve\\")
                 || tl.contains("serve/")
                 || tl.contains("-m serve"));
-        let is_call = !is_comment && (line.contains("main.py") || is_strata || is_server_py);
+        let is_call = !is_comment && !is_assign && (line.contains("main.py") || is_strata || is_server_py);
         if is_call {
             let trimmed = line.trim_end();
             // 保留行尾续行符（^ 或 \）和重定向/后台符（>> / > / 2>&1 / &），把参数插在它们前面
@@ -427,14 +457,35 @@ pub fn comfy_pure_args(root: &str) -> String {
         if n.to_ascii_lowercase().contains("freevideo") {
             continue;
         }
-        // 目录名含空格或 shell 元字符时加引号，避免被拆成多个参数或误解析
-        let needs_quote = n.chars().any(|c| {
-            c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')' | '<' | '>' | '^' | '$')
-        });
-        if needs_quote {
-            names.push(format!("\"{}\"", n.replace('"', "\\\"")));
+        // 过滤换行/控制字符；按平台安全转义，避免破坏 .bat 或 bash 命令行
+        if n.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        if cfg!(windows) {
+            let cleaned = n.replace('"', "").replace('%', "%%");
+            let needs_quote = cleaned.chars().any(|c| {
+                c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')' | '<' | '>' | '^' | '!')
+            });
+            if needs_quote {
+                names.push(format!("\"{}\"", cleaned));
+            } else {
+                names.push(cleaned);
+            }
         } else {
-            names.push(n);
+            let needs_quote = n.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(c, '&' | '|' | ';' | '(' | ')' | '<' | '>' | '^' | '$' | '`' | '"' | '\'' | '\\')
+            });
+            if needs_quote {
+                let esc = n
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('$', "\\$")
+                    .replace('`', "\\`");
+                names.push(format!("\"{}\"", esc));
+            } else {
+                names.push(n);
+            }
         }
     }
     if names.is_empty() {
@@ -691,11 +742,33 @@ pub fn make_workflow_script(
         ));
     }
     let disp = wf_display_name(display);
-    let safe: String = disp
+    let safe_raw: String = disp
         .chars()
-        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
-    let safe = safe.trim().to_string();
+    let safe_trimmed = safe_raw.trim().trim_matches('.').trim();
+    let safe = if safe_trimmed.is_empty() {
+        "workflow".to_string()
+    } else {
+        let up = safe_trimmed.to_ascii_uppercase();
+        let reserved = matches!(
+            up.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL"
+                | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+                | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        );
+        if reserved {
+            format!("wf_{}", safe_trimmed)
+        } else {
+            safe_trimmed.to_string()
+        }
+    };
     let ext = base
         .path
         .extension()

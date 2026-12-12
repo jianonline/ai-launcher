@@ -80,11 +80,17 @@ fn is_vision_mode_keyword(s: &str) -> bool {
 fn arg_groups(args: &[String]) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
     for a in args {
-        if a.starts_with("--") {
-            if let Some((flag, val)) = a.split_once('=') {
-                if !flag.is_empty() && !val.is_empty() {
-                    out.push(vec![flag.to_string(), val.to_string()]);
-                    continue;
+        let is_flag = a.starts_with("--")
+            || (a.starts_with('-')
+                && a.len() >= 2
+                && !a[1..].starts_with(|c: char| c.is_ascii_digit()));
+        if is_flag {
+            if a.starts_with("--") {
+                if let Some((flag, val)) = a.split_once('=') {
+                    if !flag.is_empty() && !val.is_empty() {
+                        out.push(vec![flag.to_string(), val.to_string()]);
+                        continue;
+                    }
                 }
             }
             out.push(vec![a.clone()]);
@@ -512,6 +518,7 @@ pub fn save_strata_params_to_config(
         if let Ok(n) = gpu_s.parse::<u64>() {
             obj.insert("gpu".to_string(), serde_json::Value::from(n));
             set_group(&mut groups, "--gpu", None);
+            clear_base(&mut base_groups, &mut base_changed, "--gpu");
         } else if gpu_s
             .split(',')
             .all(|part| !part.trim().is_empty() && part.trim().parse::<u64>().is_ok())
@@ -522,6 +529,7 @@ pub fn save_strata_params_to_config(
             ignored.push("GPU 设备 (--gpu)".to_string());
         }
     } else {
+        obj.remove("gpu");
         set_group(&mut groups, "--gpu", None);
         clear_base(&mut base_groups, &mut base_changed, "--gpu");
     }
@@ -828,12 +836,16 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
         if let Some(vis_obj) = vis_val.as_object_mut() {
             vis_obj.insert("mmproj".to_string(), serde_json::Value::String(mm.clone()));
             vis_obj.insert("gpu".to_string(), serde_json::Value::Bool(cfg.gpu));
-            if let Ok(n) = cfg.max_tokens.trim().parse::<u64>() {
+            if cfg.max_tokens.trim().is_empty() {
+                vis_obj.remove("max_tokens");
+            } else if let Ok(n) = cfg.max_tokens.trim().parse::<u64>() {
                 if n > 0 {
                     vis_obj.insert("max_tokens".to_string(), serde_json::Value::from(n));
                 }
             }
-            if let Ok(n) = cfg.threads.trim().parse::<u64>() {
+            if cfg.threads.trim().is_empty() {
+                vis_obj.remove("threads");
+            } else if let Ok(n) = cfg.threads.trim().parse::<u64>() {
                 if n > 0 {
                     vis_obj.insert("threads".to_string(), serde_json::Value::from(n));
                 }
@@ -881,7 +893,10 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
                     .flatten()
                     .map(|s| serde_json::Value::String(s.clone()))
                     .collect();
-                obj.insert("args".to_string(), serde_json::Value::Array(flat));
+                obj.insert("args".to_string(), serde_json::Value::Array(flat.clone()));
+                if obj.contains_key("args_written") {
+                    obj.insert("args_written".to_string(), serde_json::Value::Array(flat));
+                }
             }
             if had_in_user {
                 set_group(&mut user_groups, "--vision", None);
@@ -1250,6 +1265,7 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         obj.insert("qwen4_mtp_spec".to_string(), serde_json::Value::from(n));
     }
+    let had_top_ngram = obj.contains_key("ngram") || obj.contains_key("qwen4_ngram");
     let ng_trim = extra.ngram.trim();
     for ng_key in ["ngram", "qwen4_ngram"] {
         if ng_trim.is_empty() {
@@ -1273,6 +1289,9 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
 
     let user = json_arg_list(obj.get("user_args"));
     let mut groups = arg_groups(&user);
+    let ngram_top_only = had_top_ngram
+        && !flag_present(&args_list, "--ngram")
+        && !flag_present(&user, "--ngram");
     let mtp_cli_mode = extra.mtp_uses_cli_flag
         || (!obj.contains_key("qwen4_mtp")
             && (flag_present(&args_list, "--mtp")
@@ -1344,12 +1363,17 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         ("--expert-cache", extra.expert_cache.as_str(), true),
         ("--prefill", extra.prefill.as_str(), true),
         ("--ple-gguf", extra.ple_gguf.as_str(), true),
-        ("--ngram", extra.ngram.as_str(), true),
         ("--expert-profile", extra.expert_profile.as_str(), true),
         ("--pack", extra.pack.as_str(), false),
         ("--native", extra.native_gguf.as_str(), false),
         ("--native-dense-gguf", extra.native_dense_gguf.as_str(), false),
     ];
+    if !ngram_top_only {
+        cli_items.push(("--ngram", extra.ngram.as_str(), true));
+    } else {
+        set_group(&mut groups, "--ngram", None);
+        clear_base(&mut base_groups, &mut base_changed, "--ngram");
+    }
     if mtp_cli_mode {
         cli_items.push(("--mtp", extra.qwen4_mtp.as_str(), true));
     } else {
@@ -1452,6 +1476,27 @@ pub fn update_strata_run_config_path(content: &str, new_json: &str) -> String {
     }
 }
 
+fn sanitize_meta_line(s: &str) -> String {
+    s.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+}
+
+fn escape_bat_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' | '"' => {}
+            '%' => out.push_str("%%"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_sh_single(s: &str) -> String {
+    let clean: String = s.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    format!("'{}'", clean.replace('\'', "'\\''"))
+}
+
 /// 将无 `--config` 的 Strata 脚本原地转换为 Strata 运行配置包装脚本（保留原编号、名称、端口与备注）。
 pub fn convert_script_to_strata_config(
     sc: &ModelScript,
@@ -1496,30 +1541,37 @@ pub fn convert_script_to_strata_config(
             .unwrap_or("strata.json");
         format!("关联 Strata 配置：{}", fname)
     });
-    let num = &sc.num;
-    let name = &sc.name;
+    let num = sanitize_meta_line(&sc.num);
+    let name = sanitize_meta_line(&sc.name);
+    let existing_note = sanitize_meta_line(&existing_note);
     let is_bat = sc
         .path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("bat"));
+        .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
     let content = if is_bat {
         let cd_line = if work_dir.is_empty() {
             String::new()
         } else {
-            format!("cd /d \"{}\"\r\n", work_dir)
+            format!("cd /d \"{}\"\r\n", escape_bat_quoted(&work_dir))
         };
+        let py_q = escape_bat_quoted(&python);
+        let srv_q = escape_bat_quoted(&server_py);
+        let json_q = escape_bat_quoted(&abs_json);
         format!(
-            "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {existing_note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host %LAN_HOST% --port %PORT%\r\n"
+            "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {existing_note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{py_q}\" \"{srv_q}\" --engine strata --config \"{json_q}\" --host %LAN_HOST% --port %PORT%\r\n"
         )
     } else {
         let cd_line = if work_dir.is_empty() {
             String::new()
         } else {
-            format!("cd \"{}\" || exit 1\n", work_dir)
+            format!("cd {} || exit 1\n", escape_sh_single(&work_dir))
         };
+        let py_q = escape_sh_single(&python);
+        let srv_q = escape_sh_single(&server_py);
+        let json_q = escape_sh_single(&abs_json);
         format!(
-            "#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind strata\n# @port {port}\n# @note {existing_note}\n\nif [ \"${{1:-}}\" = \"--stop\" ]; then exit 0; fi\nPORT={port}\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
+            "#!/usr/bin/env bash\n# @num {num}\n# @name {name}\n# @kind strata\n# @port {port}\n# @note {existing_note}\n\nif [ \"${{1:-}}\" = \"--stop\" ]; then exit 0; fi\nPORT={port}\n{cd_line}{py_q} {srv_q} --engine strata --config {json_q} --host \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
         )
     };
     sc.write_content(&content)
@@ -1930,7 +1982,13 @@ pub(in crate::script) fn repair_stale_strata_config_cwd(
     crate::config::atomic_write(cfg_path, format!("{}\n", out).as_bytes()).is_ok()
 }
 
-/// 检查 Strata 运行配置 JSON 的 `tokenizer` 目录是否有效（缺少或为空视为不指定，非空且含 `vocab.json` 为有效）。
+fn dir_has_tokenizer_file(dir: &Path) -> bool {
+    dir.join("vocab.json").is_file()
+        || dir.join("tokenizer.json").is_file()
+        || dir.join("tokenizer.model").is_file()
+}
+
+/// 检查 Strata 运行配置 JSON 的 `tokenizer` 目录是否有效（缺少或为空视为不指定，非空且含词表文件为有效）。
 pub(in crate::script) fn strata_config_tokenizer_is_valid(cfg_path: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(cfg_path) else {
         return false;
@@ -1939,12 +1997,12 @@ pub(in crate::script) fn strata_config_tokenizer_is_valid(cfg_path: &Path) -> bo
         return false;
     };
     match v.get("tokenizer").and_then(|s| s.as_str()).map(str::trim) {
-        Some(tok) if !tok.is_empty() => Path::new(tok).join("vocab.json").is_file(),
+        Some(tok) if !tok.is_empty() => dir_has_tokenizer_file(Path::new(tok)),
         _ => true,
     }
 }
 
-/// 若 Strata 运行配置 JSON 的 `tokenizer` 目录缺失 `vocab.json`（常见于自定义微调 `.strata` 由 setup 生成的
+/// 若 Strata 运行配置 JSON 的 `tokenizer` 目录缺失词表文件（常见于自定义微调 `.strata` 由 setup 生成的
 /// `*-custom-*` 配置未写入词表），自动从同家族已安装的 packs 目录、同架构 `strata-*.json` 或模型同目录补齐有效词表目录。
 pub(in crate::script) fn repair_missing_strata_config_tokenizer(cfg_path: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(cfg_path) else {
@@ -1961,7 +2019,7 @@ pub(in crate::script) fn repair_missing_strata_config_tokenizer(cfg_path: &Path)
     if tok_raw.is_empty() {
         return false;
     }
-    let has_vocab = |dir: &Path| -> bool { dir.join("vocab.json").is_file() };
+    let has_vocab = dir_has_tokenizer_file;
     if has_vocab(Path::new(tok_raw)) {
         return false;
     }
@@ -2353,24 +2411,31 @@ pub fn import_strata_json_config(
         }
     }
 
-    let note = format!("从 Strata 配置导入：{}", json_fname);
+    let safe_meta_name = sanitize_meta_line(&model_name);
+    let note = sanitize_meta_line(&format!("从 Strata 配置导入：{}", json_fname));
     let content = if cfg!(windows) {
         let cd_line = if work_dir.is_empty() {
             String::new()
         } else {
-            format!("cd /d \"{}\"\r\n", work_dir)
+            format!("cd /d \"{}\"\r\n", escape_bat_quoted(&work_dir))
         };
+        let py_q = escape_bat_quoted(&python);
+        let srv_q = escape_bat_quoted(&server_py);
+        let json_q = escape_bat_quoted(&abs_json);
         format!(
-            "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {model_name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host %LAN_HOST% --port %PORT%\r\n"
+            "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {safe_meta_name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{py_q}\" \"{srv_q}\" --engine strata --config \"{json_q}\" --host %LAN_HOST% --port %PORT%\r\n"
         )
     } else {
         let cd_line = if work_dir.is_empty() {
             String::new()
         } else {
-            format!("cd \"{}\" || exit 1\n", work_dir)
+            format!("cd {} || exit 1\n", escape_sh_single(&work_dir))
         };
+        let py_q = escape_sh_single(&python);
+        let srv_q = escape_sh_single(&server_py);
+        let json_q = escape_sh_single(&abs_json);
         format!(
-            "#!/usr/bin/env bash\n# @num {num}\n# @name {model_name}\n# @kind strata\n# @port {port}\n# @note {note}\n\nif [ \"${{1:-}}\" = \"--stop\" ]; then exit 0; fi\nPORT={port}\n{cd_line}\"{python}\" \"{server_py}\" --engine strata --config \"{abs_json}\" --host \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
+            "#!/usr/bin/env bash\n# @num {num}\n# @name {safe_meta_name}\n# @kind strata\n# @port {port}\n# @note {note}\n\nif [ \"${{1:-}}\" = \"--stop\" ]; then exit 0; fi\nPORT={port}\n{cd_line}{py_q} {srv_q} --engine strata --config {json_q} --host \"${{LAN_HOST:-127.0.0.1}}\" --port \"$PORT\"\n"
         )
     };
 
@@ -2472,4 +2537,51 @@ pub fn apply_strata_config_to_model(
     }
     true
 }
+
+#[cfg(test)]
+mod strata_cfg_gpu_tests {
+    use super::*;
+
+    #[test]
+    fn test_save_single_gpu_clears_stale_base_args_gpu_flag() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai-launcher-strata-gpu-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        let init = r#"{
+  "model_name": "test-model",
+  "gpu": "0,1",
+  "args": ["--model", "m.strata", "--gpu", "0,1", "--max-context", "65536"],
+  "user_args": ["--gpu", "0,1"]
+}
+"#;
+        if std::fs::write(&tmp, init).is_err() {
+            return;
+        }
+        let mut p = load_strata_params_from_config(&tmp).expect("load initial config");
+        assert_eq!(p.gpu, "0,1");
+
+        // 切回单卡 "0" 并保存
+        p.gpu = "0".to_string();
+        save_strata_params_to_config(&tmp, &p).expect("save single gpu");
+
+        let reloaded = load_strata_params_from_config(&tmp).expect("reload config");
+        assert_eq!(reloaded.gpu, "0", "重载后应读到单卡 0 而非旧的 0,1");
+
+        let raw = std::fs::read_to_string(&tmp).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["gpu"], serde_json::Value::from(0u64));
+        let args = json_arg_list(v.get("args"));
+        assert!(!flag_present(&args, "--gpu"), "args 中残留的 --gpu 应被清除");
+        let user_args = json_arg_list(v.get("user_args"));
+        assert!(!flag_present(&user_args, "--gpu"), "user_args 中的 --gpu 应被清除");
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 

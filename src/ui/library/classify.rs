@@ -95,6 +95,23 @@ impl ModelTags {
     }
 }
 
+/// 在大写文本中按非字母数字边界匹配量化标签（避免如 `Sprint4` 误命中 `INT4`、`Staff16` 误命中 `F16`）。
+fn contains_quant_token(up: &str, pat: &str) -> bool {
+    let bytes = up.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = up[start..].find(pat) {
+        let idx = start + rel;
+        let end = idx + pat.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// 从模型名/文件名中提取量化规格标签（如 `SQ-20`、`UD-Q4_K_XL`、`IQ3_XXS`、`Q4_K_M`、`Q8_0`、`FP8`、`BF16`）。
 fn extract_quant_tag(text: &str) -> String {
     let up = text.to_ascii_uppercase();
@@ -113,7 +130,7 @@ fn extract_quant_tag(text: &str) -> String {
         "Q3_K_M", "Q3_K_S", "Q3_K_L", "Q3_K", "Q2_K_S", "Q2_K_L", "Q2_K",
         "TQ2_0", "TQ1_0", "MXFP4_MOE", "MXFP4", "BF16", "F32", "FP32", "F16", "FP16", "FP8", "INT8", "INT4",
     ] {
-        if up.contains(pat) {
+        if contains_quant_token(&up, pat) {
             return pat.to_string();
         }
     }
@@ -129,11 +146,11 @@ fn extract_size_tag(text: &str) -> String {
         }
         let body = &tok[..tok.len() - 1];
         let body_clean = body.strip_prefix('A').unwrap_or(body);
-        if !body_clean.is_empty()
-            && body_clean
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '.' || c == 'X')
-            && body_clean.chars().any(|c| c.is_ascii_digit())
+        let parts: Vec<&str> = body_clean.split('X').collect();
+        if (parts.len() == 1 || parts.len() == 2)
+            && parts
+                .iter()
+                .all(|p| p.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0))
         {
             return tok;
         }
@@ -265,19 +282,26 @@ impl VramFit {
 /// 从 `SystemStatus::vram`（如 `12.3/24.0G`、`18.2/64.0G (Metal 4.2G)`、`4.1/16G (2x)`）解析本机总显存/统一内存（GB）。
 pub(crate) fn parse_total_vram_gb(vram: &str) -> Option<f64> {
     let (_, right) = vram.split_once('/')?;
+    let trimmed = right.trim();
     let mut num = String::new();
-    for ch in right.trim().chars() {
+    let mut rest_idx = 0usize;
+    for (i, ch) in trimmed.char_indices() {
         if ch.is_ascii_digit() || ch == '.' {
             num.push(ch);
+            rest_idx = i + ch.len_utf8();
         } else {
             break;
         }
     }
     let val = num.parse::<f64>().ok()?;
-    if val > 0.0 {
-        Some(val)
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let unit = trimmed[rest_idx..].trim_start();
+    if unit.starts_with(['m', 'M']) {
+        Some(val / 1024.0)
     } else {
-        None
+        Some(val)
     }
 }
 

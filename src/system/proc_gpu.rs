@@ -138,7 +138,7 @@ pub(super) fn probe_macos_memory() -> SystemStatus {
 }
 
 /// 解析 macOS `ps -axo pid=,ucomm=,args=` 为统一的 `PID|Name|Args` 行协议。
-/// macOS 的 `comm=` 会输出带空格的完整路径，改用 `ucomm=` 只取短进程名避免错位。
+/// macOS 的 `comm=` 会输出带空格的完整路径，改用 `ucomm=` 只取短进程名，同时兼容含空格的进程名。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn parse_macos_ps(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -155,9 +155,32 @@ pub(super) fn parse_macos_ps(raw: &str) -> String {
             continue;
         }
         let rest = rest.trim_start();
-        let (name, args) = match rest.split_once(char::is_whitespace) {
-            Some((n, a)) => (n.trim(), a.trim_start()),
-            None => (rest.trim(), ""),
+        fn fallback_split(s: &str) -> (&str, &str) {
+            match s.split_once(char::is_whitespace) {
+                Some((n, a)) => (n.trim(), a.trim_start()),
+                None => (s.trim(), ""),
+            }
+        }
+        let (name, args) = if !rest.starts_with('/') {
+            if let Some(pos) = rest.find(" /") {
+                let cand = rest[..pos].trim();
+                if !cand.is_empty() && cand.len() <= 32 && !cand.contains(" -") {
+                    (cand, rest[pos + 1..].trim_start())
+                } else {
+                    fallback_split(rest)
+                }
+            } else if let Some(pos) = rest.find("  ") {
+                let cand = rest[..pos].trim();
+                if !cand.is_empty() && cand.len() <= 32 && !cand.contains(" -") {
+                    (cand, rest[pos..].trim_start())
+                } else {
+                    fallback_split(rest)
+                }
+            } else {
+                fallback_split(rest)
+            }
+        } else {
+            fallback_split(rest)
         };
         out.push_str(pid);
         out.push('|');
@@ -257,6 +280,76 @@ pub(super) fn read_gpu_util() -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
+/// Linux GPU 状态合并：优先使用 AMD ROCm sysfs 有效读数，若全部缺失则解析 nvidia-smi CSV 回退。
+#[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
+pub(super) fn resolve_linux_gpu_status(
+    sysfs: (String, String, String),
+    nv_csv: Option<&str>,
+) -> SystemStatus {
+    let (vram, temp, util) = sysfs;
+    if vram != "?" || temp != "-" || util != "-" {
+        return SystemStatus { vram, temp, util };
+    }
+    if let Some((nv_vram, max_temp, max_util)) = nv_csv.and_then(parse_windows_gpu_csv) {
+        return SystemStatus {
+            vram: nv_vram,
+            temp: max_temp
+                .map(|t| format!("{:.0}°C", t))
+                .unwrap_or_else(|| "-".to_string()),
+            util: max_util
+                .map(|u| format!("{:.0}%", u))
+                .unwrap_or_else(|| "-".to_string()),
+        };
+    }
+    SystemStatus::default()
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+pub(super) fn probe_linux_gpu() -> SystemStatus {
+    let sysfs = (read_vram(), read_temp(), read_gpu_util());
+    if sysfs.0 != "?" || sysfs.1 != "-" || sysfs.2 != "-" {
+        return resolve_linux_gpu_status(sysfs, None);
+    }
+    static NO_NV_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    let neg_nv = NO_NV_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
+    let skip_nv = neg_nv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|until| std::time::Instant::now() < until);
+    if skip_nv {
+        return SystemStatus::default();
+    }
+    let out = run_stdout_timeout(
+        "nvidia-smi",
+        &[
+            "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics",
+            "--format=csv,noheader,nounits",
+        ],
+        std::time::Duration::from_secs(5),
+    );
+    let nv_csv = if parse_windows_gpu_csv(&out).is_some() {
+        Some(out)
+    } else {
+        let fallback = run_stdout_timeout(
+            "nvidia-smi",
+            &[
+                "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            std::time::Duration::from_secs(5),
+        );
+        if parse_windows_gpu_csv(&fallback).is_some() {
+            Some(fallback)
+        } else {
+            *neg_nv.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+            None
+        }
+    };
+    resolve_linux_gpu_status(sysfs, nv_csv.as_deref())
+}
+
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub fn all_processes() -> String {
     // Linux 上直接遍历 /proc/<pid>，避免每 3 秒 spawn `ps` 子进程；无 /proc 时回退 `ps`。
@@ -272,7 +365,9 @@ pub fn all_processes() -> String {
             let Ok(comm_raw) = std::fs::read_to_string(p.join("comm")) else {
                 continue;
             };
-            let name = comm_raw.trim_end_matches(&['\r', '\n'][..]);
+            let name = comm_raw
+                .trim_end_matches(&['\r', '\n'][..])
+                .replace(['\r', '\n'], " ");
             let args = std::fs::read(p.join("cmdline"))
                 .map(|bytes| {
                     let mut s = String::with_capacity(bytes.len());
@@ -285,12 +380,12 @@ pub fn all_processes() -> String {
                         }
                         s.push_str(&String::from_utf8_lossy(chunk));
                     }
-                    s
+                    s.replace(['\r', '\n'], " ")
                 })
                 .unwrap_or_default();
             out.push_str(&pid_str);
             out.push('|');
-            out.push_str(name);
+            out.push_str(&name);
             out.push('|');
             out.push_str(&args);
             out.push('\n');
@@ -340,7 +435,7 @@ pub fn all_processes() -> String {
 /// Windows WDDM 下 GPU 空闲降频到低功耗档（P5~P12，常见 P8 仅 210 MHz）时，
 /// 少量桌面合成/OpenGL 帧就会让 NVML `utilization.gpu` 飙到 20%~45%；
 /// 仅在低功耗 P-state（>= P5）按 `cur_clock / max_clock` 折算等效占用，高负载 P0~P3 保持原值。
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn parse_windows_gpu_csv(out: &str) -> Option<(String, Option<f64>, Option<f64>)> {
     let mut sum_used = 0.0_f64;
     let mut sum_total = 0.0_f64;
@@ -430,25 +525,35 @@ pub(super) fn parse_windows_fallback_gpu(out: &str) -> Option<(String, Option<f6
 }
 
 /// Windows 非 NVIDIA 显卡（AMD Radeon / Intel Arc / 核显）兜底探测：
-/// 通过 WDDM 性能计数器（`\GPU Adapter Memory(*)\Dedicated Usage`、`\GPU Engine(*)\Utilization Percentage`）
-/// 与注册表/CIM 总显存采集显存占用与 GPU 利用率。
+/// 通过与系统语言无关的 CIM 性能类（`Win32_PerfFormattedData_GPUPerformanceCounters_*`）
+/// 与注册表/CIM 总显存采集显存占用与 GPU 利用率，并用 InvariantCulture 格式化浮点小数点。
 #[cfg(target_os = "windows")]
 fn probe_windows_fallback_gpu() -> Option<(String, Option<f64>, Option<f64>)> {
     let ps = "\
+$ci = [System.Globalization.CultureInfo]::InvariantCulture; \
 $used = 0.0; $hasUsed = $false; \
 try { \
-  $m = (Get-Counter '\\GPU Adapter Memory(*)\\Dedicated Usage' -ErrorAction Stop).CounterSamples; \
-  $s = ($m | Measure-Object -Property CookedValue -Sum).Sum; \
+  $m = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory -ErrorAction Stop; \
+  $s = ($m | Measure-Object -Property DedicatedUsage -Sum).Sum; \
   if ($null -ne $s -and $s -ge 0) { $used = [double]$s / 1048576.0; $hasUsed = $true } \
 } catch {}; \
 $total = 0.0; $hasTotal = $false; \
 try { \
-  $reg = Get-ItemProperty 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | \
-    Where-Object { $_.'HardwareInformation.qwMemorySize' -gt 0 }; \
-  if ($reg) { \
-    $bytes = ($reg | Measure-Object -Property 'HardwareInformation.qwMemorySize' -Maximum).Maximum; \
-    if ($bytes -gt 0) { $total = [double]$bytes / 1048576.0; $hasTotal = $true } \
-  } \
+  $reg = Get-ItemProperty 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue; \
+  $bytes = [uint64]0; \
+  foreach ($item in $reg) { \
+    $v = $item.'HardwareInformation.qwMemorySize'; \
+    if ($null -eq $v) { continue }; \
+    $b = [uint64]0; \
+    if ($v -is [byte[]]) { \
+      if ($v.Length -ge 8) { $b = [BitConverter]::ToUInt64($v, 0) } \
+      elseif ($v.Length -ge 4) { $b = [uint64][BitConverter]::ToUInt32($v, 0) } \
+    } else { \
+      try { $b = [uint64]$v } catch {} \
+    }; \
+    if ($b -gt $bytes) { $bytes = $b } \
+  }; \
+  if ($bytes -gt 0) { $total = [double]$bytes / 1048576.0; $hasTotal = $true } \
 } catch {}; \
 if (-not $hasTotal) { \
   try { \
@@ -459,17 +564,17 @@ if (-not $hasTotal) { \
 }; \
 $util = -1.0; \
 try { \
-  $e = (Get-Counter '\\GPU Engine(*)\\Utilization Percentage' -ErrorAction Stop).CounterSamples | Where-Object { $_.CookedValue -gt 0 }; \
+  $e = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction Stop | Where-Object { $_.UtilizationPercentage -gt 0 }; \
   if ($e) { \
-    $byEng = $e | Group-Object { if ($_.InstanceName -match 'engtype_([^_]+)') { $matches[1] } else { 'other' } } | \
-      ForEach-Object { ($_.Group | Measure-Object -Property CookedValue -Sum).Sum }; \
+    $byEng = $e | Group-Object { if ($_.Name -match 'engtype_([^_]+)') { $matches[1] } else { 'other' } } | \
+      ForEach-Object { ($_.Group | Measure-Object -Property UtilizationPercentage -Sum).Sum }; \
     $mx = ($byEng | Measure-Object -Maximum).Maximum; \
     if ($null -ne $mx) { $util = [Math]::Min(100.0, [double]$mx) } \
   } else { $util = 0.0 } \
 } catch {}; \
-$uStr = if ($hasUsed) { '{0:F1}' -f $used } else { '-' }; \
-$tStr = if ($hasTotal) { '{0:F1}' -f $total } else { '-' }; \
-$gStr = if ($util -ge 0) { '{0:F1}' -f $util } else { '-' }; \
+$uStr = if ($hasUsed) { ([double]$used).ToString('F1', $ci) } else { '-' }; \
+$tStr = if ($hasTotal) { ([double]$total).ToString('F1', $ci) } else { '-' }; \
+$gStr = if ($util -ge 0) { ([double]$util).ToString('F1', $ci) } else { '-' }; \
 Write-Output \"$uStr|$tStr|$gStr\"";
     let out = run_stdout_timeout(
         &crate::proc::sys_tool("powershell"),
@@ -503,8 +608,7 @@ pub(super) fn probe_windows_gpu() -> SystemStatus {
     let mut parsed = if skip_nv {
         None
     } else {
-        let out = run_stdout_timeout(
-            "nvidia-smi",
+        let (_, out) = run_nvidia_smi_timeout(
             &[
                 "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics",
                 "--format=csv,noheader,nounits",
@@ -513,8 +617,7 @@ pub(super) fn probe_windows_gpu() -> SystemStatus {
         );
         // 极少数老驱动/虚拟 GPU 若不支持 clocks/pstate 字段导致解析失败，回退到基础 4 列查询
         let nv = parse_windows_gpu_csv(&out).or_else(|| {
-            let fallback = run_stdout_timeout(
-                "nvidia-smi",
+            let (_, fallback) = run_nvidia_smi_timeout(
                 &[
                     "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
                     "--format=csv,noheader,nounits",
@@ -719,9 +822,9 @@ mod native_proc_probe {
             || NAME_EXACTS.contains(&name_lower)
     }
 
-    /// WQL 的 CommandLine 兜底子串（'%.gguf%' / '%--wrap%'），入参须已转小写。
+    /// WQL 的 CommandLine 兜底子串（'%.gguf%' / '%.strata%' / '%--wrap%'），入参须已转小写。
     fn cmd_matches(cmd_lower: &str) -> bool {
-        cmd_lower.contains(".gguf") || cmd_lower.contains("--wrap")
+        cmd_lower.contains(".gguf") || cmd_lower.contains(".strata") || cmd_lower.contains("--wrap")
     }
 
     /// ntdll 命令行查询器：GetModuleHandleW + GetProcAddress 解析一次，整个快照期间复用。
@@ -969,18 +1072,29 @@ mod native_proc_probe {
         if buf.len() < std::mem::size_of::<UnicodeString>() {
             return String::new();
         }
-        let us = &*(buf.as_ptr() as *const UnicodeString);
+        let us = std::ptr::read_unaligned(buf.as_ptr() as *const UnicodeString);
         let bytes = us.length as usize;
         if bytes == 0 || !bytes.is_multiple_of(2) || us.buffer.is_null() {
             return String::new();
         }
-        // Buffer 必须落在本缓冲内（内核保证），越界视为布局异常直接放弃。
+        // Buffer 必须落在本缓冲内（内核保证），越界或地址溢出视为布局异常直接放弃。
         let base = buf.as_ptr() as usize;
         let start = us.buffer as usize;
-        if start < base || start + bytes > base + buf.len() {
+        let Some(end) = start.checked_add(bytes) else {
+            return String::new();
+        };
+        let Some(buf_end) = base.checked_add(buf.len()) else {
+            return String::new();
+        };
+        if start < base || end > buf_end {
             return String::new();
         }
-        let units: Vec<u16> = std::slice::from_raw_parts(us.buffer, bytes / 2).to_vec();
+        let rel_start = start - base;
+        let rel_end = end - base;
+        let units: Vec<u16> = buf[rel_start..rel_end]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
         utf16_lossy_trimmed(&units)
     }
 
@@ -1067,7 +1181,7 @@ pub fn all_processes() -> String {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name LIKE 'llama%' OR Name LIKE 'strata%' OR Name LIKE 'python%' OR Name LIKE 'sd%' OR Name='cmd.exe' OR Name='bash.exe' OR Name='sh.exe' OR Name LIKE 'ai-launcher%' OR CommandLine LIKE '%.gguf%' OR CommandLine LIKE '%--wrap%'\" | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.CommandLine }",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name LIKE 'llama%' OR Name LIKE 'strata%' OR Name LIKE 'python%' OR Name LIKE 'sd%' OR Name='cmd.exe' OR Name='bash.exe' OR Name='sh.exe' OR Name LIKE 'ai-launcher%' OR CommandLine LIKE '%.gguf%' OR CommandLine LIKE '%.strata%' OR CommandLine LIKE '%--wrap%'\" | ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, (([string]$_.CommandLine) -replace '[\\r\\n]+', ' ') }",
         ],
         std::time::Duration::from_secs(6),
     );

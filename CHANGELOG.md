@@ -5,6 +5,64 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.4] - 2026-12-12
+
+### 简体中文
+
+#### 新功能 (Added)
+- **右侧可折叠 Strata 原生状态监控面板 (`src/ui/panels/strata_monitor.rs`, `src/script/metrics.rs`, `src/ui/panels/mod.rs`, `src/main.rs`)**：
+  - 接入 Strata 原生 SSE 流式遥测（`GET /v1/telemetry/stream`），并无缝支持 `GET /v1/telemetry` 1.5s 轮询与旧版 `/v1/status` 自动降级；支持多实例切换、暂停/恢复与手动刷新。
+  - 新增 60 采样点实时速率折线图（Prefill / Decode / 聚合 tok/s，支持鼠标悬停十字准星查看明细）、逐槽位 KV 上下文与阶段进度条、按 `seq` 去重的活动事件流（点击复制 Request ID）。
+  - 新增分级告警高亮（`Warn` 琥珀色 / `Crit` 红色），覆盖高显存、槽位饱和、入场配额耗尽、高频 KV 驱逐/重试、解码降速、流断连与引擎崩溃，并在顶部状态栏同步展示可点击告警计数徽标。
+
+#### 修复与优化 (Fixed & Improved)
+- **统一模型路由代理与 Anthropic 协议转译加固 (`src/router.rs`, `src/router_anthropic.rs`)**：
+  - 严格校验 HTTP/1.1 请求/响应首行与畸形 CR/LF，拦截走私与畸形头；重写流式 `ChunkedReader` 在 `WouldBlock`/`TimedOut` 下完整保留跨包 chunk 长度行与 trailer，并校验结束块完整性。
+  - 修复常驻模型 `@preset` 档位追踪与就绪快路径；切换或停止前清理过期的 `active` 后端引用；应用自定义预设时保留模型专属伴随文件、`--no-api-key` 与原有 API Key。
+  - 修复 Anthropic SSE 多工具并发交错流（改用 `BTreeMap<usize, usize>` 索引映射）、补齐 `tool_choice`（`any`→`required`、`tool` 指定工具）映射，并在上游读取异常时下发规范 SSE 错误事件。
+- **模型中心下载器、引擎更新与自更新可靠性 (`src/model_hub.rs`, `src/engine.rs`, `src/update.rs`)**：
+  - 启动 `curl` 前尊重预置取消标记；拒绝复用 0 字节或未校验未知大小的本地文件；已有文件或写满的 `.part` 原子改名前强制校验 GGUF 魔数与 SHA-256（避免 Windows `AlreadyExists` 引发 416 死循环）。
+  - 独立 `stderr` 排空线程消除管道缓冲死锁；加固安全文件名/子目录校验与 HF/ModelScope 递归树解析；加固引擎安装与自更新脚本边界处理。
+- **进程生命周期、启停治理与 `--wrap` (`src/script/process.rs`, `src/script/launch/*`, `src/wrap.rs`, `src/proc.rs`, `src/tray.rs`)**：
+  - Linux 新增基于 `/proc/<pid>/stat` 的进程组存活判定（`parse_linux_proc_stat_pgrp_alive`），防止主进程先退出时提前跳过 `SIGKILL` 留下孙进程。
+  - 对齐 `proc_matches_kind` 的 Diffusers / SD 分类判定；清理 `strata_model_preset` 文件名特殊字符；Unix `--wrap` 增加 `SIGINT`/`SIGTERM` 信号处理并转发至子进程组；路由冷启动前通过 `kill_owned_dialog_script_pids` 清理占用进程；增强内联 API Key 提取。
+- **配置、模型库存储与 Strata 配置解析 (`src/config.rs`, `src/model_store.rs`, `src/script/tune/strata_cfg.rs`, `src/script/tune/gguf.rs`, `src/system/proc_gpu.rs`)**：
+  - `atomic_write` 在 Unix 上保留原文件权限位（避免覆写 `.sh` 脚本时丢失 `0755` 可执行权限）；导入前快照清理改为确定性 `(mtime, name)` 排序，保护最新快照不被误删。
+  - 修复双引擎 A/B 对比首次切换前基准记录初始化与保留；`save_single_gpu` 清理基础参数中残留的 `--gpu`；修复 GGUF / Strata 配置解析与 Linux sysfs GPU 探测回退。
+- **显存估算、模型库体检与持久化回滚 (`src/ui/helpers/vram.rs`, `src/ui/library/*`)**：
+  - 在体检显存估算（`health.rs`）与 `llama_script.rs` 实时显存预览中统一应用 `apply_ngl_gpu_weight`（正确处理 `ngl == "0"` 纯 CPU 与部分卸载）；`recommend_optimal_params` 对非 MoE 模型自动清理残留的 `n_cpu_moe`。
+  - 在 `scanner.rs`、`tools.rs`、`model_form.rs`、`llama_script.rs`、`strata_script.rs` 中引入完整的 `prev_models` 快照，当 `save_models()` 失败时完整回滚内存状态；`do_batch_repack_ports` 裁剪端口空白。
+- **界面面板、日志、设置与调参边界修复 (`src/ui/panels/*`, `src/ui/logs.rs`, `src/ui/settings/*`, `src/ui/tune/*`)**：
+  - `extract_strata_crash_info` 改用 `rfind(')')` 正确提取含括号路径（如 Windows `Program Files (x86)`）的引擎日志路径；清空日志时同步重置 `log_file_sig = None`。
+  - `settings/network.rs` 与 `settings/basic.rs` 保存失败时同步回滚配置与运行时全局状态，并将 `log_retention_days` 上限钳制为 `3650` 天。
+  - `script_detail.rs` 修改端口或分类后即时失效健康与编辑缓存；`llama_script.rs` 忙锁期间禁用「一键优化」；`strata_script.rs` 仅在重置写盘成功后更新 `strata_params`；`comfy.rs` 校验 `--reserve-vram` 为非负有限浮点数。
+
+### English
+
+#### Added
+- **Collapsible right-side Strata Native Status Monitor panel (`src/ui/panels/strata_monitor.rs`, `src/script/metrics.rs`, `src/ui/panels/mod.rs`, `src/main.rs`)**:
+  - Streams live Strata telemetry via SSE (`GET /v1/telemetry/stream`) with seamless fallback to 1.5s `GET /v1/telemetry` polling and legacy `/v1/status`, supporting multi-instance switching, pause/resume, and manual refresh.
+  - Added a 60-sample interactive rate sparkline (prefill / decode / aggregate tok/s with hover crosshair), per-slot KV context & phase progress bars, and a `seq`-deduplicated activity event stream with click-to-copy Request IDs.
+  - Added severity-tiered alert highlighting (`Warn` amber / `Crit` red) for high VRAM, slot saturation, admission quota exhaustion, frequent KV evictions/retries, decode slowdowns, stream disconnects, and engine crashes, synced with a clickable top-bar badge.
+
+#### Fixed & Improved
+- **Unified Router & Anthropic proxy hardening (`src/router.rs`, `src/router_anthropic.rs`)**:
+  - Enforced strict HTTP/1.1 head & CR/LF validation; rewrote streaming `ChunkedReader` to preserve partial chunk-size/trailer lines across `WouldBlock`/`TimedOut` and validate terminator/trailer completion.
+  - Fixed resident model `@preset` tracking & ready fast-path, cleared stale `active` backend before switching/stopping, and preserved model-specific companion files, `--no-api-key`, and API keys when applying custom presets.
+  - Fixed concurrent multi-tool Anthropic SSE interleaving (`BTreeMap<usize, usize>`), `tool_choice` mapping (`any`->`required`, `tool`), and SSE error emission on upstream read failure.
+- **Model Hub downloader, engine & self-update reliability (`src/model_hub.rs`, `src/engine.rs`, `src/update.rs`)**:
+  - Honored pre-cancelled flag before spawning `curl`, rejected 0-byte or unverified unknown-size file reuse, verified GGUF magic & SHA-256 on existing/completed `.part` files before atomic rename (avoiding Windows `AlreadyExists` -> 416 loops), drained `stderr` on a dedicated thread to prevent pipe deadlocks, hardened filename/subdir validation and recursive HF/MS tree parsing, and hardened engine/self-update scripts.
+- **Process lifecycle, launch/stop & `--wrap` (`src/script/process.rs`, `src/script/launch/*`, `src/wrap.rs`, `src/proc.rs`, `src/tray.rs`)**:
+  - Added Linux `/proc/<pid>/stat` process-group liveness check (`parse_linux_proc_stat_pgrp_alive`), aligned `proc_matches_kind` for Diffusers/SD, sanitized `strata_model_preset` filenames, added Unix `--wrap` `SIGINT`/`SIGTERM` forwarding to child process groups, cleaned up owned dialog script PIDs via `kill_owned_dialog_script_pids` before router cold-starts, and improved inline API key extraction.
+- **Config, Model Store & Strata config (`src/config.rs`, `src/model_store.rs`, `src/script/tune/strata_cfg.rs`, `src/script/tune/gguf.rs`, `src/system/proc_gpu.rs`)**:
+  - Preserved Unix file permissions (`0755` on `.sh` scripts) in `atomic_write`, sorted pre-import snapshots deterministically by `(mtime, name)`, preserved A/B benchmark records before first switch, cleared stale `--gpu` in `save_single_gpu`, and improved GGUF/Strata config parsing & Linux sysfs GPU fallback.
+- **VRAM estimation, Library health & save rollback (`src/ui/helpers/vram.rs`, `src/ui/library/*`)**:
+  - Applied `apply_ngl_gpu_weight` in health-check VRAM estimation (`health.rs`) and `llama_script.rs` live VRAM preview (`ngl == "0"` and partial offload), cleared stale `n_cpu_moe` on non-MoE models in `recommend_optimal_params`, added full `prev_models` rollback on `!save_models()` across `scanner.rs`, `tools.rs`, `model_form.rs`, `llama_script.rs`, and `strata_script.rs`, and trimmed ports in `do_batch_repack_ports`.
+- **UI panels, logs, settings & tune edge cases (`src/ui/panels/*`, `src/ui/logs.rs`, `src/ui/settings/*`, `src/ui/tune/*`)**:
+  - Used `rfind(')')` in `extract_strata_crash_info` for Windows `Program Files (x86)` paths, reset `log_file_sig = None` on log clear, rolled back config & runtime globals on save failure in `settings/network.rs` & `settings/basic.rs` with `log_retention_days <= 3650`, invalidated caches on port/kind change in `script_detail.rs`, gated `llama_script.rs` optimize button while busy, updated `strata_params` only after successful reset write, and validated `--reserve-vram` as non-negative finite `f64` in `comfy.rs`.
+
+---
+
 ## [v1.4.3] - 2026-12-10
 
 ### 简体中文

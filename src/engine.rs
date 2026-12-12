@@ -222,13 +222,13 @@ pub fn llama_tag_of(dir: &str) -> String {
         return String::new();
     }
     let p = std::path::Path::new(t);
-    if let Some(v) = read_version_txt(p) {
-        return v;
-    }
-    if let Some(parent) = p.parent() {
-        if let Some(v) = read_version_txt(parent) {
+    let mut cur = Some(p);
+    for _ in 0..3 {
+        let Some(dir) = cur else { break };
+        if let Some(v) = read_version_txt(dir) {
             return v;
         }
+        cur = dir.parent();
     }
     let name = p
         .file_name()
@@ -565,10 +565,14 @@ fn github_token_store() -> &'static std::sync::Mutex<String> {
 
 /// 设置 GitHub API Token：保存在进程内互斥锁中，启动下载子进程时经环境变量传入。
 pub fn set_github_token(t: &str) {
-    let v = t.trim();
+    let v: String = t
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+        .collect();
     if let Ok(mut g) = github_token_store().lock() {
         g.clear();
-        g.push_str(v);
+        g.push_str(&v);
     }
 }
 
@@ -662,14 +666,24 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
   $fs = $null
   try {
     $client.Timeout = [TimeSpan]::FromHours(3)
-    # 断点续传：已存在半截文件时发 Range 请求从断点继续（416 = 已完整）
+    # 断点续传：已存在半截文件时发 Range 请求从断点继续（416 = 仅在大小匹配时视为已完成，否则删坏文件重下）
     $exist = 0
     if ([IO.File]::Exists($out)) { $exist = (Get-Item -LiteralPath $out).Length }
+    if ($size -gt 0 -and $exist -gt $size) {
+      Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+      $exist = 0
+    }
     $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $url)
-    if ($exist -gt 0) { $req.Headers.Range = [System.Net.Http.Headers.RangeHeaderValue]::FromToString(('bytes=' + $exist + '-'), $null) }
+    if ($exist -gt 0) { $req.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue($exist, $null) }
     $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
     if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable) {
-      $resp.Dispose(); return
+      $resp.Dispose()
+      $req.Dispose()
+      if ($size -gt 0 -and $exist -eq $size) { return }
+      Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+      $exist = 0
+      $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $url)
+      $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
     }
     $resp.EnsureSuccessStatusCode() | Out-Null
     $resume = $resp.StatusCode -eq [System.Net.HttpStatusCode]::PartialContent
@@ -822,7 +836,7 @@ function Test-FileSha256([string]$path, [string]$digest, [string]$phase, [string
   if ($digest -match '^sha256:([0-9a-fA-F]{{64}})$') {{
     SetProg $phase 100 '正在校验 sha256' $false $false $tag ''
     $wantHash = $Matches[1].ToLower()
-    $gotHash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLower()
+    $gotHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower()
     if ($gotHash -ne $wantHash) {{
       return $false
     }}
@@ -913,31 +927,31 @@ try {{
   }}
   SetProg '解压' 100 '正在展开压缩包' $false $false $pick.tag ''
   $tmp = Join-Path $root ('_tmp-' + $pick.tag)
-  if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force }}
+  if (Test-Path -LiteralPath $tmp) {{ Remove-Item -LiteralPath $tmp -Recurse -Force }}
   try {{
-    Expand-Archive -Path $zip -DestinationPath $tmp -Force
+    Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
   }} catch {{
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
     throw
   }}
-  $exe = Get-ChildItem -Path $tmp -Recurse -Filter 'llama-server.exe' | Select-Object -First 1
+  $exe = Get-ChildItem -LiteralPath $tmp -Recurse -Filter 'llama-server.exe' | Select-Object -First 1
   if (-not $exe) {{
     Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
     throw '压缩包里没有 llama-server.exe'
   }}
   $srcDir = $exe.Directory.FullName
-  if ($cudartZip -and (Test-Path $cudartZip)) {{
+  if ($cudartZip -and (Test-Path -LiteralPath $cudartZip)) {{
     SetProg '解压 CUDA 运行库' 100 ('正在注入 ' + $cudartPick.name) $false $false $pick.tag ''
     $rtTmp = Join-Path $tmp '_cudart'
-    if (Test-Path $rtTmp) {{ Remove-Item $rtTmp -Recurse -Force }}
+    if (Test-Path -LiteralPath $rtTmp) {{ Remove-Item -LiteralPath $rtTmp -Recurse -Force }}
     try {{
-      Expand-Archive -Path $cudartZip -DestinationPath $rtTmp -Force
+      Expand-Archive -LiteralPath $cudartZip -DestinationPath $rtTmp -Force
     }} catch {{
       Remove-Item -LiteralPath $cudartZip -Force -ErrorAction SilentlyContinue
       throw
     }}
-    Get-ChildItem -Path $rtTmp -Recurse -File -Filter '*.dll' | Move-Item -Destination $srcDir -Force
-    Remove-Item $rtTmp -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $rtTmp -Recurse -File -Filter '*.dll' | Move-Item -Destination $srcDir -Force
+    Remove-Item -LiteralPath $rtTmp -Recurse -Force -ErrorAction SilentlyContinue
   }}
   $dst = Join-Path $root 'latest'
   $prev1 = Join-Path $root 'prev-1'
@@ -1113,7 +1127,7 @@ PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PATH
 
 json_esc() {{
-  printf '%s' "$1" | tr '\r\n' '  ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+  printf '%s' "$1" | tr '\000-\037' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }}
 
 set_prog() {{
@@ -1204,12 +1218,35 @@ size="$(printf '%s' "$pick" | cut -f 4)"
 digest="$(printf '%s' "$pick" | cut -f 5)"
 archive="$root/downloads/$name"
 
+want_hash="$(printf '%s' "$digest" | sed 's/^sha256://' | tr 'A-F' 'a-f')"
+got_hash=""
+verify_archive_hash() {{
+  got_hash=""
+  if [ "${{#want_hash}}" = "64" ]; then
+    set_prog true "校验" 100 "正在校验 sha256" false false "$tag" ""
+    if command -v shasum >/dev/null 2>&1; then
+      got_hash="$(shasum -a 256 "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
+    elif command -v sha256sum >/dev/null 2>&1; then
+      got_hash="$(sha256sum "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
+    fi
+    if [ -n "$got_hash" ] && [ "$got_hash" != "$want_hash" ]; then
+      return 1
+    fi
+  fi
+  return 0
+}}
+
 need_dl=1
 if [ -f "$archive" ] && [ "$size" -gt 0 ] 2>/dev/null; then
   cur_sz="$(wc -c < "$archive" 2>/dev/null | tr -d ' ')"
   if [ "$cur_sz" = "$size" ]; then
-    need_dl=0
-    set_prog true "下载" 100 "压缩包已存在，跳过下载" false false "$tag" ""
+    if verify_archive_hash; then
+      need_dl=0
+      touch "$archive" 2>/dev/null || true
+      set_prog true "下载" 100 "压缩包已存在，跳过下载" false false "$tag" ""
+    else
+      rm -f "$archive"
+    fi
   fi
 fi
 
@@ -1253,18 +1290,7 @@ if [ "$need_dl" = "1" ]; then
       fail "下载不完整：收到 $got / $size 字节"
     fi
   fi
-fi
-
-want_hash="$(printf '%s' "$digest" | sed 's/^sha256://' | tr 'A-F' 'a-f')"
-if [ "${{#want_hash}}" = "64" ]; then
-  set_prog true "校验" 100 "正在校验 sha256" false false "$tag" ""
-  got_hash=""
-  if command -v shasum >/dev/null 2>&1; then
-    got_hash="$(shasum -a 256 "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
-  elif command -v sha256sum >/dev/null 2>&1; then
-    got_hash="$(sha256sum "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
-  fi
-  if [ -n "$got_hash" ] && [ "$got_hash" != "$want_hash" ]; then
+  if ! verify_archive_hash; then
     rm -f "$archive"
     fail "sha256 不匹配：$got_hash"
   fi
@@ -1423,12 +1449,13 @@ pub(crate) fn build_unix_strata_install_script(prog_path: &str) -> String {
     format!(
         r#"#!/bin/sh
 set -u
+trap '' HUP
 prog={prog}
 PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PATH
 
 json_esc() {{
-  printf '%s' "$1" | tr '\r\n' '  ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+  printf '%s' "$1" | tr '\000-\037' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }}
 
 set_prog() {{
@@ -1625,21 +1652,28 @@ try {{
   $ver = [string]$j.version
   $exe = Join-Path $root ('Strata-' + $ver + '-windows-x64-setup.exe')
   $size = [int64]$p.size
+  $wantHash = if ($p.sha256) {{ ([string]$p.sha256).ToLower() }} else {{ '' }}
+  if ([string]::IsNullOrEmpty($wantHash)) {{ throw 'Strata 发布清单缺少 sha256 校验值' }}
   $ok = $false
   if ((Test-Path $exe) -and ((Get-Item $exe).Length -eq $size)) {{
-    $ok = $true
-    SetProg '下载' 100 '安装包已存在，跳过下载' $false $false $ver ''
+    SetProg '校验' 100 '正在校验缓存安装包 sha256' $false $false $ver ''
+    $cachedHash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+    if ($cachedHash -eq $wantHash) {{
+      $ok = $true
+      SetProg '下载' 100 '安装包已存在，跳过下载' $false $false $ver ''
+    }} else {{
+      Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+    }}
   }}
   if (-not $ok) {{
     SetProg '下载' 0 ('Strata ' + $ver) $false $false $ver ''
     Get-File $p.url $exe $size '下载' $ver
-  }}
-  SetProg '校验' 100 '正在校验 sha256' $false $false $ver ''
-  $h = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
-  $wantHash = if ($p.sha256) {{ ([string]$p.sha256).ToLower() }} else {{ '' }}
-  if ([string]::IsNullOrEmpty($wantHash) -or $h -ne $wantHash) {{
-    Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
-    throw ('sha256 不匹配：' + $h)
+    SetProg '校验' 100 '正在校验 sha256' $false $false $ver ''
+    $h = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLower()
+    if ($h -ne $wantHash) {{
+      Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+      throw ('sha256 不匹配：' + $h)
+    }}
   }}
   SetProg '安装' 100 '正在静默安装到程序目录' $false $false $ver ''
   # NSIS 规定 /D= 必须是最后一个参数且绝不能带引号，传单字符串可避免 PowerShell 对含空格路径自动加引号
@@ -1707,6 +1741,7 @@ mod tests {
     fn unix_strata_install_script_contains_official_url_and_heartbeat() {
         let sh = build_unix_strata_install_script("/tmp/ai launcher/engine-job.json");
         assert!(sh.starts_with("#!/bin/sh\n"));
+        assert!(sh.contains("trap '' HUP"));
         assert!(sh.contains("prog='/tmp/ai launcher/engine-job.json'"));
         assert!(sh.contains("https://github.com/Niko1221/Strata/releases/latest/download/install.sh"));
         assert!(sh.contains("hb_pid=$!"));
@@ -1722,6 +1757,8 @@ mod tests {
             "macOS Apple Silicon (Metal)",
         );
         assert!(sh.starts_with("#!/bin/sh\n"));
+        assert!(sh.contains("verify_archive_hash"));
+        assert!(sh.contains("touch \"$archive\""));
         assert!(sh.contains("llama-b*-bin-macos-arm64.tar.gz"));
         assert!(sh.contains("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20"));
         assert!(sh.contains("dst=\"$root/latest\""));
@@ -1863,7 +1900,7 @@ mod tests {
         assert!(ps.contains("cudart-llama-bin-win-"));
         assert!(ps.contains("-bin-win-(cuda-[^-]+)-(x64|arm64)\\.zip$"));
         assert!(ps.contains("$cudartZip"));
-        assert!(ps.contains("Expand-Archive -Path $cudartZip -DestinationPath $rtTmp -Force"));
+        assert!(ps.contains("Expand-Archive -LiteralPath $cudartZip -DestinationPath $rtTmp -Force"));
         assert!(ps.contains("$_.Name -like 'llama-*'"));
         assert!(ps.contains("$_.Name -like 'cudart-*'"));
     }

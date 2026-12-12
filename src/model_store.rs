@@ -270,7 +270,14 @@ impl LlamaModel {
         }
         if prev.api_key.trim() != curr.api_key.trim() {
             other.api_key = curr.api_key.trim().to_string();
+            if !active_is_strata && !other.api_key.is_empty() {
+                other.no_api_key = false;
+            }
         }
+    }
+
+    fn is_unseeded_profile(p: &EngineProfile) -> bool {
+        p.port.trim().is_empty() && p.params == ModelParams::default()
     }
 
     /// 把当前激活引擎的 `(port, params)` 同步快照到对应的独立参数舱，并将「本次修改过的相通参数」增量同步到另一引擎的参数舱。
@@ -296,25 +303,29 @@ impl LlamaModel {
         if is_strata {
             self.strata_profile = Some(profile);
             if let (Some(prev), Some(other)) = (prev_params.as_ref(), self.llama_profile.as_mut()) {
-                Self::sync_shared_params_to_other(
-                    true,
-                    is_s_file,
-                    prev,
-                    &self.params,
-                    &mut other.params,
-                );
+                if !Self::is_unseeded_profile(other) {
+                    Self::sync_shared_params_to_other(
+                        true,
+                        is_s_file,
+                        prev,
+                        &self.params,
+                        &mut other.params,
+                    );
+                }
             }
         } else {
             self.llama_profile = Some(profile);
             if let (Some(prev), Some(other)) = (prev_params.as_ref(), self.strata_profile.as_mut())
             {
-                Self::sync_shared_params_to_other(
-                    false,
-                    is_s_file,
-                    prev,
-                    &self.params,
-                    &mut other.params,
-                );
+                if !Self::is_unseeded_profile(other) {
+                    Self::sync_shared_params_to_other(
+                        false,
+                        is_s_file,
+                        prev,
+                        &self.params,
+                        &mut other.params,
+                    );
+                }
             }
         }
     }
@@ -479,7 +490,7 @@ impl LlamaModel {
         if np.drafting.trim().is_empty() && old.spec_type.to_ascii_lowercase().contains("mtp") {
             np.drafting = "auto".to_string();
         }
-        if np.api_key.trim().is_empty() && !old.api_key.trim().is_empty() {
+        if np.api_key.trim().is_empty() && !np.no_api_key && !old.api_key.trim().is_empty() {
             np.api_key = old.api_key.trim().to_string();
         }
         np
@@ -542,7 +553,8 @@ impl LlamaModel {
         } else {
             self.llama_profile.clone()
         };
-        if let Some(saved) = target_saved {
+        let unseeded = target_saved.as_ref().is_none_or(Self::is_unseeded_profile);
+        if let (Some(saved), false) = (target_saved.clone(), unseeded) {
             self.port = saved.port;
             self.params = saved.params;
             if new_resolved == "strata" {
@@ -560,6 +572,7 @@ impl LlamaModel {
             }
             EngineSwitchResult::Restored(new_resolved)
         } else {
+            let preserved_bench = target_saved.and_then(|s| s.bench);
             let seeded = if new_resolved == "llama" {
                 self.seed_llama_from_strata(&old_profile.params)
             } else {
@@ -571,13 +584,13 @@ impl LlamaModel {
                 self.strata_profile = Some(EngineProfile {
                     port: self.port.clone(),
                     params: self.params.clone(),
-                    bench: None,
+                    bench: preserved_bench,
                 });
             } else {
                 self.llama_profile = Some(EngineProfile {
                     port: self.port.clone(),
                     params: self.params.clone(),
-                    bench: None,
+                    bench: preserved_bench,
                 });
             }
             EngineSwitchResult::Seeded(new_resolved)
@@ -809,6 +822,11 @@ impl ModelStore {
         ModelStore::default()
     }
 
+    /// 用户主动从备份恢复有效模型库后，清除启动读取失败保护标志，允许保存新库。
+    pub fn clear_load_io_error() {
+        MODELS_LOAD_IO_FAILED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         if MODELS_LOAD_IO_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(std::io::Error::new(
@@ -866,8 +884,12 @@ impl ModelStore {
         }
     }
 
-    /// 新增或更新自定义调参预设（按 engine + name 不区分大小写去重）。
-    pub fn upsert_preset(&mut self, preset: TunePreset) {
+    /// 新增或更新自定义调参预设（按 engine + name 不区分大小写去重；空名称直接忽略）。
+    pub fn upsert_preset(&mut self, mut preset: TunePreset) {
+        preset.name = preset.name.trim().to_string();
+        if preset.name.is_empty() {
+            return;
+        }
         if let Some(existing) = self.presets.iter_mut().find(|p| {
             p.engine.eq_ignore_ascii_case(&preset.engine)
                 && p.name.eq_ignore_ascii_case(&preset.name)
@@ -1273,5 +1295,38 @@ mod tests {
         let legacy: EngineBench = serde_json::from_str(r#"{"pp_tps":500.0,"tg_tps":95.2}"#).unwrap();
         assert_eq!(legacy.ttft_ms, 0);
         assert_eq!(legacy.peak_vram_gb, 0.0);
+    }
+
+    #[test]
+    fn test_ab_bench_before_first_switch_still_seeds_and_preserves_bench() {
+        let mut m = LlamaModel {
+            name: "Qwen4-AB-FirstSwitch".into(),
+            path: "E:/models/Qwen4-35B-A3B.gguf".into(),
+            arch: "qwen4exp".into(),
+            engine: "strata".into(),
+            port: "8195".into(),
+            params: ModelParams {
+                ctx: "64k".into(),
+                kv: "int8".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // 从未切到过 llama 时先跑 A/B 测速，写入仅含 bench 的占位 llama_profile
+        m.record_engine_bench_full("llama", 510.0, 108.5, 220, 18.2);
+        // 期间继续调整 Strata 公共参数，不应把空壳 llama_profile 误标为已初始化
+        m.params.ctx = "128k".into();
+        m.sync_active_profile();
+
+        // 首次真正切到 llama：仍应走 Seeded 迁移公共参数并补齐 ngl/fa/batch，同时保留测速记录
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Seeded("llama"));
+        assert_eq!(m.params.ngl, "99");
+        assert_eq!(m.params.fa, "on");
+        assert_eq!(m.params.batch, "2048");
+        assert_eq!(m.params.ctx, "131072");
+        assert_eq!(m.params.kv, "q8_0");
+        let lb = m.llama_profile.as_ref().unwrap().bench.as_ref().unwrap();
+        assert!((lb.tg_tps - 108.5).abs() < 0.01);
+        assert_eq!(lb.ttft_ms, 220);
     }
 }

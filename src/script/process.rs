@@ -166,7 +166,7 @@ fn launch_pids() -> &'static std::sync::Mutex<std::collections::HashMap<String, 
 }
 
 /// 查询某 PID 的进程启动身份指纹（记录与杀前比对，防 PID 复用误杀）：
-/// Windows=进程创建时间 FILETIME；macOS=`ps etimes` 秒数；Linux=/proc stat 的 starttime ticks。
+/// Windows=进程创建时间 FILETIME；macOS=`ps lstart` 启动时间；Linux=/proc stat 的 starttime ticks。
 /// 查不到（进程已退出）返回 None。
 fn process_start_ref(pid: u32) -> Option<String> {
     if pid == 0 {
@@ -199,9 +199,14 @@ fn process_start_ref(pid: u32) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         let mut cmd = crate::proc::hidden("ps");
-        cmd.args(["-o", "etimes=", "-p", &pid.to_string()]);
-        let (_, out) = crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(2), false);
-        out.trim().parse::<u64>().ok().map(|s| s.to_string())
+        cmd.args(["-o", "lstart=", "-p", &pid.to_string()]);
+        let (ok, out) = crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(2), false);
+        let s = out.trim();
+        if ok && !s.is_empty() {
+            Some(s.to_string())
+        } else {
+            None
+        }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -290,7 +295,7 @@ pub(super) fn collect_descendant_pids(root_pid: u32, ps_pid_ppid: &str) -> Vec<u
 
 /// 按 PID 精准结束进程（及其子进程树），避免按镜像名 `taskkill /IM` 误杀外部同名进程。
 pub fn kill_pid_tree(pid: u32) {
-    if pid == 0 {
+    if pid == 0 || pid == std::process::id() {
         return;
     }
     #[cfg(target_os = "windows")]
@@ -313,7 +318,7 @@ pub fn kill_pid_tree(pid: u32) {
         term.arg("-TERM").args(&pid_args);
         let _ = crate::system::run_cmd_timeout(term, std::time::Duration::from_secs(3), false);
         for _ in 0..5 {
-            if !pid_alive(pid) {
+            if targets.iter().all(|&p| !pid_alive(p)) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
@@ -333,17 +338,18 @@ pub fn kill_pid_tree(pid: u32) {
             c.args(args);
             let _ = crate::system::run_cmd_timeout(c, std::time::Duration::from_secs(3), false);
         };
-        // Linux 引擎用 setsid 启动时 pid 即进程组长：先向进程组和直接子进程发 SIGTERM，再兜底 SIGKILL
+        // Linux 引擎用 setsid 启动时 pid 即进程组长：先向进程组和直接子进程发 SIGTERM，
+        // 等待期间同时检查进程组内是否仍有存活子进程（防止外壳 bash 先退出导致子引擎漏发 SIGKILL）
         run_quick("kill", &["-TERM", "--", &pg]);
         run_quick("pkill", &["-TERM", "-P", &s]);
         run_quick("kill", &["-TERM", &s]);
         for _ in 0..5 {
-            if !pid_alive(pid) {
+            if !pid_alive(pid) && !pgid_alive(pid) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
-        if pid_alive(pid) {
+        if pid_alive(pid) || pgid_alive(pid) {
             run_quick("kill", &["-KILL", "--", &pg]);
             run_quick("pkill", &["-KILL", "-P", &s]);
             run_quick("kill", &["-KILL", &s]);
@@ -377,16 +383,85 @@ pub fn kill_launch_pid(key: &str) -> bool {
 
 /// 若该条目记录了监听端口，顺带收掉仍占着该端口的子服务进程（解决 Strata cmd 退出后子服务残留）。
 /// 杀前校验进程指纹（引擎二进制名 / 命令行命中 AI 引擎特征），绝不误杀恰好占用该端口的外部服务。
-fn kill_recorded_port_owner(key: &str) {
+fn kill_recorded_port_owner(key: &str) -> bool {
     if let Some(port) = port_override_for(key) {
         if let Some((pid, pname)) = port_proc(&port) {
+            if pid == std::process::id() {
+                return false;
+            }
             let snap = crate::system::all_processes();
             let cmdline = super::launch::find_cmdline_for_pid(&snap, pid);
             if super::launch::is_killable_engine_proc(&pname, &cmdline, None) {
                 kill_pid_tree(pid);
+                return true;
             }
         }
     }
+    false
+}
+
+/// 判断 LAUNCH_PIDS 中的脚本路径 key 是否属于对话类脚本（llama / strata）。
+fn is_dialog_script_path(path: &Path) -> bool {
+    let kind = read_script_text(path)
+        .and_then(|c| {
+            parse_meta(&c, "@kind")
+                .as_deref()
+                .map(ScriptKind::from_str)
+                .or_else(|| detect_kind_from_content(&c))
+        })
+        .or_else(|| detect_kind_from_dir(&scripts_dir(), path))
+        .or_else(|| detect_kind_from_path(path));
+    kind.is_some_and(|k| kind_group(k) == 0)
+}
+
+/// 停止由本启动器拉起的对话类脚本（scripts/llama 与 scripts/strata），避免统一路由冷启模型库模型时发生显存 OOM 或端口冲突。
+pub fn kill_owned_dialog_script_pids() -> bool {
+    let (pids, snap) = launch_pids()
+        .lock()
+        .ok()
+        .map(|mut g| {
+            let keys: Vec<String> = g
+                .keys()
+                .filter(|k| {
+                    !k.starts_with("m:")
+                        && !k.starts_with("tune:")
+                        && is_dialog_script_path(Path::new(k))
+                })
+                .cloned()
+                .collect();
+            let mut out = Vec::new();
+            for k in keys {
+                if let Some(p) = g.remove(&k) {
+                    out.push((k, p));
+                }
+            }
+            let snap = if out.is_empty() { None } else { Some(g.clone()) };
+            (out, snap)
+        })
+        .unwrap_or_default();
+    if let Some(s) = snap {
+        save_launch_pids(&s);
+    }
+    let mut killed_any = false;
+    for (k, rec) in pids {
+        let prev_port = port_override_for(&k);
+        if launch_pid_still_ours(&rec) {
+            kill_pid_tree(rec.pid);
+            killed_any = true;
+        }
+        if kill_recorded_port_owner(&k) {
+            killed_any = true;
+        }
+        clear_port_override(&k);
+        clear_launch_mark(&k);
+        if let Some(pt) = prev_port {
+            metrics::set_port_api_key(&pt, "");
+        }
+    }
+    if killed_any {
+        invalidate_port_cache();
+    }
+    killed_any
 }
 
 /// 仅停止本启动器「模型库直启」拉起的进程（key 以 `m:` 开头），不碰任何外部进程。
@@ -470,38 +545,40 @@ pub fn kill_all_owned_pids() {
     invalidate_port_cache();
 }
 
-/// 这个脚本当初起的 cmd 还活着吗？活着才认领它占着的端口。
+/// 这个脚本当初起的 cmd 还活着吗？同时校验进程启动身份指纹，防 OS PID 复用导致假「运行/加载中」。
 pub fn launch_pid_alive(key: &str) -> bool {
-    let pid = match launch_pids().lock() {
+    let rec = match launch_pids().lock() {
         Ok(g) => match g.get(key) {
-            Some(rec) => rec.pid,
+            Some(rec) => rec.clone(),
             None => return false,
         },
         Err(_) => return false,
     };
-    pid_alive_cached(pid)
+    launch_pid_still_ours_cached(&rec)
 }
 
-fn pid_alive_cached(pid: u32) -> bool {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<u32, (std::time::Instant, bool)>>,
-    > = std::sync::OnceLock::new();
+type LaunchPidAliveCache =
+    std::sync::Mutex<std::collections::HashMap<(u32, String), (std::time::Instant, bool)>>;
+
+fn launch_pid_still_ours_cached(rec: &LaunchPidRec) -> bool {
+    static CACHE: std::sync::OnceLock<LaunchPidAliveCache> = std::sync::OnceLock::new();
     let now = std::time::Instant::now();
+    let cache_key = (rec.pid, rec.start_ref.clone());
     let c = CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
     if let Ok(g) = c.lock() {
-        // 2 秒内同一个 pid 只查一次（按 PID 独立计时，避免第 1 个刷新后其余 PID 永不过期）
-        if let Some((t, v)) = g.get(&pid) {
+        // 2 秒内同一个 (pid, start_ref) 只查一次
+        if let Some((t, v)) = g.get(&cache_key) {
             if now.duration_since(*t) < std::time::Duration::from_millis(2000) {
                 return *v;
             }
         }
     }
-    let alive = pid_alive(pid);
+    let alive = launch_pid_still_ours(rec);
     if let Ok(mut g) = c.lock() {
         if g.len() > 128 {
             g.retain(|_, (t, _)| now.duration_since(*t) < std::time::Duration::from_secs(30));
         }
-        g.insert(pid, (now, alive));
+        g.insert(cache_key, (now, alive));
     }
     alive
 }
@@ -514,6 +591,52 @@ pub(super) fn parse_unix_ps_stat_alive(stat: &str) -> bool {
         return false;
     }
     !matches!(s.chars().next(), Some('Z') | Some('X') | Some('x'))
+}
+
+/// 解析 Linux `/proc/<pid>/stat` 判断该进程是否仍存活且属于目标进程组 `target_pgid`（纯函数，便于单测）。
+#[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
+pub(super) fn parse_linux_proc_stat_pgrp_alive(stat: &str, target_pgid: u32) -> bool {
+    let Some(rp) = stat.rfind(')') else {
+        return false;
+    };
+    let mut it = stat[rp + 1..].split_whitespace();
+    let Some(state) = it.next() else {
+        return false;
+    };
+    if matches!(state.chars().next(), Some('Z') | Some('X') | Some('x') | None) {
+        return false;
+    }
+    let _ppid = it.next();
+    it.next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some_and(|pg| pg == target_pgid)
+}
+
+/// Linux 检查进程组 `pgid` 内是否仍有任意非僵尸存活成员。
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn pgid_alive(pgid: u32) -> bool {
+    if pgid == 0 {
+        return false;
+    }
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) {
+                if parse_linux_proc_stat_pgrp_alive(&stat, pgid) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    let mut cmd = crate::proc::hidden("kill");
+    cmd.args(["-0", "--", &format!("-{}", pgid)]);
+    let (ok, _) = crate::system::run_cmd_timeout(cmd, std::time::Duration::from_secs(2), false);
+    ok
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -695,15 +818,83 @@ pub(super) fn parse_lsof_pcn(text: &str) -> Vec<(String, u32, String)> {
 }
 
 #[cfg(target_os = "macos")]
-fn lsof_listening_entries() -> Vec<(String, u32, String)> {
+fn lsof_listening_entries_checked() -> Option<Vec<(String, u32, String)>> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
     let mut cmd = crate::proc::hidden("lsof");
-    cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]);
-    let (_, text) = crate::system::run_cmd_timeout(
-        cmd,
-        std::time::Duration::from_secs(5),
-        false,
-    );
-    parse_lsof_pcn(&text)
+    cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]) 
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    let out_rx = child.stdout.take().map(|out| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take(MAX_BYTES).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let err_rx = child.stderr.take().map(|err| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.take(MAX_BYTES).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let pid = child.id();
+                    if pid > 1 {
+                        let _ = crate::proc::hidden("kill")
+                            .args(["-KILL", "--", &format!("-{}", pid)])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let grace = std::time::Duration::from_secs(2);
+    let stdout = out_rx
+        .and_then(|r| r.recv_timeout(grace).ok())
+        .unwrap_or_default();
+    let stderr = err_rx
+        .and_then(|r| r.recv_timeout(grace).ok())
+        .unwrap_or_default();
+    // lsof 在无任何监听套接字时以状态码 1 退出且 stderr 为空，属于正常空结果
+    if status.success() || (status.code() == Some(1) && stderr.is_empty()) {
+        let text = String::from_utf8_lossy(&stdout);
+        Some(parse_lsof_pcn(&text))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn lsof_listening_entries() -> Vec<(String, u32, String)> {
+    lsof_listening_entries_checked().unwrap_or_default()
 }
 
 /// 端口上的 LISTENING 进程：(PID, 进程名)。
@@ -822,7 +1013,7 @@ fn cmd_port(cmd: &str) -> Option<String> {
     None
 }
 
-fn proc_matches_kind(name: &str, cmd: &str, kind: ScriptKind) -> bool {
+pub(super) fn proc_matches_kind(name: &str, cmd: &str, kind: ScriptKind) -> bool {
     let low = name.to_lowercase();
     match kind {
         ScriptKind::Llama => low.starts_with("llama-server"),
@@ -834,7 +1025,14 @@ fn proc_matches_kind(name: &str, cmd: &str, kind: ScriptKind) -> bool {
             let c = cmd.to_lowercase();
             low.starts_with("strata") || (is_py && (c.contains("strata") || c.contains("serve.server")))
         }
-        ScriptKind::Diffusers => low.starts_with("sd-server") || low == "sd.exe" || low == "sd",
+        ScriptKind::Diffusers => {
+            let is_py = low.starts_with("python") || low.starts_with("pythonw");
+            let c = cmd.to_lowercase();
+            low.starts_with("sd-server")
+                || low == "sd.exe"
+                || low == "sd"
+                || (is_py && (c.contains("serve_saya.py") || c.contains("diffusers")))
+        }
         ScriptKind::Sd => {
             let is_py = low.starts_with("python") || low.starts_with("pythonw");
             let c = cmd.to_lowercase();
@@ -1029,7 +1227,10 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
         // 它们一起变「加载中」——所以命令行里能解析出端口时，必须等于本脚本端口。
         procs.lines().any(|l| {
             let (_, cmd) = split_proc_line(l);
-            s.model_files.iter().all(|f| cmd.contains(f.as_str()))
+            let cmd_low = cmd.to_ascii_lowercase();
+            s.model_files
+                .iter()
+                .all(|f| cmd_low.contains(&f.to_ascii_lowercase()))
                 && cmd_port(cmd).is_none_or(|p| p == actual.as_str())
         })
     } else {
@@ -1041,21 +1242,27 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
                     || ((nl.starts_with("python") || nl.starts_with("pythonw"))
                         && (cmd.contains("strata") || cmd.contains("serve.server")))
             }),
-            ScriptKind::Sd => {
-                has_proc(procs, &["sd-server.exe", "sd-server", "_saya-proxy"])
+            ScriptKind::Sd => procs.lines().any(|l| {
+                let (n, cmd) = split_proc_line(l);
+                let nl = n.to_ascii_lowercase();
+                let cl = cmd.to_ascii_lowercase();
+                (nl.starts_with("python") || nl.starts_with("pythonw"))
+                    && cl.contains("comfyui")
+                    && cl.contains("main.py")
+                    // 端口对得上才算：本机可能同时有 8081 和 8188 两个 ComfyUI
+                    && cmd_port(cmd).is_none_or(|p| p == actual.as_str())
+            }),
+            ScriptKind::Diffusers => {
+                has_proc(procs, &["sd-server.exe", "sd-server", "sd.exe", "sd", "_saya-proxy"])
                     || procs.lines().any(|l| {
                         let (n, cmd) = split_proc_line(l);
-                        n.to_ascii_lowercase().starts_with("python")
-                            && cmd.contains("ComfyUI")
-                            && cmd.contains("main.py")
-                            // 端口对得上才算：本机可能同时有 8081 和 8188 两个 ComfyUI
+                        let nl = n.to_ascii_lowercase();
+                        let cl = cmd.to_ascii_lowercase();
+                        (nl.starts_with("python") || nl.starts_with("pythonw"))
+                            && (cl.contains("serve_saya.py") || cl.contains("diffusers"))
                             && cmd_port(cmd).is_none_or(|p| p == actual.as_str())
                     })
             }
-            ScriptKind::Diffusers => procs.lines().any(|l| {
-                let (n, cmd) = split_proc_line(l);
-                n.to_ascii_lowercase().starts_with("python") && cmd.contains("serve_saya.py")
-            }),
             ScriptKind::Llama => has_proc(procs, &["llama-server.exe", "llama-server"]),
         }
     };
@@ -1113,13 +1320,13 @@ fn listening_port_pids() -> std::sync::Arc<PortMap> {
             let _guard = crate::proc::StaticBusyGuard::new(&REFRESHING);
             let fresh = collect_listening_ports();
             if let Ok(mut g) = cell.lock() {
-                // 采集失败（偶尔被安全软件拦）时保留上一次的结果，避免状态全灭
-                let keep = if fresh.is_empty() {
-                    Arc::clone(&g.1)
+                // 仅在采集命令本身失败（None）时保留上一次缓存，避免安全软件偶发拦截导致状态全灭；
+                // 采集成功但为空（Some(empty)）说明所有端口已释放，必须如实刷新。
+                if let Some(fresh) = fresh {
+                    *g = (Some(Instant::now()), Arc::new(fresh));
                 } else {
-                    Arc::new(fresh)
-                };
-                *g = (Some(Instant::now()), keep);
+                    g.0 = Some(Instant::now());
+                }
             }
         });
     }
@@ -1133,17 +1340,18 @@ pub(super) fn listening_ports() -> std::collections::HashSet<String> {
     listening_port_pids().keys().cloned().collect()
 }
 
-fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
+fn collect_listening_ports() -> Option<std::collections::HashMap<String, u32>> {
     let mut map = std::collections::HashMap::new();
     #[cfg(target_os = "windows")]
     {
         let mut cmd = crate::proc::hidden(sys_tool("netstat"));
         cmd.args(["-ano"]);
-        let (_, text) = crate::system::run_cmd_timeout(
+        let (ok, text) = crate::system::run_cmd_timeout(
             cmd,
             std::time::Duration::from_secs(5),
             false,
         );
+        let mut collected_ok = ok;
         for line in text.lines() {
             let mut it = line.split_whitespace();
             if it.next() != Some("TCP") {
@@ -1175,7 +1383,7 @@ fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
             }
         }
         // netstat 不可用时的兜底：PowerShell 直接列监听端口与 OwningProcess
-        if map.is_empty() {
+        if !collected_ok && map.is_empty() {
             let mut ps = crate::proc::hidden(sys_tool("powershell"));
             ps.args([
                 "-NoProfile",
@@ -1183,11 +1391,12 @@ fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
                 "-Command",
                 "Get-NetTCPConnection -State Listen | ForEach-Object { \"$($_.LocalPort) $($_.OwningProcess)\" }",
             ]);
-            let (_, text) = crate::system::run_cmd_timeout(
+            let (ps_ok, text) = crate::system::run_cmd_timeout(
                 ps,
                 std::time::Duration::from_secs(5),
                 false,
             );
+            collected_ok = ps_ok;
             for line in text.lines() {
                 let mut it = line.split_whitespace();
                 let Some(p) = it.next() else { continue };
@@ -1197,10 +1406,14 @@ fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
                 }
             }
         }
+        if !collected_ok && map.is_empty() {
+            return None;
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        for (p, pid, _) in lsof_listening_entries() {
+        let entries = lsof_listening_entries_checked()?;
+        for (p, pid, _) in entries {
             map.entry(p)
                 .and_modify(|v| {
                     if *v == 0 && pid != 0 {
@@ -1214,11 +1427,14 @@ fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
     {
         let mut cmd = crate::proc::hidden("ss");
         cmd.args(["-ltnp"]);
-        let (_, text) = crate::system::run_cmd_timeout(
+        let (ok, text) = crate::system::run_cmd_timeout(
             cmd,
             std::time::Duration::from_secs(5),
             false,
         );
+        if !ok && text.is_empty() {
+            return None;
+        }
         for line in text.lines().skip(1) {
             let mut it = line.split_whitespace();
             if it.next() != Some("LISTEN") {
@@ -1244,7 +1460,7 @@ fn collect_listening_ports() -> std::collections::HashMap<String, u32> {
             }
         }
     }
-    map
+    Some(map)
 }
 
 /// 端口是否在监听。走 1.2 秒缓存的监听端口映射，微秒级（仅用于 UI 展示）。
@@ -1262,11 +1478,15 @@ pub fn port_listening_fresh(port: &str) -> bool {
     if p.is_empty() {
         return false;
     }
-    let fresh = std::sync::Arc::new(collect_listening_ports());
-    if let Ok(mut g) = port_cache().lock() {
-        *g = (Some(std::time::Instant::now()), std::sync::Arc::clone(&fresh));
+    if let Some(fresh) = collect_listening_ports() {
+        let fresh = std::sync::Arc::new(fresh);
+        if let Ok(mut g) = port_cache().lock() {
+            *g = (Some(std::time::Instant::now()), std::sync::Arc::clone(&fresh));
+        }
+        fresh.contains_key(p)
+    } else {
+        listening_port_pids().contains_key(p)
     }
-    fresh.contains_key(p)
 }
 /// 查明是谁占着端口，给「端口已占用」的提示补一句人话。
 pub fn port_owner(port: &str) -> String {
@@ -1441,7 +1661,10 @@ pub(super) fn match_model_in_procs_with_cfg(
     owned_by_launcher: bool,
     matched_cfg: Option<&std::path::Path>,
 ) -> bool {
-    if procs.is_empty() || pid == 0 {
+    if pid == 0 {
+        return false;
+    }
+    if procs.is_empty() {
         return false;
     }
     let name = std::path::Path::new(&model.path)
@@ -1542,10 +1765,60 @@ pub fn model_loading(model: &crate::model_store::LlamaModel, procs: &str) -> boo
         && !launch_pid_alive(&key)
         && !launch_in_flight(&key);
     if has_dead_pid {
+        clear_launch_pid(&key);
         clear_launch_mark(&key);
         clear_port_override(&key);
         return false;
     }
     launch_pid_alive(&key) || launch_recent(&key)
 }
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    #[test]
+    fn test_proc_matches_kind_diffusers_and_sd_alignment() {
+        assert!(proc_matches_kind("sd-server", "sd-server --port 8292", ScriptKind::Diffusers));
+        assert!(proc_matches_kind("sd.exe", "sd.exe --port 8292", ScriptKind::Diffusers));
+        assert!(proc_matches_kind("python3", "python3 serve_saya.py --port 8292", ScriptKind::Diffusers));
+        assert!(proc_matches_kind("python3", "python3 -m diffusers_srv --port 8292", ScriptKind::Diffusers));
+        assert!(!proc_matches_kind("python3", "python3 ComfyUI/main.py --port 8188", ScriptKind::Diffusers));
+
+        assert!(proc_matches_kind("python3", "python3 ComfyUI/main.py --port 8188", ScriptKind::Sd));
+        assert!(!proc_matches_kind("sd-server", "sd-server --port 8292", ScriptKind::Sd));
+        assert!(!proc_matches_kind("python3", "python3 serve_saya.py --port 8292", ScriptKind::Sd));
+
+        assert_eq!(detect_kind_from_content("sd-server --port 8292 -m flux.gguf"), Some(ScriptKind::Diffusers));
+        assert_eq!(detect_kind_from_content("python3 serve_saya.py --port 8292"), Some(ScriptKind::Diffusers));
+        assert_eq!(detect_kind_from_content("stable-diffusion-cli --port 8292"), Some(ScriptKind::Diffusers));
+        assert_eq!(detect_kind_from_content("python3 ComfyUI/main.py --port 8188"), Some(ScriptKind::Sd));
+    }
+
+    #[test]
+    fn test_parse_linux_proc_stat_pgrp_alive() {
+        // 正常存活且 pgrp 命中（含带空格和括号的进程名）
+        assert!(parse_linux_proc_stat_pgrp_alive(
+            "4321 (llama server (1)) S 1 4000 4000 0 -1 4194304",
+            4000
+        ));
+        // 僵尸进程 Z / 已死 X 必须视为不存活
+        assert!(!parse_linux_proc_stat_pgrp_alive(
+            "4321 (llama-server) Z 1 4000 4000 0 -1",
+            4000
+        ));
+        assert!(!parse_linux_proc_stat_pgrp_alive(
+            "4321 (llama-server) X 1 4000 4000 0 -1",
+            4000
+        ));
+        // 属于其它进程组不命中
+        assert!(!parse_linux_proc_stat_pgrp_alive(
+            "4321 (llama-server) R 1 9999 9999 0 -1",
+            4000
+        ));
+        // 畸形输出安全返回 false
+        assert!(!parse_linux_proc_stat_pgrp_alive("malformed", 4000));
+    }
+}
+
 

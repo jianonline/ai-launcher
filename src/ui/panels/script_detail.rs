@@ -90,10 +90,10 @@ impl App {
         // 运行时指标（状态下方一排小方块，一直显示，无数据 -/-）
         // llama 从日志字段 + /metrics 解析；strata 直接通过 HTTP GET /v1/telemetry 拉取（零子进程）。
         if s.kind == ScriptKind::Strata && (s.running || s.loading) {
-            if s.running {
+            let cur_skey = script::script_key(&s);
+            if s.running && !self.strata_stream.is_connected_for(&cur_skey) {
                 self.spawn_strata_probe(ui.ctx(), &s);
             }
-            let cur_skey = script::script_key(&s);
             let snap = self
                 .strata_cache
                 .lock()
@@ -116,7 +116,7 @@ impl App {
                 .context
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| dash.clone());
-            let occ = match (snap.held_tokens, snap.context) {
+            let occ = match (snap.max_slot_held_tokens.or(snap.held_tokens), snap.context) {
                 (Some(h), Some(c)) if c > 0 => {
                     format!("{:.0}%", (h as f64 / c as f64) * 100.0)
                 }
@@ -186,12 +186,15 @@ impl App {
             open_browser: self.config.open_browser,
         };
         *switch_paths = Some(paths.clone());
-        let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let action_busy = self.engine_action_busy();
         ui.horizontal_wrapped(|ui| {
             if s.running || s.loading {
                 if ui
                     .add_enabled(!action_busy, egui::Button::new(i18n::t("停止")).min_size(egui::vec2(110.0, 40.0)))
                     .clicked()
+                    && !self
+                        .ab_bench_busy
+                        .load(std::sync::atomic::Ordering::SeqCst)
                     && !self
                         .switch_busy
                         .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -228,8 +231,11 @@ impl App {
                     invalidate_script_health_cache(&s.path);
                     self.set_msg(crate::tf!("启动失败：{}", reason), true);
                 } else if !self
-                    .switch_busy
-                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    .ab_bench_busy
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    && !self
+                        .switch_busy
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
                     let s2 = s.clone();
                     let tkey = script::script_key(&s);
@@ -248,17 +254,19 @@ impl App {
                     let all_scripts = self.scripts.clone();
                     let paths2 = paths.clone();
                     let lan_port = self.lan_port_for(s.kind);
+                    let residents = self.config.router_resident_models.clone();
                     let busy = self.switch_busy.clone();
                     let slot = self.switch_result.clone();
                     let ctx2 = ctx.clone();
                     self.set_msg(crate::tf!("正在启动 {} 号…", no), false);
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(busy);
-                        let res = script::start_script(
+                        let res = script::start_script_keeping(
                             &s2,
                             &all_scripts,
                             &paths2,
                             lan_port.as_deref(),
+                            &residents,
                         );
                         let failed = res.is_err();
                         let msg = res.unwrap_or_else(|e| e);
@@ -411,7 +419,9 @@ impl App {
                                                     }
                                                 }
                                             }
+                                            self.strata_params_num = None;
                                         }
+                                        invalidate_script_health_cache(&s.path);
                                         self.edit_script_port = p.clone();
                                         self.edit_script_port_key =
                                             Some(script::script_key(&s));
@@ -569,9 +579,16 @@ impl App {
                                             &old_key,
                                             &new_path.to_string_lossy(),
                                         );
+                                        invalidate_script_health_cache(&s.path);
+                                        self.edit_key = None;
+                                        self.edit_script_port_key = None;
+                                        self.strata_params_num = None;
+                                        self.tune_num = None;
+                                        self.comfy_num = None;
                                         self.selected =
                                             Some(SelectedItem::Script(new_path));
                                         self.refresh();
+                                        self.refresh_selected_log();
                                         self.set_msg(
                                             tf!("已把「{}」归到 {}", s.name, k.label()),
                                             false,

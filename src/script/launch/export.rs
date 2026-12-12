@@ -82,14 +82,17 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         .name
         .chars()
         .map(|c| {
-            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_whitespace() {
+            if c.is_control()
+                || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || c.is_whitespace()
+            {
                 '-'
             } else {
                 c
             }
         })
         .collect();
-    let safe_name = safe_raw.trim_matches('-');
+    let safe_name = safe_raw.trim_matches(|c| c == '-' || c == '.');
     let safe_name = if safe_name.is_empty() { "model" } else { safe_name };
     let ext = if is_win { "bat" } else { "sh" };
     let mut dst = dir.join(format!("{:02}-{}.{}", next_num, safe_name, ext));
@@ -122,6 +125,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     let note_clean = note_clean.trim().to_string();
 
     let mut lines: Vec<String> = Vec::new();
+    let bat_set_esc = |s: &str| s.replace(['\r', '\n', '"'], "").replace('%', "%%");
     if is_win {
         lines.push("@echo off".to_string());
         lines.push(format!("rem @kind {}", kind.meta_token()));
@@ -131,7 +135,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         if !note_clean.is_empty() {
             lines.push(format!("rem @note {}", note_clean.replace('%', "%%")));
         }
-        lines.push(format!("set \"PORT={}\"", port.replace('%', "%%")));
+        lines.push(format!("set \"PORT={}\"", bat_set_esc(&port)));
         lines.push("if \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"".to_string());
     } else {
         lines.push("#!/usr/bin/env bash".to_string());
@@ -141,7 +145,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         if !note_clean.is_empty() {
             lines.push(format!("# @note {}", note_clean));
         }
-        lines.push(format!("PORT=\"${{PORT:-{}}}\"", port));
+        lines.push(format!("PORT=\"${{PORT:-{}}}\"", sh_dquote_escape(&port)));
         lines.push("LAN_HOST=\"${LAN_HOST:-127.0.0.1}\"".to_string());
     }
 
@@ -149,8 +153,13 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         if let Some((cfg_path, work_dir, python, server_py)) = matched_strata {
             let cfg_raw = cfg_path.display().to_string();
             let cfg_clean = cfg_raw.strip_prefix(r"\\?\").unwrap_or(&cfg_raw).to_string();
+            let cfg_out = if is_win {
+                cfg_clean.replace('%', "%%")
+            } else {
+                cfg_clean
+            };
             let comment_prefix = if is_win { "rem" } else { "#" };
-            lines.push(format!("{} @config {}", comment_prefix, cfg_clean));
+            lines.push(format!("{} @config {}", comment_prefix, cfg_out));
             let global_key = crate::script::global_strata_api_key();
             let mut args = build_strata_config_server_args(
                 server_py,
@@ -176,24 +185,29 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             let joined_args: String = args
                 .iter()
                 .map(|a| {
-                    if !is_win && (a == "${PORT}" || a == "${LAN_HOST}") {
+                    if is_win {
+                        bat_quote_arg(a)
+                    } else if a == "${PORT}" || a == "${LAN_HOST}" {
                         format!("\"{}\"", a)
                     } else {
-                        shell_quote_arg(a)
+                        sh_quote_arg(a)
                     }
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
             if is_win {
                 if !work_dir.trim().is_empty() {
-                    lines.push(format!("cd /d \"{}\"", work_dir.trim().replace('%', "%%")));
+                    lines.push(format!(
+                        "cd /d \"{}\"",
+                        work_dir.trim().replace('%', "%%").replace('"', "")
+                    ));
                 }
-                lines.push(format!("{} {}", shell_quote_arg(&python.replace('%', "%%")), joined_args));
+                lines.push(format!("{} {}", bat_quote_arg(&python.replace('%', "%%")), joined_args));
             } else {
                 if !work_dir.trim().is_empty() {
-                    lines.push(format!("cd {}", shell_quote_arg(work_dir.trim())));
+                    lines.push(format!("cd {}", sh_quote_arg(work_dir.trim())));
                 }
-                lines.push(format!("exec {} {}", shell_quote_arg(python), joined_args));
+                lines.push(format!("exec {} {}", sh_quote_arg(python), joined_args));
             }
         } else {
             let mut args = build_strata_direct_args(model, "__AI_PORT__", false);
@@ -221,10 +235,12 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             let joined_args: String = args
                 .iter()
                 .map(|a| {
-                    if !is_win && (a == "${PORT}" || a == "${STRATA_ACCESS}") {
+                    if is_win {
+                        bat_quote_arg(a)
+                    } else if a == "${PORT}" || a == "${STRATA_ACCESS}" {
                         format!("\"{}\"", a)
                     } else {
-                        shell_quote_arg(a)
+                        sh_quote_arg(a)
                     }
                 })
                 .collect::<Vec<_>>()
@@ -238,18 +254,16 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 lines.push("set \"STRATA_ACCESS=local\"".to_string());
                 lines.push("if \"%LAN_HOST%\"==\"0.0.0.0\" set \"STRATA_ACCESS=lan\"".to_string());
                 lines.push("if \"%STRATA%\"==\"\" if exist \"%~dp0..\\strata-path.bat\" call \"%~dp0..\\strata-path.bat\"".to_string());
-                lines.push(format!("if \"%STRATA%\"==\"\" set \"STRATA={}\"", fallback_bin.replace('%', "%%")));
-                let is_cmd = fallback_bin.to_ascii_lowercase().ends_with(".cmd")
-                    || fallback_bin.to_ascii_lowercase().ends_with(".bat");
-                if is_cmd {
-                    lines.push(format!("call \"%STRATA%\" {}", joined_args));
-                } else {
-                    lines.push(format!("\"%STRATA%\" {}", joined_args));
-                }
+                lines.push(format!("if \"%STRATA%\"==\"\" set \"STRATA={}\"", bat_set_esc(fallback_bin)));
+                // strata-path.bat 指向 control\bin\strata.cmd；在 cmd 中统一用 call 同时兼容 .cmd/.bat 与 .exe
+                lines.push(format!("call \"%STRATA%\" {}", joined_args));
             } else {
                 lines.push("STRATA_ACCESS=local".to_string());
                 lines.push("if [ \"$LAN_HOST\" = \"0.0.0.0\" ]; then STRATA_ACCESS=lan; fi".to_string());
-                lines.push(format!("STRATA_BIN=\"${{STRATA_BIN:-{}}}\"", fallback_bin));
+                lines.push(format!(
+                    "STRATA_BIN=\"${{STRATA_BIN:-{}}}\"",
+                    sh_dquote_escape(fallback_bin)
+                ));
                 lines.push(format!("exec \"$STRATA_BIN\" {}", joined_args));
             }
         }
@@ -279,10 +293,12 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         let joined_args: String = args
             .iter()
             .map(|a| {
-                if !is_win && (a == "${PORT}" || a == "${LAN_HOST}") {
+                if is_win {
+                    bat_quote_arg(a)
+                } else if a == "${PORT}" || a == "${LAN_HOST}" {
                     format!("\"{}\"", a)
                 } else {
-                    shell_quote_arg(a)
+                    sh_quote_arg(a)
                 }
             })
             .collect::<Vec<_>>()
@@ -292,11 +308,13 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             if !llama_bin_dir.trim().is_empty() {
                 lines.push(format!(
                     "if \"%LLAMA_DIR%\"==\"\" set \"LLAMA_DIR={}\"",
-                    llama_bin_dir.trim().replace('%', "%%")
+                    bat_set_esc(llama_bin_dir.trim())
                 ));
             }
-            // LLAMA_DIR 为空时回退 PATH 中的 llama-server.exe，避免拼出 "\llama-server.exe" 必败
-            lines.push("if \"%LLAMA_DIR%\"==\"\" (set \"LLAMA_EXE=llama-server.exe\") else (set \"LLAMA_EXE=%LLAMA_DIR%\\llama-server.exe\")".to_string());
+            // LLAMA_DIR 为空时回退 PATH 中的 llama-server.exe，避免拼出 "\llama-server.exe" 必败；
+            // 不使用括号块 else (...)，避免路径含 ')'（如 Program Files (x86)）时提前截断批处理块
+            lines.push("set \"LLAMA_EXE=llama-server.exe\"".to_string());
+            lines.push("if not \"%LLAMA_DIR%\"==\"\" set \"LLAMA_EXE=%LLAMA_DIR%\\llama-server.exe\"".to_string());
             lines.push(format!("\"%LLAMA_EXE%\" {}", joined_args));
         } else {
             let fallback_dir = llama_bin_dir.trim();
@@ -305,7 +323,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             } else {
                 lines.push(format!(
                     "LLAMA_BIN=\"${{LLAMA:-{}}}/llama-server\"",
-                    fallback_dir
+                    sh_dquote_escape(fallback_dir)
                 ));
             }
             lines.push(format!("exec \"$LLAMA_BIN\" {}", joined_args));
@@ -375,6 +393,7 @@ mod launch_export_tests {
         assert!(bat_text.contains("rem @kind strata"));
         assert!(bat_text.contains("rem @name Inkling-2"));
         assert!(bat_text.contains("rem @port 8195"));
+        assert!(bat_text.contains("call \"%STRATA%\""));
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -435,6 +454,29 @@ mod launch_export_tests {
         assert!(sh.contains("--port \"${PORT}\""));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_strata_model_preset_sanitizes_illegal_filename_chars() {
+        let m = LlamaModel {
+            name: " Qwen3-8B:Q4/K_M\\test ".into(),
+            params: ModelParams {
+                ctx: "128k".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(super::direct::strata_model_preset(&m), "Qwen3-8B-Q4-K_M-test-128k");
+
+        let empty_m = LlamaModel {
+            name: ":::".into(),
+            params: ModelParams {
+                ctx: "  ".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(super::direct::strata_model_preset(&empty_m), "model-128k");
     }
 }
 

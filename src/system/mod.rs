@@ -1,5 +1,5 @@
 //! 系统状态探测：显存、温度、GPU 利用率、进程列表。
-//! 跨平台：Linux 读 sysfs（AMD ROCm），Windows 读 nvidia-smi。
+//! 跨平台：Linux 优先 AMD ROCm sysfs 并回退 NVIDIA nvidia-smi，Windows 读 nvidia-smi / 性能计数器，macOS 读 IOAccelerator / vm_stat。
 
 
 #[derive(Clone)]
@@ -30,10 +30,8 @@ impl SystemStatus {
             probe_macos_memory()
         }
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        Self {
-            vram: read_vram(),
-            temp: read_temp(),
-            util: read_gpu_util(),
+        {
+            probe_linux_gpu()
         }
     }
 }
@@ -46,11 +44,9 @@ pub(super) fn run_strata_cmd(bin: &str, args: &[&str]) -> String {
         let low = bin.to_ascii_lowercase();
         if low.ends_with(".cmd") || low.ends_with(".bat") {
             // 拒绝含 cmd 元字符的路径/参数，防范 cmd /c 重解析拆分命令
-            let has_meta = |s: &str| {
-                s.chars()
-                    .any(|c| matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '\r' | '\n'))
-            };
-            if has_meta(bin) || args.iter().any(|a| has_meta(a)) {
+            if crate::proc::has_win_cmd_meta(bin)
+                || args.iter().any(|a| crate::proc::has_win_cmd_meta(a))
+            {
                 return String::new();
             }
             let c = crate::proc::win_cmd_batch(bin, args);

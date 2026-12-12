@@ -251,6 +251,12 @@ pub fn switched_msg_for(code: &str) -> String {
         if let Some(opt) = reg.options.iter().find(|o| o.code == norm) {
             return opt.switched_msg.clone();
         }
+        let base = norm.split('-').next().unwrap_or("");
+        if !base.is_empty() {
+            if let Some(opt) = reg.options.iter().find(|o| o.code == base) {
+                return opt.switched_msg.clone();
+            }
+        }
     }
     builtin_zh_option().switched_msg
 }

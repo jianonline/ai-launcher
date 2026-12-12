@@ -106,10 +106,34 @@ fn ts() -> String {
 
 #[cfg(not(windows))]
 fn ts() -> String {
+    use std::ffi::{c_char, c_int, c_long};
+    #[repr(C)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
+    }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let t = secs as c_long;
+    let mut tm: Tm = unsafe { std::mem::zeroed() };
+    let ptr = unsafe { localtime_r(&t, &mut tm) };
+    if !ptr.is_null() {
+        return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    }
     let rem = secs % 86_400;
     let hh = rem / 3600;
     let mm = (rem % 3600) / 60;
@@ -403,10 +427,38 @@ fn run_wrapped(cmd: &[String]) -> i32 {
     }
 
     // 心跳：引擎长时间没日志时提示一次，免得看着像死机。
+    // Unix 下注册 SIGINT/SIGTERM 标志，确保 --wrap 被终止时能同步清理独立进程组内的子引擎，不留孤儿。
+    #[cfg(unix)]
+    let stop_flag = {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn handle_stop(_sig: std::ffi::c_int) {
+            STOP_REQUESTED.store(true, Ordering::Relaxed);
+        }
+        extern "C" {
+            fn signal(sig: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+        }
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        unsafe {
+            signal(2 /* SIGINT */, handle_stop);
+            signal(15 /* SIGTERM */, handle_stop);
+        }
+        &STOP_REQUESTED
+    };
+
+    let mut ticks: u32 = 0;
     loop {
-        std::thread::sleep(Duration::from_millis(1000));
+        std::thread::sleep(Duration::from_millis(200));
+        #[cfg(unix)]
+        if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         if child.try_wait().ok().flatten().is_some() {
             break;
+        }
+        ticks = ticks.wrapping_add(1);
+        if !ticks.is_multiple_of(5) {
+            continue;
         }
         let maybe_hint = {
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,9 +505,27 @@ fn run_wrapped(cmd: &[String]) -> i32 {
     {
         let pgid = child.id();
         if pgid > 1 {
+            let target = format!("-{}", pgid);
             let _ = crate::proc::hidden("kill")
-                .args(["-TERM", "--", &format!("-{}", pgid)])
+                .args(["-TERM", "--", &target])
                 .status();
+            let mut alive = false;
+            for _ in 0..12 {
+                let st = crate::proc::hidden("kill")
+                    .args(["-0", "--", &target])
+                    .status();
+                if !st.map(|s| s.success()).unwrap_or(false) {
+                    alive = false;
+                    break;
+                }
+                alive = true;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if alive {
+                let _ = crate::proc::hidden("kill")
+                    .args(["-KILL", "--", &target])
+                    .status();
+            }
         }
     }
 

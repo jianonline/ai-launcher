@@ -258,14 +258,14 @@ mod imp {
         pub fn try_recv(&self) -> Option<TrayCmd> {
             self.rx.try_recv().ok()
         }
-    }
 
-    impl Drop for TrayHandle {
-        fn drop(&mut self) {
+        /// 显式移除托盘图标并销毁消息窗口（用于 `std::process::exit` 等跳过 `Drop` 的退出路径）。
+        pub fn cleanup(&self) {
             self.stop.store(true, Ordering::SeqCst);
             let raw = self.hwnd.swap(0, Ordering::SeqCst);
             if raw != 0 {
                 unsafe {
+                    remove_icon(raw as HWND);
                     PostMessageW(raw as HWND, WM_CLOSE, 0, 0);
                 }
             }
@@ -274,6 +274,12 @@ mod imp {
                     *g = None;
                 }
             }
+        }
+    }
+
+    impl Drop for TrayHandle {
+        fn drop(&mut self) {
+            self.cleanup();
         }
     }
 }
@@ -295,6 +301,8 @@ mod imp {
         pub fn try_recv(&self) -> Option<TrayCmd> {
             None
         }
+
+        pub fn cleanup(&self) {}
     }
 }
 

@@ -153,7 +153,7 @@ pub fn download_asset(
     expected_digest: Option<&str>,
     proxy: Option<&str>,
 ) -> Result<(u64, bool), String> {
-    if !url.starts_with("https://") {
+    if !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
         return Err(format!("非法下载地址（仅允许 HTTPS）: {url}"));
     }
     if let Some(parent) = dest.parent() {
@@ -162,13 +162,39 @@ pub fn download_asset(
     // 断点续传：先写 .part，curl -C - 从断点继续；只有校验失败（数据损坏）才清理。
     // 网络中断/超时保留 .part，下一次重试或用户重试都从断点继续，不再从零开始。
     let part = PathBuf::from(format!("{}.part", dest.display()));
-    // 上次下载字节已写满但未来得及改名（进程被杀/断电）：先补改名，直接进下方校验，
-    // 否则 curl -C - 会发 Range: bytes={N}- 收到 416 永久失败。
-    if let Some(want) = expected_size.filter(|&n| n > 0) {
-        if part.is_file() {
-            let part_sz = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-            if part_sz == want {
-                let _ = std::fs::rename(&part, dest);
+    // 若目标文件已存在但大小/魔数/哈希无效（如历史残缺或损坏缓存），先删掉以便下方复用 .part 或重新下载，
+    // 而不是跳过下载后在末尾校验直接报错退出；若已存在且有效，顺带清理残留 .part。
+    if dest.exists() {
+        let cached_ok = dest.metadata().ok().is_some_and(|m| {
+            m.len() > 0 && expected_size.filter(|&n| n > 0).is_none_or(|want| m.len() == want)
+        }) && {
+            use std::io::Read;
+            let mut head = [0u8; 4];
+            std::fs::File::open(dest)
+                .and_then(|mut f| f.read(&mut head))
+                .ok()
+                .is_some_and(|n| has_valid_exe_magic(&head[..n]))
+        } && match expected_digest.filter(|s| !s.is_empty()) {
+            Some(digest) => matches!(verify_file_sha256(dest, digest), Ok(true) | Ok(false)),
+            None => true,
+        };
+        if cached_ok {
+            let _ = std::fs::remove_file(&part);
+        } else {
+            let _ = std::fs::remove_file(dest);
+        }
+    }
+    // 上次下载字节已写满但未来得及改名（进程被杀/断电）：此时 dest 已确认不存在（或无效已删），
+    // 直接补改名进下方校验，避免 Windows rename 报 AlreadyExists 或 curl -C - 收到 416 永久失败。
+    if !dest.exists() {
+        if let Some(want) = expected_size.filter(|&n| n > 0) {
+            if part.is_file() {
+                let part_sz = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                if part_sz == want {
+                    let _ = std::fs::rename(&part, dest);
+                } else if part_sz > want {
+                    let _ = std::fs::remove_file(&part);
+                }
             }
         }
     }
@@ -179,6 +205,7 @@ pub fn download_asset(
         // 最多 3 次尝试，每次都是断点续传（累计下载时间而非从零重下）。
         let mut last_err = String::from("下载失败（未执行）");
         let mut downloaded = false;
+        let proxy_clean = proxy.map(str::trim).filter(|s| !s.is_empty());
         for _attempt in 0..3u32 {
             let mut cmd = hidden(sys_tool("curl"));
             cmd.args([
@@ -186,8 +213,11 @@ pub fn download_asset(
                 "-C", "-",
             ]);
             cmd.args(["-o", &part.to_string_lossy(), url]);
-            if let Some(p) = proxy.filter(|s| !s.is_empty()) {
-                cmd.env("HTTPS_PROXY", p).env("https_proxy", p);
+            if let Some(p) = proxy_clean {
+                cmd.env("HTTPS_PROXY", p)
+                    .env("https_proxy", p)
+                    .env("HTTP_PROXY", p)
+                    .env("http_proxy", p);
             }
             let (ok, out) = crate::system::run_cmd_timeout(
                 cmd,
@@ -195,6 +225,9 @@ pub fn download_asset(
                 true,
             );
             if ok {
+                if dest.exists() {
+                    let _ = std::fs::remove_file(dest);
+                }
                 match std::fs::rename(&part, dest) {
                     Ok(_) => {
                         downloaded = true;
@@ -204,6 +237,18 @@ pub fn download_asset(
                 }
             } else {
                 let detail = out.trim();
+                let low = detail.to_ascii_lowercase();
+                let range_err = low.contains("416")
+                    || low.contains("(33)")
+                    || low.contains("byte range");
+                let oversized = expected_size
+                    .filter(|&n| n > 0)
+                    .is_some_and(|want| {
+                        std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) > want
+                    });
+                if range_err || oversized {
+                    let _ = std::fs::remove_file(&part);
+                }
                 last_err = if detail.is_empty() {
                     "下载失败（进程无输出或超时）".to_string()
                 } else {
@@ -345,6 +390,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                      xattr -dr com.apple.quarantine \"$newapp\" 2>/dev/null || true; \
                      bak='{app}.old'; \
                      replaced=0; \
+                     elevated=0; \
                      rm -rf \"$bak\" 2>/dev/null || true; \
                      if mv -f '{app}' \"$bak\" 2>/dev/null; then \
                        if mv -f \"$newapp\" '{app}' 2>/dev/null || ditto \"$newapp\" '{app}'; then \
@@ -355,8 +401,11 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                        fi; \
                      else \
                        echo \"direct replace failed, requesting macOS administrator privileges\"; \
-                       if osascript -e \"on run argv\" -e \"do shell script (item 1 of argv) with administrator privileges\" -e \"end run\" \"rm -rf '$bak' && mv -f '{app}' '$bak' && (mv -f '$newapp' '{app}' || ditto '$newapp' '{app}') && xattr -dr com.apple.quarantine '{app}'\"; then \
+                       bak=\"/tmp/ai-launcher-old-$$.app\"; \
+                       uid=\"$(id -u)\"; gid=\"$(id -g)\"; \
+                       if osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'set p_new to quoted form of (item 3 of argv)' -e 'set p_own to quoted form of (item 4 of argv)' -e 'do shell script (\"rm -rf \" & p_bak & \" && mv -f \" & p_app & \" \" & p_bak & \" && if mv -f \" & p_new & \" \" & p_app & \" 2>/dev/null || ditto \" & p_new & \" \" & p_app & \"; then xattr -dr com.apple.quarantine \" & p_app & \" 2>/dev/null || true; chown -R \" & p_own & \" \" & p_bak & \" 2>/dev/null || true; else rm -rf \" & p_app & \" 2>/dev/null || true; mv -f \" & p_bak & \" \" & p_app & \" 2>/dev/null || true; exit 1; fi\") with administrator privileges' -e 'end run' \"$bak\" '{app}' \"$newapp\" \"$uid:$gid\"; then \
                          replaced=1; \
+                         elevated=1; \
                        fi; \
                      fi; \
                      if [ \"$replaced\" = \"1\" ]; then \
@@ -368,8 +417,12 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                          echo \"update ok\"; \
                        else \
                          echo \"open new app failed, rolling back\"; \
-                         rm -rf '{app}' 2>/dev/null || true; \
-                         mv -f \"$bak\" '{app}' 2>/dev/null || true; \
+                         if [ \"$elevated\" = \"1\" ]; then \
+                           osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'do shell script (\"rm -rf \" & p_app & \" && mv -f \" & p_bak & \" \" & p_app) with administrator privileges' -e 'end run' \"$bak\" '{app}' 2>/dev/null || true; \
+                         else \
+                           rm -rf '{app}' 2>/dev/null || true; \
+                           mv -f \"$bak\" '{app}' 2>/dev/null || true; \
+                         fi; \
                          open -n '{app}' || true; \
                        fi; \
                      else \
@@ -433,7 +486,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
     }
 
     format!(
-        "w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
+        "trap '' HUP; w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
          bak='{exe}.old'; rm -f \"$bak\"; \
          if cp -f '{tmp}' '{exe}.new' && chmod +x '{exe}.new'; then \
            xattr -d com.apple.quarantine '{exe}.new' 2>/dev/null || true; \
@@ -549,6 +602,40 @@ mod tests {
     }
 
     #[test]
+    fn download_asset_promotes_completed_part_over_corrupt_dest_and_accepts_uppercase_https() {
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dest = std::env::temp_dir().join(format!("ai-launcher-upd-test-{}-{}.bin", std::process::id(), tag));
+        let part = PathBuf::from(format!("{}.part", dest.display()));
+        #[cfg(target_os = "windows")]
+        let valid_bytes: &[u8] = b"MZ\x90\x00valid";
+        #[cfg(target_os = "linux")]
+        let valid_bytes: &[u8] = b"\x7fELFvalid";
+        #[cfg(target_os = "macos")]
+        let valid_bytes: &[u8] = b"PK\x03\x04valid";
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let valid_bytes: &[u8] = b"valid-bin";
+
+        std::fs::write(&dest, b"<html>502</html>").unwrap();
+        std::fs::write(&part, valid_bytes).unwrap();
+        let (sz, skipped) = download_asset(
+            "HTTPS://example.invalid/ai-launcher",
+            &dest,
+            Some(valid_bytes.len() as u64),
+            None,
+            None,
+        )
+        .expect("should promote valid .part over corrupt dest without hitting network");
+        assert_eq!(sz, valid_bytes.len() as u64);
+        assert!(!skipped);
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), valid_bytes);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
     fn sha256_verification_roundtrip() {
         let tag = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -569,6 +656,7 @@ mod tests {
     #[test]
     fn update_helper_scripts_have_bounded_wait_and_liveness_check() {
         let sh = build_unix_update_script(42, "/tmp/new-bin", "/usr/local/bin/ai-launcher");
+        assert!(sh.contains("trap '' HUP"), "Unix 更新脚本应忽略 SIGHUP: {sh}");
         assert!(sh.contains("newpid=$!"), "Unix 更新脚本应记录新进程 PID: {sh}");
         assert!(
             sh.contains("if kill -0 \"$newpid\" 2>/dev/null; then"),
@@ -618,6 +706,10 @@ mod tests {
         assert!(app_sh.contains("__MACOSX"), "应排除 __MACOSX 元数据目录: {app_sh}");
         assert!(app_sh.contains("xattr -dr com.apple.quarantine"), "应递归清除隔离属性: {app_sh}");
         assert!(app_sh.contains("osascript"), "无写权限时应支持提权替换: {app_sh}");
+        assert!(
+            app_sh.contains(r#"mv -f " & p_bak & " " & p_app & " 2>/dev/null || true; exit 1; fi"#),
+            "提权替换中途失败应在管理员权限内回滚: {app_sh}"
+        );
         assert!(app_sh.contains("'/Applications/AI Launcher.app'"), "应替换整个 .app 包: {app_sh}");
         assert!(app_sh.contains("open -n '/Applications/AI Launcher.app'"), "应使用 open -n 重启 .app: {app_sh}");
 

@@ -57,6 +57,7 @@ impl App {
                 .and_then(script::load_strata_extra_from_config)
                 .unwrap_or_default();
             self.strata_extra_saved = self.strata_extra_cfg.clone();
+            self.strata_extra_origin = self.strata_extra_cfg.clone();
         }
         // 轮询后台「查看调参计划」输出
         if let Some((plan_key, plan_out)) =
@@ -105,6 +106,7 @@ impl App {
                 None => script::StrataTuneParams::from_content(&s.read_content()),
             };
             self.strata_params_saved = Some(parsed.clone());
+            self.strata_params_origin = Some(parsed.clone());
             self.strata_params = Some(parsed);
         }
         let custom_strata_presets: Vec<(String, model_store::ModelParams)> = self
@@ -515,8 +517,45 @@ impl App {
         }
         let p_snapshot = p.clone();
         if strata_reset {
-            self.strata_params_num = None;
-            invalidate_script_health_cache(&s.path);
+            if let Some(orig) = self.strata_params_origin.clone() {
+                if let Some(cfg) = self.strata_cfg_path.clone() {
+                    match script::save_strata_params_to_config(&cfg, &orig) {
+                        Ok(_) => {
+                            self.strata_params = Some(orig.clone());
+                            self.strata_params_saved = Some(orig);
+                            invalidate_matched_strata_cfg_cache();
+                            invalidate_script_health_cache(&s.path);
+                            strata_pending_msg = Some((i18n::t("已还原启动参数").to_string(), false));
+                        }
+                        Err(e) => {
+                            strata_pending_msg = Some((crate::tf!("还原失败：{}", e), true));
+                        }
+                    }
+                } else if can_write_script_launch {
+                    let content = s.read_content();
+                    let fresh = script::apply_strata_tune(&content, &orig);
+                    if fresh != content {
+                        match s.write_content(&fresh) {
+                            Ok(_) => {
+                                self.strata_params = Some(orig.clone());
+                                self.strata_params_saved = Some(orig);
+                                invalidate_script_health_cache(&s.path);
+                                strata_pending_msg = Some((i18n::t("已还原启动参数").to_string(), false));
+                            }
+                            Err(e) => {
+                                strata_pending_msg = Some((crate::tf!("还原失败：{}", e), true));
+                            }
+                        }
+                    } else {
+                        self.strata_params = Some(orig.clone());
+                        self.strata_params_saved = Some(orig);
+                        strata_pending_msg = Some((i18n::t("已还原启动参数").to_string(), false));
+                    }
+                } else {
+                    self.strata_params = Some(orig.clone());
+                    self.strata_params_saved = Some(orig);
+                }
+            }
         } else if self.strata_params_saved.as_ref() != Some(&p_snapshot)
             && self.autosave_ready(ui.ctx())
         {
@@ -527,7 +566,10 @@ impl App {
                         invalidate_matched_strata_cfg_cache();
                         invalidate_script_health_cache(&s.path);
                     }
-                    Err(e) => strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true)),
+                    Err(e) => {
+                        self.strata_params_saved = Some(p_snapshot);
+                        strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
+                    }
                 }
             } else if can_write_script_launch {
                 let content = s.read_content();
@@ -538,36 +580,47 @@ impl App {
                             self.strata_params_saved = Some(p_snapshot);
                             invalidate_script_health_cache(&s.path);
                         }
-                        Err(e) => strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true)),
+                        Err(e) => {
+                            self.strata_params_saved = Some(p_snapshot);
+                            strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
+                        }
                     }
                 } else {
                     self.strata_params_saved = Some(p_snapshot);
                 }
+            } else {
+                self.strata_params_saved = Some(p_snapshot);
             }
         }
         if let Some((mname, sp)) = sync_strata_to_model {
-            if let Some(entry) = self
+            if let Some(idx) = self
                 .model_store
                 .models
-                .iter_mut()
-                .find(|x| x.name == mname)
+                .iter()
+                .position(|x| x.name == mname)
             {
-                script::sync_strata_params_to_model(entry, &sp);
+                let prev_models = self.model_store.models.clone();
+                script::sync_strata_params_to_model(&mut self.model_store.models[idx], &sp);
                 if self.save_models() {
                     self.edit_key = None;
                     strata_pending_msg = Some((crate::tf!("已将参数同步到模型库：{}", mname), false));
+                } else {
+                    self.model_store.models = prev_models;
                 }
             }
         }
         if let Some((name, sp)) = save_strata_preset {
+            let prev_presets = self.model_store.presets.clone();
             self.model_store.upsert_preset(model_store::TunePreset {
                 name: name.clone(),
                 engine: "strata".to_string(),
                 params: script::strata_params_to_model_params(&sp),
             });
-            self.preset_name_buf.clear();
             if self.save_models() {
+                self.preset_name_buf.clear();
                 strata_pending_msg = Some((crate::tf!("已保存自定义预设：{}", name), false));
+            } else {
+                self.model_store.presets = prev_presets;
             }
         }
         if let Some((msg, err)) = strata_pending_msg {

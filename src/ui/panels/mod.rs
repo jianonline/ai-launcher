@@ -9,6 +9,7 @@ mod model_form;
 mod script_detail;
 mod sidebar;
 mod sidebar_actions;
+pub(crate) mod strata_monitor;
 pub(crate) mod telemetry_chart;
 
 pub(super) struct CentralActionState {
@@ -31,9 +32,16 @@ impl eframe::App for App {
                 }
                 tray::TrayCmd::StopAll => {
                     if !self
-                        .switch_busy
-                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                        .ab_bench_busy
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        && !self
+                            .switch_busy
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
                     {
+                        self.router.clear_active();
+                        if let Ok(mut g) = self.llama_stats_cache.lock() {
+                            *g = None;
+                        }
                         let scripts_snap = self.scripts.clone();
                         let models_snap: Vec<LlamaModel> = self
                             .model_store
@@ -238,6 +246,7 @@ impl eframe::App for App {
         let th = theme::Theme::from_ctx(ctx);
         self.draw_top_bar(ctx, th);
         self.draw_sidebar(ctx, th);
+        self.draw_strata_monitor_panel(ctx, th);
         self.draw_central_panel(ctx, th);
         self.handle_drag_and_drop(ctx);
         // 统计本帧 UI 实际构建耗时，而非空闲休眠间隔 stable_dt
@@ -342,6 +351,84 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(target) = self.active_strata_monitor_target() {
+                            let arrow = if self.strata_monitor_open { "▸" } else { "◂" };
+                            let alert_sev = if target.running() {
+                                self.strata_target_alert_severity(&target.cache_key())
+                            } else {
+                                None
+                            };
+                            let dot = match alert_sev {
+                                Some(_) => "⚠",
+                                None if target.running() => "●",
+                                None if target.loading() => "◐",
+                                None => "○",
+                            };
+                            let lbl = format!("{} {} {}", dot, i18n::t("Strata 监控"), arrow);
+                            let (txt_col, fill_col, stroke) = match alert_sev {
+                                Some(strata_monitor::StrataAlertSeverity::Crit) => (
+                                    theme::ERR,
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        theme::ERR.r(),
+                                        theme::ERR.g(),
+                                        theme::ERR.b(),
+                                        34,
+                                    ),
+                                    egui::Stroke::new(1.0_f32, theme::ERR),
+                                ),
+                                Some(strata_monitor::StrataAlertSeverity::Warn) => (
+                                    theme::WARN,
+                                    egui::Color32::from_rgba_unmultiplied(
+                                        theme::WARN.r(),
+                                        theme::WARN.g(),
+                                        theme::WARN.b(),
+                                        32,
+                                    ),
+                                    egui::Stroke::new(1.0_f32, theme::WARN),
+                                ),
+                                None => (
+                                    if self.strata_monitor_open {
+                                        theme::ACCENT
+                                    } else {
+                                        th.text_weak
+                                    },
+                                    if self.strata_monitor_open {
+                                        egui::Color32::from_rgba_unmultiplied(
+                                            theme::ACCENT.r(),
+                                            theme::ACCENT.g(),
+                                            theme::ACCENT.b(),
+                                            28,
+                                        )
+                                    } else {
+                                        th.bg
+                                    },
+                                    egui::Stroke::NONE,
+                                ),
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(lbl)
+                                    .size(11.5)
+                                    .color(txt_col)
+                                    .strong(),
+                            )
+                            .fill(fill_col)
+                            .stroke(stroke)
+                            .rounding(egui::Rounding::same(10.0));
+                            let hover = if ctx.screen_rect().width() < 920.0 {
+                                i18n::t("展开/折叠右侧 Strata 原生监控面板（当前窗口较窄，拉宽至 920px 以上自动显示）")
+                            } else {
+                                i18n::t("展开/折叠右侧 Strata 原生监控面板")
+                            };
+                            if ui.add(btn).on_hover_text(hover).clicked() {
+                                self.strata_monitor_open = !self.strata_monitor_open;
+                                self.config.strata_monitor_open = self.strata_monitor_open;
+                                let _ = self.save_config();
+                                if !self.strata_monitor_open {
+                                    self.strata_stream.stop();
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
                         if !self.message.is_empty() {
                             ui.label(
                                 egui::RichText::new(&self.message)
@@ -425,7 +512,7 @@ impl App {
                 .cloned()
                 .collect();
             if any_script_active || !running_models_now.is_empty() {
-                let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let action_busy = self.engine_action_busy();
                 egui::TopBottomPanel::bottom("runbar")
                     .frame(egui::Frame::none())
                     .show_inside(ui, |ui| {
@@ -511,9 +598,16 @@ impl App {
                                         )
                                         .clicked()
                                         && !self
+                                            .ab_bench_busy
+                                            .load(std::sync::atomic::Ordering::SeqCst)
+                                        && !self
                                             .switch_busy
                                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                                         {
+                                            self.router.clear_active();
+                                            if let Ok(mut g) = self.llama_stats_cache.lock() {
+                                                *g = None;
+                                            }
                                             let scripts_snap = self.scripts.clone();
                                             let models_snap = running_models_now.clone();
                                             let busy = self.switch_busy.clone();
@@ -605,11 +699,18 @@ impl App {
                         invalidate_script_health_cache(&self.scripts[idx].path);
                         self.set_msg(crate::tf!("启动失败：{}", reason), true);
                     } else if self
-                        .switch_busy
-                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                        .ab_bench_busy
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        || self
+                            .switch_busy
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
                     {
                         self.set_msg(i18n::t("正在切换模型，请稍候…"), false);
                     } else {
+                        self.router.clear_active();
+                        if let Ok(mut g) = self.llama_stats_cache.lock() {
+                            *g = None;
+                        }
                         let target = self.scripts[idx].clone();
                         let tpath = target.path.clone();
                         let tkey = script::script_key(&target);
@@ -715,6 +816,7 @@ impl App {
                     other_paths.push(p);
                 }
             }
+            let has_image = !image_files.is_empty();
             if let Some(img) = image_files.into_iter().next() {
                 let fname = img
                     .file_name()
@@ -766,7 +868,7 @@ impl App {
             }
             if !other_paths.is_empty() {
                 self.spawn_import_scan(ctx, other_paths, false);
-            } else if imported_strata.is_empty() && imported_scripts.is_empty() {
+            } else if !has_image && imported_strata.is_empty() && imported_scripts.is_empty() {
                 if let Some(e) = strata_err {
                     self.set_msg(e, true);
                 } else {

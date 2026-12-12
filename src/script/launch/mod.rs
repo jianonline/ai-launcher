@@ -11,11 +11,13 @@ pub use direct::{
     find_installed_strata_config_for_model, format_model_launch_command,
     invalidate_strata_config_match_cache, norm_path_cmp, read_strata_config_api_key,
     start_llama_direct, start_llama_direct_keeping, start_llama_direct_resident,
-    start_strata_direct, start_strata_direct_with_override, strata_config_matches_model_path,
-    strata_model_preset,
+    start_strata_direct, start_strata_direct_resident, start_strata_direct_with_override,
+    strata_config_matches_model_path, strata_model_preset,
 };
 pub use export::export_model_to_script;
-pub use script_run::{cleanup_stale_lan_copies, format_script_launch_command, start_script};
+pub use script_run::{
+    cleanup_stale_lan_copies, format_script_launch_command, start_script, start_script_keeping,
+};
 pub(crate) use stop::{find_cmdline_for_pid, is_killable_engine_proc};
 pub use stop::{
     clear_model_log, model_log_path_display, read_model_log_tail, stop_llama_direct, stop_script,
@@ -107,6 +109,49 @@ fn shell_quote_arg(arg: &str) -> String {
             .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '(' | ')'))
     {
         format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
+}
+
+/// POSIX sh 单引号安全转义（防止 `$` / `` ` `` / `\` 在双引号内被展开执行）。
+pub(super) fn sh_quote_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '\\' | '$' | '`' | '!' | '&' | '|' | ';' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | ']' | '#' | '~' | '{' | '}'
+                )
+        })
+    {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    } else {
+        arg.to_string()
+    }
+}
+
+/// POSIX sh 双引号参数内转义（用于 `${VAR:-default}` 等需保留变量展开的场景）。
+pub(super) fn sh_dquote_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`' | '}') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Windows `.bat` 安全参数加引号：保留 `%PORT%` 等纯变量引用，含空白或 cmd 元字符时用 `"..."` 包裹（不输出 cmd 不认的 `\"`）。
+pub(super) fn bat_quote_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(c, '&' | '|' | '<' | '>' | '^' | '(' | ')' | '"' | ';' | ',' | '=' | '!')
+        })
+    {
+        format!("\"{}\"", arg.replace('"', "\"\""))
     } else {
         arg.to_string()
     }

@@ -83,11 +83,23 @@ impl App {
                     })
                     .map(|m| m.name.clone())
                     .collect();
-                let reserved = vec![
+                let mut reserved = vec![
                     self.config.lan_port_chat.clone(),
                     self.config.lan_port_strata.clone(),
                     self.config.lan_port_draw.clone(),
                 ];
+                if self.config.router_enabled {
+                    reserved.push(self.config.router_port.clone());
+                }
+                let strata_hint = {
+                    let cached = self.strata_bin_cached();
+                    if cached.is_empty() {
+                        self.config.strata_path.clone()
+                    } else {
+                        cached
+                    }
+                };
+                let prev_models = self.model_store.models.clone();
                 let mut used_ports =
                     collect_used_ports(&self.model_store.models, &self.scripts, &reserved);
                 let mut fixed = 0usize;
@@ -97,6 +109,7 @@ impl App {
                         &active_names,
                         &mut used_ports,
                         &iss,
+                        &strata_hint,
                     ) {
                         fixed = 1;
                     }
@@ -108,6 +121,7 @@ impl App {
                                 &active_names,
                                 &mut used_ports,
                                 iss,
+                                &strata_hint,
                             )
                         {
                             fixed += 1;
@@ -120,6 +134,7 @@ impl App {
                         do_re_audit = true;
                         self.set_msg(crate::tf!("已自动修复 {} 项体检问题", fixed), false);
                     } else {
+                        self.model_store.models = prev_models;
                         do_re_audit = true;
                     }
                 } else {
@@ -128,13 +143,29 @@ impl App {
             }
             if do_re_audit {
                 let total_gb = parse_total_vram_gb(&self.status.vram);
-                let reserved = vec![
+                let mut reserved = vec![
                     self.config.lan_port_chat.clone(),
                     self.config.lan_port_strata.clone(),
                     self.config.lan_port_draw.clone(),
                 ];
-                self.health_issues =
-                    audit_models(&self.model_store.models, &self.scripts, total_gb, &reserved);
+                if self.config.router_enabled {
+                    reserved.push(self.config.router_port.clone());
+                }
+                let strata_hint = {
+                    let cached = self.strata_bin_cached();
+                    if cached.is_empty() {
+                        self.config.strata_path.clone()
+                    } else {
+                        cached
+                    }
+                };
+                self.health_issues = audit_models(
+                    &self.model_store.models,
+                    &self.scripts,
+                    total_gb,
+                    &reserved,
+                    &strata_hint,
+                );
             }
         }
         if !self.leftover_files.is_empty() {
@@ -323,6 +354,7 @@ impl App {
             if let Some(gi) = unify_idx {
                 if let Some(g) = self.dup_companions.get(gi).cloned() {
                     if let Some(canonical) = g.paths.first() {
+                        let prev_models = self.model_store.models.clone();
                         let redundant = &g.paths[1..];
                         let mut updated_models = 0usize;
                         for m in self.model_store.models.iter_mut() {
@@ -343,6 +375,9 @@ impl App {
                                 }
                             }
                             if touched {
+                                if m.llama_profile.is_some() || m.strata_profile.is_some() {
+                                    m.sync_active_profile();
+                                }
                                 updated_models += 1;
                             }
                         }
@@ -376,6 +411,8 @@ impl App {
                         let models_saved = updated_models == 0 || self.save_models();
                         if models_saved {
                             self.dup_companions.remove(gi);
+                        } else {
+                            self.model_store.models = prev_models;
                         }
                         if (updated_models > 0 || updated_cfgs > 0) && models_saved {
                             if updated_models > 0 {
@@ -579,12 +616,12 @@ impl App {
                         )
                         .small()
                     };
-                    let switch_busy_now =
-                        self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    let busy_now = self.engine_action_busy()
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
                     if ui
-                        .add_enabled(sel_n > 0 && !switch_busy_now, rem_btn)
-                        .on_hover_text(if switch_busy_now {
-                            i18n::t("正在启动或切换中，稍后再批量移除")
+                        .add_enabled(sel_n > 0 && !busy_now, rem_btn)
+                        .on_hover_text(if busy_now {
+                            i18n::t("正在启动、切换、测速或调优中，稍后再批量移除")
                         } else {
                             ""
                         })
@@ -612,6 +649,7 @@ impl App {
             if do_batch_tag {
                 let new_tags = parse_tags_input(&self.batch_tag_buf);
                 if !new_tags.is_empty() {
+                    let prev_models = self.model_store.models.clone();
                     let mut updated = 0usize;
                     for m in self.model_store.models.iter_mut() {
                         if self.library_selected.contains(&m.name) {
@@ -623,14 +661,19 @@ impl App {
                             updated += 1;
                         }
                     }
-                    if updated > 0 && self.save_models() {
-                        self.edit_key = None;
-                        self.batch_tag_buf.clear();
-                        self.set_msg(crate::tf!("已为 {} 个模型添加标签", updated), false);
+                    if updated > 0 {
+                        if self.save_models() {
+                            self.edit_key = None;
+                            self.batch_tag_buf.clear();
+                            self.set_msg(crate::tf!("已为 {} 个模型添加标签", updated), false);
+                        } else {
+                            self.model_store.models = prev_models;
+                        }
                     }
                 }
             }
             if do_batch_clear_tags {
+                let prev_models = self.model_store.models.clone();
                 let mut updated = 0usize;
                 for m in self.model_store.models.iter_mut() {
                     if self.library_selected.contains(&m.name) && !m.tags.is_empty() {
@@ -638,14 +681,19 @@ impl App {
                         updated += 1;
                     }
                 }
-                if updated > 0 && self.save_models() {
-                    self.edit_key = None;
-                    self.set_msg(crate::tf!("已清空 {} 个模型的自定义标签", updated), false);
-                } else if updated == 0 {
+                if updated > 0 {
+                    if self.save_models() {
+                        self.edit_key = None;
+                        self.set_msg(crate::tf!("已清空 {} 个模型的自定义标签", updated), false);
+                    } else {
+                        self.model_store.models = prev_models;
+                    }
+                } else {
                     self.set_msg(i18n::t("所选模型没有自定义标签"), false);
                 }
             }
             if let Some(eng) = batch_engine {
+                let prev_models = self.model_store.models.clone();
                 let mut updated = 0usize;
                 let mut skipped_strata = 0usize;
                 for m in self.model_store.models.iter_mut() {
@@ -661,23 +709,28 @@ impl App {
                         }
                     }
                 }
-                if updated > 0 && self.save_models() {
-                    self.edit_key = None;
-                    let msg = if skipped_strata > 0 {
-                        crate::tf!(
-                            "已批量更新 {} 个模型的引擎设置（跳过 {} 个仅支持 Strata 的 .strata 模型）",
-                            updated,
-                            skipped_strata
-                        )
+                if updated > 0 {
+                    if self.save_models() {
+                        self.edit_key = None;
+                        let msg = if skipped_strata > 0 {
+                            crate::tf!(
+                                "已批量更新 {} 个模型的引擎设置（跳过 {} 个仅支持 Strata 的 .strata 模型）",
+                                updated,
+                                skipped_strata
+                            )
+                        } else {
+                            crate::tf!("已批量更新 {} 个模型的引擎设置", updated)
+                        };
+                        self.set_msg(msg, false);
                     } else {
-                        crate::tf!("已批量更新 {} 个模型的引擎设置", updated)
-                    };
-                    self.set_msg(msg, false);
-                } else if updated == 0 && skipped_strata > 0 {
+                        self.model_store.models = prev_models;
+                    }
+                } else if skipped_strata > 0 {
                     self.set_msg(i18n::t(".strata 格式模型仅支持 Strata 引擎"), true);
                 }
             }
             if do_batch_repack_ports {
+                let prev_models = self.model_store.models.clone();
                 let active_names: std::collections::HashSet<String> = self
                     .model_store
                     .models
@@ -691,14 +744,23 @@ impl App {
                 let mut used_ports: std::collections::HashSet<String> = self
                     .scripts
                     .iter()
-                    .map(|s| s.port.clone())
+                    .map(|s| s.port.trim().to_string())
+                    .filter(|p| !p.is_empty())
                     .collect();
                 used_ports.insert(self.config.lan_port_chat.trim().to_string());
                 used_ports.insert(self.config.lan_port_strata.trim().to_string());
                 used_ports.insert(self.config.lan_port_draw.trim().to_string());
+                if self.config.router_enabled {
+                    used_ports.insert(self.config.router_port.trim().to_string());
+                }
                 for m in &self.model_store.models {
                     if !self.library_selected.contains(&m.name) || active_names.contains(&m.name) {
-                        used_ports.insert(m.port.clone());
+                        let eff = if m.port.trim().is_empty() {
+                            script::model_default_port(m).to_string()
+                        } else {
+                            m.port.trim().to_string()
+                        };
+                        used_ports.insert(eff);
                     }
                 }
                 let mut updated = 0usize;
@@ -712,15 +774,23 @@ impl App {
                         let ps = p.to_string();
                         used_ports.insert(ps.clone());
                         m.port = ps;
+                        if m.llama_profile.is_some() || m.strata_profile.is_some() {
+                            m.sync_active_profile();
+                        }
                         updated += 1;
                     }
                 }
-                if updated > 0 && self.save_models() {
-                    self.edit_key = None;
-                    self.set_msg(crate::tf!("已为 {} 个模型重排端口", updated), false);
+                if updated > 0 {
+                    if self.save_models() {
+                        self.edit_key = None;
+                        self.set_msg(crate::tf!("已为 {} 个模型重排端口", updated), false);
+                    } else {
+                        self.model_store.models = prev_models;
+                    }
                 }
             }
             if let Some(preset) = batch_apply_preset {
+                let prev_models = self.model_store.models.clone();
                 let mut applied = 0usize;
                 let mut skipped = 0usize;
                 for m in self.model_store.models.iter_mut() {
@@ -742,27 +812,41 @@ impl App {
                     if np.ngram.trim().is_empty() {
                         np.ngram = m.params.ngram.clone();
                     }
+                    if np.no_api_key {
+                        np.api_key.clear();
+                    } else if np.api_key.trim().is_empty() {
+                        np.api_key = m.params.api_key.clone();
+                        np.no_api_key = m.params.no_api_key;
+                    }
                     m.params = np;
+                    if m.llama_profile.is_some() || m.strata_profile.is_some() {
+                        m.sync_active_profile();
+                    }
                     applied += 1;
                 }
-                if applied > 0 && self.save_models() {
-                    self.edit_key = None;
-                    let msg = if skipped > 0 {
-                        crate::tf!(
-                            "已为 {} 个模型套用预设「{}」（跳过 {} 个不同引擎模型）",
-                            applied,
-                            preset.name,
-                            skipped
-                        )
+                if applied > 0 {
+                    if self.save_models() {
+                        self.edit_key = None;
+                        let msg = if skipped > 0 {
+                            crate::tf!(
+                                "已为 {} 个模型套用预设「{}」（跳过 {} 个不同引擎模型）",
+                                applied,
+                                preset.name,
+                                skipped
+                            )
+                        } else {
+                            crate::tf!("已为 {} 个模型套用预设「{}」", applied, preset.name)
+                        };
+                        self.set_msg(msg, false);
                     } else {
-                        crate::tf!("已为 {} 个模型套用预设「{}」", applied, preset.name)
-                    };
-                    self.set_msg(msg, false);
-                } else if applied == 0 {
+                        self.model_store.models = prev_models;
+                    }
+                } else {
                     self.set_msg(i18n::t("所选模型与该预设的引擎不匹配"), true);
                 }
             }
             if do_batch_rescan_comp {
+                let prev_models = self.model_store.models.clone();
                 let mut linked = 0usize;
                 let mut cleared = 0usize;
                 let mut comp_linked = 0usize;
@@ -774,44 +858,65 @@ impl App {
                         comp_linked += cl;
                     }
                 }
-                if (linked > 0 || cleared > 0 || comp_linked > 0) && self.save_models() {
-                    self.edit_key = None;
-                    self.set_msg(
-                        crate::tf!(
-                            "已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用",
-                            linked,
-                            comp_linked,
-                            cleared
-                        ),
-                        false,
-                    );
-                } else if linked == 0 && cleared == 0 && comp_linked == 0 {
+                if linked > 0 || cleared > 0 || comp_linked > 0 {
+                    if self.save_models() {
+                        self.edit_key = None;
+                        self.set_msg(
+                            crate::tf!(
+                                "已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用",
+                                linked,
+                                comp_linked,
+                                cleared
+                            ),
+                            false,
+                        );
+                    } else {
+                        self.model_store.models = prev_models;
+                    }
+                } else {
                     self.set_msg(i18n::t("所选模型未发现新的伴随或视觉文件"), false);
                 }
             }
             if do_batch_remove {
-                // 启动/切换线程进行中时，运行态标志尚未置位，跳过运行检查会误删刚点「启动」的模型
-                if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
-                    self.set_msg(i18n::t("正在启动或切换中，稍后再批量移除"), true);
+                // 启动/切换/A-B 测速/调优进行中时禁止批量移除，避免删掉目标模型
+                if self.engine_action_busy()
+                    || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.set_msg(i18n::t("正在启动、切换、测速或调优中，稍后再批量移除"), true);
                     return true;
                 }
                 let mut targets: Vec<String> = Vec::new();
+                let mut skipped = 0usize;
                 for m in self.model_store.models.iter() {
+                    if !self.library_selected.contains(&m.name) {
+                        continue;
+                    }
                     let (r, l, _) = self.model_state(m);
-                    if self.library_selected.contains(&m.name) && !r && !l {
+                    if r || l {
+                        skipped += 1;
+                    } else {
                         targets.push(m.name.clone());
                     }
                 }
                 let mut removed = 0usize;
                 for name in &targets {
                     if self.purge_model_ui_state(name).is_some() {
+                        self.library_selected.remove(name);
                         removed += 1;
                     }
                 }
                 if removed > 0 {
-                    self.library_selected.clear();
                     if self.save_models() {
-                        self.set_msg(crate::tf!("已批量移除 {} 个模型（不删除磁盘文件）", removed), false);
+                        let msg = if skipped > 0 {
+                            crate::tf!(
+                                "已批量移除 {} 个模型，跳过 {} 个运行中模型（不删除磁盘文件）",
+                                removed,
+                                skipped
+                            )
+                        } else {
+                            crate::tf!("已批量移除 {} 个模型（不删除磁盘文件）", removed)
+                        };
+                        self.set_msg(msg, false);
                     } else {
                         self.set_msg(
                             crate::tf!(
@@ -821,6 +926,8 @@ impl App {
                             true,
                         );
                     }
+                } else if skipped > 0 {
+                    self.set_msg(i18n::t("所选模型均在运行或加载中，请先停止后再移除"), true);
                 }
                 return true;
             }

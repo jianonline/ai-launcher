@@ -442,7 +442,8 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
                             .chars()
                             .next()
                             .is_some_and(|c| c.is_ascii_digit());
-                    let end = if is_next_flag { flag_m.end() } else { full.end() };
+                    let is_cont = !sep.contains('=') && (next_val == "^" || next_val == "\\");
+                    let end = if is_next_flag || is_cont { flag_m.end() } else { full.end() };
                     let rep = format!("{}{} {}", lead, matched_flag, v);
                     cur.replace_range(full.start()..end, &rep);
                     replaced = true;
@@ -459,13 +460,14 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
     (out, replaced)
 }
 
-/// 校验 API Key 是否安全（禁止空格、引号与 shell 元字符，防止破坏脚本命令行）。
+/// 校验 API Key 是否安全（禁止空格、控制字符、引号与 shell/cmd 元字符，防止破坏脚本命令行）。
 pub fn valid_api_key(s: &str) -> bool {
     !s.chars().any(|c| {
         c.is_whitespace()
+            || c.is_control()
             || matches!(
                 c,
-                '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '$' | '`' | '%'
+                '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '$' | '`' | '%' | '!'
             )
     })
 }
@@ -577,7 +579,7 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         (&["--cache-reuse"], &p.cache_reuse, false),
         (&["--split-mode", "-sm"], &p.split_mode, false),
         (&["--main-gpu", "-mg"], &p.main_gpu, false),
-        (&["--api-key"], &p.api_key, false),
+        (&["--api-key"], &p.api_key, true),
         (&["--reasoning", "-rea"], &p.think, true),
         (&["--reasoning-format"], &p.reasoning_format, true),
         (&["--reasoning-budget"], &p.reasoning_budget, false),
@@ -654,18 +656,38 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     };
     if p.vision == "off" {
         let prefix = if is_bat { "rem " } else { "# " };
-        let lines: Vec<String> = out
-            .lines()
-            .map(|raw| {
-                let line = raw.trim_end_matches('\r');
-                let t = line.trim_start();
-                if !is_script_comment(line) && (t.starts_with("--mmproj ") || t.starts_with("--mmproj=")) {
-                    format!("{}{}", prefix, line)
-                } else {
-                    line.to_string()
+        let mut lines: Vec<String> = Vec::new();
+        for raw in out.lines() {
+            let line = raw.trim_end_matches('\r');
+            let t = line.trim_start();
+            let prev_idx = lines.iter().rposition(|l: &String| !l.trim().is_empty());
+            let prev_cont = prev_idx.is_some_and(|i| {
+                let pt = lines[i].trim_end();
+                pt.ends_with('^') || pt.ends_with('\\')
+            });
+            if !is_script_comment(line) && (t.starts_with("--mmproj ") || t.starts_with("--mmproj=")) {
+                if prev_cont {
+                    let cur_cont = {
+                        let ct = line.trim_end();
+                        ct.ends_with('^') || ct.ends_with('\\')
+                    };
+                    if !cur_cont {
+                        if let Some(pi) = prev_idx {
+                            let stripped = lines[pi]
+                                .trim_end()
+                                .trim_end_matches(['^', '\\'])
+                                .trim_end()
+                                .to_string();
+                            lines[pi] = stripped;
+                        }
+                    }
+                    continue;
                 }
-            })
-            .collect();
+                lines.push(format!("{}{}", prefix, line));
+            } else {
+                lines.push(line.to_string());
+            }
+        }
         out = lines.join(nl);
         if trailing_nl {
             out.push_str(nl);
@@ -900,7 +922,7 @@ pub(in crate::script) fn remove_kv_flag_non_comment(content: &str, flag: &str) -
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
     let pat = format!(
-        r#"(?i)(?:^|\s){}(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|-\d\S*|[^\s^\\-]\S*))"#,
+        r#"(?i)(?:^|\s)["']?{}["']?(?:=(?:"[^"]*"|'[^']*'|\S+)|\s+(?:"[^"]*"|'[^']*'|\\\S+|-\d\S*|[^\s^\\-]\S*))"#,
         regex::escape(flag)
     );
     let Ok(re) = regex::Regex::new(&pat) else {
@@ -1217,6 +1239,37 @@ pub(crate) fn expand_script_vars(raw: &str, content: &str, script_dir: Option<&P
         out
     };
 
+    let replace_bare_var_ci = |input: &str, key_lower: &str, val: &str| -> String {
+        if key_lower.is_empty() {
+            return input.to_string();
+        }
+        let needle = format!("${}", key_lower);
+        let low = input.to_ascii_lowercase();
+        let mut out = String::with_capacity(input.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = low[cursor..].find(&needle) {
+            let pos = cursor + rel;
+            let end = pos + needle.len();
+            let boundary_ok = input[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+            if boundary_ok {
+                out.push_str(&input[cursor..pos]);
+                out.push_str(val);
+                cursor = end;
+            } else {
+                out.push_str(&input[cursor..end]);
+                cursor = end;
+            }
+        }
+        out.push_str(&input[cursor..]);
+        out
+    };
+
+    let mut sorted_vars: Vec<(&String, &String)> = vars.iter().collect();
+    sorted_vars.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+
     let mut out = raw.trim().trim_matches('"').trim_matches('\'').to_string();
     for _ in 0..3 {
         let before = out.clone();
@@ -1224,7 +1277,8 @@ pub(crate) fn expand_script_vars(raw: &str, content: &str, script_dir: Option<&P
             out = replace_ci(&out, "%~dp0", dp);
         }
         if !home.is_empty() {
-            out = out.replace("${HOME}", &home).replace("$HOME", &home);
+            out = out.replace("${HOME}", &home);
+            out = replace_bare_var_ci(&out, "home", &home);
             out = replace_ci(&out, "%userprofile%", &home);
         }
         if !local_app.is_empty() {
@@ -1233,11 +1287,12 @@ pub(crate) fn expand_script_vars(raw: &str, content: &str, script_dir: Option<&P
         if !appdata.is_empty() {
             out = replace_ci(&out, "%appdata%", &appdata);
         }
-        for (k, v) in &vars {
+        for (k, v) in &sorted_vars {
             let pct = format!("%{}%", k);
             out = replace_ci(&out, &pct, v);
             let brace = format!("${{{}}}", k);
             out = replace_ci(&out, &brace, v);
+            out = replace_bare_var_ci(&out, k, v);
         }
         if out == before {
             break;
@@ -1642,6 +1697,9 @@ pub fn sync_tune_params_to_model(entry: &mut crate::model_store::LlamaModel, tp:
     if tp.vision != "off" && !tp.mmproj.trim().is_empty() {
         entry.mmproj = tp.mmproj.trim().to_string();
     }
+    if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+        entry.sync_active_profile();
+    }
 }
 
 /// 将 Strata 脚本启动参数表单回写到模型库中的匹配模型条目。
@@ -1670,10 +1728,16 @@ pub fn sync_strata_params_to_model(
         }
     }
     entry.params.no_api_key = sp.no_api_key;
+    if sp.no_api_key {
+        entry.params.api_key.clear();
+    }
     entry.params.lazy_load = sp.lazy_load;
     entry.params.fast_kernels = sp.fast_kernels;
     entry.params.deterministic = sp.deterministic;
     entry.params.kv_prealloc = sp.kv_prealloc;
     entry.params.tune_allow_small = sp.tune_allow_small;
+    if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+        entry.sync_active_profile();
+    }
 }
 

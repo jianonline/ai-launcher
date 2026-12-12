@@ -42,7 +42,7 @@ impl App {
                     let (file_exists, eff_size) = status_all[idx];
                     shown += 1;
 
-                    let (mrunning, mloading, _) = self.model_state(m);
+                    let (mrunning, mloading, mport) = self.model_state(m);
                     let mactive = mrunning || mloading;
                     let is_strata = tags.engine == "Strata";
                     ui.group(|ui| {
@@ -85,7 +85,7 @@ impl App {
                             {
                                 action_idx = Some((idx, "detail"));
                             }
-                            ui.label(egui::RichText::new(format!(":{}", m.port)).weak());
+                            ui.label(egui::RichText::new(format!(":{}", mport)).weak());
                             // 自动分类徽标
                             let eng_color = if is_strata {
                                 egui::Color32::from_rgb(190, 145, 255)

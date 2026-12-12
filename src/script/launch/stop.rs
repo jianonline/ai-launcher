@@ -22,14 +22,18 @@ pub(crate) fn is_killable_engine_proc(
         }
     }
 
-    // 2. 专有推理引擎二进制名：直接放行
+    // 2. 专有推理引擎二进制名：直接放行；ai-launcher 仅在 --wrap 包装模式下放行，绝不误杀 GUI 主进程
     if name.starts_with("llama-server")
         || name.starts_with("llama_server")
         || name.starts_with("strata")
         || name.starts_with("sd-server")
-        || name.starts_with("ai-launcher")
+        || name == "sd.exe"
+        || name == "sd"
     {
         return true;
+    }
+    if name.starts_with("ai-launcher") {
+        return cmd.contains("--wrap");
     }
 
     // 3. 通用运行时（python / cmd / bash / sh / 空名）：必须命令行命中明确的 AI 引擎指纹才放行
@@ -46,6 +50,9 @@ pub(crate) fn is_killable_engine_proc(
             || cmd.contains("server.py")
             || cmd.contains("comfyui")
             || cmd.contains("main.py")
+            || cmd.contains("sd-server")
+            || cmd.contains("serve_saya.py")
+            || cmd.contains("diffusers")
             || cmd.contains(".gguf")
             || cmd.contains(".strata")
             || cmd.contains("--wrap");
@@ -127,25 +134,32 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
         .file_stem()
         .and_then(|s| s.to_str())
         .map(str::to_string);
-    let _ = kill_launch_pid(&mkey);
+    let killed = kill_launch_pid(&mkey);
     clear_launch_mark(&mkey);
     clear_port_override(&mkey);
     metrics::set_port_api_key(&port, "");
     if let Some((pid, pname)) = port_proc(&port) {
-        let snap = crate::system::all_processes();
-        let cmdline = find_cmdline_for_pid(&snap, pid);
-        if is_killable_engine_proc(&pname, &cmdline, model_stem.as_deref()) {
-            kill_pid_tree(pid);
+        if pid != std::process::id() {
+            let snap = crate::system::all_processes();
+            let cmdline = find_cmdline_for_pid(&snap, pid);
+            if is_killable_engine_proc(&pname, &cmdline, model_stem.as_deref()) {
+                kill_pid_tree(pid);
+            }
         }
-    } else {
+    } else if !killed {
         #[cfg(not(target_os = "windows"))]
         {
-            let mut pk = crate::proc::hidden("pkill");
-            pk.args([
-                "-f",
-                &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", port),
-            ]);
-            let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+            let p_str = port.trim();
+            if p_str.parse::<u16>().is_ok_and(|n| n > 0) {
+                let pat = if resolve_engine(model) == "strata" {
+                    format!("(strata|serve/server\\.py|serve\\.server|server\\.py).*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str)
+                } else {
+                    format!("llama-server .*(--port|-p)(=|[[:space:]]+){}([[:space:]]|$)", p_str)
+                };
+                let mut pk = crate::proc::hidden("pkill");
+                pk.args(["-f", &pat]);
+                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+            }
         }
     }
     invalidate_port_cache();
@@ -154,9 +168,28 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
 
 /// 直接启动模型的日志路径（统一落盘到应用数据目录，避免污染 macOS / Linux 用户主目录）。
 pub(super) fn model_log_path(model: &crate::model_store::LlamaModel) -> PathBuf {
-    let safe_name = model
+    let mut safe_name: String = model
         .name
-        .replace(['/', '\\', ' ', ':', '*', '?', '"', '<', '>', '|'], "_");
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ' ' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    safe_name = safe_name.trim_matches(['.', '_']).to_string();
+    if safe_name.is_empty() {
+        safe_name = "model".to_string();
+    }
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&safe_name)) {
+        safe_name = format!("m_{}", safe_name);
+    }
     crate::engine::appdata_dir().join(format!("{}.log", safe_name))
 }
 
@@ -200,19 +233,20 @@ pub fn stop_script(s: &ModelScript) -> String {
         let lan_copy = lan_copy_filename(s);
         if !script_path.is_empty() || !port.is_empty() {
             let ps = "$ids=@(); \
-$p=$env:AI_STOP_PORT; $sp=$env:AI_STOP_SP; $lan=$env:AI_STOP_LAN; \
+$p=$env:AI_STOP_PORT; $sp=$env:AI_STOP_SP; $lan=$env:AI_STOP_LAN; $selfPid=[int]$env:AI_SELF_PID; \
 $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; \
 if ($p) { \
   $portPids = (Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue).OwningProcess; \
   if ($portPids) { \
-    $ids += ($procs | Where-Object { $portPids -contains $_.ProcessId -and $_.ProcessId -ne $PID -and (($_.Name -match '^(llama-server|llama_server|strata|sd-server|ai-launcher)') -or ($_.CommandLine -and $_.CommandLine -match '(llama-server|strata|server\\.py|comfyui|main\\.py|\\.gguf|\\.strata|--wrap)')) }).ProcessId \
+    $ids += ($procs | Where-Object { $portPids -contains $_.ProcessId -and $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(llama-server|llama_server|strata|sd-server|sd\\.exe$)') -or ($_.Name -match '^ai-launcher' -and $_.CommandLine -and $_.CommandLine -match '--wrap') -or ($_.CommandLine -and $_.CommandLine -match '(llama-server|strata|server\\.py|comfyui|main\\.py|sd-server|serve_saya\\.py|diffusers|\\.gguf|\\.strata|--wrap)')) }).ProcessId \
   } \
 }; \
-if ($sp -or $lan) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^(cmd|conhost|bash|sh|pythonw?|llama-server|strata|sd-server|sd|ai-launcher)' -and $_.CommandLine -and (($sp -and $_.CommandLine.IndexOf($sp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($lan -and $_.CommandLine.IndexOf($lan, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }).ProcessId }; \
-if ($p) { $pr = '(^|\\s)--port(\\s+|=)' + [regex]::Escape($p) + '(\\s|$)'; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine -match '[/\\\\]main\\.py(\\s|\"|$)' -and $_.CommandLine -match $pr }).ProcessId }; \
-$ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }";
+if ($sp -or $lan) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(cmd|conhost|bash|sh|pythonw?|llama-server|strata|sd-server|sd)') -or ($_.Name -match '^ai-launcher' -and $_.CommandLine -match '--wrap')) -and $_.CommandLine -and (($sp -and $_.CommandLine.IndexOf($sp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($lan -and $_.CommandLine.IndexOf($lan, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }).ProcessId }; \
+if ($p) { $pr = '(^|\\s)--port(\\s+|=)' + [regex]::Escape($p) + '(\\s|$)'; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine -match '[/\\\\]main\\.py(\\s|\"|$)' -and $_.CommandLine -match $pr }).ProcessId }; \
+$ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }";
             let mut cmd = crate::proc::hidden(sys_tool("powershell"));
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
+            cmd.env("AI_SELF_PID", std::process::id().to_string());
             if port.is_empty() {
                 cmd.env_remove("AI_STOP_PORT");
             } else {
@@ -250,15 +284,22 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
         // 所以先按「实际监听的端口」把进程收掉。
         let port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
         if let Some((p, pname)) = port_proc(&port) {
-            let snap = crate::system::all_processes();
-            let cmdline = find_cmdline_for_pid(&snap, p);
-            if is_killable_engine_proc(&pname, &cmdline, None) {
-                kill_pid_tree(p);
-                killed = true;
+            if p != std::process::id() {
+                let snap = crate::system::all_processes();
+                let cmdline = find_cmdline_for_pid(&snap, p);
+                if is_killable_engine_proc(&pname, &cmdline, None) {
+                    kill_pid_tree(p);
+                    killed = true;
+                }
             }
         }
-        // 仅在脚本非注释正文确实实现了 --stop 分支处理时才调用，避免把含 echo --stop 的普通启动脚本重新拉起
-        let has_stop_handler = script_has_stop_handler(&s.read_content());
+        // 仅在非 .bat 的 shell 脚本且正文确实实现了 --stop 分支处理时才调用，避免把普通启动脚本或 .bat 重新拉起
+        let is_bat = s
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("bat"));
+        let has_stop_handler = !is_bat && script_has_stop_handler(&s.read_content());
         if has_stop_handler {
             let mut stop_cmd = crate::proc::hidden("bash");
             stop_cmd.arg(&s.path).arg("--stop");
@@ -275,14 +316,34 @@ $ids | Where-Object { $_ -and $_ -ne $PID } | Select-Object -Unique | ForEach-Ob
                 let mut pk = crate::proc::hidden("pkill");
                 pk.args([
                     "-f",
-                    &format!("llama-server .*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                    &format!("llama-server .*(--port|-p)(=|[[:space:]]+){}([[:space:]]|$)", p_str),
                 ]);
                 let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
-            } else if matches!(s.kind, ScriptKind::Sd | ScriptKind::Diffusers) {
+            } else if s.kind == ScriptKind::Strata {
+                let mut pk = crate::proc::hidden("pkill");
+                pk.args([
+                    "-f",
+                    &format!(
+                        r"(strata|serve/server\.py|serve\.server|server\.py).*--port(=|[[:space:]]+){}([[:space:]]|$)",
+                        p_str
+                    ),
+                ]);
+                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+            } else if s.kind == ScriptKind::Sd {
                 let mut pk = crate::proc::hidden("pkill");
                 pk.args([
                     "-f",
                     &format!(r"main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                ]);
+                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+            } else if s.kind == ScriptKind::Diffusers {
+                let mut pk = crate::proc::hidden("pkill");
+                pk.args([
+                    "-f",
+                    &format!(
+                        r"(sd-server|serve_saya\.py|diffusers|(^|/)sd[[:space:]]).*--port(=|[[:space:]]+){}([[:space:]]|$)",
+                        p_str
+                    ),
                 ]);
                 let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
             }
@@ -303,6 +364,10 @@ mod stop_tests {
     fn test_is_killable_engine_proc_protects_external_services() {
         assert!(is_killable_engine_proc("llama-server.exe", "llama-server.exe -m qwen4.gguf", Some("qwen4")));
         assert!(is_killable_engine_proc("python.exe", "python.exe serve/server.py --engine strata", None));
+        assert!(is_killable_engine_proc("sd-server", "sd-server --port 8292", None));
+        assert!(is_killable_engine_proc("sd", "sd --port 8292", None));
+        assert!(is_killable_engine_proc("python3", "python3 serve_saya.py --port 8292", None));
+        assert!(is_killable_engine_proc("python3", "python3 -m diffusers_srv --port 8292", None));
         assert!(!is_killable_engine_proc("python.exe", "python.exe -m http.server 8090", None));
         assert!(!is_killable_engine_proc("nginx.exe", "nginx.exe -c conf", None));
         assert!(!is_killable_engine_proc("node.exe", "node server.js", None));

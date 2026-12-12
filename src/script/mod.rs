@@ -125,7 +125,11 @@ pub fn detect_kind_from_content(content: &str) -> Option<ScriptKind> {
     if low.contains("comfyui") || low.contains("comfy_ui") || low.contains("comfy-ui") {
         return Some(ScriptKind::Sd);
     }
-    if low.contains("diffusers") {
+    if low.contains("diffusers")
+        || low.contains("sd-server")
+        || low.contains("stable-diffusion")
+        || low.contains("serve_saya.py")
+    {
         return Some(ScriptKind::Diffusers);
     }
     if low.contains("llamacpp") {
@@ -1207,7 +1211,7 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
     let is_bat = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("bat"))
+        .map(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
         .unwrap_or(false);
     let prefix = if is_bat { "rem" } else { "#" };
     let clean: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
@@ -1469,7 +1473,11 @@ pub fn llama_current_pointer() -> Option<String> {
     if found.is_none() {
         let latest_dir = crate::engine::llama_root().join(crate::engine::LLAMA_LATEST_DIR);
         let resolved = resolve_llama_dir(&latest_dir.to_string_lossy());
-        if !resolved.is_empty() {
+        if !resolved.is_empty()
+            && Path::new(&resolved)
+                .join(format!("llama-server{}", exe_suffix()))
+                .is_file()
+        {
             found = Some(resolved);
         }
     }
@@ -1504,6 +1512,19 @@ pub fn llama_dir_resolved(configured: &str) -> String {
 /// 升级只要改 scripts\llama-path.bat 里那一行。
 ///
 /// strata-path.bat **不在这里生成**：strata 的安装位置由主人自己维护，程序不覆盖它。
+/// 清理写入 `.bat` `set "VAR=VAL"` 的路径值：剔除换行与双引号，转义 `%` 为 `%%`。
+fn escape_bat_set_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' | '"' => {}
+            '%' => out.push_str("%%"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn write_path_env_files(paths: &LaunchPaths) -> std::io::Result<()> {
     let dir = scripts_dir();
     std::fs::create_dir_all(&dir)?;
@@ -1514,12 +1535,13 @@ pub fn write_path_env_files(paths: &LaunchPaths) -> std::io::Result<()> {
         ("sd-path.bat", "SD_DIR", paths.sd.clone()),
     ];
     for (name, var, val) in items {
+        let safe_val = escape_bat_set_val(&val);
         let mut body = String::with_capacity(200);
         body.push_str("@echo off\r\n");
         body.push_str(&format!(
             "rem 全启动器 {var} 的唯一来源：升级／搬家只改这一行，所有脚本自动跟随\r\n"
         ));
-        body.push_str(&format!("set \"{var}={val}\"\r\n"));
+        body.push_str(&format!("set \"{var}={safe_val}\"\r\n"));
         crate::config::atomic_write(&dir.join(name), body.as_bytes())?;
     }
 
@@ -1553,11 +1575,13 @@ pub fn write_path_env_files(paths: &LaunchPaths) -> std::io::Result<()> {
             .join("control")
             .join("bin")
             .join("strata.cmd");
+        let safe_root = escape_bat_set_val(&root);
+        let safe_cmd = escape_bat_set_val(&cmd.display().to_string());
         let mut body = String::with_capacity(320);
         body.push_str("@echo off\r\n");
         body.push_str("rem 全启动器 STRATA_ROOT / STRATA 的唯一来源：设置页选 Strata 目录后自动重写\r\n");
-        body.push_str(&format!("set \"STRATA_ROOT={root}\"\r\n"));
-        body.push_str(&format!("set \"STRATA={}\"\r\n", cmd.display()));
+        body.push_str(&format!("set \"STRATA_ROOT={safe_root}\"\r\n"));
+        body.push_str(&format!("set \"STRATA={safe_cmd}\"\r\n"));
         crate::config::atomic_write(&dir.join("strata-path.bat"), body.as_bytes())?;
     }
     Ok(())
@@ -2136,6 +2160,9 @@ pub fn run_strata_cli(bin: &str, args: &[&str]) -> String {
     let cmd = {
         let low = bin.to_ascii_lowercase();
         if low.ends_with(".cmd") || low.ends_with(".bat") {
+            if args.iter().any(|a| crate::proc::has_win_cmd_meta(a)) {
+                return crate::i18n::t("参数包含不安全的批处理元字符（& | ^ % ! < > \" 或换行），已拒绝执行").to_string();
+            }
             crate::proc::win_cmd_batch(bin, args)
         } else {
             let mut c = crate::proc::hidden(bin);

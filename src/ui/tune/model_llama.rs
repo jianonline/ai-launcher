@@ -30,6 +30,7 @@ impl App {
                         m.port.clone()
                     };
                     self.edit_note = m.note.clone();
+                    self.edit_tags = m.tags.join(", ");
                     self.m_edit = m.params.clone();
                 }
                 let mut dirty = false;
@@ -139,15 +140,21 @@ impl App {
                         };
                         let (gpu_w, _ram) =
                             estimate_gpu_weight_bytes(m, &self.m_edit, eff_sz, file_size_cached);
+                        let cpu_only = self.m_edit.ngl.trim() == "0";
+                        let gpu_w = apply_ngl_gpu_weight(gpu_w, &self.m_edit.ngl, meta.block_count);
                         let gpu_w = apply_moe_cpu_offload_weight(
                             gpu_w,
                             &self.m_edit.n_cpu_moe,
                             meta.block_count,
                         );
-                        let comp_sz = mmproj_sz.saturating_add(mtp_extra);
+                        let comp_sz = if cpu_only {
+                            mmproj_sz
+                        } else {
+                            mmproj_sz.saturating_add(mtp_extra)
+                        };
                         let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
                             gpu_w.saturating_add(comp_sz),
-                            kv_per_tok,
+                            if cpu_only { 0 } else { kv_per_tok },
                             ctx_tokens,
                             &self.m_edit.kv,
                             parallel,
@@ -851,13 +858,20 @@ impl App {
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                         }
                     } else if self.autosave_ready(ui.ctx()) {
-                        if let Some(entry) =
-                            self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                        if let Some(idx) =
+                            self.model_store.models.iter().position(|x| x.name == m.name)
                         {
+                            let prev = self.model_store.models[idx].clone();
+                            let entry = &mut self.model_store.models[idx];
                             entry.params = candidate;
                             entry.mmproj = nmmproj;
+                            if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                                entry.sync_active_profile();
+                            }
+                            if !self.save_models() {
+                                self.model_store.models[idx] = prev;
+                            }
                         }
-                        self.save_models();
                     }
                 }
             });

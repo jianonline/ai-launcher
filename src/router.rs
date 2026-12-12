@@ -61,6 +61,8 @@ struct ActiveBackend {
 struct RouterInner {
     snapshot: Mutex<RouterSnapshot>,
     active: Mutex<Option<ActiveBackend>>,
+    /// 常驻小模型当前运行档位（小写模型名 -> preset_tag），用于检测 @preset 切换。
+    resident_presets: Mutex<std::collections::HashMap<String, Option<String>>>,
     switching_to: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
     logs: Mutex<VecDeque<RouterLogEntry>>,
@@ -74,6 +76,7 @@ impl RouterInner {
         Self {
             snapshot: Mutex::new(RouterSnapshot::default()),
             active: Mutex::new(None),
+            resident_presets: Mutex::new(std::collections::HashMap::new()),
             switching_to: Mutex::new(None),
             last_error: Mutex::new(None),
             logs: Mutex::new(VecDeque::with_capacity(MAX_ROUTER_LOGS)),
@@ -88,6 +91,7 @@ impl RouterInner {
 pub struct RouterHandle {
     inner: Arc<RouterInner>,
     stop_flag: Option<Arc<AtomicBool>>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
     running_port: String,
     running_bind: String,
     enabled: bool,
@@ -104,6 +108,7 @@ impl RouterHandle {
         Self {
             inner: Arc::new(RouterInner::new()),
             stop_flag: None,
+            accept_thread: None,
             running_port: String::new(),
             running_bind: String::new(),
             enabled: false,
@@ -130,10 +135,13 @@ impl RouterHandle {
         }
     }
 
-    /// 主动清空活动模型记录（例如用户从 UI 点击停止时立即同步顶部栏状态）。
+    /// 主动清空活动模型与常驻档位记录（例如用户从 UI 点击停止时立即同步顶部栏状态）。
     pub fn clear_active(&self) {
         if let Ok(mut g) = self.inner.active.lock() {
             *g = None;
+        }
+        if let Ok(mut g) = self.inner.resident_presets.lock() {
+            g.clear();
         }
     }
 
@@ -162,6 +170,12 @@ impl RouterHandle {
             if self.enabled {
                 self.stop();
             }
+            if let Ok(mut err) = self.inner.last_error.lock() {
+                *err = None;
+            }
+            if let Ok(mut sw) = self.inner.switching_to.lock() {
+                *sw = None;
+            }
             return;
         }
         if self.enabled && self.running_port == port && self.running_bind == bind {
@@ -188,11 +202,12 @@ impl RouterHandle {
         let inner = Arc::clone(&self.inner);
         let port_str = port.to_string();
 
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             run_accept_loop(listener, stop_bg, inner, port_str);
         });
 
         self.stop_flag = Some(stop);
+        self.accept_thread = Some(handle);
         self.running_port = port.to_string();
         self.running_bind = bind;
         self.enabled = true;
@@ -201,6 +216,9 @@ impl RouterHandle {
     pub fn stop(&mut self) {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
         }
         self.enabled = false;
         self.running_port.clear();
@@ -341,29 +359,51 @@ pub(crate) struct ParsedRequestHead {
     pub is_chunked: bool,
 }
 
-/// 解析 HTTP/1.1 请求行与头部。
+/// 解析 HTTP/1.1 请求行与头部（拒绝含裸 CR/LF 的畸形行与非法 Content-Length）。
 pub(crate) fn parse_http_request_head(head_str: &str) -> Option<ParsedRequestHead> {
     let mut lines = head_str.split("\r\n");
     let first = lines.next()?;
+    if first.contains('\r') || first.contains('\n') {
+        return None;
+    }
     let mut parts = first.split_whitespace();
     let method = parts.next()?.to_ascii_uppercase();
     let path = parts.next()?.to_string();
+    if method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_alphabetic())
+        || path.is_empty()
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
     let mut headers = Vec::new();
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     for line in lines {
         if line.is_empty() {
             continue;
         }
+        if line.contains('\r') || line.contains('\n') {
+            return None;
+        }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_string();
             let val = v.trim().to_string();
+            if key.is_empty() || key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                return None;
+            }
             if key.eq_ignore_ascii_case("content-length") {
-                if let Ok(n) = val.parse::<usize>() {
-                    content_length = n;
+                let n = val.parse::<usize>().ok()?;
+                if let Some(prev) = content_length {
+                    if prev != n {
+                        return None;
+                    }
                 }
+                content_length = Some(n);
             } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
+                && val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
             {
                 is_chunked = true;
             }
@@ -374,7 +414,7 @@ pub(crate) fn parse_http_request_head(head_str: &str) -> Option<ParsedRequestHea
         method,
         path,
         headers,
-        content_length,
+        content_length: content_length.unwrap_or(0),
         is_chunked,
     })
 }
@@ -465,13 +505,23 @@ pub(crate) fn resolve_target_model<'a>(
     None
 }
 
+fn read_stream_retry(stream: &mut TcpStream, buf: &mut [u8]) -> Option<usize> {
+    loop {
+        match stream.read(buf) {
+            Ok(n) => return Some(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
 fn read_full_http_request(stream: &mut TcpStream) -> Option<(ParsedRequestHead, Vec<u8>)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let header_end;
     loop {
-        let n = stream.read(&mut tmp).ok()?;
+        let n = read_stream_retry(stream, &mut tmp)?;
         if n == 0 {
             return None;
         }
@@ -509,7 +559,7 @@ fn read_full_http_request(stream: &mut TcpStream) -> Option<(ParsedRequestHead, 
             if raw_body.len() > MAX_BODY_BYTES {
                 return None;
             }
-            let n = stream.read(&mut tmp).ok()?;
+            let n = read_stream_retry(stream, &mut tmp)?;
             if n == 0 {
                 return match decode_chunked_bytes(&raw_body, MAX_BODY_BYTES) {
                     ChunkDecode::Complete(decoded) => Some((head, decoded)),
@@ -521,11 +571,14 @@ fn read_full_http_request(stream: &mut TcpStream) -> Option<(ParsedRequestHead, 
     }
     while raw_body.len() < head.content_length {
         let need = (head.content_length - raw_body.len()).min(tmp.len());
-        let n = stream.read(&mut tmp[..need]).ok()?;
+        let n = read_stream_retry(stream, &mut tmp[..need])?;
         if n == 0 {
             break;
         }
         raw_body.extend_from_slice(&tmp[..n]);
+    }
+    if raw_body.len() < head.content_length {
+        return None;
     }
     raw_body.truncate(head.content_length);
     Some((head, raw_body))
@@ -568,9 +621,21 @@ pub(crate) fn decode_chunked_bytes(raw: &[u8], max_bytes: usize) -> ChunkDecode 
             return ChunkDecode::Invalid;
         };
         if chunk_len == 0 {
-            // 至少包含结束 CRLF
-            if raw.len().saturating_sub(data_start) >= 2 {
+            let tail = &raw[data_start..];
+            if tail.starts_with(b"\r\n") {
                 return ChunkDecode::Complete(out);
+            }
+            if tail.len() < 2 {
+                return ChunkDecode::NeedMore;
+            }
+            if tail[0] == b'\r' || tail[0] == b'\n' {
+                return ChunkDecode::Invalid;
+            }
+            if tail.windows(4).any(|w| w == b"\r\n\r\n") {
+                return ChunkDecode::Complete(out);
+            }
+            if tail.len() > MAX_HEADER_BYTES {
+                return ChunkDecode::Invalid;
             }
             return ChunkDecode::NeedMore;
         }
@@ -598,6 +663,131 @@ pub(crate) fn try_decode_chunked_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     match decode_chunked_bytes(raw, MAX_BODY_BYTES) {
         ChunkDecode::Complete(v) => Some(v),
         _ => None,
+    }
+}
+
+/// 精确检查 HTTP 响应头中是否包含 `Transfer-Encoding: ... chunked`。
+pub(crate) fn headers_have_chunked(headers: &str) -> bool {
+    headers.lines().any(|line| {
+        let Some((k, v)) = line.split_once(':') else {
+            return false;
+        };
+        k.trim().eq_ignore_ascii_case("transfer-encoding")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+    })
+}
+
+/// 流式解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体的 `Read` 包装器。
+/// 内部缓存半截 chunk-size / trailer 行，避免 `WouldBlock`/`TimedOut` 读超时打断后丢失字节破坏分块帧。
+pub(crate) struct ChunkedReader<R> {
+    inner: R,
+    remaining: usize,
+    eof: bool,
+    need_crlf: bool,
+    draining_trailers: bool,
+    line_buf: Vec<u8>,
+}
+
+impl<R: Read> ChunkedReader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: 0,
+            eof: false,
+            need_crlf: false,
+            draining_trailers: false,
+            line_buf: Vec::with_capacity(32),
+        }
+    }
+
+    fn read_line_crlf(&mut self) -> std::io::Result<Option<String>> {
+        let mut byte = [0u8; 1];
+        loop {
+            match self.inner.read(&mut byte) {
+                Ok(0) => {
+                    if self.line_buf.is_empty() {
+                        return Ok(None);
+                    }
+                    let s = String::from_utf8_lossy(&self.line_buf).into_owned();
+                    self.line_buf.clear();
+                    return Ok(Some(s));
+                }
+                Ok(_) => {
+                    self.line_buf.push(byte[0]);
+                    if byte[0] == b'\n' || self.line_buf.len() >= 1024 {
+                        let s = String::from_utf8_lossy(&self.line_buf).into_owned();
+                        self.line_buf.clear();
+                        return Ok(Some(s));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.eof || buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.draining_trailers {
+                match self.read_line_crlf()? {
+                    None => {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    Some(trailer) if trailer.trim().is_empty() => {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    Some(_) => continue,
+                }
+            }
+            if self.remaining == 0 {
+                if self.need_crlf {
+                    let _ = self.read_line_crlf()?;
+                    self.need_crlf = false;
+                }
+                let Some(size_line) = self.read_line_crlf()? else {
+                    self.eof = true;
+                    return Ok(0);
+                };
+                let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+                let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+                    self.eof = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid chunk size",
+                    ));
+                };
+                if chunk_len == 0 {
+                    self.draining_trailers = true;
+                    continue;
+                }
+                self.remaining = chunk_len;
+                self.need_crlf = true;
+            }
+            let to_read = buf.len().min(self.remaining);
+            match self.inner.read(&mut buf[..to_read]) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "truncated chunked stream",
+                    ));
+                }
+                Ok(n) => {
+                    self.remaining -= n;
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -663,12 +853,28 @@ pub(crate) fn apply_router_preset(
 ) -> bool {
     let is_strata = script::resolve_engine(m) == "strata";
     let eng_str = if is_strata { "strata" } else { "llama" };
-    // 1. 优先匹配用户自定义预设
+    // 1. 优先匹配用户自定义预设（保留模型专属伴随文件与独立 API Key）
     if let Some(cp) = custom_presets
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(preset_tag) && p.engine.eq_ignore_ascii_case(eng_str))
     {
-        m.params = cp.params.clone();
+        let mut next = cp.params.clone();
+        if next.shard.trim().is_empty() {
+            next.shard = m.params.shard.clone();
+        }
+        if next.ple_gguf.trim().is_empty() {
+            next.ple_gguf = m.params.ple_gguf.clone();
+        }
+        if next.ngram.trim().is_empty() {
+            next.ngram = m.params.ngram.clone();
+        }
+        if next.no_api_key {
+            next.api_key.clear();
+        } else if next.api_key.trim().is_empty() {
+            next.api_key = m.params.api_key.clone();
+            next.no_api_key = m.params.no_api_key;
+        }
+        m.params = next;
         return true;
     }
     // 2. 内置快捷档位别名
@@ -734,22 +940,51 @@ fn ensure_backend_ready(
     let port = effective_model_port(target);
     let is_strata = script::resolve_engine(target) == "strata";
     let preset_norm = preset_tag.map(|s| s.to_ascii_lowercase());
+    let res_key = target.name.to_ascii_lowercase();
+    let resident_preset_matches = || -> bool {
+        inner
+            .resident_presets
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&res_key).cloned())
+            .map(|cur| cur == preset_norm)
+            .unwrap_or(preset_norm.is_none())
+    };
     let resolve_bearer = |p: &str| -> Option<String> {
         if !is_strata {
-            return None;
+            let mk = target.params.api_key.trim();
+            if !mk.is_empty() {
+                return Some(mk.to_string());
+            }
+            return script::port_api_key_for(p);
         }
         let g = script::global_strata_api_key();
         if !g.is_empty() {
-            Some(g)
-        } else {
-            script::port_api_key_for(p)
+            return Some(g);
         }
+        if target.params.no_api_key {
+            return None;
+        }
+        if let Some(pk) = script::port_api_key_for(p) {
+            return Some(pk);
+        }
+        let mk = target.params.api_key.trim();
+        if !mk.is_empty() {
+            return Some(mk.to_string());
+        }
+        let cache_id = format!("m:{}", target.name);
+        let preset = script::strata_model_preset(target);
+        script::resolve_strata_preset_key(&cache_id, &preset)
     };
-    let bearer = resolve_bearer(&port);
 
-    // 常驻小模型快路径：只要端口在监听直接透传，不触碰主大模型
-    if is_resident && script::port_listening_fresh(&port) {
-        return Ok((port, bearer, false));
+    // 常驻小模型快路径：档位一致、端口在监听且 HTTP 已就绪才直接透传，避免冷启动加载权重期间过早转发返回 503
+    if is_resident
+        && resident_preset_matches()
+        && script::port_listening_fresh(&port)
+        && backend_http_ready(&port)
+    {
+        let b = resolve_bearer(&port);
+        return Ok((port, b, false));
     }
 
     // 快路径：当前活动模型与档位完全一致且端口已在监听
@@ -770,12 +1005,17 @@ fn ensure_backend_ready(
                 a.last_used = Instant::now();
             }
         }
-        return Ok((port, bearer, false));
+        let b = resolve_bearer(&port);
+        return Ok((port, b, false));
     }
 
     // 慢路径：串行化模型冷启动 / 热切换，避免并发请求互相踩踏
     let _guard = inner.launch_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if is_resident && script::port_listening_fresh(&port) {
+    if is_resident
+        && resident_preset_matches()
+        && script::port_listening_fresh(&port)
+        && backend_http_ready(&port)
+    {
         let b = resolve_bearer(&port);
         return Ok((port, b, false));
     }
@@ -800,35 +1040,72 @@ fn ensure_backend_ready(
 
     // 同模型换档位（如 @fast -> @longctx，或 UI 手动起的无档位模型切到 @longctx）需要先停掉旧进程，避免防重入直接跳过
     let mkey = format!("m:{}", target.name);
-    let preset_changed = inner
-        .active
-        .lock()
-        .ok()
-        .and_then(|g| {
-            g.as_ref().map(|a| {
-                a.model_name.eq_ignore_ascii_case(&target.name) && a.preset_tag != preset_norm
+    let resident_preset_changed = is_resident
+        && !resident_preset_matches()
+        && (script::launch_pid_alive(&mkey) || script::port_listening_fresh(&port));
+    if resident_preset_changed {
+        let _ = script::stop_llama_direct(target);
+        if let Ok(mut g) = inner.resident_presets.lock() {
+            g.remove(&res_key);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let preset_changed = !is_resident
+        && inner
+            .active
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|a| {
+                    a.model_name.eq_ignore_ascii_case(&target.name) && a.preset_tag != preset_norm
+                })
             })
-        })
-        .unwrap_or_else(|| preset_norm.is_some() && script::launch_pid_alive(&mkey));
-    if preset_changed && !is_resident {
+            .unwrap_or_else(|| preset_norm.is_some() && script::launch_pid_alive(&mkey));
+    if preset_changed {
         script::kill_owned_model_pids_except(&snap.resident_models);
+        if let Ok(mut g) = inner.active.lock() {
+            *g = None;
+        }
         std::thread::sleep(Duration::from_millis(300));
     }
 
-    // 如果用户从 UI 手动启动了该模型（且未指定不同档位），直接复用而不重启
-    let already_running_from_ui =
-        preset_norm.is_none() && script::launch_pid_alive(&mkey) && script::port_listening_fresh(&port);
+    // 如果该模型已在运行或启动中（常驻模型且未换档位，或用户从 UI 手动启动且未指定不同档位），直接复用并等待就绪而不重复拉起
+    let already_started = if is_resident {
+        !resident_preset_changed && (script::launch_pid_alive(&mkey) || script::port_listening_fresh(&port))
+    } else {
+        preset_norm.is_none() && script::launch_pid_alive(&mkey)
+    };
     let mut switched = false;
-    if !already_running_from_ui {
+    let mut need_wait_ready = false;
+    if !already_started {
         switched = true;
+        need_wait_ready = true;
+        if !is_resident {
+            // 即将切换/拉起新模型并停掉旧非驻留进程，先清空陈旧的 active 记录，避免启动失败或超时后残留已停旧模型
+            if let Ok(mut g) = inner.active.lock() {
+                *g = None;
+            }
+            if script::kill_owned_dialog_script_pids() {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
         let start_res = if is_strata {
-            script::start_strata_direct_with_override(
-                &snap.strata_bin,
-                target,
-                Some(&port),
-                &snap.resident_models,
-                preset_norm.is_some(),
-            )
+            if is_resident {
+                script::start_strata_direct_resident(
+                    &snap.strata_bin,
+                    target,
+                    Some(&port),
+                    preset_norm.is_some(),
+                )
+            } else {
+                script::start_strata_direct_with_override(
+                    &snap.strata_bin,
+                    target,
+                    Some(&port),
+                    &snap.resident_models,
+                    preset_norm.is_some(),
+                )
+            }
         } else if is_resident {
             script::start_llama_direct_resident(&snap.llama_dir, target, Some(&port))
         } else {
@@ -845,7 +1122,11 @@ fn ensure_backend_ready(
             }
             return Err(e);
         }
+    } else if !(script::port_listening_fresh(&port) && backend_http_ready(&port)) {
+        need_wait_ready = true;
+    }
 
+    if need_wait_ready {
         // 等待端口就绪（最长 120 秒；3 秒后若子进程已提前退出则快速失败，避免干等 2 分钟）
         let started_at = Instant::now();
         let deadline = started_at + Duration::from_secs(120);
@@ -878,15 +1159,17 @@ fn ensure_backend_ready(
     }
 
     let final_bearer = resolve_bearer(&port);
-    if !is_resident {
-        if let Ok(mut g) = inner.active.lock() {
-            *g = Some(ActiveBackend {
-                model_name: target.name.clone(),
-                preset_tag: preset_norm,
-                port: port.clone(),
-                last_used: Instant::now(),
-            });
+    if is_resident {
+        if let Ok(mut g) = inner.resident_presets.lock() {
+            g.insert(res_key, preset_norm);
         }
+    } else if let Ok(mut g) = inner.active.lock() {
+        *g = Some(ActiveBackend {
+            model_name: target.name.clone(),
+            preset_tag: preset_norm,
+            port: port.clone(),
+            last_used: Instant::now(),
+        });
     }
     if let Ok(mut sw) = inner.switching_to.lock() {
         *sw = None;
@@ -896,11 +1179,11 @@ fn ensure_backend_ready(
 
 /// 探测后端 HTTP 服务是否已真正能响应（防止仅 TCP listen 但模型仍在加载返回 503）。
 fn backend_http_ready(port: &str) -> bool {
-    let addr = format!("127.0.0.1:{}", port);
-    let Ok(mut s) = TcpStream::connect_timeout(
-        &addr.parse().unwrap_or_else(|_| "127.0.0.1:8090".parse().unwrap()),
-        Duration::from_millis(500),
-    ) else {
+    let addr = format!("127.0.0.1:{}", port.trim());
+    let Ok(sock_addr) = addr.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    let Ok(mut s) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(500)) else {
         return false;
     };
     let _ = s.set_read_timeout(Some(Duration::from_millis(800)));
@@ -989,7 +1272,12 @@ fn handle_client(
         (None, false, extract_requested_model(&body))
     };
 
+    let exact_raw_hit = req_model_raw.as_deref().is_some_and(|raw| {
+        let t = raw.trim();
+        !t.is_empty() && snap.models.iter().any(|m| m.name.eq_ignore_ascii_case(t))
+    });
     let (req_base_model, req_preset_tag) = match req_model_raw.as_deref() {
+        Some(raw) if exact_raw_hit => (Some(raw.trim().to_string()), None),
         Some(raw) => {
             let (base, tag) = parse_model_with_preset(raw);
             (Some(base.to_string()), tag.map(|s| s.to_string()))
@@ -1205,17 +1493,23 @@ pub(crate) fn proxy_to_backend(
     backend_port: &str,
     default_bearer: Option<&str>,
 ) -> Result<u16, String> {
-    let addr = format!("127.0.0.1:{}", backend_port);
-    let mut upstream = TcpStream::connect(&addr).map_err(|e| format!("connect {} failed: {}", addr, e))?;
+    let addr = format!("127.0.0.1:{}", backend_port.trim());
+    let sock_addr: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("invalid backend addr {}: {}", addr, e))?;
+    let mut upstream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect {} failed: {}", addr, e))?;
     let _ = upstream.set_nodelay(true);
     let _ = upstream.set_read_timeout(Some(Duration::from_secs(600)));
 
     let mut req_buf = String::with_capacity(512);
     req_buf.push_str(&format!("{} {} HTTP/1.1\r\n", head.method, head.path));
-    req_buf.push_str(&format!("Host: 127.0.0.1:{}\r\n", backend_port));
+    req_buf.push_str(&format!("Host: 127.0.0.1:{}\r\n", backend_port.trim()));
     req_buf.push_str("Connection: close\r\n");
 
-    let force_bearer = default_bearer.map(str::trim).filter(|t| !t.is_empty());
+    let force_bearer = default_bearer
+        .map(|t| t.trim().replace(['\r', '\n'], ""))
+        .filter(|t| !t.is_empty());
     for (k, v) in &head.headers {
         if k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("connection")
@@ -1231,7 +1525,7 @@ pub(crate) fn proxy_to_backend(
         }
         req_buf.push_str(&format!("{}: {}\r\n", k, v));
     }
-    if let Some(tok) = force_bearer {
+    if let Some(ref tok) = force_bearer {
         req_buf.push_str(&format!("Authorization: Bearer {}\r\n", tok));
     }
     req_buf.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
@@ -1269,6 +1563,9 @@ pub(crate) fn proxy_to_backend(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
+    }
+    if first_chunk {
+        return Err("Upstream closed connection without sending HTTP response".into());
     }
     Ok(status_code)
 }
@@ -1336,6 +1633,56 @@ mod tests {
         // 非法十六进制应立即 Invalid 而非 NeedMore
         let garbage = b"ZZZZ\r\nhello\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_bytes(garbage, MAX_BODY_BYTES), ChunkDecode::Invalid);
+        // 0 长度终止块尾部未以 CRLF 结束不得误判为 Complete
+        assert_eq!(decode_chunked_bytes(b"5\r\nhello\r\n0\r\nXX", MAX_BODY_BYTES), ChunkDecode::NeedMore);
+        assert_eq!(decode_chunked_bytes(b"5\r\nhello\r\n0\r\n\rX", MAX_BODY_BYTES), ChunkDecode::Invalid);
+        // 含 HTTP Trailer 时应等到 \r\n\r\n 才算完整
+        assert_eq!(decode_chunked_bytes(b"5\r\nhello\r\n0\r\nX-Foo: bar\r\n", MAX_BODY_BYTES), ChunkDecode::NeedMore);
+        assert_eq!(
+            decode_chunked_bytes(b"5\r\nhello\r\n0\r\nX-Foo: bar\r\n\r\n", MAX_BODY_BYTES),
+            ChunkDecode::Complete(b"hello".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_chunked_reader_preserves_partial_line_across_timeouts() {
+        struct FlakyReader {
+            data: &'static [u8],
+            pos: usize,
+            fail_next: bool,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
+                }
+                self.fail_next = true;
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+        let flaky = FlakyReader {
+            data: b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trail: 1\r\n\r\n",
+            pos: 0,
+            fail_next: false,
+        };
+        let mut cr = ChunkedReader::new(flaky);
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 4];
+        loop {
+            match cr.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(e) => panic!("unexpected error: {}", e),
+            }
+        }
+        assert_eq!(out, b"hello world");
     }
 
     #[test]
@@ -1354,6 +1701,43 @@ mod tests {
         assert_eq!(m2.params.ctx, "32768");
         assert_eq!(m2.params.kv, "q8_0");
         assert_eq!(m2.params.ngl, "99");
+
+        // 自定义预设套用时应保留模型专属伴随文件与 API Key
+        let mut m3 = mk_model("Qwen4-Custom", "E:/models/qwen4.gguf", "llama");
+        m3.params.shard = "E:/models/ngram.gguf".into();
+        m3.params.ple_gguf = "E:/models/ple.gguf".into();
+        m3.params.ngram = "E:/models/ng.gguf".into();
+        m3.params.api_key = "sk-model-secret".into();
+        let custom = vec![TunePreset {
+            name: "my128k".into(),
+            engine: "llama".into(),
+            params: crate::model_store::ModelParams {
+                ctx: "131072".into(),
+                kv: "q4_0".into(),
+                ..Default::default()
+            },
+        }];
+        assert!(apply_router_preset(&mut m3, "my128k", &custom));
+        assert_eq!(m3.params.ctx, "131072");
+        assert_eq!(m3.params.shard, "E:/models/ngram.gguf");
+        assert_eq!(m3.params.ple_gguf, "E:/models/ple.gguf");
+        assert_eq!(m3.params.ngram, "E:/models/ng.gguf");
+        assert_eq!(m3.params.api_key, "sk-model-secret");
+
+        // 自定义预设未指定 api_key/no_api_key 时，应保留原模型的 --no-api-key 设置
+        let mut m4 = mk_model("Strata-NoAuth", "E:/models/qwen4.strata", "strata");
+        m4.params.no_api_key = true;
+        let custom_s = vec![TunePreset {
+            name: "s256k".into(),
+            engine: "strata".into(),
+            params: crate::model_store::ModelParams {
+                ctx: "256k".into(),
+                ..Default::default()
+            },
+        }];
+        assert!(apply_router_preset(&mut m4, "s256k", &custom_s));
+        assert_eq!(m4.params.ctx, "256k");
+        assert!(m4.params.no_api_key);
     }
 
     #[test]

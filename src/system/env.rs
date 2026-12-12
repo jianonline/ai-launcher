@@ -265,10 +265,13 @@ pub fn detect_amd_hip_version() -> Option<String> {
 
 /// 调用 `nvidia-smi`：优先走 PATH，Windows 上不在 PATH 时兜底常见驱动安装路径。
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn run_nvidia_smi(args: &[&str]) -> (bool, String) {
+pub(crate) fn run_nvidia_smi_timeout(
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> (bool, String) {
     let mut c = crate::proc::hidden("nvidia-smi");
     c.args(args);
-    let (ok, out) = run_cmd_timeout(c, std::time::Duration::from_secs(10), false);
+    let (ok, out) = run_cmd_timeout(c, timeout, false);
     if ok {
         return (true, out);
     }
@@ -285,8 +288,7 @@ fn run_nvidia_smi(args: &[&str]) -> (bool, String) {
             if bin.is_file() {
                 let mut fb = crate::proc::hidden(&bin);
                 fb.args(args);
-                let (fb_ok, fb_out) =
-                    run_cmd_timeout(fb, std::time::Duration::from_secs(10), false);
+                let (fb_ok, fb_out) = run_cmd_timeout(fb, timeout, false);
                 if fb_ok {
                     return (true, fb_out);
                 }
@@ -294,6 +296,11 @@ fn run_nvidia_smi(args: &[&str]) -> (bool, String) {
         }
     }
     (false, out)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn run_nvidia_smi(args: &[&str]) -> (bool, String) {
+    run_nvidia_smi_timeout(args, std::time::Duration::from_secs(10))
 }
 
 /// 根据本机显卡与驱动自动选择 llama.cpp 下载包后端：
@@ -372,22 +379,25 @@ pub fn system_dark() -> bool {
 }
 
 fn system_dark_uncached() -> bool {
+    let timeout = std::time::Duration::from_secs(2);
     #[cfg(target_os = "windows")]
     {
-        let out = crate::proc::hidden(crate::proc::sys_tool("reg"))
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-                "/v",
-                "AppsUseLightTheme",
-            ])
-            .output();
-        if let Ok(o) = out {
-            let s = String::from_utf8_lossy(&o.stdout);
+        let mut cmd = crate::proc::hidden(crate::proc::sys_tool("reg"));
+        cmd.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "/v",
+            "AppsUseLightTheme",
+        ]);
+        let (ok, s) = run_cmd_timeout(cmd, timeout, false);
+        if ok {
             if let Some(pos) = s.find("AppsUseLightTheme") {
                 let tail = &s[pos..];
                 if let Some(idx) = tail.find("0x") {
-                    let v: String = tail[idx + 2..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+                    let v: String = tail[idx + 2..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit())
+                        .collect();
                     return u32::from_str_radix(&v, 16).map(|n| n == 0).unwrap_or(false);
                 }
             }
@@ -397,15 +407,11 @@ fn system_dark_uncached() -> bool {
     #[cfg(target_os = "macos")]
     {
         // macOS 深色模式时 AppleInterfaceStyle 为 "Dark"；浅色模式该键不存在（返回非 0）
-        if let Ok(o) = crate::proc::hidden("defaults")
-            .args(["read", "-g", "AppleInterfaceStyle"])
-            .output()
-        {
-            if o.status.success() {
-                return String::from_utf8_lossy(&o.stdout)
-                    .to_ascii_lowercase()
-                    .contains("dark");
-            }
+        let mut cmd = crate::proc::hidden("defaults");
+        cmd.args(["read", "-g", "AppleInterfaceStyle"]);
+        let (ok, s) = run_cmd_timeout(cmd, timeout, false);
+        if ok {
+            return s.to_ascii_lowercase().contains("dark");
         }
         false
     }
@@ -413,24 +419,22 @@ fn system_dark_uncached() -> bool {
     {
         // KDE Plasma：kdeglobals 里的配色方案名一般以 Dark/BreezeDark 结尾
         for exe in ["kreadconfig6", "kreadconfig5"] {
-            if let Ok(o) = crate::proc::hidden(exe)
-                .args(["--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"])
-                .output()
-            {
-                if o.status.success() {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_lowercase();
-                    if !s.is_empty() {
-                        return s.contains("dark");
-                    }
+            let mut cmd = crate::proc::hidden(exe);
+            cmd.args(["--file", "kdeglobals", "--group", "General", "--key", "ColorScheme"]);
+            let (ok, out) = run_cmd_timeout(cmd, timeout, false);
+            if ok {
+                let s = out.trim().to_lowercase();
+                if !s.is_empty() {
+                    return s.contains("dark");
                 }
             }
         }
         // GNOME / GTK：color-scheme 直接给 prefer-dark / default
-        if let Ok(o) = crate::proc::hidden("gsettings")
-            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-            .output()
-        {
-            let s = String::from_utf8_lossy(&o.stdout).to_lowercase();
+        let mut cmd = crate::proc::hidden("gsettings");
+        cmd.args(["get", "org.gnome.desktop.interface", "color-scheme"]);
+        let (ok, out) = run_cmd_timeout(cmd, timeout, false);
+        if ok {
+            let s = out.to_lowercase();
             if s.contains("dark") {
                 return true;
             }

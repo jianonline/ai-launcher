@@ -76,7 +76,7 @@ pub(crate) fn extract_strata_crash_info(log: &str) -> Option<(String, Option<Str
             let msg = line[pos..].trim().to_string();
             if let Some(see_idx) = low.find("(see ") {
                 let after = &line[see_idx + 5..];
-                if let Some(end) = after.find(')') {
+                if let Some(end) = after.rfind(')') {
                     let cand = after[..end].trim();
                     if !cand.is_empty() {
                         inner_log = Some(cand.to_string());
@@ -240,8 +240,12 @@ impl App {
                 }
             }
             if ui.button(i18n::t("清空日志")).clicked() {
-                if script::clear_log(s) {
+                if self.log_show_launch {
+                    self.launch_log.clear();
+                    self.set_msg(i18n::t("操作记录已清空"), false);
+                } else if script::clear_log(s) {
                     self.log_cache.clear();
+                    self.log_file_sig = None;
                     self.log_gen = self.log_gen.wrapping_add(1);
                     self.set_msg(i18n::t("日志已清空"), false);
                 } else {
@@ -282,13 +286,15 @@ impl App {
         } else if s.running || s.loading {
             // 从日志 + 运行中 /metrics 提取速度
             let (prompt, eval) = if s.kind == ScriptKind::Llama {
-                let st = self.llama_runtime_stats(ui.ctx(), &s.port, s.running);
+                let eff_port = script::port_override_for(&script::script_key(s))
+                    .unwrap_or_else(|| s.port.clone());
+                let st = self.llama_runtime_stats(ui.ctx(), &eff_port, s.running);
                 (st.prompt_speed, st.eval_speed)
             } else if s.kind == ScriptKind::Strata {
-                if s.running {
+                let skey = script::script_key(s);
+                if s.running && !self.strata_stream.is_connected_for(&skey) {
                     self.spawn_strata_probe(ui.ctx(), s);
                 }
-                let skey = script::script_key(s);
                 let snap = self
                     .strata_cache
                     .lock()
@@ -564,6 +570,7 @@ impl App {
                                 Ok(()) => {
                                     // std::process::exit(0) 不会触发 App::drop，退出前必须先停掉路由与全部模型子进程，防止孤儿进程继续占显存与端口
                                     self.router.stop();
+                                    self.strata_stream.stop();
                                     let active: Vec<ModelScript> = self
                                         .scripts
                                         .iter()
@@ -580,6 +587,7 @@ impl App {
                                     });
                                     let _ = rx.recv_timeout(std::time::Duration::from_secs(4));
                                     script::flush_usage();
+                                    self.tray.cleanup();
                                     std::process::exit(0);
                                 }
                                 Err(e) => self.set_msg(crate::tf!("无法启动更新程序：{}", e), true),
@@ -784,5 +792,12 @@ mod log_filter_tests {
         assert!(summary.contains("EngineDied"));
         assert!(summary.contains("0xC0000005"));
         assert_eq!(inner.as_deref(), Some("C:\\Strata\\install\\strata-qwen4.log"));
+
+        let crash_x86 = "EngineDied: crash (see C:\\Program Files (x86)\\Strata\\strata.log)";
+        let (_, inner_x86) = extract_strata_crash_info(crash_x86).expect("应兼容含括号路径");
+        assert_eq!(
+            inner_x86.as_deref(),
+            Some("C:\\Program Files (x86)\\Strata\\strata.log")
+        );
     }
 }

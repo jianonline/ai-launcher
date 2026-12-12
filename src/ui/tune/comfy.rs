@@ -183,7 +183,17 @@ impl App {
         let mut out: Option<String> = None;
         ui.horizontal(|ui| {
             if ui.button(i18n::t("保存参数")).clicked() {
-                out = Some(args.clone());
+                let reserve_trim = self.comfy_edit.reserve.trim();
+                let reserve_ok = reserve_trim.is_empty()
+                    || reserve_trim
+                        .parse::<f64>()
+                        .map(|v| v.is_finite() && v >= 0.0)
+                        .unwrap_or(false);
+                if !reserve_ok {
+                    self.set_msg(i18n::t("预留显存需为非负数字（如 1.5），留空为默认"), true);
+                } else {
+                    out = Some(args.clone());
+                }
             }
             if ui.button(i18n::t("清空")).clicked() {
                 self.comfy_edit = script::ComfyParams::default();

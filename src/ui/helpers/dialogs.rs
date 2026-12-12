@@ -14,7 +14,9 @@ fn kdialog_available() -> bool {
 /// macOS 原生文件/文件夹选择器（通过 osascript 调用 Finder 对话框）。
 #[cfg(target_os = "macos")]
 fn escape_applescript_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    s.replace(['\r', '\n'], " ")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 #[cfg(target_os = "macos")]
@@ -43,11 +45,22 @@ fn osascript_pick(script: &str) -> Option<String> {
 /// 于是 `Path::exists()` 恒为 false —— 表现就是「选了文件但没导入」。
 /// 现在让 PowerShell 自己用 UTF-8 写文件，Rust 读文件，中文路径不会再坏。
 #[cfg(target_os = "windows")]
+fn escape_ps_single(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").replace('\'', "''")
+}
+
+#[cfg(target_os = "windows")]
 fn ps_pick(ps_body: &str) -> Option<String> {
-    let out_file = std::env::temp_dir().join(format!("ai-launcher-pick-{}.txt", std::process::id()));
+    static PICK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PICK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out_file = std::env::temp_dir().join(format!(
+        "ai-launcher-pick-{}-{}.txt",
+        std::process::id(),
+        seq
+    ));
     let _ = std::fs::remove_file(&out_file);
     // PowerShell 单引号字符串是字面量：只需把单引号翻倍
-    let lit = out_file.to_string_lossy().replace('\'', "''");
+    let lit = escape_ps_single(&out_file.to_string_lossy());
     let ps = ps_body.replace("@@OUT@@", &lit);
     let _ = crate::proc::hidden(crate::proc::sys_tool("powershell"))
         .args(["-NoProfile", "-STA", "-Command", &ps])
@@ -65,12 +78,12 @@ fn ps_pick(ps_body: &str) -> Option<String> {
 pub(crate) fn pick_sh_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let filter = i18n::t("脚本与 Strata 配置 (*.bat;*.json)|*.bat;*.json|所有文件|*.*");
+        let filter = escape_ps_single(i18n::t("脚本与 Strata 配置 (*.bat;*.json)|*.bat;*.json|所有文件|*.*"));
         let ps = format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Filter = "{}"
+$d.Filter = '{}'
 if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
 "#,
             filter
@@ -106,7 +119,7 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
             return None;
         }
         let p = std::path::PathBuf::from(path);
-        if p.exists() {
+        if p.is_file() {
             Some(p)
         } else {
             None
@@ -158,13 +171,13 @@ public static class FolderPicker {
         void GetDisplayName(uint sigdn, [MarshalAs(UnmanagedType.LPWStr)] out string name);
     }
 
-    public static string Pick(string title) {
+    public static string Pick(string title, string okBtn) {
         var dlg = (IFileDialog)new FileOpenDialog();
         uint opts;
         dlg.GetOptions(out opts);
         dlg.SetOptions(opts | 0x20u | 0x40u | 0x800u);
         dlg.SetTitle(title);
-        dlg.SetOkButtonLabel("@@OK_BTN@@");
+        dlg.SetOkButtonLabel(okBtn);
         if (dlg.Show(IntPtr.Zero) != 0) return null;
         IntPtr item;
         dlg.GetResult(out item);
@@ -176,12 +189,12 @@ public static class FolderPicker {
     }
 }
 "@
-$p = [FolderPicker]::Pick("@@PICK_TITLE@@")
+$p = [FolderPicker]::Pick('@@PICK_TITLE@@', '@@OK_BTN@@')
 if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Encoding($false))) }
 "#;
         let ps = ps
-            .replace("@@OK_BTN@@", i18n::t("选择此文件夹"))
-            .replace("@@PICK_TITLE@@", i18n::t("选择目录（可直接在地址栏或「文件夹」框粘贴路径）"));
+            .replace("@@OK_BTN@@", &escape_ps_single(i18n::t("选择此文件夹")))
+            .replace("@@PICK_TITLE@@", &escape_ps_single(i18n::t("选择目录（可直接在地址栏或「文件夹」框粘贴路径）")));
         let path = ps_pick(&ps)?;
         let p = std::path::PathBuf::from(path);
         if p.is_dir() { Some(p) } else { None }
@@ -224,12 +237,12 @@ if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Enc
 pub(crate) fn pick_gguf_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let filter = i18n::t("模型文件 (*.gguf;*.strata)|*.gguf;*.strata|所有文件|*.*");
+        let filter = escape_ps_single(i18n::t("模型文件 (*.gguf;*.strata)|*.gguf;*.strata|所有文件|*.*"));
         let ps = format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Filter = "{}"
+$d.Filter = '{}'
 if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
 "#,
             filter
@@ -266,7 +279,7 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
             return None;
         }
         let p = std::path::PathBuf::from(path);
-        if p.exists() {
+        if p.is_file() {
             Some(p)
         } else {
             None
@@ -278,12 +291,12 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 pub(crate) fn pick_mmproj_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let filter = i18n::t("视觉投影文件 (*.gguf;*.strata)|*.gguf;*.strata|所有文件|*.*");
+        let filter = escape_ps_single(i18n::t("视觉投影文件 (*.gguf;*.strata)|*.gguf;*.strata|所有文件|*.*"));
         let ps = format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Filter = "{}"
+$d.Filter = '{}'
 if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
 "#,
             filter
@@ -319,7 +332,7 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
             return None;
         }
         let p = std::path::PathBuf::from(path);
-        if p.exists() {
+        if p.is_file() {
             Some(p)
         } else {
             None
@@ -331,12 +344,12 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 pub(crate) fn pick_json_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let filter = i18n::t("Strata 配置文件 (*.json)|*.json|所有文件|*.*");
+        let filter = escape_ps_single(i18n::t("Strata 配置文件 (*.json)|*.json|所有文件|*.*"));
         let ps = format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Filter = "{}"
+$d.Filter = '{}'
 if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
 "#,
             filter
@@ -372,7 +385,60 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
             return None;
         }
         let p = std::path::PathBuf::from(path);
-        if p.exists() {
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
+/// 选择二进制路由表文件（如 `.bin` 专家路由配置）。
+pub(crate) fn pick_bin_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let filter = escape_ps_single(i18n::t("专家路由表 (*.bin)|*.bin|所有文件|*.*"));
+        let ps = format!(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Filter = '{}'
+if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
+"#,
+            filter
+        );
+        let path = ps_pick(&ps)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = escape_applescript_str(i18n::t("选择专家路由表 (.bin)"));
+        let script = format!("POSIX path of (choose file with prompt \"{}\")", prompt);
+        let path = osascript_pick(&script)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let zf = format!("--file-filter={}", i18n::t("专家路由表 | *.bin"));
+        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
+            ("kdialog", vec!["--getopenfilename", ".", "*.bin"])
+        } else {
+            ("zenity", vec!["--file-selection", zf.as_str()])
+        };
+        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() {
             Some(p)
         } else {
             None
@@ -385,12 +451,12 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 pub(crate) fn pick_image_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let filter = i18n::t("图片文件 (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp;*.gif|所有文件|*.*");
+        let filter = escape_ps_single(i18n::t("图片文件 (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp;*.gif|所有文件|*.*"));
         let ps = format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.OpenFileDialog
-$d.Filter = "{}"
+$d.Filter = '{}'
 if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
 "#,
             filter
@@ -434,12 +500,12 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 pub(crate) fn pick_save_backup_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let filter = i18n::t("备份文件 (*.json)|*.json|所有文件|*.*");
+        let filter = escape_ps_single(i18n::t("备份文件 (*.json)|*.json|所有文件|*.*"));
         let ps = format!(
             r#"
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.SaveFileDialog
-$d.Filter = "{}"
+$d.Filter = '{}'
 $d.FileName = "ai-launcher-backup.json"
 if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName, (New-Object System.Text.UTF8Encoding($false))) }}
 "#,

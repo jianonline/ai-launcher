@@ -321,7 +321,50 @@ fn strata_preset_key_cache() -> &'static std::sync::Mutex<StrataKeyCacheMap> {
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// 零子进程快速读取脚本已知的 Strata API Key（设置页全局 Key → @api_key → 运行配置 JSON → 端口登记 → 正缓存）。
+/// 提取脚本非注释命令行中内联的 `--api-key <val>` / `--api-key=<val>`（支持变量展开与引号）。
+pub fn extract_inline_api_key(content: &str) -> Option<String> {
+    for raw in content.lines() {
+        if super::tune::is_script_comment(raw) {
+            continue;
+        }
+        let toks = super::tune::split_cmd_tokens(raw);
+        for (i, tok) in toks.iter().enumerate() {
+            let low = tok.to_ascii_lowercase();
+            let raw_val = if let Some(rest) = low.strip_prefix("--api-key=") {
+                &tok[tok.len() - rest.len()..]
+            } else if low == "--api-key" {
+                match toks.get(i + 1) {
+                    Some(v) if !v.starts_with('-') && v != "^" && v != "\\" => v.as_str(),
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            let expanded = super::tune::expand_script_vars(raw_val, content, None);
+            let k = expanded.trim();
+            if !k.is_empty() && super::valid_api_key(k) {
+                return Some(k.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 检测脚本非注释命令行是否显式指定了 `--no-api-key`。
+pub(in crate::script) fn script_has_no_api_key(content: &str) -> bool {
+    for raw in content.lines() {
+        if super::tune::is_script_comment(raw) {
+            continue;
+        }
+        let toks = super::tune::split_cmd_tokens(raw);
+        if toks.iter().any(|t| t.eq_ignore_ascii_case("--no-api-key")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 零子进程快速读取脚本已知的 Strata API Key（设置页全局 Key → @api_key → 命令行内联 --api-key → --no-api-key 短路 → 运行配置 JSON → 端口登记 → 正缓存）。
 fn strata_fast_api_key(s: &ModelScript, port: &str) -> Option<String> {
     let gk = super::global_strata_api_key();
     let gk_trim = gk.trim();
@@ -333,6 +376,13 @@ fn strata_fast_api_key(s: &ModelScript, port: &str) -> Option<String> {
         if !t.is_empty() {
             return Some(t.to_string());
         }
+    }
+    let content = s.read_content();
+    if let Some(inline_key) = extract_inline_api_key(&content) {
+        return Some(inline_key);
+    }
+    if script_has_no_api_key(&content) {
+        return None;
     }
     if let Some(cfg_key) = strata_config_api_key(s) {
         return Some(cfg_key);
@@ -382,7 +432,14 @@ fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String>
             return Some(t.to_string());
         }
     }
-    // 再次：运行配置 JSON 里的 api_key
+    // 再次：脚本命令行内联 --api-key，以及运行配置 JSON 里的 api_key
+    let content = s.read_content();
+    if let Some(inline_key) = extract_inline_api_key(&content) {
+        return Some(inline_key);
+    }
+    if script_has_no_api_key(&content) {
+        return None;
+    }
     if let Some(cfg_key) = strata_config_api_key(s) {
         return Some(cfg_key);
     }
@@ -752,16 +809,15 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         header_end = Some(pos + 4);
                         let header = String::from_utf8_lossy(&buf[..pos]);
+                        if crate::router::headers_have_chunked(&header) {
+                            is_chunked = true;
+                        }
                         for line in header.lines() {
                             if let Some((k, v)) = line.split_once(':') {
                                 if k.trim().eq_ignore_ascii_case("content-length") {
                                     if let Ok(len) = v.trim().parse::<usize>() {
                                         expected_total = Some((pos + 4).saturating_add(len));
                                     }
-                                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                                    && v.to_ascii_lowercase().contains("chunked")
-                                {
-                                    is_chunked = true;
                                 }
                             }
                         }
@@ -780,10 +836,10 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
             Err(_) => break,
         }
     }
-    let text = String::from_utf8_lossy(&buf);
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+    let Some(hend) = header_end.or_else(|| buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)) else {
         return Err(0);
     };
+    let head = String::from_utf8_lossy(&buf[..hend - 4]);
     let status = head
         .lines()
         .next()
@@ -793,10 +849,11 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
     if status != 200 {
         return Err(status);
     }
+    let raw_body = &buf[hend..];
     if is_chunked {
-        Ok(decode_chunked_body(body))
+        Ok(decode_chunked_body_bytes(raw_body))
     } else {
-        Ok(body.to_string())
+        Ok(String::from_utf8_lossy(raw_body).into_owned())
     }
 }
 
@@ -1061,16 +1118,15 @@ pub fn quick_chat_messages_test(
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         header_end = Some(pos + 4);
                         let header = String::from_utf8_lossy(&buf[..pos]);
+                        if crate::router::headers_have_chunked(&header) {
+                            is_chunked = true;
+                        }
                         for line in header.lines() {
                             if let Some((k, v)) = line.split_once(':') {
                                 if k.trim().eq_ignore_ascii_case("content-length") {
                                     if let Ok(len) = v.trim().parse::<usize>() {
                                         expected_total = Some((pos + 4).saturating_add(len));
                                     }
-                                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                                    && v.to_ascii_lowercase().contains("chunked")
-                                {
-                                    is_chunked = true;
                                 }
                             }
                         }
@@ -1090,15 +1146,16 @@ pub fn quick_chat_messages_test(
         }
     }
     let elapsed_ms = t0.elapsed().as_millis() as u64;
-    let text = String::from_utf8_lossy(&buf);
-    let Some((hdr, raw_body)) = text.split_once("\r\n\r\n") else {
+    let Some(hend) = header_end.or_else(|| buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)) else {
         return Err(crate::i18n::t("服务端未返回有效 HTTP 响应（可能仍在加载或已超时）").to_string());
     };
+    let hdr = String::from_utf8_lossy(&buf[..hend - 4]);
     let status_line = hdr.lines().next().unwrap_or("");
+    let raw_body = &buf[hend..];
     let body = if is_chunked {
-        decode_chunked_body(raw_body)
+        decode_chunked_body_bytes(raw_body)
     } else {
-        raw_body.to_string()
+        String::from_utf8_lossy(raw_body).into_owned()
     };
     if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
         if let Err(e) = parse_quick_chat_json(&body, elapsed_ms) {
@@ -1213,16 +1270,22 @@ pub fn quick_chat_bench_stream(
     if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
         return Err(crate::tf!("请求失败：{}", status_line.trim()));
     }
-    // 跳过响应头
+    // 读取响应头并检测是否 chunked 传输
+    let mut resp_headers = String::new();
     loop {
         let mut h = String::new();
         match reader.read_line(&mut h) {
             Ok(0) => break,
             Ok(_) if h.trim().is_empty() => break,
-            Ok(_) => {}
+            Ok(_) => resp_headers.push_str(&h),
             Err(_) => break,
         }
     }
+    let mut body_reader: Box<dyn BufRead> = if crate::router::headers_have_chunked(&resp_headers) {
+        Box::new(BufReader::new(crate::router::ChunkedReader::new(reader)))
+    } else {
+        Box::new(reader)
+    };
 
     let mut ttft_ms: Option<u64> = None;
     let mut first_tok_at: Option<Instant> = None;
@@ -1231,11 +1294,16 @@ pub fn quick_chat_bench_stream(
     let mut tg_tps: f64 = 0.0;
     let mut comp_tokens: u32 = 0;
 
-    let mut line = String::new();
-    while let Ok(n) = reader.read_line(&mut line) {
-        if n == 0 {
-            break;
+    let mut raw_line: Vec<u8> = Vec::new();
+    loop {
+        raw_line.clear();
+        match body_reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
+        let line = String::from_utf8_lossy(&raw_line);
         let (has_delta, pp, tg, comp) = parse_sse_bench_line(&line);
         if has_delta {
             if ttft_ms.is_none() {
@@ -1257,16 +1325,16 @@ pub fn quick_chat_bench_stream(
         if line.trim() == "data: [DONE]" {
             break;
         }
-        line.clear();
     }
 
     let tokens = if comp_tokens > 0 { comp_tokens } else { delta_chunks };
     if tg_tps <= 0.0 && tokens > 1 {
-        let gen_secs = first_tok_at
-            .map(|t| t.elapsed().as_secs_f64())
-            .unwrap_or_else(|| t0.elapsed().as_secs_f64());
-        if gen_secs > 0.05 {
-            tg_tps = (tokens as f64) / gen_secs;
+        let (decode_tokens, gen_secs) = match first_tok_at {
+            Some(t) => ((tokens - 1) as f64, t.elapsed().as_secs_f64()),
+            None => (tokens as f64, t0.elapsed().as_secs_f64()),
+        };
+        if gen_secs > 0.005 {
+            tg_tps = decode_tokens / gen_secs;
         }
     }
     if tg_tps <= 0.0 {
@@ -1279,9 +1347,8 @@ pub fn quick_chat_bench_stream(
     })
 }
 
-/// 解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体。
-fn decode_chunked_body(raw: &str) -> String {
-    let bytes = raw.as_bytes();
+/// 在原始字节流上解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体，避免跨块多字节 UTF-8 被提前有损解码破坏。
+fn decode_chunked_body_bytes(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -1291,7 +1358,7 @@ fn decode_chunked_body(raw: &str) -> String {
         let size_line = std::str::from_utf8(&bytes[pos..pos + rel_eol]).unwrap_or("").trim();
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
-            return raw.to_string();
+            return String::from_utf8_lossy(bytes).into_owned();
         };
         pos += rel_eol + 2;
         if chunk_len == 0 {
@@ -1327,18 +1394,60 @@ pub fn now_stamp() -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let days = secs.div_euclid(86_400);
-        let rem = secs.rem_euclid(86_400);
-        let (y, m, d) = civil_from_days(days);
-        let hh = rem / 3600;
-        let mm = (rem % 3600) / 60;
-        let ss = rem % 60;
+        let (y, m, d, hh, mm, ss) = unix_local_ymd_hms(0);
         format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, m, d, hh, mm, ss)
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn unix_local_ymd_hms(offset_days: i64) -> (i64, u32, u32, i32, i32, i32) {
+    #[repr(C)]
+    struct Tm {
+        tm_sec: std::ffi::c_int,
+        tm_min: std::ffi::c_int,
+        tm_hour: std::ffi::c_int,
+        tm_mday: std::ffi::c_int,
+        tm_mon: std::ffi::c_int,
+        tm_year: std::ffi::c_int,
+        tm_wday: std::ffi::c_int,
+        tm_yday: std::ffi::c_int,
+        tm_isdst: std::ffi::c_int,
+        tm_gmtoff: std::ffi::c_long,
+        tm_zone: *const std::ffi::c_char,
+    }
+    extern "C" {
+        fn localtime_r(timep: *const std::ffi::c_long, result: *mut Tm) -> *mut Tm;
+    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let target_secs = now_secs.saturating_sub(offset_days.saturating_mul(86_400));
+    let t = target_secs as std::ffi::c_long;
+    let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+    let ptr = unsafe { localtime_r(&t, tm.as_mut_ptr()) };
+    if !ptr.is_null() {
+        let tm = unsafe { tm.assume_init() };
+        return (
+            i64::from(tm.tm_year) + 1900,
+            (tm.tm_mon + 1).max(1) as u32,
+            tm.tm_mday.max(1) as u32,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        );
+    }
+    let days = target_secs.div_euclid(86_400);
+    let rem = target_secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    (
+        y,
+        m,
+        d,
+        (rem / 3600) as i32,
+        ((rem % 3600) / 60) as i32,
+        (rem % 60) as i32,
+    )
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1397,12 +1506,7 @@ pub(super) fn cutoff_day(days: u32) -> String {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let cur_days = secs.div_euclid(86_400);
-        let (y, m, d) = civil_from_days(cur_days - days as i64);
+        let (y, m, d, _, _, _) = unix_local_ymd_hms(days as i64);
         format!("{:04}-{:02}-{:02}", y, m, d)
     }
 }
@@ -1454,7 +1558,7 @@ pub fn load_ops_log(days: u32) -> Vec<String> {
     }
     if dropped {
         let content: String = out.iter().map(|l| format!("{}\n", l)).collect();
-        let _ = std::fs::write(&path, content);
+        let _ = crate::config::atomic_write(&path, content.as_bytes());
     }
     out
 }
@@ -1582,17 +1686,86 @@ pub fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
     tail[from..].join("\n")
 }
 
-#[derive(Clone, Default)]
+/// Strata `/v1/telemetry` 探活状态（用于右侧监控面板区分正常、鉴权失败与旧版降级）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StrataProbeStatus {
+    #[default]
+    Ok,
+    AuthRequired,
+    LegacyStatus,
+}
+
+/// Strata 单个槽位的实时状态（来自 `work.slots[]`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StrataSlotInfo {
+    pub index: usize,
+    pub group: String,
+    pub state: String,
+    pub held_tokens: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub read_tokens: Option<u64>,
+    pub generated_tokens: Option<u64>,
+    pub tok_s: Option<f64>,
+    pub request_id: String,
+}
+
+/// Strata 活跃或近期请求的脱敏摘要（来自 `work.requests[]` / `recent[]`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StrataRequestInfo {
+    pub id: String,
+    pub state: String,
+    pub slot: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub generated_tokens: Option<u64>,
+    pub queue_s: Option<f64>,
+    pub first_engine_token_s: Option<f64>,
+    pub duration_s: Option<f64>,
+    pub outcome: String,
+}
+
+/// Strata 脱敏活动事件流条目（来自 `activity.events[]`）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StrataActivityEvent {
+    pub seq: u64,
+    pub ts: String,
+    pub request_id: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Default, Debug)]
 pub struct StrataSnapshot {
     pub prefill_tok_s: Option<f64>,
     pub answer_tok_s: Option<f64>,
     pub context: Option<u64>,
     pub held_tokens: Option<u64>,
-    // 与 Strata /metrics 接口字段对齐保留（构造时照填），UI 暂未消费，先免 dead_code
-    #[allow(dead_code)]
     pub active: Option<u64>,
-    #[allow(dead_code)]
     pub slots: Option<u64>,
+    // Phase 1 原生监控扩展字段（/v1/telemetry Schema v1）
+    pub probe_status: StrataProbeStatus,
+    pub instance_id: String,
+    pub instance_state: String,
+    pub model_id: String,
+    pub model_loaded: Option<bool>,
+    pub slots_requested: Option<u64>,
+    pub occupied_slots: Option<u64>,
+    pub waiting: Option<u64>,
+    pub queued: Option<u64>,
+    pub oldest_queue_s: Option<f64>,
+    pub admission_reserved: Option<u64>,
+    pub admission_limit: Option<u64>,
+    pub admission_rejected: Option<u64>,
+    pub queue_timeouts: Option<u64>,
+    pub client_disconnect_cancels: Option<u64>,
+    pub output_tokens_server_counter: Option<u64>,
+    pub totals_requests: Option<u64>,
+    pub totals_prompt_tokens: Option<u64>,
+    pub totals_output_tokens: Option<u64>,
+    pub max_slot_held_tokens: Option<u64>,
+    pub slot_rows: Vec<StrataSlotInfo>,
+    pub active_requests: Vec<StrataRequestInfo>,
+    pub recent_requests: Vec<StrataRequestInfo>,
+    pub activity_events: Vec<StrataActivityEvent>,
 }
 
 /// 解析 Strata CLI 可执行路径：先读 scripts/strata-path.bat，再回落到本机 probe。
@@ -1657,11 +1830,11 @@ pub fn strata_api_key_for_preset(preset: &str) -> Option<String> {
         std::time::Duration::from_secs(10),
         false,
     );
-    if !ok && stdout.is_empty() {
+    if !ok {
         return None;
     }
     let key = stdout.trim().to_string();
-    if key.is_empty() {
+    if key.is_empty() || key.contains('\n') || !super::valid_api_key(&key) {
         None
     } else {
         Some(key)
@@ -1672,6 +1845,57 @@ pub fn strata_api_key_for_preset(preset: &str) -> Option<String> {
 pub fn strata_api_key(s: &ModelScript) -> Option<String> {
     let preset = strata_preset_from_script(s)?;
     strata_api_key_for_preset(&preset)
+}
+
+fn json_opt_f64(v: Option<&serde_json::Value>) -> Option<f64> {
+    v.and_then(|x| x.as_f64()).filter(|n| n.is_finite())
+}
+
+fn json_opt_u64(v: Option<&serde_json::Value>) -> Option<u64> {
+    v.and_then(|x| x.as_u64())
+}
+
+fn json_str(v: Option<&serde_json::Value>) -> String {
+    v.and_then(|x| x.as_str()).unwrap_or("").trim().to_string()
+}
+
+fn parse_strata_request_item(item: &serde_json::Value) -> StrataRequestInfo {
+    let id = json_str(item.get("id").or_else(|| item.get("request_id")));
+    let state = json_str(item.get("state").or_else(|| item.get("phase")));
+    let slot = json_opt_u64(item.get("slot"));
+    let prompt_tokens = json_opt_u64(
+        item.get("prompt_tokens")
+            .or_else(|| item.get("prompt"))
+            .or_else(|| item.get("prompt_read")),
+    );
+    let generated_tokens = json_opt_u64(
+        item.get("generated_tokens")
+            .or_else(|| item.get("generated"))
+            .or_else(|| item.get("output_tokens")),
+    );
+    let queue_s = json_opt_f64(
+        item.get("queue_s")
+            .or_else(|| item.get("queue_wait_s"))
+            .or_else(|| item.get("admit_wait_s")),
+    );
+    let first_engine_token_s = json_opt_f64(item.get("first_engine_token_s"));
+    let duration_s = json_opt_f64(
+        item.get("duration_s")
+            .or_else(|| item.get("total_s"))
+            .or_else(|| item.get("elapsed_s")),
+    );
+    let outcome = json_str(item.get("outcome").or_else(|| item.get("status")));
+    StrataRequestInfo {
+        id,
+        state,
+        slot,
+        prompt_tokens,
+        generated_tokens,
+        queue_s,
+        first_engine_token_s,
+        duration_s,
+        outcome,
+    }
 }
 
 /// 解析 Strata `/v1/telemetry`（直接 JSON）或 `{"snapshot": ...}` 包装 JSON 为 `StrataSnapshot`。
@@ -1686,79 +1910,492 @@ pub(super) fn parse_strata_telemetry_json(body: &str) -> Option<StrataSnapshot> 
         Some(s) if s.is_object() => s,
         _ => &v,
     };
-    if snap.get("rates").is_none() && snap.get("model").is_none() && snap.get("work").is_none() {
+    if snap.get("rates").is_none()
+        && snap.get("model").is_none()
+        && snap.get("work").is_none()
+        && snap.get("instance").is_none()
+    {
         return None;
     }
+
+    let inst = snap.get("instance");
+    let model = snap.get("model");
+    let work = snap.get("work");
+    let rates = snap.get("rates");
+    let totals = snap.get("totals");
+    let activity = snap.get("activity");
+
+    let mut slot_rows = Vec::new();
+    let mut sum_held: u64 = 0;
+    let mut any_held = false;
+    let mut max_slot_held: Option<u64> = None;
+    if let Some(arr) = work.and_then(|w| w.get("slots")).and_then(|s| s.as_array()) {
+        any_held = true;
+        for (idx, item) in arr.iter().take(64).enumerate() {
+            let slot_idx = item
+                .get("slot")
+                .or_else(|| item.get("id"))
+                .and_then(|x| x.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(idx);
+            let held = json_opt_u64(item.get("held_tokens"));
+            if let Some(h) = held {
+                sum_held = sum_held.saturating_add(h);
+                max_slot_held = Some(max_slot_held.map_or(h, |cur| cur.max(h)));
+            }
+            let group = json_str(item.get("group").or_else(|| item.get("replica")));
+            let state = json_str(item.get("state").or_else(|| item.get("phase")));
+            let prompt_tokens = json_opt_u64(
+                item.get("prompt_tokens").or_else(|| item.get("prompt")),
+            );
+            let read_tokens = json_opt_u64(
+                item.get("read_tokens").or_else(|| item.get("read")),
+            );
+            let generated_tokens = json_opt_u64(
+                item.get("generated_tokens").or_else(|| item.get("generated")),
+            );
+            let tok_s = json_opt_f64(
+                item.get("tok_s")
+                    .or_else(|| item.get("tokens_per_s"))
+                    .or_else(|| item.get("decode_tok_s"))
+                    .or_else(|| item.get("rate_tok_s")),
+            );
+            let request_id = json_str(item.get("request_id").or_else(|| item.get("req_id")));
+            slot_rows.push(StrataSlotInfo {
+                index: slot_idx,
+                group,
+                state,
+                held_tokens: held,
+                prompt_tokens,
+                read_tokens,
+                generated_tokens,
+                tok_s,
+                request_id,
+            });
+        }
+    }
+
+    let active_requests: Vec<StrataRequestInfo> = work
+        .and_then(|w| w.get("requests"))
+        .and_then(|r| r.as_array())
+        .map(|arr| arr.iter().take(20).map(parse_strata_request_item).collect())
+        .unwrap_or_default();
+
+    let recent_requests: Vec<StrataRequestInfo> = snap
+        .get("recent")
+        .or_else(|| work.and_then(|w| w.get("recent")))
+        .and_then(|r| r.as_array())
+        .map(|arr| arr.iter().take(20).map(parse_strata_request_item).collect())
+        .unwrap_or_default();
+
+    let activity_events: Vec<StrataActivityEvent> = activity
+        .and_then(|a| a.get("events"))
+        .and_then(|e| e.as_array())
+        .map(|arr| {
+            arr.iter()
+                .take(32)
+                .map(|ev| {
+                    let seq = json_opt_u64(ev.get("seq")).unwrap_or(0);
+                    let ts = json_str(
+                        ev.get("ts")
+                            .or_else(|| ev.get("timestamp"))
+                            .or_else(|| ev.get("at")),
+                    );
+                    let request_id =
+                        json_str(ev.get("request_id").or_else(|| ev.get("req_id")));
+                    let kind = json_str(
+                        ev.get("kind")
+                            .or_else(|| ev.get("event"))
+                            .or_else(|| ev.get("type"))
+                            .or_else(|| ev.get("phase")),
+                    );
+                    let detail = json_str(
+                        ev.get("detail")
+                            .or_else(|| ev.get("message"))
+                            .or_else(|| ev.get("outcome")),
+                    );
+                    StrataActivityEvent {
+                        seq,
+                        ts,
+                        request_id,
+                        kind,
+                        detail,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Some(StrataSnapshot {
-        prefill_tok_s: snap
-            .get("rates")
-            .and_then(|r| r.get("prefill_tok_s"))
-            .and_then(|x| x.as_f64()),
-        answer_tok_s: snap
-            .get("rates")
-            .and_then(|r| r.get("answer_tok_s"))
-            .and_then(|x| x.as_f64()),
-        context: snap
-            .get("model")
-            .and_then(|m| m.get("context"))
-            .and_then(|x| x.as_u64()),
-        active: snap
-            .get("work")
-            .and_then(|w| w.get("active"))
-            .and_then(|x| x.as_u64()),
-        slots: snap
-            .get("work")
-            .and_then(|w| w.get("slots_effective"))
-            .and_then(|x| x.as_u64()),
-        held_tokens: snap
-            .get("work")
-            .and_then(|w| w.get("slots"))
-            .and_then(|s| s.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.get("held_tokens").and_then(|v| v.as_u64()))
-                    .sum()
+        prefill_tok_s: json_opt_f64(rates.and_then(|r| r.get("prefill_tok_s"))),
+        answer_tok_s: json_opt_f64(rates.and_then(|r| r.get("answer_tok_s"))),
+        context: json_opt_u64(model.and_then(|m| m.get("context"))),
+        active: json_opt_u64(work.and_then(|w| w.get("active"))),
+        slots: json_opt_u64(work.and_then(|w| w.get("slots_effective"))),
+        held_tokens: if any_held { Some(sum_held) } else { None },
+        probe_status: StrataProbeStatus::Ok,
+        instance_id: json_str(inst.and_then(|i| i.get("id"))),
+        instance_state: json_str(inst.and_then(|i| i.get("state"))),
+        model_id: json_str(model.and_then(|m| m.get("id"))),
+        model_loaded: model.and_then(|m| m.get("loaded")).and_then(|x| x.as_bool()),
+        slots_requested: json_opt_u64(work.and_then(|w| w.get("slots_requested"))),
+        occupied_slots: json_opt_u64(work.and_then(|w| w.get("occupied_slots"))),
+        waiting: json_opt_u64(work.and_then(|w| w.get("waiting"))),
+        queued: json_opt_u64(work.and_then(|w| w.get("queued"))),
+        oldest_queue_s: json_opt_f64(work.and_then(|w| w.get("oldest_queue_s"))),
+        admission_reserved: json_opt_u64(work.and_then(|w| w.get("admission_reserved"))),
+        admission_limit: json_opt_u64(work.and_then(|w| w.get("admission_limit"))),
+        admission_rejected: json_opt_u64(work.and_then(|w| w.get("admission_rejected"))),
+        queue_timeouts: json_opt_u64(work.and_then(|w| w.get("queue_timeouts"))),
+        client_disconnect_cancels: json_opt_u64(
+            work.and_then(|w| w.get("client_disconnect_cancels")),
+        ),
+        output_tokens_server_counter: json_opt_u64(
+            rates.and_then(|r| r.get("output_tokens_server_counter")),
+        ),
+        totals_requests: json_opt_u64(
+            totals.and_then(|t| t.get("requests").or_else(|| t.get("requests_total"))),
+        ),
+        totals_prompt_tokens: json_opt_u64(
+            totals.and_then(|t| t.get("prompt_tokens").or_else(|| t.get("prompt_tokens_total"))),
+        ),
+        totals_output_tokens: json_opt_u64(
+            totals.and_then(|t| {
+                t.get("output_tokens")
+                    .or_else(|| t.get("output_tokens_total"))
+                    .or_else(|| t.get("generated_tokens"))
             }),
+        ),
+        max_slot_held_tokens: max_slot_held,
+        slot_rows,
+        active_requests,
+        recent_requests,
+        activity_events,
     })
 }
 
+/// 老版本 Strata `/v1/telemetry` 返回 404 时，降级解析 `/v1/status`。
+pub(super) fn parse_strata_status_fallback_json(body: &str) -> Option<StrataSnapshot> {
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let v = serde_json::from_str::<serde_json::Value>(&body[start..=end]).ok()?;
+    let state = json_str(v.get("state").or_else(|| v.get("status")));
+    let model_id = json_str(v.get("model").or_else(|| v.get("model_id")));
+    let context = json_opt_u64(v.get("context").or_else(|| v.get("ctx")));
+    let active = json_opt_u64(v.get("active"));
+    let slots = json_opt_u64(v.get("slots").or_else(|| v.get("slots_effective")));
+    if state.is_empty() && model_id.is_empty() && context.is_none() && active.is_none() {
+        return None;
+    }
+    Some(StrataSnapshot {
+        probe_status: StrataProbeStatus::LegacyStatus,
+        instance_state: if state.is_empty() {
+            "ready".to_string()
+        } else {
+            state
+        },
+        model_id,
+        model_loaded: v.get("loaded").and_then(|x| x.as_bool()),
+        context,
+        active,
+        slots,
+        ..Default::default()
+    })
+}
+
+fn strata_telemetry_env_key() -> Option<String> {
+    let k = std::env::var("STRATA_TELEMETRY_KEY").ok()?;
+    let t = k.trim();
+    if !t.is_empty() && super::valid_api_key(t) {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
+fn strata_telemetry_with_fallback(
+    port: &str,
+    primary_key: Option<&str>,
+) -> Result<Option<StrataSnapshot>, u16> {
+    match http_get_auth_status(port, "/v1/telemetry", primary_key) {
+        Ok(body) => Ok(parse_strata_telemetry_json(&body)),
+        Err(404) => {
+            if let Ok(status_body) = http_get_auth_status(port, "/v1/status", primary_key) {
+                Ok(parse_strata_status_fallback_json(&status_body))
+            } else {
+                Err(404)
+            }
+        }
+        Err(code) => Err(code),
+    }
+}
+
 /// 通过本机 HTTP `GET /v1/telemetry` 零子进程拉取 Strata 实时快照。
-/// 先用已知 Key / 无鉴权直接请求；仅在 401/403 且存在 preset 时才刷新一次 preset key 并重试。
+/// 先用已知 Key / 无鉴权直接请求；401/403 时依次尝试 `STRATA_TELEMETRY_KEY` 与 preset key 重试，404 时降级 `/v1/status`。
 pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
     let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
-    let key0 = strata_fast_api_key(s, &port);
-    match http_get_auth_status(&port, "/v1/telemetry", key0.as_deref()) {
-        Ok(body) => parse_strata_telemetry_json(&body),
-        Err(401 | 403) if strata_preset_from_script(s).is_some() => {
-            let key1 = strata_api_key_cached(s, key0.is_some());
-            if key1 != key0 {
-                http_get_auth_status(&port, "/v1/telemetry", key1.as_deref())
-                    .ok()
-                    .and_then(|body| parse_strata_telemetry_json(&body))
-            } else {
-                None
+    let key0 = strata_fast_api_key(s, &port).or_else(strata_telemetry_env_key);
+    match strata_telemetry_with_fallback(&port, key0.as_deref()) {
+        Ok(snap) => snap,
+        Err(401 | 403) => {
+            if let Some(tk) = strata_telemetry_env_key() {
+                if key0.as_deref() != Some(tk.as_str()) {
+                    if let Ok(Some(snap)) = strata_telemetry_with_fallback(&port, Some(&tk)) {
+                        return Some(snap);
+                    }
+                }
             }
+            if strata_preset_from_script(s).is_some() {
+                let key1 = strata_api_key_cached(s, key0.is_some());
+                if key1 != key0 {
+                    if let Ok(Some(snap)) = strata_telemetry_with_fallback(&port, key1.as_deref()) {
+                        return Some(snap);
+                    }
+                }
+            }
+            Some(StrataSnapshot {
+                probe_status: StrataProbeStatus::AuthRequired,
+                ..Default::default()
+            })
         }
         Err(_) => None,
     }
 }
 
-/// 通过本机 HTTP `GET /v1/telemetry` 零子进程拉取模型库直启 Strata 实时快照（支持无 key 服务与 401/403 preset key 重试）。
+/// 通过本机 HTTP `GET /v1/telemetry` 零子进程拉取模型库直启 Strata 实时快照（支持无 key 服务、只读遥测 key 与 401/403 preset key 重试）。
 pub fn strata_snapshot_by_preset(port: &str, cache_id: &str, preset: &str) -> Option<StrataSnapshot> {
-    let key0 = strata_fast_api_key_preset(cache_id, port);
-    match http_get_auth_status(port, "/v1/telemetry", key0.as_deref()) {
-        Ok(body) => parse_strata_telemetry_json(&body),
+    let key0 = strata_fast_api_key_preset(cache_id, port).or_else(strata_telemetry_env_key);
+    match strata_telemetry_with_fallback(port, key0.as_deref()) {
+        Ok(snap) => snap,
         Err(401 | 403) => {
+            if let Some(tk) = strata_telemetry_env_key() {
+                if key0.as_deref() != Some(tk.as_str()) {
+                    if let Ok(Some(snap)) = strata_telemetry_with_fallback(port, Some(&tk)) {
+                        return Some(snap);
+                    }
+                }
+            }
             let key1 = strata_api_key_by_preset_cached(cache_id, preset, key0.is_some());
             if key1 != key0 {
-                http_get_auth_status(port, "/v1/telemetry", key1.as_deref())
-                    .ok()
-                    .and_then(|body| parse_strata_telemetry_json(&body))
-            } else {
-                None
+                if let Ok(Some(snap)) = strata_telemetry_with_fallback(port, key1.as_deref()) {
+                    return Some(snap);
+                }
             }
+            Some(StrataSnapshot {
+                probe_status: StrataProbeStatus::AuthRequired,
+                ..Default::default()
+            })
         }
         Err(_) => None,
+    }
+}
+
+/// 后台线程解析 Strata 遥测 SSE 鉴权 Key（脚本版：快路径 → STRATA_TELEMETRY_KEY → preset key；`force_refresh` 为真时强制刷新 preset 缓存）。
+pub fn resolve_strata_telemetry_key_for_script(
+    s: &ModelScript,
+    force_refresh: bool,
+) -> Option<String> {
+    if force_refresh {
+        return strata_api_key_cached(s, true).or_else(strata_telemetry_env_key);
+    }
+    let port = port_override_for(&script_key(s)).unwrap_or_else(|| s.port.clone());
+    strata_fast_api_key(s, &port)
+        .or_else(strata_telemetry_env_key)
+        .or_else(|| strata_api_key_cached(s, false))
+}
+
+/// 后台线程解析 Strata 遥测 SSE 鉴权 Key（模型库直启版：快路径 → STRATA_TELEMETRY_KEY → preset key；`force_refresh` 为真时强制刷新 preset 缓存）。
+pub fn resolve_strata_telemetry_key_for_preset(
+    port: &str,
+    cache_id: &str,
+    preset: &str,
+    force_refresh: bool,
+) -> Option<String> {
+    if force_refresh {
+        return strata_api_key_by_preset_cached(cache_id, preset, true)
+            .or_else(strata_telemetry_env_key);
+    }
+    strata_fast_api_key_preset(cache_id, port)
+        .or_else(strata_telemetry_env_key)
+        .or_else(|| strata_api_key_by_preset_cached(cache_id, preset, false))
+}
+
+/// 解析 Strata `/v1/telemetry/stream` 的单条 SSE 行（支持 `data: {...}`）。
+pub fn parse_strata_telemetry_sse_line(line: &str) -> Option<StrataSnapshot> {
+    let trimmed = line.trim();
+    let data = trimmed.strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    parse_strata_telemetry_json(data)
+}
+
+/// Strata `/v1/telemetry/stream` SSE 流退出原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrataStreamStop {
+    Cancelled,
+    Unsupported,
+    AuthRequired,
+    Disconnected,
+}
+
+/// 连接本机 Strata `GET /v1/telemetry/stream` SSE 实时流，每收到有效快照即回调 `on_snapshot`。
+/// 零外部依赖，通过 1.5s 读超时轮询 `stop` 标志确保折叠/暂停/退出时迅速退出。
+pub fn stream_strata_telemetry(
+    port: &str,
+    bearer: Option<&str>,
+    stop: &std::sync::atomic::AtomicBool,
+    mut on_snapshot: impl FnMut(StrataSnapshot),
+) -> StrataStreamStop {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+    if stop.load(Ordering::Relaxed) {
+        return StrataStreamStop::Cancelled;
+    }
+    let p = port.trim();
+    let Ok(sock) = format!("127.0.0.1:{}", p).parse::<SocketAddr>() else {
+        return StrataStreamStop::Disconnected;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock, Duration::from_millis(1200)) else {
+        return StrataStreamStop::Disconnected;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    let auth_hdr = match bearer
+        .map(|k| k.trim().replace(['\r', '\n'], ""))
+        .filter(|k| !k.is_empty())
+    {
+        Some(k) => format!("Authorization: Bearer {}\r\n", k),
+        None => String::new(),
+    };
+    let req = format!(
+        "GET /v1/telemetry/stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
+        p, auth_hdr
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return StrataStreamStop::Disconnected;
+    }
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return StrataStreamStop::Cancelled;
+        }
+        match reader.read_line(&mut status_line) {
+            Ok(0) => return StrataStreamStop::Disconnected,
+            Ok(_) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if status_line.len() > MAX_HEADER_BYTES {
+                    return StrataStreamStop::Disconnected;
+                }
+                continue;
+            }
+            Err(_) => return StrataStreamStop::Disconnected,
+        }
+    }
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    match status {
+        200 => {}
+        401 | 403 => return StrataStreamStop::AuthRequired,
+        404 | 405 | 501 => return StrataStreamStop::Unsupported,
+        _ => return StrataStreamStop::Disconnected,
+    }
+
+    let mut resp_headers = String::new();
+    let mut h = String::new();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return StrataStreamStop::Cancelled;
+        }
+        match reader.read_line(&mut h) {
+            Ok(0) => return StrataStreamStop::Disconnected,
+            Ok(_) => {
+                if h.trim().is_empty() {
+                    break;
+                }
+                resp_headers.push_str(&h);
+                h.clear();
+                if resp_headers.len() > MAX_HEADER_BYTES {
+                    return StrataStreamStop::Disconnected;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if h.len() > MAX_HEADER_BYTES {
+                    return StrataStreamStop::Disconnected;
+                }
+                continue;
+            }
+            Err(_) => return StrataStreamStop::Disconnected,
+        }
+    }
+
+    let mut body_reader: Box<dyn BufRead> = if crate::router::headers_have_chunked(&resp_headers) {
+        Box::new(BufReader::new(crate::router::ChunkedReader::new(reader)))
+    } else {
+        Box::new(reader)
+    };
+
+    let mut raw_line: Vec<u8> = Vec::new();
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return StrataStreamStop::Cancelled;
+        }
+        match body_reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => return StrataStreamStop::Disconnected,
+            Ok(_) => {
+                if stop.load(Ordering::Relaxed) {
+                    return StrataStreamStop::Cancelled;
+                }
+                let line = String::from_utf8_lossy(&raw_line);
+                if let Some(snap) = parse_strata_telemetry_sse_line(&line) {
+                    on_snapshot(snap);
+                }
+                raw_line.clear();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if raw_line.len() > MAX_SSE_LINE_BYTES {
+                    return StrataStreamStop::Disconnected;
+                }
+                continue;
+            }
+            Err(_) => return StrataStreamStop::Disconnected,
+        }
     }
 }
 
@@ -2031,6 +2668,134 @@ mod sse_bench_tests {
         assert_eq!(snap.prefill_tok_s, None);
         assert_eq!(snap.context, None);
         assert_eq!(snap.active, None);
+    }
+
+    #[test]
+    fn test_extract_inline_api_key() {
+        assert_eq!(
+            super::extract_inline_api_key("rem --api-key ignored\nstrata launch --port 8080 --api-key sk-live-1\n"),
+            Some("sk-live-1".to_string())
+        );
+        assert_eq!(
+            super::extract_inline_api_key("strata launch --api-key=\"sk-eq-2\" --port 8080\n"),
+            Some("sk-eq-2".to_string())
+        );
+        assert_eq!(
+            super::extract_inline_api_key("set \"KEY=sk-var-3\"\nstrata launch --api-key %KEY%\n"),
+            Some("sk-var-3".to_string())
+        );
+        assert_eq!(
+            super::extract_inline_api_key("# --api-key commented\nstrata launch --no-api-key\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_parse_strata_telemetry_schema_v1_extended() {
+        let body = r#"{
+            "snapshot": {
+                "instance": { "id": "inst-42", "state": "ready" },
+                "model": { "id": "qwen3-32b", "loaded": true, "context": 65536 },
+                "work": {
+                    "active": 2,
+                    "slots_effective": 4,
+                    "slots_requested": 4,
+                    "occupied_slots": 2,
+                    "waiting": 1,
+                    "queued": 1,
+                    "oldest_queue_s": 0.42,
+                    "admission_reserved": 3,
+                    "admission_limit": 8,
+                    "admission_rejected": 0,
+                    "queue_timeouts": 1,
+                    "client_disconnect_cancels": 2,
+                    "slots": [
+                        { "slot": 0, "group": "g0", "state": "decode", "held_tokens": 1200, "prompt_tokens": 1000, "read_tokens": 1000, "generated_tokens": 200, "tok_s": 48.5, "request_id": "req-1" },
+                        { "slot": 1, "group": "g0", "state": "prefill", "held_tokens": 800, "prompt_tokens": 2048, "read_tokens": 800, "generated_tokens": 0, "request_id": "req-2" }
+                    ],
+                    "requests": [
+                        { "id": "req-1", "state": "decode", "slot": 0, "prompt_tokens": 1000, "generated_tokens": 200, "queue_s": 0.05, "first_engine_token_s": 0.18 }
+                    ]
+                },
+                "recent": [
+                    { "id": "req-0", "outcome": "ok", "prompt_tokens": 512, "generated_tokens": 128, "duration_s": 2.4 }
+                ],
+                "rates": {
+                    "prefill_tok_s": 1820.0,
+                    "answer_tok_s": 48.5,
+                    "output_tokens_server_counter": 12345
+                },
+                "totals": {
+                    "requests": 19,
+                    "prompt_tokens": 40000,
+                    "output_tokens": 12345
+                },
+                "activity": {
+                    "events": [
+                        { "seq": 7, "ts": "2026-12-11T12:00:01Z", "request_id": "req-1", "kind": "first_token", "detail": "slot=0" }
+                    ]
+                }
+            }
+        }"#;
+        let snap = super::parse_strata_telemetry_json(body).expect("parse schema v1");
+        assert_eq!(snap.probe_status, super::StrataProbeStatus::Ok);
+        assert_eq!(snap.instance_id, "inst-42");
+        assert_eq!(snap.instance_state, "ready");
+        assert_eq!(snap.model_id, "qwen3-32b");
+        assert_eq!(snap.model_loaded, Some(true));
+        assert_eq!(snap.context, Some(65536));
+        assert_eq!(snap.active, Some(2));
+        assert_eq!(snap.slots, Some(4));
+        assert_eq!(snap.occupied_slots, Some(2));
+        assert_eq!(snap.waiting, Some(1));
+        assert_eq!(snap.queued, Some(1));
+        assert_eq!(snap.oldest_queue_s, Some(0.42));
+        assert_eq!(snap.admission_reserved, Some(3));
+        assert_eq!(snap.admission_limit, Some(8));
+        assert_eq!(snap.queue_timeouts, Some(1));
+        assert_eq!(snap.client_disconnect_cancels, Some(2));
+        assert_eq!(snap.held_tokens, Some(2000));
+        assert_eq!(snap.max_slot_held_tokens, Some(1200));
+        assert_eq!(snap.output_tokens_server_counter, Some(12345));
+        assert_eq!(snap.totals_requests, Some(19));
+        assert_eq!(snap.totals_prompt_tokens, Some(40000));
+        assert_eq!(snap.totals_output_tokens, Some(12345));
+        assert_eq!(snap.slot_rows.len(), 2);
+        assert_eq!(snap.slot_rows[0].tok_s, Some(48.5));
+        assert_eq!(snap.slot_rows[1].read_tokens, Some(800));
+        assert_eq!(snap.active_requests.len(), 1);
+        assert_eq!(snap.active_requests[0].first_engine_token_s, Some(0.18));
+        assert_eq!(snap.recent_requests.len(), 1);
+        assert_eq!(snap.recent_requests[0].outcome, "ok");
+        assert_eq!(snap.activity_events.len(), 1);
+        assert_eq!(snap.activity_events[0].seq, 7);
+    }
+
+    #[test]
+    fn test_parse_strata_status_fallback_json() {
+        let body = r#"{"status":"ready","model":"gemma3","loaded":true,"context":32768,"active":1,"slots":2}"#;
+        let snap = super::parse_strata_status_fallback_json(body).expect("parse status fallback");
+        assert_eq!(snap.probe_status, super::StrataProbeStatus::LegacyStatus);
+        assert_eq!(snap.instance_state, "ready");
+        assert_eq!(snap.model_id, "gemma3");
+        assert_eq!(snap.model_loaded, Some(true));
+        assert_eq!(snap.context, Some(32768));
+        assert_eq!(snap.active, Some(1));
+        assert_eq!(snap.slots, Some(2));
+    }
+
+    #[test]
+    fn test_parse_strata_telemetry_sse_line() {
+        assert!(super::parse_strata_telemetry_sse_line(": keepalive").is_none());
+        assert!(super::parse_strata_telemetry_sse_line("event: snapshot").is_none());
+        assert!(super::parse_strata_telemetry_sse_line("data: [DONE]").is_none());
+        let line = r#"data: {"snapshot":{"instance":{"id":"sse-1","state":"ready"},"rates":{"prefill_tok_s":950.0,"answer_tok_s":62.5},"work":{"active":1,"slots_effective":4}}}"#;
+        let snap = super::parse_strata_telemetry_sse_line(line).expect("parse sse snapshot");
+        assert_eq!(snap.instance_id, "sse-1");
+        assert_eq!(snap.prefill_tok_s, Some(950.0));
+        assert_eq!(snap.answer_tok_s, Some(62.5));
+        assert_eq!(snap.active, Some(1));
+        assert_eq!(snap.slots, Some(4));
     }
 }
 

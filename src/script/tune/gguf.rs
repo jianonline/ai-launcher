@@ -84,9 +84,12 @@ pub fn bench_optimize(s: &ModelScript, configured_llama_dir: &str) -> Option<Vec
             false,
         );
         if !ok && stdout.is_empty() {
-            return None;
+            continue;
         }
         let tps = parse_bench_tg(&stdout);
+        if tps <= 0.0 {
+            continue;
+        }
         results.push(BenchPoint {
             label,
             ngl,
@@ -95,6 +98,9 @@ pub fn bench_optimize(s: &ModelScript, configured_llama_dir: &str) -> Option<Vec
         });
     }
 
+    if results.is_empty() {
+        return None;
+    }
     // 按 tps 降序
     results.sort_by(|a, b| b.tps.partial_cmp(&a.tps).unwrap_or(std::cmp::Ordering::Equal));
     Some(results)
@@ -228,10 +234,23 @@ impl<R: std::io::Read + std::io::Seek> GgufReader<R> {
         let off = i64::try_from(n).ok()?;
         self.r.seek_relative(off).ok()
     }
+    fn u8(&mut self) -> Option<u8> {
+        let mut b = [0u8; 1];
+        self.take_exact(&mut b)?;
+        Some(b[0])
+    }
+    fn i8(&mut self) -> Option<i8> {
+        self.u8().map(|v| v as i8)
+    }
     fn u16(&mut self) -> Option<u16> {
         let mut b = [0u8; 2];
         self.take_exact(&mut b)?;
         Some(u16::from_le_bytes(b))
+    }
+    fn i16(&mut self) -> Option<i16> {
+        let mut b = [0u8; 2];
+        self.take_exact(&mut b)?;
+        Some(i16::from_le_bytes(b))
     }
     fn u32(&mut self) -> Option<u32> {
         let mut b = [0u8; 4];
@@ -358,7 +377,10 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
         let mut flt: Option<f32> = None;
         let mut arr_max: Option<u64> = None;
         match ty {
+            0 => num = c.u8().map(|v| v as u64),
+            1 => num = c.i8().and_then(|v| u64::try_from(v).ok()),
             2 => num = c.u16().map(|v| v as u64),
+            3 => num = c.i16().and_then(|v| u64::try_from(v).ok()),
             4 => num = c.u32().map(|v| v as u64),
             5 => num = c.i32().and_then(|v| u64::try_from(v).ok()),
             6 => flt = c.f32().filter(|v| v.is_finite() && *v > 0.0),
@@ -509,28 +531,91 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
 }
 
 
+#[cfg(not(target_os = "macos"))]
+fn query_nvidia_smi_vram_mb() -> Option<(u64, u64)> {
+    let (ok, text) = crate::system::run_nvidia_smi_timeout(
+        &[
+            "--query-gpu=memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ],
+        std::time::Duration::from_secs(5),
+    );
+    if ok || !text.is_empty() {
+        let mut sum_used = 0u64;
+        let mut sum_total = 0u64;
+        let mut found = false;
+        for line in text.lines() {
+            let mut it = line.split(',');
+            if let (Some(u), Some(t)) = (
+                it.next().and_then(|s| s.trim().parse::<u64>().ok()),
+                it.next().and_then(|s| s.trim().parse::<u64>().ok()),
+            ) {
+                if t > 0 {
+                    sum_used = sum_used.saturating_add(u);
+                    sum_total = sum_total.saturating_add(t);
+                    found = true;
+                }
+            }
+        }
+        if found {
+            return Some((sum_used, sum_total));
+        }
+    }
+    None
+}
+
 /// 显存（MB）：返回 (已用, 总共)。
 pub(in crate::script) fn vram_mb() -> Option<(u64, u64)> {
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = crate::proc::hidden("nvidia-smi");
-        cmd.args([
-            "--query-gpu=memory.used,memory.total",
-            "--format=csv,noheader,nounits",
-        ]);
-        let (ok, text) = crate::system::run_cmd_timeout(
-            cmd,
+        if let Some(v) = query_nvidia_smi_vram_mb() {
+            return Some(v);
+        }
+        // 非 NVIDIA 显卡（AMD/Intel）兜底：优先读 64 位注册表 qwMemorySize（避免 WMI AdapterRAM 32 位 4GB 截断），
+        // 缺失时再回退 Win32_VideoController.AdapterRAM。
+        let ps_cmd = "\
+$bytes = [uint64]0; \
+try { \
+  $reg = Get-ItemProperty 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue; \
+  foreach ($item in $reg) { \
+    $v = $item.'HardwareInformation.qwMemorySize'; \
+    if ($null -eq $v) { continue }; \
+    $b = [uint64]0; \
+    if ($v -is [byte[]]) { \
+      if ($v.Length -ge 8) { $b = [BitConverter]::ToUInt64($v, 0) } \
+      elseif ($v.Length -ge 4) { $b = [uint64][BitConverter]::ToUInt32($v, 0) } \
+    } else { \
+      try { $b = [uint64]$v } catch {} \
+    }; \
+    if ($b -gt $bytes) { $bytes = $b } \
+  } \
+} catch {}; \
+if ($bytes -le 0) { \
+  try { \
+    $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.AdapterRAM -gt 0 }; \
+    if ($vc) { $bytes = [uint64](($vc | Measure-Object -Property AdapterRAM -Maximum).Maximum) } \
+  } catch {} \
+}; \
+if ($bytes -gt 0) { Write-Output $bytes }";
+        let mut ps = crate::proc::hidden(crate::proc::sys_tool("powershell"));
+        ps.args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd]);
+        let (ps_ok, ps_out) = crate::system::run_cmd_timeout(
+            ps,
             std::time::Duration::from_secs(5),
             false,
         );
-        if !ok && text.is_empty() {
-            return None;
+        if ps_ok || !ps_out.is_empty() {
+            let max_bytes = ps_out
+                .lines()
+                .filter_map(|l| l.trim().parse::<u64>().ok())
+                .max()
+                .unwrap_or(0);
+            let total_mb = max_bytes / (1024 * 1024);
+            if total_mb >= 512 {
+                return Some((0, total_mb));
+            }
         }
-        let line = text.lines().next()?;
-        let mut it = line.split(',');
-        let used = it.next()?.trim().parse::<u64>().ok()?;
-        let total = it.next()?.trim().parse::<u64>().ok()?;
-        Some((used, total))
+        None
     }
     #[cfg(target_os = "macos")]
     {
@@ -541,6 +626,9 @@ pub(in crate::script) fn vram_mb() -> Option<(u64, u64)> {
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
+        if let Some(v) = query_nvidia_smi_vram_mb() {
+            return Some(v);
+        }
         for card in 0..8 {
             let u = format!("/sys/class/drm/card{}/device/mem_info_vram_used", card);
             let t = format!("/sys/class/drm/card{}/device/mem_info_vram_total", card);
@@ -633,17 +721,21 @@ pub(in crate::script) fn estimate_ctx(model_path: &str, meta: &GgufMeta) -> Stri
         .saturating_sub(3 * 1024 * 1024 * 1024);
     // 再打 85 折，避免刚好卡在边界上导致启动即 OOM
     let usable = usable * 85 / 100;
-    let mut ctx = usable / kv;
-    if meta.context_length > 0 {
-        ctx = ctx.min(meta.context_length);
+    let cap = if meta.context_length > 0 {
+        meta.context_length.min(262144)
+    } else {
+        262144
+    };
+    if cap < 2048 {
+        return cap.to_string();
     }
-    // 取不超过它的最大 2 的幂，夹在 2048..262144
+    let ctx = (usable / kv).min(cap);
+    // 取不超过它的最大 2 的幂，夹在 2048..cap
     let mut pow = 2048u64;
-    while pow * 2 <= ctx && pow * 2 <= 262144 {
+    while pow * 2 <= ctx && pow * 2 <= cap {
         pow *= 2;
     }
-    ctx = pow.clamp(2048, 262144);
-    ctx.to_string()
+    pow.clamp(2048, cap).to_string()
 }
 
 /// 实时估算模型推理显存占用（返回 `(权重含开销字节, KV缓存字节, 合计含运行缓冲字节)`）。

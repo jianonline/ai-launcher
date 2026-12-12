@@ -30,6 +30,7 @@ impl App {
                         m.port.clone()
                     };
                     self.edit_note = m.note.clone();
+                    self.edit_tags = m.tags.join(", ");
                     self.m_edit = m.params.clone();
                 }
                 let mut dirty = false;
@@ -94,23 +95,35 @@ impl App {
                         }
                     }
                     if reload_json {
-                        if let Some(entry) =
-                            self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                        if let Some(idx) =
+                            self.model_store.models.iter().position(|x| x.name == m.name)
                         {
-                            if script::apply_strata_config_to_model(
-                                cfg_path,
-                                &mut entry.params,
-                                &mut entry.mmproj,
-                            ) {
-                                self.m_edit = entry.params.clone();
-                                self.edit_mmproj = entry.mmproj.clone();
+                            let prev = self.model_store.models[idx].clone();
+                            let applied = {
+                                let entry = &mut self.model_store.models[idx];
+                                script::apply_strata_config_to_model(
+                                    cfg_path,
+                                    &mut entry.params,
+                                    &mut entry.mmproj,
+                                )
+                            };
+                            if applied {
+                                let entry = &mut self.model_store.models[idx];
+                                if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                                    entry.sync_active_profile();
+                                }
+                                let new_params = entry.params.clone();
+                                let new_mmproj = entry.mmproj.clone();
                                 if self.save_models() {
+                                    self.m_edit = new_params;
+                                    self.edit_mmproj = new_mmproj;
                                     invalidate_matched_strata_cfg_cache();
                                     self.strata_cfg_path = Some(cfg_path.to_path_buf());
                                     self.strata_extra_cfg =
                                         script::load_strata_extra_from_config(cfg_path)
                                             .unwrap_or_default();
                                     self.strata_extra_saved = self.strata_extra_cfg.clone();
+                                    self.strata_extra_origin = self.strata_extra_cfg.clone();
                                     self.strata_vision_cfg =
                                         script::load_strata_vision_from_config(cfg_path)
                                             .unwrap_or_default();
@@ -119,6 +132,8 @@ impl App {
                                         crate::tf!("已从 {} 重新读取 Strata 参数", cfg_name),
                                         false,
                                     );
+                                } else {
+                                    self.model_store.models[idx] = prev;
                                 }
                             }
                         }
@@ -143,13 +158,18 @@ impl App {
                             .unwrap_or(m.file_size);
                         let (gpu_weight, _) =
                             estimate_gpu_weight_bytes(m, &self.m_edit, eff_sz, file_size_cached);
-                        let (rec, desc) = recommend_optimal_params(
+                        let is_qwen4 = script::identify_strata_model(m)
+                            .is_some_and(|si| si.component.eq_ignore_ascii_case("strata-q4-lite"));
+                        let is_q4_standalone = is_qwen4 && script::is_strata_file(&m.path);
+                        let (rec, desc) = recommend_optimal_params_with_strata_caps(
                             &self.m_edit,
                             gpu_weight,
                             !m.mmproj.trim().is_empty(),
                             meta.as_ref(),
                             f64::from(total_vram),
                             true,
+                            !is_qwen4,
+                            !is_q4_standalone,
                         );
                         self.m_edit = rec;
                         dirty = true;
@@ -637,30 +657,25 @@ impl App {
                                         path: pick_gguf_file(),
                                     });
                                 }
+                                let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
                                 if ui
-                                    .button(i18n::t("自动查找"))
+                                    .add_enabled(!bg_busy, egui::Button::new(i18n::t("自动查找")))
                                     .on_hover_text(i18n::t(
                                         "扫描当前目录、兄弟模型目录及已配置模型目录中共享的 *-PLE-*.gguf",
                                     ))
                                     .clicked()
                                 {
-                                    if let Some(found_ple) =
-                                        script::find_shared_ple_file(&m.path, &self.config.model_dirs)
-                                    {
-                                        invalidate_file_exists_cache(&self.m_edit.ple_gguf);
-                                        invalidate_file_exists_cache(&found_ple);
-                                        self.m_edit.ple_gguf = found_ple.clone();
-                                        dirty = true;
-                                        let fname = std::path::Path::new(&found_ple)
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or(&found_ple);
-                                        self.set_msg(crate::tf!("已自动绑定 PLE 权重：{}", fname), false);
-                                    } else {
-                                        self.set_msg(
-                                            i18n::t("未在同目录或模型目录中发现 *-PLE-*.gguf 文件"),
-                                            false,
-                                        );
+                                    let mname = m.name.clone();
+                                    let mpath = m.path.clone();
+                                    let mdirs = self.config.model_dirs.clone();
+                                    if self.spawn_bg_ui(ui.ctx(), move || {
+                                        let ple = script::find_shared_ple_file(&mpath, &mdirs);
+                                        BgUiResult::AutoFindSharedPle {
+                                            model_name: mname,
+                                            ple,
+                                        }
+                                    }) {
+                                        self.set_msg(i18n::t("正在扫描共享 PLE 权重…"), false);
                                     }
                                 }
                                 if !self.m_edit.ple_gguf.trim().is_empty()
@@ -845,18 +860,27 @@ impl App {
                         }
                     } else if self.autosave_ready(ui.ctx()) {
                         let synced_params = candidate.clone();
-                        if let Some(entry) =
-                            self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                        if let Some(idx) =
+                            self.model_store.models.iter().position(|x| x.name == m.name)
                         {
+                            let prev = self.model_store.models[idx].clone();
+                            let entry = &mut self.model_store.models[idx];
                             entry.params = candidate;
-                        }
-                        if self.save_models() && self.strata_auto_sync_json {
-                            if let Some(ref cfg_path) = matched_cfg {
-                                let sp = script::model_params_to_strata_params(&synced_params);
-                                if script::save_strata_params_to_config(cfg_path, &sp).is_ok() {
-                                    invalidate_strata_cfg_companions_cache(cfg_path);
-                                    invalidate_matched_strata_cfg_cache();
+                            if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                                entry.sync_active_profile();
+                            }
+                            if self.save_models() {
+                                if self.strata_auto_sync_json {
+                                    if let Some(ref cfg_path) = matched_cfg {
+                                        let sp = script::model_params_to_strata_params(&synced_params);
+                                        if script::save_strata_params_to_config(cfg_path, &sp).is_ok() {
+                                            invalidate_strata_cfg_companions_cache(cfg_path);
+                                            invalidate_matched_strata_cfg_cache();
+                                        }
+                                    }
                                 }
+                            } else {
+                                self.model_store.models[idx] = prev;
                             }
                         }
                     }

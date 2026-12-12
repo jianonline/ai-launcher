@@ -180,10 +180,11 @@ impl App {
         }
         if let Some(name) = save_preset_name {
             let mut saved_params = self.m_edit.clone();
-            // 剥离模型专属伴随文件路径，保证预设跨模型安全复用
+            // 剥离模型专属伴随文件路径与独立 API Key，保证预设跨模型安全复用
             saved_params.shard.clear();
             saved_params.ple_gguf.clear();
             saved_params.ngram.clear();
+            saved_params.api_key.clear();
             self.model_store.upsert_preset(model_store::TunePreset {
                 name: name.clone(),
                 engine: engine.to_string(),
@@ -203,6 +204,12 @@ impl App {
             }
             if pparams.ngram.trim().is_empty() {
                 pparams.ngram = self.m_edit.ngram.clone();
+            }
+            if pparams.no_api_key {
+                pparams.api_key.clear();
+            } else if pparams.api_key.trim().is_empty() {
+                pparams.api_key = self.m_edit.api_key.clone();
+                pparams.no_api_key = self.m_edit.no_api_key;
             }
             self.m_edit = pparams;
             self.set_msg(crate::tf!("已套用自定义预设：{}", name), false);

@@ -1,9 +1,13 @@
 //! Anthropic `/v1/messages` ↔ OpenAI `/v1/chat/completions` 轻量协议转译器（支持流式 SSE、思考块、图片与工具调用）。
 //! 让 Claude Code 等原生 Anthropic 协议客户端零代理直接接入本地 llama.cpp / Strata 模型。
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static ANTH_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 将 Anthropic `/v1/messages` 请求 JSON 转译为 OpenAI `/v1/chat/completions` 请求 JSON。
 /// 返回 `(openai_json_bytes, is_stream, requested_model)`。
@@ -13,8 +17,9 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
     let model = v
         .get("model")
         .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("auto")
-        .trim()
         .to_string();
     let stream = v.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
 
@@ -70,11 +75,20 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                     }
                     "image" => {
                         if let Some(src) = b.get("source") {
-                            let media = src
-                                .get("media_type")
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("image/png");
-                            if let Some(data) = src.get("data").and_then(|x| x.as_str()) {
+                            let src_type = src.get("type").and_then(|x| x.as_str()).unwrap_or("base64");
+                            if src_type == "url" {
+                                if let Some(url) = src.get("url").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                                    has_image = true;
+                                    text_parts.push(serde_json::json!({
+                                        "type": "image_url",
+                                        "image_url": {"url": url}
+                                    }));
+                                }
+                            } else if let Some(data) = src.get("data").and_then(|x| x.as_str()) {
+                                let media = src
+                                    .get("media_type")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("image/png");
                                 has_image = true;
                                 text_parts.push(serde_json::json!({
                                     "type": "image_url",
@@ -101,16 +115,28 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                             .get("tool_use_id")
                             .and_then(|x| x.as_str())
                             .unwrap_or("call_1");
-                        let res_text = match b.get("content") {
+                        let mut res_text = match b.get("content") {
                             Some(serde_json::Value::String(s)) => s.clone(),
                             Some(serde_json::Value::Array(items)) => items
                                 .iter()
-                                .filter_map(|i| i.get("text").and_then(|t| t.as_str()))
+                                .filter_map(|i| {
+                                    i.get("text")
+                                        .and_then(|t| t.as_str())
+                                        .map(|s| s.to_string())
+                                        .or_else(|| Some(i.to_string()))
+                                })
                                 .collect::<Vec<_>>()
                                 .join("\n"),
                             Some(other) => other.to_string(),
                             None => String::new(),
                         };
+                        if b.get("is_error").and_then(|x| x.as_bool()) == Some(true) {
+                            res_text = if res_text.is_empty() {
+                                "[Error]".to_string()
+                            } else {
+                                format!("[Error] {}", res_text)
+                            };
+                        }
                         tool_results.push(serde_json::json!({
                             "role": "tool",
                             "tool_call_id": call_id,
@@ -193,6 +219,32 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
             out.insert("tools".into(), serde_json::Value::Array(oa_tools));
         }
     }
+    if let Some(tc) = v.get("tool_choice") {
+        let mapped = match tc.get("type").and_then(|x| x.as_str()) {
+            Some("auto") => Some(serde_json::json!("auto")),
+            Some("none") => Some(serde_json::json!("none")),
+            Some("any") => Some(serde_json::json!("required")),
+            Some("tool") => tc
+                .get("name")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|name| {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {"name": name}
+                    })
+                }),
+            _ => match tc.as_str() {
+                Some("auto") => Some(serde_json::json!("auto")),
+                Some("none") => Some(serde_json::json!("none")),
+                Some("required") => Some(serde_json::json!("required")),
+                _ => None,
+            },
+        };
+        if let Some(val) = mapped {
+            out.insert("tool_choice".into(), val);
+        }
+    }
 
     let bytes = serde_json::to_vec(&serde_json::Value::Object(out))
         .map_err(|e| format!("Serialize OpenAI request failed: {}", e))?;
@@ -203,6 +255,7 @@ fn map_finish_reason(reason: Option<&str>) -> &'static str {
     match reason {
         Some("length") => "max_tokens",
         Some("tool_calls") | Some("function_call") => "tool_use",
+        Some("stop_sequence") => "stop_sequence",
         _ => "end_turn",
     }
 }
@@ -226,8 +279,9 @@ pub(crate) fn openai_to_anthropic_response(
         .and_then(|x| x.as_str());
 
     let mut content: Vec<serde_json::Value> = Vec::new();
+    let mut has_tool_use = false;
     if let Some(reason) = msg
-        .and_then(|m| m.get("reasoning_content"))
+        .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
     {
@@ -254,12 +308,17 @@ pub(crate) fn openai_to_anthropic_response(
                 .pointer("/function/name")
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
-            let args_raw = tc
-                .pointer("/function/arguments")
-                .and_then(|x| x.as_str())
-                .unwrap_or("{}");
-            let input: serde_json::Value =
-                serde_json::from_str(args_raw).unwrap_or_else(|_| serde_json::json!({}));
+            let input: serde_json::Value = match tc.pointer("/function/arguments") {
+                Some(serde_json::Value::Object(obj)) => serde_json::Value::Object(obj.clone()),
+                Some(serde_json::Value::String(s)) => {
+                    match serde_json::from_str::<serde_json::Value>(s) {
+                        Ok(v) if v.is_object() => v,
+                        _ => serde_json::json!({}),
+                    }
+                }
+                _ => serde_json::json!({}),
+            };
+            has_tool_use = true;
             content.push(serde_json::json!({
                 "type": "tool_use",
                 "id": cid,
@@ -280,6 +339,10 @@ pub(crate) fn openai_to_anthropic_response(
         .pointer("/usage/completion_tokens")
         .and_then(|x| x.as_u64())
         .unwrap_or(0);
+    let mut stop_reason = map_finish_reason(finish);
+    if has_tool_use && stop_reason == "end_turn" {
+        stop_reason = "tool_use";
+    }
 
     let resp = serde_json::json!({
         "id": id,
@@ -287,7 +350,7 @@ pub(crate) fn openai_to_anthropic_response(
         "role": "assistant",
         "model": req_model,
         "content": content,
-        "stop_reason": map_finish_reason(finish),
+        "stop_reason": stop_reason,
         "stop_sequence": null,
         "usage": {
             "input_tokens": in_toks,
@@ -302,19 +365,25 @@ fn connect_and_post_openai(
     openai_body: &[u8],
     bearer: Option<&str>,
 ) -> Result<TcpStream, String> {
-    let addr = format!("127.0.0.1:{}", backend_port);
-    let mut upstream =
-        TcpStream::connect(&addr).map_err(|e| format!("connect {} failed: {}", addr, e))?;
+    let addr = format!("127.0.0.1:{}", backend_port.trim());
+    let sock_addr: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("invalid backend addr {}: {}", addr, e))?;
+    let mut upstream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect {} failed: {}", addr, e))?;
     let _ = upstream.set_nodelay(true);
     let _ = upstream.set_read_timeout(Some(Duration::from_secs(600)));
 
     let mut req = String::with_capacity(256);
     req.push_str("POST /v1/chat/completions HTTP/1.1\r\n");
-    req.push_str(&format!("Host: 127.0.0.1:{}\r\n", backend_port));
+    req.push_str(&format!("Host: 127.0.0.1:{}\r\n", backend_port.trim()));
     req.push_str("Content-Type: application/json\r\n");
     req.push_str("Connection: close\r\n");
-    if let Some(tok) = bearer.filter(|t| !t.trim().is_empty()) {
-        req.push_str(&format!("Authorization: Bearer {}\r\n", tok.trim()));
+    if let Some(tok) = bearer
+        .map(|t| t.trim().replace(['\r', '\n'], ""))
+        .filter(|t| !t.is_empty())
+    {
+        req.push_str(&format!("Authorization: Bearer {}\r\n", tok));
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", openai_body.len()));
 
@@ -336,9 +405,10 @@ pub(crate) fn proxy_anthropic_non_stream(
     bearer: Option<&str>,
     req_model: &str,
 ) -> Result<u16, String> {
-    let mut upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
+    let upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
     let mut raw = Vec::new();
     upstream
+        .take(32 * 1024 * 1024)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read upstream failed: {}", e))?;
     let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -351,9 +421,7 @@ pub(crate) fn proxy_anthropic_non_stream(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(502);
-    let is_chunked = hdr_str
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked");
+    let is_chunked = crate::router::headers_have_chunked(&hdr_str);
     let body_slice = &raw[hdr_end + 4..];
     let decoded_body;
     let body_bytes = if is_chunked {
@@ -411,27 +479,37 @@ pub(crate) fn proxy_anthropic_stream(
     let upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
     let mut reader = BufReader::new(upstream);
     let mut status_line = String::new();
-    reader
+    let n_status = reader
         .read_line(&mut status_line)
         .map_err(|e| format!("read upstream status failed: {}", e))?;
+    if n_status == 0 || status_line.trim().is_empty() {
+        return Err("Upstream closed connection without sending HTTP response".into());
+    }
     let status_code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(502);
-    // 跳过响应头
+    // 读取响应头并检测 Transfer-Encoding: chunked
+    let mut resp_headers = String::new();
     loop {
         let mut h = String::new();
         match reader.read_line(&mut h) {
             Ok(0) => break,
             Ok(_) if h.trim().is_empty() => break,
-            Ok(_) => {}
+            Ok(_) => resp_headers.push_str(&h),
             Err(_) => break,
         }
     }
+    let is_chunked = crate::router::headers_have_chunked(&resp_headers);
+    let mut body_reader: Box<dyn BufRead> = if is_chunked {
+        Box::new(BufReader::new(crate::router::ChunkedReader::new(reader)))
+    } else {
+        Box::new(reader)
+    };
     if !(200..300).contains(&status_code) {
         let mut err_body = String::new();
-        let _ = reader.read_to_string(&mut err_body);
+        let _ = body_reader.read_to_string(&mut err_body);
         let err_json = serde_json::json!({
             "type": "error",
             "error": {"type": "api_error", "message": err_body.trim()}
@@ -457,7 +535,11 @@ pub(crate) fn proxy_anthropic_stream(
         return Ok(200);
     }
 
-    let msg_id = format!("msg_{}", std::process::id());
+    let msg_id = format!(
+        "msg_{}_{}",
+        std::process::id(),
+        ANTH_MSG_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     if !write_sse_event(
         client,
         "message_start",
@@ -478,30 +560,64 @@ pub(crate) fn proxy_anthropic_stream(
         return Ok(200);
     }
 
-    #[derive(PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum ActiveBlock {
         None,
         Thinking(usize),
         Text(usize),
-        Tool(usize),
     }
 
     let mut next_idx: usize = 0;
     let mut active = ActiveBlock::None;
+    // OpenAI tool_calls[].index -> Anthropic content block index（支持并发多工具与交错分片）
+    let mut tool_blocks: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut emitted_tool_use = false;
     let mut stop_reason: &'static str = "end_turn";
+    let mut in_tokens: Option<u64> = None;
     let mut out_tokens: u64 = 0;
 
-    let mut line = String::new();
-    while let Ok(n) = reader.read_line(&mut line) {
-        if n == 0 {
-            break;
+    let close_tool_blocks = |client: &mut TcpStream, tool_blocks: &mut BTreeMap<usize, usize>| -> bool {
+        let mut idxs: Vec<usize> = tool_blocks.values().copied().collect();
+        idxs.sort_unstable();
+        let mut ok = true;
+        for i in idxs {
+            if !write_sse_event(
+                client,
+                "content_block_stop",
+                &serde_json::json!({"type":"content_block_stop","index":i}),
+            ) {
+                ok = false;
+                break;
+            }
         }
+        tool_blocks.clear();
+        ok
+    };
+
+    let mut client_alive = true;
+    let mut upstream_err: Option<String> = None;
+    let mut raw_line: Vec<u8> = Vec::new();
+    'stream: loop {
+        match body_reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                upstream_err = Some(e.to_string());
+                break;
+            }
+        }
+        let line = String::from_utf8_lossy(&raw_line).into_owned();
+        raw_line.clear();
         let trimmed = line.trim();
         if let Some(data_str) = trimmed.strip_prefix("data:").map(str::trim) {
             if data_str == "[DONE]" {
                 break;
             }
             if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data_str) {
+                if let Some(u) = chunk.pointer("/usage/prompt_tokens").and_then(|x| x.as_u64()) {
+                    in_tokens = Some(u);
+                }
                 if let Some(u) = chunk.pointer("/usage/completion_tokens").and_then(|x| x.as_u64()) {
                     out_tokens = u;
                 }
@@ -514,23 +630,31 @@ pub(crate) fn proxy_anthropic_stream(
                 if let Some(delta) = chunk.pointer("/choices/0/delta") {
                     if let Some(rc) = delta
                         .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
                         .and_then(|x| x.as_str())
                         .filter(|s| !s.is_empty())
                     {
+                        if !tool_blocks.is_empty() && !close_tool_blocks(client, &mut tool_blocks) {
+                            client_alive = false;
+                            break 'stream;
+                        }
                         let idx = match active {
                             ActiveBlock::Thinking(i) => i,
                             other => {
-                                if let ActiveBlock::Text(i) | ActiveBlock::Tool(i) = other {
-                                    let _ = write_sse_event(
+                                if let ActiveBlock::Text(i) = other {
+                                    if !write_sse_event(
                                         client,
                                         "content_block_stop",
                                         &serde_json::json!({"type":"content_block_stop","index":i}),
-                                    );
+                                    ) {
+                                        client_alive = false;
+                                        break 'stream;
+                                    }
                                 }
                                 let i = next_idx;
                                 next_idx += 1;
                                 active = ActiveBlock::Thinking(i);
-                                let _ = write_sse_event(
+                                if !write_sse_event(
                                     client,
                                     "content_block_start",
                                     &serde_json::json!({
@@ -538,11 +662,14 @@ pub(crate) fn proxy_anthropic_stream(
                                         "index": i,
                                         "content_block": {"type": "thinking", "thinking": ""}
                                     }),
-                                );
+                                ) {
+                                    client_alive = false;
+                                    break 'stream;
+                                }
                                 i
                             }
                         };
-                        let _ = write_sse_event(
+                        if !write_sse_event(
                             client,
                             "content_block_delta",
                             &serde_json::json!({
@@ -550,27 +677,37 @@ pub(crate) fn proxy_anthropic_stream(
                                 "index": idx,
                                 "delta": {"type": "thinking_delta", "thinking": rc}
                             }),
-                        );
+                        ) {
+                            client_alive = false;
+                            break 'stream;
+                        }
                     }
                     if let Some(txt) = delta
                         .get("content")
                         .and_then(|x| x.as_str())
                         .filter(|s| !s.is_empty())
                     {
+                        if !tool_blocks.is_empty() && !close_tool_blocks(client, &mut tool_blocks) {
+                            client_alive = false;
+                            break 'stream;
+                        }
                         let idx = match active {
                             ActiveBlock::Text(i) => i,
                             other => {
-                                if let ActiveBlock::Thinking(i) | ActiveBlock::Tool(i) = other {
-                                    let _ = write_sse_event(
+                                if let ActiveBlock::Thinking(i) = other {
+                                    if !write_sse_event(
                                         client,
                                         "content_block_stop",
                                         &serde_json::json!({"type":"content_block_stop","index":i}),
-                                    );
+                                    ) {
+                                        client_alive = false;
+                                        break 'stream;
+                                    }
                                 }
                                 let i = next_idx;
                                 next_idx += 1;
                                 active = ActiveBlock::Text(i);
-                                let _ = write_sse_event(
+                                if !write_sse_event(
                                     client,
                                     "content_block_start",
                                     &serde_json::json!({
@@ -578,11 +715,14 @@ pub(crate) fn proxy_anthropic_stream(
                                         "index": i,
                                         "content_block": {"type": "text", "text": ""}
                                     }),
-                                );
+                                ) {
+                                    client_alive = false;
+                                    break 'stream;
+                                }
                                 i
                             }
                         };
-                        let _ = write_sse_event(
+                        if !write_sse_event(
                             client,
                             "content_block_delta",
                             &serde_json::json!({
@@ -590,56 +730,82 @@ pub(crate) fn proxy_anthropic_stream(
                                 "index": idx,
                                 "delta": {"type": "text_delta", "text": txt}
                             }),
-                        );
+                        ) {
+                            client_alive = false;
+                            break 'stream;
+                        }
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                        if let ActiveBlock::Thinking(i) | ActiveBlock::Text(i) = active {
+                            if !write_sse_event(
+                                client,
+                                "content_block_stop",
+                                &serde_json::json!({"type":"content_block_stop","index":i}),
+                            ) {
+                                client_alive = false;
+                                break 'stream;
+                            }
+                            active = ActiveBlock::None;
+                        }
                         for tc in tcs {
-                            if let Some(name) = tc
+                            let has_name = tc
                                 .pointer("/function/name")
                                 .and_then(|x| x.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                if let ActiveBlock::Thinking(i)
-                                | ActiveBlock::Text(i)
-                                | ActiveBlock::Tool(i) = active
-                                {
-                                    let _ = write_sse_event(
-                                        client,
-                                        "content_block_stop",
-                                        &serde_json::json!({"type":"content_block_stop","index":i}),
-                                    );
+                                .is_some_and(|s| !s.is_empty());
+                            let oa_idx = match tc.get("index").and_then(|x| x.as_u64()) {
+                                Some(idx) => idx as usize,
+                                None => {
+                                    if has_name {
+                                        tool_blocks.keys().next_back().map(|k| k + 1).unwrap_or(0)
+                                    } else {
+                                        tool_blocks.keys().next_back().copied().unwrap_or(0)
+                                    }
                                 }
-                                let i = next_idx;
-                                next_idx += 1;
-                                active = ActiveBlock::Tool(i);
-                                let cid = tc
-                                    .get("id")
+                            };
+                            if let std::collections::btree_map::Entry::Vacant(e) =
+                                tool_blocks.entry(oa_idx)
+                            {
+                                if let Some(name) = tc
+                                    .pointer("/function/name")
                                     .and_then(|x| x.as_str())
                                     .filter(|s| !s.is_empty())
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_else(|| format!("toolu_{}", i));
-                                let _ = write_sse_event(
-                                    client,
-                                    "content_block_start",
-                                    &serde_json::json!({
-                                        "type": "content_block_start",
-                                        "index": i,
-                                        "content_block": {
-                                            "type": "tool_use",
-                                            "id": cid,
-                                            "name": name,
-                                            "input": {}
-                                        }
-                                    }),
-                                );
+                                {
+                                    let i = next_idx;
+                                    next_idx += 1;
+                                    e.insert(i);
+                                    emitted_tool_use = true;
+                                    let cid = tc
+                                        .get("id")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| format!("toolu_{}", i));
+                                    if !write_sse_event(
+                                        client,
+                                        "content_block_start",
+                                        &serde_json::json!({
+                                            "type": "content_block_start",
+                                            "index": i,
+                                            "content_block": {
+                                                "type": "tool_use",
+                                                "id": cid,
+                                                "name": name,
+                                                "input": {}
+                                            }
+                                        }),
+                                    ) {
+                                        client_alive = false;
+                                        break 'stream;
+                                    }
+                                }
                             }
                             if let Some(args) = tc
                                 .pointer("/function/arguments")
                                 .and_then(|x| x.as_str())
                                 .filter(|s| !s.is_empty())
                             {
-                                if let ActiveBlock::Tool(idx) = active {
-                                    let _ = write_sse_event(
+                                if let Some(&idx) = tool_blocks.get(&oa_idx) {
+                                    if !write_sse_event(
                                         client,
                                         "content_block_delta",
                                         &serde_json::json!({
@@ -647,7 +813,10 @@ pub(crate) fn proxy_anthropic_stream(
                                             "index": idx,
                                             "delta": {"type": "input_json_delta", "partial_json": args}
                                         }),
-                                    );
+                                    ) {
+                                        client_alive = false;
+                                        break 'stream;
+                                    }
                                 }
                             }
                         }
@@ -655,30 +824,61 @@ pub(crate) fn proxy_anthropic_stream(
                 }
             }
         }
-        line.clear();
     }
 
-    if let ActiveBlock::Thinking(i) | ActiveBlock::Text(i) | ActiveBlock::Tool(i) = active {
+    if let Some(err_msg) = upstream_err {
+        if client_alive {
+            let _ = write_sse_event(
+                client,
+                "error",
+                &serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": format!("Upstream stream read error: {}", err_msg)
+                    }
+                }),
+            );
+        }
+        return Ok(200);
+    }
+
+    if client_alive {
+        if let ActiveBlock::Thinking(i) | ActiveBlock::Text(i) = active {
+            client_alive = write_sse_event(
+                client,
+                "content_block_stop",
+                &serde_json::json!({"type":"content_block_stop","index":i}),
+            );
+        }
+    }
+    if client_alive && !tool_blocks.is_empty() {
+        client_alive = close_tool_blocks(client, &mut tool_blocks);
+    }
+    if emitted_tool_use && stop_reason == "end_turn" {
+        stop_reason = "tool_use";
+    }
+    let usage_json = match in_tokens {
+        Some(it) => serde_json::json!({"input_tokens": it, "output_tokens": out_tokens}),
+        None => serde_json::json!({"output_tokens": out_tokens}),
+    };
+    if client_alive
+        && write_sse_event(
+            client,
+            "message_delta",
+            &serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+                "usage": usage_json
+            }),
+        )
+    {
         let _ = write_sse_event(
             client,
-            "content_block_stop",
-            &serde_json::json!({"type":"content_block_stop","index":i}),
+            "message_stop",
+            &serde_json::json!({"type": "message_stop"}),
         );
     }
-    let _ = write_sse_event(
-        client,
-        "message_delta",
-        &serde_json::json!({
-            "type": "message_delta",
-            "delta": {"stop_reason": stop_reason, "stop_sequence": null},
-            "usage": {"output_tokens": out_tokens}
-        }),
-    );
-    let _ = write_sse_event(
-        client,
-        "message_stop",
-        &serde_json::json!({"type": "message_stop"}),
-    );
     Ok(200)
 }
 
@@ -704,6 +904,7 @@ mod tests {
                 "description": "Get weather",
                 "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
             }],
+            "tool_choice": {"type": "tool", "name": "get_weather"},
             "stream": false
         });
         let (oa_bytes, is_stream, model) =
@@ -714,6 +915,20 @@ mod tests {
         assert_eq!(oa["messages"][0]["role"], "system");
         assert_eq!(oa["messages"][1]["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA");
         assert_eq!(oa["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(oa["tool_choice"]["type"], "function");
+        assert_eq!(oa["tool_choice"]["function"]["name"], "get_weather");
+
+        // 验证 tool_choice: any -> required / none -> none / auto -> auto
+        for (anth_tc, want) in [
+            (serde_json::json!({"type": "any"}), "required"),
+            (serde_json::json!({"type": "none"}), "none"),
+            (serde_json::json!({"type": "auto"}), "auto"),
+        ] {
+            let r = serde_json::json!({"model": "M1", "messages": [], "tool_choice": anth_tc});
+            let (b, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&r).unwrap()).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["tool_choice"], want);
+        }
 
         let oa_resp = serde_json::json!({
             "id": "chatcmpl-99",

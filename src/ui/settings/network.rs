@@ -14,21 +14,29 @@ impl App {
             .weak()
             .size(11.0),
         );
+        let eff_router_port = if self.config.router_port.trim().is_empty() {
+            "8000".to_string()
+        } else {
+            self.config.router_port.trim().to_string()
+        };
         let mut r_en = self.config.router_enabled;
         if ui
             .checkbox(&mut r_en, i18n::t("启用内置统一路由代理"))
             .changed()
         {
+            let prev = self.config.router_enabled;
             self.config.router_enabled = r_en;
             if self.save_config() {
                 self.set_msg(
                     if r_en {
-                        crate::tf!("统一路由已开启：http://127.0.0.1:{}/v1", self.config.router_port)
+                        crate::tf!("统一路由已开启：http://127.0.0.1:{}/v1", eff_router_port)
                     } else {
                         i18n::t("统一路由已关闭").to_string()
                     },
                     false,
                 );
+            } else {
+                self.config.router_enabled = prev;
             }
         }
         ui.horizontal_wrapped(|ui| {
@@ -42,10 +50,17 @@ impl App {
                 let p = self.router_port_buf.trim().to_string();
                 if p.parse::<u16>().is_ok_and(|n| n > 0) {
                     if p != self.config.router_port {
+                        let prev = self.config.router_port.clone();
                         self.config.router_port = p.clone();
-                        let _ = self.save_config();
+                        if self.save_config() {
+                            self.router_port_buf = p;
+                        } else {
+                            self.config.router_port = prev.clone();
+                            self.router_port_buf = prev;
+                        }
+                    } else {
+                        self.router_port_buf = p;
                     }
-                    self.router_port_buf = p;
                 } else {
                     self.router_port_buf = self.config.router_port.clone();
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
@@ -62,27 +77,47 @@ impl App {
                 || (ri.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if commit_ri {
                 let s = self.router_idle_buf.trim();
-                if s.is_empty() {
-                    self.config.router_idle_unload_min = 0;
-                    self.router_idle_buf = "0".to_string();
-                    let _ = self.save_config();
-                } else if let Ok(n) = s.parse::<u32>() {
-                    self.config.router_idle_unload_min = n;
-                    self.router_idle_buf = n.to_string();
-                    let _ = self.save_config();
+                let parsed = if s.is_empty() {
+                    Some(0u32)
+                } else {
+                    s.parse::<u32>().ok()
+                };
+                if let Some(n) = parsed {
+                    if n != self.config.router_idle_unload_min {
+                        let prev = self.config.router_idle_unload_min;
+                        self.config.router_idle_unload_min = n;
+                        if self.save_config() {
+                            self.router_idle_buf = n.to_string();
+                        } else {
+                            self.config.router_idle_unload_min = prev;
+                            self.router_idle_buf = prev.to_string();
+                        }
+                    } else {
+                        self.router_idle_buf = n.to_string();
+                    }
                 } else {
                     self.router_idle_buf = self.config.router_idle_unload_min.to_string();
                     self.set_msg(i18n::t("请输入非负整数（0 表示不自动卸载）"), true);
                 }
             }
             ui.label(egui::RichText::new(i18n::t("（0 = 不卸载）")).weak().size(11.0));
-            let router_url = format!("http://127.0.0.1:{}/v1", self.config.router_port);
+            let eff_port_now = if self.config.router_port.trim().is_empty() {
+                "8000"
+            } else {
+                self.config.router_port.trim()
+            };
+            let router_url = format!("http://127.0.0.1:{}/v1", eff_port_now);
             if ui.small_button(i18n::t("复制接口地址")).clicked() {
                 ui.ctx().copy_text(router_url.clone());
                 self.set_msg(crate::tf!("已复制统一路由地址：{}", router_url), false);
             }
         });
-        let router_url = format!("http://127.0.0.1:{}/v1", self.config.router_port);
+        let eff_port_now = if self.config.router_port.trim().is_empty() {
+            "8000".to_string()
+        } else {
+            self.config.router_port.trim().to_string()
+        };
+        let router_url = format!("http://127.0.0.1:{}/v1", eff_port_now);
         let sample_model = self
             .model_store
             .models
@@ -101,21 +136,26 @@ impl App {
         }
         let mut copied_cc = false;
         ui.horizontal_wrapped(|ui| {
-            let anth_base = format!("http://127.0.0.1:{}", self.config.router_port);
+            let anth_base = format!("http://127.0.0.1:{}", eff_port_now);
             if ui
                 .small_button(i18n::t("复制 Claude Code 环境变量"))
                 .on_hover_text(i18n::t("统一路由原生支持 Anthropic /v1/messages 协议转译，可直接接入 Claude Code"))
                 .clicked()
             {
+                let safe_model = sample_model.replace(['\r', '\n'], "");
                 let env_txt = if cfg!(target_os = "windows") {
+                    let esc = |s: &str| s.replace('\'', "''");
                     format!(
-                        "$env:ANTHROPIC_BASE_URL=\"{}\"\n$env:ANTHROPIC_AUTH_TOKEN=\"local\"\n$env:ANTHROPIC_MODEL=\"{}\"",
-                        anth_base, sample_model
+                        "$env:ANTHROPIC_BASE_URL='{}'\n$env:ANTHROPIC_AUTH_TOKEN='local'\n$env:ANTHROPIC_MODEL='{}'",
+                        esc(&anth_base),
+                        esc(&safe_model)
                     )
                 } else {
+                    let esc = |s: &str| s.replace('\'', "'\\''");
                     format!(
-                        "export ANTHROPIC_BASE_URL=\"{}\"\nexport ANTHROPIC_AUTH_TOKEN=\"local\"\nexport ANTHROPIC_MODEL=\"{}\"",
-                        anth_base, sample_model
+                        "export ANTHROPIC_BASE_URL='{}'\nexport ANTHROPIC_AUTH_TOKEN='local'\nexport ANTHROPIC_MODEL='{}'",
+                        esc(&anth_base),
+                        esc(&safe_model)
                     )
                 };
                 ui.ctx().copy_text(env_txt);
@@ -269,6 +309,7 @@ impl App {
             .checkbox(&mut lan, i18n::t("允许局域网内其他设备访问（服务监听 0.0.0.0）"))
             .changed()
         {
+            let prev = self.config.lan_share;
             self.config.lan_share = lan;
             script::set_lan_share(lan);
             if self.save_config() {
@@ -280,6 +321,9 @@ impl App {
                     },
                     false,
                 );
+            } else {
+                self.config.lan_share = prev;
+                script::set_lan_share(prev);
             }
         }
         ui.label(
@@ -298,16 +342,28 @@ impl App {
                 let p = self.lan_port_chat_buf.trim().to_string();
                 if p.parse::<u16>().is_ok_and(|n| n > 0) {
                     if p != self.config.lan_port_chat {
+                        let prev = self.config.lan_port_chat.clone();
                         self.config.lan_port_chat = p.clone();
-                        let _ = self.save_config();
-                        if p == self.config.lan_port_strata {
-                            self.set_msg(
-                                i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
-                                false,
-                            );
+                        if self.save_config() {
+                            self.lan_port_chat_buf = p.clone();
+                            if p == self.config.lan_port_draw {
+                                self.set_msg(
+                                    i18n::t("llama 端口与绘图端口相同，两者同时运行时会发生端口冲突"),
+                                    true,
+                                );
+                            } else if p == self.config.lan_port_strata {
+                                self.set_msg(
+                                    i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
+                                    false,
+                                );
+                            }
+                        } else {
+                            self.config.lan_port_chat = prev.clone();
+                            self.lan_port_chat_buf = prev;
                         }
+                    } else {
+                        self.lan_port_chat_buf = p;
                     }
-                    self.lan_port_chat_buf = p;
                 } else {
                     self.lan_port_chat_buf = self.config.lan_port_chat.clone();
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
@@ -324,16 +380,28 @@ impl App {
                 let p = self.lan_port_strata_buf.trim().to_string();
                 if p.parse::<u16>().is_ok_and(|n| n > 0) {
                     if p != self.config.lan_port_strata {
+                        let prev = self.config.lan_port_strata.clone();
                         self.config.lan_port_strata = p.clone();
-                        let _ = self.save_config();
-                        if p == self.config.lan_port_chat {
-                            self.set_msg(
-                                i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
-                                false,
-                            );
+                        if self.save_config() {
+                            self.lan_port_strata_buf = p.clone();
+                            if p == self.config.lan_port_draw {
+                                self.set_msg(
+                                    i18n::t("Strata 端口与绘图端口相同，两者同时运行时会发生端口冲突"),
+                                    true,
+                                );
+                            } else if p == self.config.lan_port_chat {
+                                self.set_msg(
+                                    i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
+                                    false,
+                                );
+                            }
+                        } else {
+                            self.config.lan_port_strata = prev.clone();
+                            self.lan_port_strata_buf = prev;
                         }
+                    } else {
+                        self.lan_port_strata_buf = p;
                     }
-                    self.lan_port_strata_buf = p;
                 } else {
                     self.lan_port_strata_buf = self.config.lan_port_strata.clone();
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
@@ -350,10 +418,23 @@ impl App {
                 let p = self.lan_port_draw_buf.trim().to_string();
                 if p.parse::<u16>().is_ok_and(|n| n > 0) {
                     if p != self.config.lan_port_draw {
+                        let prev = self.config.lan_port_draw.clone();
                         self.config.lan_port_draw = p.clone();
-                        let _ = self.save_config();
+                        if self.save_config() {
+                            self.lan_port_draw_buf = p.clone();
+                            if p == self.config.lan_port_chat || p == self.config.lan_port_strata {
+                                self.set_msg(
+                                    i18n::t("绘图端口与对话模型端口相同，两者同时运行时会发生端口冲突"),
+                                    true,
+                                );
+                            }
+                        } else {
+                            self.config.lan_port_draw = prev.clone();
+                            self.lan_port_draw_buf = prev;
+                        }
+                    } else {
+                        self.lan_port_draw_buf = p;
                     }
-                    self.lan_port_draw_buf = p;
                 } else {
                     self.lan_port_draw_buf = self.config.lan_port_draw.clone();
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
@@ -363,10 +444,16 @@ impl App {
             let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
             if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("放行防火墙")).small()).clicked() {
                 let mut ports = vec!["8090-8299".to_string()];
+                let router_fw_port = if self.config.router_port.trim().is_empty() {
+                    "8000"
+                } else {
+                    self.config.router_port.trim()
+                };
                 for p in [
-                    &self.config.lan_port_chat,
-                    &self.config.lan_port_strata,
-                    &self.config.lan_port_draw,
+                    self.config.lan_port_chat.as_str(),
+                    self.config.lan_port_strata.as_str(),
+                    self.config.lan_port_draw.as_str(),
+                    router_fw_port,
                 ] {
                     if let Ok(n) = p.trim().parse::<u16>() {
                         if n > 0 && !(8090..=8299).contains(&n) {
@@ -430,11 +517,21 @@ impl App {
             let enter_save = (resp.lost_focus() || resp.has_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button(i18n::t("保存")).clicked() || enter_save {
-                self.github_token_buf = self.github_token_buf.trim().to_string();
+                let prev = self.config.github_token.clone();
+                self.github_token_buf = self
+                    .github_token_buf
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 self.config.github_token = self.github_token_buf.clone();
                 engine::set_github_token(&self.config.github_token);
                 if self.save_config() {
                     self.set_msg(i18n::t("GitHub token 已保存"), false);
+                } else {
+                    self.config.github_token = prev.clone();
+                    self.github_token_buf = prev;
+                    engine::set_github_token(&self.config.github_token);
                 }
             }
             if ui
@@ -467,10 +564,19 @@ impl App {
             let enter_save = (resp.lost_focus() || resp.has_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button(i18n::t("保存")).clicked() || enter_save {
-                self.hf_token_buf = self.hf_token_buf.trim().to_string();
+                let prev = self.config.hf_token.clone();
+                self.hf_token_buf = self
+                    .hf_token_buf
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 self.config.hf_token = self.hf_token_buf.clone();
                 if self.save_config() {
                     self.set_msg(i18n::t("HuggingFace Token 已保存"), false);
+                } else {
+                    self.config.hf_token = prev.clone();
+                    self.hf_token_buf = prev;
                 }
             }
             if ui
@@ -531,14 +637,26 @@ impl App {
             }
         });
         if commit_proxy {
-            let v = self.proxy_buf.trim().to_string();
+            let v: String = self
+                .proxy_buf
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            self.proxy_buf = v.clone();
             let mut saved_ok = true;
             if v != self.config.proxy {
+                let prev = self.config.proxy.clone();
                 self.config.proxy = v.clone();
-                self.proxy_buf = v.clone();
                 self.proxy_synced = v.clone();
                 engine::set_proxy(&v);
                 saved_ok = self.save_config();
+                if !saved_ok {
+                    self.config.proxy = prev.clone();
+                    self.proxy_buf = prev.clone();
+                    self.proxy_synced = prev;
+                    engine::set_proxy(&self.config.proxy);
+                }
             }
             if saved_ok && proxy_save_btn && !run_proxy_test {
                 self.set_msg(

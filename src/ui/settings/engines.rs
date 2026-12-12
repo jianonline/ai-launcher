@@ -685,8 +685,14 @@ impl App {
             if let Ok(mut g) = self.strata_archs_cache.lock() {
                 *g = None;
             }
+            if let Ok(mut g) = self.strata_latest.lock() {
+                *g = None;
+            }
+            self.router_strata_synced = false;
             system::set_strata_hint("");
             invalidate_strata_engine_exe_cache();
+            script::invalidate_strata_config_match_cache();
+            crate::ui::invalidate_matched_strata_cfg_cache();
             let saved = self.save_config();
             self.sync_path_env_files();
             if saved {

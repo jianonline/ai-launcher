@@ -243,7 +243,7 @@ mod library_tests {
             },
         ];
 
-        let issues = audit_models(&models, &[], Some(20.0), &[]);
+        let issues = audit_models(&models, &[], Some(20.0), &[], "");
         assert!(issues.iter().any(|i| i.model_name == "Qwen3-EmptyNgl" && i.kind == ModelHealthKind::EmptyNgl));
         assert!(issues.iter().any(|i| i.model_name == "Qwen3-EmptyNgl" && i.kind == ModelHealthKind::MissingCompanion));
         assert!(issues.iter().any(|i| i.model_name == "Inkling-Mismatch" && i.kind == ModelHealthKind::StrataEngineMismatch));
@@ -253,10 +253,10 @@ mod library_tests {
         let mut used = collect_used_ports(&models, &[], &[]);
         for iss in &issues {
             if iss.auto_fixable {
-                let _ = auto_fix_model_issue(&mut models, &active, &mut used, iss);
+                let _ = auto_fix_model_issue(&mut models, &active, &mut used, iss, "");
             }
         }
-        let after = audit_models(&models, &[], Some(20.0), &[]);
+        let after = audit_models(&models, &[], Some(20.0), &[], "");
         assert!(after.is_empty(), "全部可自动项修复后不应留存异常：{:?}", after);
         assert_eq!(models[0].params.ngl, "99");
         assert!(models[0].mmproj.is_empty());
@@ -319,6 +319,53 @@ mod library_tests {
             "写回关联 JSON 后不应再有配置漂移：{:?}",
             after
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_audit_vram_overflow_respects_zero_ngl() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-vram-ngl-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let g = base.join("BigModel.gguf");
+        std::fs::write(&g, vec![0u8; 4096]).unwrap();
+        let models = vec![
+            LlamaModel {
+                name: "Big-FullGpu".into(),
+                path: g.display().to_string(),
+                engine: "llama".into(),
+                port: "8091".into(),
+                params: crate::model_store::ModelParams {
+                    ngl: "99".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            LlamaModel {
+                name: "Big-CpuOnly".into(),
+                path: g.display().to_string(),
+                engine: "llama".into(),
+                port: "8092".into(),
+                params: crate::model_store::ModelParams {
+                    ngl: "0".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        // 4096 bytes * 1.15 ≈ 4.39e-6 GB；传入 2e-6 GB 显存上限以触发全 GPU 溢出而 ngl=0 不溢出
+        let issues = audit_models(&models, &[], Some(2e-6), &[], "");
+        assert!(issues
+            .iter()
+            .any(|i| i.model_name == "Big-FullGpu" && i.kind == ModelHealthKind::VramOverflow));
+        assert!(!issues
+            .iter()
+            .any(|i| i.model_name == "Big-CpuOnly" && i.kind == ModelHealthKind::VramOverflow));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

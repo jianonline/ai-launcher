@@ -55,9 +55,12 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
                 drop_flags[idx] = true;
             } else if low == "--api-key" {
                 drop_flags[idx] = true;
-                if idx + 1 < tokens.len() {
-                    drop_flags[idx + 1] = true;
-                    idx += 1;
+                if let Some(next) = tokens.get(idx + 1) {
+                    let nv = next.3.as_str();
+                    if !nv.starts_with('-') && nv != "^" && nv != "\\" {
+                        drop_flags[idx + 1] = true;
+                        idx += 1;
+                    }
                 }
             }
             idx += 1;
@@ -85,7 +88,7 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
             last_kept_end = tok_end;
         }
         if first_kept {
-            return line.trim_end().to_string();
+            return String::new();
         }
         out.push_str(&line[last_kept_end..]);
         out
@@ -318,6 +321,17 @@ pub fn start_script(
     paths: &LaunchPaths,
     port_override: Option<&str>,
 ) -> Result<String, String> {
+    start_script_keeping(s, all, paths, port_override, &[])
+}
+
+/// 启动脚本并在同组清场时保留指定常驻小模型进程不杀。
+pub fn start_script_keeping(
+    s: &ModelScript,
+    all: &[ModelScript],
+    paths: &LaunchPaths,
+    port_override: Option<&str>,
+    keep_residents: &[String],
+) -> Result<String, String> {
     let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     // 只在同一互斥组内清场：llama/strata 一组、ComfyUI/SD 一组，两组可各跑一个
     let _ = take_script_log_note();
@@ -336,6 +350,29 @@ pub fn start_script(
         return Ok(crate::tf!("{} 号正在启动中，请稍候…", disp_no));
     }
 
+    // 端口合法性前置校验：在停掉同组已运行模型前先拦截无效端口，避免误杀正在正常运行的模型。
+    let want_port = port_override
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(s.port.trim());
+    if !want_port.is_empty() && !want_port.parse::<u16>().is_ok_and(|p| p > 0) {
+        return Err(crate::tf!("端口 \"{}\" 无效，请填写 1~65535 之间的数字", want_port));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let is_sh = s
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sh"));
+        if is_sh && find_bash().is_none() {
+            return Err(format!(
+                "{} 是 .sh 脚本，需要 bash 才能启动：请安装 Git for Windows，或改用同编号的 .bat",
+                s.path.display()
+            ));
+        }
+    }
+
     let mut stopped = Vec::new();
     for other in all {
         if script_key(other) != skey
@@ -346,17 +383,11 @@ pub fn start_script(
             stopped.push(script_display_no(other));
         }
     }
-    // 对话类只清掉本启动器「模型库直启」拉起的进程，不按镜像名误杀外部同名进程
+    // 对话类只清掉本启动器「模型库直启」拉起的非常驻进程，不按镜像名误杀外部同名进程
     if group == 0 {
-        kill_owned_model_pids();
+        kill_owned_model_pids_except(keep_residents);
     }
 
-    // 端口冲突提醒：同组已经停了，端口还占着就是别的程序在用。
-    // 注意要检查「实际要启动的端口」——局域网共享时是共享端口，不是脚本里的原端口。
-    let want_port = port_override
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .unwrap_or(s.port.as_str());
     trace(&format!(
         "[enter] num={} want_port={} override={:?}",
         s.num,
@@ -399,23 +430,12 @@ pub fn start_script(
     // 保证设置里改了路径之后，所有脚本立刻跟着走。
     let _ = write_path_env_files(paths);
 
-    // 每次启动从空日志开始：先截断上一次的追加内容，日志页就只会显示这一次。
-    // 截断失败（文件还被旧进程占着之类）不拦启动，继续追加即可。
-    {
-        let logf = s.log_path();
-        if let Some(d) = logf.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::File::create(&logf);
-    }
-
     // 局域网共享 / ComfyUI 调参都是「不碰原脚本，生成一份副本再跑」：
     // 共享时改端口，调参时把 @comfy_args 追加到启动行。
     let mut extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
     let mut strata_cfg_based = false;
     let mut strata_has_open = false;
     let mut strata_effective_key: Option<String> = None;
-    #[cfg(target_os = "windows")]
     let mut strata_cfg_dir: Option<std::path::PathBuf> = None;
     // Strata 的视觉开关：@vision 非空且不是 auto 时追加 --vision <值>（off/on/gpu/cpu）。
     // 默认（不配置）交给 strata 自己判断：模型能读图、引擎有 picture reader 就自动开。
@@ -459,12 +479,9 @@ pub fn start_script(
                 }
                 extra_args.push_str("--host 0.0.0.0");
             }
-            #[cfg(target_os = "windows")]
-            {
-                strata_cfg_dir = strata_cfg_path
-                    .as_ref()
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-            }
+            strata_cfg_dir = strata_cfg_path
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
         }
         if !config_based {
             if let Some(v) = read_meta(&s.path, "@vision") {
@@ -495,8 +512,14 @@ pub fn start_script(
             extra_args.push_str("--api-key ");
             extra_args.push_str(&k);
             strata_effective_key = Some(k);
-        } else if let Some(ref cp) = strata_cfg_path {
-            strata_effective_key = read_strata_config_api_key(cp);
+        } else {
+            strata_effective_key = metrics::extract_inline_api_key(&content).or_else(|| {
+                if metrics::script_has_no_api_key(&content) {
+                    None
+                } else {
+                    strata_cfg_path.as_deref().and_then(read_strata_config_api_key)
+                }
+            });
         }
     }
     // 纯净 ComfyUI：把 FreeVideo 这类接管网页的插件排除掉（用户在 @comfy_args 里
@@ -558,7 +581,16 @@ pub fn start_script(
             ScriptKind::Sd => if paths.comfy.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.comfy)) },
             ScriptKind::Strata => strata_cfg_dir
                 .filter(|d| d.is_dir())
-                .or_else(|| if paths.strata.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.strata)) }),
+                .or_else(|| {
+                    let p = std::path::Path::new(paths.strata.trim());
+                    if p.as_os_str().is_empty() {
+                        None
+                    } else if p.is_dir() {
+                        Some(p.to_path_buf())
+                    } else {
+                        p.parent().filter(|d| d.is_dir()).map(|d| d.to_path_buf())
+                    }
+                }),
             ScriptKind::Diffusers => if paths.sd.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.sd)) },
             ScriptKind::Llama => if paths.llama.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.llama)) },
         };
@@ -589,6 +621,12 @@ pub fn start_script(
             }
             if s.kind == ScriptKind::Sd && !paths.comfy.is_empty() {
                 cmd.env("WORK", &paths.comfy);
+            }
+            if s.kind == ScriptKind::Strata {
+                if let Some(sb) = resolve_unix_strata_bin(&paths.strata) {
+                    cmd.env("STRATA_BIN", &sb);
+                    cmd.env("STRATA", &sb);
+                }
             }
         } else {
             // 别给 cmd 传带引号的复合命令串：Rust 会把内层引号转义成 \"，cmd 不认。
@@ -691,6 +729,8 @@ pub fn start_script(
                 trace("[log] create+truncate ok");
                 if let Ok(f2) = f.try_clone() {
                     cmd.stdout(std::process::Stdio::from(f2));
+                } else {
+                    cmd.stdout(std::process::Stdio::null());
                 }
                 cmd.stderr(std::process::Stdio::from(f));
             }
@@ -725,6 +765,28 @@ pub fn start_script(
             Err(_) => (std::process::Stdio::null(), std::process::Stdio::null()),
         };
         let mut cmd = detached_cmd("bash");
+        let want_cwd: Option<std::path::PathBuf> = match s.kind {
+            ScriptKind::Sd => if paths.comfy.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.comfy)) },
+            ScriptKind::Strata => strata_cfg_dir
+                .filter(|d| d.is_dir())
+                .or_else(|| {
+                    let p = std::path::Path::new(paths.strata.trim());
+                    if p.as_os_str().is_empty() {
+                        None
+                    } else if p.is_dir() {
+                        Some(p.to_path_buf())
+                    } else {
+                        p.parent().filter(|d| d.is_dir()).map(|d| d.to_path_buf())
+                    }
+                }),
+            ScriptKind::Diffusers => if paths.sd.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.sd)) },
+            ScriptKind::Llama => if paths.llama.is_empty() { None } else { Some(std::path::PathBuf::from(&paths.llama)) },
+        };
+        if let Some(p) = want_cwd {
+            if p.is_dir() {
+                cmd.current_dir(p);
+            }
+        }
         cmd
             .env("LAN_HOST", lan_host())
             .env(
@@ -747,6 +809,12 @@ pub fn start_script(
         }
         if s.kind == ScriptKind::Sd && !paths.comfy.is_empty() {
             cmd.env("WORK", &paths.comfy);
+        }
+        if s.kind == ScriptKind::Strata {
+            if let Some(sb) = resolve_unix_strata_bin(&paths.strata) {
+                cmd.env("STRATA_BIN", &sb);
+                cmd.env("STRATA", &sb);
+            }
         }
         cmd.spawn()
     };
@@ -838,6 +906,90 @@ pub fn format_script_launch_command(s: &ModelScript) -> String {
         shell_quote_arg(&s.path.display().to_string())
     } else {
         kept.join("\n")
+    }
+}
+
+/// 解析 Unix / Git Bash 下传给 Strata `.sh` 脚本的 `STRATA_BIN` 可执行路径：
+/// 支持直接传入可执行文件，或传入安装目录（按 `strata` / `bin/strata` / `control/bin/strata` 探测）；
+/// 路径尚未落盘时原样回落非空字符串。
+pub(in crate::script) fn resolve_unix_strata_bin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(trimmed);
+    if p.is_file() {
+        return Some(trimmed.to_string());
+    }
+    if p.is_dir() {
+        for rel in ["strata", "bin/strata", "control/bin/strata"] {
+            let cand = p.join(rel);
+            if cand.is_file() {
+                return Some(cand.display().to_string());
+            }
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod script_run_tests {
+    use super::resolve_unix_strata_bin;
+
+    #[test]
+    fn resolve_unix_strata_bin_handles_file_dirs_and_fallback() {
+        assert_eq!(resolve_unix_strata_bin("   "), None);
+        assert_eq!(
+            resolve_unix_strata_bin("/nonexistent/strata"),
+            Some("/nonexistent/strata".to_string())
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "ai_launcher_strata_bin_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1) 直接指向可执行文件
+        let direct = base.join("strata_custom");
+        std::fs::write(&direct, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_unix_strata_bin(&direct.display().to_string()),
+            Some(direct.display().to_string())
+        );
+
+        // 2) 目录下的 control/bin/strata
+        let dir_ctl = base.join("d_ctl");
+        std::fs::create_dir_all(dir_ctl.join("control/bin")).unwrap();
+        let ctl_bin = dir_ctl.join("control/bin/strata");
+        std::fs::write(&ctl_bin, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_unix_strata_bin(&dir_ctl.display().to_string()),
+            Some(ctl_bin.display().to_string())
+        );
+
+        // 3) 目录下的 bin/strata 优先于 control/bin/strata
+        let dir_bin = base.join("d_bin");
+        std::fs::create_dir_all(dir_bin.join("bin")).unwrap();
+        let bin_bin = dir_bin.join("bin/strata");
+        std::fs::write(&bin_bin, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_unix_strata_bin(&dir_bin.display().to_string()),
+            Some(bin_bin.display().to_string())
+        );
+
+        // 4) 目录根目录下的 strata
+        let dir_root = base.join("d_root");
+        std::fs::create_dir_all(&dir_root).unwrap();
+        let root_bin = dir_root.join("strata");
+        std::fs::write(&root_bin, b"#!/bin/sh\n").unwrap();
+        assert_eq!(
+            resolve_unix_strata_bin(&dir_root.display().to_string()),
+            Some(root_bin.display().to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

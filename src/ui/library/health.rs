@@ -1,7 +1,7 @@
 //! 模型库一键体检与自动修复：检测空 -ngl、显存超限、.strata 引擎错配、失效伴随文件、模型缺失与端口冲突。
 
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +57,30 @@ fn effective_model_port_num(m: &LlamaModel) -> Option<u16> {
     raw.parse::<u16>().ok().filter(|&p| p > 0)
 }
 
+fn strata_supports_kv_offload(m: &LlamaModel) -> bool {
+    if script::is_strata_file(&m.path) {
+        return false;
+    }
+    let arch = m.arch.trim().to_ascii_lowercase();
+    let name = m.name.trim().to_ascii_lowercase();
+    let path = m.path.trim().to_ascii_lowercase();
+    !(arch.contains("qwen4") || name.contains("qwen4") || path.contains("qwen4"))
+}
+
+fn strata_vram_already_mitigated(m: &LlamaModel) -> bool {
+    let vis_ok = m.mmproj.trim().is_empty()
+        || m.params.vision.trim().eq_ignore_ascii_case("cpu")
+        || m.params.vision.trim().eq_ignore_ascii_case("off");
+    let kv_ok = m.params.kv.trim().eq_ignore_ascii_case("q4_0");
+    let offload_ok = !strata_supports_kv_offload(m)
+        || (!m.params.kv_offload.trim().is_empty()
+            && !m.params.kv_offload.trim().eq_ignore_ascii_case("off"));
+    let ctx_ok = script::ctx_label_tokens(&m.params.ctx)
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_none_or(|toks| toks <= 65536);
+    vis_ok && kv_ok && offload_ok && ctx_ok
+}
+
 fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
     let fsz = {
         let live = total_model_file_size(Path::new(&m.path));
@@ -92,7 +116,8 @@ fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
         let gpu_w = if is_strata {
             gpu_w
         } else {
-            apply_moe_cpu_offload_weight(gpu_w, &m.params.n_cpu_moe, meta.block_count)
+            let after_ngl = apply_ngl_gpu_weight(gpu_w, &m.params.ngl, meta.block_count);
+            apply_moe_cpu_offload_weight(after_ngl, &m.params.n_cpu_moe, meta.block_count)
         };
         let kv_per_tok = meta.kv_bytes_per_token();
         if kv_per_tok > 0 {
@@ -130,6 +155,11 @@ fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
             return Some(tot_b as f64 / (1024.0 * 1024.0 * 1024.0));
         }
     }
+    let gpu_w = if !is_strata && m.params.ngl.trim() == "0" {
+        0
+    } else {
+        gpu_w
+    };
     let approx = gpu_w.saturating_add(mm_sz) as f64 * 1.15
         / (1024.0 * 1024.0 * 1024.0);
     Some(approx)
@@ -167,7 +197,7 @@ pub(super) fn detect_strata_config_drift(
     }
     if !m.params.kv_resident.trim().is_empty()
         && !sp.kv_resident.trim().is_empty()
-        && m.params.kv_resident.trim() != sp.kv_resident.trim()
+        && norm_ctx(&m.params.kv_resident) != norm_ctx(&sp.kv_resident)
     {
         diffs.push("kv-resident");
     }
@@ -208,9 +238,10 @@ pub fn audit_models(
     scripts: &[ModelScript],
     total_vram_gb: Option<f64>,
     reserved_ports: &[String],
+    strata_bin: &str,
 ) -> Vec<ModelHealthIssue> {
     let mut issues = Vec::new();
-    let mut port_owners: HashMap<u16, Vec<String>> = HashMap::new();
+    let mut port_owners: BTreeMap<u16, Vec<String>> = BTreeMap::new();
     let mut reserved_set: HashSet<u16> = HashSet::new();
     for s in scripts {
         if let Ok(p) = s.port.trim().parse::<u16>() {
@@ -287,8 +318,11 @@ pub fn audit_models(
         if model_exists {
             if let (Some(tot_gb), Some(est_gb)) = (total_vram_gb, estimate_vram_for_audit(m)) {
                 if tot_gb > 0.0 && est_gb > tot_gb * 0.95 {
-                    let already_mitigated = eng == "llama"
-                        && m.params.fit.trim().eq_ignore_ascii_case("on");
+                    let already_mitigated = if eng == "llama" {
+                        m.params.fit.trim().eq_ignore_ascii_case("on")
+                    } else {
+                        strata_vram_already_mitigated(m)
+                    };
                     if !already_mitigated {
                         issues.push(ModelHealthIssue {
                             model_name: m.name.clone(),
@@ -306,7 +340,7 @@ pub fn audit_models(
         }
 
         if eng == "strata" && model_exists {
-            if let Some(cfg_path) = script::find_installed_strata_config_for_model(&m.path, "") {
+            if let Some(cfg_path) = script::find_installed_strata_config_for_model(&m.path, strata_bin) {
                 if let Some(iss) = detect_strata_config_drift(m, &cfg_path) {
                     issues.push(iss);
                 }
@@ -372,6 +406,7 @@ pub fn auto_fix_model_issue(
     active_names: &HashSet<String>,
     used_ports: &mut HashSet<String>,
     issue: &ModelHealthIssue,
+    strata_bin: &str,
 ) -> bool {
     let Some(m) = models.iter_mut().find(|x| x.name == issue.model_name) else {
         return false;
@@ -382,6 +417,14 @@ pub fn auto_fix_model_issue(
         ModelHealthKind::StrataEngineMismatch => {
             if script::is_strata_file(&m.path) && m.engine.trim().eq_ignore_ascii_case("llama") {
                 m.engine = "strata".to_string();
+                if let Some(saved) = m.strata_profile.clone() {
+                    if !saved.port.trim().is_empty()
+                        || saved.params != model_store::ModelParams::default()
+                    {
+                        m.port = saved.port;
+                        m.params = saved.params;
+                    }
+                }
                 changed = true;
             }
         }
@@ -428,8 +471,9 @@ pub fn auto_fix_model_issue(
                     m.params.kv = "q4_0".to_string();
                     changed = true;
                 }
-                if m.params.kv_offload.trim().is_empty()
-                    || m.params.kv_offload.trim().eq_ignore_ascii_case("off")
+                if strata_supports_kv_offload(m)
+                    && (m.params.kv_offload.trim().is_empty()
+                        || m.params.kv_offload.trim().eq_ignore_ascii_case("off"))
                 {
                     m.params.kv_offload = "auto".to_string();
                     changed = true;
@@ -441,6 +485,10 @@ pub fn auto_fix_model_issue(
                 }
                 if !m.params.kv.trim().eq_ignore_ascii_case("q4_0") {
                     m.params.kv = "q4_0".to_string();
+                    changed = true;
+                }
+                if m.params.fa.trim().is_empty() || m.params.fa.trim().eq_ignore_ascii_case("off") {
+                    m.params.fa = "on".to_string();
                     changed = true;
                 }
             }
@@ -458,7 +506,7 @@ pub fn auto_fix_model_issue(
             }
         }
         ModelHealthKind::StrataConfigDrift => {
-            if let Some(cfg_path) = script::find_installed_strata_config_for_model(&m.path, "") {
+            if let Some(cfg_path) = script::find_installed_strata_config_for_model(&m.path, strata_bin) {
                 let sp = script::model_params_to_strata_params(&m.params);
                 if script::save_strata_params_to_config(&cfg_path, &sp).is_ok() {
                     invalidate_strata_cfg_companions_cache(&cfg_path);

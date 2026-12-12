@@ -71,6 +71,10 @@ impl App {
                 let gk = self.config.strata_api_key.trim();
                 if !gk.is_empty() {
                     Some(gk.to_string())
+                } else if m.params.no_api_key {
+                    None
+                } else if !m.params.api_key.trim().is_empty() {
+                    Some(m.params.api_key.trim().to_string())
                 } else {
                     script::port_api_key_for(mport)
                 }
@@ -159,6 +163,8 @@ impl App {
             // 引擎选择：自动按 gguf 架构判断，也可以手动钉死（.strata 文件强制走 Strata）
             let mut engine_pick: Option<String> = None;
             let strata_only = script::is_strata_file(&m.path);
+            let (mr, ml, _) = self.model_state(m);
+            let model_active = mrunning || mr || ml;
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("引擎")).weak());
                 let cur = if strata_only && m.engine == "llama" {
@@ -169,7 +175,7 @@ impl App {
                 for (val, label) in
                     [("", i18n::t("自动")), ("llama", "llama.cpp"), ("strata", "Strata")]
                 {
-                    let enabled = !(strata_only && val == "llama");
+                    let enabled = !model_active && !(strata_only && val == "llama");
                     if ui
                         .add_enabled(enabled, |ui: &mut egui::Ui| {
                             theme::pill(ui, label, cur == val)
@@ -181,20 +187,29 @@ impl App {
                 }
                 let resolved = script::resolve_engine(m);
                 let shown = if resolved == "strata" { "Strata" } else { "llama.cpp" };
-                let why = if strata_only {
-                    crate::tf!("实际用 {}（.strata 格式）", shown)
-                } else if m.engine.is_empty() {
-                    if m.arch.is_empty() {
-                        crate::tf!("实际用 {}（架构未知）", shown)
-                    } else {
-                        crate::tf!("实际用 {}（架构 {}）", shown, m.arch)
-                    }
+                if model_active {
+                    ui.label(
+                        egui::RichText::new(i18n::t("运行中不可切换引擎，请先停止"))
+                            .color(theme::WARN)
+                            .size(11.0),
+                    );
                 } else {
-                    crate::tf!("已手动指定 {}", shown)
-                };
-                ui.label(egui::RichText::new(why).weak().size(11.0));
+                    let why = if strata_only {
+                        crate::tf!("实际用 {}（.strata 格式）", shown)
+                    } else if m.engine.is_empty() {
+                        if m.arch.is_empty() {
+                            crate::tf!("实际用 {}（架构未知）", shown)
+                        } else {
+                            crate::tf!("实际用 {}（架构 {}）", shown, m.arch)
+                        }
+                    } else {
+                        crate::tf!("已手动指定 {}", shown)
+                    };
+                    ui.label(egui::RichText::new(why).weak().size(11.0));
+                }
             });
             if let Some(v) = engine_pick {
+                let prev_models = self.model_store.models.clone();
                 let mkey = format!("m:{}", m.name);
                 let editing_this = self.edit_key.as_deref() == Some(mkey.as_str());
                 let switch_res = if let Some(entry) =
@@ -233,31 +248,36 @@ impl App {
                     Some(model_store::EngineSwitchResult::RejectedStrataOnly) => {
                         self.set_msg(i18n::t(".strata 格式模型仅支持 Strata 引擎"), true);
                     }
-                    Some(res) if self.save_models() => {
-                        if !matches!(res, model_store::EngineSwitchResult::Unchanged) {
-                            saved_in_frame = true;
+                    Some(res) => {
+                        if self.save_models() {
+                            if !matches!(res, model_store::EngineSwitchResult::Unchanged) {
+                                saved_in_frame = true;
+                            }
+                            let shown = match v.as_str() {
+                                "llama" => "llama.cpp",
+                                "strata" => "Strata",
+                                _ => i18n::t("自动"),
+                            };
+                            let msg = match res {
+                                model_store::EngineSwitchResult::Restored(_) => crate::tf!(
+                                    "{} 已切至 {}（已恢复该引擎独立参数）",
+                                    m.name,
+                                    shown
+                                ),
+                                model_store::EngineSwitchResult::Seeded(_) => crate::tf!(
+                                    "{} 已切至 {}（已自动迁移并补齐推荐参数）",
+                                    m.name,
+                                    shown
+                                ),
+                                _ => crate::tf!("{} 的引擎已设为 {}", m.name, shown),
+                            };
+                            self.set_msg(msg, false);
+                        } else {
+                            self.model_store.models = prev_models;
+                            self.edit_key = None;
                         }
-                        let shown = match v.as_str() {
-                            "llama" => "llama.cpp",
-                            "strata" => "Strata",
-                            _ => i18n::t("自动"),
-                        };
-                        let msg = match res {
-                            model_store::EngineSwitchResult::Restored(_) => crate::tf!(
-                                "{} 已切至 {}（已恢复该引擎独立参数）",
-                                m.name,
-                                shown
-                            ),
-                            model_store::EngineSwitchResult::Seeded(_) => crate::tf!(
-                                "{} 已切至 {}（已自动迁移并补齐推荐参数）",
-                                m.name,
-                                shown
-                            ),
-                            _ => crate::tf!("{} 的引擎已设为 {}", m.name, shown),
-                        };
-                        self.set_msg(msg, false);
                     }
-                    _ => {}
+                    None => {}
                 }
             }
             ui.horizontal(|ui| {
@@ -333,6 +353,8 @@ impl App {
                         }
                     });
                     if let Some(smp) = pick_sibling_mm {
+                        let prev_models = self.model_store.models.clone();
+                        let prev_mmproj = self.edit_mmproj.clone();
                         self.edit_mmproj = smp.clone();
                         if let Some(entry) = self
                             .model_store
@@ -351,6 +373,9 @@ impl App {
                                 .and_then(|n| n.to_str())
                                 .unwrap_or(&smp);
                             self.set_msg(crate::tf!("已切换视觉文件：{}", fname), false);
+                        } else {
+                            self.model_store.models = prev_models;
+                            self.edit_mmproj = prev_mmproj;
                         }
                     }
                 }
@@ -363,6 +388,8 @@ impl App {
                         i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
                     );
                     if ui.small_button(i18n::t("清理失效视觉")).clicked() {
+                        let prev_models = self.model_store.models.clone();
+                        let prev_mmproj = self.edit_mmproj.clone();
                         invalidate_file_exists_cache(&mm_check);
                         self.edit_mmproj.clear();
                         if let Some(entry) = self
@@ -376,6 +403,9 @@ impl App {
                         if self.save_models() {
                             saved_in_frame = true;
                             self.set_msg(i18n::t("已清理失效视觉文件引用"), false);
+                        } else {
+                            self.model_store.models = prev_models;
+                            self.edit_mmproj = prev_mmproj;
                         }
                     }
                 });
@@ -400,39 +430,29 @@ impl App {
                             path: pick_mmproj_file(),
                         });
                     }
+                    let bg_busy_scan = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
                     if ui
-                        .button(i18n::t("自动扫描"))
+                        .add_enabled(!bg_busy_scan, egui::Button::new(i18n::t("自动扫描")))
                         .on_hover_text(i18n::t("扫描模型同目录及 ngram/ 子目录自动填入 --shard 与视觉文件"))
                         .clicked()
                     {
-                        let comps = script::find_model_companions(&self.edit_path);
-                        let mut found_any = false;
-                        if let Some(v) = comps.ngram {
-                            invalidate_file_exists_cache(&self.m_edit.shard);
-                            invalidate_file_exists_cache(&v);
-                            self.m_edit.shard = v.clone();
-                            if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
-                                entry.params.shard = v;
+                        let ep = self.edit_path.clone();
+                        let mname = m.name.clone();
+                        let need_mm = self.edit_mmproj.trim().is_empty();
+                        if self.spawn_bg_ui(ui.ctx(), move || {
+                            let comps = script::find_model_companions(&ep);
+                            let mmproj = if need_mm {
+                                script::find_mmproj(&ep)
+                            } else {
+                                None
+                            };
+                            BgUiResult::AutoScanModelCompanions {
+                                model_name: mname,
+                                shard: comps.ngram,
+                                mmproj,
                             }
-                            found_any = true;
-                        }
-                        if self.edit_mmproj.trim().is_empty() {
-                            if let Some(mm) = script::find_mmproj(&self.edit_path) {
-                                invalidate_file_exists_cache(&mm);
-                                self.edit_mmproj = mm.clone();
-                                if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
-                                    entry.mmproj = mm;
-                                }
-                                found_any = true;
-                            }
-                        }
-                        if found_any {
-                            if self.save_models() {
-                                saved_in_frame = true;
-                            }
-                            self.set_msg(i18n::t("已自动扫描并绑定伴随文件"), false);
-                        } else {
-                            self.set_msg(i18n::t("未发现可自动绑定的 ngram / 视觉文件"), false);
+                        }) {
+                            self.set_msg(i18n::t("正在后台扫描伴随文件…"), false);
                         }
                     }
                     if !self.m_edit.shard.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
@@ -520,8 +540,9 @@ impl App {
                             path: pick_gguf_file(),
                         });
                     }
+                    let bg_busy_ple = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
                     if ui
-                        .button(i18n::t("自动查找"))
+                        .add_enabled(!bg_busy_ple, egui::Button::new(i18n::t("自动查找")))
                         .on_hover_text(i18n::t("扫描当前目录、兄弟模型目录及已配置模型目录中共享的 *-PLE-*.gguf"))
                         .clicked()
                     {
@@ -532,25 +553,17 @@ impl App {
                     }
                 });
                 if auto_find_ple {
-                    if let Some(found_ple) =
-                        script::find_shared_ple_file(&self.edit_path, &self.config.model_dirs)
-                    {
-                        invalidate_file_exists_cache(&self.m_edit.ple_gguf);
-                        invalidate_file_exists_cache(&found_ple);
-                        self.m_edit.ple_gguf = found_ple.clone();
-                        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
-                            entry.params.ple_gguf = found_ple.clone();
+                    let ep = self.edit_path.clone();
+                    let dirs = self.config.model_dirs.clone();
+                    let mname = m.name.clone();
+                    if self.spawn_bg_ui(ui.ctx(), move || {
+                        let ple = script::find_shared_ple_file(&ep, &dirs);
+                        BgUiResult::AutoFindSharedPle {
+                            model_name: mname,
+                            ple,
                         }
-                        if self.save_models() {
-                            saved_in_frame = true;
-                        }
-                        let fname = std::path::Path::new(&found_ple)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&found_ple);
-                        self.set_msg(crate::tf!("已自动绑定 PLE 权重：{}", fname), false);
-                    } else {
-                        self.set_msg(i18n::t("未在同目录或模型目录中发现 *-PLE-*.gguf 文件"), false);
+                    }) {
+                        self.set_msg(i18n::t("正在后台查找共享 PLE 权重…"), false);
                     }
                 }
                 let ple_check = self.m_edit.ple_gguf.trim().to_string();
@@ -726,7 +739,8 @@ impl App {
                         }
                     }
                     if sync_from_json {
-                        if let Some(entry) =
+                        let prev_models = self.model_store.models.clone();
+                        let applied = if let Some(entry) =
                             self.model_store.models.iter_mut().find(|x| x.name == m.name)
                         {
                             if script::apply_strata_config_to_model(
@@ -736,18 +750,28 @@ impl App {
                             ) {
                                 self.m_edit = entry.params.clone();
                                 self.edit_mmproj = entry.mmproj.clone();
-                                if self.save_models() {
-                                    saved_in_frame = true;
-                                    invalidate_matched_strata_cfg_cache();
-                                    invalidate_strata_cfg_companions_cache(&cfg_path);
-                                    self.set_msg(
-                                        crate::tf!("已从 {} 同步 Strata 参数与伴随文件", cfg_name),
-                                        false,
-                                    );
-                                }
+                                true
                             } else {
-                                self.set_msg(i18n::t("读取关联 Strata 配置失败"), true);
+                                false
                             }
+                        } else {
+                            false
+                        };
+                        if applied {
+                            if self.save_models() {
+                                saved_in_frame = true;
+                                invalidate_matched_strata_cfg_cache();
+                                invalidate_strata_cfg_companions_cache(&cfg_path);
+                                self.set_msg(
+                                    crate::tf!("已从 {} 同步 Strata 参数与伴随文件", cfg_name),
+                                    false,
+                                );
+                            } else {
+                                self.model_store.models = prev_models;
+                                self.edit_key = None;
+                            }
+                        } else {
+                            self.set_msg(i18n::t("读取关联 Strata 配置失败"), true);
                         }
                     }
                     if import_as_script {
@@ -786,10 +810,12 @@ impl App {
                 }
             });
             if let Some((pname, mut pparams)) = copy_from_peer {
-                // 保留当前模型自身的伴随文件路径，避免跨模型串用 --shard / --ple-gguf / --ngram
+                // 保留当前模型自身的伴随文件路径与独立鉴权设置，避免跨模型串用
                 pparams.shard = self.m_edit.shard.clone();
                 pparams.ple_gguf = self.m_edit.ple_gguf.clone();
                 pparams.ngram = self.m_edit.ngram.clone();
+                pparams.api_key = self.m_edit.api_key.clone();
+                pparams.no_api_key = self.m_edit.no_api_key;
                 self.m_edit = pparams;
                 self.set_msg(
                     crate::tf!("已从 {} 复制参数到编辑区（点「保存修改」生效）", pname),
@@ -797,6 +823,7 @@ impl App {
                 );
             }
             if self.custom_presets_bar(ui, if is_strata { "strata" } else { "llama" }) {
+                let prev_models = self.model_store.models.clone();
                 if let Some(entry) =
                     self.model_store.models.iter_mut().find(|x| x.name == m.name)
                 {
@@ -804,6 +831,9 @@ impl App {
                 }
                 if self.save_models() {
                     saved_in_frame = true;
+                } else {
+                    self.model_store.models = prev_models;
+                    self.edit_key = None;
                 }
             }
             egui::Grid::new("model_param_grid")
@@ -894,7 +924,10 @@ impl App {
             if manual_save || do_auto_save {
                 if !port_ok {
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
+                } else if manual_save && npath.is_empty() {
+                    self.set_msg(i18n::t("模型路径不能为空"), true);
                 } else {
+                    let prev_models = self.model_store.models.clone();
                     let nnote = self.edit_note.clone();
                     if let Some(entry) =
                         self.model_store.models.iter_mut().find(|x| x.name == m.name)
@@ -925,6 +958,9 @@ impl App {
                                 entry.file_size = fsz;
                             }
                             let is_strata_ext = script::is_strata_file(&npath);
+                            if is_strata_ext && entry.engine.trim().eq_ignore_ascii_case("llama") {
+                                entry.engine = "strata".to_string();
+                            }
                             entry.arch = if is_strata_ext {
                                 String::new()
                             } else {
@@ -941,9 +977,14 @@ impl App {
                             }
                         }
                     }
-                    if self.save_models() && manual_save {
+                    if self.save_models() {
+                        if manual_save {
+                            self.edit_key = None;
+                            self.set_msg(crate::tf!("{} 已保存", m.name), false);
+                        }
+                    } else {
+                        self.model_store.models = prev_models;
                         self.edit_key = None;
-                        self.set_msg(crate::tf!("{} 已保存", m.name), false);
                     }
                 }
             }
@@ -952,6 +993,7 @@ impl App {
                     Some(UsageStrata::ModelPreset {
                         cache_id: format!("m:{}", m.name),
                         preset: script::strata_model_preset(m),
+                        no_api_key: m.params.no_api_key,
                     })
                 } else {
                     None

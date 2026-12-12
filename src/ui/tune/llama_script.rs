@@ -36,6 +36,8 @@ impl App {
         let linked_model_name: Option<String> = self
             .find_linked_model_for_script(ui.ctx(), s)
             .map(|m| m.name.clone());
+        let can_bench = !self.engine_action_busy()
+            && !self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
         let mut tune_pending_msg: Option<(String, bool)> = None;
         let mut save_llama_preset: Option<(String, TuneParams)> = None;
         let mut sync_to_model: Option<(String, TuneParams)> = None;
@@ -178,6 +180,18 @@ impl App {
                     };
                     let (gpu_w, _ram) =
                         estimate_gpu_weight_bytes(&tmp_model, &tmp_params, eff_sz, file_size_cached);
+                    let ngl_raw = if !params.ngl.trim().is_empty() {
+                        params.ngl.as_str()
+                    } else {
+                        origin.ngl.as_str()
+                    };
+                    let gpu_w = apply_ngl_gpu_weight(gpu_w, ngl_raw, meta.block_count);
+                    let n_cpu_moe_raw = if !params.n_cpu_moe.trim().is_empty() {
+                        params.n_cpu_moe.as_str()
+                    } else {
+                        origin.n_cpu_moe.as_str()
+                    };
+                    let gpu_w = apply_moe_cpu_offload_weight(gpu_w, n_cpu_moe_raw, meta.block_count);
                     let comp_sz = file_size_cached(mm_raw).saturating_add(mtp_extra);
                     let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
                         gpu_w.saturating_add(comp_sz),
@@ -565,7 +579,13 @@ impl App {
                 ui.label(&self.bench_msg);
             });
         } else {
-            if ui.add_sized([160.0, 36.0], egui::Button::new(i18n::t("一键优化"))).clicked() {
+            if ui
+                .add_enabled(
+                    can_bench,
+                    egui::Button::new(i18n::t("一键优化")).min_size(egui::vec2(160.0, 36.0)),
+                )
+                .clicked()
+            {
                 do_bench = true;
             }
         }
@@ -637,6 +657,7 @@ impl App {
                             invalidate_script_health_cache(&s.path);
                         }
                         Err(e) => {
+                            self.tune_saved = Some(params_snapshot);
                             tune_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
                         }
                     }
@@ -652,14 +673,17 @@ impl App {
             }
         }
         if let Some((name, tp)) = save_llama_preset {
+            let prev_presets = self.model_store.presets.clone();
             self.model_store.upsert_preset(model_store::TunePreset {
                 name: name.clone(),
                 engine: "llama".to_string(),
                 params: script::tune_params_to_model_params(&tp),
             });
-            self.preset_name_buf.clear();
             if self.save_models() {
+                self.preset_name_buf.clear();
                 tune_pending_msg = Some((crate::tf!("已保存自定义预设：{}", name), false));
+            } else {
+                self.model_store.presets = prev_presets;
             }
         }
         if let Some((mname, tp)) = sync_to_model {
@@ -669,16 +693,19 @@ impl App {
                     i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
                     true,
                 ));
-            } else if let Some(entry) = self
+            } else if let Some(idx) = self
                 .model_store
                 .models
-                .iter_mut()
-                .find(|x| x.name == mname)
+                .iter()
+                .position(|x| x.name == mname)
             {
-                script::sync_tune_params_to_model(entry, &tp);
+                let prev_models = self.model_store.models.clone();
+                script::sync_tune_params_to_model(&mut self.model_store.models[idx], &tp);
                 if self.save_models() {
                     self.edit_key = None;
                     tune_pending_msg = Some((crate::tf!("已将参数同步到模型库：{}", mname), false));
+                } else {
+                    self.model_store.models = prev_models;
                 }
             }
         }

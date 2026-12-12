@@ -27,6 +27,7 @@ impl App {
             self.strata_extra_cfg =
                 script::load_strata_extra_from_config(cfg_path).unwrap_or_default();
             self.strata_extra_saved = self.strata_extra_cfg.clone();
+            self.strata_extra_origin = self.strata_extra_cfg.clone();
             self.strata_vision_cfg =
                 script::load_strata_vision_from_config(cfg_path).unwrap_or_default();
             self.strata_vision_saved = self.strata_vision_cfg.clone();
@@ -519,7 +520,11 @@ impl App {
                 self.spawn_picker(ui.ctx(), move || BgUiResult::PickedStrataExtraFile {
                     cfg_path: cp,
                     field,
-                    path: pick_mmproj_file(),
+                    path: if field == 4 {
+                        pick_bin_file()
+                    } else {
+                        pick_mmproj_file()
+                    },
                 });
             }
             if pick_extra_mtp_dir {
@@ -601,10 +606,23 @@ impl App {
                         }
                     }
                     if filled > 0 {
-                        self.set_msg(
-                            crate::tf!("已自动补全并保存 {} 项伴随文件", filled),
-                            false,
-                        );
+                        match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
+                            Ok(_) => {
+                                self.strata_extra_saved = self.strata_extra_cfg.clone();
+                                invalidate_strata_cfg_companions_cache(&cfg_path);
+                                invalidate_matched_strata_cfg_cache();
+                                if let Some(sp) = script_path_for_health {
+                                    invalidate_script_health_cache(sp);
+                                }
+                                self.set_msg(
+                                    crate::tf!("已自动补全并保存 {} 项伴随文件", filled),
+                                    false,
+                                );
+                            }
+                            Err(e) => {
+                                self.set_msg(crate::tf!("自动补全已填入，但保存失败：{}", e), true);
+                            }
+                        }
                     } else {
                         self.set_msg(i18n::t("未发现可补全的新伴随文件（或字段均已填写）"), false);
                     }
@@ -613,9 +631,22 @@ impl App {
                 }
             }
             if reset_extra {
-                self.strata_extra_cfg = script::load_strata_extra_from_config(&cfg_path).unwrap_or_default();
-            }
-            if self.strata_extra_cfg != self.strata_extra_saved && self.autosave_ready(ui.ctx()) {
+                self.strata_extra_cfg = self.strata_extra_origin.clone();
+                match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
+                    Ok(_) => {
+                        self.strata_extra_saved = self.strata_extra_cfg.clone();
+                        invalidate_strata_cfg_companions_cache(&cfg_path);
+                        invalidate_matched_strata_cfg_cache();
+                        if let Some(sp) = script_path_for_health {
+                            invalidate_script_health_cache(sp);
+                        }
+                        self.set_msg(i18n::t("已还原高级参数"), false);
+                    }
+                    Err(e) => {
+                        self.set_msg(crate::tf!("还原失败：{}", e), true);
+                    }
+                }
+            } else if self.strata_extra_cfg != self.strata_extra_saved && self.autosave_ready(ui.ctx()) {
                 match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
                     Ok(_) => {
                         self.strata_extra_saved = self.strata_extra_cfg.clone();
@@ -830,13 +861,7 @@ impl App {
                             || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                         if commit {
                             let trimmed = self.strata_api_key_buf.trim().to_string();
-                            let bad = trimmed.chars().any(|c| {
-                                c.is_whitespace()
-                                    || matches!(
-                                        c,
-                                        '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '^' | '$' | '`' | '%'
-                                    )
-                            });
+                            let bad = !script::valid_api_key(&trimmed);
                             if bad {
                                 self.strata_api_key_buf = self.strata_api_key_saved.clone();
                                 self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
@@ -920,9 +945,16 @@ impl App {
                         let (r, l, _) = self.model_state(m);
                         r || l
                     });
-                if script::port_listening(&s.port) {
+                let eff_port = script::port_override_for(skey)
+                    .unwrap_or_else(|| s.port.clone());
+                if self.engine_action_busy()
+                    || self.bench_running
+                    || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.set_msg(i18n::t("正在启动、切换或执行其他调优任务，请稍候再开始调参"), true);
+                } else if script::port_listening(&eff_port) {
                     self.set_msg(
-                        crate::tf!("端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉", s.port),
+                        crate::tf!("端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉", eff_port),
                         true,
                     );
                 } else if any_other_running {
@@ -966,12 +998,11 @@ impl App {
                         let started = std::time::Instant::now();
                         let low_bin = bin2.to_ascii_lowercase();
                         let is_batch = low_bin.ends_with(".cmd") || low_bin.ends_with(".bat");
-                        let has_cmd_meta = |s: &str| {
-                            s.chars()
-                                .any(|c| matches!(c, '&' | '|' | '^' | '%' | '<' | '>' | '\r' | '\n'))
-                        };
-                        if is_batch && (has_cmd_meta(&bin2) || args.iter().any(|a| has_cmd_meta(a))) {
-                            let msg = i18n::t("引擎或模型路径包含 cmd 特殊字符（&|^%<>），已拒绝通过 .bat 启动").to_string();
+                        if is_batch
+                            && (crate::proc::has_win_cmd_meta(&bin2)
+                                || args.iter().any(|a| crate::proc::has_win_cmd_meta(a)))
+                        {
+                            let msg = i18n::t("引擎或模型路径包含 cmd 特殊字符，已拒绝通过 .bat 启动").to_string();
                             if let Ok(mut d) = done.lock() {
                                 *d = Some((skey2, false, msg));
                             }

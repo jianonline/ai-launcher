@@ -193,6 +193,15 @@ pub(crate) enum BgUiResult {
         model_name: String,
         path: Option<std::path::PathBuf>,
     },
+    AutoScanModelCompanions {
+        model_name: String,
+        shard: Option<String>,
+        mmproj: Option<String>,
+    },
+    AutoFindSharedPle {
+        model_name: String,
+        ple: Option<String>,
+    },
     PickedMmprojForScript {
         script_key: String,
         path: Option<std::path::PathBuf>,
@@ -259,7 +268,7 @@ pub(crate) enum BgUiResult {
 #[derive(Clone)]
 pub(crate) enum UsageStrata {
     Script(Box<script::ModelScript>),
-    ModelPreset { cache_id: String, preset: String },
+    ModelPreset { cache_id: String, preset: String, no_api_key: bool },
 }
 
 /// 用量缓存：`(key, 最后一次用量)`，避免每帧重复拉取。
@@ -343,18 +352,20 @@ struct App {
     strata_tune_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Strata 调参页：结束标记（Some((脚本 key, 是否成功, 摘要文案))）
     strata_tune_done: std::sync::Arc<std::sync::Mutex<Option<(String, bool, String)>>>,
-    /// Strata 启动参数：当前脚本的编辑状态、已落盘快照与对应脚本 key
+    /// Strata 启动参数：当前脚本的编辑状态、已落盘快照、进入页面时的初始快照与对应脚本 key
     strata_params: Option<script::StrataTuneParams>,
     strata_params_saved: Option<script::StrataTuneParams>,
+    strata_params_origin: Option<script::StrataTuneParams>,
     strata_params_num: Option<String>,
     /// Strata 启动参数：当前脚本若为导入的 server.py 包装器，参数存在 `--config` 指向的运行配置里
     strata_cfg_path: Option<std::path::PathBuf>,
     /// Strata 运行配置里的视觉设置（启用开关、mmproj 路径、GPU/CPU）及已落盘快照
     strata_vision_cfg: script::StrataVisionConfig,
     strata_vision_saved: script::StrataVisionConfig,
-    /// Strata 运行配置里的资源与投机高级参数及已落盘快照
+    /// Strata 运行配置里的资源与投机高级参数、已落盘快照与初始快照
     strata_extra_cfg: script::StrataConfigExtra,
     strata_extra_saved: script::StrataConfigExtra,
+    strata_extra_origin: script::StrataConfigExtra,
     /// 脚本详情页 Strata JSON 路径与存在性缓存（避免每帧读盘与 is_file()）
     detail_strata_cfg_key: Option<String>,
     detail_strata_cfg_path: Option<std::path::PathBuf>,
@@ -415,6 +426,12 @@ struct App {
     strata_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     strata_probe_at: Option<(String, std::time::Instant)>,
     strata_probe_fails: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// 右侧 Strata 原生状态监控面板折叠状态、暂停/固定目标、SSE 实时流句柄与历史缓冲
+    strata_monitor_open: bool,
+    strata_monitor_paused: bool,
+    strata_monitor_pinned_key: Option<String>,
+    strata_stream: crate::ui::panels::strata_monitor::StrataStreamHandle,
+    strata_monitor_history: crate::ui::panels::strata_monitor::StrataMonitorHistory,
     /// 当前运行中 llama 实例的 /metrics + /props 运行时统计缓存（后台线程拉取，不阻塞 UI）
     llama_stats_cache: std::sync::Arc<std::sync::Mutex<Option<(String, script::RuntimeStats)>>>,
     llama_stats_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -696,6 +713,7 @@ impl App {
                 .unwrap_or_default()
         };
         let launch_log = script::load_ops_log(cfg0.log_retention_days);
+        let strata_monitor_open = cfg0.strata_monitor_open;
         Self {
             scripts_view: scripts.iter().map(script::ScriptView::of).collect(),
             scripts,
@@ -745,12 +763,14 @@ impl App {
             strata_tune_done: std::sync::Arc::new(std::sync::Mutex::new(None)),
             strata_params: None,
             strata_params_saved: None,
+            strata_params_origin: None,
             strata_params_num: None,
             strata_cfg_path: None,
             strata_vision_cfg: script::StrataVisionConfig::default(),
             strata_vision_saved: script::StrataVisionConfig::default(),
             strata_extra_cfg: script::StrataConfigExtra::default(),
             strata_extra_saved: script::StrataConfigExtra::default(),
+            strata_extra_origin: script::StrataConfigExtra::default(),
             detail_strata_cfg_key: None,
             detail_strata_cfg_path: None,
             detail_strata_cfg_exists: false,
@@ -794,6 +814,11 @@ impl App {
             strata_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_probe_at: None,
             strata_probe_fails: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            strata_monitor_open,
+            strata_monitor_paused: false,
+            strata_monitor_pinned_key: None,
+            strata_stream: crate::ui::panels::strata_monitor::StrataStreamHandle::default(),
+            strata_monitor_history: crate::ui::panels::strata_monitor::StrataMonitorHistory::default(),
             llama_stats_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llama_stats_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             llama_stats_at: None,
@@ -945,6 +970,7 @@ impl App {
 
     fn strata_probe_cooldown(&self) -> std::time::Duration {
         match self.strata_probe_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            0 if self.strata_monitor_open => std::time::Duration::from_millis(1500),
             0 => std::time::Duration::from_millis(2500),
             1 => std::time::Duration::from_secs(5),
             _ => std::time::Duration::from_secs(15),
@@ -997,7 +1023,10 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let snap = script::strata_snapshot(&s);
-            if snap.is_some() {
+            if snap
+                .as_ref()
+                .is_some_and(|v| v.probe_status != script::StrataProbeStatus::AuthRequired)
+            {
                 fails.store(0, Ordering::Relaxed);
             } else {
                 let _ = fails.fetch_add(1, Ordering::Relaxed);
@@ -1039,7 +1068,10 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let snap = script::strata_snapshot_by_preset(&port_owned, &mkey, &preset);
-            if snap.is_some() {
+            if snap
+                .as_ref()
+                .is_some_and(|v| v.probe_status != script::StrataProbeStatus::AuthRequired)
+            {
                 fails.store(0, Ordering::Relaxed);
             } else {
                 let _ = fails.fetch_add(1, Ordering::Relaxed);
@@ -1246,7 +1278,7 @@ impl App {
             let _guard = proc::BusyGuard::new(busy);
             let u = match strata_target {
                 Some(UsageStrata::Script(ref s)) => script::usage_tick_strata(&port_owned, s),
-                Some(UsageStrata::ModelPreset { ref cache_id, ref preset }) => {
+                Some(UsageStrata::ModelPreset { ref cache_id, ref preset, .. }) => {
                     script::usage_tick_strata_preset(&port_owned, cache_id, preset)
                 }
                 None => script::usage_tick(&port_owned),
@@ -1564,8 +1596,8 @@ impl App {
         }
         self.active_models = active_models;
         // 同端口只让一个脚本算「运行中」或「加载中」：预计算排序键，避免比较器内反复查 PID 与克隆字符串
+        let mut active_ports: std::collections::HashSet<String> = std::collections::HashSet::new();
         {
-            let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut keyed: Vec<(usize, (bool, bool, bool, String))> = self
                 .scripts
                 .iter()
@@ -1585,11 +1617,11 @@ impl App {
                     continue;
                 }
                 let port = self.scripts[i].port.trim();
-                if !port.is_empty() && taken.contains(port) {
+                if !port.is_empty() && active_ports.contains(port) {
                     self.scripts[i].running = false;
                     self.scripts[i].loading = false;
                 } else if !port.is_empty() {
-                    taken.insert(port.to_string());
+                    active_ports.insert(port.to_string());
                 }
             }
             for &(i, _) in &keyed {
@@ -1597,8 +1629,16 @@ impl App {
                     continue;
                 }
                 let port = self.scripts[i].port.trim();
-                if !port.is_empty() && !taken.insert(port.to_string()) {
+                if !port.is_empty() && !active_ports.insert(port.to_string()) {
                     self.scripts[i].loading = false;
+                }
+            }
+            for (running, loading, port) in self.model_states.values() {
+                if *running || *loading {
+                    let p = port.trim();
+                    if !p.is_empty() {
+                        active_ports.insert(p.to_string());
+                    }
                 }
             }
         }
@@ -1612,7 +1652,9 @@ impl App {
                     self.was_running.insert(key.clone());
                     running_keys.insert(key);
                 } else if self.was_running.remove(&key) {
-                    script::clear_port_api_key(&s.port);
+                    if !active_ports.contains(s.port.trim()) {
+                        script::clear_port_api_key(&s.port);
+                    }
                     if stopped.is_none() {
                         let no = format!("{}{}", script::no_prefix(s.kind), s.num);
                         stopped = Some((key, no));
@@ -2005,9 +2047,21 @@ impl App {
                 return;
             }
         }
-        if self.switch_busy.swap(true, Ordering::SeqCst) {
-            self.set_msg(i18n::t("正在启动或切换其它模型，请稍候"), false);
+        if self.ab_bench_busy.load(Ordering::SeqCst)
+            || self.switch_busy.swap(true, Ordering::SeqCst)
+        {
+            self.set_msg(i18n::t("正在启动、切换或双引擎对比中，请稍候"), false);
             return;
+        }
+        let residents = self.config.router_resident_models.clone();
+        let is_resident = residents
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&m.name));
+        if !is_resident {
+            self.router.clear_active();
+        }
+        if let Ok(mut g) = self.llama_stats_cache.lock() {
+            *g = None;
         }
         self.last_launch = None;
         // 记录最近使用时间与最新文件体积，供「最近使用 / 文件大小」排序
@@ -2060,16 +2114,19 @@ impl App {
         self.set_msg(start_note, false);
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
-            // 同组互斥：启动模型库模型前，先停掉正在运行或加载中的对话类脚本，避免双模型占显存 OOM
+            // 同组互斥：启动非路由常驻的主模型前，先停掉正在运行或加载中的对话类脚本，避免双模型占显存 OOM；
+            // 若该模型本身配置为路由常驻小模型，则保留现有主模型与脚本并存。
             let mut stopped_keys: Vec<String> = Vec::new();
-            for other in &all_scripts {
-                if (other.running || other.loading) && script::kind_group(other.kind) == 0 {
-                    let _ = script::stop_script(other);
-                    stopped_keys.push(script::script_key(other));
+            if !is_resident {
+                for other in &all_scripts {
+                    if (other.running || other.loading) && script::kind_group(other.kind) == 0 {
+                        let _ = script::stop_script(other);
+                        stopped_keys.push(script::script_key(other));
+                    }
                 }
-            }
-            if !stopped_keys.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(600));
+                if !stopped_keys.is_empty() {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                }
             }
             let res = if eng == "strata" {
                 // 首次直启 Strata 时可能还没打开过设置/调参页，后台按需探测一次并回填缓存
@@ -2080,9 +2137,26 @@ impl App {
                         *g = Some(info);
                     }
                 }
-                script::start_strata_direct(&sb, &m, lan_port.as_deref())
+                if is_resident {
+                    script::start_strata_direct_resident(&sb, &m, lan_port.as_deref(), false)
+                } else {
+                    script::start_strata_direct_with_override(
+                        &sb,
+                        &m,
+                        lan_port.as_deref(),
+                        &residents,
+                        false,
+                    )
+                }
+            } else if is_resident {
+                script::start_llama_direct_resident(&llama_dir, &m, lan_port.as_deref())
             } else {
-                script::start_llama_direct(&llama_dir, &m, lan_port.as_deref())
+                script::start_llama_direct_keeping(
+                    &llama_dir,
+                    &m,
+                    lan_port.as_deref(),
+                    &residents,
+                )
             };
             let failed = res.is_err();
             let msg = res.unwrap_or_else(|e| e);
@@ -2097,12 +2171,31 @@ impl App {
         });
     }
 
+    /// 当前是否有引擎启停、切换或双引擎对比任务在执行。
+    pub(crate) fn engine_action_busy(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.switch_busy.load(Ordering::SeqCst) || self.ab_bench_busy.load(Ordering::SeqCst)
+    }
+
     /// 后台停止模型库模型（不阻塞 UI 线程）。
     pub(crate) fn spawn_model_stop(&mut self, ctx: &egui::Context, m: model_store::LlamaModel) {
         use std::sync::atomic::Ordering;
-        if self.switch_busy.swap(true, Ordering::SeqCst) {
-            self.set_msg(i18n::t("正在启动或切换其它模型，请稍候"), false);
+        if self.ab_bench_busy.load(Ordering::SeqCst)
+            || self.switch_busy.swap(true, Ordering::SeqCst)
+        {
+            self.set_msg(i18n::t("正在启动、切换或双引擎对比中，请稍候"), false);
             return;
+        }
+        let is_resident = self
+            .config
+            .router_resident_models
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&m.name));
+        if !is_resident {
+            self.router.clear_active();
+        }
+        if let Ok(mut g) = self.llama_stats_cache.lock() {
+            *g = None;
         }
         self.last_launch = None;
         let busy = self.switch_busy.clone();
@@ -2126,6 +2219,7 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.strata_stream.stop();
         self.router.stop();
         // 关窗口时只收掉由本启动器拉起的脚本与模型进程树，并统一施加 ~5 秒总预算避免退出卡死。
         let active: Vec<ModelScript> = self
