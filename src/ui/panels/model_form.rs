@@ -942,7 +942,9 @@ impl App {
                         let mmproj_edited = entry.mmproj != nmmproj;
                         let old_path = entry.path.clone();
                         let old_mmproj = entry.mmproj.clone();
-                        if np != eff_old_port || manual_save {
+                        if np != eff_old_port
+                            || (manual_save && (!entry.port.is_empty() || np.is_empty()))
+                        {
                             entry.port = np.clone();
                         }
                         if manual_save {
@@ -962,6 +964,9 @@ impl App {
                         if path_changed {
                             invalidate_model_file_status_cache(&old_path);
                             invalidate_model_file_status_cache(&npath);
+                            invalidate_gguf_meta_cache(&old_path);
+                            invalidate_gguf_meta_cache(&npath);
+                            crate::ui::invalidate_matched_strata_cfg_cache();
                             let fsz = total_model_file_size(std::path::Path::new(&npath));
                             if fsz > 0 {
                                 entry.file_size = fsz;
@@ -987,6 +992,7 @@ impl App {
                         }
                     }
                     if self.save_models() {
+                        self.sync_router();
                         if manual_save {
                             self.edit_key = None;
                             self.set_msg(crate::tf!("{} 已保存", m.name), false);

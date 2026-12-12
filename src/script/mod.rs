@@ -643,6 +643,12 @@ pub fn move_script_kind_in(root: &Path, path: &Path, kind: ScriptKind) -> std::i
             }
         }
     }
+    if dst.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "目标目录同名脚本已满，拒绝覆盖",
+        ));
+    }
     std::fs::rename(path, &dst)?;
     Ok(dst)
 }
@@ -1114,6 +1120,7 @@ pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Resul
     if n == 0 {
         return Ok(0);
     }
+    ensure_utf8_script(&s.path)?;
     let bak = s.path.with_extension("bak");
     let _ = std::fs::copy(&s.path, &bak);
     let crlf = content.contains("\r\n");
@@ -1122,7 +1129,6 @@ pub fn fix_script_paths(s: &ModelScript, issues: &[PathIssue]) -> std::io::Resul
         out.push_str(line);
         out.push_str(if crlf { "\r\n" } else { "\n" });
     }
-    ensure_utf8_script(&s.path)?;
     crate::config::atomic_write(&s.path, out.as_bytes())?;
     Ok(n)
 }

@@ -870,7 +870,7 @@ pub fn start_script_keeping(
             if stopped.is_empty() {
                 Ok(crate::tf!("已发出启动 {} 号{}（加载中，起来后列表会变绿）{}", disp_no, lan_note, note))
             } else {
-                Ok(crate::tf!("已发出启动 {} 号（停掉 {}，加载中）{}", disp_no, stopped.join(","), note))
+                Ok(crate::tf!("已发出启动 {} 号{}（停掉 {}，加载中）{}", disp_no, lan_note, stopped.join(","), note))
             }
         }
         Err(e) => Err(crate::tf!("启动失败：{}", e)),

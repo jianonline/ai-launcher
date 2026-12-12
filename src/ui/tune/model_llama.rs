@@ -862,13 +862,27 @@ impl App {
                             self.model_store.models.iter().position(|x| x.name == m.name)
                         {
                             let prev = self.model_store.models[idx].clone();
+                            let old_mmproj = prev.mmproj.clone();
+                            let old_shard = prev.params.shard.clone();
+                            let new_mmproj = nmmproj.clone();
+                            let new_shard = candidate.shard.clone();
                             let entry = &mut self.model_store.models[idx];
                             entry.params = candidate;
                             entry.mmproj = nmmproj;
                             if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
                                 entry.sync_active_profile();
                             }
-                            if !self.save_models() {
+                            if self.save_models() {
+                                if old_mmproj != new_mmproj {
+                                    invalidate_file_exists_cache(&old_mmproj);
+                                    invalidate_file_exists_cache(&new_mmproj);
+                                }
+                                if old_shard != new_shard {
+                                    invalidate_file_exists_cache(&old_shard);
+                                    invalidate_file_exists_cache(&new_shard);
+                                }
+                                self.sync_router();
+                            } else {
                                 self.model_store.models[idx] = prev;
                             }
                         }

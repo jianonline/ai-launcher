@@ -300,8 +300,8 @@ fn start_llama_direct_inner(
     if !server.is_file() {
         return Err(crate::tf!("找不到 {}，请先在设置里指定正确的 llama.cpp 路径", server.display()));
     }
-    if !std::path::Path::new(&model.path).is_file() {
-        return Err(crate::tf!("模型文件不存在：{}", model.path));
+    if !std::path::Path::new(model.path.trim()).is_file() {
+        return Err(crate::tf!("模型文件不存在：{}", model.path.trim()));
     }
     let shard = model.params.shard.trim();
     if !shard.is_empty() && !std::path::Path::new(shard).is_file() {
@@ -903,7 +903,7 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
     let mut args: Vec<String> = vec![
         "launch".into(),
         "--model-path".into(),
-        m.path.clone(),
+        m.path.trim().to_string(),
         "--context".into(),
         ctx,
         "--access".into(),
@@ -1193,8 +1193,8 @@ fn start_strata_direct_inner(
             return Err(crate::tf!("找不到 Strata 可执行文件：{}", strata_bin));
         }
     }
-    if !std::path::Path::new(&m.path).is_file() {
-        return Err(crate::tf!("模型文件不存在：{}", m.path));
+    if !std::path::Path::new(m.path.trim()).is_file() {
+        return Err(crate::tf!("模型文件不存在：{}", m.path.trim()));
     }
     let mm = m.mmproj.trim();
     if !mm.is_empty()

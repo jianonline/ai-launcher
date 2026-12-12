@@ -148,9 +148,11 @@ fn extract_size_tag(text: &str) -> String {
         let body_clean = body.strip_prefix('A').unwrap_or(body);
         let parts: Vec<&str> = body_clean.split('X').collect();
         if (parts.len() == 1 || parts.len() == 2)
-            && parts
-                .iter()
-                .all(|p| p.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0))
+            && parts.iter().all(|p| {
+                !p.is_empty()
+                    && p.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    && p.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
+            })
         {
             return tok;
         }

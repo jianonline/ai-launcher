@@ -5,6 +5,56 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.8] - 2026-12-12
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **日志轮询、端口密钥清理与双引擎对比状态同步 (`src/main.rs`)**：
+  - `refresh_selected_log_inner` 在日志未变化时跳过冗余的 `read_log_tail` 与误触发的 `log_gen` 递增。
+  - `refresh_state` 在直启模型于默认或配置端口外部退出且无其它活跃实例共用该端口时，自动清理端口 API Key。
+  - `start_bench` 停止脚本时同步将其从 `was_running` 与 `launching` 中移除，避免误报异常退出。
+- **Prometheus 指标、HTTP 响应解析与日志速度提取 (`src/script/metrics.rs`)**：
+  - Prometheus 多序列 token 计数器改用 `saturating_add` 累加汇总，不再互相覆盖。
+  - `http_get_auth_status` 与 `quick_chat_messages_test` 在存在 `Transfer-Encoding: chunked` 时忽略 `Content-Length`；HTTP 状态码校验改为解析首行 `split_whitespace().nth(1) != Some("200")`。
+  - `log_tail_reason` 通过 `.take(16 * 1024)` 限制读取上限；`extract_speed` 支持从同一行同时提取预填与解码速度。
+- **进程端口识别、文件移动防覆盖与编码前置校验 (`src/script/process.rs`, `src/script/mod.rs`)**：
+  - `cmd_port` 要求 `--port` / `-p` / `--port=` 后跟非空纯 ASCII 数字；`run_state` 的 `!s.model_files.is_empty()` 分支补齐 `proc_matches_kind` 校验。
+  - `move_script_kind_in` 在冲突重命名循环后补齐 `if dst.exists()` 校验并返回 `AlreadyExists`；`fix_script_paths` 在生成 `.bak` 备份前先校验 `ensure_utf8_script`。
+- **启停参数规范化与端口密钥保护 (`src/script/launch/{script_run,direct,stop}.rs`)**：
+  - `start_script_keeping` 在停止旧脚本后的成功分支保留 `lan_note` 提示；直启构造器统一 `.trim()` 模型路径；`stop_llama_direct` 仅在 `killed || !foreign_on_port` 时清理端口 API Key。
+- **调参解析、Strata 端口校验与系统探针加固 (`src/script/tune/{mod,strata_cfg}.rs`, `src/system/{mod,env,strata}.rs`)**：
+  - `TuneParams::from_content_in` 的 KV 量化标志列表补入 `--cache-type-v`；`set_strata_config_port` 严格校验 `1..=65535`；`convert_script_to_strata_config` 与 `import_strata_json_config` 统一通过 `load_strata_port_from_config` 读取端口，并在冲突循环后校验 `dst.exists()`。
+  - 新增 `run_strata_cmd_checked` / `run_stdout_checked` / `run_stdout_timeout_checked`，在 `detect_amd_hip_version` 与 `collect_families_from_exe` 中拒绝非零退出输出并校验架构 token 字符；`find_strata_bin_uncached` 支持直接可执行文件路径；`strata_components_dir_with_hint` 裁剪环境变量空白。
+- **UI 路由同步、缓存失效、持久化回滚与交互细节 (`src/ui/panels/*`, `src/ui/tune/*`, `src/ui/library/*`, `src/ui/logs.rs`, `src/ui/settings/basic.rs`)**：
+  - 在 `PickedBackupImport`、`commit_edit`、`model_form`、`model_llama`、`model_strata`、`llama_script` 与 `strata_script` 全部保存/同步成功路径补齐 `sync_router()`，并同步失效 `gguf_meta_cache`、`matched_strata_cfg_cache`、`file_exists_cache` 及侧栏选中/锚点路径；`switch_to` 停止活动模型时写入 `stopped_keys` 防止误报「意外退出」。
+  - `model_form::manual_save` 在端口留空且未改动时不再把默认端口硬编码写回 `entry.port`；`script_detail` 在 `action_busy` 期间锁定分类切换；`parse_first_f32` 限制小数点个数并过滤非有限浮点；`strata_config` 为 API Key 输入框启用 `.password(true)` 掩码并改用 `port_listening_fresh`。
+  - 模型库卡片收藏/加视觉与目录移除补齐写盘失败回滚，且卡片操作按钮改用 `engine_action_busy()` 统一门控；`extract_size_tag` 限制数值段为纯数字/小数点防止 `1E2B` 误匹配；`usage_tab` 消除端口监听 TOCTOU 分叉；设置页语言包缺失回落中文时自动持久化，路径修复仅在全部成功时清空问题列表并在部分失败时重扫。
+
+### English
+
+#### Fixed & Improved
+- **Log polling, port API key cleanup & A/B bench state sync (`src/main.rs`)**:
+  - Skipped redundant `read_log_tail` reads and spurious `log_gen` bumps in `refresh_selected_log_inner`.
+  - Cleared port API keys in `refresh_state` when a direct-launched model exits externally on its default/configured port and no other active instance shares that port; removed scripts stopped by `start_bench` from `was_running` and `launching`.
+- **Prometheus metrics, HTTP framing & log speed extraction (`src/script/metrics.rs`)**:
+  - Summed multi-series Prometheus token counters via `saturating_add`; ignored `Content-Length` when `Transfer-Encoding: chunked` is present in `http_get_auth_status` and `quick_chat_messages_test`; checked HTTP status via `split_whitespace().nth(1) != Some("200")`.
+  - Bounded `log_tail_reason` reads with `.take(16 * 1024)` and allowed `extract_speed` to parse both prompt and decode speeds on the same line.
+- **Process port matching, file-move collision guard & UTF-8 pre-check (`src/script/process.rs`, `src/script/mod.rs`)**:
+  - Required non-empty ASCII digits for `--port`/`-p`/`--port=` in `cmd_port` and enforced `proc_matches_kind` in `run_state`'s `!s.model_files.is_empty()` branch.
+  - Added `if dst.exists()` guard after the collision loop in `move_script_kind_in` and validated `ensure_utf8_script` before writing `.bak` files in `fix_script_paths`.
+- **Launch/stop normalization & port key guard (`src/script/launch/{script_run,direct,stop}.rs`)**:
+  - Preserved `lan_note` in the `!stopped.is_empty()` branch of `start_script_keeping`, consistently trimmed model paths in direct launchers, and cleared port API keys in `stop_llama_direct` only when `killed || !foreign_on_port`.
+- **Tune parsing, Strata port validation & system probe hardening (`src/script/tune/{mod,strata_cfg}.rs`, `src/system/{mod,env,strata}.rs`)**:
+  - Added `--cache-type-v` to `TuneParams::from_content_in`'s KV flag list, validated `1..=65535` in `set_strata_config_port`, unified port reading via `load_strata_port_from_config`, and guarded `dst.exists()` after the collision loop in `import_strata_json_config`.
+  - Added checked command helpers (`run_strata_cmd_checked`, `run_stdout_checked`, `run_stdout_timeout_checked`) to reject non-zero exit output in `detect_amd_hip_version` and `collect_families_from_exe` (with arch token char validation); supported direct executable paths in `find_strata_bin_uncached` and trimmed `STRATA_COMPONENTS_DIR`.
+- **UI router sync, cache invalidation, save-failure rollbacks & polish (`src/ui/panels/*`, `src/ui/tune/*`, `src/ui/library/*`, `src/ui/logs.rs`, `src/ui/settings/basic.rs`)**:
+  - Added `sync_router()` across `PickedBackupImport`, `commit_edit`, `model_form`, `model_llama`, `model_strata`, `llama_script`, and `strata_script`, invalidated `gguf_meta_cache`, `matched_strata_cfg_cache`, and `file_exists_cache`, updated sidebar selection/anchor on script move, and tracked `stopped_keys` in `switch_to` to prevent false unexpected-exit toasts.
+  - Prevented `manual_save` from hardcoding default ports when unchanged, gated script kind changes on `action_busy`, rejected multi-dot/non-finite floats in `parse_first_f32`, masked Strata API keys with `.password(true)`, and switched auto-tune port checks to `port_listening_fresh`.
+  - Added save-failure rollbacks for pin, add-vision, and model-dir removal, unified card busy gating onto `engine_action_busy()`, restricted `extract_size_tag` numeric segments to digits/dots, removed TOCTOU port check in `usage_tab`, persisted fallback `lang = "zh"` when an external language pack is removed, and retained/rescanned remaining path issues on partial `do_fix` failures.
+
+---
+
 ## [v1.4.7] - 2026-12-12
 
 ### 简体中文

@@ -603,6 +603,7 @@ impl App {
                 script::sync_strata_params_to_model(&mut self.model_store.models[idx], &sp);
                 if self.save_models() {
                     self.edit_key = None;
+                    self.sync_router();
                     strata_pending_msg = Some((crate::tf!("已将参数同步到模型库：{}", mname), false));
                 } else {
                     self.model_store.models = prev_models;

@@ -28,6 +28,8 @@ impl App {
             shared_map,
         } = lctx;
         let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let action_busy = self.engine_action_busy();
+        let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
         let total_vram_gb = parse_total_vram_gb(&self.status.vram);
         let mut action_idx: Option<(usize, &'static str)> = None;
         let mut shown = 0usize;
@@ -317,8 +319,6 @@ impl App {
                         };
                         ui.label(egui::RichText::new(summary).weak().size(11.0));
 
-                        let action_busy = self.switch_busy.load(std::sync::atomic::Ordering::SeqCst);
-                        let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
                         let can_start = file_exists && (is_strata || !llama_dir.is_empty());
                         ui.horizontal_wrapped(|ui| {
                             if !file_exists
@@ -424,7 +424,8 @@ impl App {
             match act {
                 "pin" => {
                     if let Some(entry) = self.model_store.models.get_mut(i) {
-                        entry.pinned = !entry.pinned;
+                        let prev_pinned = entry.pinned;
+                        entry.pinned = !prev_pinned;
                         let now_pinned = entry.pinned;
                         let name = entry.name.clone();
                         if self.save_models() {
@@ -434,6 +435,8 @@ impl App {
                                 crate::tf!("已取消收藏 {}", name)
                             };
                             self.set_msg(msg, false);
+                        } else if let Some(entry) = self.model_store.models.get_mut(i) {
+                            entry.pinned = prev_pinned;
                         }
                     }
                 }
@@ -488,18 +491,21 @@ impl App {
                     let mm_missing = !m.mmproj.is_empty() && !file_exists_cached(&m.mmproj);
                     if m.mmproj.is_empty() || mm_missing {
                         if let Some(mmproj) = script::find_mmproj(&m.path) {
-                            if let Some(existing) =
-                                self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                            if let Some(idx) =
+                                self.model_store.models.iter().position(|x| x.name == m.name)
                             {
-                                invalidate_file_exists_cache(&existing.mmproj);
-                                invalidate_file_exists_cache(&mmproj);
-                                existing.mmproj = mmproj.clone();
+                                let prev_mmproj = self.model_store.models[idx].mmproj.clone();
+                                self.model_store.models[idx].mmproj = mmproj.clone();
                                 if self.save_models() {
+                                    invalidate_file_exists_cache(&prev_mmproj);
+                                    invalidate_file_exists_cache(&mmproj);
                                     self.edit_key = None;
                                     self.set_msg(
                                         crate::tf!("已为 {} 添加视觉：{}", m.name, mmproj),
                                         false,
                                     );
+                                } else {
+                                    self.model_store.models[idx].mmproj = prev_mmproj;
                                 }
                             }
                         } else {

@@ -737,6 +737,7 @@ impl App {
                             }
                             for m in &active_models {
                                 let _ = script::stop_llama_direct(m);
+                                stopped_keys.push(format!("m:{}", m.name));
                                 killed = true;
                             }
                             script::kill_owned_model_pids();

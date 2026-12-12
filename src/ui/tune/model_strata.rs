@@ -115,6 +115,18 @@ impl App {
                                 let new_params = entry.params.clone();
                                 let new_mmproj = entry.mmproj.clone();
                                 if self.save_models() {
+                                    if prev.mmproj != new_mmproj {
+                                        invalidate_file_exists_cache(&prev.mmproj);
+                                        invalidate_file_exists_cache(&new_mmproj);
+                                    }
+                                    if prev.params.ple_gguf != new_params.ple_gguf {
+                                        invalidate_file_exists_cache(&prev.params.ple_gguf);
+                                        invalidate_file_exists_cache(&new_params.ple_gguf);
+                                    }
+                                    if prev.params.ngram != new_params.ngram {
+                                        invalidate_file_exists_cache(&prev.params.ngram);
+                                        invalidate_file_exists_cache(&new_params.ngram);
+                                    }
                                     self.m_edit = new_params;
                                     self.edit_mmproj = new_mmproj;
                                     invalidate_matched_strata_cfg_cache();
@@ -128,6 +140,7 @@ impl App {
                                         script::load_strata_vision_from_config(cfg_path)
                                             .unwrap_or_default();
                                     self.strata_vision_saved = self.strata_vision_cfg.clone();
+                                    self.sync_router();
                                     self.set_msg(
                                         crate::tf!("已从 {} 重新读取 Strata 参数", cfg_name),
                                         false,
@@ -870,6 +883,14 @@ impl App {
                                 entry.sync_active_profile();
                             }
                             if self.save_models() {
+                                if prev.params.ple_gguf != synced_params.ple_gguf {
+                                    invalidate_file_exists_cache(&prev.params.ple_gguf);
+                                    invalidate_file_exists_cache(&synced_params.ple_gguf);
+                                }
+                                if prev.params.ngram != synced_params.ngram {
+                                    invalidate_file_exists_cache(&prev.params.ngram);
+                                    invalidate_file_exists_cache(&synced_params.ngram);
+                                }
                                 if self.strata_auto_sync_json {
                                     if let Some(ref cfg_path) = matched_cfg {
                                         let sp = script::model_params_to_strata_params(&synced_params);
@@ -879,6 +900,7 @@ impl App {
                                         }
                                     }
                                 }
+                                self.sync_router();
                             } else {
                                 self.model_store.models[idx] = prev;
                             }

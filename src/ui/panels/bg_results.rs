@@ -836,6 +836,7 @@ impl App {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                                 i18n::t("模型启动器").to_string(),
                             ));
+                            self.applied_top = self.config.always_on_top;
                             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                                 if self.config.always_on_top {
                                     egui::WindowLevel::AlwaysOnTop
@@ -911,6 +912,7 @@ impl App {
                             let ok1 = self.save_config();
                             let ok2 = self.save_models();
                             self.sync_path_env_files();
+                            self.sync_router();
                             self.refresh();
                             if ok1 && ok2 {
                                 let msg = match snap_name {
@@ -1309,6 +1311,12 @@ impl App {
                     dst = p;
                     break;
                 }
+            }
+            if dst.exists() {
+                return Err(crate::tf!(
+                    "导入失败：目标目录 {} 中同名脚本过多（已达 999 份上限）",
+                    dir.display()
+                ));
             }
         }
         let copied = std::fs::create_dir_all(&dir).and_then(|_| {

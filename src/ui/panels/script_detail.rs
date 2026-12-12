@@ -553,7 +553,7 @@ impl App {
                     }
                     // 分类：点一下即写 @kind 并把脚本挪进对应子目录（运行/加载中锁定）
                     ui.separator();
-                    let kind_locked = s.running || s.loading;
+                    let kind_locked = s.running || s.loading || action_busy;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("分类")).weak());
                         for k in [
@@ -583,8 +583,24 @@ impl App {
                                         self.edit_key = None;
                                         self.edit_script_port_key = None;
                                         self.strata_params_num = None;
+                                        self.strata_meta_path = None;
+                                        self.detail_strata_cfg_key = None;
                                         self.tune_num = None;
                                         self.comfy_num = None;
+                                        if self
+                                            .sidebar_selected
+                                            .remove(&SelectedItem::Script(s.path.clone()))
+                                        {
+                                            self.sidebar_selected
+                                                .insert(SelectedItem::Script(new_path.clone()));
+                                        }
+                                        if matches!(
+                                            &self.sidebar_anchor,
+                                            Some(SelectedItem::Script(p)) if p == &s.path
+                                        ) {
+                                            self.sidebar_anchor =
+                                                Some(SelectedItem::Script(new_path.clone()));
+                                        }
                                         self.selected =
                                             Some(SelectedItem::Script(new_path));
                                         self.refresh();

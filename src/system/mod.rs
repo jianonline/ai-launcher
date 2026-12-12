@@ -38,7 +38,7 @@ impl SystemStatus {
 
 /// 运行一个命令并返回 stdout 字符串。
 /// 跑 strata 命令。Windows 上 CLI 是 .cmd，必须交给 cmd /c，否则直接 spawn 会报错。
-pub(super) fn run_strata_cmd(bin: &str, args: &[&str]) -> String {
+pub(super) fn run_strata_cmd_checked(bin: &str, args: &[&str]) -> (bool, String) {
     #[cfg(target_os = "windows")]
     {
         let low = bin.to_ascii_lowercase();
@@ -47,24 +47,41 @@ pub(super) fn run_strata_cmd(bin: &str, args: &[&str]) -> String {
             if crate::proc::has_win_cmd_meta(bin)
                 || args.iter().any(|a| crate::proc::has_win_cmd_meta(a))
             {
-                return String::new();
+                return (false, String::new());
             }
             let c = crate::proc::win_cmd_batch(bin, args);
-            return run_cmd_timeout(c, std::time::Duration::from_secs(15), false).1;
+            return run_cmd_timeout(c, std::time::Duration::from_secs(15), false);
         }
     }
-    run_stdout(bin, args)
+    run_stdout_checked(bin, args)
+}
+
+pub(super) fn run_strata_cmd(bin: &str, args: &[&str]) -> String {
+    run_strata_cmd_checked(bin, args).1
+}
+
+/// 执行外部命令并在超时（默认 15 秒）后强制终止，返回 `(退出码为 0, stdout)`。
+pub(super) fn run_stdout_checked(cmd: &str, args: &[&str]) -> (bool, String) {
+    run_stdout_timeout_checked(cmd, args, std::time::Duration::from_secs(15))
 }
 
 /// 执行外部命令并在超时（默认 15 秒）后强制终止，防止子进程挂死导致后台探活线程永久卡住。
 pub(super) fn run_stdout(cmd: &str, args: &[&str]) -> String {
-    run_stdout_timeout(cmd, args, std::time::Duration::from_secs(15))
+    run_stdout_checked(cmd, args).1
+}
+
+pub(super) fn run_stdout_timeout_checked(
+    cmd: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> (bool, String) {
+    let mut c = crate::proc::hidden(cmd);
+    c.args(args);
+    run_cmd_timeout(c, timeout, false)
 }
 
 pub(super) fn run_stdout_timeout(cmd: &str, args: &[&str], timeout: std::time::Duration) -> String {
-    let mut c = crate::proc::hidden(cmd);
-    c.args(args);
-    run_cmd_timeout(c, timeout, false).1
+    run_stdout_timeout_checked(cmd, args, timeout).1
 }
 
 /// 终止超时子进程及其子进程树（防止 `cmd /c` 或壳进程派生孙进程继续占用管道）。

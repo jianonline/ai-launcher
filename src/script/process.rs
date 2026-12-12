@@ -1017,12 +1017,17 @@ fn cmd_port(cmd: &str) -> Option<String> {
         // 逐参数加引号的写法（Strata 生成的 run-*.bat）：`"--port" "8080"`
         let w = w.trim_matches('"').trim_matches('\'');
         if w == "--port" || w == "-p" {
-            return t
-                .get(i + 1)
-                .map(|s| s.trim_matches('"').trim_matches('\'').to_string());
+            if let Some(v) = t.get(i + 1).map(|s| s.trim_matches('"').trim_matches('\'')) {
+                if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
+                    return Some(v.to_string());
+                }
+            }
         }
         if let Some(rest) = w.strip_prefix("--port=") {
-            return Some(rest.trim_matches('"').trim_matches('\'').to_string());
+            let v = rest.trim_matches('"').trim_matches('\'');
+            if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
+                return Some(v.to_string());
+            }
         }
     }
     None
@@ -1241,11 +1246,12 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
         // 但同一个 gguf 常被几个脚本共用（测试/对话各一条），子串判定会让
         // 它们一起变「加载中」——所以命令行里能解析出端口时，必须等于本脚本端口。
         procs.lines().any(|l| {
-            let (_, cmd) = split_proc_line(l);
+            let (n, cmd) = split_proc_line(l);
             let cmd_low = cmd.to_ascii_lowercase();
-            s.model_files
-                .iter()
-                .all(|f| cmd_low.contains(&f.to_ascii_lowercase()))
+            proc_matches_kind(n, cmd, s.kind)
+                && s.model_files
+                    .iter()
+                    .all(|f| cmd_low.contains(&f.to_ascii_lowercase()))
                 && cmd_port(cmd).is_none_or(|p| p == actual.as_str())
         })
     } else {

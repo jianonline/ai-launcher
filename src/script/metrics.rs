@@ -245,14 +245,14 @@ pub(super) fn parse_usage_prometheus(body: &str) -> Option<TokenUsage> {
         }
         let v = v as u64;
         match metric {
-            "llamacpp:prompt_tokens_total" => u.prompt = v,
-            "llamacpp:prompt_tokens_cached_total" => u.cached = v,
-            "llamacpp:tokens_predicted_total" => u.output = v,
+            "llamacpp:prompt_tokens_total" => u.prompt = u.prompt.saturating_add(v),
+            "llamacpp:prompt_tokens_cached_total" => u.cached = u.cached.saturating_add(v),
+            "llamacpp:tokens_predicted_total" => u.output = u.output.saturating_add(v),
             "llamacpp:spec_decode_num_draft_tokens_total" | "strata:drafts_offered_total" => {
-                u.draft = v
+                u.draft = u.draft.saturating_add(v)
             }
             "llamacpp:spec_decode_num_accepted_tokens_total" | "strata:drafts_accepted_total" => {
-                u.accepted = v
+                u.accepted = u.accepted.saturating_add(v)
             }
             // 其它指标（以及 chunked 编码残留的半截行）一律忽略
             _ => continue,
@@ -811,12 +811,13 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
                         let header = String::from_utf8_lossy(&buf[..pos]);
                         if crate::router::headers_have_chunked(&header) {
                             is_chunked = true;
-                        }
-                        for line in header.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    if let Ok(len) = v.trim().parse::<usize>() {
-                                        expected_total = Some((pos + 4).saturating_add(len));
+                        } else {
+                            for line in header.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        if let Ok(len) = v.trim().parse::<usize>() {
+                                            expected_total = Some((pos + 4).saturating_add(len));
+                                        }
                                     }
                                 }
                             }
@@ -1124,12 +1125,13 @@ pub fn quick_chat_messages_test(
                         let header = String::from_utf8_lossy(&buf[..pos]);
                         if crate::router::headers_have_chunked(&header) {
                             is_chunked = true;
-                        }
-                        for line in header.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    if let Ok(len) = v.trim().parse::<usize>() {
-                                        expected_total = Some((pos + 4).saturating_add(len));
+                        } else {
+                            for line in header.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        if let Ok(len) = v.trim().parse::<usize>() {
+                                            expected_total = Some((pos + 4).saturating_add(len));
+                                        }
                                     }
                                 }
                             }
@@ -1162,7 +1164,7 @@ pub fn quick_chat_messages_test(
     } else {
         String::from_utf8_lossy(raw_body).into_owned()
     };
-    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+    if status_line.split_whitespace().nth(1) != Some("200") {
         if let Err(e) = parse_quick_chat_json(&body, elapsed_ms) {
             return Err(format!("{} — {}", status_line.trim(), e));
         }
@@ -1593,7 +1595,7 @@ pub fn log_tail_reason(s: &ModelScript) -> Option<String> {
     let start = len.saturating_sub(8 * 1024);
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes).ok()?;
+    f.take(16 * 1024).read_to_end(&mut bytes).ok()?;
     let raw = String::from_utf8_lossy(&bytes);
     // 去掉 ANSI 颜色码，否则返回的字符串在界面里是一堆 [32m
     let mut clean = String::with_capacity(raw.len());
@@ -2487,6 +2489,24 @@ pub fn extract_speed(log: &str) -> (String, String) {
             || line.contains("已生成")
             || (line.contains("解码") && (line.contains("tok/s") || line.contains("t/s")));
 
+        // 若一行里同时含「预填」与「解码」两个速度字段，分别切片提取，避免漏掉解码速度
+        if is_prompt && is_eval {
+            if let Some(i) = line.find("预填速度").or_else(|| line.find("预填")) {
+                if let Some(sp) = extract_speed_num(&line[i..]) {
+                    prompt = sp;
+                }
+            }
+            if let Some(i) = line
+                .find("解码")
+                .or_else(|| line.find("tg ="))
+                .or_else(|| line.find("tg="))
+            {
+                if let Some(sp) = extract_speed_num(&line[i..]) {
+                    eval = sp;
+                }
+            }
+            continue;
+        }
         // 若一行里同时含前缀数字（如 token 数）和速度，尽量从关键字后切分再提取
         let slice = if let Some(i) = line.find("预填速度") {
             &line[i..]

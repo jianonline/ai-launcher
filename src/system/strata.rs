@@ -160,12 +160,21 @@ pub(super) fn find_strata_bin_uncached(hint: Option<&str>) -> Option<String> {
         None
     }
 
-    // 0. 设置页指定的目录优先
+    // 0. 设置页指定的目录或可执行文件优先
     if let Some(dir) = hint {
         let d = dir.trim();
-        if !d.is_empty() && Path::new(d).is_dir() {
-            if let Some(p) = look_in_dir(Path::new(d), names) {
-                return Some(p);
+        if !d.is_empty() {
+            let hp = Path::new(d);
+            if hp.is_file() {
+                if let Some(fname) = hp.file_name().and_then(|n| n.to_str()) {
+                    if names.iter().any(|n| fname.eq_ignore_ascii_case(n)) {
+                        return Some(hp.display().to_string());
+                    }
+                }
+            } else if hp.is_dir() {
+                if let Some(p) = look_in_dir(hp, names) {
+                    return Some(p);
+                }
             }
         }
     }
@@ -714,9 +723,12 @@ pub(crate) fn strata_components_dir_with_hint(hint: Option<&str>) -> Option<std:
         }
     }
     if let Ok(v) = std::env::var("STRATA_COMPONENTS_DIR") {
-        let p = std::path::PathBuf::from(v);
-        if p.is_dir() {
-            return Some(p);
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.is_dir() {
+                return Some(p);
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -857,7 +869,10 @@ pub fn strata_engine_exe() -> Option<std::path::PathBuf> {
 /// - **不可用**：`strata.exe --help` 只打印 `generate` 子命令的参数，不列模型架构；
 ///   `engine-component.json` 里的 `archs` 是 GPU 的 `sm_XX`，不是模型架构。
 fn collect_families_from_exe(exe: &std::path::Path, set: &mut Vec<String>) {
-    let out = run_strata_cmd(&exe.to_string_lossy(), &["--families"]);
+    let (ok, out) = run_strata_cmd_checked(&exe.to_string_lossy(), &["--families"]);
+    if !ok {
+        return;
+    }
     let line = out
         .lines()
         .map(|l| l.trim())
@@ -867,8 +882,13 @@ fn collect_families_from_exe(exe: &std::path::Path, set: &mut Vec<String>) {
         });
     if let Some(line) = line {
         for tok in line.split_whitespace() {
-            let n = tok.to_lowercase();
-            if !n.is_empty() && !set.iter().any(|s| s == &n) {
+            let n = tok.to_ascii_lowercase();
+            if !n.is_empty()
+                && !n.starts_with('-')
+                && n.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && !set.iter().any(|s| s == &n)
+            {
                 set.push(n);
             }
         }

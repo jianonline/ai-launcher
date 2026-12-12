@@ -54,9 +54,12 @@ impl App {
                 }
             });
             if let Some(i) = remove_dir_idx {
-                self.config.model_dirs.remove(i);
-                invalidate_common_model_dirs_cache();
-                let _ = self.save_config();
+                let removed = self.config.model_dirs.remove(i);
+                if self.save_config() {
+                    invalidate_common_model_dirs_cache();
+                } else {
+                    self.config.model_dirs.insert(i, removed);
+                }
             }
             if let Some(s) = add_suggested {
                 self.register_model_dir(std::path::Path::new(&s));

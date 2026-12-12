@@ -669,8 +669,10 @@ pub fn set_strata_config_port(path: &Path, port: &str) -> std::io::Result<()> {
     }
     let n = port
         .trim()
-        .parse::<u64>()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "端口必须在 1-65535 之间"))?;
     v["port"] = serde_json::Value::from(n);
     // 若 args / user_args 里显式带有旧 `--port <old>`，一并同步改写，避免读取时 CLI 优先返回旧端口
     if let Some(obj) = v.as_object_mut() {
@@ -1509,18 +1511,13 @@ pub fn convert_script_to_strata_config(
     if !v.get("args").is_some_and(|a| a.is_array()) {
         return Err(crate::i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）").to_string());
     }
-    let port = v
-        .get("port")
-        .and_then(|p| p.as_u64())
-        .filter(|&p| p > 0 && p <= 65535)
-        .map(|p| p.to_string())
-        .unwrap_or_else(|| {
-            if sc.port.trim().is_empty() {
-                "8080".to_string()
-            } else {
-                sc.port.trim().to_string()
-            }
-        });
+    let port = load_strata_port_from_config(cfg_json).unwrap_or_else(|| {
+        if sc.port.trim().is_empty() {
+            "8080".to_string()
+        } else {
+            sc.port.trim().to_string()
+        }
+    });
     let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
     let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
     let _ = repair_stale_strata_config_cwd(cfg_json, &work_dir);
@@ -2357,12 +2354,7 @@ pub fn import_strata_json_config(
                 .map(|s| s.to_string())
         })
         .unwrap_or_else(|| "strata-model".to_string());
-    let port = v
-        .get("port")
-        .and_then(|p| p.as_u64())
-        .filter(|&p| p > 0 && p <= 65535)
-        .map(|p| p.to_string())
-        .unwrap_or_else(|| "8080".to_string());
+    let port = load_strata_port_from_config(src).unwrap_or_else(|| "8080".to_string());
     let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
     let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
     let _ = repair_stale_strata_config_cwd(src, &work_dir);
@@ -2448,6 +2440,9 @@ pub fn import_strata_json_config(
                 dst = cand;
                 break;
             }
+        }
+        if dst.exists() {
+            return Err(crate::i18n::t("目标脚本文件名冲突过多，请手动清理后重试").to_string());
         }
     }
 

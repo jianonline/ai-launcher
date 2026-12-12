@@ -171,11 +171,13 @@ pub enum LlamaDownloadBackend {
 /// 自动检测本机 AMD HIP / ROCm 版本（支持 `hipconfig`、`HIP_PATH`、Windows `C:\Program Files\AMD\ROCm`、
 /// 系统目录 `amdhip64*.dll` 以及 Linux `/opt/rocm/.info/version`）。
 pub fn detect_amd_hip_version() -> Option<String> {
-    let hip = run_stdout("hipconfig", &["--version"]);
-    let hip = hip.trim();
-    if !hip.is_empty() {
-        if let Some(line) = hip.lines().next() {
-            return Some(truncate_utf8(line.trim(), 140));
+    let (ok, hip) = run_stdout_checked("hipconfig", &["--version"]);
+    if ok {
+        let hip = hip.trim();
+        if !hip.is_empty() {
+            if let Some(line) = hip.lines().next() {
+                return Some(truncate_utf8(line.trim(), 140));
+            }
         }
     }
 
@@ -186,10 +188,12 @@ pub fn detect_amd_hip_version() -> Option<String> {
             if !hp.is_empty() && std::path::Path::new(hp).is_dir() {
                 let hc = std::path::Path::new(hp).join("bin").join("hipconfig.exe");
                 if hc.is_file() {
-                    let out = run_stdout(&hc.to_string_lossy(), &["--version"]);
-                    if let Some(line) = out.trim().lines().next() {
-                        if !line.is_empty() {
-                            return Some(truncate_utf8(line.trim(), 140));
+                    let (hc_ok, out) = run_stdout_checked(&hc.to_string_lossy(), &["--version"]);
+                    if hc_ok {
+                        if let Some(line) = out.trim().lines().next() {
+                            if !line.is_empty() {
+                                return Some(truncate_utf8(line.trim(), 140));
+                            }
                         }
                     }
                 }
@@ -211,10 +215,13 @@ pub fn detect_amd_hip_version() -> Option<String> {
                 if let Some(best) = vers.into_iter().next() {
                     let hc = rocm_root.join(&best).join("bin").join("hipconfig.exe");
                     if hc.is_file() {
-                        let out = run_stdout(&hc.to_string_lossy(), &["--version"]);
-                        if let Some(line) = out.trim().lines().next() {
-                            if !line.is_empty() {
-                                return Some(truncate_utf8(line.trim(), 140));
+                        let (hc_ok, out) =
+                            run_stdout_checked(&hc.to_string_lossy(), &["--version"]);
+                        if hc_ok {
+                            if let Some(line) = out.trim().lines().next() {
+                                if !line.is_empty() {
+                                    return Some(truncate_utf8(line.trim(), 140));
+                                }
                             }
                         }
                     }

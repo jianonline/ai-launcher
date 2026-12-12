@@ -134,16 +134,19 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
         .file_stem()
         .and_then(|s| s.to_str())
         .map(str::to_string);
-    let killed = kill_launch_pid(&mkey);
+    let mut killed = kill_launch_pid(&mkey);
     clear_launch_mark(&mkey);
     clear_port_override(&mkey);
-    metrics::set_port_api_key(&port, "");
+    let mut foreign_on_port = false;
     if let Some((pid, pname)) = port_proc(&port) {
         if pid != std::process::id() {
             let snap = crate::system::all_processes();
             let cmdline = find_cmdline_for_pid(&snap, pid);
             if is_killable_engine_proc(&pname, &cmdline, model_stem.as_deref()) {
                 kill_pid_tree(pid);
+                killed = true;
+            } else {
+                foreign_on_port = true;
             }
         }
     } else if !killed {
@@ -161,6 +164,9 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
                 let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
             }
         }
+    }
+    if killed || !foreign_on_port {
+        metrics::set_port_api_key(&port, "");
     }
     invalidate_port_cache();
     crate::tf!("已停止 {}", model.name)

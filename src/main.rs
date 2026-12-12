@@ -1377,16 +1377,25 @@ impl App {
         } else if let Some(m) = self.selected_model() {
             (script::model_log_path_display(&m), Some(false))
         } else {
-            self.log_cache.clear();
-            self.log_actual_path_cache.clear();
-            self.log_file_sig = None;
-            self.log_gen = self.log_gen.wrapping_add(1);
+            if !self.log_cache.is_empty()
+                || !self.log_actual_path_cache.is_empty()
+                || self.log_file_sig.is_some()
+            {
+                self.log_cache.clear();
+                self.log_actual_path_cache.clear();
+                self.log_file_sig = None;
+                self.log_gen = self.log_gen.wrapping_add(1);
+            }
             return;
         };
         let new_sig = std::fs::metadata(&actual_path)
             .ok()
             .and_then(|meta| meta.modified().ok().map(|mt| (actual_path.clone(), meta.len(), mt)));
-        if !force && new_sig.is_some() && self.log_file_sig == new_sig {
+        if !force
+            && self.log_file_sig == new_sig
+            && (new_sig.is_some()
+                || (self.log_actual_path_cache == actual_path && self.log_cache.is_empty()))
+        {
             return;
         }
         if is_script == Some(true) {
@@ -1569,7 +1578,7 @@ impl App {
         // 模型库直启的模型不在 self.scripts 里：单独统计运行/加载中的数量，供 update()
         // 的空闲降频判定。否则「只跑直启模型」会被误判为空闲而降到 10 秒轮询，
         // 显存/温度卡片与崩溃检测都会慢一个数量级（runbar 却仍显示运行中）。
-        self.model_states.clear();
+        let prev_model_states = std::mem::take(&mut self.model_states);
         let mut active_models = 0usize;
         for m in &self.model_store.models {
             let mkey = format!("m:{}", m.name);
@@ -1639,6 +1648,20 @@ impl App {
                     if !p.is_empty() {
                         active_ports.insert(p.to_string());
                     }
+                }
+            }
+            // 直启模型从运行/加载态退出且该端口已无其他活跃实例时，清理端口级 API Key 缓存（覆盖默认端口无 port_override 的情况）
+            for (name, (prev_r, prev_l, prev_port)) in prev_model_states {
+                if !(prev_r || prev_l) {
+                    continue;
+                }
+                let still_active = self
+                    .model_states
+                    .get(&name)
+                    .is_some_and(|(r, l, _)| *r || *l);
+                let p = prev_port.trim();
+                if !still_active && !p.is_empty() && !active_ports.contains(p) {
+                    script::clear_port_api_key(p);
                 }
             }
         }
@@ -1848,6 +1871,14 @@ impl App {
 
         let skey = script::script_key(&s);
         let all = self.scripts.clone();
+        // 先把将被基准测试主动停掉的脚本移出运行态跟踪，避免后台停机后误报「意外退出」
+        for other in &all {
+            if other.running || other.loading {
+                let k = script::script_key(other);
+                self.was_running.remove(&k);
+                self.launching.remove(&k);
+            }
+        }
         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
         let handle = Arc::new(Mutex::new(None));
         let h2 = handle.clone();

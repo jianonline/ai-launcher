@@ -424,7 +424,7 @@ impl App {
                         .weak()
                         .size(12.0),
                 );
-            } else if port.is_empty() || !script::port_listening(port) {
+            } else if !listening {
                 ui.label(
                     egui::RichText::new(i18n::t("模型未运行，暂无实时用量"))
                         .weak()

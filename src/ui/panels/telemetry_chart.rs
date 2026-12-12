@@ -195,15 +195,19 @@ pub(crate) fn parse_vram_pair(s: &str) -> (f32, f32) {
 pub(crate) fn parse_first_f32(s: &str) -> Option<f32> {
     let mut buf = String::new();
     let mut started = false;
+    let mut seen_dot = false;
     for ch in s.chars() {
-        if ch.is_ascii_digit() || (ch == '.' && started) {
+        if ch.is_ascii_digit() {
             buf.push(ch);
             started = true;
+        } else if ch == '.' && started && !seen_dot {
+            buf.push(ch);
+            seen_dot = true;
         } else if started {
             break;
         }
     }
-    buf.parse::<f32>().ok()
+    buf.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 #[cfg(test)]

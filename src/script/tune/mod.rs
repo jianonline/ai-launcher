@@ -139,7 +139,7 @@ impl TuneParams {
         };
 
         let ctx = get_num(&["--ctx-size", "-c"]);
-        let kv = get_flag(&["-ctk", "-ctv", "--cache-type-k"]);
+        let kv = get_flag(&["-ctk", "-ctv", "--cache-type-k", "--cache-type-v"]);
         let fa = get_flag(&["-fa", "--flash-attn"]);
         let ngl = get_num(&["-ngl", "--gpu-layers"]);
         let threads = get_num(&["-t", "--threads"]);

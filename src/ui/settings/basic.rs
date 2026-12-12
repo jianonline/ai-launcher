@@ -28,6 +28,7 @@ impl App {
                 i18n::reload_packs();
                 if !i18n::set_by_code(&self.config.lang) {
                     self.config.lang = "zh".to_string();
+                    let _ = self.save_config();
                 }
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
                     i18n::t("模型启动器").to_string(),
@@ -305,14 +306,21 @@ impl App {
                     Err(e) => bad.push(format!("{}: {}", sc.name, e)),
                 }
             }
-            self.path_issues.clear();
             self.refresh();
             if bad.is_empty() {
+                self.path_issues.clear();
                 self.set_msg(
                     crate::tf!("已修正 {} 处引用（原文件已备份为 .bak）", ok),
                     false,
                 );
             } else {
+                let (lp, sp, cp, tp) = (
+                    script::llama_dir_resolved(&self.config.llama_path),
+                    self.config.sd_path.clone(),
+                    self.config.comfy_path.clone(),
+                    self.config.strata_path.clone(),
+                );
+                self.path_issues = script::check_script_paths(&self.scripts, &lp, &sp, &cp, &tp);
                 self.set_msg(
                     crate::tf!("修正 {} 处，失败：{}", ok, bad.join("; ")),
                     true,

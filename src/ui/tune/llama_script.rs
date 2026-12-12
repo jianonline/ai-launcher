@@ -700,9 +700,22 @@ impl App {
                 .position(|x| x.name == mname)
             {
                 let prev_models = self.model_store.models.clone();
+                let old_mmproj = self.model_store.models[idx].mmproj.clone();
+                let old_shard = self.model_store.models[idx].params.shard.clone();
                 script::sync_tune_params_to_model(&mut self.model_store.models[idx], &tp);
+                let new_mmproj = self.model_store.models[idx].mmproj.clone();
+                let new_shard = self.model_store.models[idx].params.shard.clone();
                 if self.save_models() {
+                    if old_mmproj != new_mmproj {
+                        invalidate_file_exists_cache(&old_mmproj);
+                        invalidate_file_exists_cache(&new_mmproj);
+                    }
+                    if old_shard != new_shard {
+                        invalidate_file_exists_cache(&old_shard);
+                        invalidate_file_exists_cache(&new_shard);
+                    }
                     self.edit_key = None;
+                    self.sync_router();
                     tune_pending_msg = Some((crate::tf!("已将参数同步到模型库：{}", mname), false));
                 } else {
                     self.model_store.models = prev_models;

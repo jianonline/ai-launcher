@@ -371,6 +371,7 @@ impl App {
                             if cfg_dirty {
                                 let _ = self.save_config();
                             }
+                            self.sync_router();
                             if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == old) {
                                 self.selected = Some(SelectedItem::Model(new.clone()));
                             }

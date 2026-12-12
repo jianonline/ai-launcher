@@ -854,6 +854,7 @@ impl App {
                     ui.horizontal(|ui| {
                         let r = ui.add(
                             egui::TextEdit::singleline(&mut self.strata_api_key_buf)
+                                .password(true)
                                 .desired_width((ui.available_width() - 180.0).clamp(150.0, 280.0))
                                 .hint_text(i18n::t("留空 = strata 自动生成")),
                         );
@@ -952,7 +953,7 @@ impl App {
                     || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                 {
                     self.set_msg(i18n::t("正在启动、切换或执行其他调优任务，请稍候再开始调参"), true);
-                } else if script::port_listening(&eff_port) {
+                } else if script::port_listening_fresh(&eff_port) {
                     self.set_msg(
                         crate::tf!("端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉", eff_port),
                         true,
