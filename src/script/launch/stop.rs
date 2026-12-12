@@ -289,6 +289,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
         // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
         // 所以先按「实际监听的端口」把进程收掉。
         let port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
+        let mut foreign_on_port = false;
         if let Some((p, pname)) = port_proc(&port) {
             if p != std::process::id() {
                 let snap = crate::system::all_processes();
@@ -296,6 +297,8 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                 if is_killable_engine_proc(&pname, &cmdline, None) {
                     kill_pid_tree(p);
                     killed = true;
+                } else {
+                    foreign_on_port = true;
                 }
             }
         }
@@ -316,7 +319,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
             );
         }
         let port_ok = port.trim().parse::<u16>().is_ok_and(|n| n > 0);
-        if !killed && port_ok {
+        if !killed && !foreign_on_port && port_ok {
             let p_str = port.trim();
             if s.kind == ScriptKind::Llama {
                 let mut pk = crate::proc::hidden("pkill");
@@ -356,7 +359,9 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
         }
         clear_port_override(&skey);
         clear_launch_pid(&skey);
-        metrics::set_port_api_key(&port, "");
+        if killed || !foreign_on_port {
+            metrics::set_port_api_key(&port, "");
+        }
         invalidate_port_cache();
         crate::tf!("已停止 {} 号", script_display_no(s))
     }

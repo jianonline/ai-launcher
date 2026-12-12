@@ -767,6 +767,19 @@ pub fn find_installed_strata_config_for_model(
     find_installed_strata_config_in_dirs(model_path, &strata_install_config_dirs(strata_bin))
 }
 
+pub(crate) type ResolvedInstalledStrataConfig =
+    (PathBuf, (String, String, String, Option<String>));
+
+/// 仅返回真正可启动的已安装 Strata 配置；模型预检与实际启动共用该判定。
+pub(crate) fn resolve_installed_strata_config_for_model(
+    model_path: &str,
+    strata_bin: &str,
+) -> Option<ResolvedInstalledStrataConfig> {
+    find_installed_strata_config_for_model(model_path, strata_bin).and_then(|cfg_path| {
+        resolve_installed_strata_entry(&cfg_path).map(|entry| (cfg_path, entry))
+    })
+}
+
 /// 解析已匹配 `strata-*.json` 的 `(work_dir, python, server_py, json_api_key)`，确认 `server.py` 存在。
 pub(in crate::script) fn resolve_installed_strata_entry(
     cfg_path: &Path,
@@ -1183,8 +1196,7 @@ fn start_strata_direct_inner(
 ) -> Result<String, String> {
     let _launch_guard = launch_serial_lock().lock().unwrap_or_else(|e| e.into_inner());
     let strata_bin = strata_bin.trim();
-    let matched_cfg = find_installed_strata_config_for_model(&m.path, strata_bin)
-        .and_then(|cfg_path| resolve_installed_strata_entry(&cfg_path).map(|entry| (cfg_path, entry)));
+    let matched_cfg = resolve_installed_strata_config_for_model(&m.path, strata_bin);
     if matched_cfg.is_none() {
         if strata_bin.is_empty() {
             return Err(crate::i18n::t("Strata 引擎路径未知，请到设置页点「检测最新版」").to_string());

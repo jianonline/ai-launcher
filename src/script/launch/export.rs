@@ -200,19 +200,21 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
+            let clean_work_dir = work_dir.trim().replace(['\r', '\n'], "");
+            let clean_python = python.trim().replace(['\r', '\n'], "");
             if is_win {
-                if !work_dir.trim().is_empty() {
+                if !clean_work_dir.is_empty() {
                     lines.push(format!(
                         "cd /d \"{}\"",
-                        work_dir.trim().replace('%', "%%").replace('"', "")
+                        clean_work_dir.replace('%', "%%").replace('"', "")
                     ));
                 }
-                lines.push(format!("{} {}", bat_quote_arg(&python.replace('%', "%%")), joined_args));
+                lines.push(format!("{} {}", bat_quote_arg(&clean_python.replace('%', "%%")), joined_args));
             } else {
-                if !work_dir.trim().is_empty() {
-                    lines.push(format!("cd {}", sh_quote_arg(work_dir.trim())));
+                if !clean_work_dir.is_empty() {
+                    lines.push(format!("cd {}", sh_quote_arg(&clean_work_dir)));
                 }
-                lines.push(format!("exec {} {}", sh_quote_arg(python), joined_args));
+                lines.push(format!("exec {} {}", sh_quote_arg(&clean_python), joined_args));
             }
         } else {
             let mut args = build_strata_direct_args(model, "__AI_PORT__", false);
@@ -320,10 +322,11 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             .join(" ");
         if is_win {
             lines.push("if \"%LLAMA_DIR%\"==\"\" if exist \"%~dp0..\\llama-path.bat\" call \"%~dp0..\\llama-path.bat\"".to_string());
-            if !llama_bin_dir.trim().is_empty() {
+            let clean_llama_dir = llama_bin_dir.trim().trim_end_matches(['\\', '/']);
+            if !clean_llama_dir.is_empty() {
                 lines.push(format!(
                     "if \"%LLAMA_DIR%\"==\"\" set \"LLAMA_DIR={}\"",
-                    bat_set_esc(llama_bin_dir.trim())
+                    bat_set_esc(clean_llama_dir)
                 ));
             }
             // LLAMA_DIR 为空时回退 PATH 中的 llama-server.exe，避免拼出 "\llama-server.exe" 必败；
@@ -332,7 +335,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             lines.push("if not \"%LLAMA_DIR%\"==\"\" set \"LLAMA_EXE=%LLAMA_DIR%\\llama-server.exe\"".to_string());
             lines.push(format!("\"%LLAMA_EXE%\" {}", joined_args));
         } else {
-            let fallback_dir = llama_bin_dir.trim();
+            let fallback_dir = llama_bin_dir.trim().trim_end_matches('/');
             if fallback_dir.is_empty() {
                 lines.push("LLAMA_BIN=\"${LLAMA:+${LLAMA}/}llama-server\"".to_string());
             } else {

@@ -845,6 +845,41 @@ function Test-FileSha256([string]$path, [string]$digest, [string]$phase, [string
   return $true
 }}
 try {{
+  $dst = Join-Path $root 'latest'
+  $prev1 = Join-Path $root 'prev-1'
+  $prev2 = Join-Path $root 'prev-2'
+  $verFile = Join-Path $dst 'version.txt'
+  $bak = Join-Path $root 'latest.old'
+  $rotTmp = Join-Path $root '_rot_latest'
+  function Test-LlamaInstall([string]$path) {{
+    $exePath = Join-Path $path 'llama-server.exe'
+    $versionPath = Join-Path $path 'version.txt'
+    if (-not (Test-Path -LiteralPath $exePath -PathType Leaf) -or -not (Test-Path -LiteralPath $versionPath -PathType Leaf)) {{ return $false }}
+    try {{ return ((Get-Item -LiteralPath $exePath).Length -gt 0 -and -not [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($versionPath).Trim())) }} catch {{ return $false }}
+  }}
+  function Test-LlamaBackup([string]$path) {{
+    $exePath = Join-Path $path 'llama-server.exe'
+    try {{ return ((Test-Path -LiteralPath $exePath -PathType Leaf) -and (Get-Item -LiteralPath $exePath).Length -gt 0) }} catch {{ return $false }}
+  }}
+  # 上次更新若在 latest 移走后中断，先恢复最近一份完整目录；有效 latest + _rot_latest 表示提交已完成但版本轮转中断。
+  if (-not (Test-LlamaInstall $dst)) {{
+    $restore = $null
+    if (Test-LlamaBackup $bak) {{ $restore = $bak }} elseif (Test-LlamaBackup $rotTmp) {{ $restore = $rotTmp }}
+    if ($restore) {{
+      if (Test-Path -LiteralPath $dst) {{ Remove-Item -LiteralPath $dst -Recurse -Force }}
+      Move-Item -LiteralPath $restore -Destination $dst -Force
+    }}
+  }}
+  if (Test-LlamaInstall $dst) {{
+    if (Test-LlamaBackup $rotTmp) {{
+      if (Test-Path -LiteralPath $prev1) {{
+        if (Test-Path -LiteralPath $prev2) {{ Remove-Item -LiteralPath $prev2 -Recurse -Force -ErrorAction SilentlyContinue }}
+        Move-Item -LiteralPath $prev1 -Destination $prev2 -Force
+      }}
+      Move-Item -LiteralPath $rotTmp -Destination $prev1 -Force
+    }}
+    if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }}
+  }}
   [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
   if ($env:AI_LAUNCHER_PROXY -and ($env:AI_LAUNCHER_PROXY -match '^socks5h?://')) {{
     throw 'Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://'
@@ -954,19 +989,11 @@ try {{
     Get-ChildItem -LiteralPath $rtTmp -Recurse -File -Filter '*.dll' | Move-Item -Destination $srcDir -Force
     Remove-Item -LiteralPath $rtTmp -Recurse -Force -ErrorAction SilentlyContinue
   }}
-  $dst = Join-Path $root 'latest'
-  $prev1 = Join-Path $root 'prev-1'
-  $prev2 = Join-Path $root 'prev-2'
-  $verFile = Join-Path $dst 'version.txt'
   $oldTag = ''
   if (Test-Path -LiteralPath $verFile) {{
     $oldTag = ([IO.File]::ReadAllText($verFile).Trim())
   }}
   $sameTag = (-not [string]::IsNullOrEmpty($oldTag)) -and ($oldTag -eq $pick.tag)
-  $bak = Join-Path $root 'latest.old'
-  $rotTmp = Join-Path $root '_rot_latest'
-  if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }}
-  if (Test-Path -LiteralPath $rotTmp) {{ Remove-Item -LiteralPath $rotTmp -Recurse -Force -ErrorAction SilentlyContinue }}
   if ($sameTag -and (Test-Path -LiteralPath $dst)) {{
     Move-Item -LiteralPath $dst -Destination $bak -Force
     try {{
@@ -1909,6 +1936,12 @@ mod tests {
         assert!(ps.contains("Expand-Archive -LiteralPath $cudartZip -DestinationPath $rtTmp -Force"));
         assert!(ps.contains("$_.Name -like 'llama-*'"));
         assert!(ps.contains("$_.Name -like 'cudart-*'"));
+        assert!(ps.contains("function Test-LlamaInstall"));
+        assert!(ps.contains("function Test-LlamaBackup"));
+        assert!(ps.contains("if (-not (Test-LlamaInstall $dst))"));
+        assert!(ps.contains("Move-Item -LiteralPath $restore -Destination $dst -Force"));
+        assert!(ps.contains("if (Test-LlamaBackup $rotTmp)"));
+        assert!(!ps.contains("if (Test-Path -LiteralPath $rotTmp) { Remove-Item -LiteralPath $rotTmp -Recurse -Force -ErrorAction SilentlyContinue }"));
     }
 
     #[test]

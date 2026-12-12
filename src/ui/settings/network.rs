@@ -27,14 +27,18 @@ impl App {
             let prev = self.config.router_enabled;
             self.config.router_enabled = r_en;
             if self.save_config() {
-                self.set_msg(
-                    if r_en {
-                        crate::tf!("统一路由已开启：http://127.0.0.1:{}/v1", eff_router_port)
+                if r_en {
+                    if let Some(err) = self.router.status().last_error {
+                        self.set_msg(err, true);
                     } else {
-                        i18n::t("统一路由已关闭").to_string()
-                    },
-                    false,
-                );
+                        self.set_msg(
+                            crate::tf!("统一路由已开启：http://127.0.0.1:{}/v1", eff_router_port),
+                            false,
+                        );
+                    }
+                } else {
+                    self.set_msg(i18n::t("统一路由已关闭").to_string(), false);
+                }
             } else {
                 self.config.router_enabled = prev;
             }

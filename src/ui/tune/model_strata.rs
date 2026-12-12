@@ -81,6 +81,7 @@ impl App {
                         match script::save_strata_params_to_config(cfg_path, &sp) {
                             Ok(ignored) => {
                                 invalidate_strata_cfg_companions_cache(cfg_path);
+                                invalidate_matched_strata_cfg_cache();
                                 let note = if ignored.is_empty() {
                                     String::new()
                                 } else {
@@ -894,14 +895,23 @@ impl App {
                                 if self.strata_auto_sync_json {
                                     if let Some(ref cfg_path) = matched_cfg {
                                         let sp = script::model_params_to_strata_params(&synced_params);
-                                        if script::save_strata_params_to_config(cfg_path, &sp).is_ok() {
-                                            invalidate_strata_cfg_companions_cache(cfg_path);
-                                            invalidate_matched_strata_cfg_cache();
+                                        match script::save_strata_params_to_config(cfg_path, &sp) {
+                                            Ok(_) => {
+                                                invalidate_strata_cfg_companions_cache(cfg_path);
+                                                invalidate_matched_strata_cfg_cache();
+                                            }
+                                            Err(e) => {
+                                                self.set_msg(
+                                                    crate::tf!("同步写入关联 Strata JSON 失败：{}", e),
+                                                    true,
+                                                );
+                                            }
                                         }
                                     }
                                 }
                                 self.sync_router();
                             } else {
+                                self.m_edit = prev.params.clone();
                                 self.model_store.models[idx] = prev;
                             }
                         }

@@ -132,6 +132,7 @@ impl App {
                 if fixed > 0 {
                     if self.save_models() {
                         self.edit_key = None;
+                        self.sync_router();
                         do_re_audit = true;
                         self.set_msg(crate::tf!("已自动修复 {} 项体检问题", fixed), false);
                     } else {
@@ -419,6 +420,7 @@ impl App {
                         if (updated_models > 0 || updated_cfgs > 0) && models_saved {
                             if updated_models > 0 {
                                 self.edit_key = None;
+                                self.sync_router();
                             }
                             let cname = std::path::Path::new(canonical)
                                 .file_name()
@@ -714,6 +716,7 @@ impl App {
                 if updated > 0 {
                     if self.save_models() {
                         self.edit_key = None;
+                        self.sync_router();
                         let msg = if skipped_strata > 0 {
                             crate::tf!(
                                 "已批量更新 {} 个模型的引擎设置（跳过 {} 个仅支持 Strata 的 .strata 模型）",
@@ -788,6 +791,7 @@ impl App {
                 if updated > 0 {
                     if self.save_models() {
                         self.edit_key = None;
+                        self.sync_router();
                         self.set_msg(crate::tf!("已为 {} 个模型重排端口", updated), false);
                     } else {
                         self.model_store.models = prev_models;
@@ -832,6 +836,7 @@ impl App {
                 if applied > 0 {
                     if self.save_models() {
                         self.edit_key = None;
+                        self.sync_router();
                         let msg = if skipped > 0 {
                             crate::tf!(
                                 "已为 {} 个模型套用预设「{}」（跳过 {} 个不同引擎模型）",
@@ -866,6 +871,7 @@ impl App {
                 if linked > 0 || cleared > 0 || comp_linked > 0 {
                     if self.save_models() {
                         self.edit_key = None;
+                        self.sync_router();
                         self.set_msg(
                             crate::tf!(
                                 "已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用",
@@ -903,31 +909,24 @@ impl App {
                         targets.push(m.name.clone());
                     }
                 }
-                let prev_models = self.model_store.models.clone();
-                let mut removed = 0usize;
-                for name in &targets {
-                    if self.purge_model_ui_state(name).is_some() {
-                        self.library_selected.remove(name);
-                        removed += 1;
-                    }
-                }
-                if removed > 0 {
-                    if self.save_models() {
+                match self.purge_models_ui_state(&targets) {
+                    Ok(removed) if !removed.is_empty() => {
                         let msg = if skipped > 0 {
                             crate::tf!(
                                 "已批量移除 {} 个模型，跳过 {} 个运行中模型（不删除磁盘文件）",
-                                removed,
+                                removed.len(),
                                 skipped
                             )
                         } else {
-                            crate::tf!("已批量移除 {} 个模型（不删除磁盘文件）", removed)
+                            crate::tf!("已批量移除 {} 个模型（不删除磁盘文件）", removed.len())
                         };
                         self.set_msg(msg, false);
-                    } else {
-                        self.model_store.models = prev_models;
                     }
-                } else if skipped > 0 {
-                    self.set_msg(i18n::t("所选模型均在运行或加载中，请先停止后再移除"), true);
+                    Ok(_) if skipped > 0 => {
+                        self.set_msg(i18n::t("所选模型均在运行或加载中，请先停止后再移除"), true);
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.set_msg(e, true),
                 }
                 return true;
             }

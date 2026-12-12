@@ -2079,6 +2079,24 @@ impl App {
                 );
                 return;
             }
+        } else {
+            let ple = m.params.ple_gguf.trim();
+            let has_installed_cfg = !ple.is_empty()
+                && script::resolve_installed_strata_config_for_model(
+                    &m.path,
+                    &self.strata_bin_cached(),
+                )
+                .is_some();
+            if should_preflight_strata_ple(has_installed_cfg, ple)
+                && !std::path::Path::new(ple).is_file()
+            {
+                invalidate_file_exists_cache(ple);
+                self.set_msg(
+                    crate::tf!("启动失败：共享 PLE 文件不存在（{}），请在详情页更新或清除", ple),
+                    true,
+                );
+                return;
+            }
         }
         if self.ab_bench_busy.load(Ordering::SeqCst)
             || self.switch_busy.swap(true, Ordering::SeqCst)
@@ -2278,9 +2296,20 @@ impl Drop for App {
     }
 }
 
+fn should_preflight_strata_ple(has_installed_cfg: bool, ple_path: &str) -> bool {
+    !has_installed_cfg && !ple_path.trim().is_empty()
+}
+
 #[cfg(test)]
 mod main_tests {
-    use super::App;
+    use super::{should_preflight_strata_ple, App};
+
+    #[test]
+    fn test_strata_ple_preflight_only_applies_to_cli_launch() {
+        assert!(should_preflight_strata_ple(false, "/missing/ple.gguf"));
+        assert!(!should_preflight_strata_ple(true, "/missing/ple.gguf"));
+        assert!(!should_preflight_strata_ple(false, "  "));
+    }
 
     #[test]
     fn test_commit_line_utf8_truncation_no_panic() {

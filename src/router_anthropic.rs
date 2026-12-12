@@ -678,6 +678,7 @@ pub(crate) fn proxy_anthropic_stream(
                 if let Some(fr) = chunk
                     .pointer("/choices/0/finish_reason")
                     .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
                 {
                     stop_reason = map_finish_reason(Some(fr));
                 }
@@ -853,11 +854,14 @@ pub(crate) fn proxy_anthropic_stream(
                                     }
                                 }
                             }
-                            if let Some(args) = tc
-                                .pointer("/function/arguments")
-                                .and_then(|x| x.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
+                            let args_owned: Option<String> = match tc.pointer("/function/arguments") {
+                                Some(serde_json::Value::String(s)) if !s.is_empty() => {
+                                    Some(s.clone())
+                                }
+                                Some(v @ serde_json::Value::Object(_)) => Some(v.to_string()),
+                                _ => None,
+                            };
+                            if let Some(args) = args_owned {
                                 if let Some(&idx) = tool_blocks.get(&oa_idx) {
                                     if !write_sse_event(
                                         client,
@@ -1081,5 +1085,44 @@ mod tests {
         let out = openai_to_anthropic_response(&serde_json::to_vec(&oa).unwrap(), "M1").unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["id"], "msg_abc");
+    }
+
+    #[test]
+    fn test_proxy_anthropic_stream_object_args_and_empty_finish_reason() {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bp = backend.local_addr().unwrap().port().to_string();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = backend.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let sse = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_obj\",\"function\":{\"name\":\"search\",\"arguments\":{\"q\":\"rust\"}}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = s.write_all(sse.as_bytes());
+            let _ = s.flush();
+        });
+
+        let front = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front_addr = front.local_addr().unwrap();
+        let bp2 = bp.clone();
+        let proxy_t = std::thread::spawn(move || {
+            let (mut c, _) = front.accept().unwrap();
+            let code = proxy_anthropic_stream(&mut c, br#"{"model":"M1","stream":true}"#, &bp2, None, "M1").unwrap();
+            assert_eq!(code, 200);
+        });
+
+        let mut client = TcpStream::connect(front_addr).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("input_json_delta"));
+        assert!(resp.contains("\\\"q\\\":\\\"rust\\\""));
+        assert!(resp.contains("\"stop_reason\":\"max_tokens\""));
+
+        proxy_t.join().unwrap();
+        srv.join().unwrap();
     }
 }

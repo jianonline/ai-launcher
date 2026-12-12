@@ -620,7 +620,8 @@ impl App {
                                 );
                             }
                             Err(e) => {
-                                self.set_msg(crate::tf!("自动补全已填入，但保存失败：{}", e), true);
+                                self.strata_extra_cfg = self.strata_extra_saved.clone();
+                                self.set_msg(crate::tf!("自动补全保存失败：{}", e), true);
                             }
                         }
                     } else {
@@ -643,6 +644,7 @@ impl App {
                         self.set_msg(i18n::t("已还原高级参数"), false);
                     }
                     Err(e) => {
+                        self.strata_extra_cfg = self.strata_extra_saved.clone();
                         self.set_msg(crate::tf!("还原失败：{}", e), true);
                     }
                 }
@@ -657,7 +659,7 @@ impl App {
                         }
                     }
                     Err(e) => {
-                        self.strata_extra_saved = self.strata_extra_cfg.clone();
+                        self.strata_extra_cfg = self.strata_extra_saved.clone();
                         self.set_msg(crate::tf!("保存失败：{}", e), true);
                     }
                 }
@@ -791,7 +793,7 @@ impl App {
                                 invalidate_script_health_cache(&s.path);
                             }
                             Err(e) => {
-                                self.strata_vision_saved = self.strata_vision_cfg.clone();
+                                self.strata_vision_cfg = self.strata_vision_saved.clone();
                                 self.set_msg(crate::tf!("保存失败：{}", e), true);
                             }
                         }

@@ -187,7 +187,7 @@ impl App {
             for (pname, pparams) in &custom_strata_presets {
                 if ui
                     .small_button(pname)
-                    .on_hover_text(i18n::t("点击一键套用该自定义预设（需点「保存启动参数」生效）"))
+                    .on_hover_text(i18n::t("点击一键套用该自定义预设（修改即时自动保存）"))
                     .clicked()
                 {
                     script::apply_model_preset_to_strata(p, pparams);

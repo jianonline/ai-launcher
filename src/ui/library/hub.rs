@@ -308,8 +308,11 @@ impl App {
                     self.set_msg(i18n::t("请先指定模型保存目录"), true);
                 } else if !self.hub_dl_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     if self.config.hub_download_dir != eff_dir {
+                        let prev = self.config.hub_download_dir.clone();
                         self.config.hub_download_dir = eff_dir.clone();
-                        let _ = self.save_config();
+                        if !self.save_config() {
+                            self.config.hub_download_dir = prev;
+                        }
                     }
                     self.hub_dl_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
                     let base_root = std::path::PathBuf::from(&eff_dir);

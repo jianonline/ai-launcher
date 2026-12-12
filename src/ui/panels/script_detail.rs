@@ -116,7 +116,11 @@ impl App {
                 .context
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| dash.clone());
-            let occ = match (snap.max_slot_held_tokens.or(snap.held_tokens), snap.context) {
+            let max_held = snap
+                .max_slot_held_tokens
+                .or(snap.held_tokens)
+                .or_else(|| snap.slot_rows.iter().filter_map(|r| r.held_tokens).max());
+            let occ = match (max_held, snap.context) {
                 (Some(h), Some(c)) if c > 0 => {
                     format!("{:.0}%", (h as f64 / c as f64) * 100.0)
                 }
@@ -240,6 +244,9 @@ impl App {
                     let s2 = s.clone();
                     let tkey = script::script_key(&s);
                     let group = script::kind_group(s.kind);
+                    if group == 0 {
+                        self.router.clear_active();
+                    }
                     let stopped_keys: Vec<String> = self
                         .scripts
                         .iter()
@@ -700,7 +707,10 @@ impl App {
                                 };
                                 self.set_msg(msg, false);
                             }
-                            Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                            Err(e) => {
+                                self.comfy_num = None;
+                                self.set_msg(crate::tf!("保存失败：{}", e), true);
+                            }
                         }
                     }
                 }

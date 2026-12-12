@@ -184,11 +184,45 @@ impl TelemetryHistory {
     }
 }
 
-/// 从 `"2.4 / 20.0 GB"` 解析 `(2.4, 20.0)`。
+fn parse_vram_val_and_scale(part: &str) -> (Option<f32>, Option<f32>) {
+    let mut buf = String::new();
+    let mut started = false;
+    let mut seen_dot = false;
+    let mut end_idx = part.len();
+    for (idx, ch) in part.char_indices() {
+        if ch.is_ascii_digit() {
+            buf.push(ch);
+            started = true;
+        } else if ch == '.' && started && !seen_dot {
+            buf.push(ch);
+            seen_dot = true;
+        } else if started {
+            end_idx = idx;
+            break;
+        }
+    }
+    let val = buf.parse::<f32>().ok().filter(|v| v.is_finite());
+    let rest = part[end_idx..].trim_start();
+    let scale = match rest.chars().next().map(|c| c.to_ascii_lowercase()) {
+        Some('t') => Some(1024.0),
+        Some('g') => Some(1.0),
+        Some('m') => Some(1.0 / 1024.0),
+        _ => None,
+    };
+    (val, scale)
+}
+
+/// 从 `"2.4 / 20.0 GB"`、`"512M / 24.0G"`、`"8192 / 24576 MB"` 等格式解析以 GB 为单位的 `(used, total)`。
 pub(crate) fn parse_vram_pair(s: &str) -> (f32, f32) {
-    let mut parts = s.split('/');
-    let used = parts.next().and_then(parse_first_f32).unwrap_or(0.0);
-    let total = parts.next().and_then(parse_first_f32).unwrap_or(0.0);
+    let Some((lhs, rhs)) = s.split_once('/') else {
+        return (0.0, 0.0);
+    };
+    let (used_raw, used_scale) = parse_vram_val_and_scale(lhs);
+    let (total_raw, total_scale) = parse_vram_val_and_scale(rhs);
+    let rhs_scale = total_scale.unwrap_or(1.0);
+    let lhs_scale = used_scale.unwrap_or(rhs_scale);
+    let used = used_raw.map(|v| v * lhs_scale).unwrap_or(0.0);
+    let total = total_raw.map(|v| v * rhs_scale).unwrap_or(0.0);
     (used, total)
 }
 
@@ -217,6 +251,11 @@ mod tests {
     #[test]
     fn test_parse_vram_pair_and_ring_buffer() {
         assert_eq!(parse_vram_pair("12.4 / 24.0 GB"), (12.4, 24.0));
+        assert_eq!(parse_vram_pair("512M / 24.0G"), (0.5, 24.0));
+        assert_eq!(parse_vram_pair("8192 / 24576 MB"), (8.0, 24.0));
+        assert_eq!(parse_vram_pair("0.5 / 1.0 TB"), (512.0, 1024.0));
+        assert_eq!(parse_vram_pair("24.0 GB"), (0.0, 0.0));
+        assert_eq!(parse_vram_pair("-/-"), (0.0, 0.0));
         assert_eq!(parse_first_f32("63°C"), Some(63.0));
         assert_eq!(parse_first_f32("87%"), Some(87.0));
         assert_eq!(parse_first_f32("-/-"), None);

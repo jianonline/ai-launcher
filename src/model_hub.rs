@@ -814,6 +814,8 @@ pub(crate) fn download_file_resumable(
             if !reuse_ok {
                 let _ = std::fs::remove_file(dest);
             } else {
+                let stale_part = PathBuf::from(format!("{}.part", dest.display()));
+                let _ = std::fs::remove_file(&stale_part);
                 if let Ok(mut g) = progress.lock() {
                     g.current_done = cur_sz;
                     g.total_done = completed_before.saturating_add(cur_sz);
@@ -1282,5 +1284,42 @@ mod hub_tests {
         )
         .unwrap_err();
         assert!(err.contains("取消"));
+    }
+
+    #[test]
+    fn test_download_file_resumable_reuse_cleans_stale_part() {
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dest = std::env::temp_dir().join(format!(
+            "ai-launcher-reuse-clean-{}-{}.gguf",
+            std::process::id(),
+            tag
+        ));
+        let part = PathBuf::from(format!("{}.part", dest.display()));
+        let bytes = b"GGUF\x03\x00\x00\x00payload";
+        std::fs::write(&dest, bytes).unwrap();
+        std::fs::write(&part, b"stale-part").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let prog = Arc::new(Mutex::new(HubDownloadProgress::default()));
+        let out = download_file_resumable(
+            "https://example.invalid/m.gguf",
+            &dest,
+            bytes.len() as u64,
+            None,
+            0,
+            "",
+            "",
+            &cancel,
+            &prog,
+            None,
+        )
+        .expect("valid cached gguf should be reused");
+        assert_eq!(out, dest);
+        assert!(!part.exists(), "stale .part should be removed when reusing dest");
+
+        let _ = std::fs::remove_file(&dest);
     }
 }

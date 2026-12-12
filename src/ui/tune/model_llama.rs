@@ -883,6 +883,8 @@ impl App {
                                 }
                                 self.sync_router();
                             } else {
+                                self.m_edit = prev.params.clone();
+                                self.edit_mmproj = prev.mmproj.clone();
                                 self.model_store.models[idx] = prev;
                             }
                         }

@@ -293,7 +293,11 @@ impl App {
                 .context
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| dash.clone());
-            let occ = match (snap.max_slot_held_tokens.or(snap.held_tokens), snap.context) {
+            let max_held = snap
+                .max_slot_held_tokens
+                .or(snap.held_tokens)
+                .or_else(|| snap.slot_rows.iter().filter_map(|r| r.held_tokens).max());
+            let occ = match (max_held, snap.context) {
                 (Some(h), Some(c)) if c > 0 => format!("{:.0}%", (h as f64 / c as f64) * 100.0),
                 _ => dash.clone(),
             };

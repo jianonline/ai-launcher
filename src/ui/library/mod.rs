@@ -56,13 +56,72 @@ impl App {
         }
     }
 
-    pub(crate) fn purge_model_ui_state(&mut self, name: &str) -> Option<LlamaModel> {
-        let idx = self
-            .model_store
-            .models
-            .iter()
-            .position(|m| m.name == name)?;
-        let m = self.model_store.models.remove(idx);
+    /// 按失败回滚持久化模型移除及常驻列表变更；两份文件都写入成功后才清理 UI/运行态。
+    pub(crate) fn purge_models_ui_state(&mut self, names: &[String]) -> Result<Vec<LlamaModel>, String> {
+        let prev_models = self.model_store.clone();
+        let prev_residents = self.config.router_resident_models.clone();
+        let mut removed = Vec::new();
+        self.model_store.models.retain(|m| {
+            if names.iter().any(|name| name == &m.name) {
+                removed.push(m.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            return Ok(removed);
+        }
+
+        self.config
+            .router_resident_models
+            .retain(|x| !names.iter().any(|name| x.eq_ignore_ascii_case(name)));
+        let config_changed = self.config.router_resident_models != prev_residents;
+        if config_changed {
+            if let Err(e) = self.config.save() {
+                self.model_store = prev_models;
+                self.config.router_resident_models = prev_residents;
+                self.sync_router();
+                return Err(crate::tf!("保存配置失败：{}", e));
+            }
+        }
+
+        self.model_store.sync_all_active_profiles();
+        if let Err(e) = self.model_store.save() {
+            self.model_store = prev_models;
+            self.config.router_resident_models = prev_residents;
+            let rollback_error = if config_changed {
+                self.config.save().err().map(|rollback| rollback.to_string())
+            } else {
+                None
+            };
+            self.sync_router();
+            return Err(match rollback_error {
+                Some(rollback) => crate::tf!(
+                    "保存模型库失败：{}；恢复常驻配置也失败：{}",
+                    e,
+                    rollback
+                ),
+                None => crate::tf!("保存模型库失败：{}", e),
+            });
+        }
+
+        for m in &removed {
+            self.clear_purged_model_ui_state(m);
+        }
+        self.sync_router();
+        Ok(removed)
+    }
+
+    pub(crate) fn purge_model_ui_state(&mut self, name: &str) -> Result<LlamaModel, String> {
+        self.purge_models_ui_state(&[name.to_string()])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| i18n::t("删除失败：模型不存在").to_string())
+    }
+
+    fn clear_purged_model_ui_state(&mut self, m: &LlamaModel) {
+        let name = &m.name;
         let mkey = format!("m:{}", name);
         let eff_port = script::port_override_for(&mkey).unwrap_or_else(|| m.port.clone());
         script::clear_launch_pid(&mkey);
@@ -73,13 +132,6 @@ impl App {
             self.clear_port_api_key_if_unused(&eff_port);
         }
         self.router.clear_resident(name);
-        let prev_res_len = self.config.router_resident_models.len();
-        self.config
-            .router_resident_models
-            .retain(|x| !x.eq_ignore_ascii_case(name));
-        if self.config.router_resident_models.len() != prev_res_len {
-            let _ = self.save_config();
-        }
         self.model_states.remove(name);
         if self.last_launch.as_ref().is_some_and(|(k, _)| k == &mkey) {
             self.last_launch = None;
@@ -97,12 +149,11 @@ impl App {
         self.sidebar_selected
             .remove(&SelectedItem::Model(name.to_string()));
         self.library_selected.remove(name);
-        self.health_issues.retain(|x| x.model_name != name);
+        self.health_issues.retain(|x| x.model_name != *name);
         for g in self.dup_companions.iter_mut() {
             g.models.retain(|n| n != name);
         }
         self.dup_companions.retain(|g| g.models.len() >= 2);
-        Some(m)
     }
 
     pub(crate) fn library_tab(&mut self, ui: &mut egui::Ui) {
@@ -732,7 +783,6 @@ impl App {
                 self.set_msg(i18n::t("正在启动、切换、测速或调优中，稍后再清除缺失条目"), true);
                 return;
             }
-            let prev_models = self.model_store.models.clone();
             let mut targets: Vec<String> = Vec::new();
             for (idx, m) in self.model_store.models.iter().enumerate() {
                 let (exists, _) = status_all[idx];
@@ -741,23 +791,23 @@ impl App {
                     targets.push(m.name.clone());
                 }
             }
-            let mut removed = 0usize;
-            for name in &targets {
-                if self.purge_model_ui_state(name).is_some() {
-                    removed += 1;
-                }
-            }
-            if removed > 0 {
-                if self.save_models() {
+            match self.purge_models_ui_state(&targets) {
+                Ok(removed) if !removed.is_empty() => {
                     // 「文件缺失」筛选下清空后列表会变空，自动回到「全部」
                     if self.library_filter == 7 {
                         self.library_filter = 0;
                     }
-                    self.set_msg(crate::tf!("已清除 {} 个文件缺失的模型条目", removed), false);
-                } else {
-                    self.model_store.models = prev_models;
+                    self.set_msg(
+                        crate::tf!("已清除 {} 个文件缺失的模型条目", removed.len()),
+                        false,
+                    );
+                    return;
                 }
-                return;
+                Ok(_) => {}
+                Err(e) => {
+                    self.set_msg(e, true);
+                    return;
+                }
             }
         }
 

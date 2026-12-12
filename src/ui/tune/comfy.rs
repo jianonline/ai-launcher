@@ -192,7 +192,8 @@ impl App {
                 if !reserve_ok {
                     self.set_msg(i18n::t("预留显存需为非负数字（如 1.5），留空为默认"), true);
                 } else {
-                    out = Some(args.clone());
+                    let clean_args = args.replace(['\r', '\n'], " ");
+                    out = Some(clean_args);
                 }
             }
             if ui.button(i18n::t("清空")).clicked() {

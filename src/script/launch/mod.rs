@@ -18,6 +18,7 @@ pub use export::export_model_to_script;
 pub use script_run::{
     cleanup_stale_lan_copies, format_script_launch_command, start_script, start_script_keeping,
 };
+pub(crate) use direct::resolve_installed_strata_config_for_model;
 pub(crate) use stop::{find_cmdline_for_pid, is_killable_engine_proc};
 pub use stop::{
     clear_model_log, model_log_path_display, read_model_log_tail, stop_llama_direct, stop_script,

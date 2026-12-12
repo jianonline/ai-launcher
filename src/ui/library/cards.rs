@@ -476,14 +476,9 @@ impl App {
                 }
                 "delete" => {
                     let name = m.name.clone();
-                    if let Some(removed) = self.purge_model_ui_state(&name) {
-                        if self.save_models() {
-                            self.set_msg(crate::tf!("已删除 {}", name), false);
-                        } else {
-                            // 写盘失败：把条目放回内存，保持界面与 models.json 一致，避免重启后"复活"
-                            self.model_store.models.push(removed);
-                            self.set_msg(crate::tf!("删除 {} 失败：无法写入 models.json", name), true);
-                        }
+                    match self.purge_model_ui_state(&name) {
+                        Ok(_) => self.set_msg(crate::tf!("已删除 {}", name), false),
+                        Err(e) => self.set_msg(e, true),
                     }
                 }
                 "add_vision" => {
@@ -500,6 +495,7 @@ impl App {
                                     invalidate_file_exists_cache(&prev_mmproj);
                                     invalidate_file_exists_cache(&mmproj);
                                     self.edit_key = None;
+                                    self.sync_router();
                                     self.set_msg(
                                         crate::tf!("已为 {} 添加视觉：{}", m.name, mmproj),
                                         false,

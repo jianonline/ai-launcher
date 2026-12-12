@@ -82,7 +82,11 @@ pub(crate) fn evaluate_strata_alerts(snap: &script::StrataSnapshot) -> Vec<Strat
         });
     }
 
-    if let (Some(h), Some(c)) = (snap.max_slot_held_tokens.or(snap.held_tokens), snap.context) {
+    let max_held = snap
+        .max_slot_held_tokens
+        .or(snap.held_tokens)
+        .or_else(|| snap.slot_rows.iter().filter_map(|r| r.held_tokens).max());
+    if let (Some(h), Some(c)) = (max_held, snap.context) {
         if c > 0 {
             let pct = (h as f64 / c as f64) * 100.0;
             if pct >= SLOT_KV_CRIT_PCT {
@@ -467,17 +471,26 @@ impl StrataMonitorHistory {
             self.last_probe_at = Some(now);
         }
 
-        // 计算基于单调服务器计数器的聚合输出吞吐（output_tokens_server_counter）
+        // 计算基于单调服务器计数器的聚合输出吞吐（output_tokens_server_counter）；
+        // 若突发 SSE 帧间隔过短（<= 50ms）且计数器未回落，保留旧基线与上一次有效速率，避免持续归零
         let mut agg_tps: Option<f64> = None;
         if let Some(counter) = snap.output_tokens_server_counter {
             if let Some((prev_cnt, prev_at)) = self.last_counter {
                 let dt = now.saturating_duration_since(prev_at).as_secs_f64();
-                if dt > 0.05 && dt <= AGG_MAX_INTERVAL_SECS && counter >= prev_cnt {
+                if counter < prev_cnt {
+                    self.last_counter = Some((counter, now));
+                } else if dt <= 0.05 {
+                    agg_tps = self.last_agg_tps;
+                } else if dt <= AGG_MAX_INTERVAL_SECS {
                     let delta = counter.saturating_sub(prev_cnt);
                     agg_tps = Some(delta as f64 / dt);
+                    self.last_counter = Some((counter, now));
+                } else {
+                    self.last_counter = Some((counter, now));
                 }
+            } else {
+                self.last_counter = Some((counter, now));
             }
-            self.last_counter = Some((counter, now));
         }
         self.last_agg_tps = agg_tps;
 
@@ -1333,7 +1346,16 @@ impl App {
                                             .context
                                             .map(fmt_ctx_compact)
                                             .unwrap_or_else(|| "--".to_string());
-                                        let (max_occ, max_occ_col) = match (snap.max_slot_held_tokens, snap.context) {
+                                        let overview_max_held = snap
+                                            .max_slot_held_tokens
+                                            .or(snap.held_tokens)
+                                            .or_else(|| {
+                                                snap.slot_rows
+                                                    .iter()
+                                                    .filter_map(|r| r.held_tokens)
+                                                    .max()
+                                            });
+                                        let (max_occ, max_occ_col) = match (overview_max_held, snap.context) {
                                             (Some(h), Some(c)) if c > 0 => {
                                                 let pct = (h as f64 / c as f64) * 100.0;
                                                 let col = if pct >= SLOT_KV_CRIT_PCT {
@@ -1847,8 +1869,11 @@ impl App {
         }
         if close_clicked {
             self.strata_monitor_open = false;
+            let prev_open = self.config.strata_monitor_open;
             self.config.strata_monitor_open = false;
-            let _ = self.save_config();
+            if !self.save_config() {
+                self.config.strata_monitor_open = prev_open;
+            }
             self.strata_stream.stop();
         }
     }
@@ -2033,5 +2058,47 @@ mod tests {
         let auth_alerts = evaluate_strata_alerts(&auth_snap);
         assert_eq!(auth_alerts.len(), 1);
         assert_eq!(auth_alerts[0].severity, StrataAlertSeverity::Crit);
+
+        // 仅提供 slot_rows.held_tokens 时也能触发单槽 KV 告警
+        let slot_only_snap = script::StrataSnapshot {
+            instance_state: "ready".to_string(),
+            model_loaded: Some(true),
+            context: Some(10000),
+            slot_rows: vec![script::StrataSlotInfo {
+                index: 0,
+                held_tokens: Some(9500),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let slot_alerts = evaluate_strata_alerts(&slot_only_snap);
+        assert_eq!(highest_strata_alert(&slot_alerts), Some(StrataAlertSeverity::Crit));
+    }
+
+    #[test]
+    fn test_strata_monitor_history_bursty_sse_preserves_baseline() {
+        let mut h = StrataMonitorHistory::default();
+        let t0 = Instant::now();
+        let mut snap = script::StrataSnapshot {
+            instance_id: "burst-1".to_string(),
+            output_tokens_server_counter: Some(100),
+            ..Default::default()
+        };
+        h.ingest("s:b", None, Some(1), &snap, t0);
+        assert_eq!(h.last_agg_tps, None);
+
+        // 每 30ms 突发 10 帧（单帧 dt <= 0.05s），累计 300ms 新增 30 tokens -> 跨过 50ms 窗口后应正常算出 ~100 t/s
+        for i in 1..=10u64 {
+            snap.output_tokens_server_counter = Some(100 + i * 3);
+            h.ingest(
+                "s:b",
+                None,
+                Some(1 + i),
+                &snap,
+                t0 + Duration::from_millis(i * 30),
+            );
+        }
+        let agg = h.last_agg_tps.expect("突发 SSE 帧应保留基线并算出聚合吞吐");
+        assert!((agg - 100.0).abs() < 1.0, "expected ~100 t/s, got {agg}");
     }
 }

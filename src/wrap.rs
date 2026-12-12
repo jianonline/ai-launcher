@@ -327,6 +327,26 @@ fn bind_kill_on_close_job(child: &std::process::Child) -> Option<JobGuard> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn join_pump_threads_bounded(
+    handles: Vec<std::thread::JoinHandle<()>>,
+    timeout: Duration,
+) -> Vec<std::thread::JoinHandle<()>> {
+    let deadline = Instant::now() + timeout;
+    while handles.iter().any(|h| !h.is_finished()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut unfinished = Vec::new();
+    for handle in handles {
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            unfinished.push(handle);
+        }
+    }
+    unfinished
+}
+
 pub fn maybe_run() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) != Some("--wrap") {
@@ -531,6 +551,12 @@ fn run_wrapped(cmd: &[String]) -> i32 {
         }
     }
 
+    #[cfg(windows)]
+    {
+        // Job 绑定失败时，后代可能仍持有管道；丢弃未结束的 JoinHandle，绝不让 --wrap 永久挂起。
+        drop(join_pump_threads_bounded(handles, Duration::from_secs(2)));
+    }
+    #[cfg(not(windows))]
     for h in handles {
         let _ = h.join();
     }
@@ -849,6 +875,20 @@ fn clip(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pump_thread_join_is_bounded_when_a_pipe_never_closes() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let unfinished = join_pump_threads_bounded(vec![handle], Duration::from_millis(40));
+        assert_eq!(unfinished.len(), 1);
+        tx.send(()).unwrap();
+        for handle in unfinished {
+            handle.join().unwrap();
+        }
+    }
 
     /// 规则表 25 条静态正则必须全部可编译，且关键规则对样例行必须命中：
     /// 把「正则写错 → 运行时 panic / 静默失效」提前到 CI 测试暴露。

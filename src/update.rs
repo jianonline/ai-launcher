@@ -162,36 +162,43 @@ pub fn download_asset(
     // 断点续传：先写 .part，curl -C - 从断点继续；只有校验失败（数据损坏）才清理。
     // 网络中断/超时保留 .part，下一次重试或用户重试都从断点继续，不再从零开始。
     let part = PathBuf::from(format!("{}.part", dest.display()));
-    // 若目标文件已存在但大小/魔数/哈希无效（如历史残缺或损坏缓存），先删掉以便下方复用 .part 或重新下载，
-    // 而不是跳过下载后在末尾校验直接报错退出；若已存在且有效，顺带清理残留 .part。
-    if dest.exists() {
-        let cached_ok = dest.metadata().ok().is_some_and(|m| {
-            m.len() > 0 && expected_size.filter(|&n| n > 0).is_none_or(|want| m.len() == want)
+    let is_valid_cached = |p: &Path, want_sz: Option<u64>| -> bool {
+        p.metadata().ok().is_some_and(|m| {
+            m.len() > 0 && want_sz.filter(|&n| n > 0).is_none_or(|want| m.len() == want)
         }) && {
             use std::io::Read;
             let mut head = [0u8; 4];
-            std::fs::File::open(dest)
+            std::fs::File::open(p)
                 .and_then(|mut f| f.read(&mut head))
                 .ok()
                 .is_some_and(|n| has_valid_exe_magic(&head[..n]))
         } && match expected_digest.filter(|s| !s.is_empty()) {
-            Some(digest) => matches!(verify_file_sha256(dest, digest), Ok(true) | Ok(false)),
+            Some(digest) => matches!(verify_file_sha256(p, digest), Ok(true) | Ok(false)),
             None => true,
-        };
-        if cached_ok {
+        }
+    };
+    // 若目标文件已存在但大小/魔数/哈希无效（如历史残缺或损坏缓存），先删掉以便下方复用 .part 或重新下载，
+    // 而不是跳过下载后在末尾校验直接报错退出；若已存在且有效，顺带清理残留 .part。
+    if dest.exists() {
+        if is_valid_cached(dest, expected_size) {
             let _ = std::fs::remove_file(&part);
         } else {
             let _ = std::fs::remove_file(dest);
         }
     }
     // 上次下载字节已写满但未来得及改名（进程被杀/断电）：此时 dest 已确认不存在（或无效已删），
-    // 直接补改名进下方校验，避免 Windows rename 报 AlreadyExists 或 curl -C - 收到 416 永久失败。
+    // 先校验 .part 魔数与 SHA-256，有效才补改名进下方校验；若 .part 损坏则直接删除以触发重下，
+    // 避免把同大小损坏分片提升为 dest 后跳过下载直接报错。
     if !dest.exists() {
         if let Some(want) = expected_size.filter(|&n| n > 0) {
             if part.is_file() {
                 let part_sz = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
                 if part_sz == want {
-                    let _ = std::fs::rename(&part, dest);
+                    if is_valid_cached(&part, Some(want)) {
+                        let _ = std::fs::rename(&part, dest);
+                    } else {
+                        let _ = std::fs::remove_file(&part);
+                    }
                 } else if part_sz > want {
                     let _ = std::fs::remove_file(&part);
                 }

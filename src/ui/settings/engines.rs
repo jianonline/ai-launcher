@@ -703,6 +703,7 @@ impl App {
                 invalidate_strata_engine_exe_cache();
                 script::invalidate_strata_config_match_cache();
                 crate::ui::invalidate_matched_strata_cfg_cache();
+                self.sync_router();
                 self.sync_path_env_files();
                 self.set_msg(i18n::t("已清除 Strata 路径，恢复自动识别"), false);
             } else {
@@ -788,6 +789,12 @@ impl App {
                     self.strata_api_key_cfg_buf = v.clone();
                     self.strata_api_key_cfg_synced = v.clone();
                     script::set_strata_api_key(&v);
+                    self.strata_probe_at = None;
+                    self.strata_probe_fails
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(t) = self.active_strata_monitor_target() {
+                        self.strata_stream.force_reconnect(&t.cache_key());
+                    }
                     self.set_msg(
                         if v.is_empty() {
                             i18n::t("已清除全局 Strata API Key（恢复各模型默认设置）")
@@ -1076,29 +1083,61 @@ impl App {
             {
                 let was_active = !cur_llama.is_empty()
                     && script::paths_same_model(&ver.path.to_string_lossy(), &cur_llama);
-                let label = if ver.tag.is_empty() {
-                    ver.slot_name.clone()
+                let fallback_path = if was_active {
+                    llama_vers
+                        .iter()
+                        .find(|candidate| {
+                            candidate.path.is_dir()
+                                && !script::paths_same_model(
+                                    &candidate.path.to_string_lossy(),
+                                    &ver.path.to_string_lossy(),
+                                )
+                        })
+                        .map(|candidate| candidate.path.display().to_string())
                 } else {
-                    ver.tag.clone()
+                    None
                 };
-                let del_path = ver.path.clone();
-                let busy = self.bg_ui_busy.clone();
-                let results = self.bg_ui_results.clone();
-                let ctx2 = ui.ctx().clone();
-                self.set_msg(crate::tf!("正在后台删除 llama.cpp 版本 {}…", label), false);
-                std::thread::spawn(move || {
-                    let _guard = proc::BusyGuard::new(busy);
-                    let res = engine::delete_llama_version(&del_path)
-                        .map(|()| engine::list_llama_versions());
-                    if let Ok(mut g) = results.lock() {
-                        g.push(BgUiResult::LlamaVersionDeleted {
-                            label,
-                            was_active,
-                            res,
-                        });
+                let path_committed = if was_active {
+                    let prev_llama = self.config.llama_path.clone();
+                    self.config.llama_path = fallback_path.unwrap_or_default();
+                    if self.save_config() {
+                        self.sync_path_env_files();
+                        true
+                    } else {
+                        self.config.llama_path = prev_llama;
+                        false
                     }
-                    ctx2.request_repaint();
-                });
+                } else {
+                    true
+                };
+                if path_committed {
+                    let label = if ver.tag.is_empty() {
+                        ver.slot_name.clone()
+                    } else {
+                        ver.tag.clone()
+                    };
+                    let del_path = ver.path.clone();
+                    let busy = self.bg_ui_busy.clone();
+                    let results = self.bg_ui_results.clone();
+                    let ctx2 = ui.ctx().clone();
+                    self.set_msg(crate::tf!("正在后台删除 llama.cpp 版本 {}…", label), false);
+                    std::thread::spawn(move || {
+                        let _guard = proc::BusyGuard::new(busy);
+                        let res = engine::delete_llama_version(&del_path)
+                            .map(|()| engine::list_llama_versions());
+                        if let Ok(mut g) = results.lock() {
+                            g.push(BgUiResult::LlamaVersionDeleted {
+                                label,
+                                was_active,
+                                res,
+                            });
+                        }
+                        ctx2.request_repaint();
+                    });
+                } else {
+                    self.bg_ui_busy
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
             } else {
                 self.set_msg(i18n::t("后台任务正在执行，请稍后再试"), true);
             }

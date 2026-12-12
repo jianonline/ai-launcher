@@ -397,7 +397,10 @@ impl App {
             return false;
         }
         self.config.model_dirs.push(s);
-        let _ = self.save_config();
+        if !self.save_config() {
+            self.config.model_dirs.pop();
+            return false;
+        }
         true
     }
 

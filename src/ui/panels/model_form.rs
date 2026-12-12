@@ -917,7 +917,12 @@ impl App {
             } else {
                 live_cur.port.clone()
             };
-            let non_path_changed = np != eff_old_port
+            let port_changed = if np.is_empty() {
+                !live_cur.port.is_empty()
+            } else {
+                np != eff_old_port
+            };
+            let non_path_changed = port_changed
                 || nmmproj != live_cur.mmproj
                 || self.edit_note != live_cur.note
                 || ntags != live_cur.tags
@@ -942,7 +947,7 @@ impl App {
                         let mmproj_edited = entry.mmproj != nmmproj;
                         let old_path = entry.path.clone();
                         let old_mmproj = entry.mmproj.clone();
-                        if np != eff_old_port
+                        if port_changed
                             || (manual_save && (!entry.port.is_empty() || np.is_empty()))
                         {
                             entry.port = np.clone();
