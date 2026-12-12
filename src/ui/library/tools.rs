@@ -89,7 +89,8 @@ impl App {
                     self.config.lan_port_draw.clone(),
                 ];
                 if self.config.router_enabled {
-                    reserved.push(self.config.router_port.clone());
+                    let rp = self.config.router_port.trim();
+                    reserved.push(if rp.is_empty() { "8000".to_string() } else { rp.to_string() });
                 }
                 let strata_hint = {
                     let cached = self.strata_bin_cached();
@@ -149,7 +150,8 @@ impl App {
                     self.config.lan_port_draw.clone(),
                 ];
                 if self.config.router_enabled {
-                    reserved.push(self.config.router_port.clone());
+                    let rp = self.config.router_port.trim();
+                    reserved.push(if rp.is_empty() { "8000".to_string() } else { rp.to_string() });
                 }
                 let strata_hint = {
                     let cached = self.strata_bin_cached();
@@ -751,7 +753,8 @@ impl App {
                 used_ports.insert(self.config.lan_port_strata.trim().to_string());
                 used_ports.insert(self.config.lan_port_draw.trim().to_string());
                 if self.config.router_enabled {
-                    used_ports.insert(self.config.router_port.trim().to_string());
+                    let rp = self.config.router_port.trim();
+                    used_ports.insert(if rp.is_empty() { "8000".to_string() } else { rp.to_string() });
                 }
                 for m in &self.model_store.models {
                     if !self.library_selected.contains(&m.name) || active_names.contains(&m.name) {
@@ -900,6 +903,7 @@ impl App {
                         targets.push(m.name.clone());
                     }
                 }
+                let prev_models = self.model_store.models.clone();
                 let mut removed = 0usize;
                 for name in &targets {
                     if self.purge_model_ui_state(name).is_some() {
@@ -920,13 +924,7 @@ impl App {
                         };
                         self.set_msg(msg, false);
                     } else {
-                        self.set_msg(
-                            crate::tf!(
-                                "已从界面移除 {} 个条目，但写入 models.json 失败，重启后会恢复",
-                                removed
-                            ),
-                            true,
-                        );
+                        self.model_store.models = prev_models;
                     }
                 } else if skipped > 0 {
                     self.set_msg(i18n::t("所选模型均在运行或加载中，请先停止后再移除"), true);

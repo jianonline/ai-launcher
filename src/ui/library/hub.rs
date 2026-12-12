@@ -171,7 +171,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
-                                !self.hub_selected_model.is_empty() && !hub_downloading,
+                                !self.hub_selected_model.is_empty() && !hub_downloading && !hub_fetching,
                                 egui::Button::new(i18n::t("开始下载并入库")),
                             )
                             .clicked()

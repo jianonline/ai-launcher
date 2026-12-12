@@ -224,13 +224,20 @@ fn ensure_end_pass_sweep(cache: &mut GalleyCache, ctx: &egui::Context) {
 }
 
 /// 缓存键：覆盖全部影响输出的输入——文本内容、FontId（自带 Hash：字号 OrderedFloat
-/// + 字体族）、颜色、换行宽度（f32 按位哈希，INFINITY 也稳定）。
-fn galley_key(text: &str, font: &egui::FontId, color: egui::Color32, wrap_width: f32) -> u64 {
+/// + 字体族）、颜色、换行宽度与 DPI 缩放（f32 按位哈希，INFINITY 也稳定）。
+fn galley_key(
+    text: &str,
+    font: &egui::FontId,
+    color: egui::Color32,
+    wrap_width: f32,
+    pixels_per_point: f32,
+) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     font.hash(&mut h);
     color.hash(&mut h);
     wrap_width.to_bits().hash(&mut h);
+    pixels_per_point.to_bits().hash(&mut h);
     h.finish()
 }
 
@@ -243,7 +250,7 @@ fn cached_galley(
     color: egui::Color32,
     wrap_width: f32,
 ) -> Arc<egui::Galley> {
-    let key = galley_key(text, font, color, wrap_width);
+    let key = galley_key(text, font, color, wrap_width, painter.ctx().pixels_per_point());
     // 命中路径：一次 with + get_mut + Arc clone，无锁。
     if let Some(hit) = GALLEY_CACHE.with(|c| {
         let mut cache = c.borrow_mut();

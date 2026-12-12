@@ -28,7 +28,9 @@ fn osascript_pick(script: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let s = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
     if s.is_empty() {
         None
     } else {
@@ -67,7 +69,7 @@ fn ps_pick(ps_body: &str) -> Option<String> {
         .output();
     let text = std::fs::read_to_string(&out_file).ok();
     let _ = std::fs::remove_file(&out_file);
-    let s = text?.trim().to_string();
+    let s = text?.trim_end_matches(['\r', '\n']).to_string();
     if s.is_empty() {
         None
     } else {
@@ -114,7 +116,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         if !out.status.success() {
             return None;
         }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         if path.is_empty() {
             return None;
         }
@@ -221,7 +225,9 @@ if ($p) { [IO.File]::WriteAllText('@@OUT@@', $p, (New-Object System.Text.UTF8Enc
         if !out.status.success() {
             return None;
         }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         if path.is_empty() {
             return None;
         }
@@ -274,7 +280,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         if !out.status.success() {
             return None;
         }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         if path.is_empty() {
             return None;
         }
@@ -327,7 +335,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         if !out.status.success() {
             return None;
         }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         if path.is_empty() {
             return None;
         }
@@ -380,7 +390,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         if !out.status.success() {
             return None;
         }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         if path.is_empty() {
             return None;
         }
@@ -433,7 +445,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         if !out.status.success() {
             return None;
         }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         if path.is_empty() {
             return None;
         }
@@ -487,7 +501,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         if !out.status.success() {
             return None;
         }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         if path.is_empty() {
             return None;
         }
@@ -547,7 +563,9 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         if !out.status.success() {
             return None;
         }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
         if path.is_empty() {
             None
         } else {

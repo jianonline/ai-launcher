@@ -3,6 +3,21 @@
 use crate::*;
 use super::vram::*;
 
+/// RAII 守卫：后台探测线程正常结束或发生 panic 时均自动从 `IN_FLIGHT` 移除键，防止永久卡死无法刷新。
+struct InFlightGuard<'a, K: Eq + std::hash::Hash> {
+    set: &'a std::sync::Mutex<std::collections::HashSet<K>>,
+    key: Option<K>,
+}
+
+impl<K: Eq + std::hash::Hash> Drop for InFlightGuard<'_, K> {
+    fn drop(&mut self) {
+        if let Some(k) = self.key.take() {
+            let mut g = self.set.lock().unwrap_or_else(|e| e.into_inner());
+            g.remove(&k);
+        }
+    }
+}
+
 /// 带 4 秒 TTL 的文件存在性检查缓存（避免每帧在休眠机械盘/SMB 共享盘上重复 stat mmproj 路径）。
 fn file_exists_cache_cell(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>> {
@@ -137,6 +152,10 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(p_owned.clone()),
+                };
                 let p = std::path::Path::new(&p_owned);
                 let (exists, sz) = match std::fs::metadata(p) {
                     Ok(m) if m.is_file() => {
@@ -151,9 +170,6 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
                         g.retain(|_, (t, _, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
                     g.insert(p_owned.clone(), (ts, exists, sz));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&p_owned);
                 }
                 ctx2.request_repaint();
             });
@@ -262,6 +278,10 @@ pub(crate) fn model_shard_status_cached(ctx: &egui::Context, path: &str) -> Opti
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(p_owned.clone()),
+                };
                 let st = check_gguf_shards(std::path::Path::new(&p_owned));
                 let ts = Instant::now();
                 if let Ok(mut g) = model_shard_status_cell().lock() {
@@ -269,9 +289,6 @@ pub(crate) fn model_shard_status_cached(ctx: &egui::Context, path: &str) -> Opti
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
                     g.insert(p_owned.clone(), (ts, st));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&p_owned);
                 }
                 ctx2.request_repaint();
             });
@@ -316,6 +333,10 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(p_owned.clone()),
+                };
                 let list = script::find_all_mmproj(&p_owned);
                 let ts = Instant::now();
                 if let Ok(mut g) = cell.lock() {
@@ -323,9 +344,6 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
                     g.insert(p_owned.clone(), (ts, list));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&p_owned);
                 }
                 ctx2.request_repaint();
             });
@@ -385,6 +403,10 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(p_owned.clone()),
+                };
                 let meta = script::read_gguf_meta(&p_owned);
                 let ts = Instant::now();
                 if let Ok(mut g) = cell.lock() {
@@ -392,9 +414,6 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(120));
                     }
                     g.insert(p_owned.clone(), (ts, meta));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&p_owned);
                 }
                 ctx2.request_repaint();
             });
@@ -454,6 +473,10 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(p_owned.clone()),
+                };
                 let comp = script::find_model_companions(&p_owned);
                 let ts = Instant::now();
                 if let Ok(mut g) = model_companions_cache_cell().lock() {
@@ -461,9 +484,6 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
                     g.insert(p_owned.clone(), (ts, comp));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&p_owned);
                 }
                 ctx2.request_repaint();
             });
@@ -527,6 +547,10 @@ pub(crate) fn matched_strata_cfg_cached(
             let k_owned = key;
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(k_owned.clone()),
+                };
                 let res = script::find_installed_strata_config_for_model(&mp_owned, &sb_owned);
                 let ts = Instant::now();
                 if let Ok(mut g) = matched_strata_cfg_cell().lock() {
@@ -534,9 +558,6 @@ pub(crate) fn matched_strata_cfg_cached(
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
                     g.insert(k_owned.clone(), (ts, res));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&k_owned);
                 }
                 ctx2.request_repaint();
             });
@@ -597,6 +618,10 @@ pub(crate) fn strata_cfg_companions_cached(
             let k_owned = key.clone();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(k_owned.clone()),
+                };
                 let list = script::load_strata_config_companions(&p_owned);
                 let ts = Instant::now();
                 if let Ok(mut g) = strata_cfg_companions_cell().lock() {
@@ -604,9 +629,6 @@ pub(crate) fn strata_cfg_companions_cached(
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
                     g.insert(k_owned.clone(), (ts, list));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&k_owned);
                 }
                 ctx2.request_repaint();
             });
@@ -751,6 +773,10 @@ pub(crate) fn script_health_cached(
             let p_owned = path.to_path_buf();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(p_owned.clone()),
+                };
                 let res = check_script_health(&p_owned, kind);
                 let ts = Instant::now();
                 if let Ok(mut g) = script_health_cache_cell().lock() {
@@ -758,9 +784,6 @@ pub(crate) fn script_health_cached(
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
                     g.insert(p_owned.clone(), (ts, res));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&p_owned);
                 }
                 ctx2.request_repaint();
             });
@@ -806,6 +829,10 @@ pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: 
             let key_bg = key;
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: Some(key_bg.clone()),
+                };
                 let tail = script::read_tail_lines(std::path::Path::new(&p_owned), max_lines);
                 let ts = Instant::now();
                 if let Ok(mut g) = cell.lock() {
@@ -813,9 +840,6 @@ pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: 
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
                     g.insert(key_bg.clone(), (ts, tail));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&key_bg);
                 }
                 ctx2.request_repaint();
             });

@@ -193,6 +193,13 @@ impl RouterHandle {
             }
             return;
         }
+        if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+            self.stop();
+            if let Ok(mut err) = self.inner.last_error.lock() {
+                *err = Some(crate::tf!("路由端口无效（须为 1-65535）：{}", port));
+            }
+            return;
+        }
         if self.enabled && self.running_port == port && self.running_bind == bind {
             return;
         }
@@ -404,29 +411,28 @@ pub(crate) fn parse_http_request_head(head_str: &str) -> Option<ParsedRequestHea
         if line.contains('\r') || line.contains('\n') {
             return None;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_string();
-            let val = v.trim().to_string();
-            if key.is_empty() || key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-                return None;
-            }
-            if key.eq_ignore_ascii_case("content-length") {
-                let n = val.parse::<usize>().ok()?;
-                if let Some(prev) = content_length {
-                    if prev != n {
-                        return None;
-                    }
-                }
-                content_length = Some(n);
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val
-                    .split(',')
-                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
-            {
-                is_chunked = true;
-            }
-            headers.push((key, val));
+        let (k, v) = line.split_once(':')?;
+        let key = k.trim().to_string();
+        let val = v.trim().to_string();
+        if key.is_empty() || key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return None;
         }
+        if key.eq_ignore_ascii_case("content-length") {
+            let n = val.parse::<usize>().ok()?;
+            if let Some(prev) = content_length {
+                if prev != n {
+                    return None;
+                }
+            }
+            content_length = Some(n);
+        } else if key.eq_ignore_ascii_case("transfer-encoding")
+            && val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+        {
+            is_chunked = true;
+        }
+        headers.push((key, val));
     }
     Some(ParsedRequestHead {
         method,
@@ -554,7 +560,7 @@ fn read_full_http_request(stream: &mut TcpStream) -> Option<(ParsedRequestHead, 
     }
     let head_str = std::str::from_utf8(&buf[..header_end]).ok()?;
     let head = parse_http_request_head(head_str)?;
-    if head.content_length > MAX_BODY_BYTES {
+    if !head.is_chunked && head.content_length > MAX_BODY_BYTES {
         return None;
     }
     // 兼容 curl / HTTP 客户端发大请求体时的 Expect: 100-continue，避免白卡 1 秒
@@ -1319,6 +1325,16 @@ fn handle_client(
                 })
                 .to_string();
                 send_json_response(&mut client, "400 Bad Request", &err_json);
+                push_router_log(
+                    &inner,
+                    path_only,
+                    "-",
+                    "-",
+                    false,
+                    false,
+                    400,
+                    req_t0.elapsed().as_millis() as u64,
+                );
                 return;
             }
         }
@@ -1957,5 +1973,16 @@ mod tests {
         h.clear_all();
         assert!(h.inner.active.lock().unwrap().is_none());
         assert!(h.inner.resident_presets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_parse_http_head_rejects_colonless_header_and_zero_port() {
+        assert!(parse_http_request_head("GET /v1/models HTTP/1.1\r\nMalformedHeaderLine").is_none());
+        assert!(parse_http_request_head("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1").is_some());
+
+        let mut h = RouterHandle::new();
+        h.reconcile(true, "0", false);
+        assert!(!h.status().running);
+        assert!(h.status().last_error.is_some());
     }
 }

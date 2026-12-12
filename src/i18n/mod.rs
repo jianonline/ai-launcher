@@ -178,7 +178,11 @@ fn reload_packs_from(dir: &Path) {
             _ => build_leak_map_ptr(&raw_map),
         };
         next_packs.insert(opt.code.clone(), (raw_map, ptr_addr));
-        options.push(opt);
+        if let Some(existing) = options.iter_mut().find(|o| o.code == opt.code) {
+            *existing = opt;
+        } else {
+            options.push(opt);
+        }
     }
     reg.options = options;
     reg.packs = next_packs;
@@ -351,6 +355,21 @@ mod tests {
         assert_eq!(t("未翻译保留中文"), "未翻译保留中文");
         assert!(set_by_code("zh"));
         assert_eq!(t("设置"), "设置");
+
+        // 同规范化代码的两个文件（en_US.json 与 en-us.json）在 options 中应去重
+        std::fs::write(
+            td.join("en_US.json"),
+            "{\"_name\":\"English (US) 1\",\"设置\":\"Settings 1\"}",
+        )
+        .unwrap();
+        std::fs::write(
+            td.join("en-us.json"),
+            "{\"_name\":\"English (US) 2\",\"设置\":\"Settings 2\"}",
+        )
+        .unwrap();
+        reload_packs_from(&td);
+        let en_opts: Vec<_> = available().into_iter().filter(|o| o.code == "en-us").collect();
+        assert_eq!(en_opts.len(), 1, "同规范化语言代码不应在选项列表中重复出现");
 
         let _ = std::fs::remove_dir_all(&td);
     }

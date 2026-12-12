@@ -1029,29 +1029,29 @@ impl App {
                         while std::time::Instant::now() < deadline {
                             if script::port_listening_fresh(&port) {
                                 // 再探一下 /v1/models 确认加载完毕
-                                if let Ok(mut s) = std::net::TcpStream::connect_timeout(
-                                    &format!("127.0.0.1:{}", port)
-                                        .parse()
-                                        .unwrap_or_else(|_| "127.0.0.1:8090".parse().unwrap()),
-                                    std::time::Duration::from_millis(400),
-                                ) {
-                                    use std::io::{Read, Write};
-                                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(600)));
-                                    let _ = s.write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-                                    let mut buf = [0u8; 128];
-                                    let read_res = loop {
-                                        match s.read(&mut buf) {
-                                            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                                            other => break other,
-                                        }
-                                    };
-                                    if let Ok(n) = read_res {
-                                        let h = String::from_utf8_lossy(&buf[..n]);
-                                        let first_line = h.lines().next().unwrap_or("");
-                                        let code = first_line.split_whitespace().nth(1);
-                                        if matches!(code, Some("200" | "401" | "403")) {
-                                            ready = true;
-                                            break;
+                                if let Ok(sock_addr) = format!("127.0.0.1:{}", port).parse::<std::net::SocketAddr>() {
+                                    if let Ok(mut s) = std::net::TcpStream::connect_timeout(
+                                        &sock_addr,
+                                        std::time::Duration::from_millis(400),
+                                    ) {
+                                        use std::io::{Read, Write};
+                                        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(600)));
+                                        let _ = s.write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                                        let mut buf = [0u8; 128];
+                                        let read_res = loop {
+                                            match s.read(&mut buf) {
+                                                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                                other => break other,
+                                            }
+                                        };
+                                        if let Ok(n) = read_res {
+                                            let h = String::from_utf8_lossy(&buf[..n]);
+                                            let first_line = h.lines().next().unwrap_or("");
+                                            let code = first_line.split_whitespace().nth(1);
+                                            if matches!(code, Some("200" | "401" | "403")) {
+                                                ready = true;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -1146,21 +1146,24 @@ impl App {
             }
             if save_live_bench {
                 if let Some((pp, tg)) = live_speed {
-                    if let Some(entry) =
-                        self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                    if let Some(idx) =
+                        self.model_store.models.iter().position(|x| x.name == m.name)
                     {
-                        let eng = script::resolve_engine(entry);
-                        entry.record_engine_bench(eng, pp, tg);
-                    }
-                    if self.save_models() {
-                        self.set_msg(
-                            crate::tf!(
-                                "已记录 {} 当前引擎实测速度（{} t/s）",
-                                m.name,
-                                format!("{:.1}", tg)
-                            ),
-                            false,
-                        );
+                        let prev = self.model_store.models[idx].clone();
+                        let eng = script::resolve_engine(&self.model_store.models[idx]);
+                        self.model_store.models[idx].record_engine_bench(eng, pp, tg);
+                        if self.save_models() {
+                            self.set_msg(
+                                crate::tf!(
+                                    "已记录 {} 当前引擎实测速度（{} t/s）",
+                                    m.name,
+                                    format!("{:.1}", tg)
+                                ),
+                                false,
+                            );
+                        } else {
+                            self.model_store.models[idx] = prev;
+                        }
                     }
                 }
             }

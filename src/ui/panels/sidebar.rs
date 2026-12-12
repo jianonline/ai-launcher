@@ -74,6 +74,7 @@ impl App {
                 if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
                     self.sidebar_search_focus = true;
                 }
+                let mut search_consumed_esc = false;
                 let row_w = ui.available_width().max(180.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(row_w, 28.0),
@@ -105,6 +106,7 @@ impl App {
                         }
                         if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                             self.sidebar_search.clear();
+                            search_consumed_esc = true;
                         }
                     },
                 );
@@ -160,6 +162,7 @@ impl App {
                 }
                 if self.sidebar_multi_mode
                     && self.editing.is_none()
+                    && !search_consumed_esc
                     && ctx.input(|i| i.key_pressed(egui::Key::Escape))
                 {
                     self.sidebar_multi_mode = false;

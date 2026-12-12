@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 static ANTH_MSG_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_ANTH_NON_STREAM_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ANTH_HEADER_LINE_BYTES: usize = 64 * 1024;
+const MAX_ANTH_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// 将 Anthropic `/v1/messages` 请求 JSON 转译为 OpenAI `/v1/chat/completions` 请求 JSON。
 /// 返回 `(openai_json_bytes, is_stream, requested_model)`。
@@ -270,7 +273,7 @@ pub(crate) fn openai_to_anthropic_response(
     let id = v
         .get("id")
         .and_then(|x| x.as_str())
-        .map(|s| format!("msg_{}", s.trim_start_matches("chatcmpl-")))
+        .map(|s| format!("msg_{}", s.strip_prefix("chatcmpl-").unwrap_or(s)))
         .unwrap_or_else(|| "msg_local".to_string());
     let choice = v.pointer("/choices/0");
     let msg = choice.and_then(|c| c.get("message"));
@@ -408,9 +411,12 @@ pub(crate) fn proxy_anthropic_non_stream(
     let upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
     let mut raw = Vec::new();
     upstream
-        .take(32 * 1024 * 1024)
+        .take((MAX_ANTH_NON_STREAM_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read upstream failed: {}", e))?;
+    if raw.len() > MAX_ANTH_NON_STREAM_BYTES {
+        return Err("Upstream response too large".into());
+    }
     let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("Upstream returned invalid HTTP response".into());
     };
@@ -463,13 +469,45 @@ pub(crate) fn proxy_anthropic_non_stream(
     Ok(200)
 }
 
-fn read_line_retry<R: BufRead>(reader: &mut R, buf: &mut String) -> std::io::Result<usize> {
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    buf.clear();
+    let mut total = 0usize;
     loop {
-        match reader.read_line(buf) {
-            Ok(n) => return Ok(n),
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            return Ok(total);
         }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total.saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "upstream line exceeds maximum allowed length",
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(total + take);
+        }
+        let len = avail.len();
+        if total.saturating_add(len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "upstream line exceeds maximum allowed length",
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(len);
+        total += len;
     }
 }
 
@@ -488,9 +526,10 @@ pub(crate) fn proxy_anthropic_stream(
 ) -> Result<u16, String> {
     let upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
     let mut reader = BufReader::new(upstream);
-    let mut status_line = String::new();
-    let n_status = read_line_retry(&mut reader, &mut status_line)
+    let mut line_bytes = Vec::with_capacity(256);
+    let n_status = read_line_capped(&mut reader, &mut line_bytes, MAX_ANTH_HEADER_LINE_BYTES)
         .map_err(|e| format!("read upstream status failed: {}", e))?;
+    let status_line = String::from_utf8_lossy(&line_bytes).into_owned();
     if n_status == 0 || status_line.trim().is_empty() {
         return Err("Upstream closed connection without sending HTTP response".into());
     }
@@ -502,13 +541,15 @@ pub(crate) fn proxy_anthropic_stream(
     // 读取响应头并检测 Transfer-Encoding: chunked
     let mut resp_headers = String::new();
     loop {
-        let mut h = String::new();
-        match read_line_retry(&mut reader, &mut h) {
+        match read_line_capped(&mut reader, &mut line_bytes, MAX_ANTH_HEADER_LINE_BYTES) {
             Ok(0) => break,
-            Ok(_) if h.trim().is_empty() => break,
             Ok(_) => {
+                let h = String::from_utf8_lossy(&line_bytes);
+                if h.trim().is_empty() {
+                    break;
+                }
                 resp_headers.push_str(&h);
-                if resp_headers.len() > 64 * 1024 {
+                if resp_headers.len() > MAX_ANTH_HEADER_LINE_BYTES {
                     return Err("Upstream response headers too large".into());
                 }
             }
@@ -613,17 +654,15 @@ pub(crate) fn proxy_anthropic_stream(
     let mut upstream_err: Option<String> = None;
     let mut raw_line: Vec<u8> = Vec::new();
     'stream: loop {
-        match body_reader.read_until(b'\n', &mut raw_line) {
+        match read_line_capped(&mut body_reader, &mut raw_line, MAX_ANTH_SSE_LINE_BYTES) {
             Ok(0) => break,
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 upstream_err = Some(e.to_string());
                 break;
             }
         }
         let line = String::from_utf8_lossy(&raw_line).into_owned();
-        raw_line.clear();
         let trimmed = line.trim();
         if let Some(data_str) = trimmed.strip_prefix("data:").map(str::trim) {
             if data_str == "[DONE]" {
@@ -1022,5 +1061,25 @@ mod tests {
 
         proxy_t.join().unwrap();
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_read_line_capped_and_id_strip_prefix() {
+        let mut r = BufReader::new(&b"hello\nworld"[..]);
+        let mut buf = Vec::new();
+        assert_eq!(read_line_capped(&mut r, &mut buf, 16).unwrap(), 6);
+        assert_eq!(buf, b"hello\n");
+        assert_eq!(read_line_capped(&mut r, &mut buf, 16).unwrap(), 5);
+        assert_eq!(buf, b"world");
+        assert_eq!(read_line_capped(&mut r, &mut buf, 16).unwrap(), 0);
+
+        let mut r_long = BufReader::new(&b"0123456789\n"[..]);
+        let err = read_line_capped(&mut r_long, &mut buf, 5).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let oa = serde_json::json!({"id": "chatcmpl-abc", "choices": [{"message": {"content": "ok"}}]});
+        let out = openai_to_anthropic_response(&serde_json::to_vec(&oa).unwrap(), "M1").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["id"], "msg_abc");
     }
 }

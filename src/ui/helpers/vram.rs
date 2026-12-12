@@ -189,7 +189,7 @@ pub(crate) fn apply_moe_cpu_offload_weight(gpu_weight_bytes: u64, n_cpu_moe: &st
         return gpu_weight_bytes;
     }
     let ratio = (n.min(block_count) as f64 / block_count as f64) * 0.78;
-    (gpu_weight_bytes as f64 * (1.0 - ratio)) as u64
+    (gpu_weight_bytes as f64 * (1.0 - ratio)).round() as u64
 }
 
 /// Strata `kv-resident`：只有常驻 token 的 KV 占显存，其余流式放内存。
@@ -418,7 +418,7 @@ pub(crate) fn recommend_optimal_params_with_strata_caps(
 
 #[cfg(test)]
 mod vram_tests {
-    use super::{apply_ngl_gpu_weight, recommend_optimal_params};
+    use super::{apply_moe_cpu_offload_weight, apply_ngl_gpu_weight, recommend_optimal_params};
     use crate::model_store::ModelParams;
 
     #[test]
@@ -428,6 +428,15 @@ mod vram_tests {
         assert_eq!(apply_ngl_gpu_weight(total, "20", 40), 10_000_000_000);
         assert_eq!(apply_ngl_gpu_weight(total, "99", 40), total);
         assert_eq!(apply_ngl_gpu_weight(total, "", 40), total);
+    }
+
+    #[test]
+    fn test_apply_moe_cpu_offload_weight_rounds_and_clamps() {
+        assert_eq!(apply_moe_cpu_offload_weight(1000, "0", 10), 1000);
+        assert_eq!(apply_moe_cpu_offload_weight(1000, "5", 10), 610);
+        assert_eq!(apply_moe_cpu_offload_weight(1000, "10", 10), 220);
+        assert_eq!(apply_moe_cpu_offload_weight(1000, "99", 10), 220);
+        assert_eq!(apply_moe_cpu_offload_weight(1000, "5", 0), 1000);
     }
 
     #[test]

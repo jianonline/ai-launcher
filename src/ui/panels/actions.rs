@@ -330,7 +330,10 @@ impl App {
                                 .weak()
                                 .size(11.0),
                         );
-                        if ui.small_button(i18n::t("清空对话")).clicked() {
+                        if ui
+                            .add_enabled(!chat_busy, egui::Button::new(i18n::t("清空对话")).small())
+                            .clicked()
+                        {
                             clear_history = true;
                         }
                     }
@@ -378,7 +381,8 @@ impl App {
                             .desired_width((ui.available_width() - 100.0).clamp(160.0, 420.0))
                             .hint_text(i18n::t("输入一句测试提示词…")),
                     );
-                    let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = (r.lost_focus() || r.has_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let chat_busy = self
                         .quick_chat_busy
                         .load(std::sync::atomic::Ordering::SeqCst);

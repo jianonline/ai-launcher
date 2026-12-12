@@ -5,6 +5,46 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.4.9] - 2026-12-12
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **统一模型路由与 Anthropic 协议转发加固 (`src/router.rs`, `src/router_anthropic.rs`)**：
+  - `RouterHandle::reconcile` 在绑定 TCP 端口前严格校验 `1..=65535`，避免端口为 `0` 时随机绑定临时端口或返回不明确错误；`parse_http_request_head` 拒绝不含 `:` 的畸形非空请求头行；`read_full_http_request` 仅在非 chunked 请求下对 `Content-Length` 强制校验 `MAX_BODY_BYTES`；`handle_client` 在 `anthropic_to_openai_request` 转换失败返回 `400` 时同步记入路由调用日志。
+  - `openai_to_anthropic_response` 改用 `strip_prefix("chatcmpl-")` 替代 `trim_start_matches("chatcmpl-")` 防止误裁 ID 字符；`proxy_anthropic_non_stream` 改用 `MAX_ANTH_NON_STREAM_BYTES + 1` 检测并显式报错拒绝超限上游响应而非静默截断；`proxy_anthropic_stream` 新增带 `EINTR` 重试的有界行读取 `read_line_capped`（状态行/响应头 64 KiB、SSE 行 4 MiB）替换无界 `read_line`/`read_until`。
+- **设置页持久化回滚与忙态防重入 (`src/ui/settings/{engines,network,about}.rs`)**：
+  - `engines.rs` 为 `comfy_pure`、`output_path`、引擎路径清除、`strata_clear`、`commit_strata_key` 与 `switch_llama_ver` 全部补齐 `save_config()` 失败回滚（并将缓存/环境变量/API Key 副作用延后至落盘成功之后），`delete_llama_ver` 在 `bg_ui_busy` 期间给出明确提示。
+  - `network.rs` 将 `run_proxy_test` 门控在 `proxy_saved_ok` 之后避免覆盖保存失败提示；`about.rs` 在 `env_busy` 期间禁用「检测本机环境」按钮。
+- **详情页交互、A/B 测速探针与侧边栏快捷键 (`src/ui/panels/{actions,model_detail,sidebar}.rs`)**：
+  - `quick_chat_drawer` 修复单行输入框按 Enter 发送条件（`r.lost_focus() || r.has_focus()`），并在 `chat_busy` 期间禁用「清空对话」防止历史竞态。
+  - `model_detail.rs` 移除 `run_auto_ab` 就绪探针中错误的 `"127.0.0.1:8090"` 回退端口，并为 `save_live_bench` 补齐 `save_models()` 失败回滚。
+  - `sidebar.rs` 记录 `search_consumed_esc`，确保在侧边栏搜索框内按 `Esc` 仅清空搜索词而不同时退出多选模式。
+- **模型库端口保留、下载防竞态与写盘回滚 (`src/ui/library/{tools,hub,mod}.rs`)**：
+  - `tools.rs` 与 `mod.rs` 将空的 `router_port` 统一按默认 `"8000"` 计入端口保留集；`tools.rs` `do_batch_remove` 及 `mod.rs` `do_rescan_vision` / `do_prune_missing` 全部补齐 `prev_models` 失败回滚，且 `do_prune_missing` 与「一键清除缺失」按钮受 `engine_action_busy() || tune_busy` 门控；`hub.rs` 在 `hub_fetching` 期间禁用「开始下载并入库」防止基于过期文件列表发起下载。
+- **后台缓存防 panic 卡死、跨 DPI 排版、语言包去重、对话框路径与显存精度 (`src/ui/helpers/{cache,dialogs,vram}.rs`, `src/theme.rs`, `src/i18n/mod.rs`)**：
+  - `cache.rs` 新增 RAII `InFlightGuard` 覆盖全部 9 个异步后台探测线程，线程即使发生 panic 也能自动清理 `IN_FLIGHT` 避免永久卡死不刷新。
+  - `theme.rs` 将 `pixels_per_point` 纳入 `galley_key` 哈希，避免窗口跨不同缩放比例显示器移动时复用旧 DPI 排版；`i18n/mod.rs` 对规范化后相同的语言代码（如 `en_US.json` 与 `en-us.json`）在 `options` 中去重；`dialogs.rs` 跨平台对话框输出改用 `trim_end_matches(['\r', '\n'])` 保留含首尾空格的真实路径；`vram.rs` `apply_moe_cpu_offload_weight` 改用 `.round() as u64` 与 `apply_ngl_gpu_weight` 对齐。
+
+### English
+
+#### Fixed & Improved
+- **Unified Router & Anthropic proxy hardening (`src/router.rs`, `src/router_anthropic.rs`)**:
+  - Validated `1..=65535` port range in `RouterHandle::reconcile` before `TcpListener::bind`, rejected colonless non-empty headers in `parse_http_request_head`, enforced `MAX_BODY_BYTES` on `Content-Length` only when `!head.is_chunked`, and logged `400 Bad Request` via `push_router_log` when `anthropic_to_openai_request` fails.
+  - Replaced `trim_start_matches("chatcmpl-")` with `strip_prefix("chatcmpl-")` in `openai_to_anthropic_response`, returned an explicit error instead of silently truncating oversized non-stream upstream responses (>32 MiB) in `proxy_anthropic_non_stream`, and replaced unbounded `read_line`/`read_until` in `proxy_anthropic_stream` with bounded `EINTR`-retrying `read_line_capped` (64 KiB headers, 4 MiB SSE lines).
+- **Settings save-failure rollbacks & busy gating (`src/ui/settings/{engines,network,about}.rs`)**:
+  - Added `save_config()` rollback and deferred cache/env/API-key side effects across `comfy_pure`, `output_path`, engine path clear actions, `strata_clear`, `commit_strata_key`, and `switch_llama_ver`, plus a busy toast when `delete_llama_ver` collides with `bg_ui_busy`.
+  - Gated `run_proxy_test` on `proxy_saved_ok` in `network.rs` and disabled the environment probe button while `env_busy` is active in `about.rs`.
+- **Detail interactions, A/B bench probe & sidebar Escape handling (`src/ui/panels/{actions,model_detail,sidebar}.rs`)**:
+  - Fixed Enter-to-send in `quick_chat_drawer` (`r.lost_focus() || r.has_focus()`) and disabled clearing chat history while `chat_busy`; removed the erroneous `"127.0.0.1:8090"` fallback in `run_auto_ab` and added `save_models()` rollback in `save_live_bench`; prevented `Escape` inside `sidebar_search` from also exiting `sidebar_multi_mode`.
+- **Library port reservation, hub fetch guard & save rollbacks (`src/ui/library/{tools,hub,mod}.rs`)**:
+  - Resolved empty `router_port` to `"8000"` in reserved/used port sets (`tools.rs`, `mod.rs`), added `prev_models` rollback on `save_models()` failure in `do_batch_remove`, `do_rescan_vision`, and `do_prune_missing`, gated `do_prune_missing` on `engine_action_busy() || tune_busy`, and disabled Hub download start while `hub_fetching` is active.
+- **Panic-safe async cache, DPI-aware galley keys, i18n dedup, dialog paths & VRAM rounding (`src/ui/helpers/{cache,dialogs,vram}.rs`, `src/theme.rs`, `src/i18n/mod.rs`)**:
+  - Added an RAII `InFlightGuard` across all 9 background probe threads in `cache.rs` so panics never leave keys permanently stuck in `IN_FLIGHT`.
+  - Included `pixels_per_point` in `theme::galley_key`, deduplicated normalized language codes (e.g. `en_US.json` + `en-us.json`) in `i18n::reload_packs_from`, switched dialog output parsing in `dialogs.rs` to `trim_end_matches(['\r', '\n'])` to preserve paths with leading/trailing spaces, and used `.round() as u64` in `apply_moe_cpu_offload_weight`.
+
+---
+
 ## [v1.4.8] - 2026-12-12
 
 ### 简体中文

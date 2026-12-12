@@ -30,6 +30,7 @@ impl App {
             .checkbox(&mut pure, i18n::t("纯净模式：不加载会接管整个网页界面的插件"))
             .changed()
         {
+            let prev = self.config.comfy_pure;
             self.config.comfy_pure = pure;
             if self.save_config() {
                 self.set_msg(
@@ -40,6 +41,8 @@ impl App {
                     },
                     false,
                 );
+            } else {
+                self.config.comfy_pure = prev;
             }
         }
         ui.label(
@@ -255,13 +258,18 @@ impl App {
                 do_save = true;
             }
             if do_save {
+                let prev = self.config.output_path.clone();
                 let v = self.output_path_buf.trim().to_string();
                 self.config.output_path = v.clone();
-                self.output_path_buf = v.clone();
-                self.output_path_synced = v;
                 if self.save_config() {
+                    self.output_path_buf = v.clone();
+                    self.output_path_synced = v;
                     let now = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
                     self.set_msg(crate::tf!("出图目录已保存：{}", now), false);
+                } else {
+                    self.config.output_path = prev.clone();
+                    self.output_path_buf = prev.clone();
+                    self.output_path_synced = prev;
                 }
             }
         }
@@ -276,24 +284,25 @@ impl App {
         // 处理动作（在借用结束后）
         for (i, pick, clear) in actions {
             if clear {
-                match i {
-                    0 => {
-                        self.config.llama_path.clear();
-                        self.llama_ver = None;
+                let prev = match i {
+                    0 => std::mem::take(&mut self.config.llama_path),
+                    1 => std::mem::take(&mut self.config.sd_path),
+                    _ => std::mem::take(&mut self.config.comfy_path),
+                };
+                if self.save_config() {
+                    match i {
+                        0 => self.llama_ver = None,
+                        1 => self.sd_ver = None,
+                        _ => self.comfy_ver = None,
                     }
-                    1 => {
-                        self.config.sd_path.clear();
-                        self.sd_ver = None;
-                    }
-                    _ => {
-                        self.config.comfy_path.clear();
-                        self.comfy_ver = None;
-                    }
-                }
-                let saved = self.save_config();
-                self.sync_path_env_files();
-                if saved {
+                    self.sync_path_env_files();
                     self.set_msg(i18n::t("已清除，恢复默认值"), false);
+                } else {
+                    match i {
+                        0 => self.config.llama_path = prev,
+                        1 => self.config.sd_path = prev,
+                        _ => self.config.comfy_path = prev,
+                    }
                 }
             } else if pick {
                 let slot = i as u8;
@@ -675,28 +684,29 @@ impl App {
 
 
         if strata_clear {
-            self.config.strata_path.clear();
-            if let Ok(mut g) = self.strata_slot.lock() {
-                *g = None;
-            }
-            if let Ok(mut g) = self.strata_engines.lock() {
-                *g = None;
-            }
-            if let Ok(mut g) = self.strata_archs_cache.lock() {
-                *g = None;
-            }
-            if let Ok(mut g) = self.strata_latest.lock() {
-                *g = None;
-            }
-            self.router_strata_synced = false;
-            system::set_strata_hint("");
-            invalidate_strata_engine_exe_cache();
-            script::invalidate_strata_config_match_cache();
-            crate::ui::invalidate_matched_strata_cfg_cache();
-            let saved = self.save_config();
-            self.sync_path_env_files();
-            if saved {
+            let prev = std::mem::take(&mut self.config.strata_path);
+            if self.save_config() {
+                if let Ok(mut g) = self.strata_slot.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = self.strata_engines.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = self.strata_archs_cache.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = self.strata_latest.lock() {
+                    *g = None;
+                }
+                self.router_strata_synced = false;
+                system::set_strata_hint("");
+                invalidate_strata_engine_exe_cache();
+                script::invalidate_strata_config_match_cache();
+                crate::ui::invalidate_matched_strata_cfg_cache();
+                self.sync_path_env_files();
                 self.set_msg(i18n::t("已清除 Strata 路径，恢复自动识别"), false);
+            } else {
+                self.config.strata_path = prev;
             }
         } else if strata_pick {
             self.spawn_picker(ui.ctx(), || BgUiResult::PickedDir {
@@ -772,11 +782,12 @@ impl App {
                 self.strata_api_key_cfg_buf = self.config.strata_api_key.clone();
                 self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
             } else {
+                let prev = self.config.strata_api_key.clone();
                 self.config.strata_api_key = v.clone();
-                self.strata_api_key_cfg_buf = v.clone();
-                self.strata_api_key_cfg_synced = v.clone();
-                script::set_strata_api_key(&v);
                 if self.save_config() {
+                    self.strata_api_key_cfg_buf = v.clone();
+                    self.strata_api_key_cfg_synced = v.clone();
+                    script::set_strata_api_key(&v);
                     self.set_msg(
                         if v.is_empty() {
                             i18n::t("已清除全局 Strata API Key（恢复各模型默认设置）")
@@ -785,6 +796,10 @@ impl App {
                         },
                         false,
                     );
+                } else {
+                    self.config.strata_api_key = prev.clone();
+                    self.strata_api_key_cfg_buf = prev.clone();
+                    self.strata_api_key_cfg_synced = prev;
                 }
             }
         }
@@ -1043,12 +1058,14 @@ impl App {
             } else {
                 ver.tag.clone()
             };
-            self.config.llama_path = pstr;
-            self.llama_ver = None;
-            self.confirm_del_llama_ver = None;
+            let prev = std::mem::replace(&mut self.config.llama_path, pstr);
             if self.save_config() {
+                self.llama_ver = None;
+                self.confirm_del_llama_ver = None;
                 self.sync_path_env_files();
                 self.set_msg(crate::tf!("已切换 llama.cpp 到 {}", label), false);
+            } else {
+                self.config.llama_path = prev;
             }
         }
         if let Some(ver) = delete_llama_ver {
@@ -1082,6 +1099,8 @@ impl App {
                     }
                     ctx2.request_repaint();
                 });
+            } else {
+                self.set_msg(i18n::t("后台任务正在执行，请稍后再试"), true);
             }
         }
 

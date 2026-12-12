@@ -5,9 +5,10 @@ use crate::*;
 impl App {
     /// 设置 · 关于：环境检测、界面诊断、版本与致谢。
     pub(super) fn settings_about(&mut self, ui: &mut egui::Ui) {
+                let env_busy = self.env_busy.load(std::sync::atomic::Ordering::SeqCst);
                 ui.horizontal(|ui| {
                     if ui
-                        .button(i18n::t("检测本机环境"))
+                        .add_enabled(!env_busy, egui::Button::new(i18n::t("检测本机环境")))
                         .on_hover_text(i18n::t("系统 / CPU / 内存 / 显卡 / 磁盘 / 各引擎 / 端口 / 局域网"))
                         .clicked()
                         && !self.env_busy.swap(true, std::sync::atomic::Ordering::SeqCst)

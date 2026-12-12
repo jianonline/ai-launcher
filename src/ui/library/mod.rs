@@ -275,6 +275,8 @@ impl App {
             }
             if missing_top_n > 0 {
                 let confirming = self.confirm_prune_missing.is_some();
+                let prune_busy = self.engine_action_busy()
+                    || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let btn = if confirming {
                     egui::Button::new(
                         egui::RichText::new(crate::tf!(
@@ -291,7 +293,7 @@ impl App {
                     )
                 };
                 if ui
-                    .add(btn)
+                    .add_enabled(!prune_busy, btn)
                     .on_hover_text(i18n::t(
                         "连续点击两次，从模型库中移除磁盘上已不存在的条目（不会删除任何文件，运行/加载中的条目会跳过）",
                     ))
@@ -367,6 +369,7 @@ impl App {
             }
         }
         if do_rescan_vision {
+            let prev_models = self.model_store.models.clone();
             let mut linked = 0usize;
             let mut cleared = 0usize;
             let mut comp_linked = 0usize;
@@ -376,26 +379,30 @@ impl App {
                 cleared += c;
                 comp_linked += cl;
             }
-            if (linked > 0 || cleared > 0 || comp_linked > 0) && self.save_models() {
-                self.edit_key = None;
-                let msg = if comp_linked > 0 {
-                    crate::tf!(
-                        "已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用",
-                        linked,
-                        comp_linked,
-                        cleared
-                    )
-                } else {
-                    match (linked, cleared) {
-                        (l, c) if l > 0 && c > 0 => {
-                            crate::tf!("已为 {} 个模型关联同目录视觉文件，并清理 {} 条失效视觉引用", l, c)
+            if linked > 0 || cleared > 0 || comp_linked > 0 {
+                if self.save_models() {
+                    self.edit_key = None;
+                    let msg = if comp_linked > 0 {
+                        crate::tf!(
+                            "已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用",
+                            linked,
+                            comp_linked,
+                            cleared
+                        )
+                    } else {
+                        match (linked, cleared) {
+                            (l, c) if l > 0 && c > 0 => {
+                                crate::tf!("已为 {} 个模型关联同目录视觉文件，并清理 {} 条失效视觉引用", l, c)
+                            }
+                            (l, _) if l > 0 => crate::tf!("已为 {} 个模型自动关联同目录视觉文件", l),
+                            (_, c) => crate::tf!("已清理 {} 条失效视觉文件引用", c),
                         }
-                        (l, _) if l > 0 => crate::tf!("已为 {} 个模型自动关联同目录视觉文件", l),
-                        (_, c) => crate::tf!("已清理 {} 条失效视觉文件引用", c),
-                    }
-                };
-                self.set_msg(msg, false);
-            } else if linked == 0 && cleared == 0 && comp_linked == 0 {
+                    };
+                    self.set_msg(msg, false);
+                } else {
+                    self.model_store.models = prev_models;
+                }
+            } else {
                 self.set_msg(i18n::t("未发现新的同目录视觉文件"), false);
             }
         }
@@ -509,7 +516,8 @@ impl App {
                 self.config.lan_port_draw.clone(),
             ];
             if self.config.router_enabled {
-                reserved.push(self.config.router_port.clone());
+                let rp = self.config.router_port.trim();
+                reserved.push(if rp.is_empty() { "8000".to_string() } else { rp.to_string() });
             }
             let strata_hint = {
                 let cached = self.strata_bin_cached();
@@ -718,6 +726,13 @@ impl App {
         });
 
         if do_prune_missing {
+            if self.engine_action_busy()
+                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.set_msg(i18n::t("正在启动、切换、测速或调优中，稍后再清除缺失条目"), true);
+                return;
+            }
+            let prev_models = self.model_store.models.clone();
             let mut targets: Vec<String> = Vec::new();
             for (idx, m) in self.model_store.models.iter().enumerate() {
                 let (exists, _) = status_all[idx];
@@ -733,20 +748,14 @@ impl App {
                 }
             }
             if removed > 0 {
-                // 「文件缺失」筛选下清空后列表会变空，自动回到「全部」
-                if self.library_filter == 7 {
-                    self.library_filter = 0;
-                }
                 if self.save_models() {
+                    // 「文件缺失」筛选下清空后列表会变空，自动回到「全部」
+                    if self.library_filter == 7 {
+                        self.library_filter = 0;
+                    }
                     self.set_msg(crate::tf!("已清除 {} 个文件缺失的模型条目", removed), false);
                 } else {
-                    self.set_msg(
-                        crate::tf!(
-                            "已从界面清除 {} 个条目，但写入 models.json 失败，重启后会恢复",
-                            removed
-                        ),
-                        true,
-                    );
+                    self.model_store.models = prev_models;
                 }
                 return;
             }

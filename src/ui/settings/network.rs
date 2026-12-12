@@ -646,6 +646,7 @@ impl App {
                 ui.spinner();
             }
         });
+        let mut proxy_saved_ok = true;
         if commit_proxy {
             let v: String = self
                 .proxy_buf
@@ -654,21 +655,20 @@ impl App {
                 .filter(|c| !c.is_control())
                 .collect();
             self.proxy_buf = v.clone();
-            let mut saved_ok = true;
             if v != self.config.proxy {
                 let prev = self.config.proxy.clone();
                 self.config.proxy = v.clone();
                 self.proxy_synced = v.clone();
                 engine::set_proxy(&v);
-                saved_ok = self.save_config();
-                if !saved_ok {
+                proxy_saved_ok = self.save_config();
+                if !proxy_saved_ok {
                     self.config.proxy = prev.clone();
                     self.proxy_buf = prev.clone();
                     self.proxy_synced = prev;
                     engine::set_proxy(&self.config.proxy);
                 }
             }
-            if saved_ok && proxy_save_btn && !run_proxy_test {
+            if proxy_saved_ok && proxy_save_btn && !run_proxy_test {
                 self.set_msg(
                     if self.config.proxy.is_empty() {
                         i18n::t("已清除代理（恢复直连）")
@@ -679,7 +679,7 @@ impl App {
                 );
             }
         }
-        if run_proxy_test {
+        if run_proxy_test && proxy_saved_ok {
             let p = self.config.proxy.clone();
             if self.spawn_bg_ui(ui.ctx(), move || {
                 let (ok, msg) = system::test_proxy(&p);
