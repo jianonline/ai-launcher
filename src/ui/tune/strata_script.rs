@@ -558,16 +558,19 @@ impl App {
             }
         } else if self.strata_params_saved.as_ref() != Some(&p_snapshot)
             && self.autosave_ready(ui.ctx())
+            && self.tune_autosave_retry_ready(ui.ctx())
         {
             if let Some(cfg) = self.strata_cfg_path.clone() {
                 match script::save_strata_params_to_config(&cfg, &p_snapshot) {
                     Ok(_) => {
                         self.strata_params_saved = Some(p_snapshot);
+                        self.clear_tune_autosave_retry();
                         invalidate_matched_strata_cfg_cache();
                         invalidate_script_health_cache(&s.path);
                     }
                     Err(e) => {
-                        self.strata_params_saved = Some(p_snapshot);
+                        // 保留 dirty 快照差异，并延迟重试，避免失败时每帧刷盘。
+                        self.schedule_tune_autosave_retry(ui.ctx());
                         strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
                     }
                 }
@@ -578,18 +581,22 @@ impl App {
                     match s.write_content(&fresh) {
                         Ok(_) => {
                             self.strata_params_saved = Some(p_snapshot);
+                            self.clear_tune_autosave_retry();
                             invalidate_script_health_cache(&s.path);
                         }
                         Err(e) => {
-                            self.strata_params_saved = Some(p_snapshot);
+                            // 保留 dirty 快照差异，并延迟重试，避免失败时每帧刷盘。
+                            self.schedule_tune_autosave_retry(ui.ctx());
                             strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
                         }
                     }
                 } else {
                     self.strata_params_saved = Some(p_snapshot);
+                    self.clear_tune_autosave_retry();
                 }
             } else {
                 self.strata_params_saved = Some(p_snapshot);
+                self.clear_tune_autosave_retry();
             }
         }
         if let Some((mname, sp)) = sync_strata_to_model {

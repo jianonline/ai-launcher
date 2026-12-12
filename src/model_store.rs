@@ -787,12 +787,26 @@ pub struct TunePreset {
     pub params: ModelParams,
 }
 
+fn presets_or_default<'de, D>(deserializer: D) -> Result<Vec<TunePreset>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let Some(items) = value.as_array() else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .iter()
+        .filter_map(|item| serde_json::from_value::<TunePreset>(item.clone()).ok())
+        .collect())
+}
+
 /// 模型库（多个 llama / Strata 模型及自定义调参预设）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelStore {
     #[serde(default)]
     pub models: Vec<LlamaModel>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "presets_or_default")]
     pub presets: Vec<TunePreset>,
 }
 
@@ -863,7 +877,7 @@ impl ModelStore {
         }
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        crate::config::atomic_write(&path, text.as_bytes())
+        crate::config::atomic_write_private(&path, text.as_bytes())
     }
 
     /// 同步所有已启用引擎隔离舱模型的当前生效配置。
@@ -1351,5 +1365,26 @@ mod tests {
         let lb = m.llama_profile.as_ref().unwrap().bench.as_ref().unwrap();
         assert!((lb.tg_tps - 108.5).abs() < 0.01);
         assert_eq!(lb.ttft_ms, 220);
+    }
+
+    #[test]
+    fn damaged_presets_do_not_discard_valid_models() {
+        let with_bad_item: ModelStore = serde_json::from_str(
+            r#"{"models":[{"name":"keep-me","path":"/models/keep.gguf"}],"presets":[null,{"name":"valid","engine":"llama","params":{}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_bad_item.models.len(), 1);
+        assert_eq!(with_bad_item.models[0].name, "keep-me");
+        assert_eq!(with_bad_item.presets.len(), 1);
+        assert_eq!(with_bad_item.presets[0].name, "valid");
+
+        for malformed in ["null", "{}", "\"not-an-array\""] {
+            let json = format!(
+                r#"{{"models":[{{"name":"keep-me","path":"/models/keep.gguf"}}],"presets":{malformed}}}"#
+            );
+            let store: ModelStore = serde_json::from_str(&json).unwrap();
+            assert_eq!(store.models.len(), 1, "presets shape: {malformed}");
+            assert!(store.presets.is_empty(), "presets shape: {malformed}");
+        }
     }
 }

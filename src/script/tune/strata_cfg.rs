@@ -1511,13 +1511,17 @@ pub fn convert_script_to_strata_config(
     if !v.get("args").is_some_and(|a| a.is_array()) {
         return Err(crate::i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）").to_string());
     }
-    let port = load_strata_port_from_config(cfg_json).unwrap_or_else(|| {
-        if sc.port.trim().is_empty() {
-            "8080".to_string()
-        } else {
-            sc.port.trim().to_string()
-        }
-    });
+    let configured_port = sc
+        .port
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|value| *value > 0)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "8080".to_string());
+    let port = load_strata_port_from_config(cfg_json)
+        .filter(|value| value.parse::<u16>().is_ok_and(|port| port > 0))
+        .unwrap_or(configured_port);
     let cwd = v.get("cwd").and_then(|s| s.as_str()).unwrap_or("");
     let (work_dir, python, server_py) = resolve_strata_server_entry(cwd, strata_hint);
     let _ = repair_stale_strata_config_cwd(cfg_json, &work_dir);
@@ -1546,6 +1550,9 @@ pub fn convert_script_to_strata_config(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
+    let bat_num = crate::script::sanitize_bat_metadata_value(&num);
+    let bat_name = crate::script::sanitize_bat_metadata_value(&name);
+    let bat_note = crate::script::sanitize_bat_metadata_value(&existing_note);
     let content = if is_bat {
         let cd_line = if work_dir.is_empty() {
             String::new()
@@ -1556,7 +1563,7 @@ pub fn convert_script_to_strata_config(
         let srv_q = escape_bat_quoted(&server_py);
         let json_q = escape_bat_quoted(&abs_json);
         format!(
-            "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {existing_note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{py_q}\" \"{srv_q}\" --engine strata --config \"{json_q}\" --host %LAN_HOST% --port %PORT%\r\n"
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\nrem @num {bat_num}\r\nrem @name {bat_name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {bat_note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{py_q}\" \"{srv_q}\" --engine strata --config \"{json_q}\" --host %LAN_HOST% --port %PORT%\r\n"
         )
     } else {
         let cd_line = if work_dir.is_empty() {
@@ -2448,6 +2455,10 @@ pub fn import_strata_json_config(
 
     let safe_meta_name = sanitize_meta_line(&model_name);
     let note = sanitize_meta_line(&format!("从 Strata 配置导入：{}", json_fname));
+    let (bat_meta_name, bat_note) = (
+        crate::script::sanitize_bat_metadata_value(&safe_meta_name),
+        crate::script::sanitize_bat_metadata_value(&note),
+    );
     let content = if cfg!(windows) {
         let cd_line = if work_dir.is_empty() {
             String::new()
@@ -2458,7 +2469,7 @@ pub fn import_strata_json_config(
         let srv_q = escape_bat_quoted(&server_py);
         let json_q = escape_bat_quoted(&abs_json);
         format!(
-            "@echo off\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {safe_meta_name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{py_q}\" \"{srv_q}\" --engine strata --config \"{json_q}\" --host %LAN_HOST% --port %PORT%\r\n"
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nchcp 65001 >nul\r\nrem @num {num}\r\nrem @name {bat_meta_name}\r\nrem @kind strata\r\nrem @port {port}\r\nrem @note {bat_note}\r\n\r\nset \"PORT={port}\"\r\nif \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"\r\n{cd_line}\"{py_q}\" \"{srv_q}\" --engine strata --config \"{json_q}\" --host %LAN_HOST% --port %PORT%\r\n"
         )
     } else {
         let cd_line = if work_dir.is_empty() {

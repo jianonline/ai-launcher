@@ -5,6 +5,36 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.0] - 2026-12-13
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **路由层资源耗尽与慢客户端防护 (`src/router.rs`)**：新增每客户端 permit 上限 64、全局请求体预算 128 MiB、chunk 数上限 65536、请求总读取时限 120 秒与分块流式解码；停止标志贯穿读取循环，30 秒写超时防挂死。
+- **Unix 引擎更新备份恢复 (`src/engine.rs`)**：更新前先识别并恢复中断残留的 latest/备份目录，不再因先删除 `latest.old` / `_rot_latest` 而丢失唯一完整安装。
+- **配置文件权限 (`src/config.rs`, `src/model_store.rs`, `src/script/launch/export.rs`)**：新增 `atomic_write_private`，敏感配置以 0600 模式创建写入，覆盖 GitHub/HF token、模型库与导出备份。
+- **模型库损坏预设容错 (`src/model_store.rs`)**：presets 单项损坏/null/字符串不再连累整个模型库退化为空。
+- **异步扫描结果防过期 (`src/ui/panels/model_form.rs`, `src/ui/tune/model_strata.rs`, `src/ui/library/mod.rs`, `src/ui/panels/bg_results.rs`)**：后台任务携带捕获时的模型路径，消费时校验，路径已变则丢弃，避免旧结果覆盖新模型。
+- **UI 跨文件半提交回滚**：备份导入改两阶段提交（磁盘先落盘、失败回滚 config）；Strata JSON 快照式回滚用于体检修复与统一指向；保存失败同时失效缓存并提示，不再出现 config/models 不一致。
+- **导出批处理注入防护 (`src/script/mod.rs`, `src/script/launch/export.rs`, `src/script/tune/strata_cfg.rs`)**：BAT 元数据剥离 CMD 元字符、启用 `DisableDelayedExpansion`、端口严格校验 u16；危险值直接拒绝写入。
+- **运行中模型身份保护 (`src/ui/panels/model_form.rs`)**：模型运行中禁用端口/路径编辑与浏览按钮，保存路径也拦截变更，防止运行态与配置脱锚。
+- **调参页自动保存可靠性 (`src/ui/tune/llama_script.rs`, `src/ui/tune/strata_script.rs`)**：写盘失败保留脏状态并 2 秒后重试，API Key 非法不再标记为已保存。
+
+### English
+
+#### Fixed & Improved
+- **Router resource exhaustion & slow-client protection (`src/router.rs`)**: added a 64-client permit cap, 128 MiB global body budget, 65,536-chunk limit, 120 s request deadline, streaming chunked decoding, stop-flag propagation, and a 30 s write timeout.
+- **Unix engine update recovery (`src/engine.rs`)**: validate and recover interrupted latest/backup directories before cleanup instead of deleting the only complete install (`latest.old` / `_rot_latest`).
+- **Private config permissions (`src/config.rs`, `src/model_store.rs`, `src/script/launch/export.rs`)**: introduced `atomic_write_private` so token-bearing config, model store, and backups are created with mode 0600.
+- **Damaged preset tolerance (`src/model_store.rs`)**: malformed/null/string preset entries no longer wipe the whole model library.
+- **Stale async scan results (`src/ui/panels/model_form.rs`, `src/ui/tune/model_strata.rs`, `src/ui/library/mod.rs`, `src/ui/panels/bg_results.rs`)**: background results carry the captured model path and are discarded when the path no longer matches.
+- **Cross-file UI rollback**: two-phase backup import (disk first, config rollback on failure) and snapshot-based Strata JSON rollback for auto-fix/unify actions; caches are invalidated on failure.
+- **Batch export injection hardening (`src/script/mod.rs`, `src/script/launch/export.rs`, `src/script/tune/strata_cfg.rs`)**: sanitized CMD metacharacters, `DisableDelayedExpansion`, strict u16 port validation, and rejection of dangerous metadata values.
+- **Running-model identity lock (`src/ui/panels/model_form.rs`)**: port/path fields and browse are disabled while running, with a save-time guard.
+- **Reliable tune autosave (`src/ui/tune/llama_script.rs`, `src/ui/tune/strata_script.rs`)**: failed writes remain dirty and retry after 2 s; invalid API keys no longer count as saved.
+
+---
+
 ## [v1.4.9] - 2026-12-12
 
 ### 简体中文

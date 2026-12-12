@@ -236,8 +236,11 @@ impl App {
                     let prev_models = self.model_store.models.clone();
                     let mut updated = 0usize;
                     let mut arch_changed = false;
-                    for (name, fsz, arch) in items {
-                        if let Some(m) = self.model_store.models.iter_mut().find(|x| x.name == name) {
+                    for (name, scanned_path, fsz, arch) in items {
+                        if let Some(m) = self.model_store.models.iter_mut().find(|x| {
+                            x.name == name
+                                && crate::ui::library::same_model_path(&x.path, &scanned_path)
+                        }) {
                             invalidate_gguf_meta_cache(&m.path);
                             let mut changed = false;
                             if fsz > 0 && m.file_size != fsz {
@@ -630,6 +633,7 @@ impl App {
                 }
                 BgUiResult::AutoScanModelCompanions {
                     model_name,
+                    model_path,
                     shard,
                     mmproj,
                 } => {
@@ -645,6 +649,16 @@ impl App {
                         .iter()
                         .position(|x| x.name == model_name)
                     {
+                        let stored_path_matches = crate::ui::library::same_model_path(
+                            &self.model_store.models[idx].path,
+                            &model_path,
+                        );
+                        let edit_path_matches = !editing
+                            || crate::ui::library::same_model_path(&self.edit_path, &model_path);
+                        if !stored_path_matches || !edit_path_matches {
+                            self.set_msg(i18n::t("扫描结果已过期，未修改模型"), true);
+                            continue;
+                        }
                         let prev = self.model_store.models[idx].clone();
                         let mut found_any = false;
                         let mut new_shard: Option<String> = None;
@@ -693,7 +707,7 @@ impl App {
                         self.set_msg(i18n::t("未发现可自动绑定的 ngram / 视觉文件"), false);
                     }
                 }
-                BgUiResult::AutoFindSharedPle { model_name, ple } => {
+                BgUiResult::AutoFindSharedPle { model_name, model_path, ple } => {
                     if let Some(found_ple) = ple {
                         let mkey = format!("m:{}", model_name);
                         let prefix = format!("{}|", mkey);
@@ -701,13 +715,23 @@ impl App {
                             .edit_key
                             .as_deref()
                             .is_some_and(|k| k == mkey || k.starts_with(&prefix));
-                        invalidate_file_exists_cache(&found_ple);
                         if let Some(idx) = self
                             .model_store
                             .models
                             .iter()
                             .position(|x| x.name == model_name)
                         {
+                            let stored_path_matches = crate::ui::library::same_model_path(
+                                &self.model_store.models[idx].path,
+                                &model_path,
+                            );
+                            let edit_path_matches = !editing
+                                || crate::ui::library::same_model_path(&self.edit_path, &model_path);
+                            if !stored_path_matches || !edit_path_matches {
+                                self.set_msg(i18n::t("扫描结果已过期，未修改模型"), true);
+                                continue;
+                            }
+                            invalidate_file_exists_cache(&found_ple);
                             let prev = self.model_store.models[idx].clone();
                             let entry = &mut self.model_store.models[idx];
                             invalidate_file_exists_cache(&entry.params.ple_gguf);
@@ -873,6 +897,28 @@ impl App {
                             let snap_name = config::snapshot_before_import(&self.config, &self.model_store)
                                 .ok()
                                 .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
+                            // 两阶段提交：先把备份原子写入两份磁盘文件，任一失败就回滚已写入的一半；
+                            // 磁盘全部提交成功后才改内存与 UI 状态，避免跨文件半提交。
+                            config::Config::clear_load_io_error();
+                            model_store::ModelStore::clear_load_io_error();
+                            let ok1 = bak.config.save().is_ok();
+                            let ok2 = if ok1 { bak.models.save().is_ok() } else { false };
+                            if !ok1 || !ok2 {
+                                if ok1 {
+                                    // 内存里仍是旧配置，用它回滚已写入的新 config.json
+                                    let _ = self.config.save();
+                                }
+                                self.set_msg(
+                                    match snap_name {
+                                        Some(sn) => crate::tf!(
+                                            "导入备份失败：磁盘写入未全部成功，已回滚（原配置已快照为 {}）",
+                                            sn
+                                        ),
+                                        None => "导入备份失败：磁盘写入未全部成功，已回滚".to_string(),
+                                    },
+                                    true,
+                                );
+                            } else {
                             self.config = bak.config;
                             self.model_store = bak.models;
                             engine::set_proxy(&self.config.proxy);
@@ -961,26 +1007,21 @@ impl App {
                                     self.selected = None;
                                 }
                             }
-                            config::Config::clear_load_io_error();
-                            model_store::ModelStore::clear_load_io_error();
-                            let ok1 = self.save_config();
-                            let ok2 = self.save_models();
                             self.sync_path_env_files();
                             self.sync_router();
                             self.refresh();
-                            if ok1 && ok2 {
-                                let msg = match snap_name {
-                                    Some(sn) => crate::tf!(
-                                        "已还原配置备份（共 {} 个模型；原配置已快照为 {}）",
-                                        self.model_store.models.len(),
-                                        sn
-                                    ),
-                                    None => crate::tf!(
-                                        "已还原配置备份（共 {} 个模型）",
-                                        self.model_store.models.len()
-                                    ),
-                                };
-                                self.set_msg(msg, false);
+                            let msg = match snap_name {
+                                Some(sn) => crate::tf!(
+                                    "已还原配置备份（共 {} 个模型；原配置已快照为 {}）",
+                                    self.model_store.models.len(),
+                                    sn
+                                ),
+                                None => crate::tf!(
+                                    "已还原配置备份（共 {} 个模型）",
+                                    self.model_store.models.len()
+                                ),
+                            };
+                            self.set_msg(msg, false);
                             }
                         }
                         Err(e) => self.set_msg(crate::tf!("导入备份失败：{}", e), true),

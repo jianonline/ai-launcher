@@ -2,6 +2,27 @@
 
 use super::*;
 
+/// 写 Strata JSON 前快照原文，供 models.json 保存失败时整体回滚，避免跨文件半提交。
+fn snapshot_strata_cfg_contents(paths: impl Iterator<Item = std::path::PathBuf>) -> Vec<(std::path::PathBuf, String)> {
+    let mut out: Vec<(std::path::PathBuf, String)> = Vec::new();
+    for p in paths {
+        if out.iter().any(|(q, _)| *q == p) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            out.push((p, text));
+        }
+    }
+    out
+}
+
+fn restore_strata_cfg_contents(snaps: &[(std::path::PathBuf, String)]) -> usize {
+    snaps
+        .iter()
+        .filter(|(p, text)| crate::config::atomic_write(p, text.as_bytes()).is_ok())
+        .count()
+}
+
 impl App {
     pub(super) fn render_leftover_and_dup_panels(
         &mut self,
@@ -101,6 +122,11 @@ impl App {
                     }
                 };
                 let prev_models = self.model_store.models.clone();
+                // StrataConfigDrift 修复会直接写 strata-*.json；先快照全部可能被写的配置，
+                // models.json 落盘失败时恢复原文，避免「JSON 已改、模型库仍旧」的半提交。
+                let cfg_snaps = snapshot_strata_cfg_contents(self.model_store.models.iter().filter_map(|m| {
+                    script::find_installed_strata_config_for_model(&m.path, &strata_hint)
+                }));
                 let mut used_ports =
                     collect_used_ports(&self.model_store.models, &self.scripts, &reserved);
                 let mut fixed = 0usize;
@@ -137,7 +163,18 @@ impl App {
                         self.set_msg(crate::tf!("已自动修复 {} 项体检问题", fixed), false);
                     } else {
                         self.model_store.models = prev_models;
+                        let restored = restore_strata_cfg_contents(&cfg_snaps);
+                        for (p, _) in &cfg_snaps {
+                            invalidate_strata_cfg_companions_cache(p);
+                        }
+                        crate::ui::invalidate_matched_strata_cfg_cache();
                         do_re_audit = true;
+                        if restored < cfg_snaps.len() {
+                            self.set_msg(
+                                i18n::t("修复失败：模型库保存未成功，部分 Strata 配置 JSON 也未能回滚，请手动检查"),
+                                true,
+                            );
+                        }
                     }
                 } else {
                     self.set_msg(i18n::t("选定项暂无可自动变更的字段（运行中模型不会自动换端口）"), false);
@@ -358,6 +395,14 @@ impl App {
                 if let Some(g) = self.dup_companions.get(gi).cloned() {
                     if let Some(canonical) = g.paths.first() {
                         let prev_models = self.model_store.models.clone();
+                        // Strata JSON 会先于 models.json 落盘；快照原文，保存失败时回滚。
+                        let cfg_snaps = snapshot_strata_cfg_contents(self.scripts.iter().filter(|s| s.kind == ScriptKind::Strata).filter_map(|s| {
+                            s.strata_config
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                .map(std::path::PathBuf::from)
+                        }));
                         let redundant = &g.paths[1..];
                         let mut updated_models = 0usize;
                         for m in self.model_store.models.iter_mut() {
@@ -416,6 +461,21 @@ impl App {
                             self.dup_companions.remove(gi);
                         } else {
                             self.model_store.models = prev_models;
+                            let restored = restore_strata_cfg_contents(&cfg_snaps);
+                            for (p, _) in &cfg_snaps {
+                                invalidate_strata_cfg_companions_cache(p);
+                            }
+                            crate::ui::invalidate_matched_strata_cfg_cache();
+                            crate::ui::invalidate_matched_strata_cfg_cache();
+                            for s in self.scripts.iter().filter(|s| s.kind == ScriptKind::Strata) {
+                                invalidate_script_health_cache(&s.path);
+                            }
+                            if restored < cfg_snaps.len() {
+                                self.set_msg(
+                                    i18n::t("统一指向失败：模型库保存未成功，部分 Strata 配置 JSON 也未能回滚，请手动检查"),
+                                    true,
+                                );
+                            }
                         }
                         if (updated_models > 0 || updated_cfgs > 0) && models_saved {
                             if updated_models > 0 {

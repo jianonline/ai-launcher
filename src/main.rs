@@ -176,7 +176,7 @@ pub(crate) enum BgUiResult {
         from_folder: bool,
     },
     StartupSyncModels(Vec<ScannedModel>),
-    RefreshedModelsMeta(Vec<(String, u64, String)>),
+    RefreshedModelsMeta(Vec<(String, String, u64, String)>),
     DuplicateCompanions(Vec<DuplicateCompanionGroup>),
     ScannedLeftoverFiles(Vec<(std::path::PathBuf, u64)>),
     CleanedLeftoverFiles {
@@ -195,11 +195,13 @@ pub(crate) enum BgUiResult {
     },
     AutoScanModelCompanions {
         model_name: String,
+        model_path: String,
         shard: Option<String>,
         mmproj: Option<String>,
     },
     AutoFindSharedPle {
         model_name: String,
+        model_path: String,
         ple: Option<String>,
     },
     PickedMmprojForScript {
@@ -342,6 +344,7 @@ struct App {
     strata_auto_sync_json: bool,
     /// 调参/详情页文本框自动保存防抖计时器（打字防抖 350ms，点击药丸/复选框/失焦立即落盘）
     tune_autosave_at: Option<std::time::Instant>,
+    tune_autosave_retry_at: Option<std::time::Instant>,
     strata_vision_cache: String,
     strata_api_key_buf: String,
     strata_api_key_saved: String,
@@ -751,6 +754,7 @@ impl App {
             strata_has_launch: false,
             strata_auto_sync_json: true,
             tune_autosave_at: None,
+            tune_autosave_retry_at: None,
             strata_vision_cache: String::new(),
             strata_api_key_buf: String::new(),
             strata_api_key_saved: String::new(),
@@ -1474,6 +1478,30 @@ impl App {
             ctx.request_repaint_after(wait.saturating_sub(now.duration_since(since)));
             false
         }
+    }
+
+    pub(crate) fn tune_autosave_retry_ready(&mut self, ctx: &egui::Context) -> bool {
+        let Some(retry_at) = self.tune_autosave_retry_at else {
+            return true;
+        };
+        let now = std::time::Instant::now();
+        if now < retry_at {
+            ctx.request_repaint_after(retry_at.duration_since(now));
+            false
+        } else {
+            self.tune_autosave_retry_at = None;
+            true
+        }
+    }
+
+    pub(crate) fn schedule_tune_autosave_retry(&mut self, ctx: &egui::Context) {
+        let delay = std::time::Duration::from_secs(2);
+        self.tune_autosave_retry_at = Some(std::time::Instant::now() + delay);
+        ctx.request_repaint_after(delay);
+    }
+
+    pub(crate) fn clear_tune_autosave_retry(&mut self) {
+        self.tune_autosave_retry_at = None;
     }
 
     pub(crate) fn save_models(&mut self) -> bool {

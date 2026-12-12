@@ -645,7 +645,10 @@ impl App {
                 path: pick_mmproj_file(),
             });
         }
-        if self.tune_saved.as_ref() != Some(&params_snapshot) && self.autosave_ready(ui.ctx()) {
+        if self.tune_saved.as_ref() != Some(&params_snapshot)
+            && self.autosave_ready(ui.ctx())
+            && self.tune_autosave_retry_ready(ui.ctx())
+        {
             let trimmed_key = params_snapshot.api_key.trim();
             if script::valid_api_key(trimmed_key) {
                 let content = s.read_content();
@@ -654,18 +657,21 @@ impl App {
                     match s.write_content(&new_content) {
                         Ok(_) => {
                             self.tune_saved = Some(params_snapshot);
+                            self.clear_tune_autosave_retry();
                             invalidate_script_health_cache(&s.path);
                         }
                         Err(e) => {
-                            self.tune_saved = Some(params_snapshot);
+                            // 保留 dirty 快照差异，并延迟重试，避免失败时每帧刷盘。
+                            self.schedule_tune_autosave_retry(ui.ctx());
                             tune_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
                         }
                     }
                 } else {
                     self.tune_saved = Some(params_snapshot);
+                    self.clear_tune_autosave_retry();
                 }
             } else {
-                self.tune_saved = Some(params_snapshot);
+                self.schedule_tune_autosave_retry(ui.ctx());
                 tune_pending_msg = Some((
                     i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
                     true,

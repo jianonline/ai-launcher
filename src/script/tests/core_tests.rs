@@ -285,6 +285,9 @@ strata:drafts_accepted_total 150
         let txt = std::fs::read_to_string(&bat).unwrap();
         assert!(txt.contains("rem @name 新名字"));
         assert!(!txt.contains("旧名字"));
+        let before_unsafe_meta = txt.clone();
+        assert!(set_meta(&bat, "@note", "safe & echo marker").is_err());
+        assert_eq!(std::fs::read_to_string(&bat).unwrap(), before_unsafe_meta);
 
         // .sh：没有该行时插在 shebang 之后
         let sh = tmp.join("31-y.sh");

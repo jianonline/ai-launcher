@@ -1196,6 +1196,20 @@ pub fn read_meta(path: &std::path::Path, key: &str) -> Option<String> {
     parse_meta(&content, key).filter(|v| !v.is_empty())
 }
 
+/// CMD 会在 `rem` 注释被识别前解析行内元字符；生成 BAT 注释时将其替换为空格。
+pub(crate) fn sanitize_bat_metadata_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '%' | '!' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '"') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// 写入或替换脚本的元数据注释行（`@name` / `@note` 等）。
 /// .bat 用 `rem @key value` 前缀，其他用 `# @key value`；没有该行时插在文件开头（跳过 shebang / @echo off）。
 pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Result<()> {
@@ -1207,7 +1221,18 @@ pub fn set_meta(path: &std::path::Path, key: &str, value: &str) -> std::io::Resu
         .map(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
         .unwrap_or(false);
     let prefix = if is_bat { "rem" } else { "#" };
-    let clean: String = value.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    let clean = if is_bat {
+        let safe = sanitize_bat_metadata_value(value);
+        if safe != value {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "BAT 元数据不能包含 CMD 控制字符或换行",
+            ));
+        }
+        safe
+    } else {
+        value.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+    };
     let new_line = format!("{} {} {}", prefix, key, clean.trim());
 
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();

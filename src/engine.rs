@@ -1132,6 +1132,54 @@ fn spawn_llama_update_worker() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Unix 更新进程被中断后，优先把唯一完整的 llama-server 备份恢复到 latest。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn unix_llama_recovery_functions() -> &'static str {
+    r#"
+llama_install_complete() {
+  [ -s "$1/llama-server" ] && [ -s "$1/version.txt" ] &&
+  [ -n "$(tr -d '[:space:]' < "$1/version.txt" 2>/dev/null)" ]
+}
+
+llama_backup_complete() {
+  [ -s "$1/llama-server" ]
+}
+
+recover_llama_install() {
+  _ll_dst="$root/latest"
+  _ll_prev1="$root/prev-1"
+  _ll_prev2="$root/prev-2"
+  _ll_bak="$root/latest.old"
+  _ll_rot_tmp="$root/_rot_latest"
+
+  if ! llama_install_complete "$_ll_dst"; then
+    _ll_restore=""
+    if llama_backup_complete "$_ll_bak"; then
+      _ll_restore="$_ll_bak"
+    elif llama_backup_complete "$_ll_rot_tmp"; then
+      _ll_restore="$_ll_rot_tmp"
+    fi
+    if [ -n "$_ll_restore" ]; then
+      rm -rf "$_ll_dst" || return 1
+      mv -f "$_ll_restore" "$_ll_dst" || return 1
+    fi
+  fi
+
+  # latest 已提交而轮转中断：把旧 latest 推入 prev-1，保留最近两代。
+  if llama_install_complete "$_ll_dst"; then
+    if llama_backup_complete "$_ll_rot_tmp"; then
+      if [ -d "$_ll_prev1" ]; then
+        rm -rf "$_ll_prev2" || return 1
+        mv -f "$_ll_prev1" "$_ll_prev2" || return 1
+      fi
+      mv -f "$_ll_rot_tmp" "$_ll_prev1" || return 1
+    fi
+    rm -rf "$_ll_bak" || return 1
+  fi
+}
+"#
+}
+
 /// 构造 macOS / Linux 的 llama.cpp 自动下载与更新脚本（纯函数，便于单测）。
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn build_unix_llama_update_script(
@@ -1144,6 +1192,7 @@ pub(crate) fn build_unix_llama_update_script(
     let root = sh_quote(root_path);
     let pats_joined = sh_quote(&patterns.join("\n"));
     let check_msg = sh_quote(&format!("正在读取 llama.cpp 的 release 列表（目标：{}）", backend_desc));
+    let recovery = unix_llama_recovery_functions();
     format!(
         r#"#!/bin/sh
 set -u
@@ -1193,10 +1242,15 @@ fail() {{
   exit 1
 }}
 
+{recovery}
+
 command -v curl >/dev/null 2>&1 || fail "系统缺少 curl，无法下载 llama.cpp"
 command -v python3 >/dev/null 2>&1 || fail "系统缺少 python3，无法解析 llama.cpp 发行版列表"
 
 mkdir -p "$root/downloads" || fail "无法创建目录：$root/downloads"
+if ! recover_llama_install; then
+  fail "恢复上次未完成的 llama.cpp 安装失败；现有备份仍保留，请检查目录权限"
+fi
 set_prog true "检查更新" 5 {check_msg} false false "" ""
 
 if [ -n "${{AI_LAUNCHER_GH_TOKEN:-}}" ]; then
@@ -1422,6 +1476,7 @@ set_prog false "完成" 100 "已安装 llama.cpp $tag" true true "$tag" "$dst"
         root = root,
         pats_joined = pats_joined,
         check_msg = check_msg,
+        recovery = recovery,
     )
 }
 
@@ -1797,6 +1852,52 @@ mod tests {
         assert!(sh.contains("version.txt"));
         assert!(sh.contains("xattr -dr com.apple.quarantine"));
         assert!(sh.contains("hb_pid=$!"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_llama_update_recovers_interrupted_install_backups_before_cleanup() {
+        let td = std::env::temp_dir().join(format!("ai_launcher_recovery_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(td.join("latest")).unwrap();
+        std::fs::write(td.join("latest").join("partial"), b"partial").unwrap();
+        std::fs::create_dir_all(td.join("_rot_latest")).unwrap();
+        std::fs::write(td.join("_rot_latest").join("llama-server"), b"old-server").unwrap();
+        std::fs::write(td.join("_rot_latest").join("version.txt"), "b125").unwrap();
+
+        let script = format!(
+            "set -e\nroot={}\n{}\nrecover_llama_install\n",
+            sh_quote(&td.display().to_string()),
+            unix_llama_recovery_functions()
+        );
+        let output = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::fs::read(td.join("latest/llama-server")).unwrap(), b"old-server");
+        assert_eq!(std::fs::read_to_string(td.join("latest/version.txt")).unwrap(), "b125");
+        assert!(!td.join("_rot_latest").exists());
+
+        let _ = std::fs::remove_dir_all(&td);
+        for (dir, server, version) in [
+            ("latest", b"new-server".as_slice(), Some("b126")),
+            ("_rot_latest", b"rot-server".as_slice(), None),
+            ("prev-1", b"prev-one".as_slice(), Some("b124")),
+            ("prev-2", b"prev-two".as_slice(), Some("b123")),
+        ] {
+            let path = td.join(dir);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("llama-server"), server).unwrap();
+            if let Some(version) = version {
+                std::fs::write(path.join("version.txt"), version).unwrap();
+            }
+        }
+        let output = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::fs::read(td.join("latest/llama-server")).unwrap(), b"new-server");
+        assert_eq!(std::fs::read(td.join("prev-1/llama-server")).unwrap(), b"rot-server");
+        assert_eq!(std::fs::read(td.join("prev-2/llama-server")).unwrap(), b"prev-one");
+        assert!(!td.join("_rot_latest").exists());
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]

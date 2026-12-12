@@ -282,14 +282,23 @@ impl App {
             }
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("端口")).weak());
-                ui.add(egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0));
+                ui.add_enabled(
+                    !model_active,
+                    egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0),
+                );
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("模型路径")).weak());
                 let path_w = (ui.available_width() - 160.0).clamp(160.0, 440.0);
-                ui.add(egui::TextEdit::singleline(&mut self.edit_path).desired_width(path_w));
+                ui.add_enabled(
+                    !model_active,
+                    egui::TextEdit::singleline(&mut self.edit_path).desired_width(path_w),
+                );
                 let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
-                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                if ui
+                    .add_enabled(!picking && !model_active, egui::Button::new(i18n::t("浏览…")))
+                    .clicked()
+                {
                     let model_key = format!("m:{}", m.name);
                     self.spawn_picker(ui.ctx(), move || BgUiResult::PickedGgufForEdit {
                         model_key,
@@ -448,6 +457,7 @@ impl App {
                             };
                             BgUiResult::AutoScanModelCompanions {
                                 model_name: mname,
+                                model_path: ep,
                                 shard: comps.ngram,
                                 mmproj,
                             }
@@ -560,6 +570,7 @@ impl App {
                         let ple = script::find_shared_ple_file(&ep, &dirs);
                         BgUiResult::AutoFindSharedPle {
                             model_name: mname,
+                            model_path: ep,
                             ple,
                         }
                     }) {
@@ -922,6 +933,7 @@ impl App {
             } else {
                 np != eff_old_port
             };
+            let identity_locked_change = model_active && (port_changed || npath != live_cur.path);
             let non_path_changed = port_changed
                 || nmmproj != live_cur.mmproj
                 || self.edit_note != live_cur.note
@@ -933,7 +945,9 @@ impl App {
                 && port_ok
                 && self.autosave_ready(ui.ctx());
             if manual_save || do_auto_save {
-                if !port_ok {
+                if identity_locked_change {
+                    self.set_msg(i18n::t("模型运行中，需先停止后才能修改路径或端口"), true);
+                } else if !port_ok {
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                 } else if manual_save && npath.is_empty() {
                     self.set_msg(i18n::t("模型路径不能为空"), true);

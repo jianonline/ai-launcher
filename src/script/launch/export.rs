@@ -106,10 +106,14 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         }
     }
 
-    let port = if model.port.trim().is_empty() {
-        model_default_port(model).to_string()
+    let requested_port = model.port.trim();
+    let port = if requested_port
+        .parse::<u16>()
+        .is_ok_and(|value| value > 0)
+    {
+        requested_port.to_string()
     } else {
-        model.port.trim().to_string()
+        model_default_port(model).to_string()
     };
     let name_clean: String = model
         .name
@@ -128,12 +132,13 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     let bat_set_esc = |s: &str| s.replace(['\r', '\n', '"'], "").replace('%', "%%");
     if is_win {
         lines.push("@echo off".to_string());
+        lines.push("setlocal DisableDelayedExpansion".to_string());
         lines.push(format!("rem @kind {}", kind.meta_token()));
-        // rem 注释与 set 值里的字面 % 同样会被 cmd 展开，全部转成 %%
-        lines.push(format!("rem @name {}", name_clean.replace('%', "%%")));
-        lines.push(format!("rem @port {}", port.replace('%', "%%")));
+        // REM 后仍会先解析 CMD 元字符，因此元数据注释剥离分隔符和变量标记。
+        lines.push(format!("rem @name {}", crate::script::sanitize_bat_metadata_value(&name_clean).trim()));
+        lines.push(format!("rem @port {}", crate::script::sanitize_bat_metadata_value(&port).trim()));
         if !note_clean.is_empty() {
-            lines.push(format!("rem @note {}", note_clean.replace('%', "%%")));
+            lines.push(format!("rem @note {}", crate::script::sanitize_bat_metadata_value(&note_clean).trim()));
         }
         lines.push(format!("set \"PORT={}\"", bat_set_esc(&port)));
         lines.push("if \"%LAN_HOST%\"==\"\" set \"LAN_HOST=127.0.0.1\"".to_string());
@@ -154,7 +159,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             let cfg_raw = cfg_path.display().to_string();
             let cfg_clean = cfg_raw.strip_prefix(r"\\?\").unwrap_or(&cfg_raw).to_string();
             let cfg_out = if is_win {
-                cfg_clean.replace('%', "%%")
+                crate::script::sanitize_bat_metadata_value(&cfg_clean)
             } else {
                 cfg_clean
             };
@@ -412,6 +417,41 @@ mod launch_export_tests {
         assert!(bat_text.contains("rem @name Inkling-2"));
         assert!(bat_text.contains("rem @port 8195"));
         assert!(bat_text.contains("call \"%STRATA%\""));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_export_sanitizes_untrusted_batch_metadata() {
+        let base = std::env::temp_dir().join(format!("ai_launcher_export_cmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let model = LlamaModel {
+            name: "Qwen & echo marker".into(),
+            path: "/models/Qwen.gguf".into(),
+            port: "8177 & echo marker".into(),
+            note: "note | echo marker".into(),
+            ..Default::default()
+        };
+        let path = export_model_to_script_in(&base, true, "", "", &model).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("setlocal DisableDelayedExpansion"));
+        for line in text.lines().filter(|line| line.trim_start().starts_with("rem @")) {
+            assert!(
+                !line.chars().any(|c| matches!(c, '%' | '!' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '"')),
+                "unsafe CMD metacharacter in metadata comment: {line}"
+            );
+        }
+        assert!(text.lines().any(|line| {
+            line.starts_with("rem @name ")
+                && line.split_whitespace().eq(["rem", "@name", "Qwen", "echo", "marker"])
+        }));
+        assert!(text.lines().any(|line| {
+            line.starts_with("rem @note ")
+                && line.split_whitespace().eq(["rem", "@note", "note", "echo", "marker"])
+        }));
+        let port_meta = text.lines().find(|line| line.starts_with("rem @port ")).unwrap();
+        assert!(port_meta.split_whitespace().last().unwrap().parse::<u16>().is_ok());
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -475,7 +475,7 @@ impl App {
                             .map(|g| g.arch)
                             .unwrap_or_default()
                     };
-                    out.push((name, sz, arch));
+                    out.push((name, path, sz, arch));
                 }
                 BgUiResult::RefreshedModelsMeta(out)
             }) {

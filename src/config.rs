@@ -303,7 +303,7 @@ impl Config {
         }
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        atomic_write(&path, text.as_bytes())
+        atomic_write_private(&path, text.as_bytes())
     }
 }
 
@@ -318,11 +318,22 @@ pub fn backup_corrupt_file(path: &std::path::Path) {
         .and_then(|n| n.to_str())
         .unwrap_or("data");
     let bak = path.with_file_name(format!("{}.corrupt.{}", name, ts));
-    let _ = std::fs::copy(path, &bak);
+    if let Ok(contents) = std::fs::read(path) {
+        let _ = atomic_write_private(&bak, &contents);
+    }
 }
 
 /// 原子写文件：先写同目录临时文件再替换目标文件，防止写入中途崩溃把配置/模型库截断成空文件。
 pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    atomic_write_impl(path, data, false)
+}
+
+/// 原子写入包含凭据的配置/备份，POSIX 上从创建临时文件起就限制为当前用户可读写。
+pub fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    atomic_write_impl(path, data, true)
+}
+
+fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -335,19 +346,42 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), seq));
 
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if private { 0o600 } else { 0o666 });
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    // create_new 避免跟随预置的同名 symlink，也不覆盖异常残留的临时文件。
+    let mut f = options.open(&tmp)?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = f.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
         f.write_all(data)?;
         let _ = f.sync_all();
         Ok(())
     })();
     if let Err(e) = write_res {
+        drop(f);
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    drop(f);
     #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    if !private {
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
     }
 
     match std::fs::rename(&tmp, path) {
@@ -405,7 +439,7 @@ pub fn export_backup(
     };
     let text = serde_json::to_string_pretty(&snap)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    atomic_write(path, format!("{}\n", text).as_bytes())
+    atomic_write_private(path, format!("{}\n", text).as_bytes())
 }
 
 /// 在导入备份覆盖当前配置前，自动保存一份带时间戳的回滚快照到配置目录（最多保留最近 5 份）。
@@ -604,6 +638,28 @@ mod tests {
         };
         let text = serde_json::to_string_pretty(&cfg).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), cfg);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_private_never_exposes_file_to_group_or_others() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = std::env::temp_dir().join(format!("ai-launcher-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let path = td.join("config.json");
+
+        atomic_write_private(&path, b"secret").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write_private(&path, b"updated-secret").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        atomic_write(&path, b"preserve-private-mode").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]

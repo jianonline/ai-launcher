@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ROUTER_LOGS: usize = 50;
+const MAX_ROUTER_CLIENTS: usize = 64;
+const MAX_BUFFERED_REQUEST_BYTES: usize = 128 * 1024 * 1024;
+const MAX_CHUNK_COUNT: usize = 65_536;
+const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(120);
+const REQUEST_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 单条统一路由调用记录（用于排障与审计最近 50 次转发）。
 #[derive(Clone, Debug)]
@@ -69,6 +74,8 @@ struct RouterInner {
     launch_lock: Mutex<()>,
     requests_served: AtomicU64,
     in_flight: AtomicUsize,
+    client_connections: AtomicUsize,
+    buffered_request_bytes: AtomicUsize,
 }
 
 impl RouterInner {
@@ -83,6 +90,82 @@ impl RouterInner {
             launch_lock: Mutex::new(()),
             requests_served: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
+            client_connections: AtomicUsize::new(0),
+            buffered_request_bytes: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct RouterClientPermit(Arc<RouterInner>);
+
+impl RouterClientPermit {
+    fn try_acquire(inner: &Arc<RouterInner>) -> Option<Self> {
+        let mut current = inner.client_connections.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_ROUTER_CLIENTS {
+                return None;
+            }
+            match inner.client_connections.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(inner))),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for RouterClientPermit {
+    fn drop(&mut self) {
+        let _ = self.0.client_connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct RouterBodyPermit {
+    inner: Arc<RouterInner>,
+    reserved: usize,
+}
+
+impl RouterBodyPermit {
+    fn new(inner: &Arc<RouterInner>) -> Self {
+        Self { inner: Arc::clone(inner), reserved: 0 }
+    }
+
+    fn try_reserve(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.inner.buffered_request_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current
+                .checked_add(bytes)
+                .filter(|next| *next <= MAX_BUFFERED_REQUEST_BYTES)
+            else {
+                return false;
+            };
+            match self.inner.buffered_request_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.reserved += bytes;
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for RouterBodyPermit {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            let _ = self.inner.buffered_request_bytes.fetch_sub(self.reserved, Ordering::AcqRel);
         }
     }
 }
@@ -282,10 +365,16 @@ fn run_accept_loop(
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _addr)) => {
+                let Some(permit) = RouterClientPermit::try_acquire(&inner) else {
+                    // 不为超额连接再创建线程；直接关闭以避免 accept loop 被慢客户端拖住。
+                    drop(stream);
+                    continue;
+                };
                 let inner_c = Arc::clone(&inner);
                 let stop_c = Arc::clone(&stop);
                 let rp = router_port.clone();
                 std::thread::spawn(move || {
+                    let _permit = permit;
                     handle_client(stream, inner_c, stop_c, &rp);
                 });
             }
@@ -529,7 +618,7 @@ pub(crate) fn resolve_target_model<'a>(
     None
 }
 
-fn read_stream_retry(stream: &mut TcpStream, buf: &mut [u8]) -> Option<usize> {
+fn read_stream_retry<R: Read>(stream: &mut R, buf: &mut [u8]) -> Option<usize> {
     loop {
         match stream.read(buf) {
             Ok(n) => return Some(n),
@@ -539,13 +628,45 @@ fn read_stream_retry(stream: &mut TcpStream, buf: &mut [u8]) -> Option<usize> {
     }
 }
 
-fn read_full_http_request(stream: &mut TcpStream) -> Option<(ParsedRequestHead, Vec<u8>)> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+struct DeadlineTcpReader<'a> {
+    stream: &'a mut TcpStream,
+    stop: &'a AtomicBool,
+    deadline: Instant,
+}
+
+impl Read for DeadlineTcpReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "router stopped while reading request",
+            ));
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request read deadline exceeded",
+            ));
+        }
+        self.stream
+            .set_read_timeout(Some(REQUEST_READ_IDLE_TIMEOUT.min(remaining)))?;
+        self.stream.read(buf)
+    }
+}
+
+fn read_full_http_request(
+    stream: &mut TcpStream,
+    stop: &AtomicBool,
+    inner: &Arc<RouterInner>,
+) -> Option<(ParsedRequestHead, Vec<u8>, RouterBodyPermit)> {
+    let deadline = Instant::now() + REQUEST_READ_DEADLINE;
+    let mut reader = DeadlineTcpReader { stream, stop, deadline };
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let header_end;
     loop {
-        let n = read_stream_retry(stream, &mut tmp)?;
+        let n = read_stream_retry(&mut reader, &mut tmp)?;
         if n == 0 {
             return None;
         }
@@ -563,39 +684,43 @@ fn read_full_http_request(stream: &mut TcpStream) -> Option<(ParsedRequestHead, 
     if !head.is_chunked && head.content_length > MAX_BODY_BYTES {
         return None;
     }
+    let mut body_permit = RouterBodyPermit::new(inner);
+    if !head.is_chunked && !body_permit.try_reserve(head.content_length) {
+        return None;
+    }
     // 兼容 curl / HTTP 客户端发大请求体时的 Expect: 100-continue，避免白卡 1 秒
     let wants_100 = head
         .headers
         .iter()
         .any(|(k, v)| k.eq_ignore_ascii_case("expect") && v.to_ascii_lowercase().contains("100-continue"));
     if wants_100 {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
+        let _ = reader.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.stream.flush();
     }
-    let mut raw_body = buf[header_end + 4..].to_vec();
+    let raw_body = buf[header_end + 4..].to_vec();
     if head.is_chunked {
+        let raw_limit = (MAX_BODY_BYTES + MAX_HEADER_BYTES) as u64;
+        let raw = std::io::Cursor::new(raw_body).chain(&mut reader).take(raw_limit);
+        let mut chunked = ChunkedReader::new(raw);
+        let mut decoded = Vec::new();
         loop {
-            match decode_chunked_bytes(&raw_body, MAX_BODY_BYTES) {
-                ChunkDecode::Complete(decoded) => return Some((head, decoded)),
-                ChunkDecode::Invalid => return None,
-                ChunkDecode::NeedMore => {}
+            let n = chunked.read(&mut tmp).ok()?;
+            if n == 0 {
+                break;
             }
-            if raw_body.len() > MAX_BODY_BYTES + MAX_HEADER_BYTES {
+            if decoded.len().checked_add(n).is_none_or(|len| len > MAX_BODY_BYTES)
+                || !body_permit.try_reserve(n)
+            {
                 return None;
             }
-            let n = read_stream_retry(stream, &mut tmp)?;
-            if n == 0 {
-                return match decode_chunked_bytes(&raw_body, MAX_BODY_BYTES) {
-                    ChunkDecode::Complete(decoded) => Some((head, decoded)),
-                    _ => None,
-                };
-            }
-            raw_body.extend_from_slice(&tmp[..n]);
+            decoded.extend_from_slice(&tmp[..n]);
         }
+        return chunked.is_complete().then_some((head, decoded, body_permit));
     }
+    let mut raw_body = raw_body;
     while raw_body.len() < head.content_length {
         let need = (head.content_length - raw_body.len()).min(tmp.len());
-        let n = read_stream_retry(stream, &mut tmp[..need])?;
+        let n = read_stream_retry(&mut reader, &mut tmp[..need])?;
         if n == 0 {
             break;
         }
@@ -605,7 +730,7 @@ fn read_full_http_request(stream: &mut TcpStream) -> Option<(ParsedRequestHead, 
         return None;
     }
     raw_body.truncate(head.content_length);
-    Some((head, raw_body))
+    Some((head, raw_body, body_permit))
 }
 
 /// HTTP/1.1 `Transfer-Encoding: chunked` 解码状态，区分「数据未收完」与「格式非法/超限」。
@@ -620,6 +745,7 @@ pub(crate) enum ChunkDecode {
 pub(crate) fn decode_chunked_bytes(raw: &[u8], max_bytes: usize) -> ChunkDecode {
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut chunk_count = 0usize;
     loop {
         let Some(rel_eol) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
             // 单行 chunk size 超过 128 字节明显畸形，直接拒掉防 DoS
@@ -662,6 +788,10 @@ pub(crate) fn decode_chunked_bytes(raw: &[u8], max_bytes: usize) -> ChunkDecode 
                 return ChunkDecode::Invalid;
             }
             return ChunkDecode::NeedMore;
+        }
+        chunk_count = chunk_count.saturating_add(1);
+        if chunk_count > MAX_CHUNK_COUNT {
+            return ChunkDecode::Invalid;
         }
         if out.len().checked_add(chunk_len).is_none_or(|t| t > max_bytes) {
             return ChunkDecode::Invalid;
@@ -708,8 +838,11 @@ pub(crate) struct ChunkedReader<R> {
     inner: R,
     remaining: usize,
     eof: bool,
+    complete: bool,
     need_crlf: bool,
     draining_trailers: bool,
+    trailer_bytes: usize,
+    chunk_count: usize,
     line_buf: Vec<u8>,
 }
 
@@ -719,10 +852,17 @@ impl<R: Read> ChunkedReader<R> {
             inner,
             remaining: 0,
             eof: false,
+            complete: false,
             need_crlf: false,
             draining_trailers: false,
+            trailer_bytes: 0,
+            chunk_count: 0,
             line_buf: Vec::with_capacity(32),
         }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
     }
 
     fn read_line_crlf(&mut self) -> std::io::Result<Option<String>> {
@@ -775,9 +915,20 @@ impl<R: Read> Read for ChunkedReader<R> {
                     }
                     Some(trailer) if trailer.trim().is_empty() => {
                         self.eof = true;
+                        self.complete = true;
                         return Ok(0);
                     }
-                    Some(_) => continue,
+                    Some(trailer) => {
+                        self.trailer_bytes = self.trailer_bytes.saturating_add(trailer.len());
+                        if self.trailer_bytes > MAX_HEADER_BYTES {
+                            self.eof = true;
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "chunked trailers exceed limit",
+                            ));
+                        }
+                        continue;
+                    }
                 }
             }
             if self.remaining == 0 {
@@ -817,6 +968,14 @@ impl<R: Read> Read for ChunkedReader<R> {
                 if chunk_len == 0 {
                     self.draining_trailers = true;
                     continue;
+                }
+                self.chunk_count = self.chunk_count.saturating_add(1);
+                if self.chunk_count > MAX_CHUNK_COUNT {
+                    self.eof = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "too many chunked body chunks",
+                    ));
                 }
                 self.remaining = chunk_len;
                 self.need_crlf = true;
@@ -1263,7 +1422,8 @@ fn handle_client(
     router_port: &str,
 ) {
     let _ = client.set_nodelay(true);
-    let Some((head, body)) = read_full_http_request(&mut client) else {
+    let _ = client.set_write_timeout(Some(Duration::from_secs(30)));
+    let Some((head, body, _body_permit)) = read_full_http_request(&mut client, &stop, &inner) else {
         return;
     };
 
@@ -1711,6 +1871,26 @@ mod tests {
     }
 
     #[test]
+    fn router_connection_permits_are_bounded_and_released() {
+        let inner = Arc::new(RouterInner::new());
+        let permits: Vec<_> = (0..MAX_ROUTER_CLIENTS)
+            .map(|_| RouterClientPermit::try_acquire(&inner).expect("permit within configured cap"))
+            .collect();
+        assert_eq!(inner.client_connections.load(Ordering::Acquire), MAX_ROUTER_CLIENTS);
+        assert!(RouterClientPermit::try_acquire(&inner).is_none());
+        drop(permits);
+        assert_eq!(inner.client_connections.load(Ordering::Acquire), 0);
+        assert!(RouterClientPermit::try_acquire(&inner).is_some());
+
+        let mut body_permit = RouterBodyPermit::new(&inner);
+        assert!(body_permit.try_reserve(MAX_BUFFERED_REQUEST_BYTES));
+        assert!(!body_permit.try_reserve(1));
+        assert_eq!(inner.buffered_request_bytes.load(Ordering::Acquire), MAX_BUFFERED_REQUEST_BYTES);
+        drop(body_permit);
+        assert_eq!(inner.buffered_request_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn test_try_decode_chunked_bytes() {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(try_decode_chunked_bytes(raw).as_deref(), Some(b"hello world".as_slice()));
@@ -1799,6 +1979,30 @@ mod tests {
         let mut cr3 = ChunkedReader::new(&overlong[..]);
         let err3 = cr3.read(&mut buf).unwrap_err();
         assert_eq!(err3.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn chunked_reader_tracks_completion_and_rejects_excessive_tiny_chunks() {
+        let mut complete = ChunkedReader::new(&b"3\r\nabc\r\n0\r\n\r\n"[..]);
+        let mut body = Vec::new();
+        complete.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"abc");
+        assert!(complete.is_complete());
+
+        let mut truncated = ChunkedReader::new(&b"1\r\na\r\n"[..]);
+        let mut one = [0u8; 8];
+        assert_eq!(truncated.read(&mut one).unwrap(), 1);
+        assert_eq!(truncated.read(&mut one).unwrap(), 0);
+        assert!(!truncated.is_complete());
+
+        let mut raw = Vec::new();
+        for _ in 0..=MAX_CHUNK_COUNT {
+            raw.extend_from_slice(b"1\r\nx\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        let mut excessive = ChunkedReader::new(std::io::Cursor::new(raw));
+        let error = excessive.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

@@ -685,6 +685,7 @@ impl App {
                                     if self.spawn_bg_ui(ui.ctx(), move || {
                                         let ple = script::find_shared_ple_file(&mpath, &mdirs);
                                         BgUiResult::AutoFindSharedPle {
+                                             model_path: mpath.clone(),
                                             model_name: mname,
                                             ple,
                                         }
