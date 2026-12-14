@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
-import { NConfigProvider, NGrid, NGi, NTag, NSpace, darkTheme, zhCN, dateZhCN } from "naive-ui";
+import { NConfigProvider, NMessageProvider, NGrid, NGi, NTag, NSpace, darkTheme, zhCN, dateZhCN } from "naive-ui";
 import { api, type AppInfo } from "./api";
 import ScriptList from "./components/ScriptList.vue";
 import TelemetryPanel from "./components/TelemetryPanel.vue";
@@ -22,6 +22,8 @@ onMounted(async () => {
 
 <template>
   <n-config-provider :theme="darkTheme" :locale="zhCN" :date-locale="dateZhCN">
+    <!-- useMessage 的祖先链要求：ScriptList / TunePanel 都在用它，缺了会抛错白屏 -->
+    <n-message-provider>
     <div class="shell">
       <header class="topbar">
         <h1>AI Launcher <small>Tauri v2 · Vue 3 · Naive UI</small></h1>
@@ -50,6 +52,7 @@ onMounted(async () => {
         </n-gi>
       </n-grid>
     </div>
+    </n-message-provider>
   </n-config-provider>
 </template>
 
