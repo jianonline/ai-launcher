@@ -48,6 +48,82 @@ pub mod api {
     pub fn read_script_text(path: &std::path::Path) -> Option<String> {
         crate::script::read_script_text(path)
     }
+
+    /// 脚本行（列表视图）：编号 / 名称 / 种类 / 端口 / 路径 / 运行状态。
+    #[derive(Clone, serde::Serialize)]
+    pub struct ScriptRow {
+        pub num: String,
+        pub name: String,
+        pub kind: String,
+        pub port: String,
+        pub path: String,
+        pub running: bool,
+        pub loading: bool,
+        pub strata_tag: String,
+    }
+
+    /// 扫描 scripts 目录（主 crate 真实扫描逻辑）并附带运行状态。
+    /// 同步执行；壳侧应放到阻塞线程池调用。
+    pub fn list_model_scripts() -> Vec<ScriptRow> {
+        let scripts = crate::script::scan_scripts();
+        let procs: std::sync::Arc<str> = crate::system::all_processes().into();
+        let launching = std::collections::HashSet::new();
+        scripts
+            .iter()
+            .map(|s| {
+                let (running, loading) = crate::script::run_state(s, &procs, &launching);
+                let view = crate::script::ScriptView::of(s);
+                ScriptRow {
+                    num: view.num,
+                    name: view.name,
+                    kind: s.kind.label().to_string(),
+                    port: view.port,
+                    path: s.path.to_string_lossy().into_owned(),
+                    running,
+                    loading,
+                    strata_tag: view.strata_tag,
+                }
+            })
+            .collect()
+    }
+
+    /// 启动一个扫描到的脚本（互斥清场 / 常驻保留全部走主 crate 逻辑）。
+    /// 同步阻塞到启动流程返回；壳侧应放到阻塞线程池调用。
+    pub fn start_model_script(path: &str) -> Result<String, String> {
+        let cfg = crate::config::Config::load();
+        let scripts = crate::script::scan_scripts();
+        crate::script::cleanup_stale_lan_copies(&scripts);
+        let s = scripts
+            .iter()
+            .find(|x| x.path.to_string_lossy() == path)
+            .cloned()
+            .ok_or_else(|| format!("脚本不在扫描结果中：{path}"))?;
+        let paths = crate::script::LaunchPaths {
+            llama: crate::script::llama_dir_resolved(&cfg.llama_path),
+            sd: cfg.sd_path.clone(),
+            comfy: cfg.comfy_path.clone(),
+            strata: cfg.strata_path.clone(),
+            comfy_pure: cfg.comfy_pure,
+            open_browser: cfg.open_browser,
+        };
+        crate::script::start_script_keeping(
+            &s,
+            &scripts,
+            &paths,
+            None,
+            &cfg.router_resident_models,
+        )
+    }
+
+    /// 停止一个扫描到的脚本。
+    pub fn stop_model_script(path: &str) -> Result<String, String> {
+        let scripts = crate::script::scan_scripts();
+        let s = scripts
+            .iter()
+            .find(|x| x.path.to_string_lossy() == path)
+            .ok_or_else(|| format!("脚本不在扫描结果中：{path}"))?;
+        Ok(crate::script::stop_script(s))
+    }
 }
 
 use eframe::egui;

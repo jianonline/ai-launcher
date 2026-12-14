@@ -22,6 +22,17 @@
       pre { background: #101218; border: 1px solid #262b36; border-radius: 8px; padding: 10px 12px; margin: 8px 0 0; font-size: 12px; line-height: 1.55; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
       .row { display: flex; align-items: center; margin-top: 6px; }
       .muted { color: #8a92a6; font-size: 12px; }
+      .script-list { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+      .script-item { display: flex; align-items: center; gap: 10px; background: #101218; border: 1px solid #262b36; border-radius: 8px; padding: 8px 12px; font-size: 13px; }
+      .script-item .num { color: #9fb4d8; min-width: 44px; }
+      .script-item .sname { flex: 1; }
+      .script-item .meta { color: #8a92a6; font-size: 12px; }
+      .badge { padding: 1px 8px; border-radius: 999px; font-size: 11px; }
+      .badge.run { background: #1d4a2a; color: #7de29a; }
+      .badge.load { background: #4a3d1d; color: #e2c97d; }
+      .badge.stop { background: #2a2f3c; color: #8a92a6; }
+      button.small { padding: 3px 10px; font-size: 12px; margin-right: 0; }
+      button.danger { background: #8b3647; }
     </style>
   </head>
   <body>
@@ -40,6 +51,15 @@
           <button id="btn-list-scripts">扫描</button>
         </div>
         <pre id="scripts-out">未扫描</pre>
+      </section>
+
+      <section>
+        <h2>模型脚本（command: list/start/stop_model_script · 主 crate 全套逻辑）</h2>
+        <div class="row">
+          <button id="btn-ms-list">扫描并刷新</button>
+          <span class="muted" id="ms-hint">启动/停止/互斥清场全部走主 crate，不是壳里手搓的。</span>
+        </div>
+        <div id="ms-out" class="script-list">未扫描</div>
       </section>
 
       <section>

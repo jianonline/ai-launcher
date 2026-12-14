@@ -102,6 +102,57 @@ pub struct ScriptHealth {
     reason: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct ModelScriptRow {
+    num: String,
+    name: String,
+    kind: String,
+    port: String,
+    path: String,
+    running: bool,
+    loading: bool,
+    strata_tag: String,
+}
+
+/// 真实逻辑 command：主 crate 的 scan_scripts + 运行状态探测（进程快照比对）。
+/// 扫描 + ps/PowerShell 进程快照可能要几百毫秒，放阻塞线程池。
+#[tauri::command]
+async fn list_model_scripts() -> Result<Vec<ModelScriptRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(ai_launcher::api::list_model_scripts()
+            .into_iter()
+            .map(|s| ModelScriptRow {
+                num: s.num,
+                name: s.name,
+                kind: s.kind,
+                port: s.port,
+                path: s.path,
+                running: s.running,
+                loading: s.loading,
+                strata_tag: s.strata_tag,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("join 失败: {e}"))?
+}
+
+/// 真实逻辑 command：启动脚本（互斥清场 / 常驻保留走主 crate 全套逻辑）。
+#[tauri::command]
+async fn start_model_script(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || ai_launcher::api::start_model_script(&path))
+        .await
+        .map_err(|e| format!("join 失败: {e}"))?
+}
+
+/// 真实逻辑 command：停止脚本。
+#[tauri::command]
+async fn stop_model_script(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || ai_launcher::api::stop_model_script(&path))
+        .await
+        .map_err(|e| format!("join 失败: {e}"))?
+}
+
 /// 真实逻辑 command：脚本体检 —— 直接复用主 crate 的 check_script_health，
 /// 校验脚本正文里引用的主模型 / Strata 运行配置 / 视觉与分片伴随文件是否还在。
 /// 这是「壳调主 crate」的第一个样板：逻辑零重写，只做类型映射。
@@ -229,6 +280,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             list_scripts,
+            list_model_scripts,
+            start_model_script,
+            stop_model_script,
             check_script_health,
             read_log_tail,
             start_log_stream,

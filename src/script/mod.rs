@@ -64,6 +64,8 @@ impl ScriptKind {
             ScriptKind::Diffusers => "SD",
         }
     }
+    // 存量 API：@kind 解析依赖这个名字，改名会波及调用点；lib 化后 clippy 才扫到，先压住。
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "strata" => ScriptKind::Strata,

@@ -78,6 +78,92 @@ el.btnList.addEventListener("click", () => {
     });
 });
 
+// ---- command: list/start/stop_model_script（主 crate 全套逻辑） ----
+interface ModelScriptRow {
+  num: string;
+  name: string;
+  kind: string;
+  port: string;
+  path: string;
+  running: boolean;
+  loading: boolean;
+  strataTag: string;
+}
+
+const btnMsList = $("btn-ms-list") as HTMLButtonElement;
+const msOut = $("ms-out");
+const msHint = $("ms-hint");
+
+function renderScripts(rows: ModelScriptRow[]): void {
+  if (rows.length === 0) {
+    msOut.textContent = "（scripts 目录里没有脚本）";
+    return;
+  }
+  msOut.textContent = "";
+  for (const s of rows) {
+    const item = document.createElement("div");
+    item.className = "script-item";
+
+    const num = document.createElement("span");
+    num.className = "num";
+    num.textContent = s.num;
+    item.appendChild(num);
+
+    const name = document.createElement("span");
+    name.className = "sname";
+    name.textContent = s.name + (s.strataTag ? "（" + s.strataTag + "）" : "");
+    item.appendChild(name);
+
+    const meta = document.createElement("span");
+    meta.className = "meta";
+    meta.textContent = s.kind + (s.port ? " · :" + s.port : "");
+    item.appendChild(meta);
+
+    const badge = document.createElement("span");
+    badge.className = "badge " + (s.running ? "run" : s.loading ? "load" : "stop");
+    badge.textContent = s.running ? "运行中" : s.loading ? "加载中" : "未运行";
+    item.appendChild(badge);
+
+    const btn = document.createElement("button");
+    btn.className = "small " + (s.running || s.loading ? "danger" : "");
+    btn.textContent = s.running || s.loading ? "停止" : "启动";
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        if (s.running || s.loading) {
+          const msg = await invoke<string>("stop_model_script", { path: s.path });
+          msHint.textContent = "停止：" + msg;
+        } else {
+          msHint.textContent = "启动中…（互斥清场可能需要几十秒）";
+          const msg = await invoke<string>("start_model_script", { path: s.path });
+          msHint.textContent = "启动：" + msg;
+        }
+      } catch (e) {
+        msHint.textContent = "失败：" + e;
+      }
+      refreshScripts();
+    });
+    item.appendChild(btn);
+    msOut.appendChild(item);
+  }
+}
+
+async function refreshScripts(): Promise<void> {
+  btnMsList.disabled = true;
+  msOut.textContent = "扫描中…";
+  try {
+    const rows = await invoke<ModelScriptRow[]>("list_model_scripts");
+    renderScripts(rows);
+  } catch (e) {
+    msOut.textContent = "失败：" + e;
+  } finally {
+    btnMsList.disabled = false;
+  }
+}
+
+btnMsList.addEventListener("click", () => {
+  void refreshScripts();
+});
 // ---- command: check_script_health（主 crate 真实逻辑） ----
 const elHealthPath = $("health-path") as HTMLInputElement;
 const btnHealth = $("btn-health") as HTMLButtonElement;
