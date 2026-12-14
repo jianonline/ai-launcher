@@ -95,14 +95,17 @@ impl App {
         let (model_file_exists, live_sz) =
             model_file_status_cached(ui.ctx(), &m.path).unwrap_or((true, m.file_size));
         let eff_sz = if live_sz > 0 { live_sz } else { m.file_size };
-        ui.horizontal(|ui| {
+        let (mrunning, mloading, mport) = self.model_state(&m);
+        let mactive = mrunning || mloading;
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(&m.name).size(20.0).strong());
-            let star_lbl = if m.pinned { "★" } else { "☆" };
-            let star_color = if m.pinned { theme::WARN } else { th.text_weak };
+            let star_color = if m.pinned { theme::WARN } else { th.text_muted };
             if ui
                 .add(
                     egui::Button::new(
-                        egui::RichText::new(star_lbl).color(star_color).size(16.0),
+                        egui::RichText::new(egui_phosphor::regular::STAR)
+                            .font(theme::icon_font(16.0))
+                            .color(star_color),
                     )
                     .frame(false),
                 )
@@ -130,6 +133,17 @@ impl App {
                     }
                 }
             }
+            let (st_kind, st_lbl) = if mrunning {
+                (theme::StatusKind::Running, i18n::t("运行中"))
+            } else if mloading {
+                (theme::StatusKind::Loading, i18n::t("加载中…"))
+            } else if !model_file_exists {
+                (theme::StatusKind::Error, i18n::t("文件缺失"))
+            } else {
+                (theme::StatusKind::Stopped, i18n::t("已停止"))
+            };
+            theme::status_badge(ui, st_kind, st_lbl);
+            theme::chip_mono(ui, &format!(":{}", mport), th.text_weak);
             if eff_sz > 0 {
                 let (hdr_gpu_w, hdr_ram) =
                     estimate_gpu_weight_bytes(&m, &m.params, eff_sz, file_size_cached);
@@ -159,8 +173,6 @@ impl App {
                 }
             }
         });
-        let (mrunning, mloading, mport) = self.model_state(&m);
-        let mactive = mrunning || mloading;
         let is_strata = script::resolve_engine(&m) == "strata";
         let strata_series = if is_strata {
             script::identify_strata_model(&m)
@@ -275,30 +287,7 @@ impl App {
                 return;
             }
         }
-        ui.add_space(8.0);
-
-        // 状态卡片（和脚本详情一致，窄窗自动换行防裁切）
-        ui.horizontal_wrapped(|ui| {
-            let (state, sc) = if mrunning {
-                (i18n::t("运行中"), egui::Color32::from_rgb(70, 200, 120))
-            } else if mloading {
-                (i18n::t("加载中…"), egui::Color32::from_rgb(230, 180, 60))
-            } else {
-                (i18n::t("已停止"), egui::Color32::from_rgb(150, 150, 150))
-            };
-            status_card(ui, i18n::t("状态"), state, sc);
-            status_card(ui, i18n::t("端口"), &format!(":{}", mport), egui::Color32::WHITE);
-            let mem_label = if cfg!(target_os = "macos") {
-                i18n::t("统一内存")
-            } else {
-                i18n::t("显存")
-            };
-            status_card(ui, mem_label, &self.status.vram, egui::Color32::WHITE);
-            status_card(ui, i18n::t("温度"), &self.status.temp, egui::Color32::WHITE);
-            status_card(ui, "GPU", &self.status.util, egui::Color32::WHITE);
-        });
-
-        // 运行时指标：Strata 走 HTTP /v1/telemetry，llama.cpp 走日志 + /metrics + /props
+        // 后台指标采集（状态栏卡片已收归「监测」页，此处仅静默保留 live_speed 与 Strata API Token 按钮）
         let mut live_speed: Option<(f64, f64)> = None;
         if is_strata {
             let mkey = format!("m:{}", m.name);
@@ -314,39 +303,22 @@ impl App {
                 Some((k, v)) if k == &mkey => v.clone(),
                 _ => Default::default(),
             };
-            let dash = "-/-".to_string();
-            let pv = snap
-                .prefill_tok_s
-                .map(|v| format!("{:.1} t/s", v))
-                .unwrap_or_else(|| dash.clone());
-            let ev = snap
-                .answer_tok_s
-                .map(|v| format!("{:.1} t/s", v))
-                .unwrap_or_else(|| dash.clone());
             if let Some(tg) = snap.answer_tok_s.filter(|x| x.is_finite() && *x > 0.0) {
                 live_speed = Some((snap.prefill_tok_s.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(0.0), tg));
             }
-            let ctx_s = snap
-                .context
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| dash.clone());
-            let max_held = super::strata_monitor::single_slot_max_held_tokens(&snap);
-            let occ = match (max_held, snap.context) {
-                (Some(h), Some(c)) if c > 0 => format!("{:.0}%", (h as f64 / c as f64) * 100.0),
-                _ => dash.clone(),
-            };
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                status_card(ui, i18n::t("预填速度"), &pv, egui::Color32::from_rgb(80, 200, 120));
-                status_card(ui, i18n::t("解码速度"), &ev, egui::Color32::from_rgb(80, 200, 120));
-                status_card(ui, i18n::t("上下文占用"), &occ, egui::Color32::from_rgb(120, 170, 255));
-                status_card(ui, i18n::t("上下文"), &ctx_s, egui::Color32::from_rgb(200, 160, 255));
-            });
             if mactive {
                 ui.add_space(6.0);
                 let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
                 if ui
-                    .add_enabled(!bg_busy, egui::Button::new(i18n::t("复制 API Token")))
+                    .add_enabled_ui(!bg_busy, |ui| {
+                        theme::small_icon_button(
+                            ui,
+                            egui_phosphor::regular::COPY,
+                            i18n::t("复制 API Token"),
+                            false,
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     let global = script::global_strata_api_key();
@@ -395,21 +367,9 @@ impl App {
             }
         } else {
             let stats = self.llama_runtime_stats(ui.ctx(), &mport, mrunning);
-            let dash = "-/-".to_string();
-            let pv = if stats.prompt_speed.is_empty() { &dash } else { &stats.prompt_speed };
-            let ev = if stats.eval_speed.is_empty() { &dash } else { &stats.eval_speed };
             if let Some(tg) = parse_tps_str(&stats.eval_speed) {
                 live_speed = Some((parse_tps_str(&stats.prompt_speed).unwrap_or(0.0), tg));
             }
-            let da = if stats.draft_accept.is_empty() { &dash } else { &stats.draft_accept };
-            let kv = if stats.kv_ctx.is_empty() { &dash } else { &stats.kv_ctx };
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                status_card(ui, i18n::t("预填速度"), pv, egui::Color32::from_rgb(80, 200, 120));
-                status_card(ui, i18n::t("解码速度"), ev, egui::Color32::from_rgb(80, 200, 120));
-                status_card(ui, i18n::t("草稿接受率"), da, egui::Color32::from_rgb(120, 170, 255));
-                status_card(ui, i18n::t("KV 缓存"), kv, egui::Color32::from_rgb(200, 160, 255));
-            });
         }
 
         if model_file_exists {
@@ -623,23 +583,50 @@ impl App {
             || self.bench_running;
         let can_start = model_file_exists && (is_strata || !llama_dir.is_empty());
         ui.horizontal_wrapped(|ui| {
+            use egui_phosphor::regular as icons;
             if can_start
                 && !mactive
                 && ui
-                    .add_enabled(!action_busy && !tune_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
+                    .add_enabled_ui(!action_busy && !tune_busy, |ui| {
+                        theme::icon_button_sized(
+                            ui,
+                            icons::PLAY,
+                            i18n::t("启动"),
+                            true,
+                            egui::vec2(116.0, 38.0),
+                        )
+                    })
+                    .inner
                     .clicked()
             {
                 self.spawn_model_start(ctx, llama_dir.clone(), m.clone());
             }
             if mactive
                 && ui
-                    .add_enabled(!action_busy, egui::Button::new(i18n::t("停止")).min_size(egui::vec2(110.0, 40.0)))
+                    .add_enabled_ui(!action_busy, |ui| {
+                        theme::danger_button_sized(
+                            ui,
+                            icons::STOP_CIRCLE,
+                            i18n::t("停止"),
+                            egui::vec2(116.0, 38.0),
+                        )
+                    })
+                    .inner
                     .clicked()
             {
                 self.spawn_model_stop(ctx, m.clone());
             }
             if ui
-                .add_enabled(mrunning, egui::Button::new(i18n::t("打开网页")).min_size(egui::vec2(110.0, 40.0)))
+                .add_enabled_ui(mrunning, |ui| {
+                    theme::icon_button_sized(
+                        ui,
+                        icons::ARROW_SQUARE_OUT,
+                        i18n::t("打开网页"),
+                        false,
+                        egui::vec2(116.0, 38.0),
+                    )
+                })
+                .inner
                 .clicked()
             {
                 open_in_browser(&format!("http://127.0.0.1:{}/", mport));
@@ -648,7 +635,16 @@ impl App {
                 && !llama_dir.is_empty()
                 && !is_strata
                 && ui
-                    .add_enabled(!mactive && !tune_busy && !action_busy, egui::Button::new(i18n::t("自动调优")).min_size(egui::vec2(110.0, 40.0)))
+                    .add_enabled_ui(!mactive && !tune_busy && !action_busy, |ui| {
+                        theme::icon_button_sized(
+                            ui,
+                            icons::SPARKLE,
+                            i18n::t("自动调优"),
+                            false,
+                            egui::vec2(116.0, 38.0),
+                        )
+                    })
+                    .inner
                     .clicked()
                 && self.spawn_auto_tune(
                     ui.ctx(),
@@ -881,7 +877,7 @@ impl App {
             let mut run_auto_ab = false;
             let mut save_live_bench = false;
             ui.add_space(6.0);
-            ui.group(|ui| {
+            theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("双引擎实测对比")).strong().size(12.0));
                     let fmt_bench = |lbl: &str, b: Option<&model_store::EngineBench>| -> String {
@@ -1301,11 +1297,25 @@ impl App {
                     self.log_wrap = !self.log_wrap;
                 }
                 ui.separator();
-                if ui.button(i18n::t("刷新日志")).clicked() {
+                if theme::small_icon_button(
+                    ui,
+                    egui_phosphor::regular::ARROW_CLOCKWISE,
+                    i18n::t("刷新日志"),
+                    false,
+                )
+                .clicked()
+                {
                     self.log_cache = script::read_model_log_tail(&m, 200);
                     self.log_gen = self.log_gen.wrapping_add(1);
                 }
-                if ui.button(i18n::t("复制全部")).clicked() {
+                if theme::small_icon_button(
+                    ui,
+                    egui_phosphor::regular::COPY,
+                    i18n::t("复制全部"),
+                    false,
+                )
+                .clicked()
+                {
                     let text = if self.log_show_launch {
                         let joined = self.launch_log.join("\n");
                         crate::ui::logs::filter_log_lines(&joined, 0, &self.log_search)
@@ -1323,7 +1333,13 @@ impl App {
                         self.set_msg(i18n::t("已复制全部日志"), false);
                     }
                 }
-                if ui.button(i18n::t("清空日志")).clicked() {
+                if theme::small_danger_button(
+                    ui,
+                    egui_phosphor::regular::TRASH,
+                    i18n::t("清空日志"),
+                )
+                .clicked()
+                {
                     if self.log_show_launch {
                         self.launch_log.clear();
                         self.set_msg(i18n::t("操作记录已清空"), false);
@@ -1337,10 +1353,14 @@ impl App {
                 }
                 let mlog = script::model_log_path_display(&m);
                 if !mlog.is_empty()
-                    && ui
-                        .small_button(i18n::t("打开所在位置"))
-                        .on_hover_text(&mlog)
-                        .clicked()
+                    && theme::small_icon_button(
+                        ui,
+                        egui_phosphor::regular::FOLDER_OPEN,
+                        i18n::t("打开所在位置"),
+                        false,
+                    )
+                    .on_hover_text(&mlog)
+                    .clicked()
                 {
                     match script::reveal_file(std::path::Path::new(&mlog)) {
                         Ok(msg) => self.set_msg(msg, false),
@@ -1382,17 +1402,6 @@ impl App {
                 };
                 crate::ui::logs::show_log_scroll(ui, "model_log_live", text, self.log_wrap);
             }
-        } else if self.tab == Tab::Usage {
-            let strata_opt = if is_strata {
-                Some(UsageStrata::ModelPreset {
-                    cache_id: format!("m:{}", m.name),
-                    preset: script::strata_model_preset(&m),
-                    no_api_key: m.params.no_api_key,
-                })
-            } else {
-                None
-            };
-            self.usage_tab(ui, &mport, strata_opt);
         } else {
             self.draw_model_detail_form(
                 ui,

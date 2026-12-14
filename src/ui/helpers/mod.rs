@@ -26,10 +26,14 @@ pub(crate) fn draw_client_connect_card(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("not-needed");
-    egui::CollapsingHeader::new(
-        egui::RichText::new(i18n::t("🔗 客户端接入配置（CherryStudio / Cursor / Cline / curl）"))
-            .size(12.0),
-    )
+    let th = theme::Theme::from_ctx(ui.ctx());
+    egui::CollapsingHeader::new(theme::icon_rich_job(
+        egui_phosphor::regular::LINK,
+        13.0,
+        i18n::t("客户端接入配置（CherryStudio / Cursor / Cline / curl）"),
+        12.0,
+        th.text,
+    ))
     .id_salt(id_salt)
     .default_open(false)
     .show(ui, |ui| {

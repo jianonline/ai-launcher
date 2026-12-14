@@ -690,7 +690,7 @@ impl App {
                     let mut import_as_script = false;
                     let mut reveal_json = false;
                     ui.add_space(4.0);
-                    ui.group(|ui| {
+                    theme::card(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(i18n::t("关联 Strata 运行配置"))

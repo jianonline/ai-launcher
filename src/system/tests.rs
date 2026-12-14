@@ -484,4 +484,29 @@ mod strata_probe_tests {
         assert_eq!(fv, "2.0 / 8.0 GB");
         assert_eq!(fu, None);
     }
+
+    #[test]
+    fn test_parse_extended_nvidia_csv() {
+        let raw = "NVIDIA GeForce RTX 3080, 2662, 20480, 43, 45, P0, 1800, 2115, 44.2, 370.0, 31, 4, 8\n";
+        let (vram, temp, util, ext) = super::proc_gpu::parse_extended_nvidia_csv(raw).unwrap();
+        assert_eq!(vram, "2.6 / 20.0 GB");
+        assert_eq!(temp, Some(43.0));
+        assert_eq!(util, Some(45.0));
+        assert_eq!(ext.gpu_name, "NVIDIA GeForce RTX 3080");
+        assert_eq!(ext.clock_mhz, Some(1800));
+        assert_eq!(ext.power_w, Some(44.2));
+        assert_eq!(ext.power_limit_w, Some(370.0));
+        assert_eq!(ext.fan_pct, Some(31));
+        assert_eq!(ext.pcie_gen, Some(4));
+        assert_eq!(ext.pcie_width, Some(8));
+
+        let na = "NVIDIA Virtual GPU, 1024, 8192, 50, 20, P8, 210, 2100, [N/A], [N/A], [N/A], [N/A], [N/A]\n";
+        let (v2, t2, u2, ext2) = super::proc_gpu::parse_extended_nvidia_csv(na).unwrap();
+        assert_eq!(v2, "1.0 / 8.0 GB");
+        assert_eq!(t2, Some(50.0));
+        assert_eq!(u2, Some(2.0));
+        assert_eq!(ext2.power_w, None);
+        assert_eq!(ext2.fan_pct, None);
+        assert_eq!(ext2.pcie_gen, None);
+    }
 }

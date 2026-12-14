@@ -17,15 +17,21 @@ pub const WARN: Color32 = Color32::from_rgb(245, 158, 11);
 #[allow(dead_code)]
 pub const IDLE: Color32 = Color32::from_rgb(156, 163, 175);
 
-/// 浅色 / 深色配色
+/// 浅色 / 深色配色（三层纵深：导航轨 bg_rail < 画布 bg < 卡片 surface < 控件 control）
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
+    pub bg_rail: Color32,
     pub bg: Color32,
     pub surface: Color32,
+    pub control: Color32,
+    pub hover: Color32,
+    pub terminal: Color32,
     pub border: Color32,
+    pub border_strong: Color32,
     pub text: Color32,
     pub text_weak: Color32,
+    pub text_muted: Color32,
     pub accent_soft: Color32,
 }
 
@@ -35,39 +41,49 @@ impl Theme {
         if dark {
             Self {
                 dark,
-                bg: Color32::from_rgb(24, 26, 31),
-                surface: Color32::from_rgb(31, 34, 41),
-                border: Color32::from_rgb(48, 52, 62),
-                text: Color32::from_rgb(229, 231, 235),
-                text_weak: Color32::from_rgb(148, 155, 168),
-                accent_soft: Color32::from_rgb(56, 58, 92),
+                bg_rail: Color32::from_rgb(13, 15, 20),       // #0D0F14 最深导航轨
+                bg: Color32::from_rgb(19, 22, 28),            // #13161C 主画布底色
+                surface: Color32::from_rgb(27, 31, 40),       // #1B1F28 卡片/浮层底色
+                control: Color32::from_rgb(34, 38, 50),       // #222632 控件底色
+                hover: Color32::from_rgb(43, 48, 64),         // #2B3040 悬停底色
+                terminal: Color32::from_rgb(11, 13, 17),      // #0B0D11 日志/终端深底
+                border: Color32::from_rgb(42, 48, 62),        // #2A303E 静默细边框
+                border_strong: Color32::from_rgb(58, 65, 84), // #3A4154 悬停/弹层边框
+                text: Color32::from_rgb(241, 245, 249),       // #F1F5F9 主文字
+                text_weak: Color32::from_rgb(148, 163, 184),  // #94A3B8 次要文字
+                text_muted: Color32::from_rgb(100, 116, 139), // #64748B 占位/副标题
+                accent_soft: Color32::from_rgba_unmultiplied(99, 102, 241, 48),
             }
         } else {
             Self {
                 dark,
-                bg: Color32::from_rgb(245, 246, 249),
-                surface: Color32::from_rgb(255, 255, 255),
-                border: Color32::from_rgb(226, 230, 236),
-                text: Color32::from_rgb(31, 35, 41),
-                text_weak: Color32::from_rgb(122, 129, 141),
+                bg_rail: Color32::from_rgb(236, 239, 245),    // #ECEFF5 导航轨浅灰
+                bg: Color32::from_rgb(244, 246, 250),         // #F4F6FA 主画布浅底
+                surface: Color32::from_rgb(255, 255, 255),    // #FFFFFF 卡片白底
+                control: Color32::from_rgb(247, 248, 251),    // #F7F8FB 控件底色
+                hover: Color32::from_rgb(233, 237, 245),      // #E9EDF5 悬停底色
+                terminal: Color32::from_rgb(248, 250, 252),   // #F8FAFC 日志/终端浅底
+                border: Color32::from_rgb(226, 230, 238),     // #E2E6EE 细边框
+                border_strong: Color32::from_rgb(203, 210, 223), // #CBD2DF 强调细边
+                text: Color32::from_rgb(24, 29, 39),          // #181D27 主文字
+                text_weak: Color32::from_rgb(100, 110, 126),  // #646E7E 次要文字
+                text_muted: Color32::from_rgb(139, 149, 167), // #8B95A7 副标题/占位符
                 accent_soft: Color32::from_rgb(233, 235, 255),
             }
         }
     }
 
-    #[allow(dead_code)]
     pub fn rounding(&self) -> Rounding {
-        Rounding::same(9.0)
+        Rounding::same(12.0)
     }
 
-    /// 卡片：白底、细边、圆角、内边距
-    #[allow(dead_code)]
+    /// 卡片：浮于画布之上的圆角表面容器
     pub fn card(&self) -> egui::Frame {
         egui::Frame::none()
             .fill(self.surface)
             .stroke(Stroke::new(1.0_f32, self.border))
             .rounding(self.rounding())
-            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+            .inner_margin(egui::Margin::symmetric(16.0, 12.0))
     }
 }
 
@@ -85,13 +101,9 @@ pub fn apply(ctx: &egui::Context) {
 
     v.panel_fill = t.bg;
     v.window_fill = t.surface;
-    v.extreme_bg_color = if dark {
-        Color32::from_rgb(22, 24, 29)
-    } else {
-        Color32::from_rgb(250, 251, 253)
-    };
+    v.extreme_bg_color = t.terminal;
     v.faint_bg_color = if dark {
-        Color32::from_rgb(38, 41, 49)
+        Color32::from_rgb(33, 38, 49)
     } else {
         Color32::from_rgb(240, 242, 246)
     };
@@ -111,13 +123,13 @@ pub fn apply(ctx: &egui::Context) {
         offset: Vec2::new(0.0, 6.0),
         blur: 18.0,
         spread: 0.0,
-        color: Color32::from_black_alpha(if dark { 60 } else { 24 }),
+        color: Color32::from_black_alpha(if dark { 80 } else { 24 }),
     };
     v.popup_shadow = egui::epaint::Shadow {
-        offset: Vec2::new(0.0, 4.0),
-        blur: 14.0,
+        offset: Vec2::new(0.0, 8.0),
+        blur: 24.0,
         spread: 0.0,
-        color: Color32::from_black_alpha(if dark { 70 } else { 28 }),
+        color: Color32::from_black_alpha(if dark { 110 } else { 32 }),
     };
 
     let r = Rounding::same(8.0);
@@ -127,28 +139,16 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text);
     v.widgets.noninteractive.rounding = r;
 
-    v.widgets.inactive.bg_fill = if dark {
-        Color32::from_rgb(40, 44, 52)
-    } else {
-        Color32::from_rgb(255, 255, 255)
-    };
-    v.widgets.inactive.weak_bg_fill = if dark {
-        Color32::from_rgb(40, 44, 52)
-    } else {
-        Color32::from_rgb(247, 248, 251)
-    };
+    v.widgets.inactive.bg_fill = t.control;
+    v.widgets.inactive.weak_bg_fill = t.control;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t.border);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text);
     v.widgets.inactive.rounding = r;
     v.widgets.inactive.expansion = 0.0;
 
-    v.widgets.hovered.bg_fill = if dark {
-        Color32::from_rgb(48, 52, 63)
-    } else {
-        Color32::from_rgb(244, 245, 250)
-    };
-    v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, if dark { Color32::from_rgb(72, 78, 95) } else { Color32::from_rgb(205, 211, 222) });
+    v.widgets.hovered.bg_fill = t.hover;
+    v.widgets.hovered.weak_bg_fill = t.hover;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, t.border_strong);
     v.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, t.text);
     v.widgets.hovered.rounding = r;
     v.widgets.hovered.expansion = 0.0;
@@ -167,15 +167,400 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.open.rounding = r;
 
     style.visuals = v;
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(12.0, 5.0);
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.menu_margin = egui::Margin::same(6.0);
     style.spacing.indent = 16.0;
-    style.spacing.interact_size.y = 26.0;
+    style.spacing.interact_size.y = 28.0;
     style.spacing.scroll.bar_width = 9.0;
     style.spacing.scroll.floating = false;
     style.animation_time = 0.12;
     ctx.set_style(style);
+}
+
+// ============================ 现代基础组件 ============================
+
+/// 现代圆角卡片容器（带内边距与 1px 描边，自适应深浅主题）。
+pub fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    Theme::from_ctx(ui.ctx()).card().show(ui, add_contents)
+}
+
+/// 自定义边框色的现代圆角卡片容器（用于高亮运行中、加载中或错误提示卡片）。
+pub fn card_bordered<R>(
+    ui: &mut egui::Ui,
+    border_color: Color32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    Theme::from_ctx(ui.ctx())
+        .card()
+        .stroke(Stroke::new(1.0_f32, border_color))
+        .show(ui, add_contents)
+}
+
+/// 日志终端容器样式（深/浅主题自适应终端口径底色 + 1px 边框 + 10px 圆角）。
+pub fn terminal_frame(t: Theme) -> egui::Frame {
+    egui::Frame::none()
+        .fill(t.terminal)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(egui::Margin::same(12.0))
+}
+
+/// 运行状态语义枚举（用于发光胶囊 Badge）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum StatusKind {
+    Running,
+    Loading,
+    Stopped,
+    Warning,
+    Error,
+}
+
+impl StatusKind {
+    fn color(self, dark: bool) -> Color32 {
+        match self {
+            StatusKind::Running => if dark { OK } else { Color32::from_rgb(21, 128, 61) },
+            StatusKind::Loading | StatusKind::Warning => {
+                if dark { WARN } else { Color32::from_rgb(180, 83, 9) }
+            }
+            StatusKind::Stopped => {
+                if dark { Color32::from_rgb(148, 163, 184) } else { Color32::from_rgb(100, 116, 139) }
+            }
+            StatusKind::Error => if dark { ERR } else { Color32::from_rgb(185, 28, 28) },
+        }
+    }
+}
+
+/// 带发光指示灯的状态胶囊 Badge（支持 hover 提示与点击响应）。
+pub fn status_badge(ui: &mut egui::Ui, kind: StatusKind, text: &str) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let base = kind.color(t.dark);
+    let bg = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if t.dark { 34 } else { 26 });
+    let border = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if t.dark { 88 } else { 78 });
+
+    let font = egui::FontId::proportional(11.5);
+    let galley = layout_no_wrap_cached(ui.painter(), text, &font, base);
+    let size = Vec2::new(10.0 + 10.0 + 6.0 + galley.size().x + 10.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter();
+    let fill = if resp.hovered() {
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if t.dark { 52 } else { 40 })
+    } else {
+        bg
+    };
+    painter.rect_filled(rect, Rounding::same(12.0), fill);
+    painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0_f32, border));
+
+    let dot_center = egui::pos2(rect.left() + 14.0, rect.center().y);
+    if matches!(kind, StatusKind::Running | StatusKind::Loading) {
+        let glow = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 68);
+        painter.circle_filled(dot_center, 5.5, glow);
+    }
+    painter.circle_filled(dot_center, 3.0, base);
+
+    let text_pos = egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, base);
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 专用于 Phosphor 图标的独立字体族，避免被正文/等宽字体 PUA 码位抢占（例如 Inter 的 `0xE150`/`0xE272`）。
+pub fn icon_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(Arc::from("phosphor")))
+}
+
+/// 以独立 Phosphor 字体族绘制单个图标。
+pub fn icon_label(ui: &mut egui::Ui, icon: &str, size: f32, color: Color32) -> egui::Response {
+    ui.label(
+        egui::RichText::new(icon)
+            .font(icon_font(size))
+            .color(color),
+    )
+}
+
+fn icon_text_job(icon: &str, icon_size: f32, label: &str, label_size: f32, color: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        icon,
+        0.0,
+        egui::TextFormat {
+            font_id: icon_font(icon_size),
+            color,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &format!("  {}", label),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(label_size),
+            color,
+            ..Default::default()
+        },
+    );
+    job
+}
+
+/// 组合 Phosphor 图标与比例正文的富文本 `LayoutJob`（用于折叠标题、顶部徽标等，避免 PUA 碰撞）。
+pub fn icon_rich_job(
+    icon: &str,
+    icon_size: f32,
+    text: &str,
+    text_size: f32,
+    color: Color32,
+) -> egui::text::LayoutJob {
+    icon_text_job(icon, icon_size, text, text_size, color)
+}
+
+/// 带 Phosphor 图标与自定义最小尺寸的现代按钮（`primary = true` 使用强调色实心填充）。
+pub fn icon_button_sized(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    primary: bool,
+    min_size: Vec2,
+) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let fg = if primary { Color32::WHITE } else { t.text };
+    let job = icon_text_job(icon, 14.5, label, 13.0, fg);
+    let mut btn = egui::Button::new(job)
+        .rounding(Rounding::same(8.0))
+        .min_size(min_size);
+    if primary {
+        btn = btn
+            .fill(ACCENT)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(129, 140, 248)));
+    }
+    ui.add(btn)
+}
+
+/// 带 Phosphor 图标的现代按钮（`primary = true` 使用强调色实心填充）。
+#[allow(dead_code)]
+pub fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, primary: bool) -> egui::Response {
+    icon_button_sized(ui, icon, label, primary, Vec2::ZERO)
+}
+
+/// 紧凑版 Phosphor 图标按钮（用于工具栏、侧栏、卡片与日志操作栏）。
+pub fn small_icon_button(ui: &mut egui::Ui, icon: &str, label: &str, primary: bool) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let fg = if primary { Color32::WHITE } else { t.text };
+    let job = icon_text_job(icon, 13.0, label, 12.0, fg);
+    let mut btn = egui::Button::new(job).rounding(Rounding::same(7.0));
+    if primary {
+        btn = btn
+            .fill(ACCENT)
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(129, 140, 248)));
+    }
+    ui.add(btn)
+}
+
+fn danger_palette(dark: bool) -> (Color32, Color32, Color32) {
+    if dark {
+        (
+            Color32::from_rgb(252, 129, 129),
+            Color32::from_rgba_unmultiplied(239, 68, 68, 32),
+            Color32::from_rgba_unmultiplied(239, 68, 68, 90),
+        )
+    } else {
+        (
+            Color32::from_rgb(185, 28, 28),
+            Color32::from_rgb(254, 226, 226),
+            Color32::from_rgb(252, 165, 165),
+        )
+    }
+}
+
+/// 带自定义最小尺寸的语义化危险操作按钮（如「停止」「一键停止」）。
+pub fn danger_button_sized(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    min_size: Vec2,
+) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let (fg, bg, stroke_c) = danger_palette(t.dark);
+    let job = icon_text_job(icon, 14.5, label, 13.0, fg);
+    let btn = egui::Button::new(job)
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, stroke_c))
+        .rounding(Rounding::same(8.0))
+        .min_size(min_size);
+    ui.add(btn)
+}
+
+/// 语义化危险操作按钮（如「一键停止」「删除」）。
+pub fn danger_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+    danger_button_sized(ui, icon, label, Vec2::new(124.0, 30.0))
+}
+
+/// 紧凑版语义化危险操作按钮（不强制最小宽度，适合卡片与侧栏）。
+pub fn small_danger_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let (fg, bg, stroke_c) = danger_palette(t.dark);
+    let job = icon_text_job(icon, 13.0, label, 12.0, fg);
+    let btn = egui::Button::new(job)
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, stroke_c))
+        .rounding(Rounding::same(7.0));
+    ui.add(btn)
+}
+
+/// 最左侧导航轨竖排图标按钮（上方图标 + 下方短标签）。
+pub fn nav_rail_item(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(56.0, 52.0), sense);
+
+    let (fill, stroke_color, fg) = if !enabled {
+        let muted = Color32::from_rgba_unmultiplied(
+            t.text_muted.r(),
+            t.text_muted.g(),
+            t.text_muted.b(),
+            115,
+        );
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, muted)
+    } else if selected {
+        let sel_bg = if t.dark {
+            Color32::from_rgba_unmultiplied(99, 102, 241, 46)
+        } else {
+            t.accent_soft
+        };
+        let sel_stroke = Color32::from_rgba_unmultiplied(99, 102, 241, if t.dark { 110 } else { 90 });
+        let sel_fg = if t.dark {
+            Color32::from_rgb(165, 180, 252)
+        } else {
+            ACCENT
+        };
+        (sel_bg, sel_stroke, sel_fg)
+    } else if resp.hovered() {
+        (t.hover, t.border, t.text)
+    } else {
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, t.text_weak)
+    };
+
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, Rounding::same(10.0), fill);
+    }
+    if stroke_color != Color32::TRANSPARENT {
+        painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, stroke_color));
+    }
+
+    let icon_f = icon_font(19.0);
+    let icon_galley = layout_no_wrap_cached(painter, icon, &icon_f, fg);
+    let icon_pos = egui::pos2(
+        rect.center().x - icon_galley.size().x * 0.5,
+        rect.top() + 8.0,
+    );
+    painter.galley(icon_pos, icon_galley, fg);
+
+    let lbl_font = egui::FontId::proportional(11.0);
+    let lbl_galley = layout_no_wrap_cached(painter, label, &lbl_font, fg);
+    let lbl_pos = egui::pos2(
+        rect.center().x - lbl_galley.size().x * 0.5,
+        rect.bottom() - lbl_galley.size().y - 6.0,
+    );
+    painter.galley(lbl_pos, lbl_galley, fg);
+
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 二级菜单项（左图标 + 主标题 + 副标题，用于设置弹出菜单及设置页左侧导航卡片）。
+pub fn submenu_item(
+    ui: &mut egui::Ui,
+    icon: &str,
+    title: &str,
+    subtitle: &str,
+    selected: bool,
+) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let width = ui.available_width().max(180.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 52.0), egui::Sense::click());
+
+    let (fill, stroke_c, icon_c, title_c) = if selected {
+        let sel_bg = if t.dark {
+            Color32::from_rgba_unmultiplied(99, 102, 241, 44)
+        } else {
+            t.accent_soft
+        };
+        let sel_stroke = Color32::from_rgba_unmultiplied(99, 102, 241, if t.dark { 105 } else { 85 });
+        let sel_fg = if t.dark {
+            Color32::from_rgb(165, 180, 252)
+        } else {
+            ACCENT
+        };
+        (sel_bg, sel_stroke, sel_fg, if t.dark { Color32::WHITE } else { ACCENT })
+    } else if resp.hovered() {
+        (t.hover, t.border, t.text, t.text)
+    } else {
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, t.text_weak, t.text)
+    };
+
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, Rounding::same(10.0), fill);
+    }
+    if stroke_c != Color32::TRANSPARENT {
+        painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, stroke_c));
+    }
+
+    let icon_f = icon_font(18.0);
+    let icon_g = layout_no_wrap_cached(painter, icon, &icon_f, icon_c);
+    let icon_pos = egui::pos2(
+        rect.left() + 14.0,
+        rect.center().y - icon_g.size().y * 0.5,
+    );
+    painter.galley(icon_pos, icon_g, icon_c);
+
+    let text_x = rect.left() + 42.0;
+    let max_text_w = (rect.right() - 12.0 - text_x).max(40.0);
+
+    let title_font = egui::FontId::proportional(13.5);
+    let title_full = layout_no_wrap_cached(painter, title, &title_font, title_c);
+    let title_shown = truncate_to_width(painter, title, &title_full, &title_font, title_c, max_text_w);
+    text_cached(
+        painter,
+        egui::pos2(text_x, rect.top() + 9.0),
+        egui::Align2::LEFT_TOP,
+        &title_shown,
+        &title_font,
+        title_c,
+    );
+
+    let sub_font = egui::FontId::proportional(11.5);
+    let sub_c = if selected && t.dark { t.text_weak } else { t.text_muted };
+    let sub_full = layout_no_wrap_cached(painter, subtitle, &sub_font, sub_c);
+    let sub_shown = truncate_to_width(painter, subtitle, &sub_full, &sub_font, sub_c, max_text_w);
+    text_cached(
+        painter,
+        egui::pos2(text_x, rect.bottom() - 9.0),
+        egui::Align2::LEFT_BOTTOM,
+        &sub_shown,
+        &sub_font,
+        sub_c,
+    );
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 // ============================ galley 缓存 ============================
@@ -458,8 +843,8 @@ pub fn list_row(
         x += 22.0;
     }
 
-    // 名字按可用宽度截断，给右侧端口留位置（端口的排版结果下面直接复用）
-    let port_font = egui::FontId::proportional(12.0);
+    // 名字按可用宽度截断，给右侧端口留位置（端口使用等宽字体对齐并缓存复用）
+    let port_font = egui::FontId::monospace(11.5);
     let port_galley = if port.is_empty() {
         None
     } else {
@@ -556,19 +941,19 @@ pub fn model_list_row(
     let mut x = rect.left() + 26.0;
 
     if pinned {
-        let star_font = egui::FontId::proportional(11.5);
+        let star_font = icon_font(12.0);
         text_cached(
             painter,
             egui::pos2(x, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            "★",
+            egui_phosphor::regular::STAR,
             &star_font,
             WARN,
         );
-        x += 13.0;
+        x += 14.0;
     }
 
-    let port_font = egui::FontId::proportional(11.5);
+    let port_font = egui::FontId::monospace(11.5);
     let port_galley = if port.is_empty() {
         None
     } else {
@@ -631,10 +1016,23 @@ pub fn model_list_row(
     resp
 }
 
-/// 小圆角标签（顶部状态用）
+/// 小圆角标签（文本标签用）
 pub fn chip(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    chip_with_font(ui, text, color, egui::FontId::proportional(12.0))
+}
+
+/// 等宽数字小圆角标签（顶部实时显存/温度/GPU 与端口用，避免数字跳动）
+pub fn chip_mono(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    chip_with_font(ui, text, color, egui::FontId::monospace(11.5))
+}
+
+fn chip_with_font(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: Color32,
+    font: egui::FontId,
+) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
-    let font = egui::FontId::proportional(12.0);
     let galley = layout_no_wrap_cached(ui.painter(), text, &font, color);
     let size = Vec2::new(galley.size().x + 18.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());

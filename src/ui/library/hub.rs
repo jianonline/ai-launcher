@@ -14,7 +14,7 @@ impl App {
             let mut do_hub_start_dl = false;
             let mut do_hub_cancel_dl = false;
             let bg_busy_hub = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
-            ui.group(|ui| {
+            theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("在线下载模型")).strong().size(12.5));
                     for (src, lbl) in [

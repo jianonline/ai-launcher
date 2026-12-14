@@ -137,6 +137,7 @@ pub(super) fn probe_macos_memory() -> SystemStatus {
         vram,
         temp: temp_opt.map(|t| format!("{}°C", t)).unwrap_or_else(|| "-".to_string()),
         util: util_opt.map(|u| format!("{}%", u)).unwrap_or_else(|| "-".to_string()),
+        ext: HardwareExtra::default(),
     }
 }
 
@@ -296,7 +297,24 @@ pub(super) fn resolve_linux_gpu_status(
 ) -> SystemStatus {
     let (vram, temp, util) = sysfs;
     if vram != "?" || temp != "-" || util != "-" {
-        return SystemStatus { vram, temp, util };
+        return SystemStatus {
+            vram,
+            temp,
+            util,
+            ext: HardwareExtra::default(),
+        };
+    }
+    if let Some((nv_vram, max_temp, max_util, ext)) = nv_csv.and_then(parse_extended_nvidia_csv) {
+        return SystemStatus {
+            vram: nv_vram,
+            temp: max_temp
+                .map(|t| format!("{:.0}°C", t))
+                .unwrap_or_else(|| "-".to_string()),
+            util: max_util
+                .map(|u| format!("{:.0}%", u))
+                .unwrap_or_else(|| "-".to_string()),
+            ext,
+        };
     }
     if let Some((nv_vram, max_temp, max_util)) = nv_csv.and_then(parse_windows_gpu_csv) {
         return SystemStatus {
@@ -307,6 +325,7 @@ pub(super) fn resolve_linux_gpu_status(
             util: max_util
                 .map(|u| format!("{:.0}%", u))
                 .unwrap_or_else(|| "-".to_string()),
+            ext: HardwareExtra::default(),
         };
     }
     SystemStatus::default()
@@ -331,28 +350,40 @@ pub(super) fn probe_linux_gpu() -> SystemStatus {
     let out = run_stdout_timeout(
         "nvidia-smi",
         &[
-            "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics",
+            "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics,power.draw,power.limit,fan.speed,pcie.link.gen.current,pcie.link.width.current",
             "--format=csv,noheader,nounits",
         ],
         std::time::Duration::from_secs(5),
     );
-    let nv_csv = if parse_windows_gpu_csv(&out).is_some() {
+    let nv_csv = if parse_extended_nvidia_csv(&out).is_some() {
         Some(out)
     } else {
-        let fallback = run_stdout_timeout(
+        let out7 = run_stdout_timeout(
             "nvidia-smi",
             &[
-                "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
+                "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics",
                 "--format=csv,noheader,nounits",
             ],
             std::time::Duration::from_secs(5),
         );
-        if parse_windows_gpu_csv(&fallback).is_some() {
-            Some(fallback)
+        if parse_windows_gpu_csv(&out7).is_some() {
+            Some(out7)
         } else {
-            *neg_nv.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-            None
+            let fallback = run_stdout_timeout(
+                "nvidia-smi",
+                &[
+                    "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                std::time::Duration::from_secs(5),
+            );
+            if parse_windows_gpu_csv(&fallback).is_some() {
+                Some(fallback)
+            } else {
+                *neg_nv.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                None
+            }
         }
     };
     resolve_linux_gpu_status(sysfs, nv_csv.as_deref())
@@ -502,6 +533,113 @@ pub(super) fn parse_windows_gpu_csv(out: &str) -> Option<(String, Option<f64>, O
     Some((vram, max_temp, max_util))
 }
 
+fn opt_finite_f32(s: Option<&&str>) -> Option<f32> {
+    s.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+fn opt_u32(s: Option<&&str>) -> Option<u32> {
+    s.and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .map(|x| x.round() as u32)
+}
+
+/// 解析 13 列扩展 `nvidia-smi` CSV：
+/// `name,memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics,power.draw,power.limit,fan.speed,pcie.link.gen.current,pcie.link.width.current`
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(super) fn parse_extended_nvidia_csv(
+    out: &str,
+) -> Option<(String, Option<f64>, Option<f64>, HardwareExtra)> {
+    let mut sum_used = 0.0_f64;
+    let mut sum_total = 0.0_f64;
+    let mut cards = 0usize;
+    let mut max_temp: Option<f64> = None;
+    let mut max_util: Option<f64> = None;
+    let mut ext = HardwareExtra::default();
+    let mut sum_power_w: f32 = 0.0;
+    let mut sum_limit_w: f32 = 0.0;
+    let mut any_power = false;
+    let mut any_limit = false;
+
+    for line in out.lines() {
+        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if parts.len() < 13 {
+            continue;
+        }
+        if ext.gpu_name.is_empty() && !parts[0].is_empty() && !parts[0].starts_with('[') {
+            ext.gpu_name = parts[0].to_string();
+        }
+        if let (Ok(used), Ok(total)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) {
+            if used.is_finite() && total.is_finite() && used >= 0.0 && total > 0.0 {
+                sum_used += used / 1024.0;
+                sum_total += total / 1024.0;
+                cards += 1;
+            }
+        }
+        if let Ok(t) = parts[3].parse::<f64>() {
+            if t.is_finite() {
+                max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
+            }
+        }
+        if let Ok(raw_u) = parts[4].parse::<f64>() {
+            if raw_u.is_finite() {
+                let mut u = raw_u.clamp(0.0, 100.0);
+                let plevel = parts[5]
+                    .trim()
+                    .strip_prefix(['P', 'p'])
+                    .and_then(|d| d.parse::<u32>().ok());
+                if let (Some(pl), Ok(cur_clk), Ok(max_clk)) = (
+                    plevel,
+                    parts[6].parse::<f64>(),
+                    parts[7].parse::<f64>(),
+                ) {
+                    if pl >= 5 && cur_clk > 0.0 && max_clk > cur_clk {
+                        u = (u * (cur_clk / max_clk)).clamp(0.0, 100.0);
+                    }
+                }
+                max_util = Some(max_util.map_or(u, |prev| prev.max(u)));
+            }
+        }
+        if ext.clock_mhz.is_none() {
+            ext.clock_mhz = opt_u32(parts.get(6));
+        }
+        if let Some(pw) = opt_finite_f32(parts.get(8)) {
+            sum_power_w += pw;
+            any_power = true;
+        }
+        if let Some(plim) = opt_finite_f32(parts.get(9)) {
+            sum_limit_w += plim;
+            any_limit = true;
+        }
+        if let Some(fan) = opt_u32(parts.get(10)) {
+            ext.fan_pct = Some(ext.fan_pct.map_or(fan.min(100), |p| p.max(fan.min(100))));
+        }
+        if ext.pcie_gen.is_none() {
+            ext.pcie_gen = opt_u32(parts.get(11));
+        }
+        if ext.pcie_width.is_none() {
+            ext.pcie_width = opt_u32(parts.get(12));
+        }
+    }
+    if cards == 0 && max_temp.is_none() && max_util.is_none() {
+        return None;
+    }
+    if any_power {
+        ext.power_w = Some(sum_power_w);
+    }
+    if any_limit {
+        ext.power_limit_w = Some(sum_limit_w);
+    }
+    let vram = if cards == 0 {
+        "?".to_string()
+    } else if cards > 1 {
+        format!("{:.1} / {:.1} GB ({}x)", sum_used, sum_total, cards)
+    } else {
+        format!("{:.1} / {:.1} GB", sum_used, sum_total)
+    };
+    Some((vram, max_temp, max_util, ext))
+}
+
 /// Windows GPU 利用率轻度平滑：滤除单帧毛刺，但在推理起停（跳变 >= 35%）时立刻跟进。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(super) fn smooth_windows_gpu_util(prev: Option<f64>, cur: f64) -> f64 {
@@ -607,6 +745,107 @@ Write-Output \"$uStr|$tStr|$gStr\"";
 }
 
 #[cfg(target_os = "windows")]
+fn probe_windows_ram_gb() -> Option<(f32, f32)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    unsafe {
+        let mut st: MEMORYSTATUSEX = std::mem::zeroed();
+        st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut st) == 0 || st.ullTotalPhys == 0 {
+            return None;
+        }
+        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+        let total = st.ullTotalPhys as f64 / GIB;
+        let used = st.ullTotalPhys.saturating_sub(st.ullAvailPhys) as f64 / GIB;
+        Some((used as f32, total as f32))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_cpu_pct() -> Option<f32> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    static PREV: std::sync::OnceLock<std::sync::Mutex<Option<(u64, u64, u64)>>> =
+        std::sync::OnceLock::new();
+    let to_u64 = |ft: FILETIME| -> u64 { ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64) };
+    let (idle, kernel, user) = unsafe {
+        let mut i: FILETIME = std::mem::zeroed();
+        let mut k: FILETIME = std::mem::zeroed();
+        let mut u: FILETIME = std::mem::zeroed();
+        if GetSystemTimes(&mut i, &mut k, &mut u) == 0 {
+            return None;
+        }
+        (to_u64(i), to_u64(k), to_u64(u))
+    };
+    let cell = PREV.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let pct = guard.and_then(|(pi, pk, pu)| {
+        let di = idle.saturating_sub(pi);
+        let dk = kernel.saturating_sub(pk);
+        let du = user.saturating_sub(pu);
+        let total = dk.saturating_add(du);
+        if total == 0 {
+            None
+        } else {
+            let busy = total.saturating_sub(di);
+            Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+        }
+    });
+    *guard = Some((idle, kernel, user));
+    pct
+}
+
+#[cfg(target_os = "windows")]
+fn cached_windows_cpu_info() -> String {
+    static INFO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INFO.get_or_init(|| {
+        let (ok, out) = run_stdout_timeout_checked(
+            &crate::proc::sys_tool("reg"),
+            &[
+                "query",
+                r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+                "/v",
+                "ProcessorNameString",
+            ],
+            std::time::Duration::from_secs(2),
+        );
+        let mut brand = String::new();
+        if ok {
+            for line in out.lines() {
+                if let Some(pos) = line.find("REG_SZ") {
+                    brand = line[pos + 6..].trim().to_string();
+                    if !brand.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if brand.is_empty() {
+            brand = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default();
+        }
+        let cores = crate::script::physical_cores();
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(cores);
+        if brand.is_empty() {
+            format!("{} cores · {} threads", cores, threads)
+        } else {
+            format!("{} · {} cores · {} threads", brand, cores, threads)
+        }
+    })
+    .clone()
+}
+
+#[cfg(target_os = "windows")]
+fn fill_windows_host_extra(ext: &mut HardwareExtra) {
+    if let Some((used, total)) = probe_windows_ram_gb() {
+        ext.ram_used_gb = Some(used);
+        ext.ram_total_gb = Some(total);
+    }
+    ext.cpu_pct = probe_windows_cpu_pct();
+    ext.cpu_info = cached_windows_cpu_info();
+}
+
+#[cfg(target_os = "windows")]
 pub(super) fn probe_windows_gpu() -> SystemStatus {
     // 优先 NVIDIA（nvidia-smi）；失败时自动回落 AMD/Intel 性能计数器，并保留短期负缓存避免反复空跑。
     static NO_NV_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
@@ -618,7 +857,9 @@ pub(super) fn probe_windows_gpu() -> SystemStatus {
     let neg_any = NO_ANY_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
     if let Some(until) = *neg_any.lock().unwrap_or_else(|e| e.into_inner()) {
         if std::time::Instant::now() < until {
-            return SystemStatus::default();
+            let mut st = SystemStatus::default();
+            fill_windows_host_extra(&mut st.ext);
+            return st;
         }
     }
     let neg_nv = NO_NV_UNTIL.get_or_init(|| std::sync::Mutex::new(None));
@@ -627,27 +868,40 @@ pub(super) fn probe_windows_gpu() -> SystemStatus {
         .unwrap_or_else(|e| e.into_inner())
         .is_some_and(|until| std::time::Instant::now() < until);
 
+    let mut ext = HardwareExtra::default();
     let mut parsed = if skip_nv {
         None
     } else {
-        let (_, out) = run_nvidia_smi_timeout(
+        let (_, out13) = run_nvidia_smi_timeout(
             &[
-                "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics",
+                "--query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics,power.draw,power.limit,fan.speed,pcie.link.gen.current,pcie.link.width.current",
                 "--format=csv,noheader,nounits",
             ],
             std::time::Duration::from_secs(5),
         );
-        // 极少数老驱动/虚拟 GPU 若不支持 clocks/pstate 字段导致解析失败，回退到基础 4 列查询
-        let nv = parse_windows_gpu_csv(&out).or_else(|| {
-            let (_, fallback) = run_nvidia_smi_timeout(
+        let nv = if let Some((vram, temp, util, nv_ext)) = parse_extended_nvidia_csv(&out13) {
+            ext = nv_ext;
+            Some((vram, temp, util))
+        } else {
+            let (_, out7) = run_nvidia_smi_timeout(
                 &[
-                    "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
+                    "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu,pstate,clocks.current.graphics,clocks.max.graphics",
                     "--format=csv,noheader,nounits",
                 ],
                 std::time::Duration::from_secs(5),
             );
-            parse_windows_gpu_csv(&fallback)
-        });
+            // 极少数老驱动/虚拟 GPU 若不支持 clocks/pstate 字段导致解析失败，回退到基础 4 列查询
+            parse_windows_gpu_csv(&out7).or_else(|| {
+                let (_, fallback) = run_nvidia_smi_timeout(
+                    &[
+                        "--query-gpu=memory.used,memory.total,temperature.gpu,utilization.gpu",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    std::time::Duration::from_secs(5),
+                );
+                parse_windows_gpu_csv(&fallback)
+            })
+        };
         if nv.is_none() {
             *neg_nv.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
@@ -659,10 +913,15 @@ pub(super) fn probe_windows_gpu() -> SystemStatus {
         parsed = probe_windows_fallback_gpu();
     }
 
+    fill_windows_host_extra(&mut ext);
+
     let Some((vram, max_temp, raw_util)) = parsed else {
         *neg_any.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
-        return SystemStatus::default();
+        return SystemStatus {
+            ext,
+            ..SystemStatus::default()
+        };
     };
     let util_val = raw_util.map(|cur| {
         let cell = PREV_UTIL.get_or_init(|| std::sync::Mutex::new(None));
@@ -675,6 +934,7 @@ pub(super) fn probe_windows_gpu() -> SystemStatus {
         vram,
         temp: max_temp.map(|t| format!("{:.0}°C", t)).unwrap_or_else(|| "-".to_string()),
         util: util_val.map(|u| format!("{:.0}%", u)).unwrap_or_else(|| "-".to_string()),
+        ext,
     }
 }
 

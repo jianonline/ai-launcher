@@ -1001,7 +1001,6 @@ impl App {
                             self.lan_port_draw_buf = self.config.lan_port_draw.clone();
                             self.strata_api_key_cfg_buf = self.config.strata_api_key.clone();
                             self.strata_api_key_cfg_synced = self.config.strata_api_key.clone();
-                            self.strata_monitor_open = self.config.strata_monitor_open;
                             self.strata_monitor_pinned_key = None;
                             self.reset_strata_probe_state(true);
                             self.hub_download_dir = if !self.config.hub_download_dir.trim().is_empty() {

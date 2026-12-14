@@ -37,7 +37,7 @@ impl App {
             let mut do_close_health = false;
             let mut fix_one: Option<ModelHealthIssue> = None;
             let mut jump_model: Option<String> = None;
-            ui.group(|ui| {
+            theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let hdr = if self.health_issues.is_empty() {
                         i18n::t("✓ 模型库体检报告：状态健康").to_string()
@@ -352,7 +352,7 @@ impl App {
             .default_open(true)
             .show(ui, |ui| {
                 for (gi, g) in self.dup_companions.iter().enumerate() {
-                    ui.group(|ui| {
+                    theme::card(ui, |ui| {
                         let kind_lbl = if g.kind == "视觉" { i18n::t("视觉") } else { g.kind };
                         let save_bytes = g.file_size.saturating_mul(g.paths.len().saturating_sub(1) as u64);
                         ui.horizontal_wrapped(|ui| {
@@ -643,7 +643,7 @@ impl App {
             let mut batch_apply_preset: Option<model_store::TunePreset> = None;
             let mut do_batch_remove = false;
             let presets_snap: Vec<model_store::TunePreset> = self.model_store.presets.clone();
-            ui.group(|ui| {
+            theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(crate::tf!("已选 {} 个", sel_n))

@@ -67,11 +67,22 @@ fn usage_store_path() -> PathBuf {
 }
 
 #[derive(Clone, Default)]
+pub struct ModelUsageRecord {
+    pub name: String,
+    pub engine: String,
+    pub port: String,
+    pub usage: TokenUsage,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Default)]
 pub(super) struct UsageState {
     /// 每个端口上一次读到的原始 /metrics 值（持久化，防外部模型常驻时重启启动器重复累计）
     pub(super) last: std::collections::HashMap<String, TokenUsage>,
     /// 累计总量（持久化）
     pub(super) totals: TokenUsage,
+    /// 按模型/脚本名归档的累计用量（仅记录确实产生过用量的模型）
+    pub(super) models: std::collections::HashMap<String, ModelUsageRecord>,
 }
 
 static USAGE_STATE: std::sync::OnceLock<std::sync::Mutex<UsageState>> = std::sync::OnceLock::new();
@@ -112,13 +123,68 @@ pub(super) fn parse_usage_state_json(text: &str) -> UsageState {
             last.insert(port.clone(), parse_token_usage(item));
         }
     }
-    UsageState { last, totals }
+    let mut models = std::collections::HashMap::new();
+    if let Some(obj) = v.get("models").and_then(|x| x.as_object()) {
+        for (name, item) in obj {
+            let usage = parse_token_usage(item);
+            if !usage.has_any() {
+                continue;
+            }
+            let engine = item
+                .get("engine")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let port = item
+                .get("port")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let updated_at = item.get("updated_at").and_then(|x| x.as_u64()).unwrap_or(0);
+            models.insert(
+                name.clone(),
+                ModelUsageRecord {
+                    name: name.clone(),
+                    engine,
+                    port,
+                    usage,
+                    updated_at,
+                },
+            );
+        }
+    }
+    UsageState {
+        last,
+        totals,
+        models,
+    }
 }
 
 pub(super) fn serialize_usage_state(st: &UsageState) -> String {
     let mut last_map = serde_json::Map::new();
     for (port, u) in &st.last {
         last_map.insert(port.clone(), token_usage_json(u));
+    }
+    let mut models_map = serde_json::Map::new();
+    for (name, rec) in &st.models {
+        if !rec.usage.has_any() {
+            continue;
+        }
+        models_map.insert(
+            name.clone(),
+            serde_json::json!({
+                "engine": rec.engine,
+                "port": rec.port,
+                "updated_at": rec.updated_at,
+                "prompt": rec.usage.prompt,
+                "cached": rec.usage.cached,
+                "output": rec.usage.output,
+                "draft": rec.usage.draft,
+                "accepted": rec.usage.accepted,
+            }),
+        );
     }
     let json = serde_json::json!({
         "prompt": st.totals.prompt,
@@ -127,6 +193,7 @@ pub(super) fn serialize_usage_state(st: &UsageState) -> String {
         "draft": st.totals.draft,
         "accepted": st.totals.accepted,
         "last": last_map,
+        "models": models_map,
     });
     serde_json::to_string_pretty(&json).unwrap_or_default()
 }
@@ -146,7 +213,13 @@ fn save_usage_state(st: &UsageState) {
     }
 }
 
-pub(super) fn apply_usage_sample(st: &mut UsageState, port: &str, u: TokenUsage) -> bool {
+pub(super) fn apply_usage_sample_for_model(
+    st: &mut UsageState,
+    port: &str,
+    model_name: &str,
+    engine: &str,
+    u: TokenUsage,
+) -> bool {
     let (dp, dc, dout, dd, da) = match st.last.get(port) {
         // 模型进程重启：任一单调累计计数器回落，这一段整个算新增
         Some(p)
@@ -168,48 +241,145 @@ pub(super) fn apply_usage_sample(st: &mut UsageState, port: &str, u: TokenUsage)
         // 第一次看到这个端口：从 0 开始记，这段也全算
         None => (u.prompt, u.cached, u.output, u.draft, u.accepted),
     };
-    let changed = dp > 0 || dc > 0 || dout > 0 || dd > 0 || da > 0 || !st.last.contains_key(port);
+    let delta_any = dp > 0 || dc > 0 || dout > 0 || dd > 0 || da > 0;
+    let changed = delta_any || !st.last.contains_key(port);
     st.totals.prompt = st.totals.prompt.saturating_add(dp);
     st.totals.cached = st.totals.cached.saturating_add(dc);
     st.totals.output = st.totals.output.saturating_add(dout);
     st.totals.draft = st.totals.draft.saturating_add(dd);
     st.totals.accepted = st.totals.accepted.saturating_add(da);
     st.last.insert(port.to_string(), u);
+
+    let mname = model_name.trim();
+    if !mname.is_empty() && delta_any {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let rec = st.models.entry(mname.to_string()).or_insert_with(|| ModelUsageRecord {
+            name: mname.to_string(),
+            engine: engine.trim().to_string(),
+            port: port.to_string(),
+            usage: TokenUsage::default(),
+            updated_at: now_secs,
+        });
+        if !engine.trim().is_empty() {
+            rec.engine = engine.trim().to_string();
+        }
+        if !port.trim().is_empty() {
+            rec.port = port.to_string();
+        }
+        rec.usage.prompt = rec.usage.prompt.saturating_add(dp);
+        rec.usage.cached = rec.usage.cached.saturating_add(dc);
+        rec.usage.output = rec.usage.output.saturating_add(dout);
+        rec.usage.draft = rec.usage.draft.saturating_add(dd);
+        rec.usage.accepted = rec.usage.accepted.saturating_add(da);
+        rec.updated_at = now_secs;
+    }
     changed
 }
 
-/// 把某端口本次读到的用量快照相对上次的增量累加进持久总量，返回累计总量。
-fn accumulate_usage(port: &str, u: TokenUsage) -> Option<TokenUsage> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn apply_usage_sample(st: &mut UsageState, port: &str, u: TokenUsage) -> bool {
+    apply_usage_sample_for_model(st, port, "", "", u)
+}
+
+/// 把某端口本次读到的用量快照相对上次的增量累加进持久总量与指定模型记录，返回累计总量。
+fn accumulate_usage_for_model(
+    port: &str,
+    model_name: &str,
+    engine: &str,
+    u: TokenUsage,
+) -> Option<TokenUsage> {
     let mut st = usage_state().lock().unwrap_or_else(|e| e.into_inner());
-    if apply_usage_sample(&mut st, port, u) {
+    if apply_usage_sample_for_model(&mut st, port, model_name, engine, u) {
         save_usage_state(&st);
     }
     Some(st.totals.clone())
 }
 
+/// 读某端口的 /metrics，把「相对上次的增量」累加进持久总量与对应模型记录。
+pub fn usage_tick_for_model(port: &str, model_name: &str, engine: &str) -> Option<TokenUsage> {
+    let u = fetch_usage(port)?;
+    accumulate_usage_for_model(port, model_name, engine, u)
+}
+
 /// 读某端口的 /metrics，把「相对上次的增量」累加进持久总量，返回累计总量。
 /// 端口没开返回 None（不做任何累加）。调用方应按秒级节流，不要每帧无节制调用。
+#[allow(dead_code)]
 pub fn usage_tick(port: &str) -> Option<TokenUsage> {
-    let u = fetch_usage(port)?;
-    accumulate_usage(port, u)
+    usage_tick_for_model(port, "", "")
+}
+
+/// 读 Strata 服务端口的 `/metrics/prometheus`（自动携带 Bearer API Key）并累加进持久总量与对应模型记录。
+pub fn usage_tick_strata_for_model(
+    port: &str,
+    s: &ModelScript,
+    model_name: &str,
+) -> Option<TokenUsage> {
+    let u = fetch_usage_strata(port, s)?;
+    accumulate_usage_for_model(port, model_name, "strata", u)
 }
 
 /// 读 Strata 服务端口的 `/metrics/prometheus`（自动携带 Bearer API Key）并累加进持久总量。
-/// Strata 的 `/metrics` 默认返回 JSON 且需要鉴权，`/metrics/prometheus` 暴露与 llama.cpp 同名的 Prometheus 指标及 `strata:drafts_*`。
+#[allow(dead_code)]
 pub fn usage_tick_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
-    let u = fetch_usage_strata(port, s)?;
-    accumulate_usage(port, u)
+    usage_tick_strata_for_model(port, s, "")
+}
+
+/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（按 preset 自动携带 Bearer API Key）并累加进持久总量与对应模型记录。
+pub fn usage_tick_strata_preset_for_model(
+    port: &str,
+    cache_id: &str,
+    preset: &str,
+    no_api_key: bool,
+    model_name: &str,
+) -> Option<TokenUsage> {
+    let u = fetch_usage_strata_preset(port, cache_id, preset, no_api_key)?;
+    accumulate_usage_for_model(port, model_name, "strata", u)
 }
 
 /// 读模型库直启 Strata 服务的 `/metrics/prometheus`（按 preset 自动携带 Bearer API Key）并累加进持久总量。
+#[allow(dead_code)]
 pub fn usage_tick_strata_preset(
     port: &str,
     cache_id: &str,
     preset: &str,
     no_api_key: bool,
 ) -> Option<TokenUsage> {
-    let u = fetch_usage_strata_preset(port, cache_id, preset, no_api_key)?;
-    accumulate_usage(port, u)
+    usage_tick_strata_preset_for_model(port, cache_id, preset, no_api_key, "")
+}
+
+/// 读取当前全局累计用量与所有有用量记录的模型列表（按最近更新时间降序、总 token 降序）。
+pub fn all_model_usage() -> (TokenUsage, Vec<ModelUsageRecord>) {
+    let st = usage_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<ModelUsageRecord> = st
+        .models
+        .values()
+        .filter(|r| r.usage.has_any())
+        .cloned()
+        .collect();
+    list.sort_by(|a, b| {
+        b.updated_at.cmp(&a.updated_at).then_with(|| {
+            let ta = a.usage.prompt.saturating_add(a.usage.output);
+            let tb = b.usage.prompt.saturating_add(b.usage.output);
+            tb.cmp(&ta).then_with(|| a.name.cmp(&b.name))
+        })
+    });
+    (st.totals.clone(), list)
+}
+
+/// 移除单个模型的用量记录，并从累计总量中扣减对应计数。
+pub fn clear_model_usage(model_name: &str) {
+    let mut st = usage_state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(removed) = st.models.remove(model_name) {
+        st.totals.prompt = st.totals.prompt.saturating_sub(removed.usage.prompt);
+        st.totals.cached = st.totals.cached.saturating_sub(removed.usage.cached);
+        st.totals.output = st.totals.output.saturating_sub(removed.usage.output);
+        st.totals.draft = st.totals.draft.saturating_sub(removed.usage.draft);
+        st.totals.accepted = st.totals.accepted.saturating_sub(removed.usage.accepted);
+        save_usage_state(&st);
+    }
 }
 
 /// 把内存里的累计用量与各端口基线写盘（停止模型 / 退出启动器时调用）。
@@ -218,10 +388,11 @@ pub fn flush_usage() {
     save_usage_state(&st);
 }
 
-/// 清空累计用量（保留每端口基线，之后只累加新增部分）。
+/// 清空累计用量及所有模型记录（保留每端口基线，之后只累加新增部分）。
 pub fn clear_usage() {
     let mut st = usage_state().lock().unwrap_or_else(|e| e.into_inner());
     st.totals = TokenUsage::default();
+    st.models.clear();
     save_usage_state(&st);
 }
 
@@ -233,6 +404,16 @@ pub struct TokenUsage {
     pub output: u64,
     pub draft: u64,
     pub accepted: u64,
+}
+
+impl TokenUsage {
+    pub fn has_any(&self) -> bool {
+        self.prompt > 0
+            || self.cached > 0
+            || self.output > 0
+            || self.draft > 0
+            || self.accepted > 0
+    }
 }
 
 /// 解析 Prometheus 文本里的累计 token 用量（兼容 llama.cpp 与 Strata `/metrics/prometheus`）。
@@ -1789,6 +1970,7 @@ pub struct StrataRequestInfo {
     pub state: String,
     pub slot: Option<u64>,
     pub prompt_tokens: Option<u64>,
+    pub reused_tokens: Option<u64>,
     pub generated_tokens: Option<u64>,
     pub queue_s: Option<f64>,
     pub first_engine_token_s: Option<f64>,
@@ -1821,6 +2003,7 @@ pub struct StrataSnapshot {
     pub model_id: String,
     pub model_loaded: Option<bool>,
     pub slots_requested: Option<u64>,
+    #[allow(dead_code)]
     pub occupied_slots: Option<u64>,
     pub waiting: Option<u64>,
     pub queued: Option<u64>,
@@ -1972,6 +2155,11 @@ fn parse_strata_request_item(item: &serde_json::Value) -> StrataRequestInfo {
             .or_else(|| item.get("prompt"))
             .or_else(|| item.get("prompt_read")),
     );
+    let reused_tokens = json_opt_u64(
+        item.get("reused_tokens")
+            .or_else(|| item.get("cached_tokens"))
+            .or_else(|| item.get("prompt_cache_hit_tokens")),
+    );
     let generated_tokens = json_opt_u64(
         item.get("generated_tokens")
             .or_else(|| item.get("generated"))
@@ -1994,6 +2182,7 @@ fn parse_strata_request_item(item: &serde_json::Value) -> StrataRequestInfo {
         state,
         slot,
         prompt_tokens,
+        reused_tokens,
         generated_tokens,
         queue_s,
         first_engine_token_s,
@@ -3078,6 +3267,60 @@ llamacpp:tokens_predicted_total -5.0\n";
         assert!(super::script_has_no_api_key(
             "strata launch --NO-API-KEY --port 8192\n"
         ));
+    }
+
+    #[test]
+    fn test_per_model_usage_accumulation_and_roundtrip() {
+        let mut st = super::parse_usage_state_json("{}");
+        // 全 0 样本不应把空模型塞进 models 列表
+        super::apply_usage_sample_for_model(
+            &mut st,
+            "8092",
+            "IdleModel",
+            "llama",
+            super::TokenUsage::default(),
+        );
+        assert!(!st.models.contains_key("IdleModel"));
+
+        // 有实际用量时自动记录到 models
+        super::apply_usage_sample_for_model(
+            &mut st,
+            "8092",
+            "Qwen4-35B",
+            "strata",
+            super::TokenUsage {
+                prompt: 1200,
+                cached: 400,
+                output: 300,
+                draft: 100,
+                accepted: 80,
+            },
+        );
+        super::apply_usage_sample_for_model(
+            &mut st,
+            "8093",
+            "Translate-9B",
+            "llama",
+            super::TokenUsage {
+                prompt: 500,
+                cached: 0,
+                output: 120,
+                draft: 0,
+                accepted: 0,
+            },
+        );
+        assert_eq!(st.models.len(), 2);
+        assert_eq!(st.totals.prompt, 1700);
+        assert_eq!(st.totals.output, 420);
+
+        let saved = super::serialize_usage_state(&st);
+        let reloaded = super::parse_usage_state_json(&saved);
+        assert_eq!(reloaded.models.len(), 2);
+        let q = &reloaded.models["Qwen4-35B"];
+        assert_eq!(q.engine, "strata");
+        assert_eq!(q.port, "8092");
+        assert_eq!(q.usage.prompt, 1200);
+        assert_eq!(q.usage.accepted, 80);
     }
 }
 

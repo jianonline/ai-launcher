@@ -52,7 +52,17 @@ impl App {
                     let mlaunching = self.launching.contains(&format!("m:{}", m.name));
                     let mactive = mrunning || mloading || mlaunching;
                     let is_strata = tags.engine == "Strata";
-                    ui.group(|ui| {
+                    let card_border = if mrunning {
+                        egui::Color32::from_rgba_unmultiplied(52, 211, 153, 140)
+                    } else if mloading || mlaunching {
+                        egui::Color32::from_rgba_unmultiplied(245, 158, 11, 140)
+                    } else if !file_exists {
+                        theme::ERR
+                    } else {
+                        th.border
+                    };
+                    theme::card_bordered(ui, card_border, |ui| {
+                        use egui_phosphor::regular as icons;
                         ui.horizontal_wrapped(|ui| {
                             if self.library_batch_mode {
                                 let mut checked = self.library_selected.contains(&m.name);
@@ -64,12 +74,13 @@ impl App {
                                     }
                                 }
                             }
-                            let star_lbl = if m.pinned { "★" } else { "☆" };
-                            let star_color = if m.pinned { theme::WARN } else { th.text_weak };
+                            let star_color = if m.pinned { theme::WARN } else { th.text_muted };
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new(star_lbl).color(star_color).size(13.0),
+                                        egui::RichText::new(icons::STAR)
+                                            .font(theme::icon_font(14.0))
+                                            .color(star_color),
                                     )
                                     .frame(false),
                                 )
@@ -92,7 +103,7 @@ impl App {
                             {
                                 action_idx = Some((idx, "detail"));
                             }
-                            ui.label(egui::RichText::new(format!(":{}", mport)).weak());
+                            ui.label(egui::RichText::new(format!(":{}", mport)).monospace().weak());
                             // 自动分类徽标
                             let eng_color = if is_strata {
                                 egui::Color32::from_rgb(190, 145, 255)
@@ -173,7 +184,7 @@ impl App {
                                 theme::chip(ui, &format!("#{}", utag), theme::ACCENT);
                             }
                             if !file_exists {
-                                theme::chip(ui, i18n::t("⚠ 文件缺失"), theme::ERR);
+                                theme::status_badge(ui, theme::StatusKind::Error, i18n::t("文件缺失"));
                             } else if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
                                 if !st.missing.is_empty() {
                                     if st.missing.len() == 1 && model_has_external_shard(m) {
@@ -197,17 +208,9 @@ impl App {
                                 }
                             }
                             if mrunning {
-                                ui.label(
-                                    egui::RichText::new(i18n::t("运行中"))
-                                        .color(egui::Color32::from_rgb(70, 200, 120))
-                                        .size(11.0),
-                                );
-                            } else if mloading {
-                                ui.label(
-                                    egui::RichText::new(i18n::t("加载中…"))
-                                        .color(egui::Color32::from_rgb(230, 180, 60))
-                                        .size(11.0),
-                                );
+                                theme::status_badge(ui, theme::StatusKind::Running, i18n::t("运行中"));
+                            } else if mloading || mlaunching {
+                                theme::status_badge(ui, theme::StatusKind::Loading, i18n::t("加载中…"));
                             }
                         });
                         ui.label(
@@ -347,16 +350,19 @@ impl App {
                             }
                             if can_start
                                 && ui
-                                    .add_enabled(
-                                        !mactive && !action_busy,
-                                        egui::Button::new(i18n::t("▶ 启动")),
-                                    )
+                                    .add_enabled_ui(!mactive && !action_busy, |ui| {
+                                        theme::small_icon_button(ui, icons::PLAY, i18n::t("启动"), true)
+                                    })
+                                    .inner
                                     .clicked()
                             {
                                 action_idx = Some((idx, "start"));
                             }
                             if ui
-                                .add_enabled(mactive && !action_busy, egui::Button::new(i18n::t("停止")))
+                                .add_enabled_ui(mactive && !action_busy, |ui| {
+                                    theme::small_danger_button(ui, icons::STOP_CIRCLE, i18n::t("停止"))
+                                })
+                                .inner
                                 .clicked()
                             {
                                 action_idx = Some((idx, "stop"));
@@ -365,14 +371,22 @@ impl App {
                                 && !llama_dir.is_empty()
                                 && !is_strata
                                 && ui
-                                    .add_enabled(
+                                    .add_enabled_ui(
                                         !mactive
                                             && !action_busy
                                             && !tune_busy
                                             && !strata_tune_busy
                                             && !bench_busy,
-                                        egui::Button::new(i18n::t("自动调优")),
+                                        |ui| {
+                                            theme::small_icon_button(
+                                                ui,
+                                                icons::SPARKLE,
+                                                i18n::t("自动调优"),
+                                                false,
+                                            )
+                                        },
                                     )
+                                    .inner
                                     .clicked()
                             {
                                 action_idx = Some((idx, "tune"));
@@ -392,31 +406,46 @@ impl App {
                                     .to_string()
                             };
                             if ui
-                                .add_enabled(!picking, egui::Button::new(vbtn_lbl))
+                                .add_enabled_ui(!picking, |ui| {
+                                    theme::small_icon_button(ui, icons::EYE, vbtn_lbl, false)
+                                })
+                                .inner
                                 .on_hover_text(tip)
                                 .clicked()
                             {
                                 action_idx = Some((idx, "add_vision"));
                             }
-                            if ui
-                                .button(i18n::t("导出为脚本"))
-                                .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
-                                .clicked()
+                            if theme::small_icon_button(
+                                ui,
+                                icons::FILE_PLUS,
+                                i18n::t("导出为脚本"),
+                                false,
+                            )
+                            .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
+                            .clicked()
                             {
                                 action_idx = Some((idx, "export_script"));
                             }
-                            if ui.button(i18n::t("查看详情")).clicked() {
+                            if theme::small_icon_button(
+                                ui,
+                                icons::ARROW_SQUARE_OUT,
+                                i18n::t("查看详情"),
+                                false,
+                            )
+                            .clicked()
+                            {
                                 action_idx = Some((idx, "detail"));
                             }
                             if ui
-                                .add_enabled(
+                                .add_enabled_ui(
                                     !mactive
                                         && !tune_busy
                                         && !strata_tune_busy
                                         && !bench_busy
                                         && !action_busy,
-                                    egui::Button::new(i18n::t("删除")),
+                                    |ui| theme::small_danger_button(ui, icons::TRASH, i18n::t("删除")),
                                 )
+                                .inner
                                 .clicked()
                             {
                                 action_idx = Some((idx, "delete"));

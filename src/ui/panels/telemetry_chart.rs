@@ -13,6 +13,8 @@ pub(crate) struct TelemetrySample {
     pub(crate) temp_c: f32,
     pub(crate) util_pct: f32,
     pub(crate) decode_tps: f32,
+    pub(crate) power_w: f32,
+    pub(crate) cpu_pct: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -47,7 +49,13 @@ impl TelemetryHistory {
             } else {
                 0.0
             },
+            power_w: st.ext.power_w.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0),
+            cpu_pct: st.ext.cpu_pct.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0),
         });
+    }
+
+    pub(crate) fn samples(&self) -> &VecDeque<TelemetrySample> {
+        &self.samples
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -80,7 +88,7 @@ impl TelemetryHistory {
             .map(|s| s.decode_tps)
             .fold(0.0f32, f32::max);
 
-        ui.group(|ui| {
+        theme::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("实时趋势")).strong().size(12.0));
                 if last.vram_total_gb > 0.0 {
@@ -308,6 +316,8 @@ mod tests {
                 temp_c: 55.0,
                 util_pct: 50.0,
                 decode_tps: 100.0,
+                power_w: 120.0,
+                cpu_pct: 25.0,
             });
         }
         assert_eq!(h.len(), MAX_SAMPLES);

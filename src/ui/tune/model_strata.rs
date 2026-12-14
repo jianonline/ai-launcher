@@ -46,7 +46,7 @@ impl App {
                         .to_string();
                     let mut write_json = false;
                     let mut reload_json = false;
-                    ui.group(|ui| {
+                    theme::card(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(crate::tf!(

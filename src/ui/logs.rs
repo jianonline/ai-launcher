@@ -115,28 +115,31 @@ pub(crate) fn extract_strata_crash_info(log: &str) -> Option<(String, Option<Str
     }
 }
 
-/// 渲染等宽日志文本：支持自动换行（纵向滚动）与不换行（双向滚动）。
+/// 渲染等宽日志文本（包在深/浅自适应终端框内）：支持自动换行（纵向滚动）与不换行（双向滚动）。
 pub(crate) fn show_log_scroll(ui: &mut egui::Ui, id: &str, text: &str, wrap: bool) {
-    let max_h = ui.available_height().max(120.0);
-    let scroll = if wrap {
-        egui::ScrollArea::vertical()
-    } else {
-        egui::ScrollArea::both()
-    };
-    scroll
-        .id_salt(id)
-        .max_height(max_h)
-        .auto_shrink([false, false])
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
-            let rich = egui::RichText::new(text).monospace().size(11.0);
-            let lbl = if wrap {
-                egui::Label::new(rich).wrap()
-            } else {
-                egui::Label::new(rich).extend()
-            };
-            ui.add(lbl);
-        });
+    let th = theme::Theme::from_ctx(ui.ctx());
+    let max_h = (ui.available_height() - 26.0).max(120.0);
+    theme::terminal_frame(th).show(ui, |ui| {
+        let scroll = if wrap {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::both()
+        };
+        scroll
+            .id_salt(id)
+            .max_height(max_h)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                let rich = egui::RichText::new(text).monospace().size(11.5).color(th.text);
+                let lbl = if wrap {
+                    egui::Label::new(rich).wrap()
+                } else {
+                    egui::Label::new(rich).extend()
+                };
+                ui.add(lbl);
+            });
+    });
 }
 
 impl App {
@@ -150,7 +153,7 @@ impl App {
             .and_then(|lp| inner_log_tail_cached(ui.ctx(), lp, 40));
         let mut open_lp: Option<String> = None;
         let mut copy_inner: Option<String> = None;
-        ui.group(|ui| {
+        theme::card_bordered(ui, theme::ERR, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
                     theme::ERR,
@@ -244,7 +247,14 @@ impl App {
                 self.log_wrap = !self.log_wrap;
             }
             ui.separator();
-            if ui.button(i18n::t("复制全部")).clicked() {
+            if theme::small_icon_button(
+                ui,
+                egui_phosphor::regular::COPY,
+                i18n::t("复制全部"),
+                false,
+            )
+            .clicked()
+            {
                 let text = if self.log_show_launch {
                     let joined = self.launch_log.join("\n");
                     filter_log_lines(&joined, 0, &self.log_search)
@@ -258,7 +268,13 @@ impl App {
                     self.set_msg(i18n::t("已复制全部日志"), false);
                 }
             }
-            if ui.button(i18n::t("清空日志")).clicked() {
+            if theme::small_danger_button(
+                ui,
+                egui_phosphor::regular::TRASH,
+                i18n::t("清空日志"),
+            )
+            .clicked()
+            {
                 if self.log_show_launch {
                     self.launch_log.clear();
                     self.set_msg(i18n::t("操作记录已清空"), false);
@@ -272,10 +288,14 @@ impl App {
                 }
             }
             if !self.log_actual_path_cache.is_empty()
-                && ui
-                    .small_button(i18n::t("打开所在位置"))
-                    .on_hover_text(&self.log_actual_path_cache)
-                    .clicked()
+                && theme::small_icon_button(
+                    ui,
+                    egui_phosphor::regular::FOLDER_OPEN,
+                    i18n::t("打开所在位置"),
+                    false,
+                )
+                .on_hover_text(&self.log_actual_path_cache)
+                .clicked()
             {
                 let p = std::path::PathBuf::from(&self.log_actual_path_cache);
                 match script::reveal_file(&p) {
@@ -376,137 +396,239 @@ impl App {
         }
     }
 
-    /// 用量页：读 llama-server 或 Strata 的 metrics，把 token 累计按卡片铺开。
-    /// 数据层由后台线程拉取，仅在脏标志触发时同步到 UI 本地缓存，避免高帧率下每帧抢锁。
-    pub(crate) fn usage_tab(
+    /// 全局用量页：自动采集所有运行过且产生用量数据的模型，以汇总卡 + 明细表格形式展示。
+    pub(crate) fn usage_table_tab(
         &mut self,
+        ctx: &egui::Context,
         ui: &mut egui::Ui,
-        port: &str,
-        strata_target: Option<UsageStrata>,
+        th: theme::Theme,
     ) {
-        let port = script::normalize_port_token(port);
-        let port = port.as_str();
-        let cache_key = match &strata_target {
-            Some(UsageStrata::Script(s)) => format!("strata:{}:{}", port, script::script_key(s)),
-            Some(UsageStrata::ModelPreset { cache_id, .. }) => format!("strata:{}:{}", port, cache_id),
-            None => port.to_string(),
-        };
-        let listening = !port.is_empty() && script::port_listening(port);
-        if listening {
-            self.spawn_usage_probe(ui.ctx(), port, strata_target);
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(1000));
-        }
-        if self
-            .usage_dirty
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        self.spawn_all_running_usage_probe(ctx, std::time::Duration::from_secs(2));
+        if self.scripts.iter().any(|s| s.running)
+            || self.model_store.models.iter().any(|m| self.model_state(m).0)
         {
-            self.usage_view = self
-                .usage_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
-        let (loaded, u) = if !listening {
-            (true, None)
-        } else {
-            match self.usage_view.as_ref() {
-                Some((k, val)) if k == &cache_key => (true, val.clone()),
-                _ => (false, None),
-            }
-        };
 
-        ui.add_space(8.0);
-        // 顶部：手动清空 + 语义说明
+        let (totals, records) = script::all_model_usage();
+        let running_names: std::collections::HashSet<String> = self
+            .scripts
+            .iter()
+            .filter(|s| s.running)
+            .map(|s| s.name.clone())
+            .chain(
+                self.model_store
+                    .models
+                    .iter()
+                    .filter(|m| self.model_state(m).0)
+                    .map(|m| m.name.clone()),
+            )
+            .collect();
+
+        let mut clear_all = false;
+        let mut clear_one: Option<String> = None;
+
         ui.horizontal(|ui| {
-            if ui.small_button(i18n::t("清空用量")).clicked() {
-                self.usage_gen
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                script::clear_usage();
-                *self.usage_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.usage_dirty
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                self.usage_view = None;
-                self.usage_at = None;
-                self.set_msg(i18n::t("已清空用量统计"), false);
-            }
+            theme::icon_label(ui, egui_phosphor::regular::CHART_BAR, 18.0, theme::ACCENT);
+            ui.label(egui::RichText::new(i18n::t("用量统计")).size(17.0).strong());
+            ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(i18n::t("累计保存，重启启动器不丢；模型重启只累加新增部分"))
-                    .weak()
-                    .size(11.0),
+                egui::RichText::new(i18n::t("自动记录所有运行过且产生用量数据的模型，重启不丢失"))
+                    .size(11.5)
+                    .color(th.text_weak),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !records.is_empty()
+                    && theme::danger_button(
+                        ui,
+                        egui_phosphor::regular::TRASH,
+                        i18n::t("清空全部"),
+                    )
+                    .clicked()
+                {
+                    clear_all = true;
+                }
+            });
         });
-        ui.separator();
+        ui.add_space(10.0);
 
-        let Some(u) = u else {
-            ui.add_space(4.0);
-            if !loaded && !port.is_empty() {
-                ui.label(
-                    egui::RichText::new(i18n::t("正在读取 /metrics…"))
-                        .weak()
-                        .size(12.0),
-                );
-            } else if !listening {
-                ui.label(
-                    egui::RichText::new(i18n::t("模型未运行，暂无实时用量"))
-                        .weak()
-                        .size(12.0),
-                );
-            } else {
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "读不到 /metrics：这个模型可能没开启 metrics 采集（用启动器启动的模型会自动开启）",
-                    ))
-                    .color(egui::Color32::from_rgb(220, 90, 90))
-                    .size(12.0),
-                );
-            }
-            return;
-        };
-
-        ui.add_space(4.0);
-        // 第一行：输入 / 输出 / 缓存命中
-        ui.horizontal(|ui| {
-            status_card(
-                ui,
-                i18n::t("输入 Token"),
-                &fmt_num(u.prompt),
-                egui::Color32::from_rgb(80, 200, 120),
-            );
-            status_card(
-                ui,
-                i18n::t("输出 Token"),
-                &fmt_num(u.output),
-                egui::Color32::WHITE,
-            );
-            status_card(
-                ui,
-                i18n::t("缓存命中"),
-                &fmt_num(u.cached),
-                egui::Color32::from_rgb(120, 170, 255),
-            );
-        });
-        ui.add_space(4.0);
-        // 第二行：草稿 tokens 与接受率（没开投机解码时 draft = 0，接受率显示 "-"）
-        let accept = if u.draft == 0 {
-            "-".to_string()
+        // 顶部汇总卡片
+        let accept_total = if totals.draft == 0 {
+            "—".to_string()
         } else {
-            format!("{:.1}%", u.accepted as f64 / u.draft as f64 * 100.0)
+            format!("{:.1}%", totals.accepted as f64 / totals.draft as f64 * 100.0)
         };
-        ui.horizontal(|ui| {
-            status_card(
-                ui,
-                i18n::t("草稿 Tokens"),
-                &fmt_num(u.draft),
-                egui::Color32::from_rgb(200, 160, 255),
-            );
-            status_card(
-                ui,
-                i18n::t("草稿接受率"),
-                &accept,
-                egui::Color32::from_rgb(200, 160, 255),
-            );
+        theme::card(ui, |ui| {
+            ui.columns(4, |cols| {
+                draw_usage_sum(&mut cols[0], th, i18n::t("累计输入"), &fmt_num(totals.prompt), theme::OK);
+                draw_usage_sum(&mut cols[1], th, i18n::t("累计输出"), &fmt_num(totals.output), th.text);
+                draw_usage_sum(
+                    &mut cols[2],
+                    th,
+                    i18n::t("缓存命中"),
+                    &fmt_num(totals.cached),
+                    egui::Color32::from_rgb(120, 170, 255),
+                );
+                draw_usage_sum(
+                    &mut cols[3],
+                    th,
+                    i18n::t("草稿接受率"),
+                    &accept_total,
+                    egui::Color32::from_rgb(200, 160, 255),
+                );
+            });
         });
+        ui.add_space(10.0);
+
+        // 模型用量表格
+        theme::card(ui, |ui| {
+            if records.is_empty() {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(i18n::t("暂无用量数据，启动模型并对话后会自动记录到此处"))
+                            .size(13.0)
+                            .color(th.text_weak),
+                    );
+                });
+                ui.add_space(28.0);
+            } else {
+                egui::ScrollArea::both()
+                    .id_salt("usage_models_table_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("usage_models_table")
+                            .num_columns(9)
+                            .striped(true)
+                            .spacing([20.0, 10.0])
+                            .show(ui, |ui| {
+                                for h in [
+                                    i18n::t("模型"),
+                                    i18n::t("引擎"),
+                                    i18n::t("端口"),
+                                    i18n::t("输入 Token"),
+                                    i18n::t("缓存命中"),
+                                    i18n::t("输出 Token"),
+                                    i18n::t("草稿 Tokens"),
+                                    i18n::t("草稿接受率"),
+                                    i18n::t("操作"),
+                                ] {
+                                    ui.label(
+                                        egui::RichText::new(h)
+                                            .size(11.5)
+                                            .color(th.text_muted)
+                                            .strong(),
+                                    );
+                                }
+                                ui.end_row();
+
+                                for rec in &records {
+                                    let is_run = running_names.contains(&rec.name);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (r, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            r.center(),
+                                            3.5,
+                                            if is_run { theme::OK } else { th.text_muted },
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&rec.name)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(if is_run { theme::OK } else { th.text }),
+                                        );
+                                    });
+                                    let eng_lbl = if rec.engine.is_empty() {
+                                        "—"
+                                    } else {
+                                        rec.engine.as_str()
+                                    };
+                                    let eng_col = if eng_lbl.eq_ignore_ascii_case("strata") {
+                                        egui::Color32::from_rgb(190, 145, 255)
+                                    } else {
+                                        egui::Color32::from_rgb(120, 170, 255)
+                                    };
+                                    theme::chip(ui, eng_lbl, eng_col);
+
+                                    let port_txt = if rec.port.is_empty() {
+                                        "—".to_string()
+                                    } else {
+                                        format!(":{}", rec.port)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(port_txt)
+                                            .size(12.0)
+                                            .monospace()
+                                            .color(th.text_weak),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(fmt_num(rec.usage.prompt))
+                                            .size(12.5)
+                                            .monospace(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(fmt_num(rec.usage.cached))
+                                            .size(12.5)
+                                            .monospace()
+                                            .color(egui::Color32::from_rgb(120, 170, 255)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(fmt_num(rec.usage.output))
+                                            .size(12.5)
+                                            .monospace()
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(fmt_num(rec.usage.draft))
+                                            .size(12.5)
+                                            .monospace()
+                                            .color(th.text_weak),
+                                    );
+                                    let acc = if rec.usage.draft == 0 {
+                                        "—".to_string()
+                                    } else {
+                                        format!(
+                                            "{:.1}%",
+                                            rec.usage.accepted as f64 / rec.usage.draft as f64 * 100.0
+                                        )
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(acc)
+                                            .size(12.5)
+                                            .monospace()
+                                            .color(egui::Color32::from_rgb(200, 160, 255)),
+                                    );
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text(i18n::t("移除该模型用量记录"))
+                                        .clicked()
+                                    {
+                                        clear_one = Some(rec.name.clone());
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        });
+
+        if clear_all {
+            self.usage_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            script::clear_usage();
+            self.usage_poll_at = None;
+            self.set_msg(i18n::t("已清空用量统计"), false);
+        } else if let Some(name) = clear_one {
+            self.usage_gen
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            script::clear_model_usage(&name);
+            self.usage_poll_at = None;
+            self.set_msg(crate::tf!("已移除 {} 的用量记录", name), false);
+        }
     }
 
     /// 关于正文：在设置页的「关于」分区展示。
@@ -801,6 +923,37 @@ impl App {
         });
     }
 
+}
+
+fn draw_usage_sum(
+    ui: &mut egui::Ui,
+    th: theme::Theme,
+    title: &str,
+    value: &str,
+    col: egui::Color32,
+) {
+    let val_col = if !th.dark && col == th.text {
+        th.text
+    } else if !th.dark {
+        egui::Color32::from_rgb(
+            (col.r() as f32 * 0.65) as u8,
+            (col.g() as f32 * 0.65) as u8,
+            (col.b() as f32 * 0.65) as u8,
+        )
+    } else {
+        col
+    };
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(title).size(11.5).color(th.text_weak));
+        ui.add_space(3.0);
+        ui.label(
+            egui::RichText::new(value)
+                .size(18.0)
+                .monospace()
+                .strong()
+                .color(val_col),
+        );
+    });
 }
 
 #[cfg(test)]

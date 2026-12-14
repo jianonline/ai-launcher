@@ -492,4 +492,47 @@ mod library_tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_scan_dir_nested_gguf_and_strata_skips_companions() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-scan-nested-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub_a = base.join("sub_a");
+        let sub_b = base.join("sub_b");
+        let sub_c = base.join("sub_c");
+        if std::fs::create_dir_all(&sub_a).is_err()
+            || std::fs::create_dir_all(&sub_b).is_err()
+            || std::fs::create_dir_all(&sub_c).is_err()
+        {
+            return;
+        }
+        std::fs::write(sub_a.join("ModelA-Q4_K_M.gguf"), b"GGUF").unwrap();
+        std::fs::write(sub_a.join("mmproj-ModelA-BF16.gguf"), b"GGUF").unwrap();
+        std::fs::write(sub_b.join("ModelB-00001-of-00002.gguf"), b"GGUF").unwrap();
+        std::fs::write(sub_b.join("ModelB-00002-of-00002.gguf"), b"GGUF").unwrap();
+        std::fs::write(sub_b.join("ModelB-PLE.gguf"), b"GGUF").unwrap();
+        std::fs::write(sub_b.join("ModelB-MTP.gguf"), b"GGUF").unwrap();
+        std::fs::write(sub_b.join("trunk40-helper.gguf"), b"GGUF").unwrap();
+        std::fs::write(sub_c.join("ModelC-SQ-20.strata"), b"STRATA").unwrap();
+        std::fs::write(sub_c.join("ModelC-Vision.strata"), b"STRATA").unwrap();
+        std::fs::write(sub_c.join("ModelC.strata.done"), b"DONE").unwrap();
+
+        let got = collect_dropped_model_paths(vec![base.clone()]);
+        let names: Vec<String> = got
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "ModelA-Q4_K_M.gguf".to_string(),
+                "ModelB-00001-of-00002.gguf".to_string(),
+                "ModelC-SQ-20.strata".to_string(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

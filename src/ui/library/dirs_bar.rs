@@ -9,7 +9,7 @@ impl App {
             ui.add_space(4.0);
             let mut remove_dir_idx: Option<usize> = None;
             let mut add_suggested: Option<String> = None;
-            ui.group(|ui| {
+            theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("常用模型目录")).strong().size(12.0));
                     if ui

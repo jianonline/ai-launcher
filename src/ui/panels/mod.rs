@@ -6,6 +6,8 @@ mod actions;
 mod bg_results;
 mod model_detail;
 mod model_form;
+mod monitor;
+pub(crate) mod nav_rail;
 mod script_detail;
 mod sidebar;
 mod sidebar_actions;
@@ -180,7 +182,9 @@ impl eframe::App for App {
             || self.scripts.iter().any(|s| s.running || s.loading)
             || self.active_models > 0
             || self.switch_busy.load(std::sync::atomic::Ordering::Relaxed);
-        let poll_interval = if has_active {
+        let poll_interval = if self.tab == Tab::Monitor {
+            std::time::Duration::from_secs(2)
+        } else if has_active {
             std::time::Duration::from_secs(3)
         } else {
             std::time::Duration::from_secs(10)
@@ -195,6 +199,16 @@ impl eframe::App for App {
             .swap(false, std::sync::atomic::Ordering::SeqCst);
         if probe_ready || scan_ready {
             self.refresh_from_bg(scan_ready);
+            if probe_ready {
+                let now = std::time::Instant::now();
+                if let Some(pw) = self.status.ext.power_w.filter(|v| v.is_finite() && *v >= 0.0) {
+                    if let Some(prev) = self.monitor_last_energy_at {
+                        let dt_s = now.duration_since(prev).as_secs_f64().min(30.0);
+                        self.monitor_energy_wh += (pw as f64) * (dt_s / 3600.0);
+                    }
+                    self.monitor_last_energy_at = Some(now);
+                }
+            }
             if self.last_telemetry_at.elapsed() >= std::time::Duration::from_secs(2) {
                 self.last_telemetry_at = std::time::Instant::now();
                 let live_tps = self
@@ -222,6 +236,15 @@ impl eframe::App for App {
             self.spawn_scan(ctx);
             self.last_refresh = std::time::Instant::now();
         }
+        // 自动采集所有运行中 LLM 的增量用量并按模型持久化（不依赖是否停留在「用量」页）
+        if has_active {
+            let usage_interval = if self.tab == Tab::Usage {
+                std::time::Duration::from_secs(2)
+            } else {
+                std::time::Duration::from_secs(6)
+            };
+            self.spawn_all_running_usage_probe(ctx, usage_interval);
+        }
         // 放在重置 last_refresh 之后再安排下一次定时唤醒，避免每到轮询点多触发一帧 0ms 重绘干扰 GPU 采样
         ctx.request_repaint_after(poll_interval.saturating_sub(self.last_refresh.elapsed()));
 
@@ -241,10 +264,17 @@ impl eframe::App for App {
         self.consume_bg_results(ctx);
 
         let th = theme::Theme::from_ctx(ctx);
+        self.settings_menu_toggled = false;
+        self.draw_nav_rail(ctx, th);
         self.draw_top_bar(ctx, th);
-        self.draw_sidebar(ctx, th);
-        self.draw_strata_monitor_panel(ctx, th);
+        if self.tab == Tab::Detail {
+            self.draw_sidebar(ctx, th);
+        }
+        if self.tab != Tab::Monitor {
+            self.strata_stream.stop();
+        }
         self.draw_central_panel(ctx, th);
+        self.draw_settings_popover(ctx, th);
         self.handle_drag_and_drop(ctx);
         // 统计本帧 UI 实际构建耗时，而非空闲休眠间隔 stable_dt
         self.frame_ms = frame_t0.elapsed().as_secs_f32() * 1000.0;
@@ -257,26 +287,29 @@ impl App {
             .frame(
                 egui::Frame::none()
                     .fill(th.surface)
-                    .inner_margin(egui::Margin::symmetric(16.0, 9.0)),
+                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
             )
             .show(ctx, |ui| {
+                // 底边 1px 分隔线，区分顶栏与下方工作区
+                let bar_rect = ui.max_rect().expand2(egui::vec2(16.0, 10.0));
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(bar_rect.left(), bar_rect.bottom()),
+                        egui::pos2(bar_rect.right(), bar_rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.0_f32, th.border),
+                );
                 ui.horizontal(|ui| {
-                    ui.add_space(3.0);
-                    ui.add(
-                        egui::Image::new((self.saya_logo.id(), egui::vec2(32.0, 32.0)))
-                            .rounding(egui::Rounding::same(8.0)),
-                    );
-                    ui.add_space(7.0);
-                    ui.label(egui::RichText::new(i18n::t("模型启动器")).size(17.0).strong());
-                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new(i18n::t("模型启动器")).size(16.5).strong());
+                    ui.add_space(10.0);
                     let mem_chip = if cfg!(target_os = "macos") {
                         crate::tf!("内存 {}", self.status.vram)
                     } else {
                         crate::tf!("显存 {}", self.status.vram)
                     };
-                    theme::chip(ui, &mem_chip, th.text_weak);
-                    theme::chip(ui, &self.status.temp, th.text_weak);
-                    let gpu_chip = theme::chip(ui, &format!("GPU {}", self.status.util), th.text_weak);
+                    theme::chip_mono(ui, &mem_chip, th.text_weak);
+                    theme::chip_mono(ui, &self.status.temp, th.text_weak);
+                    let gpu_chip = theme::chip_mono(ui, &format!("GPU {}", self.status.util), th.text_weak);
                     if cfg!(target_os = "windows") {
                         gpu_chip.on_hover_text(i18n::t(
                             "GPU 利用率（NVIDIA 低功耗 P8 空闲时按频率折算；非 N 卡自动回落 AMD/Intel 性能计数器）",
@@ -285,21 +318,23 @@ impl App {
                     let rst = self.router.status();
                     if rst.running {
                         ui.add_space(4.0);
-                        let lbl = if let Some(sw) = &rst.switching_to {
-                            crate::tf!("路由 :{} 切换 {}…", rst.port, sw)
+                        let (kind, lbl) = if let Some(sw) = &rst.switching_to {
+                            (
+                                theme::StatusKind::Loading,
+                                crate::tf!("路由 :{} 切换 {}…", rst.port, sw),
+                            )
                         } else if let Some(act) = &rst.active_model {
-                            crate::tf!("路由 :{} · {}", rst.port, act)
+                            (
+                                theme::StatusKind::Running,
+                                crate::tf!("路由 :{} · {}", rst.port, act),
+                            )
                         } else {
-                            crate::tf!("路由 :{}", rst.port)
+                            (
+                                theme::StatusKind::Running,
+                                crate::tf!("路由 :{}", rst.port),
+                            )
                         };
-                        let rbtn = egui::Button::new(
-                            egui::RichText::new(lbl)
-                                .size(11.0)
-                                .color(theme::OK),
-                        )
-                        .rounding(egui::Rounding::same(10.0));
-                        if ui
-                            .add(rbtn)
+                        if theme::status_badge(ui, kind, &lbl)
                             .on_hover_text(i18n::t("内置 OpenAI 统一路由运行中，点击复制接口地址"))
                             .clicked()
                         {
@@ -310,12 +345,13 @@ impl App {
                     }
                     if let Some((_, ver)) = self.update_ready.clone() {
                         ui.add_space(6.0);
-                        let btn = egui::Button::new(
-                            egui::RichText::new(crate::tf!("⬆ 重启更新 v{}", ver))
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(80, 200, 120))
-                                .strong(),
-                        )
+                        let btn = egui::Button::new(theme::icon_rich_job(
+                            egui_phosphor::regular::ARROW_UP,
+                            12.5,
+                            &crate::tf!("重启更新 v{}", ver),
+                            11.5,
+                            egui::Color32::from_rgb(80, 200, 120),
+                        ))
                         .rounding(egui::Rounding::same(12.0));
                         if ui
                             .add(btn)
@@ -327,12 +363,13 @@ impl App {
                         }
                     } else if let Some(upd) = self.app_update.clone() {
                         ui.add_space(6.0);
-                        let btn = egui::Button::new(
-                            egui::RichText::new(crate::tf!("⬆ 新版本 v{}", upd.latest))
-                                .size(11.5)
-                                .color(egui::Color32::from_rgb(240, 185, 70))
-                                .strong(),
-                        )
+                        let btn = egui::Button::new(theme::icon_rich_job(
+                            egui_phosphor::regular::ARROW_UP,
+                            12.5,
+                            &crate::tf!("新版本 v{}", upd.latest),
+                            11.5,
+                            egui::Color32::from_rgb(240, 185, 70),
+                        ))
                         .rounding(egui::Rounding::same(12.0));
                         if ui
                             .add(btn)
@@ -348,87 +385,6 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(target) = self.active_strata_monitor_target() {
-                            let arrow = if self.strata_monitor_open { "▸" } else { "◂" };
-                            let alert_sev = if target.running() {
-                                self.strata_target_alert_severity(&target.cache_key())
-                            } else {
-                                None
-                            };
-                            let dot = match alert_sev {
-                                Some(_) => "⚠",
-                                None if target.running() => "●",
-                                None if target.loading() => "◐",
-                                None => "○",
-                            };
-                            let lbl = format!("{} {} {}", dot, i18n::t("Strata 监控"), arrow);
-                            let (txt_col, fill_col, stroke) = match alert_sev {
-                                Some(strata_monitor::StrataAlertSeverity::Crit) => (
-                                    theme::ERR,
-                                    egui::Color32::from_rgba_unmultiplied(
-                                        theme::ERR.r(),
-                                        theme::ERR.g(),
-                                        theme::ERR.b(),
-                                        34,
-                                    ),
-                                    egui::Stroke::new(1.0_f32, theme::ERR),
-                                ),
-                                Some(strata_monitor::StrataAlertSeverity::Warn) => (
-                                    theme::WARN,
-                                    egui::Color32::from_rgba_unmultiplied(
-                                        theme::WARN.r(),
-                                        theme::WARN.g(),
-                                        theme::WARN.b(),
-                                        32,
-                                    ),
-                                    egui::Stroke::new(1.0_f32, theme::WARN),
-                                ),
-                                None => (
-                                    if self.strata_monitor_open {
-                                        theme::ACCENT
-                                    } else {
-                                        th.text_weak
-                                    },
-                                    if self.strata_monitor_open {
-                                        egui::Color32::from_rgba_unmultiplied(
-                                            theme::ACCENT.r(),
-                                            theme::ACCENT.g(),
-                                            theme::ACCENT.b(),
-                                            28,
-                                        )
-                                    } else {
-                                        th.bg
-                                    },
-                                    egui::Stroke::NONE,
-                                ),
-                            };
-                            let btn = egui::Button::new(
-                                egui::RichText::new(lbl)
-                                    .size(11.5)
-                                    .color(txt_col)
-                                    .strong(),
-                            )
-                            .fill(fill_col)
-                            .stroke(stroke)
-                            .rounding(egui::Rounding::same(10.0));
-                            let hover = if ctx.screen_rect().width() < 920.0 {
-                                i18n::t("展开/折叠右侧 Strata 原生监控面板（当前窗口较窄，拉宽至 920px 以上自动显示）")
-                            } else {
-                                i18n::t("展开/折叠右侧 Strata 原生监控面板")
-                            };
-                            if ui.add(btn).on_hover_text(hover).clicked() {
-                                self.strata_monitor_open = !self.strata_monitor_open;
-                                let prev_open = self.config.strata_monitor_open;
-                                self.config.strata_monitor_open = self.strata_monitor_open;
-                                if !self.save_config() {
-                                    self.config.strata_monitor_open = prev_open;
-                                }
-                                if !self.strata_monitor_open {
-                                    self.strata_stream.stop();
-                                }
-                            }
-                            ui.add_space(6.0);
-                        }
                         if !self.message.is_empty() {
                             ui.label(
                                 egui::RichText::new(&self.message)
@@ -445,7 +401,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(th.surface)
+                    .fill(th.bg)
                     .inner_margin(egui::Margin::symmetric(20.0, 14.0)),
             )
             .show(ctx, |ui| {
@@ -455,49 +411,13 @@ impl App {
                 switch_to: None,
             };
 
-            // 全局 tab 栏（设置页/模型库不依赖选中模型）
-            // 未选中任何脚本或模型时隐藏只对单个条目有意义的标签（调参/日志/用量），避免点过去只看到空提示。
-            let has_item = self.selected_script().is_some() || self.selected_model().is_some();
-            let tune_ok = if self.selected_model().is_some() {
-                true
-            } else {
-                self.selected_script()
-                    .map(|s| {
-                        matches!(
-                            s.kind,
-                            ScriptKind::Llama
-                                | ScriptKind::Sd
-                                | ScriptKind::Diffusers
-                                | ScriptKind::Strata
-                        )
-                    })
-                    .unwrap_or(false)
-            };
-            if (!has_item && matches!(self.tab, Tab::Tune | Tab::Log | Tab::Usage))
+            // 未选中任何脚本或模型时，从只对单条目有效的页面自动回退到详情页。
+            let (has_item, tune_ok) = self.central_nav_caps();
+            if (!has_item && matches!(self.tab, Tab::Tune | Tab::Log))
                 || (!tune_ok && self.tab == Tab::Tune)
             {
                 self.tab = Tab::Detail;
             }
-            ui.horizontal(|ui| {
-                for (tab, label) in [
-                    (Tab::Detail, i18n::t("详情")),
-                    (Tab::Tune, i18n::t("调参")),
-                    (Tab::Log, i18n::t("日志/速度")),
-                    (Tab::Usage, i18n::t("用量")),
-                    (Tab::Library, i18n::t("模型库")),
-                ] {
-                    if !has_item && matches!(tab, Tab::Tune | Tab::Log | Tab::Usage) {
-                        continue;
-                    }
-                    if tab == Tab::Tune && !tune_ok {
-                        continue;
-                    }
-                    if theme::pill(ui, label, self.tab == tab).clicked() {
-                        self.tab = tab;
-                    }
-                }
-            });
-            ui.add_space(6.0);
 
             // 右侧底部固定条：无论选中脚本、模型库还是未选中条目，只要有运行中/加载中的服务就显示「■ 一键停止」。
             let any_script_active = self.scripts.iter().any(|s| s.running || s.loading);
@@ -579,23 +499,14 @@ impl App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add_enabled(
-                                            !action_busy,
-                                            egui::Button::new(
-                                                egui::RichText::new(i18n::t("■ 一键停止"))
-                                                    .color(if th.dark {
-                                                        egui::Color32::from_rgb(255, 92, 92)
-                                                    } else {
-                                                        egui::Color32::from_rgb(185, 28, 28)
-                                                    }),
+                                        .add_enabled_ui(!action_busy, |ui| {
+                                            theme::danger_button(
+                                                ui,
+                                                egui_phosphor::regular::STOP_CIRCLE,
+                                                i18n::t("一键停止"),
                                             )
-                                            .fill(if th.dark {
-                                                egui::Color32::from_rgb(36, 18, 18)
-                                            } else {
-                                                egui::Color32::from_rgb(254, 226, 226)
-                                            })
-                                            .min_size(egui::vec2(130.0, 30.0)),
-                                        )
+                                        })
+                                        .inner
                                         .clicked()
                                         && !self
                                             .ab_bench_busy
@@ -649,6 +560,12 @@ impl App {
                     });
             }
 
+            if self.tab == Tab::Engines {
+                let t0 = std::time::Instant::now();
+                self.engines_tab(ui);
+                dbg_slow("engines_tab", t0);
+                return;
+            }
             if self.tab == Tab::Settings {
                 let t0 = std::time::Instant::now();
                 self.settings_tab(ui);
@@ -660,6 +577,21 @@ impl App {
                 self.library_tab(ui);
                 dbg_slow("library_tab", t0);
                 return;
+            }
+            if self.tab == Tab::Monitor {
+                let t0 = std::time::Instant::now();
+                self.draw_monitor_tab(ctx, ui, th);
+                dbg_slow("monitor_tab", t0);
+                return;
+            }
+            if self.tab == Tab::Usage {
+                let t0 = std::time::Instant::now();
+                self.usage_table_tab(ctx, ui, th);
+                dbg_slow("usage_tab", t0);
+                return;
+            }
+            if matches!(self.tab, Tab::Tune | Tab::Log) {
+                self.draw_target_switcher_bar(ui, th);
             }
 
 

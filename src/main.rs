@@ -275,8 +275,6 @@ pub(crate) enum UsageStrata {
     ModelPreset { cache_id: String, preset: String, no_api_key: bool },
 }
 
-/// 用量缓存：`(key, 最后一次用量)`，避免每帧重复拉取。
-type UsageCache = std::sync::Arc<std::sync::Mutex<Option<(String, Option<script::TokenUsage>)>>>;
 /// 一键优化：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）。
 type BenchHandle = Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, Vec<BenchPoint>)>>>>>;
 /// 模型库调优：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）。
@@ -320,13 +318,10 @@ struct App {
     log_search: String,
     /// 日志页是否自动换行（false 时支持横向滚动看宽表格/长命令）
     log_wrap: bool,
-    /// 用量页：后台线程拉取 /metrics 的缓存（端口 → 结果），绝不在 UI 线程同步阻塞
-    usage_cache: UsageCache,
-    usage_dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    usage_view: Option<(String, Option<script::TokenUsage>)>,
+    /// 用量统计：后台自动轮询所有运行中模型并按模型累计持久化
     usage_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     usage_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    usage_at: Option<(String, std::time::Instant)>,
+    usage_poll_at: Option<std::time::Instant>,
     /// 右侧当前 tab
     tab: Tab,
     /// 调参页：当前脚本的调参状态、已落盘快照与缓存的原值（避免每帧读盘与光标丢失）
@@ -432,8 +427,7 @@ struct App {
     strata_probe_at: Option<(String, std::time::Instant)>,
     strata_probe_fails: std::sync::Arc<std::sync::atomic::AtomicU32>,
     strata_probe_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// 右侧 Strata 原生状态监控面板折叠状态、暂停/固定目标、SSE 实时流句柄与历史缓冲
-    strata_monitor_open: bool,
+    /// Strata 实时流状态与历史缓冲（供「监测」页消费）
     strata_monitor_paused: bool,
     strata_monitor_pinned_key: Option<String>,
     strata_stream: crate::ui::panels::strata_monitor::StrataStreamHandle,
@@ -501,6 +495,10 @@ struct App {
     message_seen: String,
     /// 设置页当前分区：0 基本 / 1 引擎 / 2 网络 / 3 关于
     settings_section: usize,
+    /// 左下角「设置」弹出二级菜单开关、按钮区域与本帧切换防抖标记
+    settings_menu_open: bool,
+    settings_btn_rect: Option<egui::Rect>,
+    settings_menu_toggled: bool,
     /// 详情页编辑缓冲：当前编辑对象 key（"m:名字" / "s:路径"）
     edit_key: Option<String>,
     edit_port: String,
@@ -628,14 +626,20 @@ struct App {
     update_error: Option<String>,
     /// 已下载但未能做 SHA-256 完整性校验时的常驻提示（缺哈希工具）
     update_warn: Option<String>,
+    /// 监测页视图模式（详细/概览）与启动以来的 GPU 估算能耗（Wh）
+    monitor_detailed: bool,
+    monitor_energy_wh: f64,
+    monitor_last_energy_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Detail,
     Tune,
+    Monitor,
     Log,
     Usage,
+    Engines,
     Settings,
     Library,
 }
@@ -719,7 +723,6 @@ impl App {
                 .unwrap_or_default()
         };
         let launch_log = script::load_ops_log(cfg0.log_retention_days);
-        let strata_monitor_open = cfg0.strata_monitor_open;
         Self {
             scripts_view: scripts.iter().map(script::ScriptView::of).collect(),
             scripts,
@@ -742,12 +745,9 @@ impl App {
             log_level_filter: 0,
             log_search: String::new(),
             log_wrap: true,
-            usage_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            usage_dirty: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            usage_view: None,
             usage_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             usage_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            usage_at: None,
+            usage_poll_at: None,
             tab: Tab::Detail,
             strata_plan: None,
             strata_plan_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -822,7 +822,6 @@ impl App {
             strata_probe_at: None,
             strata_probe_fails: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             strata_probe_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            strata_monitor_open,
             strata_monitor_paused: false,
             strata_monitor_pinned_key: None,
             strata_stream: crate::ui::panels::strata_monitor::StrataStreamHandle::default(),
@@ -859,6 +858,9 @@ impl App {
             launching: std::collections::HashSet::new(),
             last_launch: None,
             settings_section: 0,
+            settings_menu_open: false,
+            settings_btn_rect: None,
+            settings_menu_toggled: false,
             edit_key: None,
             edit_port: String::new(),
             edit_path: String::new(),
@@ -953,6 +955,9 @@ impl App {
             update_ready: None,
             update_error: None,
             update_warn: None,
+            monitor_detailed: true,
+            monitor_energy_wh: 0.0,
+            monitor_last_energy_at: None,
         }
     }
 
@@ -978,7 +983,7 @@ impl App {
 
     fn strata_probe_cooldown(&self) -> std::time::Duration {
         match self.strata_probe_fails.load(std::sync::atomic::Ordering::Relaxed) {
-            0 if self.strata_monitor_open => std::time::Duration::from_millis(1500),
+            0 if self.tab == Tab::Monitor => std::time::Duration::from_millis(1500),
             0 => std::time::Duration::from_millis(2500),
             1 => std::time::Duration::from_secs(5),
             _ => std::time::Duration::from_secs(15),
@@ -1288,56 +1293,109 @@ impl App {
         true
     }
 
-    /// 后台线程抓取用量页 `/metrics`（1 秒节流，绝不阻塞 UI 主线程）。
-    /// Strata 脚本或模型库直启 Strata 会自动携带 API Key 请求 `/metrics/prometheus`。
-    pub(crate) fn spawn_usage_probe(
+    /// 后台线程自动巡检所有运行中的 LLM 脚本与直启模型 `/metrics`，按模型累加持久化用量。
+    pub(crate) fn spawn_all_running_usage_probe(
         &mut self,
         ctx: &egui::Context,
-        port: &str,
-        strata_target: Option<UsageStrata>,
+        min_interval: std::time::Duration,
     ) {
         use std::sync::atomic::Ordering;
-        let port = script::normalize_port_token(port);
-        let port = port.as_str();
-        if port.is_empty() {
+        if self.usage_poll_at.is_some_and(|t| t.elapsed() < min_interval) {
             return;
         }
-        let cache_key = match &strata_target {
-            Some(UsageStrata::Script(s)) => format!("strata:{}:{}", port, script::script_key(s)),
-            Some(UsageStrata::ModelPreset { cache_id, .. }) => format!("strata:{}:{}", port, cache_id),
-            None => port.to_string(),
-        };
-        let fresh = self.usage_at.as_ref().is_some_and(|(k, t)| {
-            k == &cache_key && t.elapsed() < std::time::Duration::from_secs(1)
-        });
-        if fresh {
+        enum ProbeTarget {
+            Llama { name: String, port: String },
+            StrataScript { name: String, port: String, script: Box<script::ModelScript> },
+            StrataModel { name: String, port: String, cache_id: String, preset: String, no_api_key: bool },
+        }
+        let mut targets: Vec<ProbeTarget> = Vec::new();
+        for s in &self.scripts {
+            if !s.running {
+                continue;
+            }
+            let port = script::normalize_port_token(&s.port);
+            if port.is_empty() {
+                continue;
+            }
+            match s.kind {
+                ScriptKind::Llama => targets.push(ProbeTarget::Llama {
+                    name: s.name.clone(),
+                    port,
+                }),
+                ScriptKind::Strata => targets.push(ProbeTarget::StrataScript {
+                    name: s.name.clone(),
+                    port,
+                    script: Box::new(s.clone()),
+                }),
+                ScriptKind::Sd | ScriptKind::Diffusers => {}
+            }
+        }
+        for m in &self.model_store.models {
+            let (running, _, raw_port) = self.model_state(m);
+            if !running {
+                continue;
+            }
+            let port = script::normalize_port_token(&raw_port);
+            if port.is_empty() {
+                continue;
+            }
+            if script::resolve_engine(m) == "strata" {
+                targets.push(ProbeTarget::StrataModel {
+                    name: m.name.clone(),
+                    port,
+                    cache_id: format!("m:{}", m.name),
+                    preset: script::strata_model_preset(m),
+                    no_api_key: m.params.no_api_key,
+                });
+            } else {
+                targets.push(ProbeTarget::Llama {
+                    name: m.name.clone(),
+                    port,
+                });
+            }
+        }
+        if targets.is_empty() {
             return;
         }
         if self.usage_busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.usage_at = Some((cache_key.clone(), std::time::Instant::now()));
-        let cell = self.usage_cache.clone();
-        let dirty = self.usage_dirty.clone();
+        self.usage_poll_at = Some(std::time::Instant::now());
         let busy = self.usage_busy.clone();
         let gen_now = self.usage_gen.load(Ordering::SeqCst);
         let gen_ref = self.usage_gen.clone();
         let ctx = ctx.clone();
-        let port_owned = port.to_string();
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
-            let u = match strata_target {
-                Some(UsageStrata::Script(ref s)) => script::usage_tick_strata(&port_owned, s),
-                Some(UsageStrata::ModelPreset { ref cache_id, ref preset, no_api_key }) => {
-                    script::usage_tick_strata_preset(&port_owned, cache_id, preset, no_api_key)
+            for t in targets {
+                if gen_ref.load(Ordering::SeqCst) != gen_now {
+                    break;
                 }
-                None => script::usage_tick(&port_owned),
-            };
-            if gen_ref.load(Ordering::SeqCst) == gen_now {
-                *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((cache_key, u));
-                dirty.store(true, Ordering::SeqCst);
-                ctx.request_repaint();
+                match t {
+                    ProbeTarget::Llama { name, port } => {
+                        let _ = script::usage_tick_for_model(&port, &name, "llama");
+                    }
+                    ProbeTarget::StrataScript { name, port, script } => {
+                        let _ = script::usage_tick_strata_for_model(&port, &script, &name);
+                    }
+                    ProbeTarget::StrataModel {
+                        name,
+                        port,
+                        cache_id,
+                        preset,
+                        no_api_key,
+                    } => {
+                        let _ = script::usage_tick_strata_preset_for_model(
+                            &port,
+                            &cache_id,
+                            &preset,
+                            no_api_key,
+                            &name,
+                        );
+                    }
+                }
             }
+            ctx.request_repaint();
         });
     }
 

@@ -2,11 +2,28 @@
 //! 跨平台：Linux 优先 AMD ROCm sysfs 并回退 NVIDIA nvidia-smi，Windows 读 nvidia-smi / 性能计数器，macOS 读 IOAccelerator / vm_stat。
 
 
+/// 扩展硬件监测指标（GPU 型号/功耗/风扇/频率/PCIe + CPU/系统内存），供「监测」页使用。
+#[derive(Clone, Default)]
+pub struct HardwareExtra {
+    pub gpu_name: String,
+    pub power_w: Option<f32>,
+    pub power_limit_w: Option<f32>,
+    pub fan_pct: Option<u32>,
+    pub clock_mhz: Option<u32>,
+    pub pcie_gen: Option<u32>,
+    pub pcie_width: Option<u32>,
+    pub cpu_pct: Option<f32>,
+    pub cpu_info: String,
+    pub ram_used_gb: Option<f32>,
+    pub ram_total_gb: Option<f32>,
+}
+
 #[derive(Clone)]
 pub struct SystemStatus {
     pub vram: String,
     pub temp: String,
     pub util: String,
+    pub ext: HardwareExtra,
 }
 
 impl Default for SystemStatus {
@@ -15,6 +32,7 @@ impl Default for SystemStatus {
             vram: "-".to_string(),
             temp: "-".to_string(),
             util: "-".to_string(),
+            ext: HardwareExtra::default(),
         }
     }
 }

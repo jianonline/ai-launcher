@@ -262,21 +262,34 @@ impl App {
             .filter(|m| !model_file_status_cached(ui.ctx(), &m.path).unwrap_or((true, 0)).0)
             .count();
         ui.horizontal_wrapped(|ui| {
+            use egui_phosphor::regular as icons;
             if ui
-                .add_enabled(
-                    !picking && !scanning,
-                    egui::Button::new(i18n::t("添加模型")).min_size(egui::vec2(100.0, 32.0)),
-                )
+                .add_enabled_ui(!picking && !scanning, |ui| {
+                    theme::icon_button_sized(
+                        ui,
+                        icons::PLUS,
+                        i18n::t("添加模型"),
+                        true,
+                        egui::vec2(108.0, 32.0),
+                    )
+                })
+                .inner
                 .on_hover_text(i18n::t("选择单个 .gguf / .strata 模型文件"))
                 .clicked()
             {
                 do_add = true;
             }
             if ui
-                .add_enabled(
-                    !picking && !scanning,
-                    egui::Button::new(i18n::t("导入文件夹")).min_size(egui::vec2(100.0, 32.0)),
-                )
+                .add_enabled_ui(!picking && !scanning, |ui| {
+                    theme::icon_button_sized(
+                        ui,
+                        icons::FOLDER_PLUS,
+                        i18n::t("导入文件夹"),
+                        false,
+                        egui::vec2(112.0, 32.0),
+                    )
+                })
+                .inner
                 .on_hover_text(i18n::t(
                     "后台递归扫描文件夹（最多 3 层）批量导入 .gguf / .strata 模型，自动跳过视觉分片与后续分片",
                 ))
@@ -285,10 +298,16 @@ impl App {
                 do_add_folder = true;
             }
             if ui
-                .add_enabled(
-                    !picking && !scanning,
-                    egui::Button::new(i18n::t("导入 Ollama / LM Studio")).min_size(egui::vec2(130.0, 32.0)),
-                )
+                .add_enabled_ui(!picking && !scanning, |ui| {
+                    theme::icon_button_sized(
+                        ui,
+                        icons::DOWNLOAD_SIMPLE,
+                        i18n::t("导入 Ollama / LM Studio"),
+                        false,
+                        egui::vec2(146.0, 32.0),
+                    )
+                })
+                .inner
                 .on_hover_text(i18n::t("自动扫描本机 Ollama (manifests/blobs) 与 LM Studio 本地模型目录并导入"))
                 .clicked()
             {
@@ -296,10 +315,16 @@ impl App {
             }
             if !self.config.model_dirs.is_empty()
                 && ui
-                    .add_enabled(
-                        !picking && !scanning,
-                        egui::Button::new(i18n::t("一键同步新增")).min_size(egui::vec2(100.0, 32.0)),
-                    )
+                    .add_enabled_ui(!picking && !scanning, |ui| {
+                        theme::icon_button_sized(
+                            ui,
+                            icons::ARROW_CLOCKWISE,
+                            i18n::t("一键同步新增"),
+                            false,
+                            egui::vec2(118.0, 32.0),
+                        )
+                    })
+                    .inner
                     .on_hover_text(i18n::t("扫描全部已登记的常用模型目录，自动增量导入新增模型"))
                     .clicked()
             {
@@ -319,8 +344,7 @@ impl App {
                 self.show_hub_download = !self.show_hub_download;
             }
             if !self.model_store.models.is_empty()
-                && ui
-                    .button(i18n::t("重扫同目录视觉"))
+                && theme::small_icon_button(ui, icons::EYE, i18n::t("重扫同目录视觉"), false)
                     .on_hover_text(i18n::t(
                         "为未关联或视觉文件已失效的模型自动扫描并关联同目录下的 .strata / .gguf 视觉文件（无可用替换时自动清理失效引用）",
                     ))
@@ -339,10 +363,15 @@ impl App {
             let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
             if !self.model_store.models.is_empty()
                 && ui
-                    .add_enabled(
-                        !picking && !scanning && !bg_busy,
-                        egui::Button::new(i18n::t("刷新元数据")),
-                    )
+                    .add_enabled_ui(!picking && !scanning && !bg_busy, |ui| {
+                        theme::small_icon_button(
+                            ui,
+                            icons::ARROW_CLOCKWISE,
+                            i18n::t("刷新元数据"),
+                            false,
+                        )
+                    })
+                    .inner
                     .on_hover_text(i18n::t("后台重新扫描模型库条目的文件大小与 GGUF 架构信息"))
                     .clicked()
             {
@@ -350,10 +379,15 @@ impl App {
             }
             if !self.model_store.models.is_empty()
                 && ui
-                    .add_enabled(
-                        !picking && !scanning && !bg_busy,
-                        egui::Button::new(i18n::t("检测重复伴随")),
-                    )
+                    .add_enabled_ui(!picking && !scanning && !bg_busy, |ui| {
+                        theme::small_icon_button(
+                            ui,
+                            icons::COPY,
+                            i18n::t("检测重复伴随"),
+                            false,
+                        )
+                    })
+                    .inner
                     .on_hover_text(i18n::t("后台比对各模型引用的视觉与伴随权重，识别内容完全一致的重复副本并支持一键统一引用"))
                     .clicked()
             {
@@ -361,10 +395,10 @@ impl App {
             }
             let hub_dl_now = self.hub_dl_busy.load(std::sync::atomic::Ordering::SeqCst);
             if ui
-                .add_enabled(
-                    !hub_dl_now && !bg_busy,
-                    egui::Button::new(i18n::t("清理残留")),
-                )
+                .add_enabled_ui(!hub_dl_now && !bg_busy, |ui| {
+                    theme::small_icon_button(ui, icons::BROOM, i18n::t("清理残留"), false)
+                })
+                .inner
                 .on_hover_text(i18n::t("后台扫描并清理下载目录与模型目录中残留的 .part 与 Strata .download 临时文件"))
                 .clicked()
             {

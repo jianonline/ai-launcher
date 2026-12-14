@@ -8,36 +8,67 @@ mod network;
 use crate::*;
 
 impl App {
-    pub(crate) fn settings_tab(&mut self, ui: &mut egui::Ui) {
+    /// 独立全宽「引擎」管理页（不再嵌套设置中间二级菜单栏）。
+    pub(crate) fn engines_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button(i18n::t("← 返回")).clicked() {
-                self.tab = Tab::Detail;
-            }
-            ui.label(egui::RichText::new(i18n::t("设置")).size(15.0).strong());
+            theme::icon_label(ui, egui_phosphor::regular::CPU, 18.0, theme::ACCENT);
+            ui.label(egui::RichText::new(i18n::t("引擎")).size(17.0).strong());
         });
         ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .id_salt("engines_standalone_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.settings_engines(ui);
+            });
+    }
 
-        // 左侧竖排导航 + 右侧内容区。分区只做视觉分组，设置项和以前完全一样，
-        // 想找哪一项按「基本 / 引擎 / 网络 / 关于」四个语义块走就行。
-        let sections: [(usize, &str); 4] = [
-            (0, i18n::t("基本")),
-            (1, i18n::t("引擎")),
-            (2, i18n::t("网络")),
-            (3, i18n::t("关于")),
-        ];
+    pub(crate) fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        if self.settings_section == 1 {
+            self.settings_section = 0;
+        }
+        let th = theme::Theme::from_ctx(ui.ctx());
+        ui.horizontal(|ui| {
+            if theme::icon_button(
+                ui,
+                egui_phosphor::regular::ARROW_LEFT,
+                i18n::t("返回"),
+                false,
+            )
+            .clicked()
+            {
+                self.tab = Tab::Detail;
+            }
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(i18n::t("设置")).size(16.0).strong());
+        });
+        ui.add_space(10.0);
+
+        // 左侧卡片式二级菜单（与左下角弹出菜单同源）+ 右侧内容区。
+        let sections = crate::ui::panels::nav_rail::settings_submenu_items();
         let mut picked: Option<usize> = None;
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(126.0);
-                ui.add_space(2.0);
-                for (idx, label) in sections.iter() {
-                    if theme::pill(ui, label, self.settings_section == *idx).clicked() {
-                        picked = Some(*idx);
+                ui.set_width(236.0);
+                theme::card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(
+                        egui::RichText::new(i18n::t("设置"))
+                            .size(12.0)
+                            .color(th.text_weak)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    for (idx, icon, title, subtitle) in sections {
+                        if theme::submenu_item(ui, icon, title, subtitle, self.settings_section == idx)
+                            .clicked()
+                        {
+                            picked = Some(idx);
+                        }
                     }
-                    ui.add_space(3.0);
-                }
+                });
             });
-            ui.separator();
+            ui.add_space(12.0);
             ui.vertical(|ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -45,7 +76,6 @@ impl App {
                         ui.add_space(2.0);
                         match self.settings_section {
                             0 => self.settings_basic(ui),
-                            1 => self.settings_engines(ui),
                             2 => self.settings_network(ui),
                             _ => self.settings_about(ui),
                         }

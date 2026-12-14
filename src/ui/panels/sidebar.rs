@@ -22,29 +22,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0)),
             )
             .show(ctx, |ui| {
-                // 设置入口固定在左下角：设置页越堆越多，占顶部 tab 会越来越挤
-                egui::TopBottomPanel::bottom("side_settings")
-                    .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(0.0, 6.0)))
-                    .show_inside(ui, |ui| {
-                        let mut btn = egui::Button::new(
-                            egui::RichText::new(i18n::t("设置")).size(13.0),
-                        );
-                        if self.tab == Tab::Settings {
-                            btn = btn.fill(th.accent_soft);
-                        }
-                        if ui
-                            .add_sized([ui.available_width(), 30.0], btn)
-                            .on_hover_text(i18n::t("语言、主题、路径、局域网共享都在这里"))
-                            .clicked()
-                        {
-                            self.tab = if self.tab == Tab::Settings {
-                                Tab::Detail
-                            } else {
-                                Tab::Settings
-                            };
-                        }
-                    });
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 // 分组过滤按钮
                 let prev_filter = self.filter;
                 ui.horizontal_wrapped(|ui| {
@@ -199,21 +177,22 @@ impl App {
                 let side_picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let side_llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 ui.horizontal_wrapped(|ui| {
+                    use egui_phosphor::regular as icons;
                     if ui
-                        .add_enabled(
-                            !side_picking,
-                            egui::Button::new(egui::RichText::new(i18n::t("导入模型")).size(12.0)),
-                        )
+                        .add_enabled_ui(!side_picking, |ui| {
+                            theme::small_icon_button(ui, icons::FILE_PLUS, i18n::t("导入模型"), false)
+                        })
+                        .inner
                         .on_hover_text(i18n::t("直接导入 .gguf / .strata 模型文件（自动分类并关联同目录视觉文件）"))
                         .clicked()
                     {
                         do_import_model = true;
                     }
                     if ui
-                        .add_enabled(
-                            !side_picking,
-                            egui::Button::new(egui::RichText::new(i18n::t("导入脚本")).size(12.0)),
-                        )
+                        .add_enabled_ui(!side_picking, |ui| {
+                            theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("导入脚本"), false)
+                        })
+                        .inner
                         .on_hover_text(i18n::t("支持导入 .bat / .sh 脚本或 Strata 运行配置 (.json)"))
                         .clicked()
                     {
@@ -221,10 +200,10 @@ impl App {
                     }
                     if !self.sidebar_multi_mode
                         && ui
-                            .add_enabled(
-                                self.selected.is_some() && !side_action_busy,
-                                egui::Button::new(egui::RichText::new(i18n::t("删除选中")).size(12.0)),
-                            )
+                            .add_enabled_ui(self.selected.is_some() && !side_action_busy, |ui| {
+                                theme::small_danger_button(ui, icons::TRASH, i18n::t("删除选中"))
+                            })
+                            .inner
                             .on_hover_text(if side_action_busy {
                                 i18n::t("正在启动或切换中，稍后再删除")
                             } else {
