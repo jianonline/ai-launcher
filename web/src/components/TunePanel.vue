@@ -11,6 +11,7 @@ const params = ref<TuneParams | null>(null);
 const kind = ref("");
 const loading = ref(false);
 const saving = ref(false);
+const tuning = ref(false);
 const savedSnapshot = ref<string>("");
 
 const llamaScripts = computed(() => scripts.value.filter((s) => s.kind.includes("llama")));
@@ -20,6 +21,26 @@ const scriptOptions = computed(() =>
 const dirty = computed(() =>
   params.value !== null && JSON.stringify(params.value) !== savedSnapshot.value
 );
+
+// 自动寻优：跑 llama-bench 实测（每个组合最多 90s），结果只填表单，保存仍要手动点。
+async function runAutoTune() {
+  if (!pickedPath.value || tuning.value) return;
+  tuning.value = true;
+  message.info("自动寻优运行中：llama-bench 逐组合实测，可能需要几分钟…");
+  try {
+    const t = await api.autoTuneScript(pickedPath.value);
+    if (t.params) {
+      params.value = t.params;
+      message.success("寻优完成，已按实测最优参数填入（未保存，确认后点「保存」）");
+    } else {
+      message.warning("寻优返回为空");
+    }
+  } catch (e) {
+    message.error(String(e));
+  } finally {
+    tuning.value = false;
+  }
+}
 
 // 字段定义驱动渲染：key 对应 TuneParams；options 有值则渲染下拉（空串=引擎默认/不写入）。
 interface FieldDef {
@@ -134,6 +155,7 @@ function toggleBool(key: keyof TuneParams): void {
     <n-input-group>
       <n-select v-model:value="pickedPath" filterable placeholder="选择 llama 脚本" :options="scriptOptions" :loading="loading" />
       <n-button :loading="loading" @click="load">读取参数</n-button>
+      <n-button type="warning" :disabled="!pickedPath" :loading="tuning" @click="runAutoTune">⚡ 自动寻优</n-button>
       <n-button type="primary" :disabled="!dirty" :loading="saving" @click="save">保存</n-button>
     </n-input-group>
 

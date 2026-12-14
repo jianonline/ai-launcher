@@ -195,6 +195,14 @@ async fn get_script_tune(path: String) -> Result<ai_launcher::api::ScriptTune, S
         .map_err(|e| format!("任务失败：{e}"))?
 }
 
+/// 自动寻优：跑 llama-bench 实测 ngl/fa 组合（可能数分钟），结果只填表单不落盘。
+#[tauri::command]
+async fn auto_tune_script(path: String) -> Result<ai_launcher::api::ScriptTune, String> {
+    tauri::async_runtime::spawn_blocking(move || ai_launcher::api::auto_tune_script(&path))
+        .await
+        .map_err(|e| format!("任务失败：{e}"))?
+}
+
 /// 调参：把表单值写回脚本（只改 llama-server 行，注释与其它行原样保留）。
 #[tauri::command]
 async fn set_script_tune(path: String, params: ai_launcher::api::TuneParams) -> Result<(), String> {
@@ -310,6 +318,7 @@ pub fn run() {
             check_script_health,
             get_script_tune,
             set_script_tune,
+            auto_tune_script,
             system_status,
             read_log_tail,
             start_log_stream,

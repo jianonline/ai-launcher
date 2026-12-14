@@ -176,6 +176,44 @@ pub mod api {
         })
     }
 
+    /// 自动寻优：跑 llama-bench 实测 ngl/fa 组合（每个组合最多 90s，整体可能数分钟），
+    /// 把最优参数套到当前调参表单上（不落盘，由用户确认后保存）。仅 llama.cpp 组。
+    /// 同步阻塞；壳侧应放到阻塞线程池调用。
+    pub fn auto_tune_script(path: &str) -> Result<ScriptTune, String> {
+        use std::path::Path;
+        let p = Path::new(path);
+        if !p.is_file() {
+            return Err(format!("脚本不存在：{path}"));
+        }
+        let kind = crate::script::detect_kind_from_path(p)
+            .or_else(|| {
+                crate::script::read_script_text(p).as_deref().and_then(crate::script::detect_kind_from_content)
+            })
+            .ok_or_else(|| "无法判定脚本种类".to_string())?;
+        let kind_label = kind.label().to_string();
+        if kind_label != crate::script::ScriptKind::Llama.label() {
+            return Err(format!("{} 脚本不支持 llama.cpp 自动寻优", kind_label));
+        }
+        let content = crate::script::read_script_text(p).ok_or_else(|| "脚本读取失败".to_string())?;
+        // 复用主 crate 现成提取器（MODEL= 变量、%~dp0 / $HOME 展开都支持）
+        let model = crate::script::extract_model_path_in(&content, p.parent())
+            .ok_or_else(|| "脚本里没找到 -m/--model 的模型路径，无法寻优".to_string())?;
+        if !Path::new(&model).is_file() {
+            return Err(format!("模型文件不存在：{model}"));
+        }
+        let cfg = crate::config::Config::load();
+        let bin_dir = crate::script::llama_dir_resolved(&cfg.llama_path);
+        let preset = crate::script::auto_tune_model(&bin_dir, &model)
+            .ok_or_else(|| format!("寻优失败：llama-bench 不可用（目录：{bin_dir}）或全部组合超时"))?;
+        let mut params = crate::script::TuneParams::from_content_in(&content, p.parent());
+        crate::script::apply_model_preset_to_tune(&mut params, &preset);
+        Ok(ScriptTune {
+            path: path.to_string(),
+            kind: kind_label,
+            params: Some(params),
+        })
+    }
+
     /// 把调参参数写回脚本（apply_tune 只改 llama.cpp 组；保存前重新解析种类防误写）。
     /// 同步 IO；壳侧应放到阻塞线程池调用。
     pub fn save_script_tune(path: &str, params: crate::script::TuneParams) -> Result<(), String> {

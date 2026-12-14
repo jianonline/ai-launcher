@@ -60,6 +60,7 @@ export const api = {
   getScriptTune: (path: string) => invoke<ScriptTune>("get_script_tune", { path }),
   setScriptTune: (path: string, params: TuneParams) =>
     invoke<void>("set_script_tune", { path, params }),
+  autoTuneScript: (path: string) => invoke<ScriptTune>("auto_tune_script", { path }),
   readLogTail: (path: string, lines: number) =>
     invoke<string[]>("read_log_tail", { path, lines }),
   startLogStream: (path: string) => invoke<number>("start_log_stream", { path }),
