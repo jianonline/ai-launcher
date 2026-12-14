@@ -10,6 +10,10 @@ keywords = ["llm", "launcher", "llama-cpp", "gui", "egui"]
 categories = ["gui", "command-line-utilities", "multimedia::video"]
 exclude = ["/dist", "/target", "*.exe", "/scripts", "/docs-*.png"]
 
+[lib]
+name = "ai_launcher"
+path = "src/lib.rs"
+
 [build-dependencies]
 winres = "0.1"
 
