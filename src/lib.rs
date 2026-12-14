@@ -115,6 +115,17 @@ pub mod api {
         )
     }
 
+    /// 系统状态快照（显存 / 温度 / GPU 占用，格式化字符串与桌面版状态卡片一致）。
+    /// 同步执行（跑外部探测命令可能上百毫秒）；壳侧应放到阻塞线程池调用。
+    pub fn system_status() -> Vec<(String, String)> {
+        let st = crate::system::SystemStatus::probe();
+        vec![
+            ("vram".into(), st.vram),
+            ("temp".into(), st.temp),
+            ("util".into(), st.util),
+        ]
+    }
+
     /// 停止一个扫描到的脚本。
     pub fn stop_model_script(path: &str) -> Result<String, String> {
         let scripts = crate::script::scan_scripts();

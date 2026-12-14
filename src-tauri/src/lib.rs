@@ -153,6 +153,14 @@ async fn stop_model_script(path: String) -> Result<String, String> {
         .map_err(|e| format!("join 失败: {e}"))?
 }
 
+/// 真实逻辑 command：系统状态（显存/温度/占用），供遥测图表轮询。
+#[tauri::command]
+async fn system_status() -> Result<Vec<(String, String)>, String> {
+    tauri::async_runtime::spawn_blocking(ai_launcher::api::system_status)
+        .await
+        .map_err(|e| format!("join 失败: {e}"))
+}
+
 /// 真实逻辑 command：脚本体检 —— 直接复用主 crate 的 check_script_health，
 /// 校验脚本正文里引用的主模型 / Strata 运行配置 / 视觉与分片伴随文件是否还在。
 /// 这是「壳调主 crate」的第一个样板：逻辑零重写，只做类型映射。
@@ -284,6 +292,7 @@ pub fn run() {
             start_model_script,
             stop_model_script,
             check_script_health,
+            system_status,
             read_log_tail,
             start_log_stream,
             stop_log_stream,
