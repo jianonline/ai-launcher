@@ -124,6 +124,47 @@ jobs:
           name: ai-launcher-macos-arm64
           path: target/release/ai-launcher-macos-arm64.zip
 
+  build-tauri-v2-windows:
+    name: Build Tauri v2 Windows installer (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Enable pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@11.7.0 --activate
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          & .\web\node_modules\.bin\tauri.cmd build --bundles nsis
+
+      - name: Give the v2 installer a distinct release name
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri\tauri.conf.json -Raw | ConvertFrom-Json).version
+          $installer = Get-ChildItem src-tauri\target\release\bundle\nsis\*_x64-setup.exe | Select-Object -First 1
+          if (-not $installer) { throw "Tauri v2 NSIS installer not found" }
+          Rename-Item $installer.FullName "ai-launcher-tauri-v2_${version}_x64-setup.exe"
+
+      - name: Upload Tauri v2 Windows installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ai-launcher-tauri-v2-windows-nsis
+          path: src-tauri/target/release/bundle/nsis/ai-launcher-tauri-v2-*_x64-setup.exe
+
   build-macos-x64:
     name: Build macOS (Intel x86_64)
     runs-on: macos-15
@@ -156,7 +197,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-macos-arm64, build-macos-x64]
+    needs: [build-linux, build-windows, build-macos-arm64, build-macos-x64, build-tauri-v2-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -203,6 +244,7 @@ jobs:
           files: |
             artifacts/ai-launcher-linux/ai-launcher
             artifacts/ai-launcher-windows/ai-launcher.exe
+            artifacts/ai-launcher-tauri-v2-windows-nsis/ai-launcher-tauri-v2-*_x64-setup.exe
             artifacts/ai-launcher-macos-arm64/ai-launcher-macos-arm64.zip
             artifacts/ai-launcher-macos-x64/ai-launcher-macos-x64.zip
             lang/en.json

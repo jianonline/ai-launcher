@@ -1,22 +1,28 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
-import { NConfigProvider, NMessageProvider, NGrid, NGi, NTag, NSpace, darkTheme, zhCN, dateZhCN } from "naive-ui";
+import { NConfigProvider, NMessageProvider, NDialogProvider, NTag, NSpace, darkTheme, zhCN, dateZhCN } from "naive-ui";
 import { api, type AppInfo } from "./api";
 import ScriptList from "./components/ScriptList.vue";
 import TelemetryPanel from "./components/TelemetryPanel.vue";
 import LogViewer from "./components/LogViewer.vue";
-import HealthPanel from "./components/HealthPanel.vue";
 import TunePanel from "./components/TunePanel.vue";
 import SettingsPanel from "./components/SettingsPanel.vue";
+import ModelLibrary from "./components/ModelLibrary.vue";
+import RuntimeBar from "./components/RuntimeBar.vue";
+import EngineManagerPanel from "./components/EngineManagerPanel.vue";
 
-type Page = "models" | "logs" | "tune" | "settings";
+type Page = "models" | "library" | "engines" | "monitor" | "logs" | "tune" | "settings";
 const page = ref<Page>("models");
+const logPath = ref("");
 const info = ref<AppInfo | null>(null);
 const infoError = ref("");
 const NAV: { id: Exclude<Page, "settings">; icon: string; label: string }[] = [
   { id: "models", icon: "▦", label: "模型" },
-  { id: "logs", icon: "≡", label: "日志" },
+  { id: "library", icon: "★", label: "模型库" },
   { id: "tune", icon: "⚙", label: "调参" },
+  { id: "monitor", icon: "◫", label: "监测" },
+  { id: "engines", icon: "▣", label: "引擎" },
+  { id: "logs", icon: "≡", label: "日志" },
 ];
 
 onMounted(async () => {
@@ -26,12 +32,19 @@ onMounted(async () => {
     infoError.value = String(e);
   }
 });
+
+function openScriptLog(path: string): void {
+  logPath.value = path;
+  page.value = "logs";
+}
 </script>
 
 <template>
   <n-config-provider :theme="darkTheme" :locale="zhCN" :date-locale="dateZhCN">
     <!-- useMessage 的祖先链要求：业务组件都在用它，缺了会抛错白屏 -->
     <n-message-provider>
+      <!-- ScriptList 用 useDialog 做删除确认，缺 provider 会 setup 直接抛错整页白屏 -->
+      <n-dialog-provider>
       <div class="app-frame">
         <nav class="rail" aria-label="主导航">
           <div class="brand" title="AI Launcher">AI</div>
@@ -68,20 +81,23 @@ onMounted(async () => {
             </header>
 
             <SettingsPanel v-if="page === 'settings'" :info="info" />
+            <EngineManagerPanel v-else-if="page === 'engines'" />
             <template v-else>
               <div v-show="page === 'models'">
-                <n-grid :x-gap="14" :y-gap="14" cols="1 l:2" responsive="screen">
-                  <n-gi span="1 l:1"><ScriptList /></n-gi>
-                  <n-gi span="1 l:1"><TelemetryPanel /></n-gi>
-                  <n-gi span="2"><HealthPanel /></n-gi>
-                </n-grid>
+                <ScriptList @open-log="openScriptLog" />
               </div>
-              <LogViewer v-show="page === 'logs'" />
+              <div v-show="page === 'monitor'">
+                <TelemetryPanel />
+              </div>
+              <LogViewer v-show="page === 'logs'" :initial-path="logPath" />
               <TunePanel v-show="page === 'tune'" />
+              <ModelLibrary v-if="page === 'library'" />
             </template>
           </div>
+          <RuntimeBar />
         </main>
       </div>
+      </n-dialog-provider>
     </n-message-provider>
   </n-config-provider>
 </template>
@@ -111,8 +127,8 @@ button, input { font: inherit; }
 .rail-button.active { color: #a9c9ff; background: #23324a; }
 .rail-icon { font-size: 22px; line-height: 1; }
 .settings-button { margin-top: auto; }
-.workspace { min-width: 0; }
-.shell { max-width: 1400px; margin: 0 auto; padding: 18px 22px 30px; }
+.workspace { display: flex; min-width: 0; flex-direction: column; }
+.shell { flex: 1; width: 100%; max-width: 1400px; margin: 0 auto; padding: 18px 22px 30px; }
 .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .topbar h1 { font-size: 17px; margin: 0; }
 .topbar small { color: #8a92a6; font-weight: normal; margin-left: 8px; font-size: 12px; }

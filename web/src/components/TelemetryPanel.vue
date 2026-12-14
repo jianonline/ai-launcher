@@ -16,6 +16,8 @@ const utilSeries: (number | null)[] = [];
 let chart: echarts.ECharts | null = null;
 let timer: ReturnType<typeof setInterval> | null = null;
 let el: HTMLElement | null = null;
+let observer: ResizeObserver | null = null;
+let sampling = false;
 
 // '12.3 GiB / 16.0 GiB' -> 12595（MB）；'819 MB' -> 819；'-' -> null
 function parseMb(raw: string): number | null {
@@ -55,6 +57,8 @@ function option(): echarts.EChartsOption {
 }
 
 async function sample(): Promise<void> {
+  if (sampling) return; // 上一轮探测还没回来时不叠加
+  sampling = true;
   try {
     const pairs = await api.systemStatus();
     const map = new Map(pairs);
@@ -78,6 +82,8 @@ async function sample(): Promise<void> {
     ] });
   } catch {
     // 探测失败一轮不算事，下一轮再试
+  } finally {
+    sampling = false;
   }
 }
 
@@ -96,23 +102,23 @@ function stop(): void {
   running.value = false;
 }
 
-function onResize(): void {
-  chart?.resize();
-}
-
 onMounted(() => {
   el = document.getElementById("telemetry-chart");
   if (el) {
     chart = echarts.init(el);
     chart.setOption(option());
+    // 面板在 v-show 容器里：隐藏时 init 会得到 0 宽画布，切回也不触发 window resize。
+    // 用 ResizeObserver 盯容器，宽度从 0 恢复或窗口缩放时自动重排。
+    observer = new ResizeObserver(() => { chart?.resize(); });
+    observer.observe(el);
   }
-  window.addEventListener("resize", onResize);
   start();
 });
 
 onUnmounted(() => {
   stop();
-  window.removeEventListener("resize", onResize);
+  observer?.disconnect();
+  observer = null;
   chart?.dispose();
   chart = null;
 });

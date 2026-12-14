@@ -14,6 +14,11 @@ exclude = ["/dist", "/target", "*.exe", "/scripts", "/docs-*.png"]
 name = "ai_launcher"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Tauri 壳负责嵌入自己的 Windows 资源，避免依赖 crate 重复嵌入 VERSION。
+tauri = []
+
 [build-dependencies]
 winres = "0.1"
 

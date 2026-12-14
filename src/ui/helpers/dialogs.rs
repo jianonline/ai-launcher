@@ -341,6 +341,82 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
     }
 }
 
+/// 用系统文件选择器多选 `.gguf` / `.strata` 模型；取消返回 `None`。
+pub(crate) fn pick_model_files() -> Option<Vec<std::path::PathBuf>> {
+    #[cfg(target_os = "windows")]
+    {
+        let filter = escape_ps_single(i18n::t(
+            "模型文件 (*.gguf;*.strata)|*.gguf;*.strata|所有文件|*.*",
+        ));
+        let ps = format!(
+            r#"
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Multiselect = $true
+$d.Filter = '{}'
+if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', ($d.FileNames -join [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false))) }}
+"#,
+            filter
+        );
+        let text = ps_pick(&ps)?;
+        let paths: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| crate::ui::library::is_supported_model_file(p))
+            .collect();
+        if paths.is_empty() { None } else { Some(paths) }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = escape_applescript_str(i18n::t("添加模型"));
+        let script = format!(
+            "set chosenFiles to choose file with prompt \"{}\" with multiple selections allowed\nset output to \"\"\nrepeat with chosenFile in chosenFiles\nset output to output & POSIX path of chosenFile & linefeed\nend repeat\nreturn output",
+            prompt
+        );
+        let text = osascript_pick(&script)?;
+        let paths: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| crate::ui::library::is_supported_model_file(p))
+            .collect();
+        if paths.is_empty() { None } else { Some(paths) }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            ("kdialog", vec![
+                "--getopenfilename".to_string(),
+                ".".to_string(),
+                "*.gguf *.strata".to_string(),
+                "--multiple".to_string(),
+                "--separate-output".to_string(),
+            ])
+        } else {
+            let mut args = zenity_open_file_args(i18n::t("模型文件 | *.gguf *.strata"), i18n::t("所有文件"));
+            args.push("--multiple".to_string());
+            args.push("--separator=\n".to_string());
+            ("zenity", args)
+        };
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
+        if !out.status.success() { return None; }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let paths: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| crate::ui::library::is_supported_model_file(p))
+            .collect();
+        if paths.is_empty() { None } else { Some(paths) }
+    }
+}
+
 /// 选择多模态视觉投影文件（支持 `.gguf` 与 `.strata`，允许从任意目录选取）。
 pub(crate) fn pick_mmproj_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
@@ -708,4 +784,3 @@ mod ps_tests {
         assert_eq!(got.as_deref(), Some(r"C:\Users\Test\传输\测试 01.bat"));
     }
 }
-

@@ -856,6 +856,12 @@ pub fn strata_engine_exe() -> Option<std::path::PathBuf> {
     find_latest_main_engine_exe(&engines)
 }
 
+/// 按指定安装目录探测主引擎，不读写全局 hint 或进程缓存，供设置页并行校验使用。
+pub fn strata_engine_exe_with_hint(hint: Option<&str>) -> Option<std::path::PathBuf> {
+    let engines = strata_components_dir_with_hint(hint)?.join("engine");
+    find_latest_main_engine_exe(&engines)
+}
+
 /// Strata 引擎到底支持哪些 gguf 架构（`general.architecture` 的值）。
 ///
 /// 没有官方机读清单，实测两条来源可用、一条不行：

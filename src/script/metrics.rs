@@ -926,7 +926,8 @@ pub fn resolve_strata_preset_key(cache_id: &str, preset: &str) -> Option<String>
 }
 
 /// 轻量对话测试（烟雾测试）的返回结果。
-#[derive(Clone, Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QuickChatReply {
     pub content: String,
     pub reasoning: String,
@@ -2797,6 +2798,26 @@ mod sse_bench_tests {
     }
 
     #[test]
+    fn quick_chat_reply_serializes_camel_case_for_tauri() {
+        let value = serde_json::to_value(super::QuickChatReply {
+            content: "answer".into(),
+            reasoning: "thinking".into(),
+            elapsed_ms: 1250,
+            completion_tokens: 42,
+            tps: Some(33.6),
+            prompt_tps: Some(128.0),
+        })
+        .unwrap();
+        assert_eq!(value["content"], "answer");
+        assert_eq!(value["reasoning"], "thinking");
+        assert_eq!(value["elapsedMs"], 1250);
+        assert_eq!(value["completionTokens"], 42);
+        assert_eq!(value["tps"], 33.6);
+        assert_eq!(value["promptTps"], 128.0);
+        assert!(value.get("elapsed_ms").is_none());
+    }
+
+    #[test]
     fn test_base64_encode() {
         assert_eq!(super::base64_encode(b""), "");
         assert_eq!(super::base64_encode(b"f"), "Zg==");
@@ -3080,4 +3101,3 @@ llamacpp:tokens_predicted_total -5.0\n";
         ));
     }
 }
-

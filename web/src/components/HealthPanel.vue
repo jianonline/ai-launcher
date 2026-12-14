@@ -1,23 +1,40 @@
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, watch } from "vue";
 import { NCard, NButton, NInput, NTag, NSpace } from "naive-ui";
 import { api, type ScriptHealth } from "../api";
 
-const path = ref("");
+const props = withDefaults(defineProps<{ initialPath?: string }>(), { initialPath: "" });
+const path = ref(props.initialPath);
 const result = ref<ScriptHealth | null>(null);
 const busy = ref(false);
+const error = ref("");
+let requestSerial = 0;
 
 async function check(): Promise<void> {
   const p = path.value.trim();
   if (!p) return;
+  const serial = ++requestSerial;
   busy.value = true;
   result.value = null;
+  error.value = "";
   try {
-    result.value = await api.scriptHealth(p);
+    const r = await api.scriptHealth(p);
+    if (serial !== requestSerial) return;
+    result.value = r;
+  } catch (e) {
+    if (serial === requestSerial) error.value = String(e);
   } finally {
-    busy.value = false;
+    if (serial === requestSerial) busy.value = false;
   }
 }
+
+watch(() => props.initialPath, (value) => {
+  requestSerial += 1; // 让旧请求的结果作废
+  path.value = value;
+  result.value = null;
+  error.value = "";
+  if (value) void check();
+}, { immediate: true });
 </script>
 
 <template>
@@ -39,6 +56,7 @@ async function check(): Promise<void> {
         </n-space>
         <div v-if="result.reason" class="reason">{{ result.reason }}</div>
       </n-space>
+      <div v-if="error" class="reason">体检失败：{{ error }}</div>
     </n-space>
   </n-card>
 </template>

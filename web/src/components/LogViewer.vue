@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { NCard, NButton, NInput, NSelect } from "naive-ui";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api } from "../api";
@@ -9,7 +9,8 @@ interface LogLine {
   html: string;
 }
 
-const path = ref("");
+const props = withDefaults(defineProps<{ initialPath?: string }>(), { initialPath: "" });
+const path = ref(props.initialPath);
 const lines = ref<LogLine[]>([]);
 const streaming = ref(false);
 const streamCount = ref(0);
@@ -20,6 +21,14 @@ const status = ref("");
 let streamId: number | null = null;
 let unlisten: UnlistenFn | null = null;
 const logBox = ref<HTMLElement | null>(null);
+
+watch(() => props.initialPath, async (value) => {
+  if (!value || value === path.value) return;
+  if (streamId !== null) await stopStream();
+  path.value = value;
+  lines.value = [];
+  await readTail();
+});
 
 const levelOptions = [
   { label: "全部", value: 0 },
@@ -108,6 +117,8 @@ async function startStream(): Promise<void> {
   try {
     if (!unlisten) {
       unlisten = await listen<{ stream: number; line: string }>("log-line", (ev) => {
+        // 只收当前 stream 的行，旧流退出前的尾部事件不混入新日志
+        if (ev.payload.stream !== streamId) return;
         pushLine(ev.payload.line);
         streamCount.value += 1;
         void scrollBottom();
@@ -145,7 +156,7 @@ onUnmounted(() => {
       <span class="muted">{{ status }}</span>
     </template>
     <div class="toolbar">
-      <n-input v-model:value="path" size="small" placeholder="日志文件路径" class="path" @keyup.enter="readTail" />
+      <n-input v-model:value="path" size="small" placeholder="日志文件路径" class="path" :disabled="streaming" @keyup.enter="readTail" />
       <n-button size="small" :disabled="streaming" @click="readTail">读尾部 200 行</n-button>
       <n-button size="small" type="primary" :disabled="streaming" @click="startStream">开始监听</n-button>
       <n-button size="small" type="error" :disabled="!streaming" @click="stopStream">停止</n-button>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useMessage } from "naive-ui";
 import { NCard, NButton, NSelect, NInput, NInputGroup, NFormItem, NGrid, NGi, NTag, NCheckbox, NSpace } from "naive-ui";
 import { api, type ModelScriptRow, type TuneParams } from "../api";
@@ -9,6 +9,9 @@ const scripts = ref<ModelScriptRow[]>([]);
 const pickedPath = ref<string | null>(null);
 const params = ref<TuneParams | null>(null);
 const kind = ref("");
+// 已加载参数所属的脚本路径：保存/寻优只对它生效，切换脚本后旧参数不得串写。
+const loadedPath = ref<string | null>(null);
+let requestSerial = 0;
 const loading = ref(false);
 const saving = ref(false);
 const tuning = ref(false);
@@ -22,13 +25,28 @@ const dirty = computed(() =>
   params.value !== null && JSON.stringify(params.value) !== savedSnapshot.value
 );
 
+// 切换脚本：丢弃旧参数状态（有未保存修改先确认），避免 A 的参数写进 B。
+watch(pickedPath, (value) => {
+  if (value === loadedPath.value) return;
+  if (dirty.value && !window.confirm("当前脚本参数有未保存修改，确定切换并丢弃吗？")) {
+    pickedPath.value = loadedPath.value;
+    return;
+  }
+  params.value = null;
+  kind.value = "";
+  savedSnapshot.value = "";
+});
+
 // 自动寻优：跑 llama-bench 实测（每个组合最多 90s），结果只填表单，保存仍要手动点。
 async function runAutoTune() {
-  if (!pickedPath.value || tuning.value) return;
+  const target = loadedPath.value;
+  if (!target || tuning.value) return;
   tuning.value = true;
+  const serial = ++requestSerial;
   message.info("自动寻优运行中：llama-bench 逐组合实测，可能需要几分钟…");
   try {
-    const t = await api.autoTuneScript(pickedPath.value);
+    const t = await api.autoTuneScript(target);
+    if (serial !== requestSerial || loadedPath.value !== target) return;
     if (t.params) {
       params.value = t.params;
       message.success("寻优完成，已按实测最优参数填入（未保存，确认后点「保存」）");
@@ -103,27 +121,33 @@ async function refreshScripts(): Promise<void> {
 void refreshScripts();
 
 async function load(): Promise<void> {
-  if (!pickedPath.value) return;
+  const target = pickedPath.value;
+  if (!target) return;
   loading.value = true;
+  const serial = ++requestSerial;
   try {
-    const t = await api.getScriptTune(pickedPath.value);
+    const t = await api.getScriptTune(target);
+    if (serial !== requestSerial) return;
     kind.value = t.kind;
     if (t.params) {
       params.value = t.params;
       savedSnapshot.value = JSON.stringify(t.params);
+      loadedPath.value = target;
     } else {
       params.value = null;
+      loadedPath.value = null;
       message.warning("该脚本不是 llama.cpp 组（strata 请用 Strata 专用页）");
     }
   } catch (e) {
-    message.error(String(e));
+    if (serial === requestSerial) message.error(String(e));
   } finally {
-    loading.value = false;
+    if (serial === requestSerial) loading.value = false;
   }
 }
 
 async function save(): Promise<void> {
-  if (!pickedPath.value || !params.value) return;
+  const target = loadedPath.value;
+  if (!target || !params.value || target !== pickedPath.value) return;
   saving.value = true;
   try {
     await api.setScriptTune(pickedPath.value, params.value);

@@ -108,6 +108,18 @@ cargo build --release
 # output: target/release/ai-launcher.exe
 ```
 
+### Windows Tauri v2 installer (NSIS)
+
+The Tauri shell uses the same MSVC prerequisites, plus Node.js and pnpm. From the repository root:
+
+```powershell
+pnpm --dir web install --frozen-lockfile
+.\web\node_modules\.bin\tauri.cmd build --bundles nsis
+# output: src-tauri/target/release/bundle/nsis/AI Launcher (Tauri v2)_1.5.2_x64-setup.exe
+```
+
+This installer is separate from the legacy egui `target/release/ai-launcher.exe`; CI publishes it as `ai-launcher-tauri-v2_<version>_x64-setup.exe`. It is currently unsigned, so Windows SmartScreen may warn. Installer Authenticode signing and Tauri updater signing are not yet configured.
+
 ### Linux
 
 ```bash

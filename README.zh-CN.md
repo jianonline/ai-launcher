@@ -111,6 +111,18 @@ cargo build --release
 # 产物：target/release/ai-launcher.exe
 ```
 
+### Windows Tauri v2 安装包（NSIS）
+
+除上述 MSVC 环境外还需 Node.js 与 pnpm。在仓库根目录执行：
+
+```powershell
+pnpm --dir web install --frozen-lockfile
+.\web\node_modules\.bin\tauri.cmd build --bundles nsis
+# 产物：src-tauri/target/release/bundle/nsis/AI Launcher (Tauri v2)_1.5.2_x64-setup.exe
+```
+
+v2 安装包与旧 egui 的 `target/release/ai-launcher.exe` 完全分离；CI 发布文件名为 `ai-launcher-tauri-v2_<version>_x64-setup.exe`。目前安装包未签名，Windows SmartScreen 可能提示；安装包 Authenticode 签名与 Tauri 更新包签名尚未配置。
+
 ### Linux
 
 ```bash

@@ -143,7 +143,7 @@ pub(crate) fn collect_dropped_model_paths(raw_paths: Vec<std::path::PathBuf>) ->
     collect_dropped_model_paths_counted(raw_paths, None)
 }
 
-fn collect_dropped_model_paths_counted(
+pub(crate) fn collect_dropped_model_paths_counted(
     raw_paths: Vec<std::path::PathBuf>,
     counter: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Vec<std::path::PathBuf> {

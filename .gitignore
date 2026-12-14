@@ -45,3 +45,5 @@ web/dist/
 src-tauri/target/
 src-tauri/gen/
 
+# pnpm 项目，忽略 npm 误产的锁文件
+package-lock.json
