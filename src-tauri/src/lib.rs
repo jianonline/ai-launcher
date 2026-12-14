@@ -195,6 +195,22 @@ async fn get_script_tune(path: String) -> Result<ai_launcher::api::ScriptTune, S
         .map_err(|e| format!("任务失败：{e}"))?
 }
 
+/// 设置页：读 config.json 的界面可编辑子集。
+#[tauri::command]
+async fn get_app_config() -> Result<ai_launcher::api::AppConfig, String> {
+    tauri::async_runtime::spawn_blocking(ai_launcher::api::load_app_config)
+        .await
+        .map_err(|e| format!("任务失败：{e}"))
+}
+
+/// 设置页：保存 config.json（未涉及的字段原样保留）。
+#[tauri::command]
+async fn set_app_config(cfg: ai_launcher::api::AppConfig) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || ai_launcher::api::save_app_config(cfg))
+        .await
+        .map_err(|e| format!("任务失败：{e}"))?
+}
+
 /// 自动寻优：跑 llama-bench 实测 ngl/fa 组合（可能数分钟），结果只填表单不落盘。
 #[tauri::command]
 async fn auto_tune_script(path: String) -> Result<ai_launcher::api::ScriptTune, String> {
@@ -319,6 +335,8 @@ pub fn run() {
             get_script_tune,
             set_script_tune,
             auto_tune_script,
+            get_app_config,
+            set_app_config,
             system_status,
             read_log_tail,
             start_log_stream,

@@ -17,8 +17,8 @@ pub(crate) mod script;
 mod system;
 mod theme;
 mod tray;
-mod update;
 mod ui;
+mod update;
 mod wrap;
 
 use ui::*;
@@ -108,13 +108,7 @@ pub mod api {
             comfy_pure: cfg.comfy_pure,
             open_browser: cfg.open_browser,
         };
-        crate::script::start_script_keeping(
-            &s,
-            &scripts,
-            &paths,
-            None,
-            &cfg.router_resident_models,
-        )
+        crate::script::start_script_keeping(&s, &scripts, &paths, None, &cfg.router_resident_models)
     }
 
     /// 系统状态快照（显存 / 温度 / GPU 占用，格式化字符串与桌面版状态卡片一致）。
@@ -156,12 +150,15 @@ pub mod api {
         }
         let kind = detect_kind_from_path(p)
             .or_else(|| {
-                crate::script::read_script_text(p).as_deref().and_then(crate::script::detect_kind_from_content)
+                crate::script::read_script_text(p)
+                    .as_deref()
+                    .and_then(crate::script::detect_kind_from_content)
             })
             .ok_or_else(|| "无法判定脚本种类".to_string())?;
         let kind_label = kind.label().to_string();
         let params = if kind.label() == crate::script::ScriptKind::Llama.label() {
-            let content = crate::script::read_script_text(p).ok_or_else(|| "脚本读取失败".to_string())?;
+            let content =
+                crate::script::read_script_text(p).ok_or_else(|| "脚本读取失败".to_string())?;
             Some(crate::script::TuneParams::from_content_in(
                 &content,
                 p.parent(),
@@ -176,6 +173,120 @@ pub mod api {
         })
     }
 
+    /// 界面设置页的配置快照（只暴露 spore 设置页真正要编辑的字段）。
+    #[derive(Clone, serde::Serialize, serde::Deserialize)]
+    #[serde(default)]
+    pub struct AppConfig {
+        pub llama_path: String,
+        pub sd_path: String,
+        pub comfy_path: String,
+        pub strata_path: String,
+        pub strata_api_key: String,
+        pub output_path: String,
+        pub comfy_pure: bool,
+        pub open_browser: bool,
+        pub lan_share: bool,
+        pub lan_port_chat: String,
+        pub lan_port_strata: String,
+        pub lan_port_draw: String,
+        pub proxy: String,
+        pub hf_token: String,
+        pub github_token: String,
+        pub router_enabled: bool,
+        pub router_port: String,
+        pub log_retention_days: u32,
+        pub auto_check_update: bool,
+        pub auto_update: bool,
+    }
+
+    impl Default for AppConfig {
+        fn default() -> Self {
+            Self {
+                llama_path: String::new(),
+                sd_path: String::new(),
+                comfy_path: String::new(),
+                strata_path: String::new(),
+                strata_api_key: String::new(),
+                output_path: String::new(),
+                comfy_pure: true,
+                open_browser: false,
+                lan_share: false,
+                lan_port_chat: "8090".into(),
+                lan_port_strata: "8190".into(),
+                lan_port_draw: "8091".into(),
+                proxy: String::new(),
+                hf_token: String::new(),
+                github_token: String::new(),
+                router_enabled: false,
+                router_port: "8000".into(),
+                log_retention_days: 3,
+                auto_check_update: true,
+                auto_update: true,
+            }
+        }
+    }
+
+    fn app_config_from(cfg: &crate::config::Config) -> AppConfig {
+        AppConfig {
+            llama_path: cfg.llama_path.clone(),
+            sd_path: cfg.sd_path.clone(),
+            comfy_path: cfg.comfy_path.clone(),
+            strata_path: cfg.strata_path.clone(),
+            strata_api_key: cfg.strata_api_key.clone(),
+            output_path: cfg.output_path.clone(),
+            comfy_pure: cfg.comfy_pure,
+            open_browser: cfg.open_browser,
+            lan_share: cfg.lan_share,
+            lan_port_chat: cfg.lan_port_chat.clone(),
+            lan_port_strata: cfg.lan_port_strata.clone(),
+            lan_port_draw: cfg.lan_port_draw.clone(),
+            proxy: cfg.proxy.clone(),
+            hf_token: cfg.hf_token.clone(),
+            github_token: cfg.github_token.clone(),
+            router_enabled: cfg.router_enabled,
+            router_port: cfg.router_port.clone(),
+            log_retention_days: cfg.log_retention_days,
+            auto_check_update: cfg.auto_check_update,
+            auto_update: cfg.auto_update,
+        }
+    }
+
+    /// 读设置页配置（config.json 的界面可编辑子集）。
+    pub fn load_app_config() -> AppConfig {
+        app_config_from(&crate::config::Config::load())
+    }
+
+    /// 保存设置页配置：先重新 load 再覆盖本子集，其它字段原样保留后写回 config.json。
+    fn apply_app_config(cfg: &mut crate::config::Config, new: AppConfig) {
+        cfg.llama_path = new.llama_path.trim().to_string();
+        cfg.sd_path = new.sd_path.trim().to_string();
+        cfg.comfy_path = new.comfy_path.trim().to_string();
+        cfg.strata_path = new.strata_path.trim().to_string();
+        cfg.strata_api_key = new.strata_api_key.trim().to_string();
+        cfg.output_path = new.output_path.trim().to_string();
+        cfg.comfy_pure = new.comfy_pure;
+        cfg.open_browser = new.open_browser;
+        cfg.lan_share = new.lan_share;
+        cfg.lan_port_chat = new.lan_port_chat.trim().to_string();
+        cfg.lan_port_strata = new.lan_port_strata.trim().to_string();
+        cfg.lan_port_draw = new.lan_port_draw.trim().to_string();
+        cfg.proxy = new.proxy.trim().to_string();
+        cfg.hf_token = new.hf_token.trim().to_string();
+        cfg.github_token = new.github_token.trim().to_string();
+        cfg.router_enabled = new.router_enabled;
+        cfg.router_port = new.router_port.trim().to_string();
+        cfg.log_retention_days = new.log_retention_days;
+        cfg.auto_check_update = new.auto_check_update;
+        cfg.auto_update = new.auto_update;
+    }
+
+    pub fn save_app_config(new: AppConfig) -> Result<(), String> {
+        let mut cfg = crate::config::Config::load();
+        apply_app_config(&mut cfg, new);
+        cfg.save()
+            .map_err(|e| format!("保存 config.json 失败：{e}"))
+    }
+
     /// 自动寻优：跑 llama-bench 实测 ngl/fa 组合（每个组合最多 90s，整体可能数分钟），
     /// 把最优参数套到当前调参表单上（不落盘，由用户确认后保存）。仅 llama.cpp 组。
     /// 同步阻塞；壳侧应放到阻塞线程池调用。
@@ -187,14 +298,17 @@ pub mod api {
         }
         let kind = crate::script::detect_kind_from_path(p)
             .or_else(|| {
-                crate::script::read_script_text(p).as_deref().and_then(crate::script::detect_kind_from_content)
+                crate::script::read_script_text(p)
+                    .as_deref()
+                    .and_then(crate::script::detect_kind_from_content)
             })
             .ok_or_else(|| "无法判定脚本种类".to_string())?;
         let kind_label = kind.label().to_string();
         if kind_label != crate::script::ScriptKind::Llama.label() {
             return Err(format!("{} 脚本不支持 llama.cpp 自动寻优", kind_label));
         }
-        let content = crate::script::read_script_text(p).ok_or_else(|| "脚本读取失败".to_string())?;
+        let content =
+            crate::script::read_script_text(p).ok_or_else(|| "脚本读取失败".to_string())?;
         // 复用主 crate 现成提取器（MODEL= 变量、%~dp0 / $HOME 展开都支持）
         let model = crate::script::extract_model_path_in(&content, p.parent())
             .ok_or_else(|| "脚本里没找到 -m/--model 的模型路径，无法寻优".to_string())?;
@@ -203,8 +317,9 @@ pub mod api {
         }
         let cfg = crate::config::Config::load();
         let bin_dir = crate::script::llama_dir_resolved(&cfg.llama_path);
-        let preset = crate::script::auto_tune_model(&bin_dir, &model)
-            .ok_or_else(|| format!("寻优失败：llama-bench 不可用（目录：{bin_dir}）或全部组合超时"))?;
+        let preset = crate::script::auto_tune_model(&bin_dir, &model).ok_or_else(|| {
+            format!("寻优失败：llama-bench 不可用（目录：{bin_dir}）或全部组合超时")
+        })?;
         let mut params = crate::script::TuneParams::from_content_in(&content, p.parent());
         crate::script::apply_model_preset_to_tune(&mut params, &preset);
         Ok(ScriptTune {
@@ -224,13 +339,16 @@ pub mod api {
         }
         let kind = crate::script::detect_kind_from_path(p)
             .or_else(|| {
-                crate::script::read_script_text(p).as_deref().and_then(crate::script::detect_kind_from_content)
+                crate::script::read_script_text(p)
+                    .as_deref()
+                    .and_then(crate::script::detect_kind_from_content)
             })
             .ok_or_else(|| "无法判定脚本种类".to_string())?;
         if kind.label() != crate::script::ScriptKind::Llama.label() {
             return Err(format!("{} 脚本不支持 llama.cpp 调参表单", kind.label()));
         }
-        let content = crate::script::read_script_text(p).ok_or_else(|| "脚本读取失败".to_string())?;
+        let content =
+            crate::script::read_script_text(p).ok_or_else(|| "脚本读取失败".to_string())?;
         let new_content = crate::script::apply_tune(&content, &params);
         if new_content != content {
             std::fs::write(p, new_content).map_err(|e| format!("写回失败：{e}"))?;
@@ -239,8 +357,8 @@ pub mod api {
     }
 }
 
-use eframe::egui;
 use config::Config;
+use eframe::egui;
 use model_store::{LlamaModel, ModelStore};
 use script::{BenchPoint, ModelScript, ScriptKind, TuneParams};
 use system::SystemStatus;
@@ -291,14 +409,14 @@ pub fn run_gui() -> eframe::Result {
     let cfg_head = config::Config::load();
     i18n::reload_packs();
     let _ = i18n::set_by_code(&cfg_head.lang);
-/// 窗口/任务栏图标：assets/icon64.rgba（64x64 原始 RGBA，零依赖解码）
-fn app_icon() -> egui::IconData {
-    egui::IconData {
-        rgba: include_bytes!("../assets/icon64.rgba").to_vec(),
-        width: 64,
-        height: 64,
+    /// 窗口/任务栏图标：assets/icon64.rgba（64x64 原始 RGBA，零依赖解码）
+    fn app_icon() -> egui::IconData {
+        egui::IconData {
+            rgba: include_bytes!("../assets/icon64.rgba").to_vec(),
+            width: 64,
+            height: 64,
+        }
     }
-}
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -332,7 +450,7 @@ enum Filter {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SelectedItem {
     Script(std::path::PathBuf), // 脚本路径（不同分类下编号会重复，不能只存编号）
-    Model(String),  // 模型库模型名
+    Model(String),              // 模型库模型名
 }
 
 /// 统一字号：正文 / 辅助说明 / 路径等宽。界面里不再散落魔法数字。
@@ -363,10 +481,20 @@ pub(crate) enum BgActionResult {
 
 /// 后台 UI 辅助任务回传（文件选择器 / 代理测试 / 防火墙 / IP 刷新 / 版本探测 / 复制 Token）。
 pub(crate) enum BgUiResult {
-    Toast { msg: String, err: bool },
-    CopyText { text: String, msg: String },
+    Toast {
+        msg: String,
+        err: bool,
+    },
+    CopyText {
+        text: String,
+        msg: String,
+    },
     LanIps(Vec<String>),
-    EngineVer { kind: u8, path: String, ver: String },
+    EngineVer {
+        kind: u8,
+        path: String,
+        ver: String,
+    },
     PickedScript(Option<std::path::PathBuf>),
     PickedGgufForAdd(Option<std::path::PathBuf>),
     PickedModelFolder(Option<std::path::PathBuf>),
@@ -400,7 +528,10 @@ pub(crate) enum BgUiResult {
         freed: u64,
         failed: usize,
     },
-    KilledExternalPid { pid: u32, port: String },
+    KilledExternalPid {
+        pid: u32,
+        port: String,
+    },
     PickedGgufForEdit {
         model_key: String,
         path: Option<std::path::PathBuf>,
@@ -473,8 +604,14 @@ pub(crate) enum BgUiResult {
         fallback_llama_path: Option<String>,
         res: Result<Vec<engine::LlamaInstalledVersion>, String>,
     },
-    PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
-    AppUpdate { info: Option<system::AppUpdateInfo>, manual: bool },
+    PickedDir {
+        slot: u8,
+        dir: Option<std::path::PathBuf>,
+    },
+    AppUpdate {
+        info: Option<system::AppUpdateInfo>,
+        manual: bool,
+    },
     UpdateDownload {
         version: String,
         temp: Option<std::path::PathBuf>,
@@ -488,15 +625,21 @@ pub(crate) enum BgUiResult {
 #[derive(Clone)]
 pub(crate) enum UsageStrata {
     Script(Box<script::ModelScript>),
-    ModelPreset { cache_id: String, preset: String, no_api_key: bool },
+    ModelPreset {
+        cache_id: String,
+        preset: String,
+        no_api_key: bool,
+    },
 }
 
 /// 用量缓存：`(key, 最后一次用量)`，避免每帧重复拉取。
 type UsageCache = std::sync::Arc<std::sync::Mutex<Option<(String, Option<script::TokenUsage>)>>>;
 /// 一键优化：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）。
-type BenchHandle = Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, Vec<BenchPoint>)>>>>>;
+type BenchHandle =
+    Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, Vec<BenchPoint>)>>>>>;
 /// 模型库调优：后台任务结果句柄（外层 Option=是否完成，内层 Option=是否成功）。
-type TuneResultHandle = Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, model_store::ModelParams)>>>>>;
+type TuneResultHandle =
+    Option<std::sync::Arc<std::sync::Mutex<Option<Option<(String, model_store::ModelParams)>>>>>;
 
 type ScanPending = std::sync::Arc<std::sync::Mutex<Option<(u64, Vec<script::ModelScript>)>>>;
 
@@ -1042,7 +1185,8 @@ impl App {
             strata_monitor_paused: false,
             strata_monitor_pinned_key: None,
             strata_stream: crate::ui::panels::strata_monitor::StrataStreamHandle::default(),
-            strata_monitor_history: crate::ui::panels::strata_monitor::StrataMonitorHistory::default(),
+            strata_monitor_history:
+                crate::ui::panels::strata_monitor::StrataMonitorHistory::default(),
             llama_stats_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llama_stats_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             llama_stats_at: None,
@@ -1193,7 +1337,10 @@ impl App {
     }
 
     fn strata_probe_cooldown(&self) -> std::time::Duration {
-        match self.strata_probe_fails.load(std::sync::atomic::Ordering::Relaxed) {
+        match self
+            .strata_probe_fails
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             0 if self.strata_monitor_open => std::time::Duration::from_millis(1500),
             0 => std::time::Duration::from_millis(2500),
             1 => std::time::Duration::from_secs(5),
@@ -1239,16 +1386,21 @@ impl App {
         use std::sync::atomic::Ordering;
         let skey = script::script_key(s);
         let cd = self.strata_probe_cooldown();
-        let fresh = self.strata_probe_at.as_ref().is_some_and(|(k, t)| {
-            k == &skey && t.elapsed() < cd
-        });
+        let fresh = self
+            .strata_probe_at
+            .as_ref()
+            .is_some_and(|(k, t)| k == &skey && t.elapsed() < cd);
         if fresh {
             return;
         }
         if self.strata_probe_busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        if self.strata_probe_at.as_ref().is_some_and(|(k, _)| k != &skey) {
+        if self
+            .strata_probe_at
+            .as_ref()
+            .is_some_and(|(k, _)| k != &skey)
+        {
             self.strata_probe_gen.fetch_add(1, Ordering::SeqCst);
             self.strata_probe_fails.store(0, Ordering::Relaxed);
         }
@@ -1297,16 +1449,21 @@ impl App {
         use std::sync::atomic::Ordering;
         let mkey = format!("m:{}", m.name);
         let cd = self.strata_probe_cooldown();
-        let fresh = self.strata_probe_at.as_ref().is_some_and(|(k, t)| {
-            k == &mkey && t.elapsed() < cd
-        });
+        let fresh = self
+            .strata_probe_at
+            .as_ref()
+            .is_some_and(|(k, t)| k == &mkey && t.elapsed() < cd);
         if fresh {
             return;
         }
         if self.strata_probe_busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        if self.strata_probe_at.as_ref().is_some_and(|(k, _)| k != &mkey) {
+        if self
+            .strata_probe_at
+            .as_ref()
+            .is_some_and(|(k, _)| k != &mkey)
+        {
             self.strata_probe_gen.fetch_add(1, Ordering::SeqCst);
             self.strata_probe_fails.store(0, Ordering::Relaxed);
         }
@@ -1426,11 +1583,18 @@ impl App {
 
     /// 后台下载新版本资产到临时目录（自动或手动触发）。下载完成后
     /// `BgUiResult::UpdateDownload` 会回传，UI 由此开启「重启安装更新」。
-    pub(crate) fn spawn_update_download(&mut self, ctx: &egui::Context, info: &system::AppUpdateInfo) -> bool {
+    pub(crate) fn spawn_update_download(
+        &mut self,
+        ctx: &egui::Context,
+        info: &system::AppUpdateInfo,
+    ) -> bool {
         let Some(url) = info.asset_url.clone() else {
             return false;
         };
-        if self.update_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if self
+            .update_busy
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             return false;
         }
         let version = info.latest.clone();
@@ -1520,7 +1684,9 @@ impl App {
         }
         let cache_key = match &strata_target {
             Some(UsageStrata::Script(s)) => format!("strata:{}:{}", port, script::script_key(s)),
-            Some(UsageStrata::ModelPreset { cache_id, .. }) => format!("strata:{}:{}", port, cache_id),
+            Some(UsageStrata::ModelPreset { cache_id, .. }) => {
+                format!("strata:{}:{}", port, cache_id)
+            }
             None => port.to_string(),
         };
         let fresh = self.usage_at.as_ref().is_some_and(|(k, t)| {
@@ -1544,9 +1710,11 @@ impl App {
             let _guard = proc::BusyGuard::new(busy);
             let u = match strata_target {
                 Some(UsageStrata::Script(ref s)) => script::usage_tick_strata(&port_owned, s),
-                Some(UsageStrata::ModelPreset { ref cache_id, ref preset, no_api_key }) => {
-                    script::usage_tick_strata_preset(&port_owned, cache_id, preset, no_api_key)
-                }
+                Some(UsageStrata::ModelPreset {
+                    ref cache_id,
+                    ref preset,
+                    no_api_key,
+                }) => script::usage_tick_strata_preset(&port_owned, cache_id, preset, no_api_key),
                 None => script::usage_tick(&port_owned),
             };
             if gen_ref.load(Ordering::SeqCst) == gen_now {
@@ -1565,9 +1733,10 @@ impl App {
         if port.is_empty() {
             return;
         }
-        let fresh = self.llama_stats_at.as_ref().is_some_and(|(p, t)| {
-            p == port && t.elapsed() < std::time::Duration::from_secs(2)
-        });
+        let fresh = self
+            .llama_stats_at
+            .as_ref()
+            .is_some_and(|(p, t)| p == port && t.elapsed() < std::time::Duration::from_secs(2));
         if fresh {
             return;
         }
@@ -1603,7 +1772,10 @@ impl App {
         let norm_port = script::normalize_port_token(port);
         if running && !norm_port.is_empty() {
             self.spawn_llama_stats_probe(ctx, &norm_port);
-            let g = self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let g = self
+                .llama_stats_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some((cached_port, live)) = g.as_ref() {
                 if cached_port == &norm_port {
                     stats.merge_fallback(live);
@@ -1623,9 +1795,9 @@ impl App {
     /// 文件长度与修改时间未变时跳过读盘，减少后台轮询对 UI 线程的同步 IO。
     fn refresh_selected_log_if_needed(&mut self) {
         let need = self.tab == Tab::Log
-            || self.selected_script().is_some_and(|s| {
-                s.kind == ScriptKind::Llama && (s.running || s.loading)
-            })
+            || self
+                .selected_script()
+                .is_some_and(|s| s.kind == ScriptKind::Llama && (s.running || s.loading))
             || self.selected_model().is_some_and(|m| {
                 let (r, l, _) = self.model_state(&m);
                 (r || l) && script::resolve_engine(&m) != "strata"
@@ -1652,9 +1824,11 @@ impl App {
             }
             return;
         };
-        let new_sig = std::fs::metadata(&actual_path)
-            .ok()
-            .and_then(|meta| meta.modified().ok().map(|mt| (actual_path.clone(), meta.len(), mt)));
+        let new_sig = std::fs::metadata(&actual_path).ok().and_then(|meta| {
+            meta.modified()
+                .ok()
+                .map(|mt| (actual_path.clone(), meta.len(), mt))
+        });
         if !force
             && self.log_file_sig == new_sig
             && (new_sig.is_some()
@@ -1778,10 +1952,7 @@ impl App {
     /// 取当前进程快照：`Arc<str>` 克隆只是引用计数 +1。
     /// UI 每帧都要用它判断运行状态，原来 `String` 克隆是几百 KB 的整串拷贝。
     pub(crate) fn procs_now(&self) -> std::sync::Arc<str> {
-        self.procs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.procs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 读取 `refresh_state()` 预计算的模型库条目状态 `(running, loading, effective_port)`，
@@ -1911,7 +2082,10 @@ impl App {
                         || (!s_port.is_empty()
                             && script::port_override_for(&k)
                                 .is_some_and(|p| script::normalize_port_token(&p) == s_port));
-                    (i, (!is_last, !primary, s.model_files.is_empty(), s.num.clone()))
+                    (
+                        i,
+                        (!is_last, !primary, s.model_files.is_empty(), s.num.clone()),
+                    )
                 })
                 .collect();
             keyed.sort_by(|a, b| a.1.cmp(&b.1));
@@ -1962,7 +2136,8 @@ impl App {
         // 运行中 → 已停止：把顶部那条「已启动」的绿字换掉
         {
             let mut stopped: Option<(String, String)> = None;
-            let mut running_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut running_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for s in &self.scripts {
                 let key = script::script_key(s);
                 if s.running {
@@ -1994,7 +2169,11 @@ impl App {
             self.launching.retain(|k| !running_keys.contains(k));
         }
         // GPU 状态由后台线程写入（不吞锁中毒）
-        self.status = self.status_cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.status = self
+            .status_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         // 左侧列表的轻量快照：一次算好，之后每帧只克隆这个（不含 model_files）
         self.scripts_view = self.scripts.iter().map(script::ScriptView::of).collect();
         // 按需增量更新日志缓存（非日志页且未运行时不反复同步读盘）
@@ -2053,9 +2232,12 @@ impl App {
 
     fn selected_model(&self) -> Option<LlamaModel> {
         match &self.selected {
-            Some(SelectedItem::Model(name)) => {
-                self.model_store.models.iter().find(|m| m.name == *name).cloned()
-            }
+            Some(SelectedItem::Model(name)) => self
+                .model_store
+                .models
+                .iter()
+                .find(|m| m.name == *name)
+                .cloned(),
             _ => None,
         }
     }
@@ -2132,7 +2314,10 @@ impl App {
         {
             return;
         }
-        if self.strata_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if self
+            .strata_busy
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             return;
         }
         let slot = self.strata_slot.clone();
@@ -2288,7 +2473,8 @@ impl App {
                         let prev_models = self.model_store.models.clone();
                         let prev_m_edit = self.m_edit.clone();
                         let prev_edit_key = self.edit_key.clone();
-                        if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
+                        if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name)
+                        {
                             // 调优值另存一份：之后你自己改参数时，界面要能标出「和调优值不一样」
                             m.tuned = params.clone();
                             m.params.ctx = params.ctx;
@@ -2319,7 +2505,10 @@ impl App {
                     }
                 }
                 Ok(Some(None)) => {
-                    self.set_msg(i18n::t("调优失败（可能找不到 llama-bench 或模型加载出错）"), true);
+                    self.set_msg(
+                        i18n::t("调优失败（可能找不到 llama-bench 或模型加载出错）"),
+                        true,
+                    );
                 }
                 Ok(None) => {
                     if self.tune_busy.load(Ordering::SeqCst) {
@@ -2348,7 +2537,10 @@ impl App {
         if !mpath.is_file() {
             invalidate_model_file_status_cache(&m.path);
             self.set_msg(
-                crate::tf!("启动失败：模型文件不存在（{}），请点击「重新定位」更新路径", m.path),
+                crate::tf!(
+                    "启动失败：模型文件不存在（{}），请点击「重新定位」更新路径",
+                    m.path
+                ),
                 true,
             );
             return;
@@ -2378,7 +2570,10 @@ impl App {
         {
             invalidate_file_exists_cache(mm_path);
             self.set_msg(
-                crate::tf!("启动失败：视觉文件不存在（{}），请在详情页更换或清除", mm_path),
+                crate::tf!(
+                    "启动失败：视觉文件不存在（{}），请在详情页更换或清除",
+                    mm_path
+                ),
                 true,
             );
             return;
@@ -2388,7 +2583,10 @@ impl App {
             if !sh.is_empty() && !std::path::Path::new(sh).is_file() {
                 invalidate_file_exists_cache(sh);
                 self.set_msg(
-                    crate::tf!("启动失败：伴随分片 (--shard) 不存在（{}），请在详情页更新或清除", sh),
+                    crate::tf!(
+                        "启动失败：伴随分片 (--shard) 不存在（{}），请在详情页更新或清除",
+                        sh
+                    ),
                     true,
                 );
                 return;
@@ -2404,7 +2602,10 @@ impl App {
             {
                 invalidate_file_exists_cache(ple);
                 self.set_msg(
-                    crate::tf!("启动失败：共享 PLE 文件不存在（{}），请在详情页更新或清除", ple),
+                    crate::tf!(
+                        "启动失败：共享 PLE 文件不存在（{}），请在详情页更新或清除",
+                        ple
+                    ),
                     true,
                 );
                 return;
@@ -2421,9 +2622,7 @@ impl App {
             return;
         }
         let residents = self.config.router_resident_models.clone();
-        let is_resident = residents
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(&m.name));
+        let is_resident = residents.iter().any(|r| r.eq_ignore_ascii_case(&m.name));
         if !is_resident {
             self.router.clear_active();
         } else {
@@ -2441,7 +2640,12 @@ impl App {
             .unwrap_or(0);
         let total_sz = total_model_file_size(mpath);
         let fsz = if total_sz > 0 { total_sz } else { m.file_size };
-        if let Some(entry) = self.model_store.models.iter_mut().find(|x| x.name == m.name) {
+        if let Some(entry) = self
+            .model_store
+            .models
+            .iter_mut()
+            .find(|x| x.name == m.name)
+        {
             entry.last_used = now_ts;
             if fsz > 0 {
                 entry.file_size = fsz;
@@ -2533,12 +2737,7 @@ impl App {
             } else if is_resident {
                 script::start_llama_direct_resident(&llama_dir, &m, lan_port.as_deref())
             } else {
-                script::start_llama_direct_keeping(
-                    &llama_dir,
-                    &m,
-                    lan_port.as_deref(),
-                    &residents,
-                )
+                script::start_llama_direct_keeping(&llama_dir, &m, lan_port.as_deref(), &residents)
             };
             let failed = res.is_err();
             let msg = res.unwrap_or_else(|e| e);
@@ -2642,11 +2841,18 @@ mod main_tests {
         let out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         // 连续写入超过 60KB 的中文日志，触发截断逻辑，验证不会因字节边界 panic
         for i in 0..1600 {
-            let mut line = format!("第 {:04} 轮调参：正在测量显存带宽与解码速度，参数测试中……", i);
+            let mut line = format!(
+                "第 {:04} 轮调参：正在测量显存带宽与解码速度，参数测试中……",
+                i
+            );
             App::commit_line(&out, &mut line);
         }
         let text = out.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(text.len() <= 60_000, "截断后长度应不超过 60KB，实际 {}", text.len());
+        assert!(
+            text.len() <= 60_000,
+            "截断后长度应不超过 60KB，实际 {}",
+            text.len()
+        );
         assert!(text.contains("第 1599 轮调参"), "应保留最新输出");
     }
 
@@ -2659,4 +2865,3 @@ mod main_tests {
         assert_eq!(crate::script::normalize_port_token("   "), "");
     }
 }
-

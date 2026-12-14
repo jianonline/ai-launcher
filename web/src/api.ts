@@ -33,6 +33,30 @@ export interface SystemStatus {
   util: string;
 }
 
+// config.json 中设置页可编辑的子集；其余字段由后端读改写时原样保留。
+export interface AppConfig {
+  llama_path: string;
+  sd_path: string;
+  comfy_path: string;
+  strata_path: string;
+  strata_api_key: string;
+  output_path: string;
+  comfy_pure: boolean;
+  open_browser: boolean;
+  lan_share: boolean;
+  lan_port_chat: string;
+  lan_port_strata: string;
+  lan_port_draw: string;
+  proxy: string;
+  hf_token: string;
+  github_token: string;
+  router_enabled: boolean;
+  router_port: string;
+  log_retention_days: number;
+  auto_check_update: boolean;
+  auto_update: boolean;
+}
+
 // 与主 crate TuneParams 字段一一对应（serde 原样 snake_case，未提供的字段后端按 default 补齐）。
 export interface TuneParams {
   ctx: string; kv: string; fa: string; ngl: string; threads: string;
@@ -61,6 +85,8 @@ export const api = {
   setScriptTune: (path: string, params: TuneParams) =>
     invoke<void>("set_script_tune", { path, params }),
   autoTuneScript: (path: string) => invoke<ScriptTune>("auto_tune_script", { path }),
+  getAppConfig: () => invoke<AppConfig>("get_app_config"),
+  setAppConfig: (cfg: AppConfig) => invoke<void>("set_app_config", { cfg }),
   readLogTail: (path: string, lines: number) =>
     invoke<string[]>("read_log_tail", { path, lines }),
   startLogStream: (path: string) => invoke<number>("start_log_stream", { path }),

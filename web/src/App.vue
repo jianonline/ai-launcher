@@ -7,9 +7,17 @@ import TelemetryPanel from "./components/TelemetryPanel.vue";
 import LogViewer from "./components/LogViewer.vue";
 import HealthPanel from "./components/HealthPanel.vue";
 import TunePanel from "./components/TunePanel.vue";
+import SettingsPanel from "./components/SettingsPanel.vue";
 
+type Page = "models" | "logs" | "tune" | "settings";
+const page = ref<Page>("models");
 const info = ref<AppInfo | null>(null);
 const infoError = ref("");
+const NAV: { id: Exclude<Page, "settings">; icon: string; label: string }[] = [
+  { id: "models", icon: "▦", label: "模型" },
+  { id: "logs", icon: "≡", label: "日志" },
+  { id: "tune", icon: "⚙", label: "调参" },
+];
 
 onMounted(async () => {
   try {
@@ -22,45 +30,96 @@ onMounted(async () => {
 
 <template>
   <n-config-provider :theme="darkTheme" :locale="zhCN" :date-locale="dateZhCN">
-    <!-- useMessage 的祖先链要求：ScriptList / TunePanel 都在用它，缺了会抛错白屏 -->
+    <!-- useMessage 的祖先链要求：业务组件都在用它，缺了会抛错白屏 -->
     <n-message-provider>
-    <div class="shell">
-      <header class="topbar">
-        <h1>AI Launcher <small>Tauri v2 · Vue 3 · Naive UI</small></h1>
-        <n-space size="small" v-if="info">
-          <n-tag type="info" size="small">v{{ info.version }}</n-tag>
-          <n-tag size="small">{{ info.os }}/{{ info.arch }}</n-tag>
-        </n-space>
-        <n-tag v-else-if="infoError" type="error" size="small">{{ infoError }}</n-tag>
-      </header>
+      <div class="app-frame">
+        <nav class="rail" aria-label="主导航">
+          <div class="brand" title="AI Launcher">AI</div>
+          <button
+            v-for="item in NAV"
+            :key="item.id"
+            class="rail-button"
+            :class="{ active: page === item.id }"
+            @click="page = item.id"
+          >
+            <span class="rail-icon" aria-hidden="true">{{ item.icon }}</span>
+            <span>{{ item.label }}</span>
+          </button>
+          <button
+            class="rail-button settings-button"
+            :class="{ active: page === 'settings' }"
+            title="设置"
+            @click="page = 'settings'"
+          >
+            <span class="rail-icon" aria-hidden="true">⚙</span>
+            <span>设置</span>
+          </button>
+        </nav>
 
-      <n-grid :x-gap="14" :y-gap="14" cols="1 l:2" responsive="screen">
-        <n-gi span="1 l:1">
-          <ScriptList />
-        </n-gi>
-        <n-gi span="1 l:1">
-          <TelemetryPanel />
-        </n-gi>
-        <n-gi span="2">
-          <LogViewer />
-        </n-gi>
-        <n-gi span="2">
-          <HealthPanel />
-        </n-gi>
-        <n-gi span="2">
-          <TunePanel />
-        </n-gi>
-      </n-grid>
-    </div>
+        <main class="workspace">
+          <div class="shell">
+            <header class="topbar">
+              <h1>AI Launcher <small>Tauri v2 · Vue 3 · Naive UI</small></h1>
+              <n-space size="small" v-if="info">
+                <n-tag type="info" size="small">v{{ info.version }}</n-tag>
+                <n-tag size="small">{{ info.os }}/{{ info.arch }}</n-tag>
+              </n-space>
+              <n-tag v-else-if="infoError" type="error" size="small">{{ infoError }}</n-tag>
+            </header>
+
+            <SettingsPanel v-if="page === 'settings'" :info="info" />
+            <template v-else>
+              <div v-show="page === 'models'">
+                <n-grid :x-gap="14" :y-gap="14" cols="1 l:2" responsive="screen">
+                  <n-gi span="1 l:1"><ScriptList /></n-gi>
+                  <n-gi span="1 l:1"><TelemetryPanel /></n-gi>
+                  <n-gi span="2"><HealthPanel /></n-gi>
+                </n-grid>
+              </div>
+              <LogViewer v-show="page === 'logs'" />
+              <TunePanel v-show="page === 'tune'" />
+            </template>
+          </div>
+        </main>
+      </div>
     </n-message-provider>
   </n-config-provider>
 </template>
 
 <style>
 :root { color-scheme: dark; }
+* { box-sizing: border-box; }
 body { margin: 0; background: #101014; }
+button, input { font: inherit; }
+.app-frame { display: grid; grid-template-columns: 76px minmax(0, 1fr); min-height: 100vh; }
+.rail {
+  position: sticky; top: 0; height: 100vh; padding: 14px 9px;
+  display: flex; flex-direction: column; gap: 9px;
+  background: #15151b; border-right: 1px solid #292933;
+}
+.brand {
+  width: 42px; height: 42px; margin: 0 auto 14px; border-radius: 12px;
+  display: grid; place-items: center; font-weight: 800; letter-spacing: -1px;
+  color: #101014; background: #8bb8ff;
+}
+.rail-button {
+  width: 100%; min-height: 52px; padding: 6px 2px; border: 0; border-radius: 10px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  color: #9ca3b5; background: transparent; cursor: pointer; font-size: 11px;
+}
+.rail-button:hover { color: #e5e9f2; background: #20202a; }
+.rail-button.active { color: #a9c9ff; background: #23324a; }
+.rail-icon { font-size: 22px; line-height: 1; }
+.settings-button { margin-top: auto; }
+.workspace { min-width: 0; }
 .shell { max-width: 1400px; margin: 0 auto; padding: 18px 22px 30px; }
-.topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .topbar h1 { font-size: 17px; margin: 0; }
 .topbar small { color: #8a92a6; font-weight: normal; margin-left: 8px; font-size: 12px; }
+@media (max-width: 720px) {
+  .app-frame { grid-template-columns: 62px minmax(0, 1fr); }
+  .rail { padding-inline: 6px; }
+  .shell { padding-inline: 12px; }
+  .topbar small { display: none; }
+}
 </style>
