@@ -24,10 +24,11 @@ impl App {
                     self.edit_key = Some(mkey);
                     self.edit_path = m.path.clone();
                     self.edit_mmproj = m.mmproj.clone();
-                    self.edit_port = if m.port.is_empty() {
+                    let norm_port = script::normalize_port_token(&m.port);
+                    self.edit_port = if norm_port.is_empty() {
                         script::model_default_port(m).to_string()
                     } else {
-                        m.port.clone()
+                        norm_port
                     };
                     self.edit_note = m.note.clone();
                     self.edit_tags = m.tags.join(", ");

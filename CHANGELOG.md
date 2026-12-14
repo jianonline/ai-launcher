@@ -5,6 +5,46 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.2] - 2026-12-14
+
+### 简体中文
+
+#### 修复与优化 (Fixed & Improved)
+- **端口归一化与脏端口自愈 (`src/script/mod.rs`, `src/script/process.rs`, `src/main.rs`, `src/router.rs`, `src/ui/library/health.rs`, `src/ui/library/tools.rs`, `src/ui/panels/actions.rs`, `src/ui/settings/network.rs`)**：
+  - 新增 `normalize_port_token` / `normalize_port_str`，统一去除端口前后空白与前导零（如 `" 08092 "` → `"8092"`），非法值回退 `trim()`；路由、启停、模型库、网络设置与保留端口检测全部改走归一化比较，修复前导零端口导致的鉴权/占用判断失配，并自愈历史配置中的脏端口。
+- **锁中毒恢复与并发健壮性**：全项目将 `if let Ok(g) = lock()` 的静默失败改为 `lock().unwrap_or_else(|e| e.into_inner())`，避免任一 Mutex/RwLock 中毒导致缓存、路由快照、进程记录静默失效；同步用 `let-else`、`is_some_and` 等现代语法精简。
+- **断点续传魔数校验 (`src/model_hub.rs`, `src/update.rs`)**：
+  - GGUF `.part` 续传前检查前 4 字节魔数（`discard_corrupt_gguf_part`）；自更新 `.part` 校验平台可执行/压缩包魔数（`discard_corrupt_part_magic`，Windows `MZ` / Linux `ELF` / macOS `PK`），被代理/认证 HTML 错误页污染的损坏分片立即删除，避免 curl `-C -` 续传完整大文件后才失败。
+- **macOS 自更新加固 (`src/update.rs`)**：osascript 跨卷 `mv` 失败自动回退 `ditto`；清理步骤补删 `$bak`；tar 解包用 `--` 分隔路径防选项注入。
+- **llama.cpp API Key 解析 (`src/script/mod.rs`)**：新增 `resolve_llama_port_api_key`，空 `api_key` 不再遮蔽 extra 参数中的 `--api-key`。
+- **Strata 快照 KV 提取 (`src/ui/panels/strata_monitor.rs`)**：新增 `single_slot_max_held_tokens`，优先逐槽 `slot_rows` 最大值，多槽 `held_tokens` 总和不再误判为单槽超限。
+- **配置与代理清洗扩展 (`src/config.rs`, `src/model_store.rs`, `src/system/update_net.rs`)**：`strip_ctrl` 覆盖 `mtp` / `draft` / `draft_vocab`；GitHub token 与代理地址去除控制字符；代理 scheme 前缀匹配大小写不敏感。
+- **引擎操作互斥 (`src/ui/settings/engines.rs`, `src/ui/library/tools.rs`)**：启动/切换期间禁止删除引擎版本、自动修复与统一伴随引用（`engine_action_busy()` 守卫）；删引擎版本前同时检查运行态与 busy。
+- **统一伴随引用结果细化 (`src/ui/library/tools.rs`)**：区分模型更新与 Strata 配置写入失败，部分失败提示包含失败计数与首条错误，不再笼统报成功。
+- **日志裁剪 UTF-8 边界 (`src/ui/helpers/cache.rs`)**：60k/40k 裁剪重构并对齐字符边界，含中文日志切片不 panic。
+- **Qwen4 视觉路径同步 (`src/script/tune/strata_cfg.rs`)**：运行配置同时写 `own_gguf_files.mmproj` 视觉路径，避免重复下载与去重失效。
+- **Windows 防火墙规则 (`src/system/update_net.rs`)**：修正 netsh 参数顺序（`dir=in` 置于 `new` 之前）。
+- **回归测试**：新增端口归一化、损坏分片魔数、llama API Key 回退、Qwen4 视觉同步等回归测试；`cargo test --all-targets` 310 passed / 0 failed。
+
+### English
+
+#### Fixed & Improved
+- **Port normalization & dirty-port self-healing (`src/script/mod.rs`, `src/script/process.rs`, `src/main.rs`, `src/router.rs`, `src/ui/library/health.rs`, `src/ui/library/tools.rs`, `src/ui/panels/actions.rs`, `src/ui/settings/network.rs`)**:
+  - Added `normalize_port_token` / `normalize_port_str` to strip surrounding whitespace and leading zeros (e.g. `" 08092 "` → `"8092"`) with `trim()` fallback for invalid values; router, lifecycle, model library, network settings and reserved-port checks now compare normalized ports, fixing auth/occupancy mismatches caused by zero-padded ports and self-healing legacy dirty ports.
+- **Poison-recovery locking**: replaced silent `if let Ok(g) = lock()` failures with `lock().unwrap_or_else(|e| e.into_inner())` across the codebase so a poisoned Mutex/RwLock can no longer silently disable caches, router snapshots or process records; simplified with `let-else` / `is_some_and`.
+- **Resume magic-byte validation (`src/model_hub.rs`, `src/update.rs`)**:
+  - GGUF `.part` resume now checks the first 4 magic bytes (`discard_corrupt_gguf_part`), and self-update `.part` files are validated against platform executable/archive magic (`discard_corrupt_part_magic`, `MZ`/`ELF`/`PK`); corrupted shards polluted by proxy/auth HTML error pages are deleted up front instead of failing after resuming a full download.
+- **macOS self-update hardening (`src/update.rs`)**: fall back to `ditto` when the osascript `mv` fails across volumes; clean up `$bak`; use `--` to separate tar paths from options.
+- **llama.cpp API key resolution (`src/script/mod.rs`)**: added `resolve_llama_port_api_key` so an empty `api_key` no longer shadows `--api-key` in extra args.
+- **Strata snapshot KV extraction (`src/ui/panels/strata_monitor.rs`)**: added `single_slot_max_held_tokens` to prefer per-slot `slot_rows` maxima; multi-slot `held_tokens` sums no longer masquerade as a single-slot overflow.
+- **Config & proxy sanitization (`src/config.rs`, `src/model_store.rs`, `src/system/update_net.rs`)**: `strip_ctrl` now covers `mtp` / `draft` / `draft_vocab`; GitHub tokens and proxy addresses are stripped of control characters; proxy scheme prefixes match case-insensitively.
+- **Engine-action mutual exclusion (`src/ui/settings/engines.rs`, `src/ui/library/tools.rs`)**: deleting an engine version, auto-fix and companion-repoint are now blocked while a launch/switch is in progress (`engine_action_busy()`), and engine deletion checks both running state and busy state.
+- **Companion repoint result detail (`src/ui/library/tools.rs`)**: model updates and Strata config write failures are reported separately, with failure counts and the first error instead of a blanket success message.
+- **UTF-8 log truncation (`src/ui/helpers/cache.rs`)**: the 60k/40k trim was reworked to stay on char boundaries so Chinese log slices never panic.
+- **Qwen4 vision path sync (`src/script/tune/strata_cfg.rs`)**: run configs now also write `own_gguf_files.mmproj` so vision files aren't re-downloaded or deduped away.
+- **Windows firewall rule (`src/system/update_net.rs`)**: fixed netsh argument order (`dir=in` before `new`).
+- **Regression tests**: added tests for port normalization, corrupt-part magic, llama API-key fallback and Qwen4 vision sync; `cargo test --all-targets` 310 passed / 0 failed.
+
 ## [v1.5.1] - 2026-12-13
 
 ### 简体中文

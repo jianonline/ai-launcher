@@ -35,7 +35,8 @@ pub(crate) fn file_exists_cached(path: &str) -> bool {
     }
     let cell = file_exists_cache_cell();
     let now = Instant::now();
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, exists)) = g.get(key) {
             if now.duration_since(*at) < Duration::from_secs(4) {
                 return *exists;
@@ -43,7 +44,8 @@ pub(crate) fn file_exists_cached(path: &str) -> bool {
         }
     }
     let exists = std::path::Path::new(key).is_file();
-    if let Ok(mut g) = cell.lock() {
+    {
+        let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() >= 512 {
             g.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(4));
         }
@@ -73,15 +75,18 @@ pub(crate) fn invalidate_file_exists_cache(path: &str) {
     if key.is_empty() {
         return;
     }
-    if let Ok(mut g) = file_exists_cache_cell().lock() {
-        g.remove(key);
-    }
-    if let Ok(mut g) = path_exists_cache_cell().lock() {
-        g.remove(key);
-    }
-    if let Ok(mut g) = file_size_cache_cell().lock() {
-        g.remove(key);
-    }
+    file_exists_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+    path_exists_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+    file_size_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
 }
 
 /// 带 4 秒 TTL 的路径存在性检查缓存（同时兼容文件与目录，如 Strata 0.2.29 的 `mtp-rt-blk40/` 与 `tokenizer/` 目录）。
@@ -93,7 +98,8 @@ pub(crate) fn path_exists_cached(path: &str) -> bool {
     }
     let cell = path_exists_cache_cell();
     let now = Instant::now();
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, exists)) = g.get(key) {
             if now.duration_since(*at) < Duration::from_secs(4) {
                 return *exists;
@@ -101,7 +107,8 @@ pub(crate) fn path_exists_cached(path: &str) -> bool {
         }
     }
     let exists = std::path::Path::new(key).exists();
-    if let Ok(mut g) = cell.lock() {
+    {
+        let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() >= 512 {
             g.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(4));
         }
@@ -111,6 +118,8 @@ pub(crate) fn path_exists_cached(path: &str) -> bool {
 }
 
 type ModelFileStatusMap = std::collections::HashMap<String, (std::time::Instant, bool, u64)>;
+
+static MODEL_FILE_STATUS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 异步后台缓存模型文件的存在性与字节大小（10 秒 TTL），避免侧边栏/模型库在 NAS 或机械盘上每帧同步 stat。
 /// 首次尚未探测完时返回 `None`（UI 视作正常不误报红标），探测完成后返回 `Some((exists, file_size))`。
@@ -123,6 +132,7 @@ fn model_file_status_cell() -> &'static std::sync::Mutex<ModelFileStatusMap> {
 
 pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Option<(bool, u64)> {
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = path.trim();
@@ -134,7 +144,8 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
     let now = Instant::now();
     let mut cached: Option<(bool, u64)> = None;
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, exists, sz)) = g.get(key) {
             cached = Some((*exists, *sz));
             if now.duration_since(*at) < Duration::from_secs(10) {
@@ -146,9 +157,10 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(key.to_string()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
         if start {
+            let gen = MODEL_FILE_STATUS_GEN.load(Ordering::Acquire);
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
@@ -165,11 +177,16 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
                     _ => (false, 0),
                 };
                 let ts = Instant::now();
-                if let Ok(mut g) = model_file_status_cell().lock() {
-                    if g.len() > 512 {
-                        g.retain(|_, (t, _, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                {
+                    let mut g = model_file_status_cell()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if MODEL_FILE_STATUS_GEN.load(Ordering::Acquire) == gen {
+                        if g.len() > 512 {
+                            g.retain(|_, (t, _, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                        }
+                        g.insert(p_owned.clone(), (ts, exists, sz));
                     }
-                    g.insert(p_owned.clone(), (ts, exists, sz));
                 }
                 ctx2.request_repaint();
             });
@@ -188,19 +205,24 @@ fn model_shard_status_cell() -> &'static std::sync::Mutex<ModelShardCacheMap> {
 }
 
 pub(crate) fn invalidate_model_file_status_cache(path: &str) {
+    use std::sync::atomic::Ordering;
     let key = path.trim();
     if key.is_empty() {
         return;
     }
-    if let Ok(mut g) = model_file_status_cell().lock() {
-        g.remove(key);
-    }
-    if let Ok(mut g) = model_shard_status_cell().lock() {
-        g.remove(key);
-    }
-    if let Ok(mut g) = sibling_mmproj_cache_cell().lock() {
-        g.remove(key);
-    }
+    MODEL_FILE_STATUS_GEN.fetch_add(1, Ordering::AcqRel);
+    model_file_status_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+    model_shard_status_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+    sibling_mmproj_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
     invalidate_gguf_meta_cache(key);
     invalidate_model_companions_cache(key);
     invalidate_file_exists_cache(key);
@@ -216,7 +238,8 @@ pub(crate) fn file_size_cached(path: &str) -> u64 {
     }
     let cell = file_size_cache_cell();
     let now = Instant::now();
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&(at, sz)) = g.get(key) {
             if now.duration_since(at) < Duration::from_secs(10) {
                 return sz;
@@ -237,7 +260,8 @@ pub(crate) fn file_size_cached(path: &str) -> u64 {
             .unwrap_or(0),
         _ => 0,
     };
-    if let Ok(mut g) = cell.lock() {
+    {
+        let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() > 256 {
             g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));
         }
@@ -250,6 +274,7 @@ pub(crate) fn file_size_cached(path: &str) -> u64 {
 /// 异步后台缓存分片 GGUF 完整性检查（10 秒 TTL；非分片模型零开销直接返回 `None`）。
 pub(crate) fn model_shard_status_cached(ctx: &egui::Context, path: &str) -> Option<GgufShardStatus> {
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = path.trim();
@@ -263,7 +288,8 @@ pub(crate) fn model_shard_status_cached(ctx: &egui::Context, path: &str) -> Opti
     let now = Instant::now();
     let mut cached: Option<GgufShardStatus> = None;
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, st)) = g.get(key) {
             cached = st.clone();
             if now.duration_since(*at) < Duration::from_secs(10) {
@@ -275,9 +301,10 @@ pub(crate) fn model_shard_status_cached(ctx: &egui::Context, path: &str) -> Opti
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(key.to_string()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
         if start {
+            let gen = MODEL_FILE_STATUS_GEN.load(Ordering::Acquire);
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
@@ -287,11 +314,16 @@ pub(crate) fn model_shard_status_cached(ctx: &egui::Context, path: &str) -> Opti
                 };
                 let st = check_gguf_shards(std::path::Path::new(&p_owned));
                 let ts = Instant::now();
-                if let Ok(mut g) = model_shard_status_cell().lock() {
-                    if g.len() > 256 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                {
+                    let mut g = model_shard_status_cell()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if MODEL_FILE_STATUS_GEN.load(Ordering::Acquire) == gen {
+                        if g.len() > 256 {
+                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                        }
+                        g.insert(p_owned.clone(), (ts, st));
                     }
-                    g.insert(p_owned.clone(), (ts, st));
                 }
                 ctx2.request_repaint();
             });
@@ -313,6 +345,7 @@ fn sibling_mmproj_cache_cell() -> &'static std::sync::Mutex<SiblingMmprojMap> {
 /// 异步后台缓存同目录可用视觉投影文件列表（10 秒 TTL），供详情页「快速切换视觉」菜单使用。
 pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Vec<String> {
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = model_path.trim();
@@ -324,7 +357,8 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
     let now = Instant::now();
     let mut cached: Vec<String> = Vec::new();
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, list)) = g.get(key) {
             cached = list.clone();
             if now.duration_since(*at) < Duration::from_secs(10) {
@@ -336,9 +370,10 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(key.to_string()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
         if start {
+            let gen = MODEL_FILE_STATUS_GEN.load(Ordering::Acquire);
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
@@ -348,11 +383,14 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
                 };
                 let list = script::find_all_mmproj(&p_owned);
                 let ts = Instant::now();
-                if let Ok(mut g) = cell.lock() {
-                    if g.len() > 256 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                {
+                    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+                    if MODEL_FILE_STATUS_GEN.load(Ordering::Acquire) == gen {
+                        if g.len() > 256 {
+                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                        }
+                        g.insert(p_owned.clone(), (ts, list));
                     }
-                    g.insert(p_owned.clone(), (ts, list));
                 }
                 ctx2.request_repaint();
             });
@@ -363,6 +401,8 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
 
 type GgufMetaCacheMap = std::collections::HashMap<String, (std::time::Instant, Option<script::GgufMeta>)>;
 
+static GGUF_META_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn gguf_meta_cache_cell() -> &'static std::sync::Mutex<GgufMetaCacheMap> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -371,18 +411,22 @@ fn gguf_meta_cache_cell() -> &'static std::sync::Mutex<GgufMetaCacheMap> {
 }
 
 pub(crate) fn invalidate_gguf_meta_cache(path: &str) {
+    use std::sync::atomic::Ordering;
     let key = path.trim();
     if key.is_empty() {
         return;
     }
-    if let Ok(mut g) = gguf_meta_cache_cell().lock() {
-        g.remove(key);
-    }
+    GGUF_META_GEN.fetch_add(1, Ordering::AcqRel);
+    gguf_meta_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
 }
 
 /// 异步后台缓存 GGUF 头部元数据（30 秒 TTL），避免详情页每帧同步解析文件头。
 pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script::GgufMeta> {
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = path.trim();
@@ -394,7 +438,8 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
     let now = Instant::now();
     let mut cached: Option<script::GgufMeta> = None;
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, meta)) = g.get(key) {
             cached = meta.clone();
             if now.duration_since(*at) < Duration::from_secs(30) {
@@ -406,9 +451,10 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(key.to_string()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
         if start {
+            let gen = GGUF_META_GEN.load(Ordering::Acquire);
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
@@ -418,11 +464,14 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
                 };
                 let meta = script::read_gguf_meta(&p_owned);
                 let ts = Instant::now();
-                if let Ok(mut g) = cell.lock() {
-                    if g.len() > 256 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(120));
+                {
+                    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+                    if GGUF_META_GEN.load(Ordering::Acquire) == gen {
+                        if g.len() > 256 {
+                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(120));
+                        }
+                        g.insert(p_owned.clone(), (ts, meta));
                     }
-                    g.insert(p_owned.clone(), (ts, meta));
                 }
                 ctx2.request_repaint();
             });
@@ -433,6 +482,8 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
 
 type ModelCompanionsCacheMap = std::collections::HashMap<String, (std::time::Instant, script::ModelCompanions)>;
 
+static MODEL_COMPANIONS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn model_companions_cache_cell() -> &'static std::sync::Mutex<ModelCompanionsCacheMap> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -441,18 +492,22 @@ fn model_companions_cache_cell() -> &'static std::sync::Mutex<ModelCompanionsCac
 }
 
 pub(crate) fn invalidate_model_companions_cache(path: &str) {
+    use std::sync::atomic::Ordering;
     let key = path.trim();
     if key.is_empty() {
         return;
     }
-    if let Ok(mut g) = model_companions_cache_cell().lock() {
-        g.remove(key);
-    }
+    MODEL_COMPANIONS_GEN.fetch_add(1, Ordering::AcqRel);
+    model_companions_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
 }
 
 /// 异步后台缓存同目录 Qwen4 / Strata 伴随组件（PLE、MTP、N-gram、Tokenizer，10 秒 TTL）。
 pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> script::ModelCompanions {
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = model_path.trim();
@@ -464,7 +519,8 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
     let now = Instant::now();
     let mut cached = script::ModelCompanions::default();
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, comp)) = g.get(key) {
             cached = comp.clone();
             if now.duration_since(*at) < Duration::from_secs(10) {
@@ -476,9 +532,10 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(key.to_string()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string());
         if start {
+            let gen = MODEL_COMPANIONS_GEN.load(Ordering::Acquire);
             let p_owned = key.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
@@ -488,11 +545,16 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
                 };
                 let comp = script::find_model_companions(&p_owned);
                 let ts = Instant::now();
-                if let Ok(mut g) = model_companions_cache_cell().lock() {
-                    if g.len() > 256 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                {
+                    let mut g = model_companions_cache_cell()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if MODEL_COMPANIONS_GEN.load(Ordering::Acquire) == gen {
+                        if g.len() > 256 {
+                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                        }
+                        g.insert(p_owned.clone(), (ts, comp));
                     }
-                    g.insert(p_owned.clone(), (ts, comp));
                 }
                 ctx2.request_repaint();
             });
@@ -503,6 +565,8 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
 
 type MatchedStrataCfgMap = std::collections::HashMap<String, (std::time::Instant, Option<std::path::PathBuf>)>;
 
+static MATCHED_STRATA_CFG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn matched_strata_cfg_cell() -> &'static std::sync::Mutex<MatchedStrataCfgMap> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -511,10 +575,13 @@ fn matched_strata_cfg_cell() -> &'static std::sync::Mutex<MatchedStrataCfgMap> {
 }
 
 pub(crate) fn invalidate_matched_strata_cfg_cache() {
+    use std::sync::atomic::Ordering;
+    MATCHED_STRATA_CFG_GEN.fetch_add(1, Ordering::AcqRel);
     script::invalidate_strata_config_match_cache();
-    if let Ok(mut g) = matched_strata_cfg_cell().lock() {
-        g.clear();
-    }
+    matched_strata_cfg_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// 异步后台缓存模型关联的本机已安装 `strata-*.json`（15 秒 TTL），避免详情/调参页每帧扫盘。
@@ -524,6 +591,7 @@ pub(crate) fn matched_strata_cfg_cached(
     strata_bin: &str,
 ) -> Option<std::path::PathBuf> {
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let mp = model_path.trim();
@@ -536,7 +604,8 @@ pub(crate) fn matched_strata_cfg_cached(
     let now = Instant::now();
     let mut cached: Option<std::path::PathBuf> = None;
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, res)) = g.get(&key) {
             cached = res.clone();
             if now.duration_since(*at) < Duration::from_secs(15) {
@@ -548,9 +617,10 @@ pub(crate) fn matched_strata_cfg_cached(
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(key.clone()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
         if start {
+            let gen = MATCHED_STRATA_CFG_GEN.load(Ordering::Acquire);
             let mp_owned = mp.to_string();
             let sb_owned = strata_bin.trim().to_string();
             let k_owned = key;
@@ -562,11 +632,16 @@ pub(crate) fn matched_strata_cfg_cached(
                 };
                 let res = script::find_installed_strata_config_for_model(&mp_owned, &sb_owned);
                 let ts = Instant::now();
-                if let Ok(mut g) = matched_strata_cfg_cell().lock() {
-                    if g.len() > 128 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                {
+                    let mut g = matched_strata_cfg_cell()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if MATCHED_STRATA_CFG_GEN.load(Ordering::Acquire) == gen {
+                        if g.len() > 128 {
+                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                        }
+                        g.insert(k_owned.clone(), (ts, res));
                     }
-                    g.insert(k_owned.clone(), (ts, res));
                 }
                 ctx2.request_repaint();
             });
@@ -577,6 +652,8 @@ pub(crate) fn matched_strata_cfg_cached(
 
 type StrataCfgCompanionsMap = std::collections::HashMap<String, (std::time::Instant, Vec<(String, String, bool)>)>;
 
+static STRATA_CFG_COMPANIONS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn strata_cfg_companions_cell() -> &'static std::sync::Mutex<StrataCfgCompanionsMap> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -585,10 +662,13 @@ fn strata_cfg_companions_cell() -> &'static std::sync::Mutex<StrataCfgCompanions
 }
 
 pub(crate) fn invalidate_strata_cfg_companions_cache(cfg_path: &std::path::Path) {
+    use std::sync::atomic::Ordering;
     let key = cfg_path.display().to_string();
-    if let Ok(mut g) = strata_cfg_companions_cell().lock() {
-        g.remove(&key);
-    }
+    STRATA_CFG_COMPANIONS_GEN.fetch_add(1, Ordering::AcqRel);
+    strata_cfg_companions_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
 }
 
 /// 异步后台缓存 Strata 运行配置 JSON 中关联的组件与存在状态（10 秒 TTL），避免详情页每帧同步读盘。
@@ -597,6 +677,7 @@ pub(crate) fn strata_cfg_companions_cached(
     cfg_path: &std::path::Path,
 ) -> Vec<(String, String, bool)> {
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = cfg_path.display().to_string();
@@ -608,7 +689,8 @@ pub(crate) fn strata_cfg_companions_cached(
     let now = Instant::now();
     let mut cached: Vec<(String, String, bool)> = Vec::new();
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, list)) = g.get(&key) {
             cached = list.clone();
             if now.duration_since(*at) < Duration::from_secs(10) {
@@ -620,9 +702,10 @@ pub(crate) fn strata_cfg_companions_cached(
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(key.clone()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
         if start {
+            let gen = STRATA_CFG_COMPANIONS_GEN.load(Ordering::Acquire);
             let p_owned = cfg_path.to_path_buf();
             let k_owned = key.clone();
             let ctx2 = ctx.clone();
@@ -633,11 +716,16 @@ pub(crate) fn strata_cfg_companions_cached(
                 };
                 let list = script::load_strata_config_companions(&p_owned);
                 let ts = Instant::now();
-                if let Ok(mut g) = strata_cfg_companions_cell().lock() {
-                    if g.len() > 128 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                {
+                    let mut g = strata_cfg_companions_cell()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if STRATA_CFG_COMPANIONS_GEN.load(Ordering::Acquire) == gen {
+                        if g.len() > 128 {
+                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                        }
+                        g.insert(k_owned.clone(), (ts, list));
                     }
-                    g.insert(k_owned.clone(), (ts, list));
                 }
                 ctx2.request_repaint();
             });
@@ -778,6 +866,8 @@ type ScriptHealthKey = (std::path::PathBuf, script::ScriptKind);
 type ScriptHealthMap =
     std::collections::HashMap<ScriptHealthKey, (std::time::Instant, Option<String>)>;
 
+static SCRIPT_HEALTH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn script_health_cache_cell() -> &'static std::sync::Mutex<ScriptHealthMap> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -786,9 +876,12 @@ fn script_health_cache_cell() -> &'static std::sync::Mutex<ScriptHealthMap> {
 }
 
 pub(crate) fn invalidate_script_health_cache(path: &std::path::Path) {
-    if let Ok(mut g) = script_health_cache_cell().lock() {
-        g.retain(|(p, _), _| p != path);
-    }
+    use std::sync::atomic::Ordering;
+    SCRIPT_HEALTH_GEN.fetch_add(1, Ordering::AcqRel);
+    script_health_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(p, _), _| p != path);
 }
 
 /// 异步后台缓存脚本健康状态（10 秒 TTL），避免侧边栏与详情页每帧同步读盘。
@@ -798,6 +891,7 @@ pub(crate) fn script_health_cached(
     kind: script::ScriptKind,
 ) -> Option<String> {
     use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     static IN_FLIGHT: OnceLock<Mutex<HashSet<ScriptHealthKey>>> = OnceLock::new();
@@ -806,7 +900,8 @@ pub(crate) fn script_health_cached(
     let now = Instant::now();
     let mut cached: Option<String> = None;
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, res)) = g.get(&key) {
             cached = res.clone();
             if now.duration_since(*at) < Duration::from_secs(10) {
@@ -818,9 +913,10 @@ pub(crate) fn script_health_cached(
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(key.clone()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
         if start {
+            let gen = SCRIPT_HEALTH_GEN.load(Ordering::Acquire);
             let key_bg = key;
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
@@ -830,11 +926,16 @@ pub(crate) fn script_health_cached(
                 };
                 let res = check_script_health(&key_bg.0, key_bg.1);
                 let ts = Instant::now();
-                if let Ok(mut g) = script_health_cache_cell().lock() {
-                    if g.len() > 256 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                {
+                    let mut g = script_health_cache_cell()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if SCRIPT_HEALTH_GEN.load(Ordering::Acquire) == gen {
+                        if g.len() > 256 {
+                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                        }
+                        g.insert(key_bg.clone(), (ts, res));
                     }
-                    g.insert(key_bg.clone(), (ts, res));
                 }
                 ctx2.request_repaint();
             });
@@ -861,7 +962,8 @@ pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: 
     let now = Instant::now();
     let mut cached: Option<String> = None;
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, text)) = g.get(&key) {
             cached = Some(text.clone());
             if now.duration_since(*at) < Duration::from_secs(5) {
@@ -873,8 +975,8 @@ pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: 
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(key.clone()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
         if start {
             let p_owned = key.0.clone();
             let key_bg = key;
@@ -886,7 +988,8 @@ pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: 
                 };
                 let tail = script::read_tail_lines(std::path::Path::new(&p_owned), max_lines);
                 let ts = Instant::now();
-                if let Ok(mut g) = cell.lock() {
+                {
+                    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
                     if g.len() > 64 {
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }

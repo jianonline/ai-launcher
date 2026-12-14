@@ -112,13 +112,9 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     }
 
     let requested_port = model.port.trim();
-    let port = if requested_port
-        .parse::<u16>()
-        .is_ok_and(|value| value > 0)
-    {
-        requested_port.to_string()
-    } else {
-        model_default_port(model).to_string()
+    let port = match requested_port.parse::<u16>() {
+        Ok(value) if value > 0 => value.to_string(),
+        _ => model_default_port(model).to_string(),
     };
     let name_clean: String = model
         .name

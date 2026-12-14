@@ -14,11 +14,17 @@ impl App {
             .weak()
             .size(11.0),
         );
-        let eff_router_port = if self.config.router_port.trim().is_empty() {
-            "8000".to_string()
-        } else {
-            self.config.router_port.trim().to_string()
+        let eff_router_port = {
+            let p = script::normalize_port_token(&self.config.router_port);
+            if p.is_empty() {
+                "8000".to_string()
+            } else {
+                p
+            }
         };
+        let norm_lan_chat = script::normalize_port_token(&self.config.lan_port_chat);
+        let norm_lan_strata = script::normalize_port_token(&self.config.lan_port_strata);
+        let norm_lan_draw = script::normalize_port_token(&self.config.lan_port_draw);
         let mut r_en = self.config.router_enabled;
         if ui
             .checkbox(&mut r_en, i18n::t("启用内置统一路由代理"))
@@ -30,6 +36,14 @@ impl App {
                 if r_en {
                     if let Some(err) = self.router.status().last_error {
                         self.set_msg(err, true);
+                    } else if eff_router_port == norm_lan_chat
+                        || eff_router_port == norm_lan_strata
+                        || eff_router_port == norm_lan_draw
+                    {
+                        self.set_msg(
+                            i18n::t("路由端口与局域网服务端口相同，同时开启时会发生端口冲突"),
+                            true,
+                        );
                     } else {
                         self.set_msg(
                             crate::tf!("统一路由已开启：http://127.0.0.1:{}/v1", eff_router_port),
@@ -51,8 +65,8 @@ impl App {
             let commit_rp = rp.lost_focus()
                 || (rp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if commit_rp {
-                let p = self.router_port_buf.trim().to_string();
-                if p.parse::<u16>().is_ok_and(|n| n > 0) {
+                if let Some(n) = self.router_port_buf.trim().parse::<u16>().ok().filter(|&n| n > 0) {
+                    let p = n.to_string();
                     if p != self.config.router_port {
                         let prev = self.config.router_port.clone();
                         self.config.router_port = p.clone();
@@ -61,9 +75,9 @@ impl App {
                             if self.config.router_enabled {
                                 if let Some(err) = self.router.status().last_error {
                                     self.set_msg(err, true);
-                                } else if p == self.config.lan_port_chat
-                                    || p == self.config.lan_port_strata
-                                    || p == self.config.lan_port_draw
+                                } else if p == norm_lan_chat
+                                    || p == norm_lan_strata
+                                    || p == norm_lan_draw
                                 {
                                     self.set_msg(
                                         i18n::t("路由端口与局域网服务端口相同，同时开启时会发生端口冲突"),
@@ -118,10 +132,13 @@ impl App {
                 }
             }
             ui.label(egui::RichText::new(i18n::t("（0 = 不卸载）")).weak().size(11.0));
-            let eff_port_now = if self.config.router_port.trim().is_empty() {
-                "8000"
-            } else {
-                self.config.router_port.trim()
+            let eff_port_now = {
+                let p = script::normalize_port_token(&self.config.router_port);
+                if p.is_empty() {
+                    "8000".to_string()
+                } else {
+                    p
+                }
             };
             let router_url = format!("http://127.0.0.1:{}/v1", eff_port_now);
             if ui.small_button(i18n::t("复制接口地址")).clicked() {
@@ -129,10 +146,13 @@ impl App {
                 self.set_msg(crate::tf!("已复制统一路由地址：{}", router_url), false);
             }
         });
-        let eff_port_now = if self.config.router_port.trim().is_empty() {
-            "8000".to_string()
-        } else {
-            self.config.router_port.trim().to_string()
+        let eff_port_now = {
+            let p = script::normalize_port_token(&self.config.router_port);
+            if p.is_empty() {
+                "8000".to_string()
+            } else {
+                p
+            }
         };
         let router_url = format!("http://127.0.0.1:{}/v1", eff_port_now);
         let sample_model = self
@@ -233,10 +253,13 @@ impl App {
                         .router_resident_models
                         .iter()
                         .any(|x| x.eq_ignore_ascii_case(&m.name));
-                    let p = if m.port.trim().is_empty() {
-                        script::model_default_port(m).to_string()
-                    } else {
-                        m.port.trim().to_string()
+                    let p = {
+                        let norm = script::normalize_port_token(&m.port);
+                        if norm.is_empty() {
+                            script::model_default_port(m).to_string()
+                        } else {
+                            norm
+                        }
                     };
                     if ui
                         .checkbox(&mut is_res, format!("{} (:{})", m.name, p))
@@ -366,14 +389,16 @@ impl App {
             let commit_chat = r_chat.lost_focus()
                 || (r_chat.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if commit_chat {
-                let p = self.lan_port_chat_buf.trim().to_string();
-                if p.parse::<u16>().is_ok_and(|n| n > 0) {
+                if let Some(n) = self.lan_port_chat_buf.trim().parse::<u16>().ok().filter(|&n| n > 0) {
+                    let p = n.to_string();
                     if p != self.config.lan_port_chat {
                         let prev = self.config.lan_port_chat.clone();
                         self.config.lan_port_chat = p.clone();
                         if self.save_config() {
                             self.lan_port_chat_buf = p.clone();
-                            if p == self.config.lan_port_draw {
+                            let cur_draw = script::normalize_port_token(&self.config.lan_port_draw);
+                            let cur_strata = script::normalize_port_token(&self.config.lan_port_strata);
+                            if p == cur_draw {
                                 self.set_msg(
                                     i18n::t("llama 端口与绘图端口相同，两者同时运行时会发生端口冲突"),
                                     true,
@@ -383,7 +408,7 @@ impl App {
                                     i18n::t("llama 端口与统一路由端口相同，同时开启时会发生端口冲突"),
                                     true,
                                 );
-                            } else if p == self.config.lan_port_strata {
+                            } else if p == cur_strata {
                                 self.set_msg(
                                     i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
                                     false,
@@ -409,14 +434,16 @@ impl App {
             let commit_strata = r_strata.lost_focus()
                 || (r_strata.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if commit_strata {
-                let p = self.lan_port_strata_buf.trim().to_string();
-                if p.parse::<u16>().is_ok_and(|n| n > 0) {
+                if let Some(n) = self.lan_port_strata_buf.trim().parse::<u16>().ok().filter(|&n| n > 0) {
+                    let p = n.to_string();
                     if p != self.config.lan_port_strata {
                         let prev = self.config.lan_port_strata.clone();
                         self.config.lan_port_strata = p.clone();
                         if self.save_config() {
                             self.lan_port_strata_buf = p.clone();
-                            if p == self.config.lan_port_draw {
+                            let cur_draw = script::normalize_port_token(&self.config.lan_port_draw);
+                            let cur_chat = script::normalize_port_token(&self.config.lan_port_chat);
+                            if p == cur_draw {
                                 self.set_msg(
                                     i18n::t("Strata 端口与绘图端口相同，两者同时运行时会发生端口冲突"),
                                     true,
@@ -426,7 +453,7 @@ impl App {
                                     i18n::t("Strata 端口与统一路由端口相同，同时开启时会发生端口冲突"),
                                     true,
                                 );
-                            } else if p == self.config.lan_port_chat {
+                            } else if p == cur_chat {
                                 self.set_msg(
                                     i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
                                     false,
@@ -452,14 +479,16 @@ impl App {
             let commit_draw = r_draw.lost_focus()
                 || (r_draw.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if commit_draw {
-                let p = self.lan_port_draw_buf.trim().to_string();
-                if p.parse::<u16>().is_ok_and(|n| n > 0) {
+                if let Some(n) = self.lan_port_draw_buf.trim().parse::<u16>().ok().filter(|&n| n > 0) {
+                    let p = n.to_string();
                     if p != self.config.lan_port_draw {
                         let prev = self.config.lan_port_draw.clone();
                         self.config.lan_port_draw = p.clone();
                         if self.save_config() {
                             self.lan_port_draw_buf = p.clone();
-                            if p == self.config.lan_port_chat || p == self.config.lan_port_strata {
+                            let cur_chat = script::normalize_port_token(&self.config.lan_port_chat);
+                            let cur_strata = script::normalize_port_token(&self.config.lan_port_strata);
+                            if p == cur_chat || p == cur_strata {
                                 self.set_msg(
                                     i18n::t("绘图端口与对话模型端口相同，两者同时运行时会发生端口冲突"),
                                     true,
@@ -526,16 +555,28 @@ impl App {
                         .size(12.0),
                 );
             } else {
+                let disp_chat = {
+                    let p = script::normalize_port_token(&self.config.lan_port_chat);
+                    if p.is_empty() { self.config.lan_port_chat.trim().to_string() } else { p }
+                };
+                let disp_strata = {
+                    let p = script::normalize_port_token(&self.config.lan_port_strata);
+                    if p.is_empty() { self.config.lan_port_strata.trim().to_string() } else { p }
+                };
+                let disp_draw = {
+                    let p = script::normalize_port_token(&self.config.lan_port_draw);
+                    if p.is_empty() { self.config.lan_port_draw.trim().to_string() } else { p }
+                };
                 for ip in self.lan_ips.iter().take(3) {
                     ui.label(
                         egui::RichText::new(crate::tf!(
                             "llama http://{}:{}   Strata http://{}:{}   绘图 http://{}:{}",
                             ip,
-                            self.config.lan_port_chat,
+                            disp_chat,
                             ip,
-                            self.config.lan_port_strata,
+                            disp_strata,
                             ip,
-                            self.config.lan_port_draw
+                            disp_draw
                         ))
                         .color(egui::Color32::from_rgb(120, 170, 255))
                         .size(12.0),

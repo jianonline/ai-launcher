@@ -39,9 +39,7 @@ impl eframe::App for App {
                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                     {
                         self.router.clear_all();
-                        if let Ok(mut g) = self.llama_stats_cache.lock() {
-                            *g = None;
-                        }
+                        *self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let scripts_snap = self.scripts.clone();
                         let models_snap: Vec<LlamaModel> = self
                             .model_store
@@ -76,13 +74,12 @@ impl eframe::App for App {
                             } else {
                                 crate::tf!("已停止 {} 个运行中的模型", n)
                             };
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(BgActionResult::Stop {
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(BgActionResult::Stop {
                                     keys: Vec::new(),
                                     msg,
                                     reset_tab: false,
                                 });
-                            }
                             ctx2.request_repaint();
                         });
                     }
@@ -169,9 +166,10 @@ impl eframe::App for App {
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
                 let ips = system::lan_ips();
-                if let Ok(mut g) = results.lock() {
-                    g.push(BgUiResult::LanIps(ips));
-                }
+                results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(BgUiResult::LanIps(ips));
                 ctx2.request_repaint();
             });
         }
@@ -202,16 +200,15 @@ impl eframe::App for App {
                 let live_tps = self
                     .llama_stats_cache
                     .lock()
-                    .ok()
-                    .and_then(|g| {
-                        g.as_ref()
-                            .and_then(|(_, m)| telemetry_chart::parse_first_f32(&m.eval_speed))
-                    })
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|(_, m)| telemetry_chart::parse_first_f32(&m.eval_speed))
                     .or_else(|| {
                         self.strata_cache
                             .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().and_then(|(_, s)| s.answer_tok_s.map(|v| v as f32)))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_ref()
+                            .and_then(|(_, s)| s.answer_tok_s.map(|v| v as f32))
                     })
                     .unwrap_or(0.0);
                 self.telemetry_history.push_from_status(&self.status, live_tps);
@@ -421,8 +418,11 @@ impl App {
                             };
                             if ui.add(btn).on_hover_text(hover).clicked() {
                                 self.strata_monitor_open = !self.strata_monitor_open;
+                                let prev_open = self.config.strata_monitor_open;
                                 self.config.strata_monitor_open = self.strata_monitor_open;
-                                let _ = self.save_config();
+                                if !self.save_config() {
+                                    self.config.strata_monitor_open = prev_open;
+                                }
                                 if !self.strata_monitor_open {
                                     self.strata_stream.stop();
                                 }
@@ -605,9 +605,10 @@ impl App {
                                             .swap(true, std::sync::atomic::Ordering::SeqCst)
                                         {
                                             self.router.clear_all();
-                                            if let Ok(mut g) = self.llama_stats_cache.lock() {
-                                                *g = None;
-                                            }
+                                            *self
+                                                .llama_stats_cache
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) = None;
                                             let scripts_snap = self.scripts.clone();
                                             let models_snap = running_models_now.clone();
                                             let busy = self.switch_busy.clone();
@@ -633,13 +634,12 @@ impl App {
                                                 } else {
                                                     crate::tf!("已停止 {} 个运行中的模型", n)
                                                 };
-                                                if let Ok(mut g) = slot.lock() {
-                                                    *g = Some(BgActionResult::Stop {
+                                                *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                    Some(BgActionResult::Stop {
                                                         keys: Vec::new(),
                                                         msg,
                                                         reset_tab: true,
                                                     });
-                                                }
                                                 ctx2.request_repaint();
                                             });
                                         }
@@ -713,9 +713,7 @@ impl App {
                         self.set_msg(i18n::t("正在切换模型，请稍候…"), false);
                     } else {
                         self.router.clear_all();
-                        if let Ok(mut g) = self.llama_stats_cache.lock() {
-                            *g = None;
-                        }
+                        *self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let target = self.scripts[idx].clone();
                         let tpath = target.path.clone();
                         let tkey = script::script_key(&target);
@@ -757,14 +755,13 @@ impl App {
                             );
                             let failed = res.is_err();
                             let msg = res.unwrap_or_else(|e| e);
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(BgActionResult::StartScript {
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(BgActionResult::StartScript {
                                     tkey,
                                     stopped: stopped_keys,
                                     msg,
                                     failed,
                                 });
-                            }
                             ctx2.request_repaint();
                         });
                     }
@@ -866,6 +863,7 @@ impl App {
                 self.tab = Tab::Tune;
                 self.strata_meta_path = None;
                 self.strata_params_num = None;
+                self.strata_cfg_path = None;
                 self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
             } else if let Some((last, msg)) = imported_scripts.last().cloned() {
                 self.selected = Some(SelectedItem::Script(last));
@@ -873,6 +871,7 @@ impl App {
                 self.tune_num = None;
                 self.strata_meta_path = None;
                 self.strata_params_num = None;
+                self.strata_cfg_path = None;
                 self.refresh_selected_log();
                 self.set_msg(msg, false);
             }

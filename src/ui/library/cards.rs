@@ -31,6 +31,9 @@ impl App {
         let action_busy = self.engine_action_busy();
         let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
         let strata_tune_busy = self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let bench_busy = self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
         let total_vram_gb = parse_total_vram_gb(&self.status.vram);
         let mut action_idx: Option<(usize, &'static str)> = None;
         let mut shown = 0usize;
@@ -326,7 +329,12 @@ impl App {
                             if !file_exists
                                 && ui
                                     .add_enabled(
-                                        !picking && !mactive && !tune_busy,
+                                        !picking
+                                            && !mactive
+                                            && !action_busy
+                                            && !tune_busy
+                                            && !strata_tune_busy
+                                            && !bench_busy,
                                         egui::Button::new(
                                             egui::RichText::new(i18n::t("重新定位"))
                                                 .color(theme::WARN),
@@ -362,7 +370,7 @@ impl App {
                                             && !action_busy
                                             && !tune_busy
                                             && !strata_tune_busy
-                                            && !self.bench_running,
+                                            && !bench_busy,
                                         egui::Button::new(i18n::t("自动调优")),
                                     )
                                     .clicked()
@@ -402,7 +410,11 @@ impl App {
                             }
                             if ui
                                 .add_enabled(
-                                    !mactive && !tune_busy && !action_busy,
+                                    !mactive
+                                        && !tune_busy
+                                        && !strata_tune_busy
+                                        && !bench_busy
+                                        && !action_busy,
                                     egui::Button::new(i18n::t("删除")),
                                 )
                                 .clicked()

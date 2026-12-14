@@ -50,7 +50,8 @@ pub(super) fn script_model_path_cached(s: &ModelScript) -> Option<String> {
     static CACHE: OnceLock<Mutex<ScriptPathCache>> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, val)) = g.get(&s.path) {
             if now.duration_since(*at) < Duration::from_secs(10) {
                 return val.clone();
@@ -59,7 +60,8 @@ pub(super) fn script_model_path_cached(s: &ModelScript) -> Option<String> {
     }
     let content = s.read_content();
     let val = script::extract_model_path_in(&content, s.path.parent());
-    if let Ok(mut g) = cell.lock() {
+    {
+        let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() > 128 {
             g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));
         }

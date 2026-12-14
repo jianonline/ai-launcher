@@ -46,6 +46,21 @@ const SLOT_KV_CRIT_PCT: f64 = 92.0;
 const QUEUE_WAIT_WARN_S: f64 = 3.0;
 const QUEUE_WAIT_CRIT_S: f64 = 10.0;
 
+/// 提取单槽最高 KV 占用 token 数。
+/// 优先用 `max_slot_held_tokens` 或 `slot_rows` 最大值；`held_tokens` 是全部槽位之和，
+/// 仅在单槽（`slots <= 1`）且没有逐槽明细时作为回退，避免多槽求和误判为单槽超限。
+pub(crate) fn single_slot_max_held_tokens(snap: &script::StrataSnapshot) -> Option<u64> {
+    snap.max_slot_held_tokens
+        .or_else(|| snap.slot_rows.iter().filter_map(|r| r.held_tokens).max())
+        .or_else(|| {
+            if snap.slots.unwrap_or(1) <= 1 {
+                snap.held_tokens
+            } else {
+                None
+            }
+        })
+}
+
 /// 基于单次 `StrataSnapshot` 评估当前告警列表（按严重度降序：Crit 在前，Warn 在后）。
 pub(crate) fn evaluate_strata_alerts(snap: &script::StrataSnapshot) -> Vec<StrataAlert> {
     let mut out = Vec::new();
@@ -82,10 +97,7 @@ pub(crate) fn evaluate_strata_alerts(snap: &script::StrataSnapshot) -> Vec<Strat
         });
     }
 
-    let max_held = snap
-        .max_slot_held_tokens
-        .or(snap.held_tokens)
-        .or_else(|| snap.slot_rows.iter().filter_map(|r| r.held_tokens).max());
+    let max_held = single_slot_max_held_tokens(snap);
     if let (Some(h), Some(c)) = (max_held, snap.context) {
         if c > 0 {
             let pct = (h as f64 / c as f64) * 100.0;
@@ -243,7 +255,7 @@ impl StrataStreamHandle {
         fails: &Arc<AtomicU32>,
     ) {
         let key = target.cache_key();
-        let port = target.port().trim().to_string();
+        let port = script::normalize_port_token(target.port());
         if port.is_empty() {
             self.stop();
             return;
@@ -254,36 +266,34 @@ impl StrataStreamHandle {
             let old_key = self.active_key.take().unwrap_or_default();
             self.active_port.clear();
             self.connected.store(false, Ordering::Relaxed);
-            if let Ok(mut g) = self.stop_reason.lock() {
-                if let Some(reason) = g.take() {
-                    match reason {
-                        script::StrataStreamStop::Unsupported => {
-                            if self.unsupported_keys.len() > 64 {
-                                self.unsupported_keys
-                                    .retain(|_, t| t.elapsed() < SSE_UNSUPPORTED_COOLDOWN);
-                            }
-                            self.unsupported_keys.insert(old_key, Instant::now());
+            let reason_opt = self.stop_reason.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(reason) = reason_opt {
+                match reason {
+                    script::StrataStreamStop::Unsupported => {
+                        if self.unsupported_keys.len() > 64 {
+                            self.unsupported_keys
+                                .retain(|_, t| t.elapsed() < SSE_UNSUPPORTED_COOLDOWN);
                         }
-                        script::StrataStreamStop::AuthRequired => {
-                            self.retry_after = Some((old_key.clone(), Instant::now() + SSE_AUTH_RETRY));
-                            if old_key == key {
-                                if let Ok(mut cg) = cache.lock() {
-                                    *cg = Some((
-                                        old_key,
-                                        script::StrataSnapshot {
-                                            probe_status: script::StrataProbeStatus::AuthRequired,
-                                            ..Default::default()
-                                        },
-                                    ));
-                                }
-                            }
-                        }
-                        script::StrataStreamStop::Disconnected => {
-                            self.retry_after =
-                                Some((old_key, Instant::now() + SSE_DISCONNECT_RETRY));
-                        }
-                        script::StrataStreamStop::Cancelled => {}
+                        self.unsupported_keys.insert(old_key, Instant::now());
                     }
+                    script::StrataStreamStop::AuthRequired => {
+                        self.retry_after = Some((old_key.clone(), Instant::now() + SSE_AUTH_RETRY));
+                        if old_key == key {
+                            let mut cg = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            *cg = Some((
+                                old_key,
+                                script::StrataSnapshot {
+                                    probe_status: script::StrataProbeStatus::AuthRequired,
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                    }
+                    script::StrataStreamStop::Disconnected => {
+                        self.retry_after =
+                            Some((old_key, Instant::now() + SSE_DISCONNECT_RETRY));
+                    }
+                    script::StrataStreamStop::Cancelled => {}
                 }
             }
         }
@@ -368,9 +378,7 @@ impl StrataStreamHandle {
                 }
                 connected.store(true, Ordering::Relaxed);
                 fails_clone.store(0, Ordering::Relaxed);
-                if let Ok(mut g) = cache_clone.lock() {
-                    *g = Some((key.clone(), snap));
-                }
+                *cache_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some((key.clone(), snap));
                 seq.fetch_add(1, Ordering::Release);
                 ctx_clone.request_repaint();
             };
@@ -411,9 +419,7 @@ impl StrataStreamHandle {
                 }
             }
             connected.store(false, Ordering::Relaxed);
-            if let Ok(mut g) = stop_reason.lock() {
-                *g = Some(reason);
-            }
+            *stop_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
             thread_done.store(true, Ordering::Release);
             ctx_clone.request_repaint();
         });
@@ -908,10 +914,12 @@ impl App {
         &self,
         target_key: &str,
     ) -> Option<StrataAlertSeverity> {
-        let snap = self.strata_cache.lock().ok().and_then(|g| match g.as_ref() {
-            Some((k, v)) if k == target_key => Some(v.clone()),
-            _ => None,
-        })?;
+        let g = self.strata_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = match g.as_ref() {
+            Some((k, v)) if k == target_key => v.clone(),
+            _ => return None,
+        };
+        drop(g);
         let alerts = evaluate_strata_alerts(&snap);
         highest_strata_alert(&alerts)
     }
@@ -967,14 +975,13 @@ impl App {
 
         let sse_live = !self.strata_monitor_paused && self.strata_stream.is_connected_for(&target_key);
 
-        let snap_opt: Option<script::StrataSnapshot> = self
-            .strata_cache
-            .lock()
-            .ok()
-            .and_then(|g| match g.as_ref() {
+        let snap_opt: Option<script::StrataSnapshot> = {
+            let g = self.strata_cache.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_ref() {
                 Some((k, v)) if k == &target_key => Some(v.clone()),
                 _ => None,
-            });
+            }
+        };
 
         if running && !self.strata_monitor_paused {
             if let Some(ref snap) = snap_opt {
@@ -1368,15 +1375,7 @@ impl App {
                                             .context
                                             .map(fmt_ctx_compact)
                                             .unwrap_or_else(|| "--".to_string());
-                                        let overview_max_held = snap
-                                            .max_slot_held_tokens
-                                            .or(snap.held_tokens)
-                                            .or_else(|| {
-                                                snap.slot_rows
-                                                    .iter()
-                                                    .filter_map(|r| r.held_tokens)
-                                                    .max()
-                                            });
+                                        let overview_max_held = single_slot_max_held_tokens(&snap);
                                         let (max_occ, max_occ_col) = match (overview_max_held, snap.context) {
                                             (Some(h), Some(c)) if c > 0 => {
                                                 let pct = (h as f64 / c as f64) * 100.0;
@@ -2094,6 +2093,35 @@ mod tests {
         };
         let slot_alerts = evaluate_strata_alerts(&slot_only_snap);
         assert_eq!(highest_strata_alert(&slot_alerts), Some(StrataAlertSeverity::Crit));
+
+        // 多槽位时 held_tokens 为全槽总和：不得覆盖 slot_rows 最大值而误报单槽临界告警
+        let multi_slot_snap = script::StrataSnapshot {
+            instance_state: "ready".to_string(),
+            model_loaded: Some(true),
+            context: Some(10000),
+            slots: Some(4),
+            held_tokens: Some(15000),
+            slot_rows: vec![
+                script::StrataSlotInfo { index: 0, held_tokens: Some(5000), ..Default::default() },
+                script::StrataSlotInfo { index: 1, held_tokens: Some(5000), ..Default::default() },
+                script::StrataSlotInfo { index: 2, held_tokens: Some(5000), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(single_slot_max_held_tokens(&multi_slot_snap), Some(5000));
+        assert!(evaluate_strata_alerts(&multi_slot_snap).is_empty());
+
+        // 多槽位且无逐槽明细时，不得把多槽总和 held_tokens 当成单槽占用
+        let multi_sum_only = script::StrataSnapshot {
+            instance_state: "ready".to_string(),
+            model_loaded: Some(true),
+            context: Some(10000),
+            slots: Some(4),
+            held_tokens: Some(15000),
+            ..Default::default()
+        };
+        assert_eq!(single_slot_max_held_tokens(&multi_sum_only), None);
+        assert!(evaluate_strata_alerts(&multi_sum_only).is_empty());
     }
 
     #[test]

@@ -1605,6 +1605,26 @@ fn test_inject_extra_args_preserves_crlf_and_trailing_newline() {
     let sh = "#!/bin/bash\npython main.py --port 8292\n";
     let out_sh = super::comfy::inject_extra_args(sh, "--lowvram");
     assert_eq!(out_sh, "#!/bin/bash\npython main.py --port 8292 --lowvram\n");
+
+    // 裸 shell 赋值行不能被注入参数，且 main.py / launch 匹配应大小写不敏感
+    let sh_assign = "#!/bin/bash\nMAIN_PY=\"/opt/ComfyUI/Main.py\"\npython3 \"$MAIN_PY\" --port 8292\npython3 Main.py --port 8292\nSTRATA_CMD=\"strata LAUNCH\"\nstrata.exe LAUNCH --model qwen4\n";
+    let out_assign = super::comfy::inject_extra_args(sh_assign, "--extra 1");
+    assert!(
+        out_assign.contains("MAIN_PY=\"/opt/ComfyUI/Main.py\"\n"),
+        "裸 shell 变量赋值不应被注入: {out_assign}"
+    );
+    assert!(
+        out_assign.contains("STRATA_CMD=\"strata LAUNCH\"\n"),
+        "裸 shell 变量赋值不应被注入: {out_assign}"
+    );
+    assert!(
+        out_assign.contains("python3 Main.py --port 8292 --extra 1\n"),
+        "大写 Main.py 应能注入: {out_assign}"
+    );
+    assert!(
+        out_assign.contains("strata.exe LAUNCH --model qwen4 --extra 1\n"),
+        "大写 LAUNCH 应能注入: {out_assign}"
+    );
 }
 
 #[test]

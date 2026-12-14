@@ -63,6 +63,7 @@ impl App {
         if self.engine_action_busy()
             || self.tune_busy.load(Ordering::SeqCst)
             || self.bench_busy.load(Ordering::SeqCst)
+            || self.bench_running
         {
             return true;
         }
@@ -103,6 +104,9 @@ impl App {
     }
 }
 
+static STRATA_ENGINE_EXE_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn strata_engine_exe_cache(
 ) -> &'static std::sync::Mutex<(Option<std::time::Instant>, Option<String>)> {
     static CACHE: std::sync::OnceLock<
@@ -113,9 +117,10 @@ fn strata_engine_exe_cache(
 
 /// 清空设置页 Strata 引擎路径缓存（在切换/清空路径、重扫目录或自动安装完成后调用）。
 pub(crate) fn invalidate_strata_engine_exe_cache() {
-    if let Ok(mut g) = strata_engine_exe_cache().lock() {
-        *g = (None, None);
-    }
+    STRATA_ENGINE_EXE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    *strata_engine_exe_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = (None, None);
 }
 
 /// 缓存 Strata 引擎可执行文件探测结果（5 秒 TTL，后台异步刷新），避免设置页 UI 线程同步 read_dir。
@@ -125,9 +130,10 @@ pub(super) fn strata_engine_exe_cached(ctx: &egui::Context) -> Option<String> {
     static PROBING: AtomicBool = AtomicBool::new(false);
     let cell = strata_engine_exe_cache();
     let now = Instant::now();
-    let mut cached: Option<String> = None;
+    let cached: Option<String>;
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         cached = g.1.clone();
         if let Some(t) = g.0 {
             if now.duration_since(t) < Duration::from_secs(5) {
@@ -136,12 +142,13 @@ pub(super) fn strata_engine_exe_cached(ctx: &egui::Context) -> Option<String> {
         }
     }
     if stale && !PROBING.swap(true, Ordering::SeqCst) {
+        let gen = STRATA_ENGINE_EXE_GEN.load(Ordering::SeqCst);
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let _guard = crate::proc::StaticBusyGuard::new(&PROBING);
             let val = crate::system::strata_engine_exe().map(|p| p.display().to_string());
-            if let Ok(mut g) = cell.lock() {
-                *g = (Some(Instant::now()), val);
+            if STRATA_ENGINE_EXE_GEN.load(Ordering::SeqCst) == gen {
+                *cell.lock().unwrap_or_else(|e| e.into_inner()) = (Some(Instant::now()), val);
             }
             ctx2.request_repaint();
         });

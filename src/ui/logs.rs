@@ -314,15 +314,15 @@ impl App {
                 if s.running && !self.strata_stream.is_connected_for(&skey) {
                     self.spawn_strata_probe(ui.ctx(), s);
                 }
-                let snap = self
+                let snap = match self
                     .strata_cache
                     .lock()
-                    .ok()
-                    .and_then(|g| match g.as_ref() {
-                        Some((k, v)) if k == &skey => Some(v.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    Some((k, v)) if k == &skey => v.clone(),
+                    _ => Default::default(),
+                };
                 (
                     snap.prefill_tok_s.map(|v| format!("{:.1} t/s", v)).unwrap_or_default(),
                     snap.answer_tok_s.map(|v| format!("{:.1} t/s", v)).unwrap_or_default(),
@@ -384,7 +384,8 @@ impl App {
         port: &str,
         strata_target: Option<UsageStrata>,
     ) {
-        let port = port.trim();
+        let port = script::normalize_port_token(port);
+        let port = port.as_str();
         let cache_key = match &strata_target {
             Some(UsageStrata::Script(s)) => format!("strata:{}:{}", port, script::script_key(s)),
             Some(UsageStrata::ModelPreset { cache_id, .. }) => format!("strata:{}:{}", port, cache_id),
@@ -400,9 +401,11 @@ impl App {
             .usage_dirty
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            if let Ok(g) = self.usage_cache.lock() {
-                self.usage_view = g.clone();
-            }
+            self.usage_view = self
+                .usage_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
         }
         let (loaded, u) = if !listening {
             (true, None)
@@ -420,9 +423,7 @@ impl App {
                 self.usage_gen
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 script::clear_usage();
-                if let Ok(mut g) = self.usage_cache.lock() {
-                    *g = None;
-                }
+                *self.usage_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.usage_dirty
                     .store(false, std::sync::atomic::Ordering::SeqCst);
                 self.usage_view = None;

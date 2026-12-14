@@ -6,8 +6,9 @@ impl App {
     pub(crate) fn strata_bin_cached(&self) -> String {
         self.strata_slot
             .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|i| i.bin.clone())
             .unwrap_or_default()
     }
 
@@ -107,12 +108,7 @@ impl App {
     /// 将模型库条目一键导出为独立可运行的 `.bat` / `.sh` 脚本（含完整 `@kind`/`@name`/`@port`/`@note` 元数据与参数）。
     pub(crate) fn export_model_script_action(&mut self, m: &LlamaModel) {
         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-        let strata_bin = self
-            .strata_slot
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
-            .unwrap_or_default();
+        let strata_bin = self.strata_bin_cached();
         match script::export_model_to_script(&llama_dir, &strata_bin, m) {
             Ok(dst) => {
                 let fname = dst
@@ -132,19 +128,21 @@ impl App {
     /// 当目标端口正被未纳入本启动器管理的外部进程占用时，在详情页展示告警横幅；
     /// 若该外部进程是带 `--config <path.json>` 的 Strata 实例且文件存在，提供一键导入按钮。
     pub(crate) fn external_port_banner(&mut self, ui: &mut egui::Ui, port: &str) {
-        let port = port.trim();
+        let port = script::normalize_port_token(port);
         if port.is_empty() {
             return;
         }
+        let port = port.as_str();
         let router_st = self.router.status();
-        let managed_on_port = (router_st.running && router_st.port.trim() == port)
+        let managed_on_port = (router_st.running
+            && script::normalize_port_token(&router_st.port) == port)
             || self.scripts.iter().any(|x| {
                 let sk = script::script_key(x);
                 if !(x.running || x.loading || self.launching.contains(&sk)) {
                     return false;
                 }
                 let eff_port = script::port_override_for(&sk).unwrap_or_else(|| x.port.clone());
-                eff_port.trim() == port
+                script::normalize_port_token(&eff_port) == port
             })
             || self.model_store.models.iter().any(|m| {
                 let mk = format!("m:{}", m.name);
@@ -160,7 +158,7 @@ impl App {
                         p
                     }
                 });
-                eff_port.trim() == port
+                script::normalize_port_token(&eff_port) == port
             });
         if managed_on_port {
             return;
@@ -367,9 +365,10 @@ impl App {
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(busy);
                         let p = pick_image_file();
-                        if let Ok(mut g) = results.lock() {
-                            g.push(BgUiResult::PickedChatImage(p));
-                        }
+                        results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(BgUiResult::PickedChatImage(p));
                         ctx2.request_repaint();
                     });
                 }
@@ -497,7 +496,7 @@ impl App {
             };
             let img_opt = self.quick_chat_image.clone();
             let max_tok = self.quick_chat_max_tokens;
-            let port_owned = port.to_string();
+            let port_owned = script::normalize_port_token(port);
             let tk = target_key.to_string();
             let results = self.bg_ui_results.clone();
             let ctx = ui.ctx().clone();
@@ -530,12 +529,13 @@ impl App {
                     bearer.as_deref(),
                     max_tok,
                 );
-                if let Ok(mut g) = results.lock() {
-                    g.push(BgUiResult::QuickChatDone {
+                results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(BgUiResult::QuickChatDone {
                         target_key: tk,
                         res,
                     });
-                }
                 ctx.request_repaint();
             });
         }
@@ -696,6 +696,7 @@ impl App {
             self.selected = Some(SelectedItem::Model(name.clone()));
             self.edit_key = None;
             self.tab = Tab::Detail;
+            self.sync_router();
             self.set_msg(crate::tf!("已将「{}」转入模型库", name), false);
         } else {
             self.model_store.models.retain(|m| m.name != name);

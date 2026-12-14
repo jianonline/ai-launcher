@@ -20,9 +20,7 @@ impl App {
                         std::thread::spawn(move || {
                             let _guard = proc::BusyGuard::new(busy);
                             let items = system::env_report(&cfg);
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(items);
-                            }
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(items);
                             ctx2.request_repaint();
                         });
                     }
@@ -33,8 +31,8 @@ impl App {
                     let snapshot = self
                         .env_items
                         .lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().cloned());
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     if let Some(items) = &snapshot {
                         if ui.button(i18n::t("复制报告")).clicked() {
                             let mut txt = format!("{}\n", i18n::t("ai-launcher 环境检测"));
@@ -47,7 +45,7 @@ impl App {
                     }
                 });
 
-                if let Some(items) = self.env_items.lock().ok().and_then(|g| g.as_ref().cloned()) {
+                if let Some(items) = self.env_items.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                     ui.add_space(4.0);
                     egui::Grid::new("env_grid")
                         .num_columns(2)

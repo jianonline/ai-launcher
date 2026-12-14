@@ -60,9 +60,12 @@ impl App {
             self.strata_extra_origin = self.strata_extra_cfg.clone();
         }
         // 轮询后台「查看调参计划」输出
-        if let Some((plan_key, plan_out)) =
-            self.strata_plan_slot.lock().ok().and_then(|mut g| g.take())
-        {
+        let plan_opt = self
+            .strata_plan_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((plan_key, plan_out)) = plan_opt {
             self.strata_plan = Some((plan_key, plan_out));
             self.set_msg(i18n::t("已生成调参计划"), false);
         }
@@ -70,8 +73,9 @@ impl App {
         let bin = self
             .strata_slot
             .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|i| i.bin.clone())
             .unwrap_or_default();
 
         ui.label(
@@ -552,7 +556,14 @@ impl App {
                 i18n::t("这个脚本里没有可写回的 launch 行，也没有 --config 运行配置，参数存不了"),
             );
         }
-        let p_snapshot = p.clone();
+        let trim_strata = |mut sp: script::StrataTuneParams| -> script::StrataTuneParams {
+            sp.gpu = sp.gpu.trim().to_string();
+            sp.kv_resident = sp.kv_resident.trim().to_string();
+            sp.idle_unload = sp.idle_unload.trim().to_string();
+            sp.ram_keep_gib = sp.ram_keep_gib.trim().to_string();
+            sp
+        };
+        let p_snapshot = trim_strata(p.clone());
         if strata_reset {
             if let Some(orig) = self.strata_params_origin.clone() {
                 if let Some(cfg) = self.strata_cfg_path.clone() {
@@ -564,6 +575,7 @@ impl App {
                                 self.strata_extra_cfg.env_vars = fresh_extra.env_vars.clone();
                                 self.strata_extra_saved.env_vars = fresh_extra.env_vars;
                             }
+                            invalidate_strata_cfg_companions_cache(&cfg);
                             invalidate_matched_strata_cfg_cache();
                             invalidate_script_health_cache(&s.path);
                             strata_pending_msg = Some((i18n::t("已还原启动参数").to_string(), false));
@@ -604,12 +616,14 @@ impl App {
             if let Some(cfg) = self.strata_cfg_path.clone() {
                 match script::save_strata_params_to_config(&cfg, &p_snapshot) {
                     Ok(_) => {
+                        self.strata_params = Some(p_snapshot.clone());
                         self.strata_params_saved = Some(p_snapshot);
                         if let Some(fresh_extra) = script::load_strata_extra_from_config(&cfg) {
                             self.strata_extra_cfg.env_vars = fresh_extra.env_vars.clone();
                             self.strata_extra_saved.env_vars = fresh_extra.env_vars;
                         }
                         self.clear_tune_autosave_retry();
+                        invalidate_strata_cfg_companions_cache(&cfg);
                         invalidate_matched_strata_cfg_cache();
                         invalidate_script_health_cache(&s.path);
                     }
@@ -625,6 +639,7 @@ impl App {
                 if fresh != content {
                     match s.write_content(&fresh) {
                         Ok(_) => {
+                            self.strata_params = Some(p_snapshot.clone());
                             self.strata_params_saved = Some(p_snapshot);
                             self.clear_tune_autosave_retry();
                             invalidate_script_health_cache(&s.path);
@@ -636,15 +651,18 @@ impl App {
                         }
                     }
                 } else {
+                    self.strata_params = Some(p_snapshot.clone());
                     self.strata_params_saved = Some(p_snapshot);
                     self.clear_tune_autosave_retry();
                 }
             } else {
+                self.strata_params = Some(p_snapshot.clone());
                 self.strata_params_saved = Some(p_snapshot);
                 self.clear_tune_autosave_retry();
             }
         }
         if let Some((mname, sp)) = sync_strata_to_model {
+            let sp = trim_strata(sp);
             if let Some(idx) = self
                 .model_store
                 .models
@@ -663,6 +681,7 @@ impl App {
             }
         }
         if let Some((name, sp)) = save_strata_preset {
+            let sp = trim_strata(sp);
             let prev_presets = self.model_store.presets.clone();
             self.model_store.upsert_preset(model_store::TunePreset {
                 name: name.clone(),

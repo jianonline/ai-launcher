@@ -661,6 +661,8 @@ impl App {
                             ui.add_space(6.0);
                             theme::section(ui, i18n::t("模型库"));
                             let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                            let strata_tune_busy =
+                                self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
                             for (idx, tags) in model_rows.iter() {
                                 let (m_name, m_path, m_pinned, m_is_strata_file) = {
                                     let m = &self.model_store.models[*idx];
@@ -859,7 +861,15 @@ impl App {
                                     }
                                     if !file_exists
                                         && ui
-                                            .add_enabled(!side_picking && !active, egui::Button::new(i18n::t("重新定位")))
+                                            .add_enabled(
+                                                !side_picking
+                                                    && !active
+                                                    && !tune_busy
+                                                    && !strata_tune_busy
+                                                    && !self.bench_running
+                                                    && !side_action_busy,
+                                                egui::Button::new(i18n::t("重新定位")),
+                                            )
                                             .clicked()
                                     {
                                         ctx_relocate_model = Some(m_name.clone());
@@ -873,7 +883,14 @@ impl App {
                                         && !is_strata_m
                                         && !side_llama_dir.is_empty()
                                         && ui
-                                            .add_enabled(!active && !tune_busy && !side_action_busy, egui::Button::new(i18n::t("自动调优")))
+                                            .add_enabled(
+                                                !active
+                                                    && !tune_busy
+                                                    && !strata_tune_busy
+                                                    && !self.bench_running
+                                                    && !side_action_busy,
+                                                egui::Button::new(i18n::t("自动调优")),
+                                            )
                                             .clicked()
                                     {
                                         ctx_tune_model = Some(m_name.clone());
@@ -904,7 +921,11 @@ impl App {
                                         ui.close_menu();
                                     }
                                     ui.separator();
-                                    let locked = active || tune_busy || side_action_busy;
+                                    let locked = active
+                                        || tune_busy
+                                        || strata_tune_busy
+                                        || self.bench_running
+                                        || side_action_busy;
                                     if ui
                                         .add_enabled(
                                             !locked,

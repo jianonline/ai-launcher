@@ -208,81 +208,80 @@ impl RouterHandle {
         idle_unload_min: u32,
         resident_models: Vec<String>,
     ) {
-        if let Ok(mut g) = self.inner.snapshot.lock() {
-            g.models = models;
-            g.presets = presets;
-            g.llama_dir = llama_dir;
-            g.strata_bin = strata_bin;
-            g.idle_unload_min = idle_unload_min;
-            g.resident_models = resident_models;
-        }
+        let mut g = self.inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        g.models = models;
+        g.presets = presets;
+        g.llama_dir = llama_dir;
+        g.strata_bin = strata_bin;
+        g.idle_unload_min = idle_unload_min;
+        g.resident_models = resident_models;
     }
 
     /// 主动清空活动模型记录（保留仍在运行的常驻小模型档位记录，避免启停普通模型误清常驻状态）。
     pub fn clear_active(&self) {
-        if let Ok(mut g) = self.inner.active.lock() {
-            *g = None;
-        }
+        *self.inner.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// 清空全部运行态追踪（含活动模型与常驻小模型档位记录，适用于一键停止或切脚本全停）。
     pub fn clear_all(&self) {
-        if let Ok(mut g) = self.inner.active.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.inner.resident_presets.lock() {
-            g.clear();
-        }
+        *self.inner.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.inner
+            .resident_presets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// 清除指定常驻小模型的运行档位记录（从 UI 手动停止或重启该常驻模型时调用）。
     pub fn clear_resident(&self, model_name: &str) {
         let key = model_name.trim().to_ascii_lowercase();
-        if let Ok(mut g) = self.inner.resident_presets.lock() {
-            g.remove(&key);
-        }
+        self.inner
+            .resident_presets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
     }
 
     pub fn recent_logs(&self) -> Vec<RouterLogEntry> {
         self.inner
             .logs
             .lock()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn clear_logs(&self) {
-        if let Ok(mut g) = self.inner.logs.lock() {
-            g.clear();
-        }
+        self.inner
+            .logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// 根据设置开关、端口和局域网共享状态启动、重启或停止路由监听。
     pub fn reconcile(&mut self, enabled: bool, port: &str, lan_share: bool) {
-        let port = port.trim();
-        let port = if port.is_empty() { "8000" } else { port };
-        let host = if lan_share { "0.0.0.0" } else { "127.0.0.1" };
-        let bind = format!("{}:{}", host, port);
+        let raw_port = port.trim();
+        let raw_port = if raw_port.is_empty() { "8000" } else { raw_port };
 
         if !enabled {
             if self.enabled {
                 self.stop();
             }
-            if let Ok(mut err) = self.inner.last_error.lock() {
-                *err = None;
-            }
-            if let Ok(mut sw) = self.inner.switching_to.lock() {
-                *sw = None;
-            }
+            *self.inner.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.inner.switching_to.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
-        if port.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+        let Some(port_num) = raw_port.parse::<u16>().ok().filter(|&p| p > 0) else {
             self.stop();
-            if let Ok(mut err) = self.inner.last_error.lock() {
-                *err = Some(crate::tf!("路由端口无效（须为 1-65535）：{}", port));
-            }
+            *self.inner.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(crate::tf!("路由端口无效（须为 1-65535）：{}", raw_port));
             return;
-        }
+        };
+        let port = port_num.to_string();
+        let host = if lan_share { "0.0.0.0" } else { "127.0.0.1" };
+        let bind = format!("{}:{}", host, port);
         if self.enabled && self.running_port == port && self.running_bind == bind {
             return;
         }
@@ -291,21 +290,18 @@ impl RouterHandle {
         let listener = match TcpListener::bind(&bind) {
             Ok(l) => l,
             Err(e) => {
-                if let Ok(mut err) = self.inner.last_error.lock() {
-                    *err = Some(crate::tf!("路由端口 {} 监听失败：{}", port, e));
-                }
+                *self.inner.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(crate::tf!("路由端口 {} 监听失败：{}", port, e));
                 return;
             }
         };
         let _ = listener.set_nonblocking(true);
-        if let Ok(mut err) = self.inner.last_error.lock() {
-            *err = None;
-        }
+        *self.inner.last_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let inner = Arc::clone(&self.inner);
-        let port_str = port.to_string();
+        let port_str = port.clone();
 
         let handle = std::thread::spawn(move || {
             run_accept_loop(listener, stop_bg, inner, port_str);
@@ -313,7 +309,7 @@ impl RouterHandle {
 
         self.stop_flag = Some(stop);
         self.accept_thread = Some(handle);
-        self.running_port = port.to_string();
+        self.running_port = port;
         self.running_bind = bind;
         self.enabled = true;
     }
@@ -331,9 +327,9 @@ impl RouterHandle {
     }
 
     pub fn status(&self) -> RouterStatus {
-        let active = self.inner.active.lock().ok().and_then(|g| g.clone());
-        let last_error = self.inner.last_error.lock().ok().and_then(|g| g.clone());
-        let switching_to = self.inner.switching_to.lock().ok().and_then(|g| g.clone());
+        let active = self.inner.active.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let last_error = self.inner.last_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let switching_to = self.inner.switching_to.lock().unwrap_or_else(|e| e.into_inner()).clone();
         RouterStatus {
             running: self.enabled,
             port: self.running_port.clone(),
@@ -402,8 +398,9 @@ fn prune_dead_active(inner: &RouterInner) {
     let active_opt = inner
         .active
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|a| (a.model_name.clone(), a.port.clone())));
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|a| (a.model_name.clone(), a.port.clone()));
     if let Some((model_name, port)) = active_opt {
         let mkey = format!("m:{}", model_name);
         let listening = script::port_listening_fresh(&port);
@@ -411,12 +408,11 @@ fn prune_dead_active(inner: &RouterInner) {
             if !listening {
                 script::clear_port_api_key(&port);
             }
-            if let Ok(mut g) = inner.active.lock() {
-                if g.as_ref()
-                    .is_some_and(|a| a.port == port && a.model_name == model_name)
-                {
-                    *g = None;
-                }
+            let mut g = inner.active.lock().unwrap_or_else(|e| e.into_inner());
+            if g.as_ref()
+                .is_some_and(|a| a.port == port && a.model_name == model_name)
+            {
+                *g = None;
             }
         }
     }
@@ -429,8 +425,8 @@ fn maybe_idle_unload(inner: &RouterInner) {
     let idle_min = inner
         .snapshot
         .lock()
-        .map(|s| s.idle_unload_min)
-        .unwrap_or(0);
+        .unwrap_or_else(|e| e.into_inner())
+        .idle_unload_min;
     if idle_min == 0 {
         return;
     }
@@ -438,9 +434,9 @@ fn maybe_idle_unload(inner: &RouterInner) {
     let should_unload = inner
         .active
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|a| a.last_used.elapsed() >= threshold))
-        .unwrap_or(false);
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|a| a.last_used.elapsed() >= threshold);
     if !should_unload {
         return;
     }
@@ -448,30 +444,31 @@ fn maybe_idle_unload(inner: &RouterInner) {
     if inner.in_flight.load(Ordering::SeqCst) > 0 {
         return;
     }
-    let taken = inner.active.lock().ok().and_then(|mut g| {
+    let taken = {
+        let mut g = inner.active.lock().unwrap_or_else(|e| e.into_inner());
         if g.as_ref().is_some_and(|a| a.last_used.elapsed() >= threshold) {
             g.take()
         } else {
             None
         }
-    });
+    };
     let Some(idle_backend) = taken else {
         return;
     };
     // 先取出 active 再用 SeqCst 复检 in_flight，避免并发请求走快路径后后端被误杀
     if inner.in_flight.load(Ordering::SeqCst) > 0 {
-        if let Ok(mut g) = inner.active.lock() {
-            if g.is_none() {
-                *g = Some(idle_backend);
-            }
+        let mut g = inner.active.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(idle_backend);
         }
         return;
     }
     let keep = inner
         .snapshot
         .lock()
-        .map(|s| s.resident_models.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|e| e.into_inner())
+        .resident_models
+        .clone();
     script::kill_owned_model_pids_except(&keep);
     script::clear_port_api_key(&idle_backend.port);
 }
@@ -1069,9 +1066,9 @@ fn send_cors_preflight(stream: &mut TcpStream) {
 }
 
 fn effective_model_port(m: &LlamaModel) -> String {
-    let p = m.port.trim();
+    let p = script::normalize_port_token(&m.port);
     if !p.is_empty() {
-        p.to_string()
+        p
     } else {
         script::model_default_port(m).to_string()
     }
@@ -1244,12 +1241,20 @@ fn ensure_backend_ready(
     let port = effective_model_port(eff_target);
     let preset_norm = preset_tag.map(|s| s.to_ascii_lowercase());
     let res_key = eff_target.name.to_ascii_lowercase();
+    struct SwitchingGuard<'a>(&'a Mutex<Option<String>>);
+    impl Drop for SwitchingGuard<'_> {
+        fn drop(&mut self) {
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
     let resident_preset_matches = || -> bool {
         inner
             .resident_presets
             .lock()
-            .ok()
-            .and_then(|g| g.get(&res_key).cloned())
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&res_key)
+            .cloned()
             .map(|cur| cur == preset_norm)
             .unwrap_or(preset_norm.is_none())
     };
@@ -1286,14 +1291,12 @@ fn ensure_backend_ready(
     let already_active = inner
         .active
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(matches_active))
-        .unwrap_or(false);
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(matches_active);
     if already_active && script::launch_pid_alive(&mkey) && script::port_listening_fresh(&port) {
-        if let Ok(mut g) = inner.active.lock() {
-            if let Some(a) = g.as_mut() {
-                a.last_used = Instant::now();
-            }
+        if let Some(a) = inner.active.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            a.last_used = Instant::now();
         }
         let b = resolve_bearer(&port);
         return Ok((port, b, false));
@@ -1312,10 +1315,13 @@ fn ensure_backend_ready(
     let still_active = inner
         .active
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(matches_active))
-        .unwrap_or(false);
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(matches_active);
     if still_active && script::launch_pid_alive(&mkey) && script::port_listening_fresh(&port) {
+        if let Some(a) = inner.active.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            a.last_used = Instant::now();
+        }
         let b = resolve_bearer(&port);
         return Ok((port, b, false));
     }
@@ -1324,9 +1330,8 @@ fn ensure_backend_ready(
         Some(t) => format!("{}@{}", target.name, t),
         None => target.name.clone(),
     };
-    if let Ok(mut sw) = inner.switching_to.lock() {
-        *sw = Some(display_name);
-    }
+    *inner.switching_to.lock().unwrap_or_else(|e| e.into_inner()) = Some(display_name);
+    let _switching_guard = SwitchingGuard(&inner.switching_to);
 
     // 同模型换档位（如 @fast -> @longctx，或 UI 手动起的无档位模型切到 @longctx）需要先停掉旧进程，避免防重入直接跳过
     let resident_preset_changed = is_resident
@@ -1334,27 +1339,26 @@ fn ensure_backend_ready(
         && (script::launch_pid_alive(&mkey) || script::port_listening_fresh(&port));
     if resident_preset_changed {
         let _ = script::stop_llama_direct(eff_target);
-        if let Ok(mut g) = inner.resident_presets.lock() {
-            g.remove(&res_key);
-        }
+        inner
+            .resident_presets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&res_key);
         std::thread::sleep(Duration::from_millis(300));
     }
     let preset_changed = !is_resident
         && inner
             .active
             .lock()
-            .ok()
-            .and_then(|g| {
-                g.as_ref().map(|a| {
-                    a.model_name.eq_ignore_ascii_case(&target.name) && a.preset_tag != preset_norm
-                })
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|a| {
+                a.model_name.eq_ignore_ascii_case(&target.name) && a.preset_tag != preset_norm
             })
             .unwrap_or_else(|| preset_norm.is_some() && script::launch_pid_alive(&mkey));
     if preset_changed {
         script::kill_owned_model_pids_except(&snap.resident_models);
-        if let Ok(mut g) = inner.active.lock() {
-            *g = None;
-        }
+        *inner.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
         std::thread::sleep(Duration::from_millis(300));
     }
 
@@ -1371,9 +1375,7 @@ fn ensure_backend_ready(
         need_wait_ready = true;
         if !is_resident {
             // 即将切换/拉起新模型并停掉旧非驻留进程，先清空陈旧的 active 记录，避免启动失败或超时后残留已停旧模型
-            if let Ok(mut g) = inner.active.lock() {
-                *g = None;
-            }
+            *inner.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
             if script::kill_owned_dialog_script_pids() {
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -1405,12 +1407,7 @@ fn ensure_backend_ready(
                 &snap.resident_models,
             )
         };
-        if let Err(e) = start_res {
-            if let Ok(mut sw) = inner.switching_to.lock() {
-                *sw = None;
-            }
-            return Err(e);
-        }
+        start_res?;
     } else if !(script::port_listening_fresh(&port) && backend_http_ready(&port)) {
         need_wait_ready = true;
     }
@@ -1437,9 +1434,6 @@ fn ensure_backend_ready(
             std::thread::sleep(Duration::from_millis(400));
         }
         if !ready {
-            if let Ok(mut sw) = inner.switching_to.lock() {
-                *sw = None;
-            }
             if exited_early {
                 return Err(crate::tf!("模型 {} 启动后异常退出，请查看运行日志排查原因", target.name));
             }
@@ -1449,19 +1443,18 @@ fn ensure_backend_ready(
 
     let final_bearer = resolve_bearer(&port);
     if is_resident {
-        if let Ok(mut g) = inner.resident_presets.lock() {
-            g.insert(res_key, preset_norm);
-        }
-    } else if let Ok(mut g) = inner.active.lock() {
-        *g = Some(ActiveBackend {
+        inner
+            .resident_presets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(res_key, preset_norm);
+    } else {
+        *inner.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveBackend {
             model_name: target.name.clone(),
             preset_tag: preset_norm,
             port: port.clone(),
             last_used: Instant::now(),
         });
-    }
-    if let Ok(mut sw) = inner.switching_to.lock() {
-        *sw = None;
     }
     Ok((port, final_bearer, switched))
 }
@@ -1519,8 +1512,9 @@ fn handle_client(
         let active = inner
             .active
             .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|a| a.model_name.clone()));
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|a| a.model_name.clone());
         let json = serde_json::json!({
             "status": "ok",
             "router_port": router_port,
@@ -1535,8 +1529,9 @@ fn handle_client(
         let models = inner
             .snapshot
             .lock()
-            .map(|s| s.models.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|e| e.into_inner())
+            .models
+            .clone();
         let json = build_models_list_json(&models);
         send_json_response(&mut client, "200 OK", &json);
         return;
@@ -1547,11 +1542,7 @@ fn handle_client(
     inner.in_flight.fetch_add(1, Ordering::SeqCst);
     let _guard = InFlightGuard(&inner.in_flight);
 
-    let snap = inner
-        .snapshot
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let snap = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let is_anthropic = head.method == "POST"
         && (path_only == "/v1/messages" || path_only == "/messages");
 
@@ -1597,8 +1588,9 @@ fn handle_client(
     let cur_active = inner
         .active
         .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|a| a.model_name.clone()));
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|a| a.model_name.clone());
 
     let Some(mut target) =
         resolve_target_model(&snap.models, req_base_model.as_deref(), cur_active.as_deref()).cloned()
@@ -1755,10 +1747,8 @@ fn handle_client(
     );
 
     if !is_resident {
-        if let Ok(mut g) = inner.active.lock() {
-            if let Some(a) = g.as_mut() {
-                a.last_used = Instant::now();
-            }
+        if let Some(a) = inner.active.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            a.last_used = Instant::now();
         }
     }
 }
@@ -1780,21 +1770,20 @@ fn push_router_log(
         .nth(1)
         .unwrap_or(&stamp)
         .to_string();
-    if let Ok(mut g) = inner.logs.lock() {
-        if g.len() >= MAX_ROUTER_LOGS {
-            g.pop_front();
-        }
-        g.push_back(RouterLogEntry {
-            time_hms,
-            path: path.to_string(),
-            model: model.to_string(),
-            engine: engine.to_string(),
-            switched,
-            resident,
-            status,
-            elapsed_ms,
-        });
+    let mut g = inner.logs.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= MAX_ROUTER_LOGS {
+        g.pop_front();
     }
+    g.push_back(RouterLogEntry {
+        time_hms,
+        path: path.to_string(),
+        model: model.to_string(),
+        engine: engine.to_string(),
+        switched,
+        resident,
+        status,
+        elapsed_ms,
+    });
 }
 
 struct InFlightGuard<'a>(&'a AtomicUsize);

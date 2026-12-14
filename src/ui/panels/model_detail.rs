@@ -178,7 +178,11 @@ impl App {
                     ))
                     .weak(),
                 );
-                if let Ok(guard) = self.strata_engines.lock() {
+                {
+                    let guard = self
+                        .strata_engines
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     if let Some(engines) = guard.as_ref() {
                         let matched = engines.iter().find(|e| {
                             (!si.shape.is_empty() && e.shape == si.shape)
@@ -301,15 +305,15 @@ impl App {
             if mrunning && !self.strata_stream.is_connected_for(&mkey) {
                 self.spawn_strata_model_probe(ui.ctx(), &m, &mport);
             }
-            let snap = self
+            let snap = match self
                 .strata_cache
                 .lock()
-                .ok()
-                .and_then(|g| match g.as_ref() {
-                    Some((k, v)) if k == &mkey => Some(v.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                Some((k, v)) if k == &mkey => v.clone(),
+                _ => Default::default(),
+            };
             let dash = "-/-".to_string();
             let pv = snap
                 .prefill_tok_s
@@ -326,10 +330,7 @@ impl App {
                 .context
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| dash.clone());
-            let max_held = snap
-                .max_slot_held_tokens
-                .or(snap.held_tokens)
-                .or_else(|| snap.slot_rows.iter().filter_map(|r| r.held_tokens).max());
+            let max_held = super::strata_monitor::single_slot_max_held_tokens(&snap);
             let occ = match (max_held, snap.context) {
                 (Some(h), Some(c)) if c > 0 => format!("{:.0}%", (h as f64 / c as f64) * 100.0),
                 _ => dash.clone(),
@@ -865,9 +866,8 @@ impl App {
         let ab_status_txt = if ab_busy {
             self.ab_bench_status
                 .lock()
-                .ok()
-                .map(|g| g.clone())
-                .unwrap_or_default()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         } else {
             String::new()
         };
@@ -1029,9 +1029,7 @@ impl App {
                 let ctx2 = ui.ctx().clone();
                 let prompt = i18n::t("请用约100字简要介绍大语言模型推理中的 KV Cache 原理。").to_string();
                 let set_st = |slot: &std::sync::Arc<std::sync::Mutex<String>>, msg: String, c: &egui::Context| {
-                    if let Ok(mut g) = slot.lock() {
-                        *g = msg;
-                    }
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = msg;
                     c.request_repaint();
                 };
                 set_st(&st_slot, i18n::t("正在启动 llama.cpp…").to_string(), &ctx2);
@@ -1044,26 +1042,26 @@ impl App {
                             return Err(i18n::t(".strata 格式模型仅支持 Strata 引擎").to_string());
                         }
                         let is_s = engine == "strata";
-                        let port = if !m_eng.port.trim().is_empty() {
-                            m_eng.port.trim().to_string()
-                        } else {
-                            script::model_default_port(&m_eng).to_string()
-                        };
-                        if let Ok(mut g) = st_slot.lock() {
-                            *g = if is_s {
-                                i18n::t("正在启动 Strata…").to_string()
+                        let port = {
+                            let p = script::normalize_port_token(&m_eng.port);
+                            if !p.is_empty() {
+                                p
                             } else {
-                                i18n::t("正在启动 llama.cpp…").to_string()
-                            };
-                        }
+                                script::model_default_port(&m_eng).to_string()
+                            }
+                        };
+                        *st_slot.lock().unwrap_or_else(|e| e.into_inner()) = if is_s {
+                            i18n::t("正在启动 Strata…").to_string()
+                        } else {
+                            i18n::t("正在启动 llama.cpp…").to_string()
+                        };
                         ctx2.request_repaint();
                         if is_s {
                             if strata_bin_bg.is_empty() {
                                 let info = system::StrataInfo::probe_with_hint(strata_hint.as_deref());
                                 strata_bin_bg = info.bin.clone();
-                                if let Ok(mut g) = strata_slot.lock() {
-                                    *g = Some(info);
-                                }
+                                *strata_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(info);
                             }
                             script::start_strata_direct(&strata_bin_bg, &m_eng, Some(&port))?;
                         } else {
@@ -1137,13 +1135,11 @@ impl App {
                             }
                             return Err(crate::tf!("{} 启动超时（{}秒）", engine, timeout_secs));
                         }
-                        if let Ok(mut g) = st_slot.lock() {
-                            *g = if is_s {
-                                i18n::t("正在测速 Strata…").to_string()
-                            } else {
-                                i18n::t("正在测速 llama.cpp…").to_string()
-                            };
-                        }
+                        *st_slot.lock().unwrap_or_else(|e| e.into_inner()) = if is_s {
+                            i18n::t("正在测速 Strata…").to_string()
+                        } else {
+                            i18n::t("正在测速 llama.cpp…").to_string()
+                        };
                         ctx2.request_repaint();
                         let bearer = if is_s {
                             let k = script::global_strata_api_key();
@@ -1182,16 +1178,15 @@ impl App {
 
                     let llama_res = run_one("llama", &m_clone);
                     let strata_res = run_one("strata", &m_clone);
-                    if let Ok(mut g) = st_slot.lock() {
-                        g.clear();
-                    }
-                    if let Ok(mut g) = results.lock() {
-                        g.push(BgUiResult::AbBenchDone {
+                    st_slot.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(BgUiResult::AbBenchDone {
                             model_name: m_clone.name,
                             llama: llama_res,
                             strata: strata_res,
                         });
-                    }
                     ctx2.request_repaint();
                 });
             }
@@ -1259,12 +1254,13 @@ impl App {
                         _ => script::port_api_key_for(&port_owned),
                     };
                     let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref(), 128);
-                    if let Ok(mut g) = results.lock() {
-                        g.push(BgUiResult::QuickChatDone {
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(BgUiResult::QuickChatDone {
                             target_key: tk,
                             res,
                         });
-                    }
                     ctx2.request_repaint();
                 });
                 self.set_msg(crate::tf!("正在对 {} 运行标准测速…", m.name), false);

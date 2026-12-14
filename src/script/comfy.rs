@@ -83,20 +83,19 @@ pub fn ensure_comfy_script(
     }
     let dir = scripts_dir().join(kind_dir(ScriptKind::Sd));
     std::fs::create_dir_all(&dir)?;
-    // 编号优先用 20（出图类惯例），被占就往后找；20..=99 全占满时不覆盖 99 号脚本
+    // 编号优先用 20（出图类惯例），被占或磁盘已有同名文件就往后找；20..=99 全占满时不覆盖已有脚本
     let used: Vec<String> = all.iter().map(|s| s.num.clone()).collect();
-    let Some(num) = (20..=99)
-        .map(|n| format!("{:02}", n))
-        .find(|c| !used.iter().any(|u| u == c))
-    else {
+    let ext = if cfg!(windows) { "bat" } else { "sh" };
+    let Some((num, path)) = (20..=99).find_map(|n| {
+        let cand = format!("{:02}", n);
+        if used.iter().any(|u| u == &cand) {
+            return None;
+        }
+        let p = dir.join(format!("{}-出图-ComfyUI.{}", cand, ext));
+        (!p.exists()).then_some((cand, p))
+    }) else {
         return Ok(None);
     };
-    let file = if cfg!(windows) {
-        format!("{}-出图-ComfyUI.bat", num)
-    } else {
-        format!("{}-出图-ComfyUI.sh", num)
-    };
-    let path = dir.join(file);
     crate::config::atomic_write(&path, render_comfy_script(root, &num).as_bytes())?;
     #[cfg(not(target_os = "windows"))]
     {
@@ -354,14 +353,25 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
             || tl.contains("strata'")
             || tl.contains("strata.exe")
             || tl.contains("strata.cmd"))
-            && line.contains("launch");
+            && tl.contains("launch");
         // 导入的 Strata 脚本是 `serve\server.py --engine strata ...` 包装器，
         // 启动器追加的额外参数（--api-key）应该落在这一行上。
         // 只认带 serve 路径/strata 特征的 server.py，别误改别的项目里同名文件。
+        let is_bare_shell_assign = t.find('=').is_some_and(|eq| {
+            eq > 0 && {
+                let lhs = &t[..eq];
+                let mut chars = lhs.chars();
+                chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+        });
         let is_assign = tl.starts_with("set ")
             || tl.starts_with("set\t")
             || tl.starts_with("export ")
-            || tl.starts_with("export\t");
+            || tl.starts_with("export\t")
+            || is_bare_shell_assign;
         let is_server_py = !is_comment
             && !is_assign
             && tl.contains("server.py")
@@ -369,7 +379,7 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
                 || tl.contains("serve\\")
                 || tl.contains("serve/")
                 || tl.contains("-m serve"));
-        let is_call = !is_comment && !is_assign && (line.contains("main.py") || is_strata || is_server_py);
+        let is_call = !is_comment && !is_assign && (tl.contains("main.py") || is_strata || is_server_py);
         if is_call {
             let trimmed = line.trim_end();
             // 保留行尾续行符（^ 或 \）和重定向/后台符（>> / > / 2>&1 / &），把参数插在它们前面
@@ -660,19 +670,22 @@ pub fn open_folder(path: &str) -> Result<String, String> {
     {
         let mut cmd = crate::proc::hidden("explorer");
         cmd.arg(&t);
-        let _ = crate::proc::spawn_and_reap(&mut cmd);
+        crate::proc::spawn_and_reap(&mut cmd)
+            .map_err(|e| crate::tf!("打开失败：{}", e))?;
     }
     #[cfg(target_os = "macos")]
     {
         let mut cmd = crate::proc::hidden("open");
         cmd.arg(&t);
-        let _ = crate::proc::spawn_and_reap(&mut cmd);
+        crate::proc::spawn_and_reap(&mut cmd)
+            .map_err(|e| crate::tf!("打开失败：{}", e))?;
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let mut cmd = crate::proc::hidden("xdg-open");
         cmd.arg(&t);
-        let _ = crate::proc::spawn_and_reap(&mut cmd);
+        crate::proc::spawn_and_reap(&mut cmd)
+            .map_err(|e| crate::tf!("打开失败：{}", e))?;
     }
     Ok(crate::tf!("已打开 {}", t))
 }
@@ -688,14 +701,16 @@ pub fn reveal_file(path: &std::path::Path) -> Result<String, String> {
         {
             let mut cmd = crate::proc::hidden("explorer");
             cmd.arg(format!("/select,{}", p));
-            let _ = crate::proc::spawn_and_reap(&mut cmd);
+            crate::proc::spawn_and_reap(&mut cmd)
+                .map_err(|e| crate::tf!("打开失败：{}", e))?;
             return Ok(crate::tf!("已打开 {}", p));
         }
         #[cfg(target_os = "macos")]
         {
             let mut cmd = crate::proc::hidden("open");
             cmd.args(["-R", &p]);
-            let _ = crate::proc::spawn_and_reap(&mut cmd);
+            crate::proc::spawn_and_reap(&mut cmd)
+                .map_err(|e| crate::tf!("打开失败：{}", e))?;
             return Ok(crate::tf!("已打开 {}", p));
         }
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -748,25 +763,6 @@ pub fn make_workflow_script(
     // ComfyUI 工作流脚本统一落在 scripts/comfyui/ 下
     let dir = scripts_dir().join(kind_dir(ScriptKind::Sd));
     let _ = std::fs::create_dir_all(&dir);
-    // 找一个还没被占用的两位数编号（只看 comfyui/SD 组：不同引擎的编号空间是独立的）
-    let used: std::collections::HashSet<String> = all
-        .iter()
-        .filter(|s| s.kind == ScriptKind::Sd)
-        .map(|s| s.num.clone())
-        .collect();
-    let mut num = String::new();
-    for n in 1..=99 {
-        let cand = format!("{:02}", n);
-        if !used.contains(&cand) {
-            num = cand;
-            break;
-        }
-    }
-    if num.is_empty() {
-        return Err(std::io::Error::other(
-            crate::i18n::t("编号 01-99 都占满了"),
-        ));
-    }
     let disp = wf_display_name(display);
     let safe_raw: String = disp
         .chars()
@@ -801,7 +797,24 @@ pub fn make_workflow_script(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or(if is_windows() { "bat" } else { "sh" });
-    let path = dir.join(format!("{}-{}.{}", num, safe, ext));
+    // 找一个还没被占用且磁盘无同名冲突的两位数编号（只看 comfyui/SD 组：不同引擎的编号空间是独立的）
+    let used: std::collections::HashSet<String> = all
+        .iter()
+        .filter(|s| s.kind == ScriptKind::Sd)
+        .map(|s| s.num.clone())
+        .collect();
+    let Some((num, path)) = (1..=99).find_map(|n| {
+        let cand = format!("{:02}", n);
+        if used.contains(&cand) {
+            return None;
+        }
+        let p = dir.join(format!("{}-{}.{}", cand, safe, ext));
+        (!p.exists()).then_some((cand, p))
+    }) else {
+        return Err(std::io::Error::other(
+            crate::i18n::t("编号 01-99 都占满了"),
+        ));
+    };
 
     let is_bat = ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd");
     let eol = if is_bat { "\r\n" } else { "\n" };

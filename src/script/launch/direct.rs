@@ -246,10 +246,13 @@ pub fn format_model_launch_command(
         && can_fallback_strata_to_llama(model, strata_bin, llama_bin_dir);
     let eff_owned = fallback_to_llama.then(|| model.prepare_llama_fallback_clone());
     let eff_model = eff_owned.as_ref().unwrap_or(model);
-    let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
-        Some(p) => p.to_string(),
-        None if eff_model.port.trim().is_empty() => model_default_port(eff_model).to_string(),
-        None => eff_model.port.trim().to_string(),
+    let raw_port = port_override
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| eff_model.port.trim());
+    let port = match raw_port.parse::<u16>() {
+        Ok(n) if n > 0 => n.to_string(),
+        _ => model_default_port(eff_model).to_string(),
     };
     let (exe, args) = if resolve_engine(eff_model) == "strata" {
         let gk = global_strata_api_key();
@@ -378,10 +381,14 @@ fn start_llama_direct_inner(
     }
 
     // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
-    let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
+    let raw_port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
         Some(p) => p.to_string(),
         None if model.port.trim().is_empty() => model_default_port(model).to_string(),
         None => model.port.trim().to_string(),
+    };
+    let port = match raw_port.parse::<u16>() {
+        Ok(n) if n > 0 => n.to_string(),
+        _ => return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", raw_port)),
     };
     let p = &model.params;
     let args = build_llama_direct_args(model, &port);
@@ -390,10 +397,6 @@ fn start_llama_direct_inner(
     let log = model_log_path(model);
     if let Some(dir) = log.parent() {
         let _ = std::fs::create_dir_all(dir);
-    }
-
-    if !port.parse::<u16>().is_ok_and(|p| p > 0) {
-        return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", port));
     }
     // 防重入：同一模型仍在启动或运行中时不自杀重启
     let mkey = format!("m:{}", model.name);
@@ -470,20 +473,8 @@ fn start_llama_direct_inner(
             mark_launch(&mkey);
             set_port_override(&mkey, &port);
             // 仅在进程真正存活后再登记端口 API Key，避免冲突/早退覆盖仍在运行的旧服务鉴权信息
-            let inline_extra_key = if p.no_api_key {
-                None
-            } else {
-                metrics::extract_inline_api_key(&p.extra)
-                    .filter(|k| valid_api_key(k.trim()))
-            };
-            let eff_llama_key = if !p.no_api_key && valid_api_key(p.api_key.trim()) {
-                p.api_key.trim()
-            } else if let Some(ref ek) = inline_extra_key {
-                ek.trim()
-            } else {
-                ""
-            };
-            metrics::set_port_api_key(&port, eff_llama_key);
+            let eff_llama_key = resolve_llama_port_api_key(p);
+            metrics::set_port_api_key(&port, &eff_llama_key);
             Ok(crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port))
         }
         Err(e) => Err(crate::tf!("启动失败：{}", e)),
@@ -608,11 +599,15 @@ fn strata_match_cache_cell() -> &'static std::sync::Mutex<MatchCacheMap> {
     MATCH_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+static STRATA_MATCH_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 清空 Strata 运行配置与模型路径匹配缓存。
 pub fn invalidate_strata_config_match_cache() {
-    if let Ok(mut g) = strata_match_cache_cell().lock() {
-        g.clear();
-    }
+    STRATA_MATCH_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    strata_match_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// 判断单个 Strata 运行配置 JSON（如 `strata-*.json`）是否指向与 `model_path` 相同的模型（5 秒内存 TTL + mtime/size 校验，消除每帧磁盘 stat）。
@@ -626,8 +621,12 @@ pub fn strata_config_matches_model_path(cfg_path: &Path, model_path: &str) -> bo
         norm_path_cmp(mp_trim),
     );
     let now = std::time::Instant::now();
+    let gen = STRATA_MATCH_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let mut stale_sig: Option<(CfgSig, bool)> = None;
-    if let Ok(g) = strata_match_cache_cell().lock() {
+    {
+        let g = strata_match_cache_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some((at, csig, ans)) = g.get(&cache_key) {
             if now.duration_since(*at) < std::time::Duration::from_secs(5) {
                 return *ans;
@@ -640,14 +639,20 @@ pub fn strata_config_matches_model_path(cfg_path: &Path, model_path: &str) -> bo
         .map(|m| (m.modified().ok(), m.len()));
     if let Some((csig, ans)) = stale_sig {
         if csig == sig {
-            if let Ok(mut g) = strata_match_cache_cell().lock() {
-                g.insert(cache_key, (now, sig, ans));
+            if STRATA_MATCH_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                strata_match_cache_cell()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, (now, sig, ans));
             }
             return ans;
         }
     }
     let ans = strata_config_matches_model_path_uncached(cfg_path, mp_trim);
-    if let Ok(mut g) = strata_match_cache_cell().lock() {
+    if STRATA_MATCH_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen {
+        let mut g = strata_match_cache_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if g.len() > 1024 {
             g.clear();
         }
@@ -1031,7 +1036,7 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         args.push(thinking);
     }
     let effort = m.params.reasoning_effort.trim().to_ascii_lowercase();
-    if matches!(effort.as_str(), "off" | "low" | "high" | "xhigh") {
+    if matches!(effort.as_str(), "off" | "low" | "medium" | "high" | "xhigh") {
         args.push("--effort".into());
         args.push(effort);
     }
@@ -1300,7 +1305,7 @@ fn start_strata_direct_inner(
         }
     }
 
-    let port = port_override
+    let raw_port = port_override
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
         .map(|p| p.to_string())
@@ -1312,9 +1317,10 @@ fn start_strata_direct_inner(
             }
         });
 
-    if !port.parse::<u16>().is_ok_and(|p| p > 0) {
-        return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", port));
-    }
+    let port = match raw_port.parse::<u16>() {
+        Ok(n) if n > 0 => n.to_string(),
+        _ => return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", raw_port)),
+    };
     // 防重入：同一模型仍在启动或运行中时不自杀重启
     let mkey = format!("m:{}", m.name);
     if launch_pid_alive(&mkey) || launch_in_flight(&mkey) {
@@ -1630,10 +1636,51 @@ fn resolve_strata_port_api_key(
     json_api_key.unwrap_or_default().to_string()
 }
 
+/// 计算 llama.cpp 直启后应登记到端口鉴权表的有效 API Key（避免空 api_key 遮蔽 extra 中的 --api-key）。
+fn resolve_llama_port_api_key(p: &crate::model_store::ModelParams) -> String {
+    if p.no_api_key {
+        return String::new();
+    }
+    let mk = p.api_key.trim();
+    if !mk.is_empty() && valid_api_key(mk) {
+        return mk.to_string();
+    }
+    if let Some(ek) = metrics::extract_inline_api_key(&p.extra).filter(|k| valid_api_key(k.trim())) {
+        return ek.trim().to_string();
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod launch_direct_tests {
-    use super::{build_strata_direct_args_with_key, resolve_strata_port_api_key};
+    use super::{
+        build_strata_direct_args_with_key, resolve_llama_port_api_key, resolve_strata_port_api_key,
+    };
     use crate::model_store::{LlamaModel, ModelParams};
+
+    #[test]
+    fn test_resolve_llama_port_api_key_falls_back_to_extra_when_api_key_empty() {
+        let p_extra = ModelParams {
+            extra: "--ctx-size 8192 --api-key extra-secret-99".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_llama_port_api_key(&p_extra), "extra-secret-99");
+
+        let p_explicit = ModelParams {
+            api_key: "form-secret".into(),
+            extra: "--api-key extra-secret-99".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_llama_port_api_key(&p_explicit), "form-secret");
+
+        let p_disabled = ModelParams {
+            no_api_key: true,
+            api_key: "form-secret".into(),
+            extra: "--api-key extra-secret-99".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_llama_port_api_key(&p_disabled), "");
+    }
 
     #[test]
     fn test_strata_direct_args_accepts_q4_lite_hyphen_alias() {
@@ -1642,6 +1689,7 @@ mod launch_direct_tests {
             path: "/models/Qwen4-35B.gguf".into(),
             params: ModelParams {
                 qwen4_route: "q4-lite".into(),
+                reasoning_effort: "medium".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -1650,6 +1698,10 @@ mod launch_direct_tests {
         assert!(
             args.windows(2).any(|w| w[0] == "--set" && w[1] == "STRATA_QWEN4_ON_MAIN=0"),
             "q4-lite 别名应输出 STRATA_QWEN4_ON_MAIN=0: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w[0] == "--effort" && w[1] == "medium"),
+            "medium 推理强度应透传 --effort medium: {args:?}"
         );
     }
 

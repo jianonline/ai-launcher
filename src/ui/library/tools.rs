@@ -94,6 +94,10 @@ impl App {
                 self.show_health_panel = false;
             }
             if do_fix_all || fix_one.is_some() {
+                if self.engine_action_busy() {
+                    self.set_msg(i18n::t("正在启动或切换中，请稍后再执行自动修复"), true);
+                    return;
+                }
                 let active_names: std::collections::HashSet<String> = self
                     .model_store
                     .models
@@ -105,13 +109,13 @@ impl App {
                     .map(|m| m.name.clone())
                     .collect();
                 let mut reserved = vec![
-                    self.config.lan_port_chat.clone(),
-                    self.config.lan_port_strata.clone(),
-                    self.config.lan_port_draw.clone(),
+                    script::normalize_port_token(&self.config.lan_port_chat),
+                    script::normalize_port_token(&self.config.lan_port_strata),
+                    script::normalize_port_token(&self.config.lan_port_draw),
                 ];
                 if self.config.router_enabled {
-                    let rp = self.config.router_port.trim();
-                    reserved.push(if rp.is_empty() { "8000".to_string() } else { rp.to_string() });
+                    let rp = script::normalize_port_token(&self.config.router_port);
+                    reserved.push(if rp.is_empty() { "8000".to_string() } else { rp });
                 }
                 let strata_hint = {
                     let cached = self.strata_bin_cached();
@@ -185,13 +189,13 @@ impl App {
             if do_re_audit {
                 let total_gb = parse_total_vram_gb(&self.status.vram);
                 let mut reserved = vec![
-                    self.config.lan_port_chat.clone(),
-                    self.config.lan_port_strata.clone(),
-                    self.config.lan_port_draw.clone(),
+                    script::normalize_port_token(&self.config.lan_port_chat),
+                    script::normalize_port_token(&self.config.lan_port_strata),
+                    script::normalize_port_token(&self.config.lan_port_draw),
                 ];
                 if self.config.router_enabled {
-                    let rp = self.config.router_port.trim();
-                    reserved.push(if rp.is_empty() { "8000".to_string() } else { rp.to_string() });
+                    let rp = script::normalize_port_token(&self.config.router_port);
+                    reserved.push(if rp.is_empty() { "8000".to_string() } else { rp });
                 }
                 let strata_hint = {
                     let cached = self.strata_bin_cached();
@@ -399,7 +403,9 @@ impl App {
                 }
             }
             if let Some(gi) = unify_idx {
-                if let Some(g) = self.dup_companions.get(gi).cloned() {
+                if self.engine_action_busy() {
+                    self.set_msg(i18n::t("正在启动或切换中，请稍后再统一伴随引用"), true);
+                } else if let Some(g) = self.dup_companions.get(gi).cloned() {
                     if let Some(canonical) = g.paths.first() {
                         let prev_models = self.model_store.models.clone();
                         // Strata JSON 会先于 models.json 落盘；快照原文，保存失败时回滚。
@@ -455,6 +461,8 @@ impl App {
                             }
                         }
                         let mut updated_cfgs = 0usize;
+                        let mut cfg_errs = 0usize;
+                        let mut first_cfg_err: Option<String> = None;
                         for s in &self.scripts {
                             if s.kind != ScriptKind::Strata {
                                 continue;
@@ -463,18 +471,24 @@ impl App {
                                 continue;
                             };
                             let cfg_path = std::path::Path::new(cp);
-                            if matches!(
-                                script::repoint_strata_config_companion(
-                                    cfg_path,
-                                    redundant,
-                                    canonical,
-                                    same_model_path
-                                ),
-                                Ok(true)
+                            match script::repoint_strata_config_companion(
+                                cfg_path,
+                                redundant,
+                                canonical,
+                                same_model_path,
                             ) {
-                                invalidate_strata_cfg_companions_cache(cfg_path);
-                                invalidate_script_health_cache(&s.path);
-                                updated_cfgs += 1;
+                                Ok(true) => {
+                                    invalidate_strata_cfg_companions_cache(cfg_path);
+                                    invalidate_script_health_cache(&s.path);
+                                    updated_cfgs += 1;
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    cfg_errs += 1;
+                                    if first_cfg_err.is_none() {
+                                        first_cfg_err = Some(e.to_string());
+                                    }
+                                }
                             }
                         }
                         if updated_cfgs > 0 {
@@ -482,9 +496,9 @@ impl App {
                             self.detail_strata_cfg_key = None;
                         }
                         let models_saved = updated_models == 0 || self.save_models();
-                        if models_saved {
+                        if models_saved && (updated_models > 0 || updated_cfgs > 0) && cfg_errs == 0 {
                             self.dup_companions.remove(gi);
-                        } else {
+                        } else if !models_saved {
                             self.model_store.models = prev_models;
                             let restored = restore_strata_cfg_contents(&cfg_snaps);
                             for (p, _) in &cfg_snaps {
@@ -510,7 +524,16 @@ impl App {
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or(canonical);
-                            let msg = if updated_models > 0 && updated_cfgs > 0 {
+                            let msg = if cfg_errs > 0 {
+                                crate::tf!(
+                                    "已更新 {} 个模型、{} 份 Strata 配置指向 {}，另有 {} 份 Strata 配置写入失败：{}",
+                                    updated_models,
+                                    updated_cfgs,
+                                    cname,
+                                    cfg_errs,
+                                    first_cfg_err.unwrap_or_default()
+                                )
+                            } else if updated_models > 0 && updated_cfgs > 0 {
                                 crate::tf!(
                                     "已将 {} 个模型与 {} 份 Strata 配置的伴随引用统一指向 {}（未删除原文件，可手动清理多余副本）",
                                     updated_models,
@@ -530,7 +553,16 @@ impl App {
                                     cname
                                 )
                             };
-                            self.set_msg(msg, false);
+                            self.set_msg(msg, cfg_errs > 0);
+                        } else if cfg_errs > 0 {
+                            self.set_msg(
+                                crate::tf!(
+                                    "Strata 配置写入失败（{} 份）：{}",
+                                    cfg_errs,
+                                    first_cfg_err.unwrap_or_default()
+                                ),
+                                true,
+                            );
                         } else if updated_models == 0 && updated_cfgs == 0 {
                             self.set_msg(i18n::t("没有需要更新的模型引用"), false);
                         }
@@ -707,6 +739,8 @@ impl App {
                     let busy_now = self.engine_action_busy()
                         || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                         || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
                         || self.bench_running;
                     if ui
                         .add_enabled(sel_n > 0 && !busy_now, rem_btn)
@@ -789,6 +823,10 @@ impl App {
                 }
             }
             if let Some(eng) = batch_engine {
+                if self.engine_action_busy() {
+                    self.set_msg(i18n::t("正在启动或切换中，请稍后再批量切换引擎"), true);
+                    return true;
+                }
                 let active_names: std::collections::HashSet<String> = self
                     .model_store
                     .models
@@ -857,6 +895,10 @@ impl App {
                 }
             }
             if do_batch_repack_ports {
+                if self.engine_action_busy() {
+                    self.set_msg(i18n::t("正在启动或切换中，请稍后再重排端口"), true);
+                    return true;
+                }
                 let prev_models = self.model_store.models.clone();
                 let active_names: std::collections::HashSet<String> = self
                     .model_store
@@ -870,36 +912,48 @@ impl App {
                     .collect();
                 let mut used_ports: std::collections::HashSet<String> = std::collections::HashSet::new();
                 for s in &self.scripts {
-                    let p = s.port.trim();
+                    let p = script::normalize_port_token(&s.port);
                     if !p.is_empty() {
-                        used_ports.insert(p.to_string());
+                        used_ports.insert(p);
+                    }
+                    let cfg_p = script::normalize_port_token(&script::configured_port(s));
+                    if !cfg_p.is_empty() {
+                        used_ports.insert(cfg_p);
                     }
                     if let Some(ov) = script::port_override_for(&script::script_key(s)) {
-                        let ov = ov.trim();
+                        let ov = script::normalize_port_token(&ov);
                         if !ov.is_empty() {
-                            used_ports.insert(ov.to_string());
+                            used_ports.insert(ov);
                         }
                     }
                 }
-                used_ports.insert(self.config.lan_port_chat.trim().to_string());
-                used_ports.insert(self.config.lan_port_strata.trim().to_string());
-                used_ports.insert(self.config.lan_port_draw.trim().to_string());
+                for lp in [
+                    &self.config.lan_port_chat,
+                    &self.config.lan_port_strata,
+                    &self.config.lan_port_draw,
+                ] {
+                    let norm = script::normalize_port_token(lp);
+                    if !norm.is_empty() {
+                        used_ports.insert(norm);
+                    }
+                }
                 if self.config.router_enabled {
-                    let rp = self.config.router_port.trim();
-                    used_ports.insert(if rp.is_empty() { "8000".to_string() } else { rp.to_string() });
+                    let rp = script::normalize_port_token(&self.config.router_port);
+                    used_ports.insert(if rp.is_empty() { "8000".to_string() } else { rp });
                 }
                 for m in &self.model_store.models {
                     if !self.library_selected.contains(&m.name) || active_names.contains(&m.name) {
-                        let eff = if m.port.trim().is_empty() {
+                        let mp_norm = script::normalize_port_token(&m.port);
+                        let eff = if mp_norm.is_empty() {
                             script::model_default_port(m).to_string()
                         } else {
-                            m.port.trim().to_string()
+                            mp_norm
                         };
                         used_ports.insert(eff);
                         if let Some(ov) = script::port_override_for(&format!("m:{}", m.name)) {
-                            let ov = ov.trim();
+                            let ov = script::normalize_port_token(&ov);
                             if !ov.is_empty() {
-                                used_ports.insert(ov.to_string());
+                                used_ports.insert(ov);
                             }
                         }
                     }
@@ -1030,6 +1084,8 @@ impl App {
                 if self.engine_action_busy()
                     || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                     || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
                     || self.bench_running
                 {
                     self.set_msg(i18n::t("正在启动、切换、测速或调优中，稍后再批量移除"), true);

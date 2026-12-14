@@ -180,7 +180,7 @@ pub(super) fn apply_usage_sample(st: &mut UsageState, port: &str, u: TokenUsage)
 
 /// 把某端口本次读到的用量快照相对上次的增量累加进持久总量，返回累计总量。
 fn accumulate_usage(port: &str, u: TokenUsage) -> Option<TokenUsage> {
-    let mut st = usage_state().lock().ok()?;
+    let mut st = usage_state().lock().unwrap_or_else(|e| e.into_inner());
     if apply_usage_sample(&mut st, port, u) {
         save_usage_state(&st);
     }
@@ -214,17 +214,15 @@ pub fn usage_tick_strata_preset(
 
 /// 把内存里的累计用量与各端口基线写盘（停止模型 / 退出启动器时调用）。
 pub fn flush_usage() {
-    if let Ok(st) = usage_state().lock() {
-        save_usage_state(&st);
-    }
+    let st = usage_state().lock().unwrap_or_else(|e| e.into_inner());
+    save_usage_state(&st);
 }
 
 /// 清空累计用量（保留每端口基线，之后只累加新增部分）。
 pub fn clear_usage() {
-    if let Ok(mut st) = usage_state().lock() {
-        st.totals = TokenUsage::default();
-        save_usage_state(&st);
-    }
+    let mut st = usage_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.totals = TokenUsage::default();
+    save_usage_state(&st);
 }
 
 /// 从 llama-server 的 /metrics 读到的一次用量快照（该进程本次启动以来的累计）。
@@ -402,10 +400,11 @@ fn strata_fast_api_key(s: &ModelScript, port: &str) -> Option<String> {
         return Some(pk);
     }
     let key_id = super::script_key(s);
-    if let Ok(g) = strata_script_key_cache().lock() {
-        if let Some((Some(k), _)) = g.get(&key_id) {
-            return Some(k.clone());
-        }
+    let g = strata_script_key_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((Some(k), _)) = g.get(&key_id) {
+        return Some(k.clone());
     }
     None
 }
@@ -423,10 +422,11 @@ fn strata_fast_api_key_preset(cache_id: &str, port: &str, no_api_key: bool) -> O
     if let Some(pk) = port_api_key(port) {
         return Some(pk);
     }
-    if let Ok(g) = strata_preset_key_cache().lock() {
-        if let Some((Some(k), _)) = g.get(cache_id) {
-            return Some(k.clone());
-        }
+    let g = strata_preset_key_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((Some(k), _)) = g.get(cache_id) {
+        return Some(k.clone());
     }
     None
 }
@@ -460,7 +460,8 @@ fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String>
     let map = strata_script_key_cache();
     let key_id = super::script_key(s);
     let ttl = std::time::Duration::from_secs(30);
-    if let Ok(g) = map.lock() {
+    {
+        let g = map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached, at)) = g.get(&key_id) {
             match cached {
                 Some(k) if !force_refresh => return Some(k.clone()),
@@ -470,9 +471,9 @@ fn strata_api_key_cached(s: &ModelScript, force_refresh: bool) -> Option<String>
         }
     }
     let fresh = strata_api_key(s);
-    if let Ok(mut g) = map.lock() {
-        g.insert(key_id, (fresh.clone(), std::time::Instant::now()));
-    }
+    map.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key_id, (fresh.clone(), std::time::Instant::now()));
     fresh
 }
 
@@ -485,7 +486,8 @@ fn strata_api_key_by_preset_cached(cache_id: &str, preset: &str, force_refresh: 
     }
     let map = strata_preset_key_cache();
     let ttl = std::time::Duration::from_secs(30);
-    if let Ok(g) = map.lock() {
+    {
+        let g = map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached, at)) = g.get(cache_id) {
             match cached {
                 Some(k) if !force_refresh => return Some(k.clone()),
@@ -495,9 +497,9 @@ fn strata_api_key_by_preset_cached(cache_id: &str, preset: &str, force_refresh: 
         }
     }
     let fresh = strata_api_key_for_preset(preset);
-    if let Ok(mut g) = map.lock() {
-        g.insert(cache_id.to_string(), (fresh.clone(), std::time::Instant::now()));
-    }
+    map.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_id.to_string(), (fresh.clone(), std::time::Instant::now()));
     fresh
 }
 
@@ -613,9 +615,8 @@ fn llama_speed_prev() -> &'static std::sync::Mutex<std::collections::HashMap<Str
 /// 优先取最近一次请求的增量速度，其次退回进程累计平均速度（`tokens_total / seconds_total`），
 /// 最后再退回 `*_tokens_seconds`（规避部分 llama.cpp 版本空闲时该 gauge 归零的问题）。
 pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> RuntimeStats {
-    let (mut p_tps, mut e_tps) = (0.0_f64, 0.0_f64);
-
-    if let Ok(mut map) = llama_speed_prev().lock() {
+    let (mut p_tps, mut e_tps) = {
+        let mut map = llama_speed_prev().lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(port.to_string()).or_default();
         // 计数或累计耗时回落说明模型重启了，清掉旧缓存
         if raw.prompt_tokens < entry.prompt_tokens
@@ -639,9 +640,8 @@ pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> R
         entry.prompt_seconds = raw.prompt_seconds;
         entry.predicted_tokens = raw.predicted_tokens;
         entry.predicted_seconds = raw.predicted_seconds;
-        p_tps = entry.last_prompt_tps;
-        e_tps = entry.last_eval_tps;
-    }
+        (entry.last_prompt_tps, entry.last_eval_tps)
+    };
 
     if p_tps <= 0.0 {
         if raw.prompt_tokens > 0.0 && raw.prompt_seconds > 0.0 {
@@ -734,27 +734,30 @@ static PORT_API_KEYS: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 pub(super) fn set_port_api_key(port: &str, key: &str) {
-    let p = port.trim();
+    let p = super::normalize_port_token(port);
     if p.is_empty() {
         return;
     }
     let map = PORT_API_KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut g) = map.lock() {
-        let k = key.trim();
-        if k.is_empty() {
-            g.remove(p);
-        } else {
-            g.insert(p.to_string(), k.to_string());
-        }
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    let k = key.trim();
+    if k.is_empty() {
+        g.remove(&p);
+    } else {
+        g.insert(p, k.to_string());
     }
 }
 
 fn port_api_key(port: &str) -> Option<String> {
+    let p = super::normalize_port_token(port);
+    if p.is_empty() {
+        return None;
+    }
     PORT_API_KEYS
         .get()?
         .lock()
-        .ok()?
-        .get(port.trim())
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&p)
         .cloned()
 }
 
@@ -1717,13 +1720,14 @@ fn log_note_slot() -> &'static std::sync::Mutex<Option<String>> {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn script_log_note(msg: String) {
-    if let Ok(mut g) = log_note_slot().lock() {
-        *g = Some(msg);
-    }
+    *log_note_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
 }
 
 pub fn take_script_log_note() -> Option<String> {
-    log_note_slot().lock().ok().and_then(|mut g| g.take())
+    log_note_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
 }
 
 /// 读取日志尾部（供右下角速度/日志显示）。

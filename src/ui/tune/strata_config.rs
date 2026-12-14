@@ -24,6 +24,11 @@ impl App {
     ) {
         if self.strata_cfg_path.as_deref() != Some(cfg_path) {
             self.strata_cfg_path = Some(cfg_path.to_path_buf());
+            if script_path_for_health.is_none() {
+                // 从模型库切到模型级 JSON 时失效脚本页缓存，防止回到原脚本后误写模型 JSON
+                self.strata_meta_path = None;
+                self.strata_params_num = None;
+            }
             self.strata_extra_cfg =
                 script::load_strata_extra_from_config(cfg_path).unwrap_or_default();
             self.strata_extra_saved = self.strata_extra_cfg.clone();
@@ -1010,9 +1015,7 @@ impl App {
                         } else {
                             out
                         };
-                        if let Ok(mut g) = slot.lock() {
-                            *g = Some((skey2, text));
-                        }
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((skey2, text));
                         ctx.request_repaint();
                     });
                     self.set_msg(i18n::t("正在生成调参计划…"), false);
@@ -1024,13 +1027,15 @@ impl App {
                 )
                 .clicked()
             {
-                let any_other_running = self.scripts.iter().any(|x| x.running || x.loading)
+                let any_other_running = !self.launching.is_empty()
+                    || self.scripts.iter().any(|x| x.running || x.loading)
                     || self.model_store.models.iter().any(|m| {
                         let (r, l, _) = self.model_state(m);
                         r || l
                     });
-                let eff_port = script::port_override_for(skey)
-                    .unwrap_or_else(|| s.port.clone());
+                let eff_port = script::normalize_port_token(
+                    &script::port_override_for(skey).unwrap_or_else(|| s.port.clone()),
+                );
                 if self.engine_action_busy()
                     || self.bench_running
                     || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
@@ -1038,7 +1043,7 @@ impl App {
                     || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                 {
                     self.set_msg(i18n::t("正在启动、切换或执行其他调优任务，请稍候再开始调参"), true);
-                } else if script::port_listening_fresh(&eff_port) {
+                } else if !eff_port.is_empty() && script::port_listening_fresh(&eff_port) {
                     self.set_msg(
                         crate::tf!("端口 {} 上有引擎在跑，调参要独占显卡，先把它停掉", eff_port),
                         true,
@@ -1051,15 +1056,13 @@ impl App {
                 } else if self.strata_tune_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     self.set_msg(i18n::t("已有调参任务在跑"), true);
                 } else {
-                    if let Ok(mut g) = self.strata_tune_key.lock() {
-                        *g = Some(skey.to_string());
-                    }
-                    if let Ok(mut g) = self.strata_tune_out.lock() {
-                        g.clear();
-                    }
-                    if let Ok(mut g) = self.strata_tune_done.lock() {
-                        *g = None;
-                    }
+                    *self.strata_tune_key.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(skey.to_string());
+                    self.strata_tune_out
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    *self.strata_tune_done.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let args: Vec<String> = vec![
                         "tune".into(),
                         "auto".into(),
@@ -1089,9 +1092,8 @@ impl App {
                                 || args.iter().any(|a| crate::proc::has_win_cmd_meta(a)))
                         {
                             let msg = i18n::t("引擎或模型路径包含 cmd 特殊字符，已拒绝通过 .bat 启动").to_string();
-                            if let Ok(mut d) = done.lock() {
-                                *d = Some((skey2, false, msg));
-                            }
+                            *done.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some((skey2, false, msg));
                             ctx.request_repaint();
                             return;
                         }
@@ -1145,9 +1147,8 @@ impl App {
                             }
                             Err(e) => (false, crate::tf!("启动失败：{}", e)),
                         };
-                        if let Ok(mut g) = done.lock() {
-                            *g = Some((skey2, ok, summary));
-                        }
+                        *done.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((skey2, ok, summary));
                         ctx.request_repaint();
                     });
                     self.set_msg(crate::tf!("已开始调参（{}），会跑一段时间", self.strata_mode.clone()), false);
@@ -1176,24 +1177,22 @@ impl App {
         let tune_matches = self
             .strata_tune_key
             .lock()
-            .ok()
-            .and_then(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner())
             .as_deref()
             == Some(skey);
         let out_text = if tune_matches {
             self.strata_tune_out
                 .lock()
-                .ok()
-                .map(|g| g.clone())
-                .unwrap_or_default()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         } else {
             String::new()
         };
         let done = self
             .strata_tune_done
             .lock()
-            .ok()
-            .and_then(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
             .filter(|(k, _, _)| k.as_str() == skey);
         if !out_text.trim().is_empty() || done.is_some() {
             ui.add_space(8.0);

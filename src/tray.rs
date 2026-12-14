@@ -48,11 +48,10 @@ mod imp {
 
     fn emit(cmd: TrayCmd) {
         if let Some(cell) = SINK.get() {
-            if let Ok(g) = cell.lock() {
-                if let Some(s) = g.as_ref() {
-                    let _ = s.tx.send(cmd);
-                    s.ctx.request_repaint();
-                }
+            let g = cell.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = g.as_ref() {
+                let _ = s.tx.send(cmd);
+                s.ctx.request_repaint();
             }
         }
     }
@@ -182,9 +181,8 @@ mod imp {
         pub fn start(ctx: egui::Context) -> Self {
             let (tx, rx) = mpsc::channel();
             let cell = SINK.get_or_init(|| std::sync::Mutex::new(None));
-            if let Ok(mut g) = cell.lock() {
-                *g = Some(TraySink { tx, ctx });
-            }
+            let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(TraySink { tx, ctx });
             let hwnd_cell = Arc::new(AtomicIsize::new(0));
             let hwnd_bg = Arc::clone(&hwnd_cell);
             let stop_cell = Arc::new(AtomicBool::new(false));
@@ -270,9 +268,8 @@ mod imp {
                 }
             }
             if let Some(cell) = SINK.get() {
-                if let Ok(mut g) = cell.lock() {
-                    *g = None;
-                }
+                let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+                *g = None;
             }
         }
     }

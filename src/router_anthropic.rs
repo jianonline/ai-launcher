@@ -900,6 +900,7 @@ pub(crate) fn proxy_anthropic_stream(
                             let has_name = tc
                                 .pointer("/function/name")
                                 .and_then(|x| x.as_str())
+                                .map(str::trim)
                                 .is_some_and(|s| !s.is_empty());
                             let oa_idx = match tc.get("index").and_then(|x| x.as_u64()) {
                                 Some(idx) => idx as usize,

@@ -590,11 +590,9 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         true
     });
     let clean_port = |raw: &str| -> String {
-        let p = raw.trim();
-        if p.parse::<u16>().is_ok_and(|v| v > 0) {
-            p.to_string()
-        } else {
-            String::new()
+        match raw.trim().parse::<u16>() {
+            Ok(v) if v > 0 => v.to_string(),
+            _ => String::new(),
         }
     };
     let clean_api_key = |raw: &str| -> String {
@@ -627,12 +625,18 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         m.params.shard = strip_ctrl(&m.params.shard);
         m.params.ple_gguf = strip_ctrl(&m.params.ple_gguf);
         m.params.ngram = strip_ctrl(&m.params.ngram);
+        m.params.mtp = strip_ctrl(&m.params.mtp);
+        m.params.draft = strip_ctrl(&m.params.draft);
+        m.params.draft_vocab = strip_ctrl(&m.params.draft_vocab);
         for prof in [&mut m.llama_profile, &mut m.strata_profile].into_iter().flatten() {
             prof.port = clean_port(&prof.port);
             prof.params.api_key = clean_api_key(&prof.params.api_key);
             prof.params.shard = strip_ctrl(&prof.params.shard);
             prof.params.ple_gguf = strip_ctrl(&prof.params.ple_gguf);
             prof.params.ngram = strip_ctrl(&prof.params.ngram);
+            prof.params.mtp = strip_ctrl(&prof.params.mtp);
+            prof.params.draft = strip_ctrl(&prof.params.draft);
+            prof.params.draft_vocab = strip_ctrl(&prof.params.draft_vocab);
         }
         let mut seen_tags = std::collections::HashSet::new();
         m.tags.retain_mut(|t| {
@@ -664,6 +668,9 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         p.params.shard = strip_ctrl(&p.params.shard);
         p.params.ple_gguf = strip_ctrl(&p.params.ple_gguf);
         p.params.ngram = strip_ctrl(&p.params.ngram);
+        p.params.mtp = strip_ctrl(&p.params.mtp);
+        p.params.draft = strip_ctrl(&p.params.draft);
+        p.params.draft_vocab = strip_ctrl(&p.params.draft_vocab);
         true
     });
     Ok(bak)
@@ -839,7 +846,7 @@ mod tests {
         let dirty = td.join("dirty.json");
         std::fs::write(
             &dirty,
-            r#"{"version":1,"config":{"llama_path":" D:\\llama\r\n","hub_download_dir":" /hub\t","proxy":" http://127.0.0.1:7890\r\n","github_token":"ghp_abc\n","hf_token":"hf_xyz\t","strata_api_key":"bad key with spaces","router_resident_models":["embed","EMBED"],"model_dirs":["D:\\Models\\A\\","D:/models/a","/models/a/","/MODELS/A"," /models/b\n"]},"models":{"models":[{"name":"  ","path":"/a.gguf"},{"name":" Qwen ","path":"/q1.gguf","engine":" LLAMA ","port":"0","tags":["主力","主力","work\n","WORK"]},{"name":"qwen","path":"/q2.gguf"},{"name":"Ink","path":"/ink.strata","engine":"LLAMA","port":"8195"}],"presets":[{"name":"  ","engine":"llama"},{"name":"Fast","engine":" LLAMA "},{"name":"fast","engine":"llama"},{"name":"Fast","engine":"STRATA"}]}}"#,
+            r#"{"version":1,"config":{"llama_path":" D:\\llama\r\n","hub_download_dir":" /hub\t","proxy":" http://127.0.0.1:7890\r\n","github_token":"ghp_abc\n","hf_token":"hf_xyz\t","strata_api_key":"bad key with spaces","router_resident_models":["embed","EMBED"],"model_dirs":["D:\\Models\\A\\","D:/models/a","/models/a/","/MODELS/A"," /models/b\n"]},"models":{"models":[{"name":"  ","path":"/a.gguf"},{"name":" Qwen ","path":"/q1.gguf","engine":" LLAMA ","port":"0","tags":["主力","主力","work\n","WORK"]},{"name":"qwen","path":"/q2.gguf"},{"name":"Ink","path":"/ink.strata","engine":"LLAMA","port":"08195"}],"presets":[{"name":"  ","engine":"llama"},{"name":"Fast","engine":" LLAMA "},{"name":"fast","engine":"llama"},{"name":"Fast","engine":"STRATA"}]}}"#,
         )
         .unwrap();
         let sanitized = import_backup(&dirty).unwrap();

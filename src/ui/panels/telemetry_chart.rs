@@ -30,8 +30,13 @@ impl TelemetryHistory {
 
     pub(crate) fn push_from_status(&mut self, st: &system::SystemStatus, decode_tps: f32) {
         let (vram_used_gb, vram_total_gb) = parse_vram_pair(&st.vram);
-        let temp_c = parse_first_f32(&st.temp).unwrap_or(0.0);
-        let util_pct = parse_first_f32(&st.util).unwrap_or(0.0);
+        let temp_c = parse_first_f32(&st.temp)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let util_pct = parse_first_f32(&st.util)
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 100.0))
+            .unwrap_or(0.0);
         self.push(TelemetrySample {
             vram_used_gb,
             vram_total_gb,
@@ -148,8 +153,18 @@ impl TelemetryHistory {
             let step_x = inner.width() / (MAX_SAMPLES.saturating_sub(1).max(1) as f32);
             let x_offset = MAX_SAMPLES.saturating_sub(n) as f32;
 
-            let vram_max = last.vram_total_gb.max(peak_vram).max(1.0);
-            let temp_max = 100.0f32;
+            let max_vram_total = self
+                .samples
+                .iter()
+                .map(|s| s.vram_total_gb)
+                .fold(0.0f32, f32::max);
+            let peak_temp = self
+                .samples
+                .iter()
+                .map(|s| s.temp_c)
+                .fold(0.0f32, f32::max);
+            let vram_max = max_vram_total.max(peak_vram).max(1.0);
+            let temp_max = peak_temp.max(100.0);
             let tps_max = (peak_tps * 1.15).max(10.0);
 
             let to_points = |extractor: fn(&TelemetrySample) -> f32, max_v: f32| -> Vec<egui::Pos2> {
@@ -166,7 +181,7 @@ impl TelemetryHistory {
             };
 
             // 显存曲线（仅在有显存数据时绘制，避免纯 CPU 环境下始终在 y=0 画出一条蓝线）
-            if last.vram_total_gb > 0.0 || peak_vram > 0.0 {
+            if max_vram_total > 0.0 || peak_vram > 0.0 {
                 let pts = to_points(|s| s.vram_used_gb, vram_max);
                 painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6_f32, col_vram)));
             }

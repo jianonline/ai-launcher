@@ -90,7 +90,8 @@ pub(super) fn strata_bin_cache() -> &'static StrataBinCache {
 /// 找 strata 可执行文件（带进程内缓存，修改 Strata 目录或安装后失效）。
 pub(super) fn find_strata_bin(hint: Option<&str>) -> Option<String> {
     let hint_key = hint.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    if let Ok(g) = strata_bin_cache().read() {
+    {
+        let g = strata_bin_cache().read().unwrap_or_else(|e| e.into_inner());
         if let Some((ref cached_hint, ref cached_bin)) = *g {
             if cached_hint == &hint_key {
                 return cached_bin.clone();
@@ -99,8 +100,9 @@ pub(super) fn find_strata_bin(hint: Option<&str>) -> Option<String> {
     }
     let gen0 = STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let found = find_strata_bin_uncached(hint);
-    if STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen0 {
-        if let Ok(mut g) = strata_bin_cache().write() {
+    {
+        let mut g = strata_bin_cache().write().unwrap_or_else(|e| e.into_inner());
+        if STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen0 {
             *g = Some((hint_key, found.clone()));
         }
     }
@@ -687,15 +689,16 @@ pub fn set_strata_hint(path: &str) {
     } else {
         Some(trimmed.to_string())
     };
-    if let Ok(mut g) = strata_hint_cell().write() {
-        *g = next;
-    }
+    *strata_hint_cell().write().unwrap_or_else(|e| e.into_inner()) = next;
     invalidate_strata_archs_cache();
 }
 
 /// 读取当前进程内 Strata 安装目录提示。
 pub fn current_strata_hint() -> Option<String> {
-    strata_hint_cell().read().ok().and_then(|g| g.clone())
+    strata_hint_cell()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Strata 组件目录：`hint/components` 或 `%LOCALAPPDATA%\Strata\components` / `~/.local/share/strata/components`。
@@ -775,20 +778,17 @@ static STRATA_ARCHS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 pub fn invalidate_strata_archs_cache() {
     STRATA_ARCHS_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if let Ok(mut g) = strata_archs_cell().write() {
-        *g = None;
-    }
-    if let Ok(mut g) = strata_bin_cache().write() {
-        *g = None;
-    }
+    *strata_archs_cell().write().unwrap_or_else(|e| e.into_inner()) = None;
+    *strata_bin_cache().write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// 同步探测 Strata 支持的架构清单并写入进程缓存（带 generation 校验，防止在飞旧探测覆盖失效后的新缓存）。
 pub fn probe_strata_supported_archs_sync() -> Vec<String> {
     let gen0 = STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let v = compute_strata_supported_archs();
-    if STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen0 {
-        if let Ok(mut g) = strata_archs_cell().write() {
+    {
+        let mut g = strata_archs_cell().write().unwrap_or_else(|e| e.into_inner());
+        if STRATA_ARCHS_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen0 {
             *g = Some(v.clone());
         }
     }
@@ -799,7 +799,8 @@ pub fn strata_supported_archs() -> Vec<String> {
     // 结果进程内缓存且首次探测放后台，避免 UI 主线程首帧同步 spawn `strata --families`。
     static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let cell = strata_archs_cell();
-    if let Ok(g) = cell.read() {
+    {
+        let g = cell.read().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = g.as_ref() {
             return v.clone();
         }

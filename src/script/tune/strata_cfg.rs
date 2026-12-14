@@ -698,14 +698,14 @@ pub fn load_strata_port_from_config(path: &Path) -> Option<String> {
         for (i, tok) in strs.iter().enumerate() {
             let t = tok.trim();
             if t == "--port" {
-                if let Some(next) = strs.get(i + 1).map(|s| s.trim()) {
-                    if super::is_valid_port_str(next) {
-                        return Some(next.to_string());
+                if let Some(next) = strs.get(i + 1) {
+                    if let Some(norm) = super::parse_valid_port(next) {
+                        return Some(norm);
                     }
                 }
-            } else if let Some(val) = t.strip_prefix("--port=").map(str::trim) {
-                if super::is_valid_port_str(val) {
-                    return Some(val.to_string());
+            } else if let Some(val) = t.strip_prefix("--port=") {
+                if let Some(norm) = super::parse_valid_port(val) {
+                    return Some(norm);
                 }
             }
         }
@@ -715,22 +715,8 @@ pub fn load_strata_port_from_config(path: &Path) -> Option<String> {
         return Some(p);
     }
     match v.get("port") {
-        Some(serde_json::Value::Number(n)) => {
-            let s = n.to_string();
-            if super::is_valid_port_str(&s) {
-                Some(s)
-            } else {
-                None
-            }
-        }
-        Some(serde_json::Value::String(s)) => {
-            let t = s.trim();
-            if super::is_valid_port_str(t) {
-                Some(t.to_string())
-            } else {
-                None
-            }
-        }
+        Some(serde_json::Value::Number(n)) => super::parse_valid_port(&n.to_string()),
+        Some(serde_json::Value::String(s)) => super::parse_valid_port(s),
         _ => None,
     }
 }
@@ -907,6 +893,12 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
         if !flat_user.is_empty() || obj.contains_key("user_args") {
             obj.insert("user_args".to_string(), serde_json::Value::Array(flat_user));
         }
+        // Qwen4 运行配置若同时在 own_gguf_files.mmproj 记录视觉路径，同步更新以免重复下载或去重失效
+        if !mm.is_empty() {
+            if let Some(own_obj) = obj.get_mut("own_gguf_files").and_then(|x| x.as_object_mut()) {
+                own_obj.insert("mmproj".to_string(), serde_json::Value::String(mm));
+            }
+        }
     } else {
         let vis_val = obj
             .entry("vision".to_string())
@@ -922,6 +914,8 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
             } else if let Ok(n) = cfg.max_tokens.trim().parse::<u64>() {
                 if n > 0 {
                     vis_obj.insert("max_tokens".to_string(), serde_json::Value::from(n));
+                } else {
+                    vis_obj.remove("max_tokens");
                 }
             }
             if cfg.threads.trim().is_empty() {
@@ -929,6 +923,8 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
             } else if let Ok(n) = cfg.threads.trim().parse::<u64>() {
                 if n > 0 {
                     vis_obj.insert("threads".to_string(), serde_json::Value::from(n));
+                } else {
+                    vis_obj.remove("threads");
                 }
             }
         }
@@ -2798,6 +2794,43 @@ mod strata_cfg_gpu_tests {
         assert_eq!(flag_value(&args_written, "--port").as_deref(), Some("18080"));
         let user_args = json_arg_list(v.get("user_args"));
         assert!(!flag_present(&user_args, "--kv-offload"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_save_qwen4_vision_syncs_own_gguf_files_mmproj() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai-launcher-strata-q4-vis-{}.json",
+            std::process::id()
+        ));
+        let init = r#"{
+  "model_name": "qwen4-35b-a3b-balanced",
+  "arch": "qwen4exp_q4_lite",
+  "own_gguf_files": {
+    "shard1": "/models/qwen4.gguf",
+    "mmproj": "/old/mmproj.gguf"
+  },
+  "args": ["--model", "/models/qwen4.gguf", "--vision", "/old/mmproj.gguf"],
+  "user_args": []
+}
+"#;
+        std::fs::write(&tmp, init).unwrap();
+        let cfg = StrataVisionConfig {
+            enabled: true,
+            mmproj: "/shared/mmproj.gguf".to_string(),
+            gpu: true,
+            ..Default::default()
+        };
+        save_strata_vision_to_config(&tmp, &cfg).expect("save qwen4 vision");
+        let raw = std::fs::read_to_string(&tmp).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            v["own_gguf_files"]["mmproj"].as_str(),
+            Some("/shared/mmproj.gguf"),
+            "Qwen4 视觉保存应同步更新 own_gguf_files.mmproj"
+        );
+        let args = json_arg_list(v.get("args"));
+        assert_eq!(flag_value(&args, "--vision").as_deref(), Some("/shared/mmproj.gguf"));
         let _ = std::fs::remove_file(&tmp);
     }
 }

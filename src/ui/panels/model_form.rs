@@ -40,10 +40,11 @@ impl App {
                 self.edit_path = live_init.path.clone();
                 self.edit_mmproj = live_init.mmproj.clone();
                 // 端口输入框预填模型自身配置的端口，避免把临时局域网共享端口写死进配置
-                self.edit_port = if live_init.port.is_empty() {
+                let init_port = script::normalize_port_token(&live_init.port);
+                self.edit_port = if init_port.is_empty() {
                     script::model_default_port(&live_init).to_string()
                 } else {
-                    live_init.port.clone()
+                    init_port
                 };
                 self.edit_note = live_init.note.clone();
                 self.edit_tags = live_init.tags.join(", ");
@@ -137,12 +138,7 @@ impl App {
                 }
                 if ui.button(i18n::t("复制启动命令")).clicked() {
                     let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
-                    let strata_bin = self
-                        .strata_slot
-                        .lock()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
-                        .unwrap_or_default();
+                    let strata_bin = self.strata_bin_cached();
                     let eff_strata = is_strata
                         && !script::can_fallback_strata_to_llama(m, &strata_bin, &llama_dir);
                     let lan_port = self.lan_port_for(if eff_strata {
@@ -176,7 +172,9 @@ impl App {
             let (mr, ml, _) = self.model_state(m);
             let model_active = mrunning || mr || ml;
             let engine_switch_busy = self.engine_action_busy()
-                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_running;
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("引擎")).weak());
                 let cur = if strata_only && m.engine == "llama" {
@@ -229,14 +227,13 @@ impl App {
                 {
                     if editing_this {
                         entry.params = self.m_edit.clone();
-                        let ep = self.edit_port.trim();
+                        let ep = script::normalize_port_token(&self.edit_port);
+                        let cur_p = script::normalize_port_token(&entry.port);
                         let def_p = script::model_default_port(entry).to_string();
-                        if !entry.port.is_empty() || ep != def_p {
-                            if let Ok(n) = ep.parse::<u16>() {
-                                if n > 0 {
-                                    entry.port = ep.to_string();
-                                }
-                            } else if ep.is_empty() {
+                        if !cur_p.is_empty() || ep != def_p {
+                            if !ep.is_empty() {
+                                entry.port = ep;
+                            } else if self.edit_port.trim().is_empty() {
                                 entry.port.clear();
                             }
                         }
@@ -245,10 +242,11 @@ impl App {
                     if res != model_store::EngineSwitchResult::RejectedStrataOnly {
                         self.m_edit = entry.params.clone();
                         self.edit_mmproj = entry.mmproj.clone();
-                        self.edit_port = if entry.port.is_empty() {
+                        let switched_p = script::normalize_port_token(&entry.port);
+                        self.edit_port = if switched_p.is_empty() {
                             script::model_default_port(entry).to_string()
                         } else {
-                            entry.port.clone()
+                            switched_p
                         };
                         self.edit_key = None;
                     }
@@ -679,12 +677,7 @@ impl App {
                 }
             }
             if is_strata {
-                let strata_bin = self
-                    .strata_slot
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
-                    .unwrap_or_default();
+                let strata_bin = self.strata_bin_cached();
                 if let Some(cfg_path) = matched_strata_cfg_cached(ui.ctx(), &m.path, &strata_bin) {
                     let cfg_str = cfg_path.display().to_string();
                     let cfg_name = cfg_path
@@ -925,8 +918,14 @@ impl App {
                     clicked
                 })
                 .inner;
-            let np = self.edit_port.trim().to_string();
-            let port_ok = np.is_empty() || np.parse::<u16>().is_ok_and(|n| n > 0);
+            let raw_np = self.edit_port.trim();
+            let (np, port_ok) = if raw_np.is_empty() {
+                (String::new(), true)
+            } else if let Some(n) = raw_np.parse::<u16>().ok().filter(|&n| n > 0) {
+                (n.to_string(), true)
+            } else {
+                (raw_np.to_string(), false)
+            };
             let npath = self.edit_path.trim().to_string();
             let nmmproj = self.edit_mmproj.trim().to_string();
             let ntags = crate::ui::library::parse_tags_input(&self.edit_tags);
@@ -940,13 +939,14 @@ impl App {
                 .iter()
                 .find(|x| x.name == m.name)
                 .unwrap_or(m);
-            let eff_old_port = if live_cur.port.is_empty() {
+            let cur_port = script::normalize_port_token(&live_cur.port);
+            let eff_old_port = if cur_port.is_empty() {
                 script::model_default_port(live_cur).to_string()
             } else {
-                live_cur.port.clone()
+                cur_port.clone()
             };
             let port_changed = if np.is_empty() {
-                !live_cur.port.is_empty()
+                !cur_port.is_empty()
             } else {
                 np != eff_old_port
             };
@@ -984,7 +984,9 @@ impl App {
                         let old_ngram = entry.params.ngram.clone();
                         if !model_active
                             && (port_changed
-                                || (manual_save && (!entry.port.is_empty() || np.is_empty())))
+                                || (manual_save
+                                    && (!script::normalize_port_token(&entry.port).is_empty()
+                                        || np.is_empty())))
                         {
                             entry.port = np.clone();
                         }

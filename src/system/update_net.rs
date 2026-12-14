@@ -6,11 +6,12 @@ use super::*;
 /// 应在后台线程调用；返回 `(是否成功, 展示文案)`。
 pub fn test_proxy(proxy: &str) -> (bool, String) {
     let p = proxy.trim();
+    let p_low = p.to_ascii_lowercase();
     if !p.is_empty() {
-        let valid_scheme = p.starts_with("http://")
-            || p.starts_with("https://")
-            || p.starts_with("socks5://")
-            || p.starts_with("socks5h://");
+        let valid_scheme = p_low.starts_with("http://")
+            || p_low.starts_with("https://")
+            || p_low.starts_with("socks5://")
+            || p_low.starts_with("socks5h://");
         if !valid_scheme || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return (
                 false,
@@ -21,7 +22,7 @@ pub fn test_proxy(proxy: &str) -> (bool, String) {
 
     #[cfg(target_os = "windows")]
     {
-        if p.starts_with("socks5://") || p.starts_with("socks5h://") {
+        if p_low.starts_with("socks5://") || p_low.starts_with("socks5h://") {
             return (
                 false,
                 crate::i18n::t("Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://").to_string(),
@@ -518,8 +519,8 @@ pub fn open_firewall(port_range: &str) -> (bool, String) {
         let mut set_cmd = crate::proc::hidden(&netsh);
         set_cmd.args([
             "advfirewall", "firewall", "set", "rule",
-            "name=ai-launcher-lan", "new",
-            "dir=in", "action=allow", "protocol=TCP", &port, "profile=private,domain",
+            "name=ai-launcher-lan", "dir=in", "new",
+            "action=allow", "protocol=TCP", &port, "profile=private,domain",
         ]);
         let (set_ok, _) = run_cmd_timeout(set_cmd, std::time::Duration::from_secs(10), true);
         if set_ok {

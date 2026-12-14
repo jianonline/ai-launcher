@@ -273,7 +273,8 @@ pub fn llama_tag_of_cached(dir: &str) -> String {
     static CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, tag)) = g.get(key) {
             if now.duration_since(*at) < Duration::from_secs(5) {
                 return tag.clone();
@@ -281,7 +282,8 @@ pub fn llama_tag_of_cached(dir: &str) -> String {
         }
     }
     let tag = llama_tag_of(key);
-    if let Ok(mut g) = cell.lock() {
+    {
+        let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() > 64 {
             g.clear();
         }
@@ -350,7 +352,8 @@ pub fn llama_cuda_runtime_ok_cached(dir: &str) -> bool {
         static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
         let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let now = Instant::now();
-        if let Ok(g) = cell.lock() {
+        {
+            let g = cell.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((at, ok)) = g.get(key) {
                 if now.duration_since(*at) < Duration::from_secs(5) {
                     return *ok;
@@ -377,7 +380,8 @@ pub fn llama_cuda_runtime_ok_cached(dir: &str) -> bool {
             }
             llama_dir_cuda_runtime_ok_in(std::path::Path::new(&resolved), &extra)
         };
-        if let Ok(mut g) = cell.lock() {
+        {
+            let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
             if g.len() > 64 {
                 g.clear();
             }
@@ -569,9 +573,8 @@ fn proxy_store() -> &'static std::sync::Mutex<String> {
 pub(crate) fn current_proxy() -> String {
     proxy_store()
         .lock()
-        .ok()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 fn github_token_store() -> &'static std::sync::Mutex<String> {
@@ -586,18 +589,18 @@ pub fn set_github_token(t: &str) {
         .chars()
         .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
         .collect();
-    if let Ok(mut g) = github_token_store().lock() {
-        g.clear();
-        g.push_str(&v);
-    }
+    let mut g = github_token_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.clear();
+    g.push_str(&v);
 }
 
 fn current_github_token() -> String {
     github_token_store()
         .lock()
-        .ok()
-        .map(|g| g.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[cfg(target_os = "windows")]
@@ -655,11 +658,10 @@ function SetProg([string]$phase, [double]$pct, [string]$detail, [bool]$done, [bo
 /// 设置下载代理：保存在进程内互斥锁中，启动下载子进程时经 `.env("AI_LAUNCHER_PROXY", ...)` 传入，
 /// 避免多线程运行期调用 `std::env::set_var` 触发数据竞争。留空则直连。
 pub fn set_proxy(p: &str) {
-    let v = p.trim();
-    if let Ok(mut g) = proxy_store().lock() {
-        g.clear();
-        g.push_str(v);
-    }
+    let v: String = p.trim().chars().filter(|c| !c.is_control()).collect();
+    let mut g = proxy_store().lock().unwrap_or_else(|e| e.into_inner());
+    g.clear();
+    g.push_str(&v);
 }
 
 /// 通用的分块下载（每 1 MB 回一次进度）。有代理就走代理。

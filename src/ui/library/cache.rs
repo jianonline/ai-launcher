@@ -14,6 +14,20 @@ pub(crate) fn fmt_eta(secs: u64) -> String {
     }
 }
 
+struct InFlightGuard<'a> {
+    set: &'a std::sync::Mutex<std::collections::HashSet<String>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
 /// 后台缓存目录存在性（8 秒 TTL），避免「常用模型目录」展开时每帧在 UI 线程同步 stat 磁盘。
 pub(crate) fn dir_exists_cached(ctx: &egui::Context, dir: &str) -> bool {
     use std::collections::{HashMap, HashSet};
@@ -25,7 +39,8 @@ pub(crate) fn dir_exists_cached(ctx: &egui::Context, dir: &str) -> bool {
     let now = Instant::now();
     let mut cached = true;
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((t, v)) = g.get(dir) {
             cached = *v;
             if now.duration_since(*t) < Duration::from_secs(8) {
@@ -37,22 +52,24 @@ pub(crate) fn dir_exists_cached(ctx: &egui::Context, dir: &str) -> bool {
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(dir.to_string()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(dir.to_string());
         if start {
             let owned = dir.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: owned.clone(),
+                };
                 let ok = std::path::Path::new(&owned).is_dir();
                 let ts = Instant::now();
-                if let Ok(mut g) = cell.lock() {
+                {
+                    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
                     if g.len() > 128 {
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
-                    g.insert(owned.clone(), (ts, ok));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&owned);
+                    g.insert(owned, (ts, ok));
                 }
                 ctx2.request_repaint();
             });
@@ -66,12 +83,12 @@ static COMMON_DIRS_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CommonDirs
     std::sync::OnceLock::new();
 static COMMON_DIRS_BUSY: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
     std::sync::OnceLock::new();
+static COMMON_DIRS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn invalidate_common_model_dirs_cache() {
+    COMMON_DIRS_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(cell) = COMMON_DIRS_CACHE.get() {
-        if let Ok(mut g) = cell.lock() {
-            *g = None;
-        }
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -84,7 +101,8 @@ pub(crate) fn common_model_dirs_cached(ctx: &egui::Context, existing: &[String])
     let now = Instant::now();
     let mut cached = Vec::new();
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((t, ref snap_existing, ref found)) = *g {
             if snap_existing.as_slice() == existing {
                 cached = found.clone();
@@ -95,13 +113,15 @@ pub(crate) fn common_model_dirs_cached(ctx: &egui::Context, existing: &[String])
         }
     }
     if stale && !busy.swap(true, Ordering::SeqCst) {
+        let gen = COMMON_DIRS_GEN.load(Ordering::SeqCst);
         let ex_owned = existing.to_vec();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let _guard = crate::proc::StaticBusyGuard::new(busy);
             let found = discover_common_model_dirs(&ex_owned);
-            if let Ok(mut g) = cell.lock() {
-                *g = Some((Instant::now(), ex_owned, found));
+            if COMMON_DIRS_GEN.load(Ordering::SeqCst) == gen {
+                *cell.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((Instant::now(), ex_owned, found));
             }
             ctx2.request_repaint();
         });
@@ -120,7 +140,8 @@ pub(crate) fn has_mmproj_cached(ctx: &egui::Context, model_path: &str) -> bool {
     let now = Instant::now();
     let mut cached = false;
     let mut stale = true;
-    if let Ok(g) = cell.lock() {
+    {
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((t, v)) = g.get(model_path) {
             cached = *v;
             if now.duration_since(*t) < Duration::from_secs(5) {
@@ -132,22 +153,24 @@ pub(crate) fn has_mmproj_cached(ctx: &egui::Context, model_path: &str) -> bool {
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(model_path.to_string()))
-            .unwrap_or(false);
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(model_path.to_string());
         if start {
             let path_owned = model_path.to_string();
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
+                let _guard = InFlightGuard {
+                    set: flight,
+                    key: path_owned.clone(),
+                };
                 let found = script::find_mmproj(&path_owned).is_some();
                 let ts = Instant::now();
-                if let Ok(mut g) = cell.lock() {
+                {
+                    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
                     if g.len() > 256 {
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(30));
                     }
-                    g.insert(path_owned.clone(), (ts, found));
-                }
-                if let Ok(mut s) = flight.lock() {
-                    s.remove(&path_owned);
+                    g.insert(path_owned, (ts, found));
                 }
                 ctx2.request_repaint();
             });

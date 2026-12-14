@@ -94,15 +94,15 @@ impl App {
             if s.running && !self.strata_stream.is_connected_for(&cur_skey) {
                 self.spawn_strata_probe(ui.ctx(), &s);
             }
-            let snap = self
+            let snap = match self
                 .strata_cache
                 .lock()
-                .ok()
-                .and_then(|g| match g.as_ref() {
-                    Some((k, v)) if k == &cur_skey => Some(v.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                Some((k, v)) if k == &cur_skey => v.clone(),
+                _ => Default::default(),
+            };
             let dash = "-/-".to_string();
             let pv = snap
                 .prefill_tok_s
@@ -116,10 +116,7 @@ impl App {
                 .context
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| dash.clone());
-            let max_held = snap
-                .max_slot_held_tokens
-                .or(snap.held_tokens)
-                .or_else(|| snap.slot_rows.iter().filter_map(|r| r.held_tokens).max());
+            let max_held = super::strata_monitor::single_slot_max_held_tokens(&snap);
             let occ = match (max_held, snap.context) {
                 (Some(h), Some(c)) if c > 0 => {
                     format!("{:.0}%", (h as f64 / c as f64) * 100.0)
@@ -218,13 +215,12 @@ impl App {
                         std::thread::spawn(move || {
                             let _guard = proc::BusyGuard::new(busy);
                             let msg = script::stop_script(&s2);
-                            if let Ok(mut g) = slot.lock() {
-                                *g = Some(BgActionResult::Stop {
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(BgActionResult::Stop {
                                     keys: vec![stop_key],
                                     msg,
                                     reset_tab: false,
                                 });
-                            }
                             ctx2.request_repaint();
                         });
                     }
@@ -252,9 +248,10 @@ impl App {
                     let group = script::kind_group(s.kind);
                     if group == 0 {
                         self.router.clear_active();
-                        if let Ok(mut g) = self.llama_stats_cache.lock() {
-                            *g = None;
-                        }
+                        *self
+                            .llama_stats_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                     }
                     let residents = self.config.router_resident_models.clone();
                     let mut stopped_keys: Vec<String> = self
@@ -298,14 +295,13 @@ impl App {
                         );
                         let failed = res.is_err();
                         let msg = res.unwrap_or_else(|e| e);
-                        if let Ok(mut g) = slot.lock() {
-                            *g = Some(BgActionResult::StartScript {
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(BgActionResult::StartScript {
                                 tkey,
                                 stopped: stopped_keys,
                                 msg,
                                 failed,
                             });
-                        }
                         ctx2.request_repaint();
                     });
                 }
@@ -430,10 +426,18 @@ impl App {
                             do_save_port = true;
                         }
                         if do_save_port {
-                            let p = self.edit_script_port.trim().to_string();
-                            if !p.parse::<u16>().is_ok_and(|n| n > 0) {
+                            let Some(n) = self
+                                .edit_script_port
+                                .trim()
+                                .parse::<u16>()
+                                .ok()
+                                .filter(|&n| n > 0)
+                            else {
                                 self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
-                            } else {
+                                return;
+                            };
+                            let p = n.to_string();
+                            {
                                 let content = s.read_content();
                                 let new_content = script::update_port(&content, &p);
                                 match s.write_content(&new_content) {
@@ -657,6 +661,28 @@ impl App {
                                             Some(SelectedItem::Script(p)) if p == &s.path
                                         ) {
                                             self.editing = None;
+                                        }
+                                        if self.strata_monitor_pinned_key.as_deref()
+                                            == Some(old_key.as_str())
+                                        {
+                                            self.strata_monitor_pinned_key = if k == ScriptKind::Strata {
+                                                Some(new_key.clone())
+                                            } else {
+                                                None
+                                            };
+                                        }
+                                        let strata_is_old = self
+                                            .strata_cache
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .as_ref()
+                                            .is_some_and(|(ck, _)| ck == &old_key)
+                                            || self
+                                                .strata_probe_at
+                                                .as_ref()
+                                                .is_some_and(|(ck, _)| ck == &old_key);
+                                        if strata_is_old {
+                                            self.reset_strata_probe_state(true);
                                         }
                                         if let Some((ref mut lk, _)) = self.last_launch {
                                             if lk == &old_key {

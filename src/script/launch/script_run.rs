@@ -534,9 +534,10 @@ pub fn start_script_keeping(
             extra_args.push_str(&pure);
         }
     }
+    let script_port_norm = normalize_port_token(&s.port);
     let override_port = port_override
-        .map(|np| np.trim().to_string())
-        .filter(|np| !np.is_empty() && np != &s.port);
+        .map(normalize_port_token)
+        .filter(|np| !np.is_empty() && np != &script_port_norm);
     let is_lan_override = override_port.is_some();
     // 导入的 Strata 脚本会自己开浏览器（server.py 不认 AI_OPEN_BROWSER）；
     // 仅当脚本确实含 --open 且用户关闭自动开浏览器时才生成副本摘掉 --open，避免无谓拷贝到 .lan/。

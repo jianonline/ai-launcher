@@ -27,7 +27,7 @@ impl App {
     /// 仅当 `port` 当前不被任何运行/加载中的脚本或模型占用时，才清除该端口的运行时 API Key，
     /// 避免删除已停止条目时误删同端口活跃进程的鉴权密钥。
     pub(crate) fn clear_port_api_key_if_unused(&self, port: &str) {
-        let p = port.trim();
+        let p = script::normalize_port_token(port);
         if p.is_empty() {
             return;
         }
@@ -37,22 +37,32 @@ impl App {
             }
             let sk = script::script_key(sc);
             let eff = script::port_override_for(&sk).unwrap_or_else(|| sc.port.clone());
-            sc.port.trim() == p || eff.trim() == p
+            script::normalize_port_token(&sc.port) == p || script::normalize_port_token(&eff) == p
         });
         if used_by_script {
             return;
         }
         let used_by_model = self.model_store.models.iter().any(|mm| {
-            let (r, l, _) = self.model_state(mm);
+            let (r, l, state_port) = self.model_state(mm);
             if !(r || l) {
                 return false;
             }
             let mk = format!("m:{}", mm.name);
-            let eff = script::port_override_for(&mk).unwrap_or_else(|| mm.port.clone());
-            mm.port.trim() == p || eff.trim() == p
+            let mp_norm = script::normalize_port_token(&mm.port);
+            let base_port = if mp_norm.is_empty() {
+                script::model_default_port(mm)
+            } else {
+                mp_norm.as_str()
+            };
+            let eff = script::port_override_for(&mk)
+                .map(|ov| script::normalize_port_token(&ov))
+                .filter(|s| !s.is_empty());
+            base_port == p
+                || script::normalize_port_token(&state_port) == p
+                || eff.as_deref() == Some(p.as_str())
         });
         if !used_by_model {
-            script::clear_port_api_key(p);
+            script::clear_port_api_key(&p);
         }
     }
 
@@ -123,12 +133,23 @@ impl App {
     fn clear_purged_model_ui_state(&mut self, m: &LlamaModel) {
         let name = &m.name;
         let mkey = format!("m:{}", name);
-        let eff_port = script::port_override_for(&mkey).unwrap_or_else(|| m.port.clone());
+        let base_port = {
+            let norm = script::normalize_port_token(&m.port);
+            if norm.is_empty() {
+                script::model_default_port(m).to_string()
+            } else {
+                norm
+            }
+        };
+        let eff_port = script::port_override_for(&mkey)
+            .map(|ov| script::normalize_port_token(&ov))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| base_port.clone());
         script::clear_launch_pid(&mkey);
         script::clear_launch_mark(&mkey);
         script::clear_port_override(&mkey);
-        self.clear_port_api_key_if_unused(&m.port);
-        if eff_port.trim() != m.port.trim() {
+        self.clear_port_api_key_if_unused(&base_port);
+        if eff_port != base_port {
             self.clear_port_api_key_if_unused(&eff_port);
         }
         self.router.clear_resident(name);
@@ -148,8 +169,9 @@ impl App {
         let strata_is_target = self
             .strata_cache
             .lock()
-            .ok()
-            .is_some_and(|g| g.as_ref().is_some_and(|(k, _)| k == &mkey))
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(k, _)| k == &mkey)
             || self.strata_probe_at.as_ref().is_some_and(|(k, _)| k == &mkey);
         if strata_is_target {
             self.reset_strata_probe_state(true);
@@ -353,6 +375,8 @@ impl App {
                 let prune_busy = self.engine_action_busy()
                     || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                     || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
                     || self.bench_running;
                 let btn = if confirming {
                     egui::Button::new(
@@ -459,6 +483,7 @@ impl App {
             if linked > 0 || cleared > 0 || comp_linked > 0 {
                 if self.save_models() {
                     self.edit_key = None;
+                    self.sync_router();
                     let msg = if comp_linked > 0 {
                         crate::tf!(
                             "已关联 {} 个视觉文件、{} 个伴随分片，并清理 {} 条失效引用",
@@ -588,13 +613,13 @@ impl App {
         if do_health_audit {
             let total_gb = parse_total_vram_gb(&self.status.vram);
             let mut reserved = vec![
-                self.config.lan_port_chat.clone(),
-                self.config.lan_port_strata.clone(),
-                self.config.lan_port_draw.clone(),
+                script::normalize_port_token(&self.config.lan_port_chat),
+                script::normalize_port_token(&self.config.lan_port_strata),
+                script::normalize_port_token(&self.config.lan_port_draw),
             ];
             if self.config.router_enabled {
-                let rp = self.config.router_port.trim();
-                reserved.push(if rp.is_empty() { "8000".to_string() } else { rp.to_string() });
+                let rp = script::normalize_port_token(&self.config.router_port);
+                reserved.push(if rp.is_empty() { "8000".to_string() } else { rp });
             }
             let strata_hint = {
                 let cached = self.strata_bin_cached();
@@ -806,6 +831,8 @@ impl App {
             if self.engine_action_busy()
                 || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                 || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
                 || self.bench_running
             {
                 self.set_msg(i18n::t("正在启动、切换、测速或调优中，稍后再清除缺失条目"), true);

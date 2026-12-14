@@ -1015,9 +1015,7 @@ impl App {
         self.strata_stream.stop();
         self.strata_monitor_history.clear();
         if clear_cache {
-            if let Ok(mut g) = self.strata_cache.lock() {
-                *g = None;
-            }
+            *self.strata_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 
@@ -1135,10 +1133,13 @@ impl App {
 
     /// 后台探测 Strata 支持的架构清单，避免首次进入模型库在 UI 线程同步起 `strata --families`。
     pub(crate) fn strata_archs_cached(&self, ctx: &egui::Context) -> Option<Vec<String>> {
-        if let Ok(g) = self.strata_archs_cache.lock() {
-            if let Some(v) = g.as_ref() {
-                return Some(v.clone());
-            }
+        if let Some(v) = self
+            .strata_archs_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return Some(v.clone());
         }
         if !self
             .strata_archs_busy
@@ -1150,9 +1151,7 @@ impl App {
             std::thread::spawn(move || {
                 let _guard = proc::BusyGuard::new(busy);
                 let archs = system::probe_strata_supported_archs_sync();
-                if let Ok(mut g) = cell.lock() {
-                    *g = Some(archs);
-                }
+                *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(archs);
                 ctx.request_repaint();
             });
         }
@@ -1176,9 +1175,7 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let res = f();
-            if let Ok(mut g) = results.lock() {
-                g.push(res);
-            }
+            results.lock().unwrap_or_else(|e| e.into_inner()).push(res);
             ctx.request_repaint();
         });
     }
@@ -1202,9 +1199,10 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let info = system::check_app_latest(token.as_deref());
-            if let Ok(mut g) = results.lock() {
-                g.push(BgUiResult::AppUpdate { info, manual });
-            }
+            results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgUiResult::AppUpdate { info, manual });
             ctx.request_repaint();
         });
         true
@@ -1253,14 +1251,15 @@ impl App {
                 }
                 Err(e) => (None, Some(e), None),
             };
-            if let Ok(mut g) = results.lock() {
-                g.push(BgUiResult::UpdateDownload {
+            results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgUiResult::UpdateDownload {
                     version,
                     temp,
                     error,
                     warning,
                 });
-            }
             ctx.request_repaint();
         });
         true
@@ -1283,9 +1282,7 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let res = f();
-            if let Ok(mut g) = results.lock() {
-                g.push(res);
-            }
+            results.lock().unwrap_or_else(|e| e.into_inner()).push(res);
             ctx.request_repaint();
         });
         true
@@ -1300,7 +1297,8 @@ impl App {
         strata_target: Option<UsageStrata>,
     ) {
         use std::sync::atomic::Ordering;
-        let port = port.trim();
+        let port = script::normalize_port_token(port);
+        let port = port.as_str();
         if port.is_empty() {
             return;
         }
@@ -1336,9 +1334,7 @@ impl App {
                 None => script::usage_tick(&port_owned),
             };
             if gen_ref.load(Ordering::SeqCst) == gen_now {
-                if let Ok(mut g) = cell.lock() {
-                    *g = Some((cache_key, u));
-                }
+                *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((cache_key, u));
                 dirty.store(true, Ordering::SeqCst);
                 ctx.request_repaint();
             }
@@ -1348,7 +1344,8 @@ impl App {
     /// 后台线程抓取运行中 llama-server 的 `/metrics` 与 `/props`（2 秒节流，绝不阻塞 UI）。
     fn spawn_llama_stats_probe(&mut self, ctx: &egui::Context, port: &str) {
         use std::sync::atomic::Ordering;
-        let port = port.trim();
+        let port = script::normalize_port_token(port);
+        let port = port.as_str();
         if port.is_empty() {
             return;
         }
@@ -1369,9 +1366,7 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let live = script::fetch_llama_runtime_stats(&port_owned);
-            if let Ok(mut g) = cell.lock() {
-                *g = live.map(|st| (port_owned, st));
-            }
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = live.map(|st| (port_owned, st));
             ctx.request_repaint();
         });
     }
@@ -1389,11 +1384,12 @@ impl App {
             self.log_stats_cache = (self.log_gen, script::extract_stats(&self.log_cache));
         }
         let mut stats = self.log_stats_cache.1.clone();
-        if running && !port.trim().is_empty() {
-            self.spawn_llama_stats_probe(ctx, port);
+        let norm_port = script::normalize_port_token(port);
+        if running && !norm_port.is_empty() {
+            self.spawn_llama_stats_probe(ctx, &norm_port);
             let g = self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_port, live)) = g.as_ref() {
-                if cached_port == port.trim() {
+                if cached_port == &norm_port {
                     stats.merge_fallback(live);
                 }
             }
@@ -1578,10 +1574,11 @@ impl App {
         if let Some(st) = self.model_states.get(&m.name) {
             return st.clone();
         }
-        let port = if m.port.is_empty() {
+        let norm = script::normalize_port_token(&m.port);
+        let port = if norm.is_empty() {
             script::model_default_port(m).to_string()
         } else {
-            m.port.clone()
+            norm
         };
         (false, false, port)
     }
@@ -1593,9 +1590,7 @@ impl App {
         self.scan_epoch = self.scan_epoch.wrapping_add(1);
         self.scan_dirty
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut g) = self.scan_pending.lock() {
-            *g = None;
-        }
+        *self.scan_pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.scripts = script::scan_scripts();
         script::cleanup_stale_lan_copies(&self.scripts);
         self.refresh_state();
@@ -1608,8 +1603,8 @@ impl App {
             let pending = self
                 .scan_pending
                 .lock()
-                .ok()
-                .and_then(|mut g| g.take());
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             if let Some((_, fresh)) = pending.filter(|(epoch, _)| *epoch == self.scan_epoch) {
                 self.scripts = fresh;
             }
@@ -1666,13 +1661,17 @@ impl App {
                     script::clear_port_api_key(&lp);
                 }
             }
-            let port = script::port_override_for(&mkey).unwrap_or_else(|| {
-                if m.port.is_empty() {
-                    script::model_default_port(m).to_string()
-                } else {
-                    m.port.clone()
-                }
-            });
+            let port = script::port_override_for(&mkey)
+                .map(|p| script::normalize_port_token(&p))
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| {
+                    let norm = script::normalize_port_token(&m.port);
+                    if norm.is_empty() {
+                        script::model_default_port(m).to_string()
+                    } else {
+                        norm
+                    }
+                });
             if running || loading {
                 active_models += 1;
             }
@@ -1690,9 +1689,12 @@ impl App {
                 .map(|(i, s)| {
                     let k = script::script_key(s);
                     let is_last = self.last_launch.as_ref().is_some_and(|(kk, _)| kk == &k);
+                    let s_port = script::normalize_port_token(&s.port);
                     let primary = launching.contains(&k)
                         || script::launch_pid_alive(&k)
-                        || script::port_override_for(&k).as_deref() == Some(s.port.as_str());
+                        || (!s_port.is_empty()
+                            && script::port_override_for(&k)
+                                .is_some_and(|p| script::normalize_port_token(&p) == s_port));
                     (i, (!is_last, !primary, s.model_files.is_empty(), s.num.clone()))
                 })
                 .collect();
@@ -1701,28 +1703,28 @@ impl App {
                 if !self.scripts[i].running {
                     continue;
                 }
-                let port = self.scripts[i].port.trim();
-                if !port.is_empty() && active_ports.contains(port) {
+                let port = script::normalize_port_token(&self.scripts[i].port);
+                if !port.is_empty() && active_ports.contains(&port) {
                     self.scripts[i].running = false;
                     self.scripts[i].loading = false;
                 } else if !port.is_empty() {
-                    active_ports.insert(port.to_string());
+                    active_ports.insert(port);
                 }
             }
             for &(i, _) in &keyed {
                 if !self.scripts[i].loading {
                     continue;
                 }
-                let port = self.scripts[i].port.trim();
-                if !port.is_empty() && !active_ports.insert(port.to_string()) {
+                let port = script::normalize_port_token(&self.scripts[i].port);
+                if !port.is_empty() && !active_ports.insert(port) {
                     self.scripts[i].loading = false;
                 }
             }
             for (running, loading, port) in self.model_states.values() {
                 if *running || *loading {
-                    let p = port.trim();
+                    let p = script::normalize_port_token(port);
                     if !p.is_empty() {
-                        active_ports.insert(p.to_string());
+                        active_ports.insert(p);
                     }
                 }
             }
@@ -1735,9 +1737,9 @@ impl App {
                     .model_states
                     .get(&name)
                     .is_some_and(|(r, l, _)| *r || *l);
-                let p = prev_port.trim();
-                if !still_active && !p.is_empty() && !active_ports.contains(p) {
-                    script::clear_port_api_key(p);
+                let p = script::normalize_port_token(&prev_port);
+                if !still_active && !p.is_empty() && !active_ports.contains(&p) {
+                    script::clear_port_api_key(&p);
                 }
             }
         }
@@ -1751,8 +1753,9 @@ impl App {
                     self.was_running.insert(key.clone());
                     running_keys.insert(key);
                 } else if self.was_running.remove(&key) {
-                    if !active_ports.contains(s.port.trim()) {
-                        script::clear_port_api_key(&s.port);
+                    let p = script::normalize_port_token(&s.port);
+                    if !p.is_empty() && !active_ports.contains(&p) {
+                        script::clear_port_api_key(&p);
                     }
                     if stopped.is_none() {
                         let no = format!("{}{}", script::no_prefix(s.kind), s.num);
@@ -1817,9 +1820,7 @@ impl App {
             let _guard = proc::BusyGuard::new(busy);
             let list = script::scan_scripts();
             script::cleanup_stale_lan_copies(&list);
-            if let Ok(mut g) = cell.lock() {
-                *g = Some((epoch, list));
-            }
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((epoch, list));
             dirty.store(true, Ordering::SeqCst);
             ctx.request_repaint();
         });
@@ -1883,23 +1884,22 @@ impl App {
         if line.trim().is_empty() {
             return;
         }
-        if let Ok(mut g) = out.lock() {
-            let last = g.rsplit('\n').find(|s| !s.is_empty()).unwrap_or("");
-            if last.trim() != line.trim() {
-                g.push_str(&line);
-                g.push('\n');
+        let mut g = out.lock().unwrap_or_else(|e| e.into_inner());
+        let last = g.rsplit('\n').find(|s| !s.is_empty()).unwrap_or("");
+        if last.trim() != line.trim() {
+            g.push_str(&line);
+            g.push('\n');
+        }
+        if g.len() > 60_000 {
+            let mut cut = g.len() - 40_000;
+            // 必须对齐 UTF-8 字符边界，否则含中文日志切片会直接 panic
+            while cut < g.len() && !g.is_char_boundary(cut) {
+                cut += 1;
             }
-            if g.len() > 60_000 {
-                let mut cut = g.len() - 40_000;
-                // 必须对齐 UTF-8 字符边界，否则含中文日志切片会直接 panic
-                while cut < g.len() && !g.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                if let Some(pos) = g[cut..].find('\n') {
-                    *g = g[cut + pos + 1..].to_string();
-                } else {
-                    *g = g[cut..].to_string();
-                }
+            if let Some(pos) = g[cut..].find('\n') {
+                *g = g[cut + pos + 1..].to_string();
+            } else {
+                *g = g[cut..].to_string();
             }
         }
     }
@@ -1908,7 +1908,12 @@ impl App {
     ///
     /// 设置页首次进入和 Strata 调参页都会调用；已经探测过就直接跳过。
     fn ensure_strata_probe(&self, ctx: &egui::Context) {
-        if self.strata_slot.lock().map(|g| g.is_some()).unwrap_or(true) {
+        if self
+            .strata_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
             return;
         }
         if self.strata_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1925,9 +1930,7 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let info = system::StrataInfo::probe_with_hint(hint.as_deref());
-            if let Ok(mut g) = slot.lock() {
-                *g = Some(info);
-            }
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
             ctx.request_repaint();
         });
     }
@@ -1978,9 +1981,7 @@ impl App {
             script::kill_owned_model_pids();
             std::thread::sleep(std::time::Duration::from_secs(3));
             let res = script::bench_optimize(&s, &llama_dir).map(|pts| (skey, pts));
-            if let Ok(mut guard) = h2.lock() {
-                *guard = Some(res);
-            }
+            *h2.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
             ctx.request_repaint();
         });
         self.bench_handle = Some(handle);
@@ -2046,9 +2047,7 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let res = script::auto_tune_model(&llama_dir, &model_path);
-            if let Ok(mut guard) = h2.lock() {
-                *guard = Some(res.map(|p| (name, p)));
-            }
+            *h2.lock().unwrap_or_else(|e| e.into_inner()) = Some(res.map(|p| (name, p)));
             ctx.request_repaint();
         });
         self.tune_result_handle = Some(handle);
@@ -2214,9 +2213,10 @@ impl App {
         } else {
             self.router.clear_resident(&m.name);
         }
-        if let Ok(mut g) = self.llama_stats_cache.lock() {
-            *g = None;
-        }
+        *self
+            .llama_stats_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.last_launch = None;
         // 记录最近使用时间与最新文件体积，供「最近使用 / 文件大小」排序
         let now_ts = std::time::SystemTime::now()
@@ -2233,11 +2233,7 @@ impl App {
             let _ = self.model_store.save();
         }
         let mut sb = if eng == "strata" {
-            self.strata_slot
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|s| s.bin.clone()))
-                .unwrap_or_default()
+            self.strata_bin_cached()
         } else {
             String::new()
         };
@@ -2288,9 +2284,7 @@ impl App {
                 if sb.is_empty() {
                     let info = system::StrataInfo::probe_with_hint(strata_hint.as_deref());
                     sb = info.bin.clone();
-                    if let Ok(mut g) = strata_slot.lock() {
-                        *g = Some(info);
-                    }
+                    *strata_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
                 }
                 if script::can_fallback_strata_to_llama(&m, &sb, &llama_dir) {
                     let fb = m.prepare_llama_fallback_clone();
@@ -2332,13 +2326,11 @@ impl App {
             };
             let failed = res.is_err();
             let msg = res.unwrap_or_else(|e| e);
-            if let Ok(mut g) = slot.lock() {
-                *g = Some(BgActionResult::Message {
-                    stopped: stopped_keys,
-                    msg,
-                    failed,
-                });
-            }
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(BgActionResult::Message {
+                stopped: stopped_keys,
+                msg,
+                failed,
+            });
             ctx2.request_repaint();
         });
     }
@@ -2368,9 +2360,10 @@ impl App {
         } else {
             self.router.clear_resident(&m.name);
         }
-        if let Ok(mut g) = self.llama_stats_cache.lock() {
-            *g = None;
-        }
+        *self
+            .llama_stats_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.last_launch = None;
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
@@ -2379,13 +2372,11 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let msg = script::stop_llama_direct(&m);
-            if let Ok(mut g) = slot.lock() {
-                *g = Some(BgActionResult::Message {
-                    stopped: Vec::new(),
-                    msg,
-                    failed: false,
-                });
-            }
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(BgActionResult::Message {
+                stopped: Vec::new(),
+                msg,
+                failed: false,
+            });
             ctx2.request_repaint();
         });
     }
@@ -2441,6 +2432,15 @@ mod main_tests {
         let text = out.lock().unwrap_or_else(|e| e.into_inner());
         assert!(text.len() <= 60_000, "截断后长度应不超过 60KB，实际 {}", text.len());
         assert!(text.contains("第 1599 轮调参"), "应保留最新输出");
+    }
+
+    #[test]
+    fn test_normalize_port_token_strips_leading_zeros_and_whitespace() {
+        assert_eq!(crate::script::normalize_port_token(" 08092 "), "8092");
+        assert_eq!(crate::script::normalize_port_token("00080"), "80");
+        assert_eq!(crate::script::normalize_port_token("0"), "0");
+        assert_eq!(crate::script::normalize_port_token("99999"), "99999");
+        assert_eq!(crate::script::normalize_port_token("   "), "");
     }
 }
 

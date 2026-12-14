@@ -93,9 +93,10 @@ impl App {
                     let v = system::comfyui_version(&p);
                     batch.push(BgUiResult::EngineVer { kind: 2, path: p, ver: v });
                 }
-                if let Ok(mut g) = results.lock() {
-                    g.extend(batch);
-                }
+                results
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(batch);
                 ctx2.request_repaint();
             });
         }
@@ -337,8 +338,8 @@ impl App {
         let strata_info = self
             .strata_slot
             .lock()
-            .ok()
-            .and_then(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
             .unwrap_or_default();
         let probing = self.strata_busy.load(std::sync::atomic::Ordering::SeqCst);
 
@@ -346,8 +347,8 @@ impl App {
         if self
             .strata_engines
             .lock()
-            .map(|g| g.is_none())
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
             && !self
                 .strata_engines_busy
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -358,17 +359,15 @@ impl App {
             std::thread::spawn(move || {
                 let _guard = proc::BusyGuard::new(busy);
                 let list = system::list_strata_engines();
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(list);
-                }
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
                 ctx.request_repaint();
             });
         }
         let engines = self
             .strata_engines
             .lock()
-            .ok()
-            .and_then(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
             .unwrap_or_default();
 
         // 引擎列表头：刷新按钮（下载了新引擎后不用重启就能识别）
@@ -400,20 +399,25 @@ impl App {
                 .strata_engines_busy
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
-            if let Ok(mut g) = self.strata_archs_cache.lock() {
-                *g = None;
-            }
+            *self.strata_archs_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.router_strata_synced = false;
             system::invalidate_strata_archs_cache();
             invalidate_strata_engine_exe_cache();
             let slot = self.strata_engines.clone();
+            let strata_slot = self.strata_slot.clone();
+            let hint = if self.config.strata_path.is_empty() {
+                None
+            } else {
+                Some(self.config.strata_path.clone())
+            };
             let busy = self.strata_engines_busy.clone();
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 let _guard = proc::BusyGuard::new(busy);
                 let list = system::list_strata_engines();
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(list);
-                }
+                let info = system::StrataInfo::probe_with_hint(hint.as_deref());
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
+                *strata_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
                 ctx.request_repaint();
             });
         }
@@ -517,7 +521,12 @@ impl App {
                         .size(11.5),
                 );
             }
-            if let Some(info) = self.strata_latest.lock().ok().and_then(|g| g.clone()) {
+            if let Some(info) = self
+                .strata_latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
                 ui.label(
                     egui::RichText::new(crate::tf!("经由 {}", info.via))
                         .weak()
@@ -546,17 +555,18 @@ impl App {
                 let _guard = proc::BusyGuard::new(busy);
                 let info = system::StrataInfo::probe_with_hint(hint.as_deref());
                 let latest = system::check_strata_latest(token.as_deref(), hint.as_deref());
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(info);
-                }
-                if let Ok(mut g) = latest_slot.lock() {
-                    *g = latest;
-                }
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(info);
+                *latest_slot.lock().unwrap_or_else(|e| e.into_inner()) = latest;
                 ctx.request_repaint();
             });
         }
 
-        if let Some(latest) = self.strata_latest.lock().ok().and_then(|g| g.clone()) {
+        if let Some(latest) = self
+            .strata_latest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             ui.add_space(2.0);
             let blue = egui::Color32::from_rgb(120, 170, 255);
             let amber = egui::Color32::from_rgb(230, 180, 60);
@@ -692,18 +702,10 @@ impl App {
         if strata_clear {
             let prev = std::mem::take(&mut self.config.strata_path);
             if self.save_config() {
-                if let Ok(mut g) = self.strata_slot.lock() {
-                    *g = None;
-                }
-                if let Ok(mut g) = self.strata_engines.lock() {
-                    *g = None;
-                }
-                if let Ok(mut g) = self.strata_archs_cache.lock() {
-                    *g = None;
-                }
-                if let Ok(mut g) = self.strata_latest.lock() {
-                    *g = None;
-                }
+                *self.strata_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.strata_engines.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.strata_archs_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *self.strata_latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.router_strata_synced = false;
                 system::set_strata_hint("");
                 invalidate_strata_engine_exe_cache();
@@ -852,8 +854,8 @@ impl App {
         if self
             .llama_versions
             .lock()
-            .map(|g| g.is_none())
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
             && !self
                 .llama_versions_busy
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -864,17 +866,15 @@ impl App {
             std::thread::spawn(move || {
                 let _guard = proc::BusyGuard::new(vbusy);
                 let list = engine::list_llama_versions();
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(list);
-                }
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
                 ctx.request_repaint();
             });
         }
         let llama_vers = self
             .llama_versions
             .lock()
-            .ok()
-            .and_then(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
             .unwrap_or_default();
         let scanning_llama_vers = self
             .llama_versions_busy
@@ -1069,9 +1069,7 @@ impl App {
             std::thread::spawn(move || {
                 let _guard = proc::BusyGuard::new(vbusy);
                 let list = engine::list_llama_versions();
-                if let Ok(mut g) = slot.lock() {
-                    *g = Some(list);
-                }
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
                 ctx.request_repaint();
             });
         }
@@ -1094,7 +1092,9 @@ impl App {
         }
         if let Some(ver) = delete_llama_ver {
             self.confirm_del_llama_ver = None;
-            if !self
+            if self.any_llama_active() || self.engine_action_busy() {
+                self.set_msg(i18n::t("请先停止正在运行的 llama.cpp 模型，再删除引擎版本"), true);
+            } else if !self
                 .bg_ui_busy
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
@@ -1148,15 +1148,16 @@ impl App {
                         let _guard = proc::BusyGuard::new(busy);
                         let res = engine::delete_llama_version(&del_path)
                             .map(|()| engine::list_llama_versions());
-                        if let Ok(mut g) = results.lock() {
-                            g.push(BgUiResult::LlamaVersionDeleted {
+                        results
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(BgUiResult::LlamaVersionDeleted {
                                 label,
                                 was_active,
                                 prev_llama_path,
                                 fallback_llama_path,
                                 res,
                             });
-                        }
                         ctx2.request_repaint();
                     });
                 } else {
@@ -1261,7 +1262,7 @@ impl App {
         }
 
         if act_llama {
-            if self.any_llama_active() {
+            if self.any_llama_active() || self.engine_action_busy() {
                 self.set_msg(i18n::t("请先停止正在运行的 llama.cpp 模型，再更新引擎"), true);
             } else {
                 match engine::spawn_llama_update() {
@@ -1281,7 +1282,7 @@ impl App {
             }
         }
         if act_strata {
-            if self.any_strata_active() {
+            if self.any_strata_active() || self.engine_action_busy() {
                 self.set_msg(i18n::t("有 Strata 模型正在运行或加载中，请先停止后再更新引擎"), true);
             } else {
                 match engine::spawn_strata_install() {

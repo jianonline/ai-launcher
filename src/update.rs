@@ -103,13 +103,13 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<b
     #[cfg(target_os = "macos")]
     let (ok, out) = {
         let mut cmd = hidden(sys_tool("shasum"));
-        cmd.args(["-a", "256"]).arg(path);
+        cmd.args(["-a", "256", "--"]).arg(path);
         crate::system::run_cmd_timeout(cmd, timeout, false)
     };
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let (ok, out) = {
         let mut cmd = hidden(sys_tool("sha256sum"));
-        cmd.arg(path);
+        cmd.arg("--").arg(path);
         crate::system::run_cmd_timeout(cmd, timeout, false)
     };
 
@@ -159,6 +159,26 @@ pub(crate) fn build_curl_download_args(part: &Path, url: &str, resume: bool) -> 
     args.push(part.to_string_lossy().into_owned());
     args.push(url.to_string());
     args
+}
+
+/// 若已有断点续传 `.part` 文件的前 4 字节不符合可执行文件/压缩包魔数（例如前次中断写进了网关 HTML 错误页），
+/// 直接删除该损坏分片并返回 `true`，避免 `curl -C -` 续传完整大文件后才在末尾校验失败。
+pub(crate) fn discard_corrupt_part_magic(part: &Path) -> bool {
+    if !part.is_file() {
+        return false;
+    }
+    let mut head = [0u8; 4];
+    let n = {
+        use std::io::Read;
+        std::fs::File::open(part)
+            .and_then(|mut f| f.read(&mut head))
+            .unwrap_or(0)
+    };
+    if n >= 4 && !has_valid_exe_magic(&head[..n]) {
+        let _ = std::fs::remove_file(part);
+        return true;
+    }
+    false
 }
 
 /// 用 curl 下载资产到 dest；校验大小、可执行文件魔数（仅读前 4 字节）与 SHA-256 后
@@ -239,6 +259,9 @@ pub fn download_asset(
         }
     }
     if !dest.exists() {
+        let _ = discard_corrupt_part_magic(&part);
+    }
+    if !dest.exists() {
         // 两端都用 curl：Windows 10 1803+ 自带 System32\curl.exe，且 curl 会
         // 正确读取 HTTPS_PROXY 环境变量。公开 Release 资产下载不附加认证头，
         // 既避免凭据暴露在命令行，也防止重定向到对象存储时触发 400 拒绝。
@@ -246,11 +269,15 @@ pub fn download_asset(
         let mut last_err = String::from("下载失败（未执行）");
         let mut downloaded = false;
         let mut disable_resume = false;
-        let proxy_clean = proxy.map(str::trim).filter(|s| !s.is_empty());
+        let proxy_clean: Option<String> = proxy
+            .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         for _attempt in 0..3u32 {
+            let _ = discard_corrupt_part_magic(&part);
             let mut cmd = hidden(sys_tool("curl"));
             cmd.args(build_curl_download_args(&part, url, !disable_resume));
-            if let Some(p) = proxy_clean {
+            if let Some(ref p) = proxy_clean {
                 cmd.env("HTTPS_PROXY", p)
                     .env("https_proxy", p)
                     .env("HTTP_PROXY", p)
@@ -458,7 +485,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                        else \
                          echo \"open new app failed, rolling back\"; \
                          if [ \"$elevated\" = \"1\" ]; then \
-                           osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'do shell script (\"rm -rf \" & p_app & \" && mv -f \" & p_bak & \" \" & p_app) with administrator privileges' -e 'end run' \"$bak\" '{app}' 2>/dev/null || true; \
+                           osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'do shell script (\"rm -rf \" & p_app & \" && (mv -f \" & p_bak & \" \" & p_app & \" 2>/dev/null || ditto \" & p_bak & \" \" & p_app & \")\") with administrator privileges' -e 'end run' \"$bak\" '{app}' 2>/dev/null || true; \
                          else \
                            rm -rf '{app}' 2>/dev/null || true; \
                            mv -f \"$bak\" '{app}' 2>/dev/null || true; \
@@ -507,7 +534,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                      nohup '{exe}' >/dev/null 2>&1 & \
                    fi; \
                  else \
-                   rm -f '{exe}.new' '{tmp}'; rm -rf \"$stage\"; \
+                   rm -f '{exe}.new' '{tmp}' \"$bak\"; rm -rf \"$stage\"; \
                    nohup '{exe}' >/dev/null 2>&1 & \
                  fi; \
                else \
@@ -540,7 +567,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                nohup '{exe}' >/dev/null 2>&1 & \
              fi; \
            else \
-             rm -f '{exe}.new' '{tmp}'; \
+             rm -f '{exe}.new' '{tmp}' \"$bak\"; \
              nohup '{exe}' >/dev/null 2>&1 & \
            fi; \
          else \
@@ -821,6 +848,32 @@ mod tests {
         assert_eq!(sz, valid_bytes.len() as u64);
         assert!(!skipped, "纯空白摘要应视为未提供摘要，而非 hash_skipped=true");
         let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn discard_corrupt_part_magic_removes_html_and_keeps_valid() {
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let bad = std::env::temp_dir().join(format!("ai-launcher-bad-part-{}-{}.part", std::process::id(), tag));
+        std::fs::write(&bad, b"<!DOCTYPE html>502").unwrap();
+        assert!(discard_corrupt_part_magic(&bad));
+        assert!(!bad.exists());
+
+        let good = std::env::temp_dir().join(format!("ai-launcher-good-part-{}-{}.part", std::process::id(), tag));
+        #[cfg(target_os = "windows")]
+        let valid_prefix: &[u8] = b"MZ\x90\x00partial";
+        #[cfg(target_os = "linux")]
+        let valid_prefix: &[u8] = b"\x7fELFpartial";
+        #[cfg(target_os = "macos")]
+        let valid_prefix: &[u8] = b"PK\x03\x04partial";
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let valid_prefix: &[u8] = b"valid";
+        std::fs::write(&good, valid_prefix).unwrap();
+        assert!(!discard_corrupt_part_magic(&good));
+        assert!(good.exists());
+        let _ = std::fs::remove_file(&good);
     }
 
     /// 真实下载 v1.2.3 的 Windows 资产（网络用例，默认跳过）。

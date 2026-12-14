@@ -1731,6 +1731,9 @@ fn write_tune_params_into(dst_params: &mut crate::model_store::ModelParams, tp: 
             *dst = v.to_string();
         }
     }
+    if !tp.api_key.trim().is_empty() {
+        dst_params.no_api_key = false;
+    }
     match tp.vision.trim().to_ascii_lowercase().as_str() {
         "cpu" => dst_params.vision = "cpu".to_string(),
         "off" => dst_params.vision = "off".to_string(),

@@ -182,10 +182,29 @@ mod library_tests {
             &manifest,
             r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:deadbeef"}]}"#,
         );
+        // 5 段路径（如 hf.co/<owner>/<repo>/<quant>）必须保留末尾量化标签，避免同名冲突
+        let hf_dir = base
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("hf.co")
+            .join("bartowski")
+            .join("Qwen2.5-7B-GGUF");
+        let _ = std::fs::create_dir_all(&hf_dir);
+        let blob2 = blobs_dir.join("sha256-cafebabe");
+        let _ = std::fs::write(&blob2, b"GGUF\x03\x00\x00\x00");
+        let _ = std::fs::write(
+            hf_dir.join("Q4_K_M"),
+            r#"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:cafebabe"}]}"#,
+        );
         let got = collect_ollama_models_in(&base);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].0, "ollama/qwen2.5-7b");
-        assert_eq!(got[0].1, blob);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().any(|(n, p)| n == "ollama/qwen2.5-7b" && p == &blob));
+        assert!(
+            got.iter()
+                .any(|(n, p)| n == "ollama/hf.co-bartowski-Qwen2.5-7B-GGUF-Q4_K_M" && p == &blob2),
+            "5 段路径应保留量化标签: {:?}",
+            got
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

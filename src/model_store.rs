@@ -289,7 +289,9 @@ impl LlamaModel {
             .eq_ignore_ascii_case(curr.reasoning_effort.trim())
         {
             let e = curr.reasoning_effort.trim().to_ascii_lowercase();
-            if active_is_strata || matches!(e.as_str(), "" | "off" | "low" | "high" | "xhigh") {
+            if active_is_strata
+                || matches!(e.as_str(), "" | "off" | "low" | "medium" | "high" | "xhigh")
+            {
                 other.reasoning_effort = e;
             }
         }
@@ -539,7 +541,7 @@ impl LlamaModel {
         }
         if np.reasoning_effort.trim().is_empty() {
             let eff = old.reasoning_effort.trim().to_ascii_lowercase();
-            if matches!(eff.as_str(), "off" | "low" | "high" | "xhigh") {
+            if matches!(eff.as_str(), "off" | "low" | "medium" | "high" | "xhigh") {
                 np.reasoning_effort = eff;
             }
         }
@@ -909,6 +911,14 @@ impl ModelStore {
                             {
                                 m.engine = "strata".to_string();
                             }
+                            // 自愈手工编辑或历史配置中的脏端口（前导零/空白/非法字符）
+                            m.port = crate::script::normalize_port_token(&m.port);
+                            for prof in [&mut m.llama_profile, &mut m.strata_profile]
+                                .into_iter()
+                                .flatten()
+                            {
+                                prof.port = crate::script::normalize_port_token(&prof.port);
+                            }
                         }
                         return store;
                     }
@@ -992,6 +1002,7 @@ impl ModelStore {
     /// 新增或更新自定义调参预设（按 engine + name 不区分大小写去重；空名称直接忽略）。
     pub fn upsert_preset(&mut self, mut preset: TunePreset) {
         preset.name = preset.name.trim().to_string();
+        preset.engine = preset.engine.trim().to_ascii_lowercase();
         if preset.name.is_empty() {
             return;
         }
@@ -1007,6 +1018,8 @@ impl ModelStore {
 
     /// 删除指定引擎下的自定义预设（返回是否实际删除）。
     pub fn remove_preset(&mut self, engine: &str, name: &str) -> bool {
+        let engine = engine.trim();
+        let name = name.trim();
         let before = self.presets.len();
         self.presets.retain(|p| {
             !(p.engine.eq_ignore_ascii_case(engine) && p.name.eq_ignore_ascii_case(name))
@@ -1169,14 +1182,15 @@ mod tests {
         let mut p2 = p1;
         p2.spec_draft_n_max = "3".into();
         store.upsert_preset(TunePreset {
-            name: "qwen4-128k".into(),
-            engine: "llama".into(),
+            name: " qwen4-128k ".into(),
+            engine: " LLAMA ".into(),
             params: p2,
         });
         assert_eq!(store.presets.len(), 1, "同名不区分大小写应覆盖而非重复");
+        assert_eq!(store.presets[0].engine, "llama");
         assert_eq!(store.presets[0].params.spec_draft_n_max, "3");
 
-        assert!(store.remove_preset("llama", "Qwen4-128K"));
+        assert!(store.remove_preset(" llama ", " Qwen4-128K "));
         assert!(store.presets.is_empty());
     }
 
@@ -1318,13 +1332,14 @@ mod tests {
         m.params.ngl = "99".into();
         m.sync_active_profile();
 
-        // 在 llama 舱里修改相通参数 ctx / kv / vision / parallel / shard / reasoning / api_key
+        // 在 llama 舱里修改相通参数 ctx / kv / vision / parallel / shard / reasoning / reasoning_effort / api_key
         m.params.ctx = "131072".into();
         m.params.kv = "q4_0".into();
         m.params.vision = "off".into();
         m.params.parallel = "2".into();
         m.params.shard = "E:/models/ng-new.gguf".into();
         m.params.reasoning = "on".into();
+        m.params.reasoning_effort = "medium".into();
         m.params.api_key = "sk-shared".into();
         m.sync_active_profile();
 
@@ -1337,6 +1352,7 @@ mod tests {
         assert_eq!(m.params.parallel, "2");
         assert_eq!(m.params.ngram, "E:/models/ng-new.gguf");
         assert_eq!(m.params.reasoning, "on");
+        assert_eq!(m.params.reasoning_effort, "medium");
         assert_eq!(m.params.api_key, "sk-shared");
         assert_eq!(m.params.turbo, "turbo");
         assert_eq!(m.params.extra, "--strata-only");

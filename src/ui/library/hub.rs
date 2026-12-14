@@ -187,8 +187,8 @@ impl App {
                     let prog = self
                         .hub_dl_progress
                         .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default();
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     let frac = if prog.total_all > 0 && prog.total_files > 1 {
                         (prog.total_done as f32 / prog.total_all as f32).clamp(0.0, 1.0)
                     } else if prog.current_total > 0 {
@@ -271,14 +271,15 @@ impl App {
                             std::thread::spawn(move || {
                                 let _guard = proc::BusyGuard::new(busy);
                                 let files = crate::model_hub::fetch_repo_files(&target, &proxy, &hf_token);
-                                if let Ok(mut g) = results.lock() {
-                                    g.push(BgUiResult::HubRepoFiles {
+                                results
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .push(BgUiResult::HubRepoFiles {
                                         label,
                                         repo_id,
                                         files,
                                         preselect_file: preselect,
                                     });
-                                }
                                 ctx2.request_repaint();
                             });
                         }
@@ -326,7 +327,8 @@ impl App {
                         base_root
                     };
                     let total_all: u64 = queue.iter().fold(0u64, |acc, it| acc.saturating_add(it.size));
-                    if let Ok(mut g) = self.hub_dl_progress.lock() {
+                    {
+                        let mut g = self.hub_dl_progress.lock().unwrap_or_else(|e| e.into_inner());
                         g.active = true;
                         g.file_idx = 1;
                         g.total_files = queue.len();
@@ -348,7 +350,8 @@ impl App {
                     self.set_msg(i18n::t("已开始后台断点续传下载…"), false);
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(busy);
-                        if let Ok(mut g) = prog.lock() {
+                        {
+                            let mut g = prog.lock().unwrap_or_else(|e| e.into_inner());
                             g.active = true;
                             g.total_files = queue.len();
                             g.total_done = 0;
@@ -361,7 +364,12 @@ impl App {
                         let mut err_out: Option<String> = None;
                         let mut completed_before: u64 = 0;
                         for (idx, item) in queue.iter().enumerate() {
-                            if let Ok(mut g) = prog.lock() {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                err_out = Some(i18n::t("已取消下载").to_string());
+                                break;
+                            }
+                            {
+                                let mut g = prog.lock().unwrap_or_else(|e| e.into_inner());
                                 g.file_idx = idx + 1;
                                 g.current_name = item.name.clone();
                                 g.current_done = 0;
@@ -420,7 +428,8 @@ impl App {
                                 }
                             }
                         }
-                        if let Ok(mut g) = prog.lock() {
+                        {
+                            let mut g = prog.lock().unwrap_or_else(|e| e.into_inner());
                             g.active = false;
                         }
                         let scanned_models = if err_out.is_none() {
@@ -436,13 +445,13 @@ impl App {
                         } else {
                             Vec::new()
                         };
-                        if let Ok(mut g) = results.lock() {
-                            g.push(BgUiResult::HubDownloadDone {
+                        results.lock().unwrap_or_else(|e| e.into_inner()).push(
+                            BgUiResult::HubDownloadDone {
                                 scanned_models,
                                 mmproj_path,
                                 error: err_out,
-                            });
-                        }
+                            },
+                        );
                         ctx2.request_repaint();
                     });
                 }

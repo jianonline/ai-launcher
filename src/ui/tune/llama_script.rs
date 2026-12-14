@@ -650,7 +650,29 @@ impl App {
                 false,
             ));
         }
-        let params_snapshot = params.clone();
+        let trim_tune = |mut tp: TuneParams| -> TuneParams {
+            tp.ctx = tp.ctx.trim().to_string();
+            tp.kv = tp.kv.trim().to_string();
+            tp.ngl = tp.ngl.trim().to_string();
+            tp.threads = tp.threads.trim().to_string();
+            tp.batch = tp.batch.trim().to_string();
+            tp.ubatch = tp.ubatch.trim().to_string();
+            tp.parallel = tp.parallel.trim().to_string();
+            tp.n_cpu_moe = tp.n_cpu_moe.trim().to_string();
+            tp.fit_target = tp.fit_target.trim().to_string();
+            tp.fit_ctx = tp.fit_ctx.trim().to_string();
+            tp.cache_ram = tp.cache_ram.trim().to_string();
+            tp.cache_reuse = tp.cache_reuse.trim().to_string();
+            tp.reasoning_budget = tp.reasoning_budget.trim().to_string();
+            tp.spec_draft_n_max = tp.spec_draft_n_max.trim().to_string();
+            tp.split_mode = tp.split_mode.trim().to_string();
+            tp.main_gpu = tp.main_gpu.trim().to_string();
+            tp.api_key = tp.api_key.trim().to_string();
+            tp.mmproj = tp.mmproj.trim().to_string();
+            tp.shard = tp.shard.trim().to_string();
+            tp
+        };
+        let params_snapshot = trim_tune(params.clone());
         if pick_script_mmproj {
             let sk = key.clone();
             self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForScript {
@@ -669,13 +691,24 @@ impl App {
             && self.autosave_ready(ui.ctx())
             && self.tune_autosave_retry_ready(ui.ctx())
         {
-            let trimmed_key = params_snapshot.api_key.trim();
-            if script::valid_api_key(trimmed_key) {
+            if script::valid_api_key(&params_snapshot.api_key) {
+                let prev_saved = self.tune_saved.clone();
                 let content = s.read_content();
                 let new_content = script::apply_tune(&content, &params_snapshot);
                 if new_content != content {
                     match s.write_content(&new_content) {
                         Ok(_) => {
+                            if let Some(prev) = prev_saved {
+                                if prev.mmproj != params_snapshot.mmproj {
+                                    invalidate_file_exists_cache(&prev.mmproj);
+                                    invalidate_file_exists_cache(&params_snapshot.mmproj);
+                                }
+                                if prev.shard != params_snapshot.shard {
+                                    invalidate_file_exists_cache(&prev.shard);
+                                    invalidate_file_exists_cache(&params_snapshot.shard);
+                                }
+                            }
+                            self.tune_params = Some(params_snapshot.clone());
                             self.tune_saved = Some(params_snapshot);
                             self.clear_tune_autosave_retry();
                             invalidate_script_health_cache(&s.path);
@@ -687,6 +720,7 @@ impl App {
                         }
                     }
                 } else {
+                    self.tune_params = Some(params_snapshot.clone());
                     self.tune_saved = Some(params_snapshot);
                     self.clear_tune_autosave_retry();
                 }
@@ -699,6 +733,7 @@ impl App {
             }
         }
         if let Some((name, tp)) = save_llama_preset {
+            let tp = trim_tune(tp);
             let prev_presets = self.model_store.presets.clone();
             self.model_store.upsert_preset(model_store::TunePreset {
                 name: name.clone(),
@@ -713,8 +748,8 @@ impl App {
             }
         }
         if let Some((mname, tp)) = sync_to_model {
-            let trimmed_key = tp.api_key.trim();
-            if !script::valid_api_key(trimmed_key) {
+            let tp = trim_tune(tp);
+            if !script::valid_api_key(&tp.api_key) {
                 tune_pending_msg = Some((
                     i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
                     true,

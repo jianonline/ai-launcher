@@ -240,9 +240,9 @@ pub(crate) fn is_safe_browser_url(url: &str) -> bool {
     if u.is_empty() || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    let rest = if u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://") {
+    let rest = if u.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")) {
         &u[7..]
-    } else if u.len() >= 8 && u[..8].eq_ignore_ascii_case("https://") {
+    } else if u.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
         &u[8..]
     } else {
         return false;

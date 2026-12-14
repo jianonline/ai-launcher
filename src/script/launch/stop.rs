@@ -58,6 +58,7 @@ pub(crate) fn is_killable_engine_proc(
         || name == "sh";
     if is_generic {
         return cmd.contains("llama-server")
+            || cmd.contains("llama_server")
             || cmd.contains("strata")
             || cmd.contains("server.py")
             || cmd.contains("comfyui")
@@ -152,13 +153,15 @@ pub(crate) fn model_file_stem(path: &str) -> Option<String> {
 pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     flush_usage();
     let mkey = format!("m:{}", model.name);
-    let port = port_override_for(&mkey).unwrap_or_else(|| {
-        if model.port.trim().is_empty() {
+    let raw_port = port_override_for(&mkey).unwrap_or_else(|| model.port.clone());
+    let port = {
+        let norm = normalize_port_token(&raw_port);
+        if norm.is_empty() {
             model_default_port(model).to_string()
         } else {
-            model.port.trim().to_string()
+            norm
         }
-    });
+    };
     let model_stem = model_file_stem(&model.path);
     let mut killed = kill_launch_pid(&mkey);
     clear_launch_mark(&mkey);
@@ -178,16 +181,18 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     } else if !killed {
         #[cfg(not(target_os = "windows"))]
         {
-            let p_str = port.trim();
-            if p_str.parse::<u16>().is_ok_and(|n| n > 0) {
-                let pat = if resolve_engine(model) == "strata" {
-                    format!("(strata|serve/server\\.py|serve\\.server|server\\.py|llama-server).*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
-                } else {
-                    format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
-                };
-                let mut pk = crate::proc::hidden("pkill");
-                pk.args(["-f", &pat]);
-                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+            if let Ok(port_num) = port.trim().parse::<u16>() {
+                if port_num > 0 {
+                    let p_str = port_num.to_string();
+                    let pat = if resolve_engine(model) == "strata" {
+                        format!("(strata|serve/server\\.py|serve\\.server|server\\.py|llama-server).*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
+                    } else {
+                        format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
+                    };
+                    let mut pk = crate::proc::hidden("pkill");
+                    pk.args(["-f", &pat]);
+                    let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+                }
             }
         }
     }
@@ -257,10 +262,9 @@ pub fn stop_script(s: &ModelScript) -> String {
         //    关键：所有参数经环境变量传入，且明确排除 `$_.ProcessId -ne $PID`，
         //    防止 PowerShell 自身命令行命中脚本名而在循环中途自杀导致后续进程漏杀。
         let raw_port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
-        let port = if raw_port.trim().parse::<u16>().is_ok_and(|n| n > 0) {
-            raw_port.trim().to_string()
-        } else {
-            String::new()
+        let port = match raw_port.trim().parse::<u16>() {
+            Ok(n) if n > 0 => n.to_string(),
+            _ => String::new(),
         };
         let script_path = s.path.display().to_string();
         let lan_copy = lan_copy_filename(s);
@@ -317,17 +321,19 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
         let mut killed = kill_launch_pid(&skey);
         // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
         // 所以先按「实际监听的端口」把进程收掉。
-        let port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
+        let port = normalize_port_token(&port_override_for(&skey).unwrap_or_else(|| s.port.clone()));
         let mut foreign_on_port = false;
-        if let Some((p, pname)) = port_proc(&port) {
-            if p != std::process::id() {
-                let snap = crate::system::all_processes();
-                let cmdline = find_cmdline_for_pid(&snap, p);
-                if is_killable_engine_proc(&pname, &cmdline, None) {
-                    kill_pid_tree(p);
-                    killed = true;
-                } else {
-                    foreign_on_port = true;
+        if !port.is_empty() {
+            if let Some((p, pname)) = port_proc(&port) {
+                if p != std::process::id() {
+                    let snap = crate::system::all_processes();
+                    let cmdline = find_cmdline_for_pid(&snap, p);
+                    if is_killable_engine_proc(&pname, &cmdline, None) {
+                        kill_pid_tree(p);
+                        killed = true;
+                    } else {
+                        foreign_on_port = true;
+                    }
                 }
             }
         }
@@ -347,43 +353,44 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                 false,
             );
         }
-        let port_ok = port.trim().parse::<u16>().is_ok_and(|n| n > 0);
-        if !killed && !foreign_on_port && port_ok {
-            let p_str = port.trim();
-            if s.kind == ScriptKind::Llama {
-                let mut pk = crate::proc::hidden("pkill");
-                pk.args([
-                    "-f",
-                    &format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str),
-                ]);
-                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
-            } else if s.kind == ScriptKind::Strata {
-                let mut pk = crate::proc::hidden("pkill");
-                pk.args([
-                    "-f",
-                    &format!(
-                        r#"(strata|serve/server\.py|serve\.server|server\.py).*(--port|-p)(=|[[:space:]]+)["']?{}["']?([[:space:]]|$)"#,
-                        p_str
-                    ),
-                ]);
-                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
-            } else if s.kind == ScriptKind::Sd {
-                let mut pk = crate::proc::hidden("pkill");
-                pk.args([
-                    "-f",
-                    &format!(r"main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
-                ]);
-                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
-            } else if s.kind == ScriptKind::Diffusers {
-                let mut pk = crate::proc::hidden("pkill");
-                pk.args([
-                    "-f",
-                    &format!(
-                        r"(sd-server|serve_saya\.py|diffusers|(^|/)sd[[:space:]]).*--port(=|[[:space:]]+){}([[:space:]]|$)",
-                        p_str
-                    ),
-                ]);
-                let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+        if !killed && !foreign_on_port && !port.is_empty() {
+            let p_str = &port;
+            {
+                if s.kind == ScriptKind::Llama {
+                    let mut pk = crate::proc::hidden("pkill");
+                    pk.args([
+                        "-f",
+                        &format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str),
+                    ]);
+                    let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+                } else if s.kind == ScriptKind::Strata {
+                    let mut pk = crate::proc::hidden("pkill");
+                    pk.args([
+                        "-f",
+                        &format!(
+                            r#"(strata|serve/server\.py|serve\.server|server\.py).*(--port|-p)(=|[[:space:]]+)["']?{}["']?([[:space:]]|$)"#,
+                            p_str
+                        ),
+                    ]);
+                    let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+                } else if s.kind == ScriptKind::Sd {
+                    let mut pk = crate::proc::hidden("pkill");
+                    pk.args([
+                        "-f",
+                        &format!(r"main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                    ]);
+                    let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+                } else if s.kind == ScriptKind::Diffusers {
+                    let mut pk = crate::proc::hidden("pkill");
+                    pk.args([
+                        "-f",
+                        &format!(
+                            r"(sd-server|serve_saya\.py|diffusers|(^|/)sd[[:space:]]).*--port(=|[[:space:]]+){}([[:space:]]|$)",
+                            p_str
+                        ),
+                    ]);
+                    let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
+                }
             }
         }
         clear_port_override(&skey);

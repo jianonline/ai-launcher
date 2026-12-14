@@ -828,8 +828,19 @@ fn parse_meta(content: &str, key: &str) -> Option<String> {
     None
 }
 
-fn is_valid_port_str(s: &str) -> bool {
-    !s.is_empty() && s.parse::<u16>().is_ok_and(|n| n > 0)
+/// 将端口字符串归一化为规范十进制端口（去掉前后空白与前导零，如 `" 08092 "` → `"8092"`）；
+/// 若不是合法的 1..=65535 端口则回退返回 `s.trim()`。
+pub(crate) fn normalize_port_token(s: &str) -> String {
+    let t = s.trim();
+    match t.parse::<u16>() {
+        Ok(n) if n > 0 => n.to_string(),
+        _ => t.to_string(),
+    }
+}
+
+pub(in crate::script) fn parse_valid_port(s: &str) -> Option<String> {
+    let t = s.trim();
+    t.parse::<u16>().ok().filter(|&n| n > 0).map(|n| n.to_string())
 }
 
 /// 脚本里实际配置的端口（@port / PORT= / --port），解析不到时用该组的默认端口。
@@ -848,9 +859,8 @@ pub fn configured_port(s: &ModelScript) -> String {
 fn parse_port(content: &str) -> Option<String> {
     // 优先读 @port 元数据
     if let Some(p) = parse_meta(content, "@port") {
-        let p = p.trim();
-        if is_valid_port_str(p) {
-            return Some(p.to_string());
+        if let Some(norm) = parse_valid_port(&p) {
+            return Some(norm);
         }
     }
     // 找 PORT=xxx（兼容 .sh 的 PORT=8092 和 .bat 的 set "PORT=8292"）
@@ -859,12 +869,12 @@ fn parse_port(content: &str) -> Option<String> {
         if v.contains(":-") {
             if let Some(start) = v.rfind(":-") {
                 let num = v[start + 2..].trim_matches('}').trim();
-                if is_valid_port_str(num) {
-                    return Some(num.to_string());
+                if let Some(norm) = parse_valid_port(num) {
+                    return Some(norm);
                 }
             }
-        } else if is_valid_port_str(v.trim()) {
-            return Some(v.trim().to_string());
+        } else if let Some(norm) = parse_valid_port(&v) {
+            return Some(norm);
         }
     }
     // 兜底：非注释命令行里的 --port N / --port=N / "--port" "8080"
@@ -874,8 +884,8 @@ fn parse_port(content: &str) -> Option<String> {
             continue;
         }
         if let Some(p) = cli_port_value(line) {
-            if is_valid_port_str(&p) {
-                return Some(p);
+            if let Some(norm) = parse_valid_port(&p) {
+                return Some(norm);
             }
         }
     }

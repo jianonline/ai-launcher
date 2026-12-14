@@ -327,9 +327,9 @@ fn walk_ollama_manifests(
             .filter_map(|c| c.as_os_str().to_str().map(str::to_string))
             .collect();
         let friendly = if comps.len() >= 4 && comps[1] == "library" {
-            format!("{}-{}", comps[2], comps[3])
+            comps[2..].join("-")
         } else if comps.len() >= 4 {
-            format!("{}-{}-{}", comps[1], comps[2], comps[3])
+            comps[1..].join("-")
         } else {
             comps.join("-")
         };
@@ -445,12 +445,13 @@ impl App {
                     }
                 }
             }
-            if let Ok(mut g) = results.lock() {
-                g.push(BgUiResult::ScannedImportModels {
+            results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgUiResult::ScannedImportModels {
                     items,
                     from_folder: true,
                 });
-            }
             ctx2.request_repaint();
         });
     }
@@ -480,9 +481,10 @@ impl App {
             for p in paths {
                 items.push(probe_scanned_model(p));
             }
-            if let Ok(mut g) = results.lock() {
-                g.push(BgUiResult::StartupSyncModels(items));
-            }
+            results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgUiResult::StartupSyncModels(items));
             ctx2.request_repaint();
         });
     }
@@ -513,9 +515,10 @@ impl App {
             for p in paths {
                 items.push(probe_scanned_model(p));
             }
-            if let Ok(mut g) = results.lock() {
-                g.push(BgUiResult::ScannedImportModels { items, from_folder });
-            }
+            results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(BgUiResult::ScannedImportModels { items, from_folder });
             ctx2.request_repaint();
         });
     }
@@ -599,31 +602,40 @@ impl App {
             let is_strata = is_strata_ext
                 || (!item.arch.is_empty() && script::engine_for_arch(&item.arch) == "strata");
             let router_port_eff = if self.config.router_enabled {
-                let rp = self.config.router_port.trim();
-                if rp.is_empty() { "8000" } else { rp }
+                let rp = script::normalize_port_token(&self.config.router_port);
+                if rp.is_empty() {
+                    "8000".to_string()
+                } else {
+                    rp
+                }
             } else {
-                ""
+                String::new()
             };
+            let lan_chat = script::normalize_port_token(&self.config.lan_port_chat);
+            let lan_strata = script::normalize_port_token(&self.config.lan_port_strata);
+            let lan_draw = script::normalize_port_token(&self.config.lan_port_draw);
             // 端口自动避开已占用的（Strata 从 8192 起，llama.cpp 从 8092 起，同时避开留空默认端口、运行覆盖端口、脚本与局域网/路由端口）
             let mut port = if is_strata { 8192u16 } else { 8092u16 };
             while port < u16::MAX {
                 let ps = port.to_string();
                 let taken = self.model_store.models.iter().any(|m| {
-                    let mp = if m.port.trim().is_empty() {
+                    let mp_norm = script::normalize_port_token(&m.port);
+                    let mp = if mp_norm.is_empty() {
                         script::model_default_port(m)
                     } else {
-                        m.port.trim()
+                        mp_norm.as_str()
                     };
                     mp == ps
                         || script::port_override_for(&format!("m:{}", m.name))
-                            .is_some_and(|ov| ov.trim() == ps)
+                            .is_some_and(|ov| script::normalize_port_token(&ov) == ps)
                 }) || self.scripts.iter().any(|s| {
-                    s.port.trim() == ps
+                    script::normalize_port_token(&s.port) == ps
+                        || script::normalize_port_token(&script::configured_port(s)) == ps
                         || script::port_override_for(&script::script_key(s))
-                            .is_some_and(|ov| ov.trim() == ps)
-                }) || self.config.lan_port_chat.trim() == ps
-                    || self.config.lan_port_strata.trim() == ps
-                    || self.config.lan_port_draw.trim() == ps
+                            .is_some_and(|ov| script::normalize_port_token(&ov) == ps)
+                }) || lan_chat == ps
+                    || lan_strata == ps
+                    || lan_draw == ps
                     || (!router_port_eff.is_empty() && router_port_eff == ps);
                 if !taken {
                     break;

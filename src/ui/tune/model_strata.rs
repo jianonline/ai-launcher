@@ -24,10 +24,11 @@ impl App {
                     self.edit_key = Some(mkey);
                     self.edit_path = m.path.clone();
                     self.edit_mmproj = m.mmproj.clone();
-                    self.edit_port = if m.port.is_empty() {
+                    let norm_port = script::normalize_port_token(&m.port);
+                    self.edit_port = if norm_port.is_empty() {
                         script::model_default_port(m).to_string()
                     } else {
-                        m.port.clone()
+                        norm_port
                     };
                     self.edit_note = m.note.clone();
                     self.edit_tags = m.tags.join(", ");
@@ -157,6 +158,8 @@ impl App {
                                     self.edit_mmproj = new_mmproj;
                                     invalidate_matched_strata_cfg_cache();
                                     self.strata_cfg_path = Some(cfg_path.to_path_buf());
+                                    self.strata_meta_path = None;
+                                    self.strata_params_num = None;
                                     self.strata_extra_cfg =
                                         script::load_strata_extra_from_config(cfg_path)
                                             .unwrap_or_default();

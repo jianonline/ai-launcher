@@ -293,39 +293,48 @@ impl App {
             );
         }
         if do_fix {
-            let issues = self.path_issues.clone();
-            let mut ok = 0usize;
-            let mut bad: Vec<String> = Vec::new();
-            for sc in self.scripts.clone() {
-                match script::fix_script_paths(&sc, &issues) {
-                    Ok(n) => {
-                        if n > 0 {
-                            invalidate_script_health_cache(&sc.path);
-                        }
-                        ok += n;
-                    }
-                    Err(e) => bad.push(format!("{}: {}", sc.name, e)),
-                }
-            }
-            self.refresh();
-            if bad.is_empty() {
-                self.path_issues.clear();
-                self.set_msg(
-                    crate::tf!("已修正 {} 处引用（原文件已备份为 .bak）", ok),
-                    false,
-                );
+            if self.engine_action_busy() {
+                self.set_msg(i18n::t("正在启动或切换中，请稍后再修正脚本引用"), true);
             } else {
-                let (lp, sp, cp, tp) = (
-                    script::llama_dir_resolved(&self.config.llama_path),
-                    self.config.sd_path.clone(),
-                    self.config.comfy_path.clone(),
-                    self.config.strata_path.clone(),
-                );
-                self.path_issues = script::check_script_paths(&self.scripts, &lp, &sp, &cp, &tp);
-                self.set_msg(
-                    crate::tf!("修正 {} 处，失败：{}", ok, bad.join("; ")),
-                    true,
-                );
+                let issues = self.path_issues.clone();
+                let mut ok = 0usize;
+                let mut bad: Vec<String> = Vec::new();
+                for sc in self.scripts.clone() {
+                    let skey = script::script_key(&sc);
+                    if sc.running || sc.loading || self.launching.contains(&skey) {
+                        bad.push(format!("{}: {}", sc.name, i18n::t("运行中已跳过")));
+                        continue;
+                    }
+                    match script::fix_script_paths(&sc, &issues) {
+                        Ok(n) => {
+                            if n > 0 {
+                                invalidate_script_health_cache(&sc.path);
+                            }
+                            ok += n;
+                        }
+                        Err(e) => bad.push(format!("{}: {}", sc.name, e)),
+                    }
+                }
+                self.refresh();
+                if bad.is_empty() {
+                    self.path_issues.clear();
+                    self.set_msg(
+                        crate::tf!("已修正 {} 处引用（原文件已备份为 .bak）", ok),
+                        false,
+                    );
+                } else {
+                    let (lp, sp, cp, tp) = (
+                        script::llama_dir_resolved(&self.config.llama_path),
+                        self.config.sd_path.clone(),
+                        self.config.comfy_path.clone(),
+                        self.config.strata_path.clone(),
+                    );
+                    self.path_issues = script::check_script_paths(&self.scripts, &lp, &sp, &cp, &tp);
+                    self.set_msg(
+                        crate::tf!("修正 {} 处，失败：{}", ok, bad.join("; ")),
+                        true,
+                    );
+                }
             }
         }
         if self.path_issues.is_empty() {

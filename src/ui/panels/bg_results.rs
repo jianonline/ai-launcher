@@ -8,9 +8,9 @@ impl App {
         let ui_results: Vec<BgUiResult> = self
             .bg_ui_results
             .lock()
-            .ok()
-            .map(|mut g| g.drain(..).collect())
-            .unwrap_or_default();
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
         for res in ui_results {
             match res {
                 BgUiResult::Toast { msg, err } => {
@@ -898,9 +898,8 @@ impl App {
                             self.sync_path_env_files();
                             self.sync_router();
                         }
-                        if let Ok(mut g) = self.llama_versions.lock() {
-                            *g = Some(updated_list);
-                        }
+                        *self.llama_versions.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(updated_list);
                         self.set_msg(crate::tf!("已删除 llama.cpp 版本 {}", label), false);
                     }
                     Err(e) => {
@@ -1014,23 +1013,13 @@ impl App {
                                     .unwrap_or_default()
                             };
                             self.llama_ver = None;
-                            if let Ok(mut g) = self.llama_versions.lock() {
-                                *g = None;
-                            }
+                            *self.llama_versions.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             self.sd_ver = None;
                             self.comfy_ver = None;
-                            if let Ok(mut g) = self.strata_slot.lock() {
-                                *g = None;
-                            }
-                            if let Ok(mut g) = self.strata_engines.lock() {
-                                *g = None;
-                            }
-                            if let Ok(mut g) = self.strata_archs_cache.lock() {
-                                *g = None;
-                            }
-                            if let Ok(mut g) = self.strata_latest.lock() {
-                                *g = None;
-                            }
+                            *self.strata_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            *self.strata_engines.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            *self.strata_archs_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            *self.strata_latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             self.router_strata_synced = false;
                             self.edit_key = None;
                             self.editing = None;
@@ -1043,9 +1032,7 @@ impl App {
                             self.strata_params_num = None;
                             self.strata_cfg_path = None;
                             self.detail_strata_cfg_key = None;
-                            if let Ok(mut g) = self.llama_stats_cache.lock() {
-                                *g = None;
-                            }
+                            *self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             self.health_issues.clear();
                             self.dup_companions.clear();
                             self.leftover_files.clear();
@@ -1090,9 +1077,7 @@ impl App {
                             self.config.llama_path = script::resolve_llama_dir(&raw);
                             if self.save_config() {
                                 self.llama_ver = None;
-                                if let Ok(mut g) = self.llama_versions.lock() {
-                                    *g = None;
-                                }
+                                *self.llama_versions.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 self.sync_path_env_files();
                                 self.sync_router();
                                 let msg = if slot == 5 {
@@ -1165,18 +1150,10 @@ impl App {
                             let prev = self.config.strata_path.clone();
                             self.config.strata_path = raw;
                             if self.save_config() {
-                                if let Ok(mut g) = self.strata_slot.lock() {
-                                    *g = None;
-                                }
-                                if let Ok(mut g) = self.strata_engines.lock() {
-                                    *g = None;
-                                }
-                                if let Ok(mut g) = self.strata_archs_cache.lock() {
-                                    *g = None;
-                                }
-                                if let Ok(mut g) = self.strata_latest.lock() {
-                                    *g = None;
-                                }
+                                *self.strata_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                *self.strata_engines.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                *self.strata_archs_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                *self.strata_latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 self.router_strata_synced = false;
                                 system::set_strata_hint(&self.config.strata_path);
                                 crate::ui::settings::invalidate_strata_engine_exe_cache();
@@ -1243,7 +1220,12 @@ impl App {
         }
 
         // 轮询后台启停/切换/一键停止结果（不阻塞 UI 线程）
-        if let Some(res) = self.switch_result.lock().ok().and_then(|mut g| g.take()) {
+        let switch_res = self
+            .switch_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(res) = switch_res {
             let (msg, failed) = match res {
                 BgActionResult::StartScript { tkey, stopped, msg, failed } => {
                     let affects_dialog = self
@@ -1275,9 +1257,7 @@ impl App {
                     if affects_dialog {
                         self.router.clear_active();
                         self.reset_strata_probe_state(true);
-                        if let Ok(mut g) = self.llama_stats_cache.lock() {
-                            *g = None;
-                        }
+                        *self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
                     (msg, failed)
                 }
@@ -1316,9 +1296,7 @@ impl App {
                     }
                     if affects_dialog {
                         self.reset_strata_probe_state(true);
-                        if let Ok(mut g) = self.llama_stats_cache.lock() {
-                            *g = None;
-                        }
+                        *self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     }
                     if reset_tab {
                         self.tab = Tab::Detail;
@@ -1337,9 +1315,7 @@ impl App {
                         }
                     }
                     self.reset_strata_probe_state(true);
-                    if let Ok(mut g) = self.llama_stats_cache.lock() {
-                        *g = None;
-                    }
+                    *self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     (msg, failed)
                 }
             };
@@ -1367,9 +1343,7 @@ impl App {
                     self.config.llama_path = job.new_path.clone();
                     if self.save_config() {
                         self.llama_ver = None;
-                        if let Ok(mut g) = self.llama_versions.lock() {
-                            *g = None;
-                        }
+                        *self.llama_versions.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         self.sync_path_env_files();
                         self.sync_router();
                         self.set_msg(crate::tf!("llama.cpp 已更新到 {}", job.version), false);
@@ -1380,18 +1354,10 @@ impl App {
                     let prev = self.config.strata_path.clone();
                     self.config.strata_path = job.new_path.clone();
                     if self.save_config() {
-                        if let Ok(mut g) = self.strata_slot.lock() {
-                            *g = None;
-                        }
-                        if let Ok(mut g) = self.strata_engines.lock() {
-                            *g = None;
-                        }
-                        if let Ok(mut g) = self.strata_archs_cache.lock() {
-                            *g = None;
-                        }
-                        if let Ok(mut g) = self.strata_latest.lock() {
-                            *g = None;
-                        }
+                        *self.strata_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *self.strata_engines.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *self.strata_archs_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *self.strata_latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         self.router_strata_synced = false;
                         system::set_strata_hint(&self.config.strata_path);
                         crate::ui::settings::invalidate_strata_engine_exe_cache();

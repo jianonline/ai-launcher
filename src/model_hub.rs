@@ -835,6 +835,18 @@ fn has_gguf_magic(path: &Path) -> bool {
         && &head == b"GGUF"
 }
 
+/// 续传 GGUF `.part` 前快速检查前 4 字节魔数：若已写入 ≥4 字节却不是 `GGUF`（例如代理/认证返回的 HTML 错误页），立即清理避免续传整包后才报错。
+fn discard_corrupt_gguf_part(part: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(part) else {
+        return false;
+    };
+    if meta.is_file() && meta.len() >= 4 && !has_gguf_magic(part) {
+        let _ = std::fs::remove_file(part);
+        return true;
+    }
+    false
+}
+
 /// 判断首次 `curl -C -` 失败是否属于服务端/代理不支持 Range（HTTP 416 / curl 退出码 33），
 /// 满足时应清理可能残留的 `.part` 并关闭 `-C -` 重试（即使 curl 在创建 `.part` 前就因 416/33 退出）。
 fn is_curl_range_retryable(attempt: u8, exit_code: Option<i32>, stderr: &str) -> bool {
@@ -905,7 +917,8 @@ pub(crate) fn download_file_resumable(
             } else {
                 let stale_part = PathBuf::from(format!("{}.part", dest.display()));
                 let _ = std::fs::remove_file(&stale_part);
-                if let Ok(mut g) = progress.lock() {
+                {
+                    let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());
                     g.current_done = cur_sz;
                     g.total_done = completed_before.saturating_add(cur_sz);
                 }
@@ -938,7 +951,8 @@ pub(crate) fn download_file_resumable(
                 }
                 std::fs::rename(&part, dest)
                     .map_err(|e| crate::tf!("保存下载文件失败：{}", e))?;
-                if let Ok(mut g) = progress.lock() {
+                {
+                    let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());
                     g.current_done = part_sz;
                     g.total_done = completed_before.saturating_add(part_sz);
                 }
@@ -950,6 +964,9 @@ pub(crate) fn download_file_resumable(
             let _ = std::fs::remove_file(&part);
         }
     }
+    if is_gguf {
+        discard_corrupt_gguf_part(&part);
+    }
     let auth_cfg = if should_send_hf_token(url) {
         build_curl_auth_config(hf_token)
     } else {
@@ -957,6 +974,9 @@ pub(crate) fn download_file_resumable(
     };
 
     for attempt in 0..2u8 {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(crate::i18n::t("已取消下载（已保留 .part 断点文件）").to_string());
+        }
         let mut cmd = crate::proc::hidden(crate::proc::sys_tool("curl"));
         if attempt == 0 {
             cmd.args([
@@ -1057,7 +1077,8 @@ pub(crate) fn download_file_resumable(
                 last_sample_bytes = done_bytes;
             }
             let speed_bps = ema_bps.max(0.0) as u64;
-            if let Ok(mut g) = progress.lock() {
+            {
+                let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());
                 g.current_done = done_bytes;
                 g.total_done = completed_before.saturating_add(done_bytes);
                 g.speed_bps = speed_bps;
@@ -1084,7 +1105,8 @@ pub(crate) fn download_file_resumable(
                         let detail = err_buf.trim();
                         if is_curl_range_retryable(attempt, status.code(), detail) {
                             let _ = std::fs::remove_file(&part);
-                            if let Ok(mut g) = progress.lock() {
+                            {
+                                let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());
                                 g.current_done = 0;
                                 g.total_done = completed_before;
                                 g.speed_bps = 0;
@@ -1160,7 +1182,8 @@ pub(crate) fn download_file_resumable(
     }
     std::fs::rename(&part, dest)
         .map_err(|e| crate::tf!("保存下载文件失败：{}", e))?;
-    if let Ok(mut g) = progress.lock() {
+    {
+        let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());
         g.current_done = got_sz;
         g.total_done = completed_before.saturating_add(got_sz);
     }
@@ -1503,5 +1526,30 @@ mod hub_tests {
         ));
         assert!(!is_curl_range_retryable(1, Some(33), "416"));
         assert!(!is_curl_range_retryable(0, Some(22), "404 Not Found"));
+    }
+
+    #[test]
+    fn test_discard_corrupt_gguf_part_removes_html_and_keeps_valid() {
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("ai-launcher-hub-part-{}-{}", std::process::id(), tag));
+        let _ = std::fs::create_dir_all(&base);
+        let html_part = base.join("bad.gguf.part");
+        let good_part = base.join("good.gguf.part");
+        let tiny_part = base.join("tiny.gguf.part");
+        std::fs::write(&html_part, b"<html>403</html>").unwrap();
+        std::fs::write(&good_part, b"GGUF\x03\x00\x00\x00").unwrap();
+        std::fs::write(&tiny_part, b"GG").unwrap();
+
+        assert!(discard_corrupt_gguf_part(&html_part));
+        assert!(!html_part.exists());
+        assert!(!discard_corrupt_gguf_part(&good_part));
+        assert!(good_part.exists());
+        assert!(!discard_corrupt_gguf_part(&tiny_part));
+        assert!(tiny_part.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

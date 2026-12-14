@@ -74,12 +74,7 @@ impl App {
         }
         if let Some(mname) = copy_cmd_model {
             if let Some(m) = self.model_store.models.iter().find(|x| x.name == mname) {
-                let strata_bin = self
-                    .strata_slot
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
-                    .unwrap_or_default();
+                let strata_bin = self.strata_bin_cached();
                 let eff_strata = script::resolve_engine(m) == "strata"
                     && !script::can_fallback_strata_to_llama(m, &strata_bin, &side_llama_dir);
                 let model_kind = if eff_strata {
@@ -121,9 +116,10 @@ impl App {
                     let group = script::kind_group(s.kind);
                     if group == 0 {
                         self.router.clear_active();
-                        if let Ok(mut g) = self.llama_stats_cache.lock() {
-                            *g = None;
-                        }
+                        *self
+                            .llama_stats_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                     }
                     let residents = self.config.router_resident_models.clone();
                     let mut stopped_keys: Vec<String> = self
@@ -175,14 +171,13 @@ impl App {
                         );
                         let failed = res.is_err();
                         let msg = res.unwrap_or_else(|e| e);
-                        if let Ok(mut g) = slot.lock() {
-                            *g = Some(BgActionResult::StartScript {
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(BgActionResult::StartScript {
                                 tkey,
                                 stopped: stopped_keys,
                                 msg,
                                 failed,
                             });
-                        }
                         ctx2.request_repaint();
                     });
                 }
@@ -202,13 +197,12 @@ impl App {
                     std::thread::spawn(move || {
                         let _guard = proc::BusyGuard::new(busy);
                         let msg = script::stop_script(&s);
-                        if let Ok(mut g) = slot.lock() {
-                            *g = Some(BgActionResult::Stop {
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(BgActionResult::Stop {
                                 keys: vec![stop_key],
                                 msg,
                                 reset_tab: false,
                             });
-                        }
                         ctx2.request_repaint();
                     });
                 }
@@ -376,8 +370,9 @@ impl App {
                                 let strata_is_old = self
                                     .strata_cache
                                     .lock()
-                                    .ok()
-                                    .is_some_and(|g| g.as_ref().is_some_and(|(k, _)| k == &old_key))
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .as_ref()
+                                    .is_some_and(|(k, _)| k == &old_key)
                                     || self.strata_probe_at.as_ref().is_some_and(|(k, _)| k == &old_key);
                                 if strata_is_old {
                                     self.reset_strata_probe_state(true);
@@ -467,7 +462,7 @@ impl App {
         script::clear_launch_mark(&skey);
         script::clear_port_override(&skey);
         self.clear_port_api_key_if_unused(&s.port);
-        if eff_port.trim() != s.port.trim() {
+        if script::normalize_port_token(&eff_port) != script::normalize_port_token(&s.port) {
             self.clear_port_api_key_if_unused(&eff_port);
         }
         self.launching.remove(&skey);
@@ -487,6 +482,9 @@ impl App {
         if self.strata_meta_path.as_ref() == Some(&s.path) {
             self.strata_meta_path = None;
         }
+        if self.detail_strata_cfg_key.as_deref() == Some(skey.as_str()) {
+            self.detail_strata_cfg_key = None;
+        }
         if self.comfy_num.as_deref() == Some(skey.as_str()) {
             self.comfy_num = None;
         }
@@ -504,8 +502,9 @@ impl App {
         let strata_is_target = self
             .strata_cache
             .lock()
-            .ok()
-            .is_some_and(|g| g.as_ref().is_some_and(|(k, _)| k == &skey))
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(k, _)| k == &skey)
             || self.strata_probe_at.as_ref().is_some_and(|(k, _)| k == &skey);
         if strata_is_target {
             self.reset_strata_probe_state(true);

@@ -49,10 +49,11 @@ pub struct ModelHealthIssue {
 }
 
 fn effective_model_port_num(m: &LlamaModel) -> Option<u16> {
-    let raw = if m.port.trim().is_empty() {
-        script::model_default_port(m).to_string()
+    let norm = script::normalize_port_token(&m.port);
+    let raw = if norm.is_empty() {
+        script::model_default_port(m)
     } else {
-        m.port.trim().to_string()
+        norm.as_str()
     };
     raw.parse::<u16>().ok().filter(|&p| p > 0)
 }
@@ -259,25 +260,25 @@ pub fn audit_models(
     let mut issues = Vec::new();
     let mut port_owners: BTreeMap<u16, Vec<String>> = BTreeMap::new();
     let mut reserved_set: HashSet<u16> = HashSet::new();
+    let parse_norm_port = |raw: &str| -> Option<u16> {
+        script::normalize_port_token(raw)
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+    };
     for s in scripts {
-        if let Ok(p) = s.port.trim().parse::<u16>() {
-            if p > 0 {
-                reserved_set.insert(p);
-            }
+        if let Some(p) = parse_norm_port(&s.port) {
+            reserved_set.insert(p);
         }
         if let Some(ov) = script::port_override_for(&script::script_key(s)) {
-            if let Ok(p) = ov.trim().parse::<u16>() {
-                if p > 0 {
-                    reserved_set.insert(p);
-                }
+            if let Some(p) = parse_norm_port(&ov) {
+                reserved_set.insert(p);
             }
         }
     }
     for rp in reserved_ports {
-        if let Ok(p) = rp.trim().parse::<u16>() {
-            if p > 0 {
-                reserved_set.insert(p);
-            }
+        if let Some(p) = parse_norm_port(rp) {
+            reserved_set.insert(p);
         }
     }
 
@@ -420,31 +421,34 @@ pub fn collect_used_ports(
     reserved_ports: &[String],
 ) -> HashSet<String> {
     let mut used = HashSet::new();
-    for s in scripts {
-        if !s.port.trim().is_empty() {
-            used.insert(s.port.trim().to_string());
-        }
-        if let Some(ov) = script::port_override_for(&script::script_key(s)) {
-            let ov = ov.trim();
-            if !ov.is_empty() {
-                used.insert(ov.to_string());
+    let mut insert_port = |raw: &str| {
+        let norm = script::normalize_port_token(raw);
+        if let Ok(p) = norm.parse::<u16>() {
+            if p > 0 {
+                used.insert(p.to_string());
+                return;
             }
+        }
+        let t = raw.trim();
+        if !t.is_empty() {
+            used.insert(t.to_string());
+        }
+    };
+    for s in scripts {
+        insert_port(&s.port);
+        if let Some(ov) = script::port_override_for(&script::script_key(s)) {
+            insert_port(&ov);
         }
     }
     for rp in reserved_ports {
-        if !rp.trim().is_empty() {
-            used.insert(rp.trim().to_string());
-        }
+        insert_port(rp);
     }
     for m in models {
         if let Some(p) = effective_model_port_num(m) {
-            used.insert(p.to_string());
+            insert_port(&p.to_string());
         }
         if let Some(ov) = script::port_override_for(&format!("m:{}", m.name)) {
-            let ov = ov.trim();
-            if !ov.is_empty() {
-                used.insert(ov.to_string());
-            }
+            insert_port(&ov);
         }
     }
     used
@@ -631,5 +635,24 @@ mod health_tests {
             ..Default::default()
         };
         assert_eq!(estimate_vram_for_audit(&cpu_llama), Some(0.0));
+    }
+
+    #[test]
+    fn test_audit_and_collect_used_ports_normalize_zero_padded_ports() {
+        let model = LlamaModel {
+            name: "M1".into(),
+            path: "/tmp/nonexistent-m1.gguf".into(),
+            port: " 08092 ".into(),
+            ..Default::default()
+        };
+        let reserved = vec!["08092".to_string()];
+        let issues = audit_models(std::slice::from_ref(&model), &[], None, &reserved, "");
+        assert!(issues
+            .iter()
+            .any(|i| i.model_name == "M1" && i.kind == ModelHealthKind::PortConflict));
+
+        let used = collect_used_ports(&[model], &[], &[" 08093 ".to_string()]);
+        assert!(used.contains("8092"));
+        assert!(used.contains("8093"));
     }
 }
