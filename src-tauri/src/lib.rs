@@ -1,0 +1,205 @@
+//! AI Launcher 的 Tauri v2 壳。
+//!
+//! 阶段一骨架：先验证 Tauri command / event 通路，暂不引入主 crate（主 crate 目前
+//! 只有 bin target，需要先拆出 lib 才能被 path 依赖）。command 命名与将来真实功能
+//! 一一对应，迁移面板时直接在实现里换成主 crate 的逻辑即可。
+
+use serde::Serialize;
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, State};
+
+const STREAM_POLL_MS: u64 = 400;
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 正在运行的日志 tail 流（id -> 停止位），随窗口关闭全部终止。
+pub struct LogStreams(Mutex<HashMap<u64, Arc<AtomicBool>>>);
+
+impl Default for LogStreams {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+impl Drop for LogStreams {
+    fn drop(&mut self) {
+        for stop in self.0.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct AppInfo {
+    name: String,
+    version: String,
+    os: String,
+    arch: String,
+    family: String,
+}
+
+/// 演示 command 1：应用与运行环境信息（对应主 crate 的 system 模块能力）。
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    AppInfo {
+        name: env!("CARGO_PKG_NAME").to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        family: std::env::consts::FAMILY.to_string(),
+    }
+}
+
+#[derive(Serialize)]
+pub struct ScriptEntry {
+    name: String,
+    path: String,
+    size: u64,
+    modified_ms: u64,
+}
+
+/// 演示 command 2：列目录下的启动脚本（.sh / .bat），按名称排序。
+#[tauri::command]
+fn list_scripts(dir: String) -> Result<Vec<ScriptEntry>, String> {
+    let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir))?
+        .collect::<Result<Vec<_>, _>>().map_err(|e| format!("读取目录项失败: {e}"))?;
+    let mut out: Vec<ScriptEntry> = rd
+        .iter()
+        .filter_map(|e| {
+            let p = e.path();
+            let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+            if !matches!(ext.as_str(), "sh" | "bat") {
+                return None;
+            }
+            let md = e.metadata().ok()?;
+            let modified_ms = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            Some(ScriptEntry {
+                name: p.file_stem()?.to_string_lossy().into_owned(),
+                path: p.to_string_lossy().into_owned(),
+                size: md.len(),
+                modified_ms,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(out)
+}
+
+/// 演示 command 3：读文件尾部 N 行（对应主 crate 的日志查看能力）。
+#[tauri::command]
+fn read_log_tail(path: String, lines: u32) -> Result<Vec<String>, String> {
+    let lines = lines.clamp(1, 2000).max(1) as usize;
+    if !Path::new(&path).is_file() {
+        return Err(format!("文件不存在：{path}"));
+    }
+    let mut f = std::fs::File::open(&path).map_err(|e| format!("打开失败: {e}"))?;
+    let len = f.metadata().map_err(|e| format!("stat 失败: {e}"))?.len();
+    let window = (lines as u64) * 512; // 平均行长 512B 的宽松估计，足够覆盖短行场景
+    let start = len.saturating_sub(window);
+    f.seek(SeekFrom::Start(start)).map_err(|e| format!("seek 失败: {e}"))?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf).map_err(|e| format!("读取失败: {e}"))?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut all: Vec<&str> = text.lines().collect();
+    if start > 0 {
+        // 从窗口中间开始的整段内容首行大概率是半行，直接丢弃
+        if !all.is_empty() {
+            all.remove(0);
+        }
+    }
+    let skip = all.len().saturating_sub(lines);
+    Ok(all.iter().skip(skip).map(|s| s.to_string()).collect())
+}
+
+/// 演示 command 4：后台线程 tail 日志文件，逐行 emit `log-line` 事件。
+/// 返回流 id，供 stop_log_stream 终止。这是「UI 驱动翻转」的样板：
+/// egui 的共享 Mutex 轮询在这里换成 command + event 推送。
+#[tauri::command]
+fn start_log_stream(
+    app: AppHandle,
+    state: State<'_, LogStreams>,
+    path: String,
+) -> Result<u64, String> {
+    if !Path::new(&path).is_file() {
+        return Err(format!("文件不存在：{path}"));
+    }
+    let mut f = std::fs::File::open(&path).map_err(|e| format!("打开失败: {e}"))?;
+    let offset = f.seek(SeekFrom::End(0)).map_err(|e| format!("seek 失败: {e}"))?;
+    let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    let stop = Arc::new(AtomicBool::new(false));
+    state
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, stop.clone());
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let file = std::fs::File::open(&path);
+        let Ok(mut f) = file else { return; };
+        let mut pos = offset;
+        let mut carry = String::new();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(md) = f.metadata() else { break; };
+            if md.len() > pos {
+                let _ = f.seek(SeekFrom::Start(pos));
+                let mut buf = Vec::with_capacity((md.len() - pos).min(1 << 20) as usize);
+                if f.read_to_end(&mut buf).is_ok() {
+                    pos += buf.len() as u64;
+                    carry.push_str(&String::from_utf8_lossy(&buf));
+                    while let Some(i) = carry.find('\n') {
+                        let line: String = carry.drain(..=i).collect();
+                        let line = line.trim_end_matches(['\r', '\n']).to_string();
+                        if app.emit("log-line", serde_json::json!({ "stream": id, "line": line })).is_err() {
+                            return; // 前端已关，直接退出
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(STREAM_POLL_MS));
+        }
+    });
+    Ok(id)
+}
+
+/// 停止一个日志流。
+#[tauri::command]
+fn stop_log_stream(state: State<'_, LogStreams>, id: u64) {
+    if let Some(stop) = state.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 演示 command 5：往返回声，验证前端 -> Rust -> 前端的最小通路。
+#[tauri::command]
+fn ping_pong(msg: String) -> String {
+    format!("rust echo: {msg}")
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(LogStreams::default())
+        .invoke_handler(tauri::generate_handler![
+            get_app_info,
+            list_scripts,
+            read_log_tail,
+            start_log_stream,
+            stop_log_stream,
+            ping_pong
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

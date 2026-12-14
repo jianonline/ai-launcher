@@ -1,0 +1,5 @@
+allowBuilds:
+  esbuild: true
+# pnpm 11 起 onlyBuiltDependencies 只从这里读（package.json 的 pnpm 字段已失效）
+onlyBuiltDependencies:
+  - esbuild

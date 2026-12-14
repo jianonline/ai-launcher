@@ -38,3 +38,10 @@ launch_pids.json
 
 # 本地 agent 会话（本机状态，不上传）
 /.pi/
+
+# Tauri v2 骨架构建产物
+node_modules/
+web/dist/
+src-tauri/target/
+src-tauri/gen/
+

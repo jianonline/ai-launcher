@@ -1,0 +1,25 @@
+[package]
+name = "ai-launcher-tauri"
+version = "1.5.2"
+edition = "2021"
+rust-version = "1.89"
+description = "Local model launcher (Tauri v2 shell)"
+license = "MIT"
+repository = "https://github.com/jianonline/ai-launcher"
+
+[lib]
+name = "ai_launcher_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true

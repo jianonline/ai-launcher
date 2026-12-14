@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI Launcher (Tauri v2)</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: -apple-system, "Segoe UI", "PingFang SC", sans-serif;
+      }
+      body { margin: 0; background: #14161c; color: #d8dce6; }
+      main { padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; }
+      h1 { font-size: 16px; margin: 0; color: #e8ebf2; }
+      h1 small { color: #8a92a6; font-weight: normal; margin-left: 8px; }
+      section { border: 1px solid #2a2f3c; border-radius: 10px; padding: 14px 16px; }
+      section h2 { font-size: 13px; margin: 0 0 8px; color: #9fb4d8; text-transform: uppercase; letter-spacing: .05em; }
+      button { background: #2f6fdb; border: none; color: #fff; padding: 6px 14px; border-radius: 7px; cursor: pointer; margin-right: 8px; }
+      button.secondary { background: #3a4152; }
+      button:disabled { opacity: .45; cursor: default; }
+      input[type=text] { background: #1c2029; border: 1px solid #333a49; color: #d8dce6; border-radius: 7px; padding: 6px 10px; width: 46%; margin-right: 8px; }
+      pre { background: #101218; border: 1px solid #262b36; border-radius: 8px; padding: 10px 12px; margin: 8px 0 0; font-size: 12px; line-height: 1.55; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+      .row { display: flex; align-items: center; margin-top: 6px; }
+      .muted { color: #8a92a6; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>AI Launcher <small>· Tauri v2 骨架</small></h1>
+
+      <section>
+        <h2>App Info（command: get_app_info）</h2>
+        <pre id="app-info">加载中…</pre>
+      </section>
+
+      <section>
+        <h2>脚本列表（command: list_scripts）</h2>
+        <div class="row">
+          <input type="text" id="scripts-dir" placeholder="目录，如 /Users/hermit/文档/gemini/ai-launcher" />
+          <button id="btn-list-scripts">扫描</button>
+        </div>
+        <pre id="scripts-out">未扫描</pre>
+      </section>
+
+      <section>
+        <h2>日志（command: read_log_tail + event: log-line）</h2>
+        <div class="row">
+          <input type="text" id="log-path" placeholder="日志文件路径" />
+          <button id="btn-tail" class="secondary">读尾部 20 行</button>
+          <button id="btn-stream" class="secondary">开始监听</button>
+          <button id="btn-stop" class="secondary" disabled>停止</button>
+        </div>
+        <pre id="log-out">未读取</pre>
+        <p class="muted">监听期间新写入的行会实时追加显示（event 推送，非轮询渲染）。</p>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
