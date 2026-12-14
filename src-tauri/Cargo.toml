@@ -18,6 +18,10 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 主 crate 的核心逻辑（脚本扫描 / 健康检查 / Strata 配置解析…），复用而非重写。
+# 注意：主 crate 目前连 egui UI 一起编译，阶段一接受这点体积；后续把核心模块
+# 拆成独立 crate 后这里换成瘦依赖即可。
+ai-launcher = { path = ".." }
 
 [profile.release]
 opt-level = 2

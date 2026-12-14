@@ -1,6 +1,6 @@
 //! 界面子模块：按功能区拆分自原 main.rs。
 
-mod helpers;
+pub(crate) mod helpers;
 pub(crate) mod library;
 mod logs;
 pub(crate) mod panels;

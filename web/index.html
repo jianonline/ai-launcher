@@ -43,6 +43,16 @@
       </section>
 
       <section>
+        <h2>脚本体检（command: check_script_health · 主 crate 真实逻辑）</h2>
+        <div class="row">
+          <input type="text" id="health-path" placeholder="脚本文件路径，如 …/scripts/llama/某个启动.bat" />
+          <button id="btn-health">体检</button>
+        </div>
+        <pre id="health-out">未检查</pre>
+        <p class="muted">复用主 crate 的引用校验：脚本正文里的主模型 / Strata 运行配置 / 视觉与分片伴随文件是否还在。</p>
+      </section>
+
+      <section>
         <h2>日志（command: read_log_tail + event: log-line）</h2>
         <div class="row">
           <input type="text" id="log-path" placeholder="日志文件路径" />

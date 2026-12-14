@@ -94,7 +94,41 @@ fn list_scripts(dir: String) -> Result<Vec<ScriptEntry>, String> {
     Ok(out)
 }
 
-/// 演示 command 3：读文件尾部 N 行（对应主 crate 的日志查看能力）。
+#[derive(Serialize)]
+pub struct ScriptHealth {
+    path: String,
+    kind: Option<String>,
+    healthy: bool,
+    reason: Option<String>,
+}
+
+/// 真实逻辑 command：脚本体检 —— 直接复用主 crate 的 check_script_health，
+/// 校验脚本正文里引用的主模型 / Strata 运行配置 / 视觉与分片伴随文件是否还在。
+/// 这是「壳调主 crate」的第一个样板：逻辑零重写，只做类型映射。
+#[tauri::command]
+fn check_script_health(path: String) -> Result<ScriptHealth, String> {
+    let p = Path::new(&path);
+    if !p.is_file() {
+        return Err(format!("脚本不存在：{path}"));
+    }
+    let Some(kind) = ai_launcher::api::detect_script_kind(p) else {
+        return Ok(ScriptHealth {
+            path,
+            kind: None,
+            healthy: false,
+            reason: Some("无法判定脚本种类（路径与内容都不像 llama/strata/sd）".into()),
+        });
+    };
+    let reason = ai_launcher::api::check_script_health(p, kind);
+    Ok(ScriptHealth {
+        path,
+        kind: Some(kind.label().to_string()),
+        healthy: reason.is_none(),
+        reason,
+    })
+}
+
+/// 读文件尾部 N 行（对应主 crate 的日志查看能力）。
 #[tauri::command]
 fn read_log_tail(path: String, lines: u32) -> Result<Vec<String>, String> {
     let lines = lines.clamp(1, 2000).max(1) as usize;
@@ -195,6 +229,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             list_scripts,
+            check_script_health,
             read_log_tail,
             start_log_stream,
             stop_log_stream,

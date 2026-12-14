@@ -17,6 +17,13 @@ interface ScriptEntry {
   modifiedMs: number;
 }
 
+interface ScriptHealth {
+  path: string;
+  kind: string | null;
+  healthy: boolean;
+  reason: string | null;
+}
+
 const $ = <T extends HTMLElement>(id: string): T =>
   document.getElementById(id) as T;
 
@@ -68,6 +75,34 @@ el.btnList.addEventListener("click", () => {
     })
     .finally(() => {
       el.btnList.disabled = false;
+    });
+});
+
+// ---- command: check_script_health（主 crate 真实逻辑） ----
+const elHealthPath = $("health-path") as HTMLInputElement;
+const btnHealth = $("btn-health") as HTMLButtonElement;
+const healthOut = $("health-out");
+
+btnHealth.addEventListener("click", () => {
+  const path = elHealthPath.value.trim();
+  if (!path) {
+    healthOut.textContent = "请先填脚本路径";
+    return;
+  }
+  btnHealth.disabled = true;
+  healthOut.textContent = "检查中…";
+  invoke<ScriptHealth>("check_script_health", { path })
+    .then((r) => {
+      const kind = r.kind ?? "未知";
+      healthOut.textContent = r.healthy
+        ? "✅ 健康（种类：" + kind + "）—— 引用的模型与配置文件都在"
+        : "❌ 已失效（种类：" + kind + "）\n原因：" + (r.reason ?? "未知");
+    })
+    .catch((e) => {
+      healthOut.textContent = "失败：" + e;
+    })
+    .finally(() => {
+      btnHealth.disabled = false;
     });
 });
 

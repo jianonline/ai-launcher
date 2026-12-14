@@ -1,6 +1,6 @@
 //! 通用 UI 控件、文件选择对话框、显存估算、异步缓存、字体初始化与帧耗时调试工具。
 
-mod cache;
+pub(crate) mod cache;
 mod dialogs;
 mod fonts;
 mod vram;

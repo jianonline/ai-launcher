@@ -13,7 +13,7 @@ mod model_store;
 mod proc;
 mod router;
 mod router_anthropic;
-mod script;
+pub(crate) mod script;
 mod system;
 mod theme;
 mod tray;
@@ -22,6 +22,33 @@ mod ui;
 mod wrap;
 
 use ui::*;
+
+/// 供 Tauri 壳等外部集成调用的核心逻辑入口。
+/// 薄封装：真正的实现在各业务模块里，这里只做可见性收敛，避免把整个模块树对外 public。
+pub mod api {
+    pub use crate::script::ScriptKind;
+
+    /// 按路径优先、内容兜底判定脚本种类（\\ 与 / 分隔符都认）。
+    pub fn detect_script_kind(path: &std::path::Path) -> Option<ScriptKind> {
+        if let Some(k) = crate::script::detect_kind_from_path(path) {
+            return Some(k);
+        }
+        crate::script::read_script_text(path)
+            .as_deref()
+            .and_then(crate::script::detect_kind_from_content)
+    }
+
+    /// 校验脚本外部引用（主模型 / Strata 运行配置 / 视觉与分片伴随文件）是否仍有效。
+    /// 返回 `None` 表示健康，`Some(原因)` 表示已失效。
+    pub fn check_script_health(path: &std::path::Path, kind: ScriptKind) -> Option<String> {
+        crate::ui::helpers::cache::check_script_health(path, kind)
+    }
+
+    /// 读脚本正文（UTF-8 / 本地编码兜底见实现）。
+    pub fn read_script_text(path: &std::path::Path) -> Option<String> {
+        crate::script::read_script_text(path)
+    }
+}
 
 use eframe::egui;
 use config::Config;
