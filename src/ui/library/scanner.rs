@@ -53,14 +53,18 @@ pub(crate) fn is_secondary_gguf_shard(p: &std::path::Path) -> bool {
     if idx_str.is_empty() || !idx_str.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    idx_str.parse::<u32>().is_ok_and(|idx| idx > 1)
+    let (Ok(idx), Ok(total)) = (idx_str.parse::<u32>(), total_str.parse::<u32>()) else {
+        return false;
+    };
+    total >= 2 && idx > 1 && idx <= total
 }
 
 /// 路径归一化去重键（统一分隔符、去除末尾多余斜杠；Windows / macOS 按不区分大小写比较）。
 fn normalized_path_key(p: &str) -> String {
-    let resolved = std::fs::canonicalize(p)
+    let trimmed = p.trim();
+    let resolved = std::fs::canonicalize(trimmed)
         .map(|c| c.display().to_string())
-        .unwrap_or_else(|_| p.trim().to_string());
+        .unwrap_or_else(|_| trimmed.to_string());
     let mut cleaned = resolved
         .strip_prefix(r"\\?\")
         .unwrap_or(&resolved)
@@ -464,6 +468,7 @@ impl App {
         if dirs.is_empty() || self.import_scan_busy.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.import_scan_found.store(0, Ordering::Relaxed);
         let busy = self.import_scan_busy.clone();
         let found = self.import_scan_found.clone();
         let results = self.bg_ui_results.clone();
@@ -593,7 +598,13 @@ impl App {
             let is_strata_ext = script::is_strata_file(&path_str);
             let is_strata = is_strata_ext
                 || (!item.arch.is_empty() && script::engine_for_arch(&item.arch) == "strata");
-            // 端口自动避开已占用的（Strata 从 8192 起，llama.cpp 从 8092 起，同时避开留空默认端口、脚本与局域网端口）
+            let router_port_eff = if self.config.router_enabled {
+                let rp = self.config.router_port.trim();
+                if rp.is_empty() { "8000" } else { rp }
+            } else {
+                ""
+            };
+            // 端口自动避开已占用的（Strata 从 8192 起，llama.cpp 从 8092 起，同时避开留空默认端口、运行覆盖端口、脚本与局域网/路由端口）
             let mut port = if is_strata { 8192u16 } else { 8092u16 };
             while port < u16::MAX {
                 let ps = port.to_string();
@@ -604,12 +615,16 @@ impl App {
                         m.port.trim()
                     };
                     mp == ps
-                }) || self.scripts.iter().any(|s| s.port.trim() == ps)
-                    || self.config.lan_port_chat.trim() == ps
+                        || script::port_override_for(&format!("m:{}", m.name))
+                            .is_some_and(|ov| ov.trim() == ps)
+                }) || self.scripts.iter().any(|s| {
+                    s.port.trim() == ps
+                        || script::port_override_for(&script::script_key(s))
+                            .is_some_and(|ov| ov.trim() == ps)
+                }) || self.config.lan_port_chat.trim() == ps
                     || self.config.lan_port_strata.trim() == ps
                     || self.config.lan_port_draw.trim() == ps
-                    || (self.config.router_enabled
-                        && self.config.router_port.trim() == ps);
+                    || (!router_port_eff.is_empty() && router_port_eff == ps);
                 if !taken {
                     break;
                 }
@@ -620,7 +635,6 @@ impl App {
                 model_store::ModelParams {
                     ple_gguf: item.ple_gguf,
                     ngram: item.ngram,
-                    shard: item.shard,
                     ..Default::default()
                 }
             } else {

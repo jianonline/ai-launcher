@@ -77,22 +77,47 @@ impl App {
                         });
                     });
                     if write_json {
-                        let sp = script::model_params_to_strata_params(&self.m_edit);
-                        match script::save_strata_params_to_config(cfg_path, &sp) {
-                            Ok(ignored) => {
-                                invalidate_strata_cfg_companions_cache(cfg_path);
-                                invalidate_matched_strata_cfg_cache();
-                                let note = if ignored.is_empty() {
-                                    String::new()
-                                } else {
-                                    crate::tf!("；该脚本形态不支持：{}", ignored.join("、"))
-                                };
-                                self.set_msg(
-                                    crate::tf!("已将参数写回 {}，下次启动生效{}", cfg_name, note),
-                                    false,
-                                );
+                        let mut trimmed = self.m_edit.clone();
+                        trimmed.ctx = trimmed.ctx.trim().to_string();
+                        trimmed.parallel = trimmed.parallel.trim().to_string();
+                        trimmed.gpu = trimmed.gpu.trim().to_string();
+                        trimmed.idle_unload = trimmed.idle_unload.trim().to_string();
+                        trimmed.kv_resident = trimmed.kv_resident.trim().to_string();
+                        trimmed.ram_keep_gib = trimmed.ram_keep_gib.trim().to_string();
+                        trimmed.ple_gguf = trimmed.ple_gguf.trim().to_string();
+                        trimmed.ngram = trimmed.ngram.trim().to_string();
+                        trimmed.api_key = trimmed.api_key.trim().to_string();
+                        if !trimmed.no_api_key && !script::valid_api_key(&trimmed.api_key) {
+                            self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                        } else {
+                            let sp = script::model_params_to_strata_params(&trimmed);
+                            match script::save_strata_params_to_config(cfg_path, &sp) {
+                                Ok(ignored) => {
+                                    invalidate_strata_cfg_companions_cache(cfg_path);
+                                    invalidate_matched_strata_cfg_cache();
+                                    if self.strata_cfg_path.as_deref() == Some(cfg_path.as_path()) {
+                                        self.strata_extra_cfg =
+                                            script::load_strata_extra_from_config(cfg_path)
+                                                .unwrap_or_default();
+                                        self.strata_extra_saved = self.strata_extra_cfg.clone();
+                                        self.strata_extra_origin = self.strata_extra_cfg.clone();
+                                        self.strata_vision_cfg =
+                                            script::load_strata_vision_from_config(cfg_path)
+                                                .unwrap_or_default();
+                                        self.strata_vision_saved = self.strata_vision_cfg.clone();
+                                    }
+                                    let note = if ignored.is_empty() {
+                                        String::new()
+                                    } else {
+                                        crate::tf!("；该脚本形态不支持：{}", ignored.join("、"))
+                                    };
+                                    self.set_msg(
+                                        crate::tf!("已将参数写回 {}，下次启动生效{}", cfg_name, note),
+                                        false,
+                                    );
+                                }
+                                Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                             }
-                            Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
                         }
                     }
                     if reload_json {
@@ -175,10 +200,13 @@ impl App {
                         let is_qwen4 = script::identify_strata_model(m)
                             .is_some_and(|si| si.component.eq_ignore_ascii_case("strata-q4-lite"));
                         let is_q4_standalone = is_qwen4 && script::is_strata_file(&m.path);
+                        let has_gpu_vision = !self.edit_mmproj.trim().is_empty()
+                            && !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
+                            && !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu");
                         let (rec, desc) = recommend_optimal_params_with_strata_caps(
                             &self.m_edit,
                             gpu_weight,
-                            !m.mmproj.trim().is_empty(),
+                            has_gpu_vision,
                             meta.as_ref(),
                             f64::from(total_vram),
                             true,
@@ -220,6 +248,14 @@ impl App {
                         .clicked()
                     {
                         script::StrataScenePreset::Qwen4DFlash2.apply_to_model_params(&mut self.m_edit);
+                        dirty = true;
+                    }
+                    if ui
+                        .small_button(i18n::t("Qwen4 主引擎卸载"))
+                        .on_hover_text(i18n::t("Strata 0.2.30+ Qwen4 走主引擎并卸载专家到内存（适合 12G~24G 显存）：64k + q4_0 KV + 预留 4G 内存"))
+                        .clicked()
+                    {
+                        script::StrataScenePreset::Qwen4MainOffload.apply_to_model_params(&mut self.m_edit);
                         dirty = true;
                     }
                     if ui
@@ -311,8 +347,15 @@ impl App {
                         i18n::t("上下文"),
                         i18n::t("单次对话可容纳的最大上下文长度（token 数），越长越占显存；支持 32k~512k 或直接填数字"),
                     );
-                    for v in ["32k", "64k", "128k", "256k", "512k"] {
-                        let sel = self.m_edit.ctx.trim().eq_ignore_ascii_case(v);
+                    for (v, toks) in [
+                        ("32k", "32768"),
+                        ("64k", "65536"),
+                        ("128k", "131072"),
+                        ("256k", "262144"),
+                        ("512k", "524288"),
+                    ] {
+                        let sel = self.m_edit.ctx.trim().eq_ignore_ascii_case(v)
+                            || self.m_edit.ctx.trim() == toks;
                         if theme::pill(ui, v, sel).clicked() {
                             self.m_edit.ctx = v.to_string();
                             dirty = true;
@@ -391,9 +434,10 @@ impl App {
                         ("off", i18n::t("关闭")),
                     ] {
                         let sel = if val.is_empty() {
-                            self.m_edit.vision.trim().is_empty() || self.m_edit.vision.trim() == "auto"
+                            self.m_edit.vision.trim().is_empty()
+                                || self.m_edit.vision.trim().eq_ignore_ascii_case("auto")
                         } else {
-                            self.m_edit.vision.trim() == val
+                            self.m_edit.vision.trim().eq_ignore_ascii_case(val)
                         };
                         if theme::pill(ui, lbl, sel).clicked() {
                             self.m_edit.vision = val.to_string();
@@ -416,7 +460,8 @@ impl App {
                             i18n::t("预测草稿 (--drafting)"),
                             i18n::t("投机解码策略：用轻量草稿头/MTP 预先猜测后续 token 再并行校验，无损提升解码速度"),
                         );
-                        let draft_lbl = match self.m_edit.drafting.as_str() {
+                        let cur_drafting = self.m_edit.drafting.trim().to_ascii_lowercase();
+                        let draft_lbl = match cur_drafting.as_str() {
                             "auto" => i18n::t("自动（MTP/DFlash2）"),
                             "dflash2" => i18n::t("DFlash2"),
                             "mtp" => i18n::t("MTP"),
@@ -453,7 +498,7 @@ impl App {
                                 ("on", i18n::t("强制开启")),
                                 ("off", i18n::t("关闭")),
                             ] {
-                                if theme::pill(ui, l, self.m_edit.draft == v).clicked() {
+                                if theme::pill(ui, l, self.m_edit.draft.trim().eq_ignore_ascii_case(v)).clicked() {
                                     self.m_edit.draft = v.to_string();
                                     dirty = true;
                                 }
@@ -501,7 +546,7 @@ impl App {
                                 ("on", i18n::t("开启")),
                                 ("off", i18n::t("关闭（省显存）")),
                             ] {
-                                if theme::pill(ui, l, self.m_edit.mtp == v).clicked() {
+                                if theme::pill(ui, l, self.m_edit.mtp.trim().eq_ignore_ascii_case(v)).clicked() {
                                     self.m_edit.mtp = v.to_string();
                                     dirty = true;
                                 }
@@ -521,7 +566,7 @@ impl App {
                                 ("on", i18n::t("开启")),
                                 ("off", i18n::t("关闭")),
                             ] {
-                                if theme::pill(ui, l, self.m_edit.split_engine == v).clicked() {
+                                if theme::pill(ui, l, self.m_edit.split_engine.trim().eq_ignore_ascii_case(v)).clicked() {
                                     self.m_edit.split_engine = v.to_string();
                                     dirty = true;
                                 }
@@ -559,7 +604,7 @@ impl App {
                                 ("on", i18n::t("开启")),
                                 ("off", i18n::t("关闭（纯显存）")),
                             ] {
-                                if theme::pill(ui, l, self.m_edit.kv_offload == v).clicked() {
+                                if theme::pill(ui, l, self.m_edit.kv_offload.trim().eq_ignore_ascii_case(v)).clicked() {
                                     self.m_edit.kv_offload = v.to_string();
                                     dirty = true;
                                 }
@@ -600,6 +645,43 @@ impl App {
                                 dirty = true;
                             }
                             ui.label(egui::RichText::new(i18n::t("空闲超时自动释放显存；留空=常驻")).weak().size(11.0));
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("Qwen4 引擎路由 (STRATA_QWEN4_ON_MAIN)"),
+                            i18n::t("Strata 0.2.30+：自动按显存决定；主引擎模式将专家放内存、其余留显存；q4-lite 强制独立引擎"),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("自动")),
+                                ("main", i18n::t("主引擎 RAM 卸载")),
+                                ("q4_lite", i18n::t("q4-lite 独立")),
+                            ] {
+                                if theme::pill(ui, l, qwen4_route_matches(&self.m_edit.qwen4_route, v)).clicked() {
+                                    self.m_edit.qwen4_route = v.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        param_label(
+                            ui,
+                            i18n::t("内存预留 GiB (STRATA_RAM_KEEP_GIB)"),
+                            i18n::t("专家权重卸载到系统内存时为操作系统预留的 RAM 容量（GiB，如 4 或 6），留空由引擎自动决定"),
+                        );
+                        ui.horizontal(|ui| {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.m_edit.ram_keep_gib)
+                                    .desired_width(90.0)
+                                    .hint_text(i18n::t("如 4")),
+                            );
+                            if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                dirty = true;
+                            }
+                            ui.label(egui::RichText::new(i18n::t("留空=引擎自动预留系统内存")).weak().size(11.0));
                         });
                         ui.end_row();
 
@@ -759,7 +841,7 @@ impl App {
                         ("turbo", "--turbo (~3%)"),
                         ("turbo-max", "--turbo-max (~16%)"),
                     ] {
-                        if theme::pill(ui, l, self.m_edit.turbo == v).clicked() {
+                        if theme::pill(ui, l, self.m_edit.turbo.trim().eq_ignore_ascii_case(v)).clicked() {
                             self.m_edit.turbo = v.to_string();
                             dirty = true;
                         }
@@ -822,14 +904,14 @@ impl App {
                     let cur = if self.m_edit.tune.trim().is_empty() {
                         "skip".to_string()
                     } else {
-                        self.m_edit.tune.clone()
+                        self.m_edit.tune.trim().to_string()
                     };
                     for (v, label) in [
                         ("skip", i18n::t("不调参（最快启动）")),
                         ("quick", i18n::t("quick（首次启动约 20 分钟）")),
                         ("thorough", i18n::t("thorough（最多 2 小时，更准）")),
                     ] {
-                        if theme::pill(ui, label, cur == v).clicked() {
+                        if theme::pill(ui, label, cur.eq_ignore_ascii_case(v)).clicked() {
                             self.m_edit.tune = v.to_string();
                             dirty = true;
                         }
@@ -864,11 +946,12 @@ impl App {
                 candidate.gpu = candidate.gpu.trim().to_string();
                 candidate.idle_unload = candidate.idle_unload.trim().to_string();
                 candidate.kv_resident = candidate.kv_resident.trim().to_string();
+                candidate.ram_keep_gib = candidate.ram_keep_gib.trim().to_string();
                 candidate.ple_gguf = candidate.ple_gguf.trim().to_string();
                 candidate.ngram = candidate.ngram.trim().to_string();
                 candidate.api_key = candidate.api_key.trim().to_string();
                 if candidate != m.params {
-                    if !script::valid_api_key(&candidate.api_key) {
+                    if !candidate.no_api_key && !script::valid_api_key(&candidate.api_key) {
                         if dirty {
                             self.m_edit.api_key = m.params.api_key.clone();
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
@@ -900,6 +983,17 @@ impl App {
                                             Ok(_) => {
                                                 invalidate_strata_cfg_companions_cache(cfg_path);
                                                 invalidate_matched_strata_cfg_cache();
+                                                if self.strata_cfg_path.as_deref() == Some(cfg_path.as_path()) {
+                                                    self.strata_extra_cfg =
+                                                        script::load_strata_extra_from_config(cfg_path)
+                                                            .unwrap_or_default();
+                                                    self.strata_extra_saved = self.strata_extra_cfg.clone();
+                                                    self.strata_extra_origin = self.strata_extra_cfg.clone();
+                                                    self.strata_vision_cfg =
+                                                        script::load_strata_vision_from_config(cfg_path)
+                                                            .unwrap_or_default();
+                                                    self.strata_vision_saved = self.strata_vision_cfg.clone();
+                                                }
                                             }
                                             Err(e) => {
                                                 self.set_msg(
@@ -910,6 +1004,7 @@ impl App {
                                         }
                                     }
                                 }
+                                self.m_edit = synced_params;
                                 self.sync_router();
                             } else {
                                 self.m_edit = prev.params.clone();
@@ -919,5 +1014,27 @@ impl App {
                     }
                 }
             });
+    }
+}
+
+pub(super) fn qwen4_route_matches(current: &str, option: &str) -> bool {
+    let cur = current.trim().to_ascii_lowercase();
+    match option {
+        "q4_lite" => matches!(cur.as_str(), "q4_lite" | "q4-lite"),
+        other => cur == other,
+    }
+}
+
+#[cfg(test)]
+mod model_strata_tune_tests {
+    use super::qwen4_route_matches;
+
+    #[test]
+    fn test_qwen4_route_matches_hyphen_alias_and_whitespace() {
+        assert!(qwen4_route_matches("q4-lite", "q4_lite"));
+        assert!(qwen4_route_matches(" Q4_LITE ", "q4_lite"));
+        assert!(qwen4_route_matches(" MAIN ", "main"));
+        assert!(qwen4_route_matches("  ", ""));
+        assert!(!qwen4_route_matches("q4-lite", "main"));
     }
 }

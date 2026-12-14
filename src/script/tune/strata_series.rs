@@ -336,3 +336,137 @@ pub fn model_default_port(m: &crate::model_store::LlamaModel) -> &'static str {
     }
 }
 
+/// Strata 0.2.30+ Qwen4 路由解析与引擎组件自动回落结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen4RouteResolution {
+    /// 需要写入 `STRATA_QWEN4_ON_MAIN` 的值：`Some("1")` 强制主引擎、`Some("0")` 强制 `strata-q4-lite`、`None` 交给 Strata 自动判定。
+    pub env_val: Option<&'static str>,
+    /// 若发生自动回落，返回面向用户的说明文本。
+    pub fallback_note: Option<String>,
+    /// 最终生效的目标引擎组件 ID（`"strata-engine"` 或 `"strata-q4-lite"`）。
+    pub resolved_component: &'static str,
+}
+
+/// 结合用户指定的 Qwen4 路由（`""` 自动 / `"main"` 主引擎 RAM 卸载 / `"q4_lite"` 独立引擎）与本机已安装的 Strata 组件，
+/// 在目标组件缺失但另一路由可用时自动回落，避免启动直接报错。
+pub fn resolve_qwen4_strata_route(
+    requested_route: &str,
+    engines: &[crate::system::StrataEngine],
+) -> Qwen4RouteResolution {
+    let has_q4_lite = engines.iter().any(|e| {
+        e.shape == "q4_lite" || e.component_id.eq_ignore_ascii_case("strata-q4-lite")
+    });
+    let has_main = engines.iter().any(|e| {
+        e.shape.is_empty() || e.component_id.eq_ignore_ascii_case("strata-engine")
+    });
+    match requested_route.trim().to_ascii_lowercase().as_str() {
+        "main" => {
+            if has_main {
+                Qwen4RouteResolution {
+                    env_val: Some("1"),
+                    fallback_note: None,
+                    resolved_component: "strata-engine",
+                }
+            } else if has_q4_lite {
+                Qwen4RouteResolution {
+                    env_val: Some("0"),
+                    fallback_note: Some(
+                        crate::i18n::t("未检测到 strata-engine 主引擎，已自动回落到 strata-q4-lite")
+                            .to_string(),
+                    ),
+                    resolved_component: "strata-q4-lite",
+                }
+            } else {
+                Qwen4RouteResolution {
+                    env_val: Some("1"),
+                    fallback_note: None,
+                    resolved_component: "strata-engine",
+                }
+            }
+        }
+        "q4_lite" | "q4-lite" => {
+            if has_q4_lite {
+                Qwen4RouteResolution {
+                    env_val: Some("0"),
+                    fallback_note: None,
+                    resolved_component: "strata-q4-lite",
+                }
+            } else if has_main {
+                Qwen4RouteResolution {
+                    env_val: Some("1"),
+                    fallback_note: Some(
+                        crate::i18n::t("未检测到 strata-q4-lite，已自动回落到主引擎 strata-engine")
+                            .to_string(),
+                    ),
+                    resolved_component: "strata-engine",
+                }
+            } else {
+                Qwen4RouteResolution {
+                    env_val: Some("0"),
+                    fallback_note: None,
+                    resolved_component: "strata-q4-lite",
+                }
+            }
+        }
+        _ => {
+            if !has_q4_lite && has_main {
+                Qwen4RouteResolution {
+                    env_val: Some("1"),
+                    fallback_note: Some(
+                        crate::i18n::t("未检测到 strata-q4-lite，已自动回落到主引擎 strata-engine")
+                            .to_string(),
+                    ),
+                    resolved_component: "strata-engine",
+                }
+            } else if has_q4_lite && !has_main {
+                Qwen4RouteResolution {
+                    env_val: Some("0"),
+                    fallback_note: None,
+                    resolved_component: "strata-q4-lite",
+                }
+            } else {
+                Qwen4RouteResolution {
+                    env_val: None,
+                    fallback_note: None,
+                    resolved_component: "strata-q4-lite",
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod strata_series_route_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_qwen4_route_accepts_hyphenated_q4_lite() {
+        let engines = vec![
+            crate::system::StrataEngine {
+                family: "main".to_string(),
+                shape: String::new(),
+                component_id: "strata-engine".to_string(),
+                backend: String::new(),
+                programs: vec![],
+                version: "0.2.30".to_string(),
+                path: "/tmp/strata-engine".to_string(),
+                variant: "0.2.30".to_string(),
+            },
+            crate::system::StrataEngine {
+                family: "q4_lite".to_string(),
+                shape: "q4_lite".to_string(),
+                component_id: "strata-q4-lite".to_string(),
+                backend: String::new(),
+                programs: vec![],
+                version: "0.2.30".to_string(),
+                path: "/tmp/strata-q4-lite".to_string(),
+                variant: "0.2.30".to_string(),
+            },
+        ];
+        let res = resolve_qwen4_strata_route("q4-lite", &engines);
+        assert_eq!(res.env_val, Some("0"));
+        assert_eq!(res.resolved_component, "strata-q4-lite");
+        assert!(res.fallback_note.is_none());
+    }
+}
+

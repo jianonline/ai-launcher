@@ -7,7 +7,10 @@ use crate::*;
 fn kdialog_available() -> bool {
     static KDDIALOG_OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KDDIALOG_OK.get_or_init(|| {
-        crate::proc::hidden("kdialog").arg("--version").output().is_ok()
+        crate::proc::hidden("kdialog")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
     })
 }
 
@@ -77,6 +80,28 @@ fn ps_pick(ps_body: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(test, all(not(target_os = "windows"), not(target_os = "macos"))))]
+fn zenity_open_file_args(primary_filter: &str, all_files_label: &str) -> Vec<String> {
+    vec![
+        "--file-selection".to_string(),
+        format!("--file-filter={}", primary_filter),
+        format!("--file-filter={} | *", all_files_label),
+    ]
+}
+
+/// Zenity 4.x（Ubuntu 24.04 / Fedora 39+ / Arch）已移除 `--confirm-overwrite`（GTK4 原生确认覆盖），
+/// 继续传该参数会直接报未知选项退出导致无法导出备份；同时补上所有文件过滤器兼容大小写后缀。
+#[cfg(any(test, all(not(target_os = "windows"), not(target_os = "macos"))))]
+fn zenity_save_file_args(default_name: &str, primary_filter: &str, all_files_label: &str) -> Vec<String> {
+    vec![
+        "--file-selection".to_string(),
+        "--save".to_string(),
+        format!("--filename={}", default_name),
+        format!("--file-filter={}", primary_filter),
+        format!("--file-filter={} | *", all_files_label),
+    ]
+}
+
 pub(crate) fn pick_sh_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -106,13 +131,25 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let zf = format!("--file-filter={}", i18n::t("脚本与 Strata 配置 | *.sh *.bash *.json"));
-        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
-            ("kdialog", vec!["--getopenfilename", ".", "*.sh *.bash *.json"])
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            (
+                "kdialog",
+                vec![
+                    "--getopenfilename".to_string(),
+                    ".".to_string(),
+                    "*.sh *.bash *.json".to_string(),
+                ],
+            )
         } else {
-            ("zenity", vec!["--file-selection", zf.as_str()])
+            (
+                "zenity",
+                zenity_open_file_args(
+                    i18n::t("脚本与 Strata 配置 | *.sh *.bash *.json"),
+                    i18n::t("所有文件"),
+                ),
+            )
         };
-        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -270,13 +307,22 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let zf = format!("--file-filter={}", i18n::t("模型文件 | *.gguf *.strata"));
-        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
-            ("kdialog", vec!["--getopenfilename", ".", "*.gguf *.strata"])
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            (
+                "kdialog",
+                vec![
+                    "--getopenfilename".to_string(),
+                    ".".to_string(),
+                    "*.gguf *.strata".to_string(),
+                ],
+            )
         } else {
-            ("zenity", vec!["--file-selection", zf.as_str()])
+            (
+                "zenity",
+                zenity_open_file_args(i18n::t("模型文件 | *.gguf *.strata"), i18n::t("所有文件")),
+            )
         };
-        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -325,13 +371,22 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let zf = format!("--file-filter={}", i18n::t("视觉投影文件 | *.gguf *.strata"));
-        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
-            ("kdialog", vec!["--getopenfilename", ".", "*.gguf *.strata"])
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            (
+                "kdialog",
+                vec![
+                    "--getopenfilename".to_string(),
+                    ".".to_string(),
+                    "*.gguf *.strata".to_string(),
+                ],
+            )
         } else {
-            ("zenity", vec!["--file-selection", zf.as_str()])
+            (
+                "zenity",
+                zenity_open_file_args(i18n::t("视觉投影文件 | *.gguf *.strata"), i18n::t("所有文件")),
+            )
         };
-        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -380,13 +435,22 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let zf = format!("--file-filter={}", i18n::t("Strata 配置文件 | *.json"));
-        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
-            ("kdialog", vec!["--getopenfilename", ".", "*.json"])
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            (
+                "kdialog",
+                vec![
+                    "--getopenfilename".to_string(),
+                    ".".to_string(),
+                    "*.json".to_string(),
+                ],
+            )
         } else {
-            ("zenity", vec!["--file-selection", zf.as_str()])
+            (
+                "zenity",
+                zenity_open_file_args(i18n::t("Strata 配置文件 | *.json"), i18n::t("所有文件")),
+            )
         };
-        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -435,13 +499,22 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let zf = format!("--file-filter={}", i18n::t("专家路由表 | *.bin"));
-        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
-            ("kdialog", vec!["--getopenfilename", ".", "*.bin"])
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            (
+                "kdialog",
+                vec![
+                    "--getopenfilename".to_string(),
+                    ".".to_string(),
+                    "*.bin".to_string(),
+                ],
+            )
         } else {
-            ("zenity", vec!["--file-selection", zf.as_str()])
+            (
+                "zenity",
+                zenity_open_file_args(i18n::t("专家路由表 | *.bin"), i18n::t("所有文件")),
+            )
         };
-        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -491,13 +564,25 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let zf = format!("--file-filter={}", i18n::t("图片文件 | *.png *.jpg *.jpeg *.webp *.gif"));
-        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
-            ("kdialog", vec!["--getopenfilename", ".", "*.png *.jpg *.jpeg *.webp *.gif"])
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            (
+                "kdialog",
+                vec![
+                    "--getopenfilename".to_string(),
+                    ".".to_string(),
+                    "*.png *.jpg *.jpeg *.webp *.gif".to_string(),
+                ],
+            )
         } else {
-            ("zenity", vec!["--file-selection", zf.as_str()])
+            (
+                "zenity",
+                zenity_open_file_args(
+                    i18n::t("图片文件 | *.png *.jpg *.jpeg *.webp *.gif"),
+                    i18n::t("所有文件"),
+                ),
+            )
         };
-        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -544,22 +629,26 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let zf = format!("--file-filter={}", i18n::t("备份文件 | *.json"));
-        let (prog, args): (&str, Vec<&str>) = if kdialog_available() {
-            ("kdialog", vec!["--getsavefilename", "ai-launcher-backup.json", "*.json"])
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            (
+                "kdialog",
+                vec![
+                    "--getsavefilename".to_string(),
+                    "ai-launcher-backup.json".to_string(),
+                    "*.json".to_string(),
+                ],
+            )
         } else {
             (
                 "zenity",
-                vec![
-                    "--file-selection",
-                    "--save",
-                    "--confirm-overwrite",
-                    "--filename=ai-launcher-backup.json",
-                    zf.as_str(),
-                ],
+                zenity_save_file_args(
+                    "ai-launcher-backup.json",
+                    i18n::t("备份文件 | *.json"),
+                    i18n::t("所有文件"),
+                ),
             )
         };
-        let out = crate::proc::hidden(prog).args(args).output().ok()?;
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -571,6 +660,28 @@ if ($d.ShowDialog() -eq 'OK') {{ [IO.File]::WriteAllText('@@OUT@@', $d.FileName,
         } else {
             Some(std::path::PathBuf::from(path))
         }
+    }
+}
+
+#[cfg(test)]
+mod dialog_args_tests {
+    use super::{zenity_open_file_args, zenity_save_file_args};
+
+    #[test]
+    fn test_zenity_args_avoid_zenity4_removed_flag_and_include_all_files_filter() {
+        let open_args = zenity_open_file_args("模型文件 | *.gguf *.strata", "所有文件");
+        assert!(open_args.iter().any(|a| a == "--file-selection"));
+        assert!(open_args.iter().any(|a| a == "--file-filter=模型文件 | *.gguf *.strata"));
+        assert!(open_args.iter().any(|a| a == "--file-filter=所有文件 | *"));
+
+        let save_args =
+            zenity_save_file_args("ai-launcher-backup.json", "备份文件 | *.json", "所有文件");
+        assert!(save_args.iter().any(|a| a == "--save"));
+        assert!(
+            !save_args.iter().any(|a| a == "--confirm-overwrite"),
+            "Zenity 4 已移除 --confirm-overwrite，传参会导致保存对话框直接失败"
+        );
+        assert!(save_args.iter().any(|a| a == "--file-filter=所有文件 | *"));
     }
 }
 

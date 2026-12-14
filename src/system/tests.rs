@@ -104,10 +104,13 @@ mod core_tests {
         assert_eq!(total, 16384);
         assert!(used > 5000 && used < 6000);
 
-        let ps = "  123 llama-server /opt/homebrew/bin/llama-server --port 8092 -m /tmp/a b.gguf\n  456 python3 python3 -m serve.server\n";
+        let ps = "  123 llama-server /opt/homebrew/bin/llama-server --port 8092 -m /tmp/a b.gguf\n  456 python3 python3 -m serve.server\n  789 python3          python3 serve.py /Users/foo/model.gguf\n  790 python3 python3 /Users/foo/model.gguf\n  791 Google Chrome He /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n";
         let parsed = parse_macos_ps(ps);
         assert!(parsed.contains("123|llama-server|/opt/homebrew/bin/llama-server --port 8092 -m /tmp/a b.gguf\n"));
         assert!(parsed.contains("456|python3|python3 -m serve.server\n"));
+        assert!(parsed.contains("789|python3|python3 serve.py /Users/foo/model.gguf\n"), "实际输出: {}", parsed);
+        assert!(parsed.contains("790|python3|python3 /Users/foo/model.gguf\n"), "实际输出: {}", parsed);
+        assert!(parsed.contains("791|Google Chrome He|/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n"), "实际输出: {}", parsed);
 
         let ifc = "lo0: flags=8049\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863\n\tinet 192.168.1.68 netmask 0xffffff00\n\tinet 169.254.10.2 netmask 0xffff0000\n";
         assert_eq!(parse_ifconfig_ipv4(ifc), vec!["192.168.1.68".to_string()]);
@@ -241,6 +244,14 @@ mod core_tests {
         .unwrap();
         assert_eq!(git_head_short(&tmp).as_deref(), Some("abcdef1"));
 
+        // comfyui_version 必须忽略 __version_info__ 并正确剥离行尾注释
+        std::fs::write(
+            tmp.join("comfyui_version.py"),
+            "__version_info__ = (0, 3, 10)\n__version__ = \"0.3.10\"  # release\n",
+        )
+        .unwrap();
+        assert_eq!(comfyui_version(&tmp.to_string_lossy()), "0.3.10");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
@@ -370,5 +381,107 @@ mod strata_probe_tests {
         assert_eq!(eng.programs.len(), 2, "必须排除 strata-vision，只保留推理引擎: {:?}", eng.programs);
 
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_find_latest_shape_engine_exe_prefers_manifest_version_and_shape_binary() {
+        let td = std::env::temp_dir().join(format!(
+            "ai-launcher-shape-latest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&td);
+        let shape_dir = td.join("shapes").join("q4_lite");
+        let old_pkg = shape_dir.join("engine").join("0.1.77-cuda13");
+        let new_pkg = shape_dir.join("engine").join("current-cuda12");
+        std::fs::create_dir_all(&old_pkg).unwrap();
+        std::fs::create_dir_all(&new_pkg).unwrap();
+
+        let exe_suffix = if cfg!(target_os = "windows") { ".exe" } else { "" };
+        let old_bin = old_pkg.join(format!("strata{}", exe_suffix));
+        let new_bin = new_pkg.join(format!("strata-q4-lite{}", exe_suffix));
+        std::fs::write(&old_bin, b"old").unwrap();
+        std::fs::write(&new_bin, b"new").unwrap();
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755));
+        }
+        std::fs::write(
+            old_pkg.join("engine-component.json"),
+            r#"{"id":"strata-q4-lite","version":"0.1.77","shape":"q4_lite"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            new_pkg.join("engine-component.json"),
+            r#"{"id":"strata-q4-lite","version":"0.1.79","shape":"q4_lite"}"#,
+        )
+        .unwrap();
+
+        let picked = super::strata::find_latest_shape_engine_exe(&shape_dir, "q4_lite")
+            .expect("应定位到 strata-q4-lite 分引擎");
+        assert_eq!(picked, new_bin);
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_find_latest_main_engine_exe_prefers_manifest_version_and_entrypoint() {
+        let td = std::env::temp_dir().join(format!(
+            "ai-launcher-main-latest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&td);
+        let old_pkg = td.join("0.1.70-cuda12");
+        let new_pkg = td.join("current");
+        std::fs::create_dir_all(&old_pkg).unwrap();
+        std::fs::create_dir_all(&new_pkg).unwrap();
+
+        let exe_suffix = if cfg!(target_os = "windows") { ".exe" } else { "" };
+        let old_bin = old_pkg.join(format!("strata{}", exe_suffix));
+        let new_bin = new_pkg.join(format!("strata-main{}", exe_suffix));
+        std::fs::write(&old_bin, b"old").unwrap();
+        std::fs::write(&new_bin, b"new").unwrap();
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755));
+        }
+        std::fs::write(
+            old_pkg.join("engine-component.json"),
+            r#"{"id":"strata-engine","version":"0.1.70"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            new_pkg.join("engine-component.json"),
+            format!(
+                r#"{{"id":"strata-engine","version":"0.2.30","entrypoint":"strata-main{}"}}"#,
+                exe_suffix
+            ),
+        )
+        .unwrap();
+
+        let picked = super::strata::find_latest_main_engine_exe(&td)
+            .expect("应优先选中 manifest 版本更新且自定义入口的主引擎");
+        assert_eq!(picked, new_bin);
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_gpu_parsers_ignore_non_finite_values() {
+        assert!(super::proc_gpu::parse_windows_gpu_csv("NaN, inf, NaN, inf\n").is_none());
+        let (vram, temp, util) =
+            super::proc_gpu::parse_windows_gpu_csv("1024, 8192, NaN, inf\n").unwrap();
+        assert_eq!(vram, "1.0 / 8.0 GB");
+        assert_eq!(temp, None);
+        assert_eq!(util, None);
+
+        assert!(super::proc_gpu::parse_windows_fallback_gpu("NaN|inf|NaN").is_none());
+        let (fv, _, fu) =
+            super::proc_gpu::parse_windows_fallback_gpu("2048|8192|NaN").unwrap();
+        assert_eq!(fv, "2.0 / 8.0 GB");
+        assert_eq!(fu, None);
     }
 }

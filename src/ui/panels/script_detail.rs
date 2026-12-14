@@ -137,13 +137,15 @@ impl App {
             let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
             if ui.add_enabled(!bg_busy, egui::Button::new(i18n::t("复制 API Token"))).clicked() {
                 let global = script::global_strata_api_key();
+                let g_trim = global.trim();
                 let fixed = script::read_meta(&s.path, "@api_key").unwrap_or_default();
-                if !global.trim().is_empty() {
-                    let k = global.trim().to_string();
+                let f_trim = fixed.trim();
+                if !g_trim.is_empty() && script::valid_api_key(g_trim) {
+                    let k = g_trim.to_string();
                     ui.ctx().copy_text(k.clone());
                     self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
-                } else if !fixed.trim().is_empty() {
-                    let k = fixed.trim().to_string();
+                } else if !f_trim.is_empty() && script::valid_api_key(f_trim) {
+                    let k = f_trim.to_string();
                     ui.ctx().copy_text(k.clone());
                     self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
                 } else {
@@ -191,6 +193,10 @@ impl App {
         };
         *switch_paths = Some(paths.clone());
         let action_busy = self.engine_action_busy();
+        let tune_or_bench_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
         ui.horizontal_wrapped(|ui| {
             if s.running || s.loading {
                 if ui
@@ -228,7 +234,7 @@ impl App {
                     open_in_browser(&comfy_url_with_workflow(&s));
                 }
             } else if ui
-                .add_enabled(!action_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
+                .add_enabled(!action_busy && !tune_or_bench_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
                 .clicked()
             {
                 if let Some(reason) = check_script_health(&s.path, s.kind) {
@@ -246,8 +252,12 @@ impl App {
                     let group = script::kind_group(s.kind);
                     if group == 0 {
                         self.router.clear_active();
+                        if let Ok(mut g) = self.llama_stats_cache.lock() {
+                            *g = None;
+                        }
                     }
-                    let stopped_keys: Vec<String> = self
+                    let residents = self.config.router_resident_models.clone();
+                    let mut stopped_keys: Vec<String> = self
                         .scripts
                         .iter()
                         .filter(|o| {
@@ -258,10 +268,21 @@ impl App {
                         })
                         .map(script::script_key)
                         .collect();
+                    if group == 0 {
+                        for om in &self.model_store.models {
+                            if residents.iter().any(|r| r.eq_ignore_ascii_case(&om.name)) {
+                                continue;
+                            }
+                            let mk = format!("m:{}", om.name);
+                            let (r, l, _) = self.model_state(om);
+                            if r || l || self.launching.contains(&mk) {
+                                stopped_keys.push(mk);
+                            }
+                        }
+                    }
                     let all_scripts = self.scripts.clone();
                     let paths2 = paths.clone();
                     let lan_port = self.lan_port_for(s.kind);
-                    let residents = self.config.router_resident_models.clone();
                     let busy = self.switch_busy.clone();
                     let slot = self.switch_result.clone();
                     let ctx2 = ctx.clone();
@@ -290,13 +311,13 @@ impl App {
                 }
             }
             if ui
-                .add_enabled(!action_busy, egui::Button::new(i18n::t("切换到此")).min_size(egui::vec2(110.0, 40.0)))
+                .add_enabled(!action_busy && !tune_or_bench_busy, egui::Button::new(i18n::t("切换到此")).min_size(egui::vec2(110.0, 40.0)))
                 .clicked()
             {
                 // 真正的「先停别的、只留它」在闭包外面做（这里借不到 self.scripts 的写权限）
                 *switch_to = Some(s.path.clone());
             }
-            if action_busy {
+            if action_busy || tune_or_bench_busy {
                 ui.spinner();
             }
             // 出图类脚本：直接开它的出图文件夹
@@ -331,7 +352,11 @@ impl App {
             Tab::Detail => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     // 接口地址（点击复制）
-                    let api_suffix = if s.kind == ScriptKind::Sd { "/" } else { "/v1" };
+                    let api_suffix = if matches!(s.kind, ScriptKind::Sd | ScriptKind::Diffusers) {
+                        "/"
+                    } else {
+                        "/v1"
+                    };
                     let api_url = format!("http://127.0.0.1:{}{}", s.port, api_suffix);
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(i18n::t("接口地址")).weak());
@@ -560,7 +585,11 @@ impl App {
                     }
                     // 分类：点一下即写 @kind 并把脚本挪进对应子目录（运行/加载中锁定）
                     ui.separator();
-                    let kind_locked = s.running || s.loading || action_busy;
+                    let kind_locked = s.running
+                        || s.loading
+                        || self.launching.contains(&script::script_key(&s))
+                        || action_busy
+                        || tune_or_bench_busy;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("分类")).weak());
                         for k in [
@@ -582,11 +611,26 @@ impl App {
                                 match script::move_script_kind(&s.path, k) {
                                     Ok(new_path) => {
                                         // pid 与端口覆盖都按路径 key 索引，换目录后要跟着搬
-                                        script::transfer_script_key(
-                                            &old_key,
-                                            &new_path.to_string_lossy(),
-                                        );
+                                        let new_key = new_path.to_string_lossy().to_string();
+                                        script::transfer_script_key(&old_key, &new_key);
                                         invalidate_script_health_cache(&s.path);
+                                        invalidate_script_health_cache(&new_path);
+                                        if self.launching.remove(&old_key) {
+                                            self.launching.insert(new_key.clone());
+                                        }
+                                        if self.was_running.remove(&old_key) {
+                                            self.was_running.insert(new_key.clone());
+                                        }
+                                        let old_qkey = format!("s:{}", old_key);
+                                        let new_qkey = format!("s:{}", new_key);
+                                        if self.quick_chat_history.0 == old_qkey {
+                                            self.quick_chat_history.0 = new_qkey.clone();
+                                        }
+                                        if let Some((rk, _)) = self.quick_chat_result.as_mut() {
+                                            if *rk == old_qkey {
+                                                *rk = new_qkey;
+                                            }
+                                        }
                                         self.edit_key = None;
                                         self.edit_script_port_key = None;
                                         self.strata_params_num = None;
@@ -607,6 +651,17 @@ impl App {
                                         ) {
                                             self.sidebar_anchor =
                                                 Some(SelectedItem::Script(new_path.clone()));
+                                        }
+                                        if matches!(
+                                            &self.editing,
+                                            Some(SelectedItem::Script(p)) if p == &s.path
+                                        ) {
+                                            self.editing = None;
+                                        }
+                                        if let Some((ref mut lk, _)) = self.last_launch {
+                                            if lk == &old_key {
+                                                *lk = new_key;
+                                            }
                                         }
                                         self.selected =
                                             Some(SelectedItem::Script(new_path));

@@ -406,7 +406,11 @@ fn prune_dead_active(inner: &RouterInner) {
         .and_then(|g| g.as_ref().map(|a| (a.model_name.clone(), a.port.clone())));
     if let Some((model_name, port)) = active_opt {
         let mkey = format!("m:{}", model_name);
-        if !script::port_listening_fresh(&port) || !script::launch_pid_alive(&mkey) {
+        let listening = script::port_listening_fresh(&port);
+        if !listening || !script::launch_pid_alive(&mkey) {
+            if !listening {
+                script::clear_port_api_key(&port);
+            }
             if let Ok(mut g) = inner.active.lock() {
                 if g.as_ref()
                     .is_some_and(|a| a.port == port && a.model_name == model_name)
@@ -441,26 +445,35 @@ fn maybe_idle_unload(inner: &RouterInner) {
         return;
     }
     let _guard = inner.launch_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if inner.in_flight.load(Ordering::Relaxed) > 0 {
+    if inner.in_flight.load(Ordering::SeqCst) > 0 {
         return;
     }
-    let still_idle = inner
-        .active
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|a| a.last_used.elapsed() >= threshold))
-        .unwrap_or(false);
-    if still_idle {
-        let keep = inner
-            .snapshot
-            .lock()
-            .map(|s| s.resident_models.clone())
-            .unwrap_or_default();
-        script::kill_owned_model_pids_except(&keep);
-        if let Ok(mut g) = inner.active.lock() {
-            *g = None;
+    let taken = inner.active.lock().ok().and_then(|mut g| {
+        if g.as_ref().is_some_and(|a| a.last_used.elapsed() >= threshold) {
+            g.take()
+        } else {
+            None
         }
+    });
+    let Some(idle_backend) = taken else {
+        return;
+    };
+    // 先取出 active 再用 SeqCst 复检 in_flight，避免并发请求走快路径后后端被误杀
+    if inner.in_flight.load(Ordering::SeqCst) > 0 {
+        if let Ok(mut g) = inner.active.lock() {
+            if g.is_none() {
+                *g = Some(idle_backend);
+            }
+        }
+        return;
     }
+    let keep = inner
+        .snapshot
+        .lock()
+        .map(|s| s.resident_models.clone())
+        .unwrap_or_default();
+    script::kill_owned_model_pids_except(&keep);
+    script::clear_port_api_key(&idle_backend.port);
 }
 
 /// 解析好的 HTTP 请求头。
@@ -507,6 +520,9 @@ pub(crate) fn parse_http_request_head(head_str: &str) -> Option<ParsedRequestHea
             return None;
         }
         if key.eq_ignore_ascii_case("content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             let n = val.parse::<usize>().ok()?;
             if let Some(prev) = content_length {
                 if prev != n {
@@ -601,8 +617,11 @@ pub(crate) fn resolve_target_model<'a>(
         return Some(m);
     }
     if let Some(m) = models.iter().find(|m| {
-        std::path::Path::new(&m.path)
-            .file_stem()
+        m.path
+            .trim()
+            .rsplit(['\\', '/'])
+            .next()
+            .and_then(|fname| std::path::Path::new(fname).file_stem())
             .and_then(|s| s.to_str())
             .is_some_and(|st| st.eq_ignore_ascii_case(req))
     }) {
@@ -758,7 +777,10 @@ pub(crate) fn decode_chunked_bytes(raw: &[u8], max_bytes: usize) -> ChunkDecode 
             return ChunkDecode::Invalid;
         };
         let hex_part = size_str.trim().split(';').next().unwrap_or("").trim();
-        if hex_part.is_empty() || hex_part.len() > 16 {
+        if hex_part.is_empty()
+            || hex_part.len() > 16
+            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return ChunkDecode::Invalid;
         }
         let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
@@ -913,9 +935,13 @@ impl<R: Read> Read for ChunkedReader<R> {
                         self.eof = true;
                         return Ok(0);
                     }
-                    Some(trailer) if trailer.trim().is_empty() => {
+                    Some(trailer) if trailer == "\r\n" || trailer == "\n" => {
                         self.eof = true;
                         self.complete = true;
+                        return Ok(0);
+                    }
+                    Some(trailer) if !trailer.ends_with('\n') => {
+                        self.eof = true;
                         return Ok(0);
                     }
                     Some(trailer) => {
@@ -958,6 +984,16 @@ impl<R: Read> Read for ChunkedReader<R> {
                     return Ok(0);
                 };
                 let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+                if hex_part.is_empty()
+                    || hex_part.len() > 16
+                    || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    self.eof = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid chunk size",
+                    ));
+                }
                 let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
                     self.eof = true;
                     return Err(std::io::Error::new(
@@ -1134,8 +1170,61 @@ pub(crate) fn apply_router_preset(
             }
             true
         }
+        "dflash2" if is_strata => {
+            script::StrataScenePreset::Qwen4DFlash2.apply_to_model_params(&mut m.params);
+            true
+        }
+        "offload" | "qwen4offload" if is_strata => {
+            script::StrataScenePreset::Qwen4MainOffload.apply_to_model_params(&mut m.params);
+            true
+        }
         _ => false,
     }
+}
+
+/// 解析路由转发到后端时应附带的 Bearer Key（严格遵循 `no_api_key` 与 `valid_api_key` 校验）。
+pub(crate) fn resolve_backend_bearer<F>(
+    target: &LlamaModel,
+    is_strata: bool,
+    global_strata_key: &str,
+    port_key: Option<String>,
+    resolve_preset_key: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<String>,
+{
+    if !is_strata {
+        if target.params.no_api_key {
+            return None;
+        }
+        let mk = target.params.api_key.trim();
+        if !mk.is_empty() && script::valid_api_key(mk) {
+            return Some(mk.to_string());
+        }
+        return port_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty() && script::valid_api_key(k));
+    }
+    let g = global_strata_key.trim();
+    if !g.is_empty() && script::valid_api_key(g) {
+        return Some(g.to_string());
+    }
+    if target.params.no_api_key {
+        return None;
+    }
+    if let Some(pk) = port_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty() && script::valid_api_key(k))
+    {
+        return Some(pk);
+    }
+    let mk = target.params.api_key.trim();
+    if !mk.is_empty() && script::valid_api_key(mk) {
+        return Some(mk.to_string());
+    }
+    resolve_preset_key()
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty() && script::valid_api_key(k))
 }
 
 fn ensure_backend_ready(
@@ -1146,10 +1235,15 @@ fn ensure_backend_ready(
     stop: &AtomicBool,
     is_resident: bool,
 ) -> Result<(String, Option<String>, bool), String> {
-    let port = effective_model_port(target);
-    let is_strata = script::resolve_engine(target) == "strata";
+    let is_strata_raw = script::resolve_engine(target) == "strata";
+    let fallback_to_llama = is_strata_raw
+        && script::can_fallback_strata_to_llama(target, &snap.strata_bin, &snap.llama_dir);
+    let eff_target_owned = fallback_to_llama.then(|| target.prepare_llama_fallback_clone());
+    let eff_target = eff_target_owned.as_ref().unwrap_or(target);
+    let is_strata = is_strata_raw && !fallback_to_llama;
+    let port = effective_model_port(eff_target);
     let preset_norm = preset_tag.map(|s| s.to_ascii_lowercase());
-    let res_key = target.name.to_ascii_lowercase();
+    let res_key = eff_target.name.to_ascii_lowercase();
     let resident_preset_matches = || -> bool {
         inner
             .resident_presets
@@ -1160,30 +1254,16 @@ fn ensure_backend_ready(
             .unwrap_or(preset_norm.is_none())
     };
     let resolve_bearer = |p: &str| -> Option<String> {
-        if !is_strata {
-            let mk = target.params.api_key.trim();
-            if !mk.is_empty() {
-                return Some(mk.to_string());
-            }
-            return script::port_api_key_for(p);
-        }
-        let g = script::global_strata_api_key();
-        if !g.is_empty() {
-            return Some(g);
-        }
-        if target.params.no_api_key {
-            return None;
-        }
-        if let Some(pk) = script::port_api_key_for(p) {
-            return Some(pk);
-        }
-        let mk = target.params.api_key.trim();
-        if !mk.is_empty() {
-            return Some(mk.to_string());
-        }
-        let cache_id = format!("m:{}", target.name);
-        let preset = script::strata_model_preset(target);
-        script::resolve_strata_preset_key(&cache_id, &preset)
+        let g = if is_strata {
+            script::global_strata_api_key()
+        } else {
+            String::new()
+        };
+        resolve_backend_bearer(eff_target, is_strata, &g, script::port_api_key_for(p), || {
+            let cache_id = format!("m:{}", eff_target.name);
+            let preset = script::strata_model_preset(eff_target);
+            script::resolve_strata_preset_key(&cache_id, &preset)
+        })
     };
 
     // 常驻小模型快路径：档位一致、端口在监听且 HTTP 已就绪才直接透传，避免冷启动加载权重期间过早转发返回 503
@@ -1253,7 +1333,7 @@ fn ensure_backend_ready(
         && !resident_preset_matches()
         && (script::launch_pid_alive(&mkey) || script::port_listening_fresh(&port));
     if resident_preset_changed {
-        let _ = script::stop_llama_direct(target);
+        let _ = script::stop_llama_direct(eff_target);
         if let Ok(mut g) = inner.resident_presets.lock() {
             g.remove(&res_key);
         }
@@ -1282,7 +1362,7 @@ fn ensure_backend_ready(
     let already_started = if is_resident {
         !resident_preset_changed && (script::launch_pid_alive(&mkey) || script::port_listening_fresh(&port))
     } else {
-        preset_norm.is_none() && script::launch_pid_alive(&mkey)
+        !preset_changed && preset_norm.is_none() && script::launch_pid_alive(&mkey)
     };
     let mut switched = false;
     let mut need_wait_ready = false;
@@ -1302,25 +1382,25 @@ fn ensure_backend_ready(
             if is_resident {
                 script::start_strata_direct_resident(
                     &snap.strata_bin,
-                    target,
+                    eff_target,
                     Some(&port),
                     preset_norm.is_some(),
                 )
             } else {
                 script::start_strata_direct_with_override(
                     &snap.strata_bin,
-                    target,
+                    eff_target,
                     Some(&port),
                     &snap.resident_models,
                     preset_norm.is_some(),
                 )
             }
         } else if is_resident {
-            script::start_llama_direct_resident(&snap.llama_dir, target, Some(&port))
+            script::start_llama_direct_resident(&snap.llama_dir, eff_target, Some(&port))
         } else {
             script::start_llama_direct_keeping(
                 &snap.llama_dir,
-                target,
+                eff_target,
                 Some(&port),
                 &snap.resident_models,
             )
@@ -1464,7 +1544,7 @@ fn handle_client(
 
     // 转发推理请求（支持 OpenAI `/v1/*` 与 Anthropic `/v1/messages`）
     let req_t0 = Instant::now();
-    inner.in_flight.fetch_add(1, Ordering::Relaxed);
+    inner.in_flight.fetch_add(1, Ordering::SeqCst);
     let _guard = InFlightGuard(&inner.in_flight);
 
     let snap = inner
@@ -1553,6 +1633,15 @@ fn handle_client(
         return;
     };
 
+    // 先判定是否需要从 Strata 回落到 llama.cpp，再应用 @preset；否则会先套入 Strata 专属参数
+    //（如 kv=int8），随后又在 ensure_backend_ready 里被 prepare_llama_fallback_clone 覆盖或导致 llama-server 报错。
+    let is_strata_raw = script::resolve_engine(&target) == "strata";
+    let will_fallback_llama = is_strata_raw
+        && script::can_fallback_strata_to_llama(&target, &snap.strata_bin, &snap.llama_dir);
+    if will_fallback_llama {
+        target = target.prepare_llama_fallback_clone();
+    }
+
     let applied_preset = req_preset_tag
         .as_deref()
         .filter(|tag| apply_router_preset(&mut target, tag, &snap.presets))
@@ -1562,7 +1651,7 @@ fn handle_client(
         .resident_models
         .iter()
         .any(|r| r.eq_ignore_ascii_case(&target.name));
-    let eng_label = if script::resolve_engine(&target) == "strata" {
+    let eng_label = if is_strata_raw && !will_fallback_llama {
         "strata"
     } else {
         "llama.cpp"
@@ -1711,7 +1800,7 @@ fn push_router_log(
 struct InFlightGuard<'a>(&'a AtomicUsize);
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1758,7 +1847,10 @@ pub(crate) fn proxy_to_backend(
     if let Some(ref tok) = force_bearer {
         req_buf.push_str(&format!("Authorization: Bearer {}\r\n", tok));
     }
-    req_buf.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    if !body.is_empty() || matches!(head.method.as_str(), "POST" | "PUT" | "PATCH") {
+        req_buf.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req_buf.push_str("\r\n");
 
     let mut full = Vec::with_capacity(req_buf.len() + body.len());
     full.extend_from_slice(req_buf.as_bytes());
@@ -1856,6 +1948,16 @@ mod tests {
             resolve_target_model(&models, Some("Qwen4-35B-A3B-IQ3"), None).map(|m| m.name.as_str()),
             Some("Qwen4-35B-A3B")
         );
+        let win_models = vec![mk_model(
+            "WinModel",
+            r"E:\models\Qwen4-35B-A3B-IQ3.gguf",
+            "strata",
+        )];
+        assert_eq!(
+            resolve_target_model(&win_models, Some("Qwen4-35B-A3B-IQ3"), None)
+                .map(|m| m.name.as_str()),
+            Some("WinModel")
+        );
         assert_eq!(
             resolve_target_model(&models, Some("qwen4"), None).map(|m| m.name.as_str()),
             Some("Qwen4-35B-A3B")
@@ -1899,9 +2001,14 @@ mod tests {
         // 恶意超大十六进制 chunk 长度（release 下若无 checked_add 会整数回绕并越界 panic）
         let overflow = b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_bytes(overflow, MAX_BODY_BYTES), ChunkDecode::Invalid);
-        // 非法十六进制应立即 Invalid 而非 NeedMore
+        // 非法十六进制（含前导 '+' 号）应立即 Invalid 而非 NeedMore 或误解析
         let garbage = b"ZZZZ\r\nhello\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_bytes(garbage, MAX_BODY_BYTES), ChunkDecode::Invalid);
+        let plus_sign = b"+5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_bytes(plus_sign, MAX_BODY_BYTES), ChunkDecode::Invalid);
+        let mut cr_plus = ChunkedReader::new(&plus_sign[..]);
+        let mut tmp = [0u8; 8];
+        assert_eq!(cr_plus.read(&mut tmp).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
         // 0 长度终止块尾部未以 CRLF 结束不得误判为 Complete
         assert_eq!(decode_chunked_bytes(b"5\r\nhello\r\n0\r\nXX", MAX_BODY_BYTES), ChunkDecode::NeedMore);
         assert_eq!(decode_chunked_bytes(b"5\r\nhello\r\n0\r\n\rX", MAX_BODY_BYTES), ChunkDecode::Invalid);
@@ -1994,6 +2101,13 @@ mod tests {
         assert_eq!(truncated.read(&mut one).unwrap(), 1);
         assert_eq!(truncated.read(&mut one).unwrap(), 0);
         assert!(!truncated.is_complete());
+
+        // 0 块末尾仅收到半截 \r 即 EOF，不得误判为完整
+        let mut half_crlf = ChunkedReader::new(&b"1\r\na\r\n0\r\n\r"[..]);
+        let mut half_body = Vec::new();
+        half_crlf.read_to_end(&mut half_body).unwrap();
+        assert_eq!(half_body, b"a");
+        assert!(!half_crlf.is_complete());
 
         let mut raw = Vec::new();
         for _ in 0..=MAX_CHUNK_COUNT {
@@ -2182,11 +2296,99 @@ mod tests {
     #[test]
     fn test_parse_http_head_rejects_colonless_header_and_zero_port() {
         assert!(parse_http_request_head("GET /v1/models HTTP/1.1\r\nMalformedHeaderLine").is_none());
+        assert!(parse_http_request_head("POST /v1/chat HTTP/1.1\r\nContent-Length: +5").is_none());
         assert!(parse_http_request_head("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1").is_some());
 
         let mut h = RouterHandle::new();
         h.reconcile(true, "0", false);
         assert!(!h.status().running);
         assert!(h.status().last_error.is_some());
+    }
+
+    #[test]
+    fn test_resolve_backend_bearer_respects_no_api_key_and_precedence() {
+        // llama.cpp：开启 no_api_key 时忽略残留的 model api_key 与 port_key
+        let mut llama_no_auth = mk_model("L1", "a.gguf", "llama");
+        llama_no_auth.params.no_api_key = true;
+        llama_no_auth.params.api_key = "sk-stale".into();
+        assert_eq!(
+            resolve_backend_bearer(&llama_no_auth, false, "sk-global", Some("sk-port".into()), || {
+                Some("sk-preset".into())
+            }),
+            None
+        );
+
+        // llama.cpp：非法字符 api_key 回落到有效 port_key
+        let mut llama_bad = mk_model("L2", "b.gguf", "llama");
+        llama_bad.params.api_key = "bad key with space".into();
+        assert_eq!(
+            resolve_backend_bearer(&llama_bad, false, "", Some("sk-port-ok".into()), || None),
+            Some("sk-port-ok".into())
+        );
+
+        // llama.cpp：有效 model api_key 优先于 port_key
+        let mut llama_ok = mk_model("L3", "c.gguf", "llama");
+        llama_ok.params.api_key = " sk-model-ok ".into();
+        assert_eq!(
+            resolve_backend_bearer(&llama_ok, false, "", Some("sk-port-ok".into()), || None),
+            Some("sk-model-ok".into())
+        );
+
+        // Strata：全局密钥（去空白并校验）优先于 no_api_key
+        let mut strata_no_auth = mk_model("S1", "s.strata", "strata");
+        strata_no_auth.params.no_api_key = true;
+        strata_no_auth.params.api_key = "sk-model".into();
+        assert_eq!(
+            resolve_backend_bearer(&strata_no_auth, true, "  sk-global-ok  ", Some("sk-port".into()), || {
+                Some("sk-preset".into())
+            }),
+            Some("sk-global-ok".into())
+        );
+        // Strata：全局密钥为空或非法且开启 no_api_key 时返回 None，且不触发 preset 查询
+        assert_eq!(
+            resolve_backend_bearer(&strata_no_auth, true, "bad global key", Some("sk-port".into()), || {
+                panic!("no_api_key should not invoke preset key lookup")
+            }),
+            None
+        );
+
+        // Strata：优先级 port_key > model.api_key > preset_key
+        let mut strata_m = mk_model("S2", "s2.strata", "strata");
+        strata_m.params.api_key = "sk-model".into();
+        assert_eq!(
+            resolve_backend_bearer(&strata_m, true, "", Some("sk-port".into()), || {
+                Some("sk-preset".into())
+            }),
+            Some("sk-port".into())
+        );
+        assert_eq!(
+            resolve_backend_bearer(&strata_m, true, "", None, || Some("sk-preset".into())),
+            Some("sk-model".into())
+        );
+        strata_m.params.api_key.clear();
+        assert_eq!(
+            resolve_backend_bearer(&strata_m, true, "", None, || Some("sk-preset".into())),
+            Some("sk-preset".into())
+        );
+    }
+
+    #[test]
+    fn test_apply_router_preset_fallback_to_llama_and_strata_v0230_aliases() {
+        let mut m = mk_model("Qwen4-35B", "E:/models/Qwen4-35B.gguf", "strata");
+        assert!(apply_router_preset(&mut m, "offload", &[]));
+        assert_eq!(m.params.ctx, "64k");
+        assert_eq!(m.params.kv, "q4_0");
+        assert_eq!(m.params.qwen4_route, "main");
+        assert_eq!(m.params.ram_keep_gib, "4");
+
+        assert!(apply_router_preset(&mut m, "dflash2", &[]));
+        assert_eq!(m.params.drafting, "dflash2");
+
+        // 回落到 llama.cpp 后再应用 @fast，应套用 llama.cpp 预设（kv=q8_0）而不是 Strata 预设（kv=int8）
+        let mut fb = m.prepare_llama_fallback_clone();
+        assert_eq!(script::resolve_engine(&fb), "llama");
+        assert!(apply_router_preset(&mut fb, "fast", &[]));
+        assert_eq!(fb.params.kv, "q8_0");
+        assert_eq!(fb.params.ctx, "32768");
     }
 }

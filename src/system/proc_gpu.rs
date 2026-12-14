@@ -165,17 +165,22 @@ pub(super) fn parse_macos_ps(raw: &str) -> String {
             }
         }
         let (name, args) = if !rest.starts_with('/') {
-            if let Some(pos) = rest.find(" /") {
-                let cand = rest[..pos].trim();
-                if !cand.is_empty() && cand.len() <= 32 && !cand.contains(" -") {
-                    (cand, rest[pos + 1..].trim_start())
-                } else {
-                    fallback_split(rest)
-                }
-            } else if let Some(pos) = rest.find("  ") {
+            // ps 的 ucomm 列通常以 2+ 空格与 args 分隔，优先按双空格切分，
+            // 避免相对命令带绝对路径参数（如 `python3  python3 serve.py /a.gguf`）被 " /" 误切。
+            if let Some(pos) = rest.find("  ") {
                 let cand = rest[..pos].trim();
                 if !cand.is_empty() && cand.len() <= 32 && !cand.contains(" -") {
                     (cand, rest[pos..].trim_start())
+                } else {
+                    fallback_split(rest)
+                }
+            } else if let Some(pos) = rest.find(" /") {
+                let cand = rest[..pos].trim();
+                let dup_first = cand
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(first, tail)| tail.trim_start().starts_with(first));
+                if !cand.is_empty() && cand.len() <= 32 && !cand.contains(" -") && !dup_first {
+                    (cand, rest[pos + 1..].trim_start())
                 } else {
                     fallback_split(rest)
                 }
@@ -449,15 +454,22 @@ pub(super) fn parse_windows_gpu_csv(out: &str) -> Option<(String, Option<f64>, O
         let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
         if parts.len() >= 2 {
             if let (Ok(used), Ok(total)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                sum_used += used / 1024.0;
-                sum_total += total / 1024.0;
-                cards += 1;
+                if used.is_finite() && total.is_finite() && used >= 0.0 && total > 0.0 {
+                    sum_used += used / 1024.0;
+                    sum_total += total / 1024.0;
+                    cards += 1;
+                }
             }
         }
         if let Some(Ok(t)) = parts.get(2).map(|s| s.parse::<f64>()) {
-            max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
+            if t.is_finite() {
+                max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
+            }
         }
         if let Some(Ok(raw_u)) = parts.get(3).map(|s| s.parse::<f64>()) {
+            if !raw_u.is_finite() {
+                continue;
+            }
             let mut u = raw_u.clamp(0.0, 100.0);
             if let (Some(ps), Some(cur_s), Some(max_s)) = (parts.get(4), parts.get(5), parts.get(6)) {
                 let plevel = ps
@@ -509,11 +521,18 @@ pub(super) fn parse_windows_fallback_gpu(out: &str) -> Option<(String, Option<f6
     if parts.len() < 3 {
         return None;
     }
-    let used_mb = parts[0].parse::<f64>().ok().filter(|v| *v >= 0.0);
-    let total_mb = parts[1].parse::<f64>().ok().filter(|v| *v > 0.0);
+    let used_mb = parts[0]
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let total_mb = parts[1]
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0);
     let util = parts[2]
         .parse::<f64>()
         .ok()
+        .filter(|v| v.is_finite())
         .map(|v| v.clamp(0.0, 100.0));
     if used_mb.is_none() && total_mb.is_none() && util.is_none() {
         return None;

@@ -5,6 +5,64 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.1] - 2026-12-13
+
+### 简体中文
+
+#### 新增与适配 (Added)
+- **Strata 0.2.30 Qwen4 新主引擎支持、参数协同与自动回落 (`src/script/tune/strata_series.rs`, `src/script/launch/{direct,export}.rs`, `src/script/tune/{mod,strata_cfg}.rs`, `src/ui/tune/{model_strata,strata_config}.rs`, `src/ui/helpers/vram.rs`, `src/system/strata.rs`, `src/router.rs`, `lang/en.json`)**：
+  - 完整适配 Strata 0.2.30 的 Qwen4 主引擎路由（`STRATA_QWEN4_ON_MAIN`）、内存保留量（`STRATA_RAM_KEEP_GIB`）与主引擎卸载档位（`Qwen4MainOffload`），支持 CLI 直启、脚本导出、运行配置 JSON 往返读写与调参 UI 联动（含 `q4-lite` 连字符别名规范化）。
+  - 支持主引擎探测（优先读取 manifest 版本与真实入口二进制）以及在 Strata 主引擎/Strata 组件不可用时自动平滑回落至 `q4-lite` 或 `llama.cpp`（覆盖直启、导出脚本、复制启动命令与统一路由预设切换）。
+  - 显存智能配参（`recommend_optimal_params`）新增 Qwen4 主引擎卸载推荐与清理逻辑，并修正伴随 RAM 表路径识别（含 Windows 反斜杠）。
+
+#### 修复与优化 (Fixed & Improved)
+- **统一模型路由与 Anthropic 协议转发深度加固 (`src/router.rs`, `src/router_anthropic.rs`)**：
+  - `resolve_target_model` 改用跨平台 `rsplit(['\\', '/'])` 提取模型文件名主干，避免 Windows 路径在 Unix 上匹配失败；补齐后端 Bearer 鉴权优先级与 `--no-api-key` 尊重。
+  - 修复 Anthropic 协议转译边界：过滤空白/空工具名（含 `tool_choice` `"tool"` 裁剪空白名）、压缩 `tool_result` 内嵌图片、过滤无效 `stop_sequences`、加固流式 SSE 工具调用参数与空 `finish_reason` 处理。
+- **配置持久化、模型库存储与备份安全 (`src/config.rs`, `src/model_store.rs`)**：
+  - `import_backup` 丢弃未知/空引擎预设、通过 `clean_api_key` 清洗预设 `api_key` 并剥离 `shard` / `ple_gguf` / `ngram` 中的控制字符。
+  - 双引擎参数种子复制（`seed_llama_from_strata` / `seed_strata_from_llama`）尊重 `no_api_key`，防止泄漏过期 `api_key`。
+- **启停生命周期、脚本解析与调参同步 (`src/script/launch/*`, `src/script/process.rs`, `src/script/metrics.rs`, `src/script/comfy.rs`, `src/script/tune/*`)**：
+  - `stop_llama_direct` 新增跨平台 `model_file_stem` 提取与 Windows 保留名日志路径转义；`cmd_port` 支持短参数 `-p`、等号与引号形式；`extract_var` 兼容 `.bat` 大小写不敏感；`update_port` 兼容 Shell `${PORT:-...}` 默认值语法；`absolutize_imported_script_paths` 兼容 `export` 与大小写变量。
+  - `TuneParams` / `StrataTuneParams` 与模型库互转剥离敏感 `api_key`、严格隔离当前活动引擎槽位、同步视觉模式（`on`/`cpu`/`off` ↔ `""`/`cpu`/`off`）、不区分大小写匹配 `--set key=val`，并修复行尾裸开关替换、带引号布尔值移除、`--mmproj` 注释行注入与 `Hy4-Flash` 上下文标志写回。
+  - `metrics.rs` 修复多序列 Prometheus 指标累加并跳过负值、拒绝 chunked 长度 `+` 号、任意计数器回落即判定重启重置统计、尊重注释/引号内的 `--no-api-key` 与预设提取。
+  - `gguf.rs` 支持解析非 `u32` 数组类型的 `head_count_kv`；`comfy.rs` 裁剪工作流名首尾空白并剥离 `--reserve-vram`/`--preview-method` 引号。
+- **模型中心下载、引擎更新与系统探针 (`src/model_hub.rs`, `src/engine.rs`, `src/update.rs`, `src/system/*`, `src/wrap.rs`)**：
+  - `model_hub` 保留查询参数末尾斜杠、修复 ModelScope 文件预览 URL 与大小写不敏感分片匹配、修复视觉与次分片预选以及无 `.part` 文件时的 Range 重试触发。
+  - GPU 解析器忽略 `NaN`/无穷大等非有限数值；引擎更新与自更新加固跨平台边界处理。
+- **模型库分类、显存体检、对话窗口与 UI 面板 (`src/ui/helpers/*`, `src/ui/library/*`, `src/ui/panels/*`, `src/ui/settings/*`, `src/ui/tune/*`, `src/ui/logs.rs`, `src/main.rs`)**：
+  - `classify_model` 通过 `rsplit(['\\', '/'])` 提取文件名，防止 Windows 目录名污染模型家族/视觉/代码/量化/规模标签；显存估算修复单文件重复计入自身分片与混合大小写 `-of-` 分片统计；体检补齐 `llama.cpp` 缺失分片检测、非有限显存保护、CPU-only 与已缓解显存告警过滤、自动修复保留端口。
+  - Linux `zenity` 对话框移除 Zenity 4 已废弃参数并补全“全部文件”筛选；`Strata` 监控历史在无 `seq` 时保留最新事件；清理非活动 Strata 草稿伴随健康误报并正确解析 llama 相对路径。
+- **回归测试与代码质量**：新增 40+ 项回归单元测试，全量通过 `cargo test --offline --locked` 与 `cargo clippy --offline --locked --all-targets -- -D warnings`（0 警告）。
+
+### English
+
+#### Added
+- **Strata 0.2.30 Qwen4 main-engine support, parameter tuning & automatic fallback (`src/script/tune/strata_series.rs`, `src/script/launch/{direct,export}.rs`, `src/script/tune/{mod,strata_cfg}.rs`, `src/ui/tune/{model_strata,strata_config}.rs`, `src/ui/helpers/vram.rs`, `src/system/strata.rs`, `src/router.rs`, `lang/en.json`)**:
+  - Added full support for Strata 0.2.30 Qwen4 main-engine routing (`STRATA_QWEN4_ON_MAIN`), host RAM reserve (`STRATA_RAM_KEEP_GIB`), and main-engine offload profiles (`Qwen4MainOffload`) across direct launch, script export, Strata JSON config round-trip, and Tune UI (including `q4-lite` hyphen alias normalization).
+  - Upgraded engine discovery to prefer manifest versions and real entrypoints, with seamless fallback to `q4-lite` or `llama.cpp` across direct launch, script export, launch command formatting, and router preset switching when Strata is unavailable.
+  - Added Qwen4 main-engine offload recommendations and clearing in `recommend_optimal_params`, and hardened RAM-table companion path detection (including Windows backslashes).
+
+#### Fixed & Improved
+- **Unified Router & Anthropic proxy hardening (`src/router.rs`, `src/router_anthropic.rs`)**:
+  - Used cross-platform `rsplit(['\\', '/'])` stem extraction in `resolve_target_model` and honored `--no-api-key` and bearer precedence when resolving backend auth.
+  - Hardened Anthropic translation: skipped empty/whitespace tool names (including `tool_choice` `"tool"`), compacted embedded `tool_result` images, filtered invalid `stop_sequences`, and improved streaming SSE tool-call & empty `finish_reason` handling.
+- **Config persistence, Model Store & backup sanitization (`src/config.rs`, `src/model_store.rs`)**:
+  - Dropped unknown/empty-engine presets on `import_backup`, sanitized preset `api_key` via `clean_api_key`, and stripped control characters from `shard` / `ple_gguf` / `ngram`.
+  - Preserved `no_api_key` when seeding cross-engine profiles (`seed_llama_from_strata` / `seed_strata_from_llama`) so stale `api_key` values never leak.
+- **Process lifecycle, script parsing & tune synchronization (`src/script/launch/*`, `src/script/process.rs`, `src/script/metrics.rs`, `src/script/comfy.rs`, `src/script/tune/*`)**:
+  - Added cross-platform `model_file_stem` in `stop_llama_direct` and Windows reserved-stem escaping in `model_log_path`; improved `cmd_port` (`-p`, `=`, quoted), case-insensitive `.bat` `extract_var`, shell `${PORT:-...}` in `update_port`, and `export`/case handling in `absolutize_imported_script_paths`.
+  - Stripped `api_key` in tune-to-model conversion, respected active engine compartments, synced vision modes (`on`/`cpu`/`off` ↔ `""`/`cpu`/`off`), matched Strata `--set key=val` case-insensitively, and fixed EOL bare flag replacement, quoted bool removal, commented `--mmproj` injection, and `Hy4-Flash` context flags.
+  - Hardened `metrics.rs` (skip negative Prometheus counters, reject `+` in chunked lengths, reset stats on any counter/seconds drop, respect comments/quotes for `--no-api-key` and presets), `gguf.rs` (non-`u32` array `head_count_kv`), and `comfy.rs` (trim workflow names, strip quotes on reserve/preview args).
+- **Model Hub, engine/self-update & system probes (`src/model_hub.rs`, `src/engine.rs`, `src/update.rs`, `src/system/*`, `src/wrap.rs`)**:
+  - Fixed Hub URL trailing-slash query handling, ModelScope file-view URLs & case-insensitive shards, vision/secondary-shard preselection, and curl range-retry triggering without `.part` files; ignored non-finite values in GPU parsers.
+- **Library classification, VRAM health checks, dialogs & UI panels (`src/ui/helpers/*`, `src/ui/library/*`, `src/ui/panels/*`, `src/ui/settings/*`, `src/ui/tune/*`, `src/ui/logs.rs`, `src/main.rs`)**:
+  - Fixed `classify_model` to extract basenames across both `\` and `/` so Windows directory names never pollute model tags; prevented single-file self-shard double-counting and fixed mixed-case `-of-` shard checks; detected missing `llama.cpp` shards in health checks, guarded non-finite VRAM estimates, filtered mitigated/CPU-only warnings, and preserved ports on auto-fix.
+  - Updated Linux `zenity` flags for Zenity 4 compatibility, retained latest events in `Strata` monitor history without `seq`, and skipped inactive Strata draft companions during script health checks.
+- **Regression tests & lint**: Added 40+ unit tests; `cargo test --offline --locked` and `cargo clippy --offline --locked --all-targets -- -D warnings` pass with 0 warnings.
+
+---
+
 ## [v1.5.0] - 2026-12-13
 
 ### 简体中文

@@ -80,7 +80,9 @@ impl App {
                     .ok()
                     .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
                     .unwrap_or_default();
-                let model_kind = if script::resolve_engine(m) == "strata" {
+                let eff_strata = script::resolve_engine(m) == "strata"
+                    && !script::can_fallback_strata_to_llama(m, &strata_bin, &side_llama_dir);
+                let model_kind = if eff_strata {
                     ScriptKind::Strata
                 } else {
                     ScriptKind::Llama
@@ -106,12 +108,25 @@ impl App {
                 if let Some(reason) = check_script_health(&s.path, s.kind) {
                     invalidate_script_health_cache(&s.path);
                     self.set_msg(crate::tf!("启动失败：{}", reason), true);
+                } else if self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_running
+                {
+                    self.set_msg(i18n::t("正在执行调优或压测，请稍候再启动模型"), true);
                 } else if !self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
                     && !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
                     let tkey = script::script_key(&s);
                     let group = script::kind_group(s.kind);
-                    let stopped_keys: Vec<String> = self
+                    if group == 0 {
+                        self.router.clear_active();
+                        if let Ok(mut g) = self.llama_stats_cache.lock() {
+                            *g = None;
+                        }
+                    }
+                    let residents = self.config.router_resident_models.clone();
+                    let mut stopped_keys: Vec<String> = self
                         .scripts
                         .iter()
                         .filter(|o| {
@@ -122,6 +137,18 @@ impl App {
                         })
                         .map(script::script_key)
                         .collect();
+                    if group == 0 {
+                        for om in &self.model_store.models {
+                            if residents.iter().any(|r| r.eq_ignore_ascii_case(&om.name)) {
+                                continue;
+                            }
+                            let mk = format!("m:{}", om.name);
+                            let (r, l, _) = self.model_state(om);
+                            if r || l || self.launching.contains(&mk) {
+                                stopped_keys.push(mk);
+                            }
+                        }
+                    }
                     let all_scripts = self.scripts.clone();
                     let paths2 = script::LaunchPaths {
                         llama: side_llama_dir.clone(),
@@ -132,7 +159,6 @@ impl App {
                         open_browser: self.config.open_browser,
                     };
                     let lan_port = self.lan_port_for(s.kind);
-                    let residents = self.config.router_resident_models.clone();
                     let busy = self.switch_busy.clone();
                     let slot = self.switch_result.clone();
                     let ctx2 = ctx.clone();
@@ -298,18 +324,27 @@ impl App {
             self.editing = None;
             match &item {
                 SelectedItem::Model(old) => {
-                    let is_running = self
-                        .model_store
-                        .models
-                        .iter()
-                        .find(|x| &x.name == old)
-                        .is_some_and(|m| {
-                            let (r, l, _) = self.model_state(m);
-                            r || l
-                        });
+                    let old_mkey = format!("m:{}", old);
+                    let is_running = self.launching.contains(&old_mkey)
+                        || self
+                            .model_store
+                            .models
+                            .iter()
+                            .find(|x| &x.name == old)
+                            .is_some_and(|m| {
+                                let (r, l, _) = self.model_state(m);
+                                r || l
+                            });
                     let is_tuning = self
                         .tune_busy
-                        .load(std::sync::atomic::Ordering::SeqCst);
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        || self
+                            .strata_tune_busy
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        || self
+                            .bench_busy
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
                     if new == *old {
                         // 名称未改动，直接结束编辑而不提示重名错误
                     } else if is_running || is_tuning || self.engine_action_busy() {
@@ -332,8 +367,20 @@ impl App {
                                 }
                                 if let Some((rk, _)) = self.quick_chat_result.as_mut() {
                                     if *rk == old_key {
-                                        *rk = new_key;
+                                        *rk = new_key.clone();
                                     }
+                                }
+                                if self.strata_monitor_pinned_key.as_deref() == Some(old_key.as_str()) {
+                                    self.strata_monitor_pinned_key = Some(new_key);
+                                }
+                                let strata_is_old = self
+                                    .strata_cache
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|g| g.as_ref().is_some_and(|(k, _)| k == &old_key))
+                                    || self.strata_probe_at.as_ref().is_some_and(|(k, _)| k == &old_key);
+                                if strata_is_old {
+                                    self.reset_strata_probe_state(true);
                                 }
                                 self.model_states.remove(old);
                                 // 同步依赖模型名的其它 UI 状态：健康体检条目、重复伴随组、库内/侧栏选中集与锚点
@@ -376,12 +423,14 @@ impl App {
                     if new.is_empty() {
                         self.set_msg(i18n::t("名字不能为空"), true);
                     } else if let Some(sc) = self.scripts.iter().find(|x| &x.path == path) {
-                        match script::set_meta(&sc.path, "@name", &new) {
-                            Ok(_) => {
-                                self.set_msg(crate::tf!("已改名为 {}", new), false);
-                                self.refresh();
+                        if new != sc.name {
+                            match script::set_meta(&sc.path, "@name", &new) {
+                                Ok(_) => {
+                                    self.set_msg(crate::tf!("已改名为 {}", new), false);
+                                    self.refresh();
+                                }
+                                Err(e) => self.set_msg(crate::tf!("改名失败：{}", e), true),
                             }
-                            Err(e) => self.set_msg(crate::tf!("改名失败：{}", e), true),
                         }
                     }
                 }
@@ -397,12 +446,21 @@ impl App {
         let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() else {
             return Err(i18n::t("删除失败：脚本不存在").to_string());
         };
-        if s.running || s.loading {
+        let skey_check = script::script_key(&s);
+        if s.running || s.loading || self.launching.contains(&skey_check) {
             return Err(i18n::t("模型在运行，先停止再删除").to_string());
+        }
+        if self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running
+        {
+            return Err(i18n::t("正在调优或压测中，稍后再删除").to_string());
         }
         if let Err(e) = std::fs::remove_file(&s.path) {
             return Err(crate::tf!("删除失败：{}", e));
         }
+        invalidate_script_health_cache(&s.path);
         let skey = script::script_key(&s);
         let eff_port = script::port_override_for(&skey).unwrap_or_else(|| s.port.clone());
         script::clear_launch_pid(&skey);
@@ -432,8 +490,31 @@ impl App {
         if self.comfy_num.as_deref() == Some(skey.as_str()) {
             self.comfy_num = None;
         }
+        let qkey = format!("s:{}", skey);
+        if self.quick_chat_history.0 == qkey {
+            self.quick_chat_history = (String::new(), Vec::new());
+            self.quick_chat_pending_prompt.clear();
+        }
+        if self.quick_chat_result.as_ref().is_some_and(|(k, _)| k == &qkey) {
+            self.quick_chat_result = None;
+        }
+        if self.strata_monitor_pinned_key.as_deref() == Some(skey.as_str()) {
+            self.strata_monitor_pinned_key = None;
+        }
+        let strata_is_target = self
+            .strata_cache
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|(k, _)| k == &skey))
+            || self.strata_probe_at.as_ref().is_some_and(|(k, _)| k == &skey);
+        if strata_is_target {
+            self.reset_strata_probe_state(true);
+        }
         if matches!(&self.selected, Some(SelectedItem::Script(p)) if p == path) {
             self.selected = None;
+        }
+        if matches!(&self.sidebar_anchor, Some(SelectedItem::Script(p)) if p == path) {
+            self.sidebar_anchor = None;
         }
         self.sidebar_selected
             .remove(&SelectedItem::Script(path.to_path_buf()));
@@ -482,16 +563,21 @@ impl App {
         if self.engine_action_busy() {
             return Err(i18n::t("正在启动或切换中，稍后再删除").to_string());
         }
-        let is_running = self
-            .model_store
-            .models
-            .iter()
-            .find(|x| x.name == name)
-            .is_some_and(|m| {
-                let (r, l, _) = self.model_state(m);
-                r || l
-            });
-        let is_tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let mkey = format!("m:{}", name);
+        let is_running = self.launching.contains(&mkey)
+            || self
+                .model_store
+                .models
+                .iter()
+                .find(|x| x.name == name)
+                .is_some_and(|m| {
+                    let (r, l, _) = self.model_state(m);
+                    r || l
+                });
+        let is_tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
         if is_running || is_tuning {
             return Err(i18n::t("模型在运行，先停止再删除").to_string());
         }
@@ -518,6 +604,10 @@ impl App {
         let mut remaining: std::collections::HashSet<SelectedItem> =
             std::collections::HashSet::new();
 
+        let any_tune_or_bench = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
         for item in targets {
             match &item {
                 SelectedItem::Script(path) => {
@@ -525,7 +615,10 @@ impl App {
                         .scripts
                         .iter()
                         .find(|x| &x.path == path)
-                        .is_some_and(|s| s.running || s.loading);
+                        .is_some_and(|s| {
+                            s.running || s.loading || self.launching.contains(&script::script_key(s))
+                        })
+                        || any_tune_or_bench;
                     if active {
                         skipped += 1;
                         remaining.insert(item);
@@ -537,16 +630,17 @@ impl App {
                     }
                 }
                 SelectedItem::Model(name) => {
-                    let active = self
-                        .model_store
-                        .models
-                        .iter()
-                        .find(|x| &x.name == name)
-                        .is_some_and(|m| {
-                            let (r, l, _) = self.model_state(m);
-                            r || l
-                        })
-                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    let active = self.launching.contains(&format!("m:{}", name))
+                        || self
+                            .model_store
+                            .models
+                            .iter()
+                            .find(|x| &x.name == name)
+                            .is_some_and(|m| {
+                                let (r, l, _) = self.model_state(m);
+                                r || l
+                            })
+                        || any_tune_or_bench;
                     if active {
                         skipped += 1;
                         remaining.insert(item);

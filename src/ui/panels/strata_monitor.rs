@@ -266,14 +266,16 @@ impl StrataStreamHandle {
                         }
                         script::StrataStreamStop::AuthRequired => {
                             self.retry_after = Some((old_key.clone(), Instant::now() + SSE_AUTH_RETRY));
-                            if let Ok(mut cg) = cache.lock() {
-                                *cg = Some((
-                                    old_key,
-                                    script::StrataSnapshot {
-                                        probe_status: script::StrataProbeStatus::AuthRequired,
-                                        ..Default::default()
-                                    },
-                                ));
+                            if old_key == key {
+                                if let Ok(mut cg) = cache.lock() {
+                                    *cg = Some((
+                                        old_key,
+                                        script::StrataSnapshot {
+                                            probe_status: script::StrataProbeStatus::AuthRequired,
+                                            ..Default::default()
+                                        },
+                                    ));
+                                }
                             }
                         }
                         script::StrataStreamStop::Disconnected => {
@@ -325,13 +327,18 @@ impl StrataStreamHandle {
 
         enum KeySource {
             Script(Box<ModelScript>),
-            Preset { cache_id: String, preset: String },
+            Preset {
+                cache_id: String,
+                preset: String,
+                no_api_key: bool,
+            },
         }
         let key_source = match target {
             StrataMonitorTarget::Script(s) => KeySource::Script(s.clone()),
             StrataMonitorTarget::Model { model, .. } => KeySource::Preset {
                 cache_id: key.clone(),
                 preset: script::strata_model_preset(model),
+                no_api_key: model.params.no_api_key,
             },
         };
         let cache_clone = cache.clone();
@@ -346,7 +353,14 @@ impl StrataStreamHandle {
                 KeySource::Preset {
                     ref cache_id,
                     ref preset,
-                } => script::resolve_strata_telemetry_key_for_preset(&port, cache_id, preset, false),
+                    no_api_key,
+                } => {
+                    if no_api_key && script::global_strata_api_key().trim().is_empty() {
+                        None
+                    } else {
+                        script::resolve_strata_telemetry_key_for_preset(&port, cache_id, preset, false)
+                    }
+                }
             };
             let mut handle_snap = |snap: script::StrataSnapshot| {
                 if stop_flag.load(Ordering::Relaxed) {
@@ -376,9 +390,16 @@ impl StrataStreamHandle {
                     KeySource::Preset {
                         ref cache_id,
                         ref preset,
-                    } => script::resolve_strata_telemetry_key_for_preset(
-                        &port, cache_id, preset, true,
-                    ),
+                        no_api_key,
+                    } => {
+                        if no_api_key && script::global_strata_api_key().trim().is_empty() {
+                            None
+                        } else {
+                            script::resolve_strata_telemetry_key_for_preset(
+                                &port, cache_id, preset, true,
+                            )
+                        }
+                    }
                 };
                 if fresh != bearer && !stop_flag.load(Ordering::Relaxed) {
                     reason = script::stream_strata_telemetry(
@@ -536,7 +557,8 @@ impl StrataMonitorHistory {
                 }
             } else {
                 self.merged_events.clear();
-                for ev in snap.activity_events.iter().take(MAX_ACTIVITY_EVENTS) {
+                let skip = snap.activity_events.len().saturating_sub(MAX_ACTIVITY_EVENTS);
+                for ev in snap.activity_events.iter().skip(skip) {
                     self.merged_events.push_back(ev.clone());
                 }
             }
@@ -1846,16 +1868,14 @@ impl App {
         }
         if let Some(pk) = new_pinned_key {
             self.strata_monitor_pinned_key = Some(pk);
-            self.strata_stream.stop();
-            self.strata_probe_at = None;
-            self.strata_probe_fails.store(0, Ordering::Relaxed);
-            self.strata_monitor_history.clear();
+            self.reset_strata_probe_state(false);
         }
         if toggle_pause {
             self.strata_monitor_paused = !self.strata_monitor_paused;
             if self.strata_monitor_paused {
                 self.strata_stream.stop();
             } else {
+                self.strata_probe_gen.fetch_add(1, Ordering::SeqCst);
                 self.strata_probe_at = None;
                 self.strata_probe_fails.store(0, Ordering::Relaxed);
                 self.strata_stream.force_reconnect(&target_key);
@@ -1863,6 +1883,7 @@ impl App {
         }
         if force_refresh {
             self.strata_monitor_paused = false;
+            self.strata_probe_gen.fetch_add(1, Ordering::SeqCst);
             self.strata_probe_at = None;
             self.strata_probe_fails.store(0, Ordering::Relaxed);
             self.strata_stream.force_reconnect(&target_key);
@@ -2100,5 +2121,27 @@ mod tests {
         }
         let agg = h.last_agg_tps.expect("突发 SSE 帧应保留基线并算出聚合吞吐");
         assert!((agg - 100.0).abs() < 1.0, "expected ~100 t/s, got {agg}");
+    }
+
+    #[test]
+    fn test_strata_monitor_history_no_seq_keeps_latest_events() {
+        let mut h = StrataMonitorHistory::default();
+        let t0 = Instant::now();
+        let events: Vec<script::StrataActivityEvent> = (1..=40)
+            .map(|i| script::StrataActivityEvent {
+                seq: 0,
+                kind: format!("ev-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let snap = script::StrataSnapshot {
+            instance_id: "no-seq".to_string(),
+            activity_events: events,
+            ..Default::default()
+        };
+        h.ingest("s:noseq", Some(t0), None, &snap, t0);
+        assert_eq!(h.merged_events.len(), MAX_ACTIVITY_EVENTS);
+        assert_eq!(h.merged_events.front().unwrap().kind, "ev-9");
+        assert_eq!(h.merged_events.back().unwrap().kind, "ev-40");
     }
 }

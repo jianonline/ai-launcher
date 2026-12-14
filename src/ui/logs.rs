@@ -76,22 +76,41 @@ pub(crate) fn extract_strata_crash_info(log: &str) -> Option<(String, Option<Str
             let msg = line[pos..].trim().to_string();
             if let Some(rel) = low[pos..].find("(see ") {
                 let after = &line[pos + rel + 5..];
-                if let Some(end) = after.rfind(')') {
+                let mut depth = 1usize;
+                let mut match_end = None;
+                for (idx, ch) in after.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                match_end = Some(idx);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(end) = match_end.or_else(|| after.rfind(')')) {
                     let cand = after[..end].trim();
                     if !cand.is_empty() {
                         inner_log = Some(cand.to_string());
                     }
                 }
             }
-            summary_parts.push(msg);
+            if !summary_parts.contains(&msg) && summary_parts.len() < 4 {
+                summary_parts.push(msg);
+            }
         } else if low.contains("exit code 0x") || low.contains("access violation") || low.contains("is not a strata launch option") {
-            summary_parts.push(line.to_string());
+            let s = line.to_string();
+            if !summary_parts.contains(&s) && summary_parts.len() < 4 {
+                summary_parts.push(s);
+            }
         }
     }
     if summary_parts.is_empty() {
         None
     } else {
-        summary_parts.dedup();
         Some((summary_parts.join(" · "), inner_log))
     }
 }
@@ -404,6 +423,8 @@ impl App {
                 if let Ok(mut g) = self.usage_cache.lock() {
                     *g = None;
                 }
+                self.usage_dirty
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
                 self.usage_view = None;
                 self.usage_at = None;
                 self.set_msg(i18n::t("已清空用量统计"), false);
@@ -577,10 +598,23 @@ impl App {
                                         .filter(|s| s.running || s.loading)
                                         .cloned()
                                         .collect();
+                                    let active_models: Vec<model_store::LlamaModel> = self
+                                        .model_store
+                                        .models
+                                        .iter()
+                                        .filter(|m| {
+                                            let (r, l, _) = self.model_state(m);
+                                            r || l
+                                        })
+                                        .cloned()
+                                        .collect();
                                     let (tx, rx) = std::sync::mpsc::channel();
                                     std::thread::spawn(move || {
                                         for s in &active {
                                             let _ = script::stop_script(s);
+                                        }
+                                        for m in &active_models {
+                                            let _ = script::stop_llama_direct(m);
                                         }
                                         script::kill_all_owned_pids();
                                         let _ = tx.send(());
@@ -799,5 +833,19 @@ mod log_filter_tests {
             inner_x86.as_deref(),
             Some("C:\\Program Files (x86)\\Strata\\strata.log")
         );
+
+        let crash_trailing =
+            "EngineDied: crash (see C:\\Program Files (x86)\\Strata\\strata.log) (exit code 1)";
+        let (_, inner_trailing) =
+            extract_strata_crash_info(crash_trailing).expect("应兼容路径后跟随括号说明");
+        assert_eq!(
+            inner_trailing.as_deref(),
+            Some("C:\\Program Files (x86)\\Strata\\strata.log")
+        );
+
+        // 非相邻重复行（如循环重试交替产生）也应去重，不能无限拼接横幅
+        let repeated = format!("{}{}", crash, crash);
+        let (rep_summary, _) = extract_strata_crash_info(&repeated).expect("重复崩溃日志应提取");
+        assert_eq!(rep_summary, summary);
     }
 }

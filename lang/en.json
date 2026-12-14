@@ -1465,5 +1465,20 @@
   "已为 {} 设置 PLE 权重文件": "Set PLE weights file for {}",
   "PLE 权重文件不存在：{}（请在详情页清除或重新选择）": "PLE weights file does not exist: {} (please clear or re-select in Detail)",
   "无法将 PLE 文件链接到模型目录（可能跨盘或缺少符号链接权限）：请将 {} 放到同盘或手动复制到 {}": "Failed to link PLE file into the model folder (cross-drive or missing symlink permission): move {} to the same drive or copy to {}",
-  "（思考过程占满了 max_tokens，请调大上方 max_tokens 后重试，或展开上方「思考过程」查看）": "(Thinking exhausted max_tokens before answering; increase max_tokens above or expand Thinking Process)"
+  "（思考过程占满了 max_tokens，请调大上方 max_tokens 后重试，或展开上方「思考过程」查看）": "(Thinking exhausted max_tokens before answering; increase max_tokens above or expand Thinking Process)",
+  "32K + q4_0 KV + 主引擎 RAM 卸载（适配 {}G 显存）": "32K + q4_0 KV + main-engine RAM offload (for {}G VRAM)",
+  "✓ 主引擎回落 strata-engine {}": "✓ Main-engine fallback strata-engine {}",
+  "主引擎路由": "Main-engine route",
+  "Strata 引擎不可用，已自动回落到 llama.cpp：{}": "Strata engine unavailable; fell back to llama.cpp: {}",
+  "Qwen4 主引擎卸载": "Qwen4 Main Offload",
+  "Strata 0.2.30+ Qwen4 走主引擎并卸载专家到内存（适合 12G~24G 显存）：64k + q4_0 KV + 预留 4G 内存": "Strata 0.2.30+ routes Qwen4 on main engine with expert RAM offload (12-24G VRAM): 64k + q4_0 KV + 4G RAM keep",
+  "Qwen4 引擎路由 (STRATA_QWEN4_ON_MAIN)": "Qwen4 Engine Route (STRATA_QWEN4_ON_MAIN)",
+  "Strata 0.2.30+：自动按显存决定；主引擎模式将专家放内存、其余留显存；q4-lite 强制独立引擎": "Strata 0.2.30+: Auto decides by VRAM; Main offloads experts to RAM while keeping rest on GPU; q4-lite forces standalone engine",
+  "主引擎 RAM 卸载": "Main RAM Offload",
+  "q4-lite 独立": "q4-lite Standalone",
+  "内存预留 GiB (STRATA_RAM_KEEP_GIB)": "OS RAM Reserve GiB (STRATA_RAM_KEEP_GIB)",
+  "专家权重卸载到系统内存时为操作系统预留的 RAM 容量（GiB，如 4 或 6），留空由引擎自动决定": "System RAM (GiB, e.g. 4 or 6) reserved for the OS when spilling MoE experts to RAM; empty = auto",
+  "留空=引擎自动预留系统内存": "Empty = auto OS RAM reserve",
+  "未检测到 strata-engine 主引擎，已自动回落到 strata-q4-lite": "strata-engine not found; fell back to strata-q4-lite",
+  "未检测到 strata-q4-lite，已自动回落到主引擎 strata-engine": "strata-q4-lite not found; fell back to main strata-engine"
 }

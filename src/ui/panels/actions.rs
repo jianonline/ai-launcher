@@ -68,6 +68,7 @@ impl App {
             self.tab = target_tab;
             self.strata_meta_path = None;
             self.strata_params_num = None;
+            self.strata_cfg_path = None;
             self.detail_strata_cfg_key = None;
             self.set_msg(
                 crate::tf!("该 Strata 配置已导入为脚本 {} · {}，已为你跳转", no, name),
@@ -90,6 +91,7 @@ impl App {
                 self.tab = target_tab;
                 self.strata_meta_path = None;
                 self.strata_params_num = None;
+                self.strata_cfg_path = None;
                 self.detail_strata_cfg_key = None;
                 self.set_msg(crate::tf!("已导入 Strata 配置：{}", fname), false);
                 self.refresh();
@@ -137,17 +139,29 @@ impl App {
         let router_st = self.router.status();
         let managed_on_port = (router_st.running && router_st.port.trim() == port)
             || self.scripts.iter().any(|x| {
-                if !(x.running || x.loading) {
+                let sk = script::script_key(x);
+                if !(x.running || x.loading || self.launching.contains(&sk)) {
                     return false;
                 }
-                let eff_port = script::port_override_for(&script::script_key(x))
-                    .unwrap_or_else(|| x.port.clone());
+                let eff_port = script::port_override_for(&sk).unwrap_or_else(|| x.port.clone());
                 eff_port.trim() == port
             })
-            || self
-                .model_states
-                .values()
-                .any(|(r, l, p)| (*r || *l) && p.trim() == port);
+            || self.model_store.models.iter().any(|m| {
+                let mk = format!("m:{}", m.name);
+                let (r, l, p) = self.model_state(m);
+                let active = r || l || self.launching.contains(&mk);
+                if !active {
+                    return false;
+                }
+                let eff_port = script::port_override_for(&mk).unwrap_or_else(|| {
+                    if p.trim().is_empty() {
+                        m.port.clone()
+                    } else {
+                        p
+                    }
+                });
+                eff_port.trim() == port
+            });
         if managed_on_port {
             return;
         }
@@ -496,16 +510,14 @@ impl App {
                     }
                     Some(UsageStrata::ModelPreset { cache_id, preset, no_api_key }) => {
                         let gk = script::global_strata_api_key();
-                        if !gk.trim().is_empty() {
-                            Some(gk)
+                        let gkt = gk.trim();
+                        if !gkt.is_empty() && script::valid_api_key(gkt) {
+                            Some(gkt.to_string())
+                        } else if no_api_key {
+                            None
                         } else {
-                            script::port_api_key_for(&port_owned).or_else(|| {
-                                if no_api_key {
-                                    None
-                                } else {
-                                    script::resolve_strata_preset_key(&cache_id, &preset)
-                                }
-                            })
+                            script::port_api_key_for(&port_owned)
+                                .or_else(|| script::resolve_strata_preset_key(&cache_id, &preset))
                         }
                     }
                     None => script::port_api_key_for(&port_owned),
@@ -577,9 +589,7 @@ impl App {
                 script::apply_strata_config_to_model(cp, &mut p, &mut mmproj);
             } else {
                 let sp = script::StrataTuneParams::from_content(&content);
-                let mut tmp_m = model_store::LlamaModel::default();
-                script::sync_strata_params_to_model(&mut tmp_m, &sp);
-                p = tmp_m.params;
+                p = script::strata_params_to_model_params(&sp);
             }
             if let Some(meta_key) = script::read_meta(&s.path, "@api_key")
                 .map(|k| k.trim().to_string())
@@ -590,6 +600,8 @@ impl App {
             } else if !p.no_api_key && p.api_key.trim().is_empty() {
                 if let Some(inline_key) = script::extract_inline_api_key(&content) {
                     p.api_key = inline_key;
+                } else if script::script_has_no_api_key(&content) {
+                    p.no_api_key = true;
                 }
             }
             if !script::is_strata_file(&mpath) && p.shard.trim().is_empty() && !p.ngram.trim().is_empty() {

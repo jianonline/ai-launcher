@@ -8,11 +8,11 @@ mod script_run;
 mod stop;
 
 pub use direct::{
-    find_installed_strata_config_for_model, format_model_launch_command,
-    invalidate_strata_config_match_cache, norm_path_cmp, read_strata_config_api_key,
-    start_llama_direct, start_llama_direct_keeping, start_llama_direct_resident,
-    start_strata_direct, start_strata_direct_resident, start_strata_direct_with_override,
-    strata_config_matches_model_path, strata_model_preset,
+    can_fallback_strata_to_llama, find_installed_strata_config_for_model,
+    format_model_launch_command, invalidate_strata_config_match_cache, norm_path_cmp,
+    read_strata_config_api_key, start_llama_direct, start_llama_direct_keeping,
+    start_llama_direct_resident, start_strata_direct, start_strata_direct_resident,
+    start_strata_direct_with_override, strata_config_matches_model_path, strata_model_preset,
 };
 pub use export::export_model_to_script;
 pub use script_run::{
@@ -136,6 +136,9 @@ pub(super) fn sh_quote_arg(arg: &str) -> String {
 pub(super) fn sh_dquote_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
+        if c == '\r' || c == '\n' {
+            continue;
+        }
         if matches!(c, '\\' | '"' | '$' | '`' | '}') {
             out.push('\\');
         }

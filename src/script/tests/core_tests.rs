@@ -332,6 +332,22 @@ strata:drafts_accepted_total 150
     }
 
     #[test]
+    fn test_list_comfy_workflows_trims_surrounding_whitespace() {
+        let base = std::env::temp_dir().join(format!("ai-launcher-comfy-wf-{}", std::process::id()));
+        let wf_dir = base.join("user").join("default").join("workflows");
+        let _ = std::fs::remove_dir_all(&base);
+        if std::fs::create_dir_all(&wf_dir).is_err() {
+            return;
+        }
+        std::fs::write(wf_dir.join("01_demo.json"), "{}").unwrap();
+        let padded = format!("  {}/  ", base.display());
+        let list = list_comfy_workflows(&padded);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].file, "01_demo.json");
+    }
+
+    #[test]
     fn test_model_rename() {
         let mut store = crate::model_store::ModelStore::default();
         for name in ["a", "b"] {
@@ -365,16 +381,26 @@ strata:drafts_accepted_total 150
     #[test]
     fn test_comfy_from_args_preserves_unknown_values() {
         let p = ComfyParams::from_args(
-            "--lowvram --port 8292 --listen 0.0.0.0 --custom foo --bar baz qux --fp8_e4m3fn-unet",
+            "--lowvram --port 8292 --listen 0.0.0.0 --use-pytorch-cross-attention --custom foo --bar baz qux --fp8_e4m3fn-unet",
         );
         assert_eq!(p.vram, "lowvram");
+        assert_eq!(p.attention, "pytorch");
         assert_eq!(p.extra, "--custom foo --bar baz qux --fp8_e4m3fn-unet");
         let args = p.to_args();
         assert!(args.contains("--lowvram"));
+        assert!(args.contains("--use-pytorch-cross-attention"), "got: {args}");
         assert!(args.contains("--custom foo"));
         assert!(args.contains("--bar baz qux"));
         assert!(!args.contains("8292"));
         assert!(!args.contains("0.0.0.0"));
+
+        let p_sage = ComfyParams::from_args("--use-sage-attention");
+        assert_eq!(p_sage.attention, "sage");
+        assert_eq!(p_sage.to_args(), "--use-sage-attention");
+
+        let p_quad = ComfyParams::from_args("--use-quad-cross-attention");
+        assert_eq!(p_quad.attention, "quad");
+        assert_eq!(p_quad.to_args(), "--use-quad-cross-attention");
     }
 
     #[test]
@@ -828,6 +854,23 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         assert_eq!(strata_model_of(s2), "org/model-a");
         let s3 = "REM strata launch --model nope\nstrata launch --model-dir /x\n";
         assert_eq!(strata_model_of(s3), "");
+        // Strata 生成的逐参数加引号 .bat
+        let s4 = "\"strata.cmd\" \"launch\" \"--model\" \"Qwen4-35B-A3B\" \"--port\" \"8080\"\r\n";
+        assert_eq!(strata_model_of(s4), "Qwen4-35B-A3B");
+        let s5 = "\"strata.cmd\" \"launch\" \"--model=Qwen4-Lite\"\r\n";
+        assert_eq!(strata_model_of(s5), "Qwen4-Lite");
+    }
+
+    #[test]
+    fn test_extract_var_bat_case_insensitive() {
+        let bat = "@echo off\r\nset \"port=8199\"\r\nSET \"model=D:\\models\\Qwen4-35B.gguf\"\r\n";
+        assert_eq!(parse_port(bat).as_deref(), Some("8199"));
+        assert_eq!(
+            extract_model_path_in(bat, None).as_deref(),
+            Some(r"D:\models\Qwen4-35B.gguf")
+        );
+        let files = extract_model_files(bat);
+        assert_eq!(files, vec!["Qwen4-35B.gguf".to_string()]);
     }
 
     #[test]
@@ -1051,6 +1094,149 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         let def_args = launch::build_strata_direct_args(&m_def, "8096", false);
         assert!(!def_args.iter().any(|a| a == "--kv"));
         assert!(!def_args.iter().any(|a| a == "--parallel"));
+    }
+
+    #[test]
+    fn test_strata_v0230_qwen4_route_ram_keep_cli_script_and_config_roundtrip() {
+        // 1. CLI --set 注入 STRATA_QWEN4_ON_MAIN 与 STRATA_RAM_KEEP_GIB
+        let mut m = crate::model_store::LlamaModel {
+            name: "Qwen4-35B-A3B".to_string(),
+            path: "/models/qwen4-35b-a3b-compact-v3.strata".to_string(),
+            ..Default::default()
+        };
+        m.params.qwen4_route = "main".to_string();
+        m.params.ram_keep_gib = "4".to_string();
+        let args = launch::build_strata_direct_args(&m, "8192", false);
+        let joined = args.join(" ");
+        assert!(joined.contains("--set STRATA_QWEN4_ON_MAIN=1"), "{joined}");
+        assert!(joined.contains("--set STRATA_RAM_KEEP_GIB=4"), "{joined}");
+
+        m.params.qwen4_route = "q4_lite".to_string();
+        m.params.ram_keep_gib = "invalid".to_string();
+        let args2 = launch::build_strata_direct_args(&m, "8192", false);
+        let joined2 = args2.join(" ");
+        assert!(joined2.contains("--set STRATA_QWEN4_ON_MAIN=0"), "{joined2}");
+        assert!(!joined2.contains("STRATA_RAM_KEEP_GIB"), "{joined2}");
+
+        // 2. 启动脚本解析与写回往返
+        let script = "@echo off\r\n\"%STRATA%\" launch --model qwen4 --context 64k --set STRATA_QWEN4_ON_MAIN=1 --set STRATA_RAM_KEEP_GIB=6\r\n";
+        let parsed = StrataTuneParams::from_content(script);
+        assert_eq!(parsed.qwen4_route, "main");
+        assert_eq!(parsed.ram_keep_gib, "6");
+
+        let mut next = parsed.clone();
+        next.qwen4_route = "q4_lite".to_string();
+        next.ram_keep_gib.clear();
+        let updated = apply_strata_tune(script, &next);
+        let reparsed = StrataTuneParams::from_content(&updated);
+        assert_eq!(reparsed.qwen4_route, "q4_lite");
+        assert!(reparsed.ram_keep_gib.is_empty(), "{updated}");
+
+        // 3. strata-*.json env 读写与 Qwen4 v3 .strata 白名单识别
+        if let Some(tmp) = test_tmp_dir("strata_v0230_cfg") {
+            let cfg_v3 = tmp.join("strata-qwen4-v3.json");
+            std::fs::write(
+                &cfg_v3,
+                r#"{"model_name":"qwen4-35b-a3b-compact-v3.strata","args":["--native","/m/qwen4-35b-a3b-compact-v3.strata","--vision"]}"#,
+            )
+            .unwrap();
+            assert!(
+                tune::canonical_q4_lite_model_name_for_custom_cfg(&cfg_v3).is_none(),
+                "官方 v3 .strata 档位名已在白名单，不应被改写"
+            );
+
+            let mut sp = tune::load_strata_params_from_config(&cfg_v3).unwrap();
+            sp.qwen4_route = "main".to_string();
+            sp.ram_keep_gib = "4".to_string();
+            tune::save_strata_params_to_config(&cfg_v3, &sp).unwrap();
+            let reloaded = tune::load_strata_params_from_config(&cfg_v3).unwrap();
+            assert_eq!(reloaded.qwen4_route, "main");
+            assert_eq!(reloaded.ram_keep_gib, "4");
+
+            sp.qwen4_route.clear();
+            sp.ram_keep_gib.clear();
+            tune::save_strata_params_to_config(&cfg_v3, &sp).unwrap();
+            let cleared = tune::load_strata_params_from_config(&cfg_v3).unwrap();
+            assert!(cleared.qwen4_route.is_empty());
+            assert!(cleared.ram_keep_gib.is_empty());
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[test]
+    fn test_strata_v0230_qwen4_route_fallback_and_llama_fallback() {
+        let mk_eng = |id: &str, shape: &str| crate::system::StrataEngine {
+            family: id.to_string(),
+            shape: shape.to_string(),
+            component_id: id.to_string(),
+            backend: "cuda".to_string(),
+            programs: vec!["strata".to_string()],
+            version: "0.1.79".to_string(),
+            path: String::new(),
+            variant: "0.1.79-cuda".to_string(),
+        };
+        let only_main = vec![mk_eng("strata-engine", "")];
+        let only_q4 = vec![mk_eng("strata-q4-lite", "q4_lite")];
+        let both = vec![mk_eng("strata-engine", ""), mk_eng("strata-q4-lite", "q4_lite")];
+
+        // 指定 main 但仅装 q4_lite -> 自动回落到 q4_lite (0)
+        let r1 = tune::resolve_qwen4_strata_route("main", &only_q4);
+        assert_eq!(r1.env_val, Some("0"));
+        assert_eq!(r1.resolved_component, "strata-q4-lite");
+        assert!(r1.fallback_note.is_some());
+
+        // 指定 q4_lite 但仅装主引擎 -> 自动回落到 main (1)
+        let r2 = tune::resolve_qwen4_strata_route("q4_lite", &only_main);
+        assert_eq!(r2.env_val, Some("1"));
+        assert_eq!(r2.resolved_component, "strata-engine");
+        assert!(r2.fallback_note.is_some());
+
+        // 自动模式但仅装主引擎 -> 路由到 main (1) 并提示回落
+        let r3 = tune::resolve_qwen4_strata_route("", &only_main);
+        assert_eq!(r3.env_val, Some("1"));
+        assert_eq!(r3.resolved_component, "strata-engine");
+        assert!(r3.fallback_note.is_some());
+
+        // 两个组件都装时 -> 自动模式交由 Strata 决定，无回落提示
+        let r4 = tune::resolve_qwen4_strata_route("", &both);
+        assert_eq!(r4.env_val, None);
+        assert!(r4.fallback_note.is_none());
+
+        // Strata -> llama.cpp 自动回落判定
+        if let Some(tmp) = test_tmp_dir("strata_llama_fb") {
+            let llama_exe = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+            std::fs::write(tmp.join(llama_exe), b"fake").unwrap();
+            let llama_dir = tmp.to_string_lossy().to_string();
+
+            let gguf_auto = crate::model_store::LlamaModel {
+                name: "Qwen4-35B-A3B".to_string(),
+                path: "/nonexistent/qwen4-gguf.gguf".to_string(),
+                engine: String::new(),
+                arch: "qwen4exp".to_string(),
+                ..Default::default()
+            };
+            assert!(
+                launch::can_fallback_strata_to_llama(&gguf_auto, "", &llama_dir),
+                "自动路由 Qwen4 GGUF 在无 Strata 且有 llama-server 时应允许回落"
+            );
+
+            // .strata 专属格式绝不回落 llama.cpp
+            let mut dot_strata = gguf_auto.clone();
+            dot_strata.path = "/nonexistent/qwen4-35b-a3b-compact-v3.strata".to_string();
+            assert!(!launch::can_fallback_strata_to_llama(&dot_strata, "", &llama_dir));
+
+            // 用户显式锁定 strata 不回落
+            let mut forced_strata = gguf_auto.clone();
+            forced_strata.engine = "strata".to_string();
+            assert!(!launch::can_fallback_strata_to_llama(&forced_strata, "", &llama_dir));
+
+            // prepare_llama_fallback_clone 应把克隆体切换为 llama 引擎
+            let fb_clone = gguf_auto.prepare_llama_fallback_clone();
+            assert_eq!(fb_clone.engine, "llama");
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
     }
 
 }
@@ -1672,3 +1858,99 @@ fn test_read_meta_update_port_find_exec_dir_and_abs_paths_edge_cases() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_update_port_handles_shell_default_var_syntax() {
+    let sh = "#!/usr/bin/env bash\n# @port 8081\nPORT=${SAYA_PORT:-8081}\nllama-server --port \"$PORT\"\n";
+    let updated = update_port(sh, "8099");
+    assert!(updated.contains("# @port 8099"), "{updated}");
+    assert!(updated.contains("PORT=${SAYA_PORT:-8099}"), "{updated}");
+    assert_eq!(parse_port(&updated).as_deref(), Some("8099"));
+
+    let sh_quoted = "#!/usr/bin/env bash\nexport PORT=\"${PORT:-8080}\"\n";
+    let updated_q = update_port(sh_quoted, "8123");
+    assert!(updated_q.contains("export PORT=\"${PORT:-8123}\""), "{updated_q}");
+    assert_eq!(parse_port(&updated_q).as_deref(), Some("8123"));
+}
+
+#[test]
+fn test_apply_tune_replaces_eol_bare_flag_and_removes_quoted_bool() {
+    // 1. 行尾裸开关 `-fa` 改为 `off` 时不应重复追加 `-fa -fa off`
+    let bat = "@echo off\r\nllama-server.exe -m model.gguf -fa\r\n";
+    let mut tp = TuneParams::from_content(bat);
+    assert_eq!(tp.fa, "on");
+    tp.fa = "off".to_string();
+    let out = apply_tune(bat, &tp);
+    assert_eq!(out.matches("-fa").count(), 1, "{out}");
+    assert!(out.contains("-fa off"), "{out}");
+
+    // 2. 带引号的布尔参数（如 `"--turbo"`）在关闭时应被正确移除
+    let strata_bat = "@echo off\r\nstrata.cmd launch \"--model\" \"qwen4\" \"--turbo\" \"--fast-kernels\"\r\n";
+    let mut sp = StrataTuneParams::from_content(strata_bat);
+    assert_eq!(sp.turbo, "turbo");
+    assert!(sp.fast_kernels);
+    sp.turbo.clear();
+    sp.fast_kernels = false;
+    let out_s = apply_strata_tune(strata_bat, &sp);
+    assert!(!out_s.contains("--turbo"), "{out_s}");
+    assert!(!out_s.contains("--fast-kernels"), "{out_s}");
+}
+
+#[test]
+fn test_absolutize_imported_script_paths_handles_case_and_export() {
+    let Some(tmp) = test_tmp_dir("round3_abs_vars") else {
+        return;
+    };
+    let model = tmp.join("demo.gguf");
+    std::fs::write(&model, b"gguf").unwrap();
+
+    let bat = "@echo off\r\nset \"model=demo.gguf\"\r\nllama-server.exe -m \"%model%\"\r\n";
+    let out_bat = absolutize_imported_script_paths(bat, &tmp);
+    assert!(
+        out_bat.contains(model.file_name().unwrap().to_string_lossy().as_ref())
+            && out_bat.contains(tmp.file_name().unwrap().to_string_lossy().as_ref()),
+        "{out_bat}"
+    );
+
+    let sh = "#!/usr/bin/env bash\nexport MODEL=demo.gguf\nllama-server -m \"$MODEL\"\n";
+    let out_sh = absolutize_imported_script_paths(sh, &tmp);
+    assert!(out_sh.contains("export MODEL=\""), "{out_sh}");
+    assert!(out_sh.contains(tmp.file_name().unwrap().to_string_lossy().as_ref()), "{out_sh}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_format_model_launch_command_falls_back_to_llama_when_strata_unavailable() {
+    let Some(tmp) = test_tmp_dir("round3_fmt_fallback") else {
+        return;
+    };
+    let llama_dir = tmp.join("llama-bin");
+    std::fs::create_dir_all(&llama_dir).unwrap();
+    let srv_name = if is_windows() { "llama-server.exe" } else { "llama-server" };
+    std::fs::write(llama_dir.join(srv_name), b"bin").unwrap();
+
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4-Fallback".into(),
+        path: tmp.join("Qwen4-35B-A3B.gguf").display().to_string(),
+        arch: "qwen35moe".into(),
+        engine: String::new(),
+        ..Default::default()
+    };
+    m.params.kv = "int8".into();
+    m.params.ctx = "64k".into();
+    m.params.qwen4_route = "main".into();
+
+    let cmd = format_model_launch_command(
+        &llama_dir.display().to_string(),
+        "",
+        &m,
+        None,
+    );
+    assert!(cmd.contains(srv_name), "应回落为 llama-server 命令: {cmd}");
+    assert!(!cmd.contains("strata"), "回落后不应包含 strata: {cmd}");
+    assert!(!cmd.contains("int8"), "回落后不应携带 Strata 专属 kv=int8: {cmd}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+

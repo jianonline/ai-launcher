@@ -113,7 +113,7 @@ impl App {
             .model_store
             .presets
             .iter()
-            .filter(|pr| pr.engine == "strata")
+            .filter(|pr| pr.engine.eq_ignore_ascii_case("strata"))
             .map(|pr| (pr.name.clone(), pr.params.clone()))
             .collect();
         let linked_strata_model: Option<String> = self
@@ -175,6 +175,13 @@ impl App {
                 script::StrataScenePreset::Qwen4DFlash2.apply_to_strata_params(p);
             }
             if ui
+                .small_button(i18n::t("Qwen4 主引擎卸载"))
+                .on_hover_text(i18n::t("Strata 0.2.30+ Qwen4 走主引擎并卸载专家到内存（适合 12G~24G 显存）：64k + q4_0 KV + 预留 4G 内存"))
+                .clicked()
+            {
+                script::StrataScenePreset::Qwen4MainOffload.apply_to_strata_params(p);
+            }
+            if ui
                 .small_button(i18n::t("多并发服务"))
                 .on_hover_text(i18n::t("64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载"))
                 .clicked()
@@ -228,7 +235,7 @@ impl App {
         } else {
             p.kv.clone()
         };
-        let draft_label = match p.drafting.as_str() {
+        let draft_label = match p.drafting.trim().to_ascii_lowercase().as_str() {
             "auto" => i18n::t("自动（MTP/DFlash2）"),
             "dflash2" => i18n::t("DFlash2"),
             "mtp" => i18n::t("MTP"),
@@ -324,7 +331,7 @@ impl App {
                         ("on", i18n::t("强制开启")),
                         ("off", i18n::t("关闭")),
                     ] {
-                        if theme::pill(ui, l, p.draft == v).clicked() {
+                        if theme::pill(ui, l, p.draft.trim().eq_ignore_ascii_case(v)).clicked() {
                             p.draft = v.to_string();
                         }
                     }
@@ -364,7 +371,7 @@ impl App {
                         ("on", i18n::t("开启")),
                         ("off", i18n::t("关闭（省显存）")),
                     ] {
-                        if theme::pill(ui, l, p.mtp == v).clicked() {
+                        if theme::pill(ui, l, p.mtp.trim().eq_ignore_ascii_case(v)).clicked() {
                             p.mtp = v.to_string();
                         }
                     }
@@ -383,7 +390,7 @@ impl App {
                         ("on", i18n::t("开启")),
                         ("off", i18n::t("关闭")),
                     ] {
-                        if theme::pill(ui, l, p.split_engine == v).clicked() {
+                        if theme::pill(ui, l, p.split_engine.trim().eq_ignore_ascii_case(v)).clicked() {
                             p.split_engine = v.to_string();
                         }
                     }
@@ -414,7 +421,7 @@ impl App {
                         ("on", i18n::t("开启")),
                         ("off", i18n::t("关闭（纯显存）")),
                     ] {
-                        if theme::pill(ui, l, p.kv_offload == v).clicked() {
+                        if theme::pill(ui, l, p.kv_offload.trim().eq_ignore_ascii_case(v)).clicked() {
                             p.kv_offload = v.to_string();
                         }
                     }
@@ -447,6 +454,36 @@ impl App {
 
                 param_label(
                     ui,
+                    i18n::t("Qwen4 引擎路由 (STRATA_QWEN4_ON_MAIN)"),
+                    i18n::t("Strata 0.2.30+：自动按显存决定；主引擎模式将专家放内存、其余留显存；q4-lite 强制独立引擎"),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("自动")),
+                        ("main", i18n::t("主引擎 RAM 卸载")),
+                        ("q4_lite", i18n::t("q4-lite 独立")),
+                    ] {
+                        if theme::pill(ui, l, super::model_strata::qwen4_route_matches(&p.qwen4_route, v)).clicked() {
+                            p.qwen4_route = v.to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                param_label(
+                    ui,
+                    i18n::t("内存预留 GiB (STRATA_RAM_KEEP_GIB)"),
+                    i18n::t("专家权重卸载到系统内存时为操作系统预留的 RAM 容量（GiB，如 4 或 6），留空由引擎自动决定"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.ram_keep_gib)
+                        .desired_width(120.0)
+                        .hint_text(i18n::t("如 4")),
+                );
+                ui.end_row();
+
+                param_label(
+                    ui,
                     i18n::t("专家剪枝加速"),
                     i18n::t("MoE 模型跳过低权重专家计算：--turbo 提速约 3% 几乎无感，--turbo-max 提速约 16% 轻微影响措辞"),
                 );
@@ -456,7 +493,7 @@ impl App {
                         ("turbo", "--turbo (~3%)"),
                         ("turbo-max", "--turbo-max (~16%)"),
                     ] {
-                        if theme::pill(ui, l, p.turbo == v).clicked() {
+                        if theme::pill(ui, l, p.turbo.trim().eq_ignore_ascii_case(v)).clicked() {
                             p.turbo = v.to_string();
                         }
                     }
@@ -523,6 +560,10 @@ impl App {
                         Ok(_) => {
                             self.strata_params = Some(orig.clone());
                             self.strata_params_saved = Some(orig);
+                            if let Some(fresh_extra) = script::load_strata_extra_from_config(&cfg) {
+                                self.strata_extra_cfg.env_vars = fresh_extra.env_vars.clone();
+                                self.strata_extra_saved.env_vars = fresh_extra.env_vars;
+                            }
                             invalidate_matched_strata_cfg_cache();
                             invalidate_script_health_cache(&s.path);
                             strata_pending_msg = Some((i18n::t("已还原启动参数").to_string(), false));
@@ -564,6 +605,10 @@ impl App {
                 match script::save_strata_params_to_config(&cfg, &p_snapshot) {
                     Ok(_) => {
                         self.strata_params_saved = Some(p_snapshot);
+                        if let Some(fresh_extra) = script::load_strata_extra_from_config(&cfg) {
+                            self.strata_extra_cfg.env_vars = fresh_extra.env_vars.clone();
+                            self.strata_extra_saved.env_vars = fresh_extra.env_vars;
+                        }
                         self.clear_tune_autosave_retry();
                         invalidate_matched_strata_cfg_cache();
                         invalidate_script_health_cache(&s.path);

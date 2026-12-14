@@ -67,7 +67,7 @@ fn strata_supports_kv_offload(m: &LlamaModel) -> bool {
     !(arch.contains("qwen4") || name.contains("qwen4") || path.contains("qwen4"))
 }
 
-fn strata_vram_already_mitigated(m: &LlamaModel) -> bool {
+pub(crate) fn strata_vram_already_mitigated(m: &LlamaModel) -> bool {
     let vis_ok = m.mmproj.trim().is_empty()
         || m.params.vision.trim().eq_ignore_ascii_case("cpu")
         || m.params.vision.trim().eq_ignore_ascii_case("off");
@@ -75,9 +75,10 @@ fn strata_vram_already_mitigated(m: &LlamaModel) -> bool {
     let offload_ok = !strata_supports_kv_offload(m)
         || (!m.params.kv_offload.trim().is_empty()
             && !m.params.kv_offload.trim().eq_ignore_ascii_case("off"));
+    // Strata 留空或 0/auto 的 ctx 默认按模型上限（128k/256k）启动，因此只有显式设置且 0 < toks <= 65536 才算已缓解上下文显存占用
     let ctx_ok = script::ctx_label_tokens(&m.params.ctx)
         .and_then(|s| s.parse::<u64>().ok())
-        .is_none_or(|toks| toks <= 65536);
+        .is_some_and(|toks| toks > 0 && toks <= 65536);
     vis_ok && kv_ok && offload_ok && ctx_ok
 }
 
@@ -107,6 +108,7 @@ fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
         0
     };
     let (gpu_w, _ram) = estimate_gpu_weight_bytes(m, &m.params, fsz, file_size_on_disk);
+    let cpu_only = !is_strata && m.params.ngl.trim() == "0";
     let meta = if script::is_strata_file(&m.path) {
         None
     } else {
@@ -144,9 +146,14 @@ fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
                 m.params.kv.trim()
             };
             let kv_tokens = effective_kv_vram_tokens(is_strata, ctx_tokens, &m.params.kv_resident);
+            let comp_sz = if cpu_only {
+                mm_sz
+            } else {
+                mm_sz.saturating_add(mtp_sz)
+            };
             let (_, _, tot_b) = script::estimate_vram_usage(
-                gpu_w.saturating_add(mm_sz).saturating_add(mtp_sz),
-                kv_per_tok,
+                gpu_w.saturating_add(comp_sz),
+                if cpu_only { 0 } else { kv_per_tok },
                 kv_tokens,
                 kv_tag,
                 parallel,
@@ -193,9 +200,14 @@ pub(super) fn detect_strata_config_drift(
     {
         diffs.push("ctx");
     }
+    let norm_strata_kv = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+        "f16" => "fp16".to_string(),
+        "q8_0" => "int8".to_string(),
+        other => other.to_string(),
+    };
     if !m.params.kv.trim().is_empty()
         && !sp.kv.trim().is_empty()
-        && !m.params.kv.trim().eq_ignore_ascii_case(sp.kv.trim())
+        && norm_strata_kv(&m.params.kv) != norm_strata_kv(&sp.kv)
     {
         diffs.push("kv");
     }
@@ -253,6 +265,13 @@ pub fn audit_models(
                 reserved_set.insert(p);
             }
         }
+        if let Some(ov) = script::port_override_for(&script::script_key(s)) {
+            if let Ok(p) = ov.trim().parse::<u16>() {
+                if p > 0 {
+                    reserved_set.insert(p);
+                }
+            }
+        }
     }
     for rp in reserved_ports {
         if let Ok(p) = rp.trim().parse::<u16>() {
@@ -272,6 +291,21 @@ pub fn audit_models(
                 summary: i18n::t("主模型文件不存在或路径失效，需在详情页重新定位").to_string(),
                 auto_fixable: false,
             });
+        } else if let Some(st) = check_gguf_shards(mpath) {
+            let shard_covered = st.missing.len() == 1 && model_has_external_shard(m);
+            if !st.missing.is_empty() && !shard_covered {
+                issues.push(ModelHealthIssue {
+                    model_name: m.name.clone(),
+                    kind: ModelHealthKind::MissingModelFile,
+                    summary: crate::tf!(
+                        "分片模型不完整（{}/{}），缺少：{}",
+                        st.present,
+                        st.total,
+                        format_missing_shards(&st.missing)
+                    ),
+                    auto_fixable: false,
+                });
+            }
         }
         if script::is_strata_file(&m.path) && m.engine.trim().eq_ignore_ascii_case("llama") {
             issues.push(ModelHealthIssue {
@@ -283,7 +317,7 @@ pub fn audit_models(
         }
         let eng = script::resolve_engine(m);
         if eng == "llama"
-            && total_vram_gb.is_some()
+            && total_vram_gb.is_some_and(|v| v.is_finite() && v > 0.0)
             && (m.params.ngl.trim().is_empty() || m.params.ngl.trim() == "0")
         {
             issues.push(ModelHealthIssue {
@@ -321,7 +355,7 @@ pub fn audit_models(
 
         if model_exists {
             if let (Some(tot_gb), Some(est_gb)) = (total_vram_gb, estimate_vram_for_audit(m)) {
-                if tot_gb > 0.0 && est_gb > tot_gb * 0.95 {
+                if tot_gb.is_finite() && tot_gb > 0.0 && est_gb.is_finite() && est_gb > tot_gb * 0.95 {
                     let already_mitigated = if eng == "llama" {
                         m.params.fit.trim().eq_ignore_ascii_case("on")
                     } else {
@@ -390,6 +424,12 @@ pub fn collect_used_ports(
         if !s.port.trim().is_empty() {
             used.insert(s.port.trim().to_string());
         }
+        if let Some(ov) = script::port_override_for(&script::script_key(s)) {
+            let ov = ov.trim();
+            if !ov.is_empty() {
+                used.insert(ov.to_string());
+            }
+        }
     }
     for rp in reserved_ports {
         if !rp.trim().is_empty() {
@@ -399,6 +439,12 @@ pub fn collect_used_ports(
     for m in models {
         if let Some(p) = effective_model_port_num(m) {
             used.insert(p.to_string());
+        }
+        if let Some(ov) = script::port_override_for(&format!("m:{}", m.name)) {
+            let ov = ov.trim();
+            if !ov.is_empty() {
+                used.insert(ov.to_string());
+            }
         }
     }
     used
@@ -422,10 +468,10 @@ pub fn auto_fix_model_issue(
             if script::is_strata_file(&m.path) && m.engine.trim().eq_ignore_ascii_case("llama") {
                 m.engine = "strata".to_string();
                 if let Some(saved) = m.strata_profile.clone() {
-                    if !saved.port.trim().is_empty()
-                        || saved.params != model_store::ModelParams::default()
-                    {
+                    if !saved.port.trim().is_empty() {
                         m.port = saved.port;
+                    }
+                    if saved.params != model_store::ModelParams::default() {
                         m.params = saved.params;
                     }
                 }
@@ -493,22 +539,23 @@ pub fn auto_fix_model_issue(
                     m.params.kv = "q4_0".to_string();
                     changed = true;
                 }
-                if m.params.fa.trim().is_empty() || m.params.fa.trim().eq_ignore_ascii_case("off") {
+                let fa_low = m.params.fa.trim().to_ascii_lowercase();
+                if matches!(fa_low.as_str(), "" | "off" | "0" | "false") {
                     m.params.fa = "on".to_string();
                     changed = true;
                 }
             }
-            if let Some(toks) = script::ctx_label_tokens(&m.params.ctx)
-                .and_then(|s| s.parse::<u64>().ok())
+            let parsed_ctx = script::ctx_label_tokens(&m.params.ctx)
+                .and_then(|s| s.parse::<u64>().ok());
+            if parsed_ctx.is_some_and(|toks| toks > 65536)
+                || (is_s && !parsed_ctx.is_some_and(|toks| toks > 0 && toks <= 65536))
             {
-                if toks > 65536 {
-                    m.params.ctx = if is_s {
-                        "64k".to_string()
-                    } else {
-                        "65536".to_string()
-                    };
-                    changed = true;
-                }
+                m.params.ctx = if is_s {
+                    "64k".to_string()
+                } else {
+                    "65536".to_string()
+                };
+                changed = true;
             }
         }
         ModelHealthKind::StrataConfigDrift => {
@@ -526,4 +573,63 @@ pub fn auto_fix_model_issue(
         m.sync_active_profile();
     }
     changed
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn test_strata_vram_already_mitigated_and_cpu_only_audit_vram() {
+        let mut q4 = LlamaModel {
+            name: "Qwen4-35B".into(),
+            path: "/tmp/nonexistent-qwen4.gguf".into(),
+            engine: "strata".into(),
+            arch: "qwen4".into(),
+            ..Default::default()
+        };
+        assert!(!strata_vram_already_mitigated(&q4));
+        q4.params.kv = "q4_0".into();
+        // ctx = "0" / "auto" 在 Strata 中代表模型默认上下文（128k/256k），不算已缓解
+        q4.params.ctx = "0".into();
+        assert!(!strata_vram_already_mitigated(&q4));
+        q4.params.ctx = "auto".into();
+        assert!(!strata_vram_already_mitigated(&q4));
+
+        // 自动修复应将 auto/0 的 ctx 降到 64k，使再次体检时不再反复报 VramOverflow
+        let mut models = vec![q4.clone()];
+        let issue = ModelHealthIssue {
+            model_name: q4.name.clone(),
+            kind: ModelHealthKind::VramOverflow,
+            summary: String::new(),
+            auto_fixable: true,
+        };
+        let mut used_ports = HashSet::new();
+        assert!(auto_fix_model_issue(
+            &mut models,
+            &HashSet::new(),
+            &mut used_ports,
+            &issue,
+            "",
+        ));
+        assert_eq!(models[0].params.ctx, "64k");
+        assert!(strata_vram_already_mitigated(&models[0]));
+
+        q4.params.ctx = "64k".into();
+        assert!(strata_vram_already_mitigated(&q4));
+
+        let cpu_llama = LlamaModel {
+            name: "CPU-Only".into(),
+            path: "/tmp/nonexistent-cpu.gguf".into(),
+            engine: "llama".into(),
+            file_size: 20 * 1024 * 1024 * 1024,
+            params: model_store::ModelParams {
+                ngl: "0".into(),
+                spec_type: "draft-mtp".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(estimate_vram_for_audit(&cpu_llama), Some(0.0));
+    }
 }

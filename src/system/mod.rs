@@ -158,11 +158,7 @@ pub(crate) fn run_cmd_timeout_stdin(
     let Ok(mut child) = cmd.spawn() else {
         return (false, String::new());
     };
-    if let Some(data) = stdin_bytes {
-        if let Some(mut sin) = child.stdin.take() {
-            let _ = sin.write_all(data);
-        }
-    }
+    // 先起 stdout/stderr 读线程再写 stdin，避免子进程边读 stdin 边写 stdout 时管道互锁
     let out_rx = child.stdout.take().map(|out| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -181,6 +177,11 @@ pub(crate) fn run_cmd_timeout_stdin(
         });
         rx
     });
+    if let Some(data) = stdin_bytes {
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(data);
+        }
+    }
     // 读线程不能无限等：孙进程可能继承管道句柄让 read 永不 EOF。
     // 用带超时的 recv 收尾，超时后线程自行被丢弃（不阻塞调用方），
     // 避免「每次超时永久泄漏 2 个线程」。
@@ -322,8 +323,15 @@ pub fn comfyui_version(root: &str) -> String {
             for line in s.lines() {
                 let line = line.trim();
                 if let Some(rest) = line.strip_prefix("__version__") {
-                    let v = rest.trim_start().trim_start_matches('=').trim();
-                    let v = v.trim_matches(|c| c == '"' || c == '\'');
+                    let Some(rhs) = rest.trim_start().strip_prefix('=') else {
+                        continue;
+                    };
+                    let rhs = rhs.trim();
+                    let v = if let Some(q) = rhs.chars().next().filter(|&c| c == '"' || c == '\'') {
+                        rhs[1..].split(q).next().unwrap_or("").trim()
+                    } else {
+                        rhs.split('#').next().unwrap_or("").trim()
+                    };
                     if !v.is_empty() {
                         return v.to_string();
                     }

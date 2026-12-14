@@ -148,8 +148,14 @@ fn save_usage_state(st: &UsageState) {
 
 pub(super) fn apply_usage_sample(st: &mut UsageState, port: &str, u: TokenUsage) -> bool {
     let (dp, dc, dout, dd, da) = match st.last.get(port) {
-        // 模型进程重启：指标回落，这一段整个算新增
-        Some(p) if u.prompt < p.prompt || u.output < p.output => {
+        // 模型进程重启：任一单调累计计数器回落，这一段整个算新增
+        Some(p)
+            if u.prompt < p.prompt
+                || u.cached < p.cached
+                || u.output < p.output
+                || u.draft < p.draft
+                || u.accepted < p.accepted =>
+        {
             (u.prompt, u.cached, u.output, u.draft, u.accepted)
         }
         Some(p) => (
@@ -196,8 +202,13 @@ pub fn usage_tick_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
 }
 
 /// 读模型库直启 Strata 服务的 `/metrics/prometheus`（按 preset 自动携带 Bearer API Key）并累加进持久总量。
-pub fn usage_tick_strata_preset(port: &str, cache_id: &str, preset: &str) -> Option<TokenUsage> {
-    let u = fetch_usage_strata_preset(port, cache_id, preset)?;
+pub fn usage_tick_strata_preset(
+    port: &str,
+    cache_id: &str,
+    preset: &str,
+    no_api_key: bool,
+) -> Option<TokenUsage> {
+    let u = fetch_usage_strata_preset(port, cache_id, preset, no_api_key)?;
     accumulate_usage(port, u)
 }
 
@@ -351,7 +362,7 @@ pub fn extract_inline_api_key(content: &str) -> Option<String> {
 }
 
 /// 检测脚本非注释命令行是否显式指定了 `--no-api-key`。
-pub(in crate::script) fn script_has_no_api_key(content: &str) -> bool {
+pub fn script_has_no_api_key(content: &str) -> bool {
     for raw in content.lines() {
         if super::tune::is_script_comment(raw) {
             continue;
@@ -399,12 +410,15 @@ fn strata_fast_api_key(s: &ModelScript, port: &str) -> Option<String> {
     None
 }
 
-/// 零子进程快速读取模型库直启 Strata 已知 API Key（全局 Key → 端口登记 → 正缓存）。
-fn strata_fast_api_key_preset(cache_id: &str, port: &str) -> Option<String> {
+/// 零子进程快速读取模型库直启 Strata 已知 API Key（全局 Key → `--no-api-key` 短路 → 端口登记 → 正缓存）。
+fn strata_fast_api_key_preset(cache_id: &str, port: &str, no_api_key: bool) -> Option<String> {
     let gk = super::global_strata_api_key();
     let gk_trim = gk.trim();
     if !gk_trim.is_empty() && super::valid_api_key(gk_trim) {
         return Some(gk_trim.to_string());
+    }
+    if no_api_key {
+        return None;
     }
     if let Some(pk) = port_api_key(port) {
         return Some(pk);
@@ -506,12 +520,17 @@ pub fn fetch_usage_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
     }
 }
 
-/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（先用已知 Key / 无鉴权请求，仅 401/403 时才尝试刷新 Key）。
-pub fn fetch_usage_strata_preset(port: &str, cache_id: &str, preset: &str) -> Option<TokenUsage> {
-    let key = strata_fast_api_key_preset(cache_id, port);
+/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（先用已知 Key / 无鉴权请求，仅 401/403 且未显式 `--no-api-key` 时才尝试刷新 Key）。
+pub fn fetch_usage_strata_preset(
+    port: &str,
+    cache_id: &str,
+    preset: &str,
+    no_api_key: bool,
+) -> Option<TokenUsage> {
+    let key = strata_fast_api_key_preset(cache_id, port, no_api_key);
     match http_get_auth_status(port, "/metrics/prometheus", key.as_deref()) {
         Ok(body) => parse_usage_prometheus(&body),
-        Err(401 | 403) => {
+        Err(401 | 403) if !no_api_key => {
             let fresh = strata_api_key_by_preset_cached(cache_id, preset, key.is_some());
             if fresh != key {
                 http_get_auth_status(port, "/metrics/prometheus", fresh.as_deref())
@@ -549,18 +568,18 @@ pub(super) fn parse_llama_metrics_text(body: &str) -> Option<LlamaMetricsRaw> {
         }
         let Some((metric, raw)) = split_prometheus_metric_line(line) else { continue };
         let Ok(v) = raw.parse::<f64>() else { continue };
-        if !v.is_finite() {
+        if !v.is_finite() || v < 0.0 {
             continue;
         }
         match metric {
-            "llamacpp:prompt_tokens_total" => r.prompt_tokens = v,
-            "llamacpp:prompt_seconds_total" => r.prompt_seconds = v,
+            "llamacpp:prompt_tokens_total" => r.prompt_tokens += v,
+            "llamacpp:prompt_seconds_total" => r.prompt_seconds += v,
             "llamacpp:prompt_tokens_seconds" => r.prompt_tps = v,
-            "llamacpp:tokens_predicted_total" => r.predicted_tokens = v,
-            "llamacpp:tokens_predicted_seconds_total" => r.predicted_seconds = v,
+            "llamacpp:tokens_predicted_total" => r.predicted_tokens += v,
+            "llamacpp:tokens_predicted_seconds_total" => r.predicted_seconds += v,
             "llamacpp:predicted_tokens_seconds" => r.predicted_tps = v,
-            "llamacpp:spec_decode_num_draft_tokens_total" => r.draft_tokens = v,
-            "llamacpp:spec_decode_num_accepted_tokens_total" => r.accepted_tokens = v,
+            "llamacpp:spec_decode_num_draft_tokens_total" => r.draft_tokens += v,
+            "llamacpp:spec_decode_num_accepted_tokens_total" => r.accepted_tokens += v,
             _ => continue,
         }
         hit = true;
@@ -598,8 +617,12 @@ pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> R
 
     if let Ok(mut map) = llama_speed_prev().lock() {
         let entry = map.entry(port.to_string()).or_default();
-        // 计数回落说明模型重启了，清掉旧缓存
-        if raw.prompt_tokens < entry.prompt_tokens || raw.predicted_tokens < entry.predicted_tokens {
+        // 计数或累计耗时回落说明模型重启了，清掉旧缓存
+        if raw.prompt_tokens < entry.prompt_tokens
+            || raw.predicted_tokens < entry.predicted_tokens
+            || raw.prompt_seconds < entry.prompt_seconds
+            || raw.predicted_seconds < entry.predicted_seconds
+        {
             *entry = LlamaSpeedPrev::default();
         }
         let dp = raw.prompt_tokens - entry.prompt_tokens;
@@ -851,7 +874,8 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
     if status != 200 {
         return Err(status);
     }
-    let raw_body = &buf[hend..];
+    let body_end = expected_total.map_or(buf.len(), |t| t.min(buf.len()).max(hend));
+    let raw_body = &buf[hend..body_end];
     if is_chunked {
         Ok(decode_chunked_body_bytes(raw_body))
     } else {
@@ -937,10 +961,19 @@ pub fn parse_quick_chat_json(body: &str, elapsed_ms: u64) -> Result<QuickChatRep
         .trim()
         .to_string();
     let reasoning = msg
-        .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
-        .and_then(|s| s.as_str())
+        .and_then(|m| {
+            m.get("reasoning_content")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    m.get("reasoning")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+        })
         .unwrap_or("")
-        .trim()
         .to_string();
     let completion_tokens = v
         .get("usage")
@@ -1158,7 +1191,8 @@ pub fn quick_chat_messages_test(
     };
     let hdr = String::from_utf8_lossy(&buf[..hend - 4]);
     let status_line = hdr.lines().next().unwrap_or("");
-    let raw_body = &buf[hend..];
+    let body_end = expected_total.map_or(buf.len(), |t| t.min(buf.len()).max(hend));
+    let raw_body = &buf[hend..body_end];
     let body = if is_chunked {
         decode_chunked_body_bytes(raw_body)
     } else {
@@ -1198,6 +1232,9 @@ pub(crate) fn parse_sse_bench_line(line: &str) -> (bool, Option<f64>, Option<f64
         .and_then(|x| x.as_str())
         .is_some_and(|s| !s.is_empty())
         || v.pointer("/choices/0/delta/reasoning_content")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| !s.is_empty())
+        || v.pointer("/choices/0/delta/reasoning")
             .and_then(|x| x.as_str())
             .is_some_and(|s| !s.is_empty());
     let pp = v
@@ -1314,11 +1351,17 @@ pub fn quick_chat_bench_stream(
     let mut tg_tps: f64 = 0.0;
     let mut comp_tokens: u32 = 0;
 
+    const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
     let mut raw_line: Vec<u8> = Vec::new();
     loop {
         raw_line.clear();
-        match body_reader.read_until(b'\n', &mut raw_line) {
+        match std::io::Read::take(&mut body_reader, (MAX_SSE_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw_line)
+        {
             Ok(0) => break,
+            Ok(_) if raw_line.len() > MAX_SSE_LINE_BYTES => {
+                return Err(crate::i18n::t("服务端返回异常超长流式行").to_string());
+            }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -1377,6 +1420,12 @@ fn decode_chunked_body_bytes(bytes: &[u8]) -> String {
         };
         let size_line = std::str::from_utf8(&bytes[pos..pos + rel_eol]).unwrap_or("").trim();
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty()
+            || hex_part.len() > 16
+            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
         let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
             return String::from_utf8_lossy(bytes).into_owned();
         };
@@ -1828,13 +1877,44 @@ fn strata_cli_command(cmd: &std::path::Path, args: &[&str]) -> std::process::Com
     c
 }
 
+pub(super) fn extract_strata_preset_from_text(text: &str) -> Option<String> {
+    for raw in text.lines() {
+        if super::tune::is_script_comment(raw) {
+            continue;
+        }
+        let toks = super::tune::split_cmd_tokens(raw);
+        for (i, tok) in toks.iter().enumerate() {
+            let low = tok.to_ascii_lowercase();
+            let raw_val = if let Some(rest) = low
+                .strip_prefix("--save-preset=")
+                .or_else(|| low.strip_prefix("--preset="))
+            {
+                &tok[tok.len() - rest.len()..]
+            } else if low == "--save-preset" || low == "--preset" {
+                match toks.get(i + 1) {
+                    Some(v) if !v.starts_with('-') && v != "^" && v != "\\" => v.as_str(),
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            let expanded = super::tune::expand_script_vars(raw_val, text, None);
+            let val = expanded.trim();
+            if !val.is_empty()
+                && val
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn strata_preset_from_script(s: &ModelScript) -> Option<String> {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| {
-        regex::Regex::new(r#"--save-preset\s+"?([A-Za-z0-9_.-]+)"#).expect("valid preset regex")
-    });
     let text = super::read_script_text(&s.path)?;
-    re.captures(&text)?.get(1).map(|m| m.as_str().to_string())
+    extract_strata_preset_from_text(&text)
 }
 
 /// 按 preset 名读取 strata 真实 API key（`strata launch --show-key --preset <preset>`）。
@@ -2142,13 +2222,11 @@ fn strata_telemetry_with_fallback(
 ) -> Result<Option<StrataSnapshot>, u16> {
     match http_get_auth_status(port, "/v1/telemetry", primary_key) {
         Ok(body) => Ok(parse_strata_telemetry_json(&body)),
-        Err(404) => {
-            if let Ok(status_body) = http_get_auth_status(port, "/v1/status", primary_key) {
-                Ok(parse_strata_status_fallback_json(&status_body))
-            } else {
-                Err(404)
-            }
-        }
+        Err(404) => match http_get_auth_status(port, "/v1/status", primary_key) {
+            Ok(status_body) => Ok(parse_strata_status_fallback_json(&status_body)),
+            Err(code @ (401 | 403)) => Err(code),
+            Err(_) => Err(404),
+        },
         Err(code) => Err(code),
     }
 }
@@ -2186,8 +2264,14 @@ pub fn strata_snapshot(s: &ModelScript) -> Option<StrataSnapshot> {
 }
 
 /// 通过本机 HTTP `GET /v1/telemetry` 零子进程拉取模型库直启 Strata 实时快照（支持无 key 服务、只读遥测 key 与 401/403 preset key 重试）。
-pub fn strata_snapshot_by_preset(port: &str, cache_id: &str, preset: &str) -> Option<StrataSnapshot> {
-    let key0 = strata_fast_api_key_preset(cache_id, port).or_else(strata_telemetry_env_key);
+pub fn strata_snapshot_by_preset(
+    port: &str,
+    cache_id: &str,
+    preset: &str,
+    no_api_key: bool,
+) -> Option<StrataSnapshot> {
+    let key0 =
+        strata_fast_api_key_preset(cache_id, port, no_api_key).or_else(strata_telemetry_env_key);
     match strata_telemetry_with_fallback(port, key0.as_deref()) {
         Ok(snap) => snap,
         Err(401 | 403) => {
@@ -2198,10 +2282,12 @@ pub fn strata_snapshot_by_preset(port: &str, cache_id: &str, preset: &str) -> Op
                     }
                 }
             }
-            let key1 = strata_api_key_by_preset_cached(cache_id, preset, key0.is_some());
-            if key1 != key0 {
-                if let Ok(Some(snap)) = strata_telemetry_with_fallback(port, key1.as_deref()) {
-                    return Some(snap);
+            if !no_api_key {
+                let key1 = strata_api_key_by_preset_cached(cache_id, preset, key0.is_some());
+                if key1 != key0 {
+                    if let Ok(Some(snap)) = strata_telemetry_with_fallback(port, key1.as_deref()) {
+                        return Some(snap);
+                    }
                 }
             }
             Some(StrataSnapshot {
@@ -2238,7 +2324,7 @@ pub fn resolve_strata_telemetry_key_for_preset(
         return strata_api_key_by_preset_cached(cache_id, preset, true)
             .or_else(strata_telemetry_env_key);
     }
-    strata_fast_api_key_preset(cache_id, port)
+    strata_fast_api_key_preset(cache_id, port, false)
         .or_else(strata_telemetry_env_key)
         .or_else(|| strata_api_key_by_preset_cached(cache_id, preset, false))
 }
@@ -2389,7 +2475,8 @@ pub fn stream_strata_telemetry(
         if stop.load(Ordering::Relaxed) {
             return StrataStreamStop::Cancelled;
         }
-        match body_reader.read_until(b'\n', &mut raw_line) {
+        let limit = (MAX_SSE_LINE_BYTES + 1).saturating_sub(raw_line.len()) as u64;
+        match std::io::Read::take(&mut body_reader, limit).read_until(b'\n', &mut raw_line) {
             Ok(0) => return StrataStreamStop::Disconnected,
             Ok(_) => {
                 if stop.load(Ordering::Relaxed) {
@@ -2689,8 +2776,20 @@ mod sse_bench_tests {
         assert_eq!(tg2, Some(210.4));
         assert_eq!(comp2, Some(88));
 
+        let (has_r, _, _, _) = parse_sse_bench_line(
+            r#"data: {"choices":[{"delta":{"reasoning_content":null,"reasoning":"step"}}]}"#,
+        );
+        assert!(has_r);
+
         let (has3, _, _, _) = parse_sse_bench_line("data: [DONE]");
         assert!(!has3);
+
+        let q = super::parse_quick_chat_json(
+            r#"{"choices":[{"message":{"content":"","reasoning_content":null,"reasoning":"先思考"}}]}"#,
+            100,
+        )
+        .unwrap();
+        assert_eq!(q.reasoning, "先思考");
     }
 
     #[test]
@@ -2847,6 +2946,134 @@ mod sse_bench_tests {
         assert!(super::chunked_body_complete(b"5\r\nhello\r\n0\r\nX-Trail: ok\r\n\r\n"));
         assert!(!super::chunked_body_complete(b"5\r\nhello\r\n0\r\nX-Trail: ok\r\n"));
         assert!(!super::chunked_body_complete(b"5\r\nhel"));
+    }
+
+    #[test]
+    fn test_strata_fast_api_key_preset_respects_no_api_key() {
+        let port = "59876";
+        let cache_id = "m:test_no_api_key_shortcircuit";
+        super::set_port_api_key(port, "sk-port-secret");
+        assert_eq!(
+            super::strata_fast_api_key_preset(cache_id, port, false),
+            Some("sk-port-secret".to_string())
+        );
+        assert_eq!(
+            super::strata_fast_api_key_preset(cache_id, port, true),
+            None
+        );
+        super::clear_port_api_key(port);
+    }
+
+    #[test]
+    fn test_parse_llama_metrics_text_accumulates_and_skips_negative() {
+        let body = "# TYPE llamacpp:prompt_tokens_total counter\n\
+llamacpp:prompt_tokens_total{slot=\"0\"} 100\n\
+llamacpp:prompt_tokens_total{slot=\"1\"} 250\n\
+llamacpp:prompt_tokens_total{slot=\"bad\"} -50\n\
+llamacpp:tokens_predicted_total 42.0\n\
+llamacpp:tokens_predicted_total -5.0\n";
+        let raw = super::parse_llama_metrics_text(body).expect("should parse valid lines");
+        assert_eq!(raw.prompt_tokens, 350.0);
+        assert_eq!(raw.predicted_tokens, 42.0);
+    }
+
+    #[test]
+    fn test_decode_chunked_body_bytes_rejects_plus_sign() {
+        let raw = b"+5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(super::decode_chunked_body_bytes(raw), "+5\r\nhello\r\n0\r\n\r\n");
+        assert_eq!(super::decode_chunked_body_bytes(b"5\r\nhello\r\n0\r\n\r\n"), "hello");
+    }
+
+    #[test]
+    fn test_apply_usage_sample_restart_on_any_counter_drop() {
+        let mut st = super::UsageState::default();
+        assert!(super::apply_usage_sample(
+            &mut st,
+            "8092",
+            super::TokenUsage {
+                prompt: 100,
+                cached: 50,
+                output: 20,
+                draft: 10,
+                accepted: 8,
+            },
+        ));
+        assert_eq!(st.totals.prompt, 100);
+        assert_eq!(st.totals.cached, 50);
+
+        // 重启后新实例迅速处理了更大 prompt/output，但 cached/draft 回落为 0：应识别为重启并全额累加新进程计数
+        assert!(super::apply_usage_sample(
+            &mut st,
+            "8092",
+            super::TokenUsage {
+                prompt: 120,
+                cached: 0,
+                output: 25,
+                draft: 0,
+                accepted: 0,
+            },
+        ));
+        assert_eq!(st.totals.prompt, 220);
+        assert_eq!(st.totals.cached, 50);
+        assert_eq!(st.totals.output, 45);
+        assert_eq!(st.totals.draft, 10);
+        assert_eq!(st.totals.accepted, 8);
+    }
+
+    #[test]
+    fn test_extract_strata_preset_from_text_comments_and_quotes() {
+        let script = concat!(
+            "rem --save-preset old_commented\n",
+            "# --preset also_commented\n",
+            "\"strata.cmd\" launch \"--save-preset\" \"Qwen4-35B.v1\" --port 8090\n"
+        );
+        assert_eq!(
+            super::extract_strata_preset_from_text(script),
+            Some("Qwen4-35B.v1".to_string())
+        );
+        assert_eq!(
+            super::extract_strata_preset_from_text("strata launch --preset=my-preset --port 8090\n"),
+            Some("my-preset".to_string())
+        );
+    }
+
+    #[test]
+    fn test_runtime_stats_from_metrics_resets_when_seconds_drop() {
+        let port = "59877";
+        let first = super::LlamaMetricsRaw {
+            prompt_tokens: 100.0,
+            prompt_seconds: 10.0,
+            predicted_tokens: 50.0,
+            predicted_seconds: 5.0,
+            ..Default::default()
+        };
+        let s1 = super::runtime_stats_from_metrics(port, &first);
+        assert_eq!(s1.prompt_speed, "10.0 t/s");
+        assert_eq!(s1.eval_speed, "10.0 t/s");
+
+        let after_restart = super::LlamaMetricsRaw {
+            prompt_tokens: 200.0,
+            prompt_seconds: 2.0,
+            predicted_tokens: 100.0,
+            predicted_seconds: 1.0,
+            ..Default::default()
+        };
+        let s2 = super::runtime_stats_from_metrics(port, &after_restart);
+        assert_eq!(s2.prompt_speed, "100.0 t/s");
+        assert_eq!(s2.eval_speed, "100.0 t/s");
+    }
+
+    #[test]
+    fn test_script_has_no_api_key_comments_and_quotes() {
+        assert!(!super::script_has_no_api_key(
+            "rem strata launch --no-api-key\n# --no-api-key\nstrata launch --config cfg.json\n"
+        ));
+        assert!(super::script_has_no_api_key(
+            "\"strata.cmd\" launch --config \"cfg.json\" \"--no-api-key\"\n"
+        ));
+        assert!(super::script_has_no_api_key(
+            "strata launch --NO-API-KEY --port 8192\n"
+        ));
     }
 }
 

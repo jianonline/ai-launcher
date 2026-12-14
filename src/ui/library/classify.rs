@@ -164,7 +164,8 @@ fn extract_size_tag(text: &str) -> String {
 pub(crate) fn classify_model(m: &LlamaModel) -> ModelTags {
     let eng_id = script::resolve_engine(m);
     let engine = if eng_id == "strata" { "Strata" } else { "llama.cpp" };
-    let fname = std::path::Path::new(&m.path)
+    let base = m.path.trim().rsplit(['\\', '/']).next().unwrap_or("");
+    let fname = std::path::Path::new(base)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("");
@@ -300,8 +301,12 @@ pub(crate) fn parse_total_vram_gb(vram: &str) -> Option<f64> {
         return None;
     }
     let unit = trimmed[rest_idx..].trim_start();
-    if unit.starts_with(['m', 'M']) {
+    if unit.starts_with(['t', 'T']) {
+        Some(val * 1024.0)
+    } else if unit.starts_with(['m', 'M']) {
         Some(val / 1024.0)
+    } else if unit.starts_with(['k', 'K']) {
+        Some(val / (1024.0 * 1024.0))
     } else {
         Some(val)
     }
@@ -314,7 +319,7 @@ pub(crate) fn estimate_model_fit(
     total_vram_gb: f64,
     is_macos: bool,
 ) -> Option<(VramFit, f64)> {
-    if file_size == 0 || total_vram_gb <= 0.0 {
+    if file_size == 0 || !total_vram_gb.is_finite() || total_vram_gb <= 0.0 {
         return None;
     }
     let weight_gb = file_size as f64 / (1024.0 * 1024.0 * 1024.0);

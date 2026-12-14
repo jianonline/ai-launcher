@@ -69,19 +69,27 @@ impl App {
             });
             let connect_key = if is_strata {
                 let gk = self.config.strata_api_key.trim();
-                if !gk.is_empty() {
+                if !gk.is_empty() && script::valid_api_key(gk) {
                     Some(gk.to_string())
                 } else if m.params.no_api_key {
                     None
-                } else if !m.params.api_key.trim().is_empty() {
-                    Some(m.params.api_key.trim().to_string())
+                } else {
+                    let mk = m.params.api_key.trim();
+                    if !mk.is_empty() && script::valid_api_key(mk) {
+                        Some(mk.to_string())
+                    } else {
+                        script::port_api_key_for(mport)
+                    }
+                }
+            } else if m.params.no_api_key {
+                None
+            } else {
+                let mk = m.params.api_key.trim();
+                if !mk.is_empty() && script::valid_api_key(mk) {
+                    Some(mk.to_string())
                 } else {
                     script::port_api_key_for(mport)
                 }
-            } else if !m.params.api_key.trim().is_empty() {
-                Some(m.params.api_key.trim().to_string())
-            } else {
-                None
             };
             if let Some((txt, msg)) = draw_client_connect_card(
                 ui,
@@ -135,7 +143,9 @@ impl App {
                         .ok()
                         .and_then(|g| g.as_ref().map(|i| i.bin.clone()))
                         .unwrap_or_default();
-                    let lan_port = self.lan_port_for(if is_strata {
+                    let eff_strata = is_strata
+                        && !script::can_fallback_strata_to_llama(m, &strata_bin, &llama_dir);
+                    let lan_port = self.lan_port_for(if eff_strata {
                         ScriptKind::Strata
                     } else {
                         ScriptKind::Llama
@@ -165,6 +175,8 @@ impl App {
             let strata_only = script::is_strata_file(&m.path);
             let (mr, ml, _) = self.model_state(m);
             let model_active = mrunning || mr || ml;
+            let engine_switch_busy = self.engine_action_busy()
+                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(i18n::t("引擎")).weak());
                 let cur = if strata_only && m.engine == "llama" {
@@ -175,7 +187,7 @@ impl App {
                 for (val, label) in
                     [("", i18n::t("自动")), ("llama", "llama.cpp"), ("strata", "Strata")]
                 {
-                    let enabled = !model_active && !(strata_only && val == "llama");
+                    let enabled = !model_active && !engine_switch_busy && !(strata_only && val == "llama");
                     if ui
                         .add_enabled(enabled, |ui: &mut egui::Ui| {
                             theme::pill(ui, label, cur == val)
@@ -253,6 +265,7 @@ impl App {
                             if !matches!(res, model_store::EngineSwitchResult::Unchanged) {
                                 saved_in_frame = true;
                             }
+                            self.sync_router();
                             let shown = match v.as_str() {
                                 "llama" => "llama.cpp",
                                 "strata" => "Strata",
@@ -377,6 +390,7 @@ impl App {
                         }
                         if self.save_models() {
                             saved_in_frame = true;
+                            self.sync_router();
                             let fname = std::path::Path::new(&smp)
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -411,6 +425,7 @@ impl App {
                         }
                         if self.save_models() {
                             saved_in_frame = true;
+                            self.sync_router();
                             self.set_msg(i18n::t("已清理失效视觉文件引用"), false);
                         } else {
                             self.model_store.models = prev_models;
@@ -774,6 +789,7 @@ impl App {
                         if applied {
                             if self.save_models() {
                                 saved_in_frame = true;
+                                self.sync_router();
                                 invalidate_matched_strata_cfg_cache();
                                 invalidate_strata_cfg_companions_cache(&cfg_path);
                                 self.set_msg(
@@ -848,6 +864,7 @@ impl App {
                 }
                 if self.save_models() {
                     saved_in_frame = true;
+                    self.sync_router();
                 } else {
                     self.model_store.models = prev_models;
                     self.edit_key = None;
@@ -933,21 +950,22 @@ impl App {
             } else {
                 np != eff_old_port
             };
-            let identity_locked_change = model_active && (port_changed || npath != live_cur.path);
-            let non_path_changed = port_changed
-                || nmmproj != live_cur.mmproj
+            let identity_locked_change =
+                model_active && (port_changed || npath != live_cur.path);
+            let non_identity_changed = nmmproj != live_cur.mmproj
                 || self.edit_note != live_cur.note
                 || ntags != live_cur.tags
                 || nparams != live_cur.params;
+            let auto_save_changed = non_identity_changed || (!model_active && port_changed);
             let do_auto_save = !manual_save
                 && !saved_in_frame
-                && non_path_changed
-                && port_ok
+                && auto_save_changed
+                && (model_active || port_ok)
                 && self.autosave_ready(ui.ctx());
             if manual_save || do_auto_save {
-                if identity_locked_change {
+                if manual_save && identity_locked_change {
                     self.set_msg(i18n::t("模型运行中，需先停止后才能修改路径或端口"), true);
-                } else if !port_ok {
+                } else if !model_active && !port_ok {
                     self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                 } else if manual_save && npath.is_empty() {
                     self.set_msg(i18n::t("模型路径不能为空"), true);
@@ -961,8 +979,12 @@ impl App {
                         let mmproj_edited = entry.mmproj != nmmproj;
                         let old_path = entry.path.clone();
                         let old_mmproj = entry.mmproj.clone();
-                        if port_changed
-                            || (manual_save && (!entry.port.is_empty() || np.is_empty()))
+                        let old_shard = entry.params.shard.clone();
+                        let old_ple = entry.params.ple_gguf.clone();
+                        let old_ngram = entry.params.ngram.clone();
+                        if !model_active
+                            && (port_changed
+                                || (manual_save && (!entry.port.is_empty() || np.is_empty())))
                         {
                             entry.port = np.clone();
                         }
@@ -980,6 +1002,18 @@ impl App {
                             invalidate_file_exists_cache(&old_mmproj);
                             invalidate_file_exists_cache(&nmmproj);
                         }
+                        if old_shard != entry.params.shard {
+                            invalidate_file_exists_cache(&old_shard);
+                            invalidate_file_exists_cache(&entry.params.shard);
+                        }
+                        if old_ple != entry.params.ple_gguf {
+                            invalidate_file_exists_cache(&old_ple);
+                            invalidate_file_exists_cache(&entry.params.ple_gguf);
+                        }
+                        if old_ngram != entry.params.ngram {
+                            invalidate_file_exists_cache(&old_ngram);
+                            invalidate_file_exists_cache(&entry.params.ngram);
+                        }
                         if path_changed {
                             invalidate_model_file_status_cache(&old_path);
                             invalidate_model_file_status_cache(&npath);
@@ -992,7 +1026,7 @@ impl App {
                             }
                             let is_strata_ext = script::is_strata_file(&npath);
                             if is_strata_ext && entry.engine.trim().eq_ignore_ascii_case("llama") {
-                                entry.engine = "strata".to_string();
+                                let _ = entry.switch_engine("strata");
                             }
                             entry.arch = if is_strata_ext {
                                 String::new()
@@ -1005,6 +1039,8 @@ impl App {
                                 && !file_exists_cached(&entry.mmproj);
                             if !mmproj_edited && (entry.mmproj.is_empty() || mm_missing) {
                                 if let Some(mm) = script::find_mmproj(&npath) {
+                                    invalidate_file_exists_cache(&entry.mmproj);
+                                    invalidate_file_exists_cache(&mm);
                                     entry.mmproj = mm;
                                 }
                             }

@@ -69,7 +69,7 @@ pub(crate) fn draw_client_connect_card(
                     "messages": [{"role": "user", "content": "Hello"}],
                 })
                 .to_string();
-                let url_ep = format!("{}/chat/completions", base_url.trim_end_matches('/'))
+                let url_ep = format!("{}/chat/completions", base_url.trim().trim_end_matches('/'))
                     .replace(['\r', '\n'], "");
                 let key_clean = eff_key.replace(['\r', '\n'], "");
                 let cmd = if cfg!(target_os = "windows") {
@@ -234,9 +234,26 @@ pub(crate) fn comfy_url_with_workflow(s: &ModelScript) -> String {
     script::comfy_url_with_workflow_at(&s.port, wf.as_deref())
 }
 
+/// 仅允许 `http://` 与 `https://` 网页链接，且禁止控制字符与空白字符，防止传入本地路径或非 HTTP 协议。
+pub(crate) fn is_safe_browser_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.is_empty() || u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let rest = if u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://") {
+        &u[7..]
+    } else if u.len() >= 8 && u[..8].eq_ignore_ascii_case("https://") {
+        &u[8..]
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty()
+}
+
 pub fn open_in_browser(url: &str) {
     let url = url.trim();
-    if url.is_empty() || url.chars().any(|c| c.is_control()) {
+    if !is_safe_browser_url(url) {
         return;
     }
     #[cfg(target_os = "windows")]
@@ -361,6 +378,30 @@ mod helpers_tests {
         let _ = std::fs::write(&cfg, json_bad_mtp);
         let err_mtp = check_script_health(&bat, ScriptKind::Strata);
         assert!(err_mtp.is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_check_script_health_llama_detects_missing_gguf_shard() {
+        let base = std::env::temp_dir().join(format!("ai-launcher-llama-shard-health-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let s1 = base.join("Model-00001-of-00002.gguf");
+        let s2 = base.join("Model-00002-of-00002.gguf");
+        let _ = std::fs::write(&s1, b"GGUF");
+        let sh = base.join("01-llama.sh");
+        let _ = std::fs::write(&sh, format!("#!/bin/sh\nllama-server -m \"{}\" --port 8092\n", s1.display()));
+
+        // 缺少第 2 分片时应报分片不完整
+        let err = check_script_health(&sh, ScriptKind::Llama);
+        assert!(err.as_deref().is_some_and(|e| e.contains("00002")), "got: {:?}", err);
+
+        // 补齐第 2 分片后应健康
+        let _ = std::fs::write(&s2, b"GGUF");
+        assert!(check_script_health(&sh, ScriptKind::Llama).is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

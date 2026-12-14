@@ -128,7 +128,7 @@ impl App {
             .model_store
             .presets
             .iter()
-            .filter(|p| p.engine == engine)
+            .filter(|p| p.engine.eq_ignore_ascii_case(engine))
             .map(|p| (p.name.clone(), p.params.clone()))
             .collect();
         let mut apply_preset: Option<(String, model_store::ModelParams)> = None;

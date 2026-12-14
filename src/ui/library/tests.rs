@@ -80,6 +80,19 @@ mod library_tests {
         let t5 = classify_model(&m_no_quant);
         assert_eq!(t5.sidebar_badge().0, "VL");
         assert_eq!(t5.sidebar_badge_with_fallback(Some("Q4_K_XL")).0, "Q4_K_XL");
+
+        // Windows 反斜杠路径在 Unix 上不应将父目录名（vision / code / qwen）泄漏进模型分类
+        let m_win = LlamaModel {
+            name: "Llama-3-8B".into(),
+            path: r"E:\vision\coder\qwen\Llama-3-8B-Q4_K_M.gguf".into(),
+            ..Default::default()
+        };
+        let t_win = classify_model(&m_win);
+        assert_eq!(t_win.family, "Llama");
+        assert_eq!(t_win.category, ModelCategory::Chat);
+        assert!(!t_win.is_vision);
+        assert!(!t_win.is_code);
+        assert_eq!(t_win.quant, "Q4_K_M");
     }
 
     #[test]
@@ -366,6 +379,98 @@ mod library_tests {
         assert!(!issues
             .iter()
             .any(|i| i.model_name == "Big-CpuOnly" && i.kind == ModelHealthKind::VramOverflow));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_audit_detects_missing_gguf_shard_and_secondary_shard_bounds() {
+        assert!(is_secondary_gguf_shard(std::path::Path::new("m-00002-of-00003.gguf")));
+        assert!(!is_secondary_gguf_shard(std::path::Path::new("m-00001-of-00003.gguf")));
+        assert!(!is_secondary_gguf_shard(std::path::Path::new("m-00005-of-00003.gguf")));
+        assert!(!is_secondary_gguf_shard(std::path::Path::new("m-00002-of-00000.gguf")));
+
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-shard-audit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let s1 = base.join("Demo-00001-of-00002.gguf");
+        std::fs::write(&s1, b"GGUF_FAKE").unwrap();
+        let models = vec![LlamaModel {
+            name: "Demo-ShardMissing".into(),
+            path: s1.display().to_string(),
+            engine: "llama".into(),
+            port: "8095".into(),
+            params: crate::model_store::ModelParams {
+                ngl: "99".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let issues = audit_models(&models, &[], Some(24.0), &[], "");
+        assert!(issues
+            .iter()
+            .any(|i| i.model_name == "Demo-ShardMissing" && i.kind == ModelHealthKind::MissingModelFile));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parse_total_vram_gb_kb_unit_and_estimate_fit_non_finite() {
+        let kb = parse_total_vram_gb("512K/1048576K").expect("parse KB total vram");
+        assert!((kb - 1.0).abs() < 1e-6, "1048576 KB should equal 1.0 GB, got {}", kb);
+        let kb2 = parse_total_vram_gb("100 / 512 KB").expect("parse spaced KB");
+        assert!((kb2 - (512.0 / (1024.0 * 1024.0))).abs() < 1e-9);
+        assert_eq!(estimate_model_fit(1024 * 1024 * 1024, f64::NAN, false), None);
+        assert_eq!(estimate_model_fit(1024 * 1024 * 1024, f64::INFINITY, true), None);
+        assert_eq!(estimate_model_fit(1024 * 1024 * 1024, -1.0, false), None);
+    }
+
+    #[test]
+    fn test_same_model_path_trims_before_canonicalize_and_autofix_preserves_port() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-launcher-r4-reg-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let s1 = base.join("Inkling.strata");
+        std::fs::write(&s1, b"STRATA_FAKE").unwrap();
+        let raw_s1 = s1.display().to_string();
+        assert!(same_model_path(&format!("  {}  ", raw_s1), &raw_s1));
+
+        // StrataEngineMismatch 自动修复时，strata_profile.port 为空不应清空现有端口
+        let mut models = vec![LlamaModel {
+            name: "Inkling-KeepPort".into(),
+            path: raw_s1,
+            engine: "llama".into(),
+            port: "8195".into(),
+            strata_profile: Some(crate::model_store::EngineProfile {
+                port: String::new(),
+                params: crate::model_store::ModelParams {
+                    ctx: "64k".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let issues = audit_models(&models, &[], Some(0.0), &[], "");
+        let mismatch = issues
+            .iter()
+            .find(|i| i.kind == ModelHealthKind::StrataEngineMismatch)
+            .expect("should detect StrataEngineMismatch");
+        let active = std::collections::HashSet::new();
+        let mut used = collect_used_ports(&models, &[], &[]);
+        assert!(auto_fix_model_issue(&mut models, &active, &mut used, mismatch, ""));
+        assert_eq!(models[0].engine, "strata");
+        assert_eq!(models[0].port, "8195");
+        assert_eq!(models[0].params.ctx, "64k");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

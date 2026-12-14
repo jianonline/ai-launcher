@@ -253,6 +253,8 @@ pub(crate) enum BgUiResult {
     LlamaVersionDeleted {
         label: String,
         was_active: bool,
+        prev_llama_path: Option<String>,
+        fallback_llama_path: Option<String>,
         res: Result<Vec<engine::LlamaInstalledVersion>, String>,
     },
     PickedDir { slot: u8, dir: Option<std::path::PathBuf> },
@@ -429,6 +431,7 @@ struct App {
     strata_probe_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     strata_probe_at: Option<(String, std::time::Instant)>,
     strata_probe_fails: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    strata_probe_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 右侧 Strata 原生状态监控面板折叠状态、暂停/固定目标、SSE 实时流句柄与历史缓冲
     strata_monitor_open: bool,
     strata_monitor_paused: bool,
@@ -818,6 +821,7 @@ impl App {
             strata_probe_busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             strata_probe_at: None,
             strata_probe_fails: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            strata_probe_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             strata_monitor_open,
             strata_monitor_paused: false,
             strata_monitor_pinned_key: None,
@@ -1002,6 +1006,21 @@ impl App {
         );
     }
 
+    /// 重置 Strata 监控探活与 SSE 流状态并递增代次，防止在途旧探针回写污染新目标缓存或退避计数。
+    pub(crate) fn reset_strata_probe_state(&mut self, clear_cache: bool) {
+        use std::sync::atomic::Ordering;
+        self.strata_probe_gen.fetch_add(1, Ordering::SeqCst);
+        self.strata_probe_at = None;
+        self.strata_probe_fails.store(0, Ordering::Relaxed);
+        self.strata_stream.stop();
+        self.strata_monitor_history.clear();
+        if clear_cache {
+            if let Ok(mut g) = self.strata_cache.lock() {
+                *g = None;
+            }
+        }
+    }
+
     fn spawn_strata_probe(&mut self, ctx: &egui::Context, s: &script::ModelScript) {
         use std::sync::atomic::Ordering;
         let skey = script::script_key(s);
@@ -1016,8 +1035,11 @@ impl App {
             return;
         }
         if self.strata_probe_at.as_ref().is_some_and(|(k, _)| k != &skey) {
+            self.strata_probe_gen.fetch_add(1, Ordering::SeqCst);
             self.strata_probe_fails.store(0, Ordering::Relaxed);
         }
+        let gen_now = self.strata_probe_gen.load(Ordering::SeqCst);
+        let gen_ref = self.strata_probe_gen.clone();
         self.strata_probe_at = Some((skey.clone(), std::time::Instant::now()));
         let cell = self.strata_cache.clone();
         let busy = self.strata_probe_busy.clone();
@@ -1027,6 +1049,9 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let snap = script::strata_snapshot(&s);
+            if gen_ref.load(Ordering::SeqCst) != gen_now {
+                return;
+            }
             if snap
                 .as_ref()
                 .is_some_and(|v| v.probe_status != script::StrataProbeStatus::AuthRequired)
@@ -1035,7 +1060,15 @@ impl App {
             } else {
                 let _ = fails.fetch_add(1, Ordering::Relaxed);
             }
-            *cell.lock().unwrap_or_else(|e| e.into_inner()) = snap.map(|v| (skey, v));
+            let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+            match snap {
+                Some(v) => *g = Some((skey, v)),
+                None => {
+                    if g.as_ref().is_some_and(|(k, _)| k == &skey) {
+                        *g = None;
+                    }
+                }
+            }
             ctx.request_repaint();
         });
     }
@@ -1060,8 +1093,11 @@ impl App {
             return;
         }
         if self.strata_probe_at.as_ref().is_some_and(|(k, _)| k != &mkey) {
+            self.strata_probe_gen.fetch_add(1, Ordering::SeqCst);
             self.strata_probe_fails.store(0, Ordering::Relaxed);
         }
+        let gen_now = self.strata_probe_gen.load(Ordering::SeqCst);
+        let gen_ref = self.strata_probe_gen.clone();
         self.strata_probe_at = Some((mkey.clone(), std::time::Instant::now()));
         let cell = self.strata_cache.clone();
         let busy = self.strata_probe_busy.clone();
@@ -1069,9 +1105,13 @@ impl App {
         let ctx = ctx.clone();
         let port_owned = port.trim().to_string();
         let preset = script::strata_model_preset(m);
+        let no_api_key = m.params.no_api_key;
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
-            let snap = script::strata_snapshot_by_preset(&port_owned, &mkey, &preset);
+            let snap = script::strata_snapshot_by_preset(&port_owned, &mkey, &preset, no_api_key);
+            if gen_ref.load(Ordering::SeqCst) != gen_now {
+                return;
+            }
             if snap
                 .as_ref()
                 .is_some_and(|v| v.probe_status != script::StrataProbeStatus::AuthRequired)
@@ -1080,7 +1120,15 @@ impl App {
             } else {
                 let _ = fails.fetch_add(1, Ordering::Relaxed);
             }
-            *cell.lock().unwrap_or_else(|e| e.into_inner()) = snap.map(|v| (mkey, v));
+            let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+            match snap {
+                Some(v) => *g = Some((mkey, v)),
+                None => {
+                    if g.as_ref().is_some_and(|(k, _)| k == &mkey) {
+                        *g = None;
+                    }
+                }
+            }
             ctx.request_repaint();
         });
     }
@@ -1282,8 +1330,8 @@ impl App {
             let _guard = proc::BusyGuard::new(busy);
             let u = match strata_target {
                 Some(UsageStrata::Script(ref s)) => script::usage_tick_strata(&port_owned, s),
-                Some(UsageStrata::ModelPreset { ref cache_id, ref preset, .. }) => {
-                    script::usage_tick_strata_preset(&port_owned, cache_id, preset)
+                Some(UsageStrata::ModelPreset { ref cache_id, ref preset, no_api_key }) => {
+                    script::usage_tick_strata_preset(&port_owned, cache_id, preset, no_api_key)
                 }
                 None => script::usage_tick(&port_owned),
             };
@@ -1888,6 +1936,13 @@ impl App {
     fn start_bench(&mut self, ctx: &egui::Context, s: ModelScript) {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, Mutex};
+        if self.engine_action_busy()
+            || self.tune_busy.load(Ordering::SeqCst)
+            || self.strata_tune_busy.load(Ordering::SeqCst)
+        {
+            self.bench_msg = i18n::t("正在启动、切换、调优或测速中，请稍候").to_string();
+            return;
+        }
         if self.bench_busy.swap(true, Ordering::SeqCst) {
             self.bench_msg = i18n::t("基准测试已在运行中").to_string();
             return;
@@ -1972,6 +2027,14 @@ impl App {
     ) -> bool {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, Mutex};
+        if self.engine_action_busy()
+            || self.strata_tune_busy.load(Ordering::SeqCst)
+            || self.bench_busy.load(Ordering::SeqCst)
+            || self.bench_running
+        {
+            self.set_msg(i18n::t("正在启动、切换、调优或测速中，请稍候"), false);
+            return false;
+        }
         if self.tune_busy.swap(true, Ordering::SeqCst) {
             self.set_msg(i18n::t("已有调优任务在运行，请稍候"), false);
             return false;
@@ -2006,25 +2069,33 @@ impl App {
                         .edit_key
                         .as_deref()
                         .is_some_and(|k| k == exact || k.starts_with(&prefix));
-                    if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
-                        // 调优值另存一份：之后你自己改参数时，界面要能标出「和调优值不一样」
-                        m.tuned = params.clone();
-                        m.params.ctx = params.ctx;
-                        m.params.ngl = params.ngl;
-                        m.params.fa = params.fa;
-                        m.params.threads = params.threads;
-                        m.params.batch = params.batch;
-                        m.params.parallel = params.parallel;
-                        if params.jinja {
-                            m.params.jinja = true;
-                        }
-                        if editing_this {
-                            self.m_edit = m.params.clone();
-                            self.edit_key = None;
+                    if self.model_store.models.iter().any(|m| m.name == name) {
+                        let prev_models = self.model_store.models.clone();
+                        let prev_m_edit = self.m_edit.clone();
+                        let prev_edit_key = self.edit_key.clone();
+                        if let Some(m) = self.model_store.models.iter_mut().find(|m| m.name == name) {
+                            // 调优值另存一份：之后你自己改参数时，界面要能标出「和调优值不一样」
+                            m.tuned = params.clone();
+                            m.params.ctx = params.ctx;
+                            m.params.ngl = params.ngl;
+                            m.params.fa = params.fa;
+                            m.params.threads = params.threads;
+                            m.params.batch = params.batch;
+                            m.params.parallel = params.parallel;
+                            if params.jinja {
+                                m.params.jinja = true;
+                            }
+                            if editing_this {
+                                self.m_edit = m.params.clone();
+                                self.edit_key = None;
+                            }
                         }
                         self.model_store.sync_all_active_profiles();
                         let save_res = self.model_store.save();
                         if let Err(e) = save_res {
+                            self.model_store.models = prev_models;
+                            self.m_edit = prev_m_edit;
+                            self.edit_key = prev_edit_key;
                             self.set_msg(crate::tf!("{} 调优完成，但保存失败：{}", name, e), true);
                         } else {
                             self.sync_router();
@@ -2108,14 +2179,12 @@ impl App {
                 return;
             }
         } else {
+            let sb_cached = self.strata_bin_cached();
             let ple = m.params.ple_gguf.trim();
             let has_installed_cfg = !ple.is_empty()
-                && script::resolve_installed_strata_config_for_model(
-                    &m.path,
-                    &self.strata_bin_cached(),
-                )
-                .is_some();
+                && script::resolve_installed_strata_config_for_model(&m.path, &sb_cached).is_some();
             if should_preflight_strata_ple(has_installed_cfg, ple)
+                && !script::can_fallback_strata_to_llama(&m, &sb_cached, &llama_dir)
                 && !std::path::Path::new(ple).is_file()
             {
                 invalidate_file_exists_cache(ple);
@@ -2127,9 +2196,13 @@ impl App {
             }
         }
         if self.ab_bench_busy.load(Ordering::SeqCst)
+            || self.tune_busy.load(Ordering::SeqCst)
+            || self.strata_tune_busy.load(Ordering::SeqCst)
+            || self.bench_busy.load(Ordering::SeqCst)
+            || self.bench_running
             || self.switch_busy.swap(true, Ordering::SeqCst)
         {
-            self.set_msg(i18n::t("正在启动、切换或双引擎对比中，请稍候"), false);
+            self.set_msg(i18n::t("正在启动、切换、调优或测速中，请稍候"), false);
             return;
         }
         let residents = self.config.router_resident_models.clone();
@@ -2181,6 +2254,7 @@ impl App {
             script::ScriptKind::Llama
         };
         let lan_port = self.lan_port_for(model_kind);
+        let llama_lan_port = self.lan_port_for(script::ScriptKind::Llama);
         let busy = self.switch_busy.clone();
         let slot = self.switch_result.clone();
         let ctx2 = ctx.clone();
@@ -2218,7 +2292,24 @@ impl App {
                         *g = Some(info);
                     }
                 }
-                if is_resident {
+                if script::can_fallback_strata_to_llama(&m, &sb, &llama_dir) {
+                    let fb = m.prepare_llama_fallback_clone();
+                    let r = if is_resident {
+                        script::start_llama_direct_resident(
+                            &llama_dir,
+                            &fb,
+                            llama_lan_port.as_deref(),
+                        )
+                    } else {
+                        script::start_llama_direct_keeping(
+                            &llama_dir,
+                            &fb,
+                            llama_lan_port.as_deref(),
+                            &residents,
+                        )
+                    };
+                    r.map(|msg| crate::tf!("Strata 引擎不可用，已自动回落到 llama.cpp：{}", msg))
+                } else if is_resident {
                     script::start_strata_direct_resident(&sb, &m, lan_port.as_deref(), false)
                 } else {
                     script::start_strata_direct_with_override(

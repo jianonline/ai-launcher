@@ -81,11 +81,8 @@ pub(crate) fn has_valid_exe_magic(head: &[u8]) -> bool {
 /// 返回：`Ok(true)`=哈希一致；`Ok(false)`=无法校验（摘要格式异常，或系统缺少哈希工具），
 /// 调用方必须用其它手段兜底（文件大小/魔数）并向用户提示；`Err`=校验失败或输出不可解析。
 pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<bool, String> {
-    let want = expected_digest
-        .trim()
-        .strip_prefix("sha256:")
-        .unwrap_or_else(|| expected_digest.trim())
-        .to_ascii_lowercase();
+    let norm = expected_digest.trim().to_ascii_lowercase();
+    let want = norm.strip_prefix("sha256:").unwrap_or(&norm);
     if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
         // 摘要格式异常：无法校验，交由调用方兜底（不再静默当作通过）
         return Ok(false);
@@ -127,7 +124,7 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<b
         .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
         .or_else(|| {
             out.split_whitespace()
-                .map(|w| w.trim().to_ascii_lowercase())
+                .map(|w| w.trim().trim_start_matches('\\').to_ascii_lowercase())
                 .find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()))
         });
 
@@ -142,6 +139,28 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<b
     }
 }
 
+/// 组装 curl 下载参数：`resume == false` 时省略 `-C -`，避免不支持 Range 的代理反复返回 416/curl(33)。
+pub(crate) fn build_curl_download_args(part: &Path, url: &str, resume: bool) -> Vec<String> {
+    let mut args = vec![
+        "-sSL".to_string(),
+        "--fail".to_string(),
+        "--connect-timeout".to_string(),
+        "15".to_string(),
+        "--retry".to_string(),
+        "2".to_string(),
+        "--retry-delay".to_string(),
+        "2".to_string(),
+    ];
+    if resume {
+        args.push("-C".to_string());
+        args.push("-".to_string());
+    }
+    args.push("-o".to_string());
+    args.push(part.to_string_lossy().into_owned());
+    args.push(url.to_string());
+    args
+}
+
 /// 用 curl 下载资产到 dest；校验大小、可执行文件魔数（仅读前 4 字节）与 SHA-256 后
 /// 返回 `(写入字节数, 是否跳过了 SHA-256)`。
 /// 第二项为 `true` 表示系统缺哈希工具跳过了完整性校验：此时放行以「大小 + 魔数」
@@ -153,7 +172,11 @@ pub fn download_asset(
     expected_digest: Option<&str>,
     proxy: Option<&str>,
 ) -> Result<(u64, bool), String> {
-    if !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+    let url = url.trim();
+    let https_host_ok = url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && url[8..].split(['/', '?', '#']).next().is_some_and(|h| !h.is_empty());
+    if !https_host_ok {
         return Err(format!("非法下载地址（仅允许 HTTPS）: {url}"));
     }
     if let Some(parent) = dest.parent() {
@@ -162,7 +185,13 @@ pub fn download_asset(
     // 断点续传：先写 .part，curl -C - 从断点继续；只有校验失败（数据损坏）才清理。
     // 网络中断/超时保留 .part，下一次重试或用户重试都从断点继续，不再从零开始。
     let part = PathBuf::from(format!("{}.part", dest.display()));
+    let trimmed_digest = expected_digest.map(str::trim).filter(|s| !s.is_empty());
+    let has_digest = trimmed_digest.is_some();
     let is_valid_cached = |p: &Path, want_sz: Option<u64>| -> bool {
+        let has_want_sz = want_sz.is_some_and(|n| n > 0);
+        if !has_want_sz && !has_digest {
+            return false;
+        }
         p.metadata().ok().is_some_and(|m| {
             m.len() > 0 && want_sz.filter(|&n| n > 0).is_none_or(|want| m.len() == want)
         }) && {
@@ -172,8 +201,12 @@ pub fn download_asset(
                 .and_then(|mut f| f.read(&mut head))
                 .ok()
                 .is_some_and(|n| has_valid_exe_magic(&head[..n]))
-        } && match expected_digest.filter(|s| !s.is_empty()) {
-            Some(digest) => matches!(verify_file_sha256(p, digest), Ok(true) | Ok(false)),
+        } && match trimmed_digest {
+            Some(digest) => match verify_file_sha256(p, digest) {
+                Ok(true) => true,
+                Ok(false) => has_want_sz,
+                Err(_) => false,
+            },
             None => true,
         }
     };
@@ -209,17 +242,14 @@ pub fn download_asset(
         // 两端都用 curl：Windows 10 1803+ 自带 System32\curl.exe，且 curl 会
         // 正确读取 HTTPS_PROXY 环境变量。公开 Release 资产下载不附加认证头，
         // 既避免凭据暴露在命令行，也防止重定向到对象存储时触发 400 拒绝。
-        // 最多 3 次尝试，每次都是断点续传（累计下载时间而非从零重下）。
+        // 最多 3 次尝试，默认断点续传；若服务端/代理不支持 Range（416 / curl 33），删除分片并关闭 -C - 重下。
         let mut last_err = String::from("下载失败（未执行）");
         let mut downloaded = false;
+        let mut disable_resume = false;
         let proxy_clean = proxy.map(str::trim).filter(|s| !s.is_empty());
         for _attempt in 0..3u32 {
             let mut cmd = hidden(sys_tool("curl"));
-            cmd.args([
-                "-sSL", "--fail", "--retry", "2", "--retry-delay", "2",
-                "-C", "-",
-            ]);
-            cmd.args(["-o", &part.to_string_lossy(), url]);
+            cmd.args(build_curl_download_args(&part, url, !disable_resume));
             if let Some(p) = proxy_clean {
                 cmd.env("HTTPS_PROXY", p)
                     .env("https_proxy", p)
@@ -253,6 +283,9 @@ pub fn download_asset(
                     .is_some_and(|want| {
                         std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0) > want
                     });
+                if range_err {
+                    disable_resume = true;
+                }
                 if range_err || oversized {
                     let _ = std::fs::remove_file(&part);
                 }
@@ -291,7 +324,7 @@ pub fn download_asset(
         return Err("下载文件不是有效的可执行程序（可能被网络网关拦截）".to_string());
     }
     let mut hash_skipped = false;
-    if let Some(digest) = expected_digest.filter(|s| !s.is_empty()) {
+    if let Some(digest) = trimmed_digest {
         match verify_file_sha256(dest, digest) {
             Ok(true) => {}
             Ok(false) => {
@@ -382,7 +415,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                 "trap '' HUP; \
                  log='{log}'; mkdir -p \"$(dirname \"$log\")\" 2>/dev/null || true; \
                  exec >>\"$log\" 2>&1; \
-                 echo \"--- update start $(date) pid={pid} app='{app}' ---\"; \
+                 printf -- '--- update start %s pid=%s app=%s ---\\n' \"$(date)\" '{pid}' '{app}'; \
                  w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
                  sleep 0.4; \
                  stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
@@ -650,7 +683,9 @@ mod tests {
         std::fs::write(&p, b"abc").unwrap();
         // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
         let valid = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        assert!(verify_file_sha256(&p, valid).is_ok());
+        assert_eq!(verify_file_sha256(&p, valid), Ok(true));
+        let valid_upper = "SHA256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        assert_eq!(verify_file_sha256(&p, valid_upper), Ok(true));
         let bad = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
         assert!(verify_file_sha256(&p, bad).is_err());
         // 摘要格式异常 => 无法校验（Ok(false)），由调用方兜底，不再当作校验通过
@@ -718,6 +753,17 @@ mod tests {
         assert!(app_sh.contains("'/Applications/AI Launcher.app'"), "应替换整个 .app 包: {app_sh}");
         assert!(app_sh.contains("open -n '/Applications/AI Launcher.app'"), "应使用 open -n 重启 .app: {app_sh}");
 
+        // 含 $ / " 的 .app 路径在日志头中也必须被单引号安全包裹，不能触发双引号内变量展开或语法错误
+        let special_sh = build_unix_update_script(
+            99,
+            "/tmp/ai-launcher-update-1.3.4.zip",
+            r#"/Applications/My "$App".app/Contents/MacOS/ai-launcher"#,
+        );
+        assert!(
+            special_sh.contains(r#"printf -- '--- update start %s pid=%s app=%s ---\n' "$(date)" '99' '/Applications/My "$App".app'"#),
+            "日志头应使用 printf 与单引号包裹 app 路径: {special_sh}"
+        );
+
         let cli_sh = build_unix_update_script(
             99,
             "/tmp/ai-launcher-update-1.3.4.zip",
@@ -726,6 +772,55 @@ mod tests {
         assert!(cli_sh.contains("Contents/MacOS/ai-launcher"), "裸二进制应从 zip 中提取内部二进制: {cli_sh}");
         assert!(cli_sh.contains("__MACOSX"), "裸二进制提取也应排除 __MACOSX: {cli_sh}");
         assert!(cli_sh.contains("newpid=$!"), "裸二进制更新应验活回滚: {cli_sh}");
+    }
+
+    #[test]
+    fn curl_download_args_toggle_resume() {
+        let part = Path::new("/tmp/ai-launcher-update.part");
+        let url = "https://cdn.invalid/ai-launcher.zip";
+        let with_resume = build_curl_download_args(part, url, true);
+        assert!(with_resume.windows(2).any(|w| w == ["--connect-timeout", "15"]));
+        assert!(with_resume.windows(2).any(|w| w == ["-C", "-"]));
+        assert_eq!(with_resume.last().map(String::as_str), Some(url));
+
+        let no_resume = build_curl_download_args(part, url, false);
+        assert!(no_resume.windows(2).any(|w| w == ["--connect-timeout", "15"]));
+        assert!(!no_resume.iter().any(|a| a == "-C"));
+        assert_eq!(no_resume.last().map(String::as_str), Some(url));
+    }
+
+    #[test]
+    fn download_asset_ignores_whitespace_only_digest() {
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dest = std::env::temp_dir().join(format!(
+            "ai-launcher-ws-digest-{}-{}.bin",
+            std::process::id(),
+            tag
+        ));
+        #[cfg(target_os = "windows")]
+        let valid_bytes: &[u8] = b"MZ\x90\x00ws";
+        #[cfg(target_os = "linux")]
+        let valid_bytes: &[u8] = b"\x7fELFws";
+        #[cfg(target_os = "macos")]
+        let valid_bytes: &[u8] = b"PK\x03\x04ws";
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let valid_bytes: &[u8] = b"valid-ws";
+
+        std::fs::write(&dest, valid_bytes).unwrap();
+        let (sz, skipped) = download_asset(
+            "https://example.invalid/ai-launcher",
+            &dest,
+            Some(valid_bytes.len() as u64),
+            Some("   \t  "),
+            None,
+        )
+        .expect("空白摘要不应触发哈希校验跳过或失败");
+        assert_eq!(sz, valid_bytes.len() as u64);
+        assert!(!skipped, "纯空白摘要应视为未提供摘要，而非 hash_skipped=true");
+        let _ = std::fs::remove_file(&dest);
     }
 
     /// 真实下载 v1.2.3 的 Windows 资产（网络用例，默认跳过）。

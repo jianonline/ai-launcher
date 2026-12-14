@@ -889,3 +889,82 @@ fn test_llama_quantized_kv_forces_flash_attn_on() {
     assert_eq!(sync_m.params.kv, "q8_0");
     assert_eq!(sync_m.params.fa, "on");
 }
+
+#[test]
+fn test_llama_script_tune_roundtrip_vision_cpu_no_mmproj_offload() {
+    let sh = "#!/usr/bin/env bash\nllama-server -m /models/q4.gguf --mmproj /models/mmproj.gguf --no-mmproj-offload --port 8080\n";
+    let parsed = TuneParams::from_content_in(sh, None);
+    assert_eq!(parsed.vision, "cpu");
+    assert_eq!(parsed.mmproj, "/models/mmproj.gguf");
+
+    // 切回 GPU (on)：保留 --mmproj 但移除 --no-mmproj-offload
+    let mut to_gpu = parsed.clone();
+    to_gpu.vision = "on".into();
+    let gpu_sh = apply_tune(sh, &to_gpu);
+    assert!(gpu_sh.contains("--mmproj /models/mmproj.gguf"), "{gpu_sh}");
+    assert!(!gpu_sh.contains("--no-mmproj-offload"), "{gpu_sh}");
+    assert_eq!(TuneParams::from_content_in(&gpu_sh, None).vision, "on");
+
+    // 再切回 CPU (cpu)：重新写入 --no-mmproj-offload
+    let mut to_cpu = to_gpu.clone();
+    to_cpu.vision = "cpu".into();
+    let cpu_sh = apply_tune(&gpu_sh, &to_cpu);
+    assert!(cpu_sh.contains("--mmproj /models/mmproj.gguf"), "{cpu_sh}");
+    assert!(cpu_sh.contains("--no-mmproj-offload"), "{cpu_sh}");
+    assert_eq!(TuneParams::from_content_in(&cpu_sh, None).vision, "cpu");
+
+    // 关闭视觉 (off)：同时移除 --mmproj 与 --no-mmproj-offload
+    let mut to_off = to_cpu.clone();
+    to_off.vision = "off".into();
+    let off_sh = apply_tune(&cpu_sh, &to_off);
+    assert!(!off_sh.contains("--mmproj"), "{off_sh}");
+    assert!(!off_sh.contains("--no-mmproj-offload"), "{off_sh}");
+    assert_eq!(TuneParams::from_content_in(&off_sh, None).vision, "off");
+}
+
+#[test]
+fn test_read_gguf_meta_parses_non_u32_array_head_count_kv() {
+    let tmp = std::env::temp_dir().join(format!(
+        "ai-launcher-gguf-arr-{}.gguf",
+        std::process::id()
+    ));
+    let mut buf = Vec::new();
+    let push_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes()); // version
+    buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
+    buf.extend_from_slice(&4u64.to_le_bytes()); // kv_count
+
+    // 1. general.architecture = "qwen3"
+    push_str(&mut buf, "general.architecture");
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut buf, "qwen3");
+
+    // 2. qwen3.block_count = 32 (u32)
+    push_str(&mut buf, "qwen3.block_count");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&32u32.to_le_bytes());
+
+    // 3. qwen3.attention.head_count = 32 (u32)
+    push_str(&mut buf, "qwen3.attention.head_count");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&32u32.to_le_bytes());
+
+    // 4. qwen3.attention.head_count_kv = [4, 8, -1] (INT32 array, et=5)
+    push_str(&mut buf, "qwen3.attention.head_count_kv");
+    buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+    buf.extend_from_slice(&5u32.to_le_bytes()); // INT32
+    buf.extend_from_slice(&3u64.to_le_bytes()); // len
+    buf.extend_from_slice(&4i32.to_le_bytes());
+    buf.extend_from_slice(&8i32.to_le_bytes());
+    buf.extend_from_slice(&(-1i32).to_le_bytes());
+
+    std::fs::write(&tmp, &buf).unwrap();
+    let meta = read_gguf_meta(&tmp.to_string_lossy()).expect("应解析非 u32 数组 head_count_kv");
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(meta.head_count, 32);
+    assert_eq!(meta.head_count_kv, 8);
+}

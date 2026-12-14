@@ -171,7 +171,10 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
-                                !self.hub_selected_model.is_empty() && !hub_downloading && !hub_fetching,
+                                (!self.hub_selected_model.is_empty()
+                                    || !self.hub_selected_vision.is_empty())
+                                    && !hub_downloading
+                                    && !hub_fetching,
                                 egui::Button::new(i18n::t("开始下载并入库")),
                             )
                             .clicked()
@@ -239,7 +242,8 @@ impl App {
                 self.spawn_picker(ui.ctx(), || BgUiResult::PickedHubDownloadDir(pick_directory()));
             }
             if do_hub_cancel_dl {
-                self.hub_dl_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.hub_dl_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.set_msg(i18n::t("正在取消下载…"), false);
             }
 
             if do_hub_fetch {
@@ -321,7 +325,7 @@ impl App {
                     } else {
                         base_root
                     };
-                    let total_all: u64 = queue.iter().map(|it| it.size).sum();
+                    let total_all: u64 = queue.iter().fold(0u64, |acc, it| acc.saturating_add(it.size));
                     if let Ok(mut g) = self.hub_dl_progress.lock() {
                         g.active = true;
                         g.file_idx = 1;
@@ -364,16 +368,29 @@ impl App {
                                 g.current_total = item.size;
                             }
                             let mut dest_dir = dest_root.clone();
+                            let mut path_bad = false;
                             if let Some(parent) = std::path::Path::new(&item.path).parent() {
                                 for comp in parent.components() {
-                                    if let std::path::Component::Normal(seg) = comp {
-                                        if let Some(s) = seg.to_str() {
-                                            if crate::model_hub::safe_hub_file_name(s) {
+                                    match comp {
+                                        std::path::Component::CurDir => {}
+                                        std::path::Component::Normal(seg) => {
+                                            if let Some(s) = seg.to_str().filter(|s| crate::model_hub::safe_hub_file_name(s)) {
                                                 dest_dir.push(s);
+                                            } else {
+                                                path_bad = true;
+                                                break;
                                             }
+                                        }
+                                        _ => {
+                                            path_bad = true;
+                                            break;
                                         }
                                     }
                                 }
+                            }
+                            if path_bad || !crate::model_hub::safe_hub_file_name(&item.name) {
+                                err_out = Some(crate::tf!("非法下载路径：{}", item.path));
+                                break;
                             }
                             let dest = dest_dir.join(&item.name);
                             match crate::model_hub::download_file_resumable(

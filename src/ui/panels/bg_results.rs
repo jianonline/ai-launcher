@@ -91,17 +91,12 @@ impl App {
                         self.hub_repo_label = label;
                         self.hub_repo_id = repo_id.unwrap_or_default();
                         self.hub_file_filter.clear();
-                        let pre = preselect_file.filter(|pf| list.iter().any(|f| &f.path == pf));
-                        let first_model = pre.or_else(|| {
-                            crate::model_hub::visible_model_files(&list)
-                                .first()
-                                .map(|f| f.path.clone())
-                        });
-                        self.hub_selected_model = first_model.unwrap_or_default();
-                        self.hub_selected_vision = crate::model_hub::visible_vision_files(&list)
-                            .first()
-                            .map(|f| f.path.clone())
-                            .unwrap_or_default();
+                        let (sel_model, sel_vision) = crate::model_hub::resolve_hub_preselect(
+                            &list,
+                            preselect_file.as_deref(),
+                        );
+                        self.hub_selected_model = sel_model;
+                        self.hub_selected_vision = sel_vision;
                         self.hub_repo_files = list;
                         self.set_msg(crate::tf!("已加载仓库文件列表（{} 个可选模型）", count), false);
                     }
@@ -292,7 +287,10 @@ impl App {
                         self.leftover_files.clear();
                         self.set_msg(i18n::t("未发现残留 .part / .download 临时文件"), false);
                     } else {
-                        let total: u64 = items.iter().map(|(_, s)| *s).sum();
+                        let total: u64 = items
+                            .iter()
+                            .map(|(_, s)| *s)
+                            .fold(0u64, u64::saturating_add);
                         let n = items.len();
                         self.leftover_files = items.into_iter().map(|(p, s)| (p, s, true)).collect();
                         self.set_msg(
@@ -361,10 +359,12 @@ impl App {
                         let entry = &mut self.model_store.models[idx];
                         invalidate_model_file_status_cache(&entry.path);
                         invalidate_model_file_status_cache(&npath);
+                        invalidate_gguf_meta_cache(&entry.path);
+                        invalidate_gguf_meta_cache(&npath);
                         entry.path = npath.clone();
                         entry.arch = arch;
                         if is_strata_ext && entry.engine.trim().eq_ignore_ascii_case("llama") {
-                            entry.engine = "strata".to_string();
+                            let _ = entry.switch_engine("strata");
                         }
                         if fsz > 0 {
                             entry.file_size = fsz;
@@ -612,17 +612,20 @@ impl App {
                         }
                         if let Some(mname) = target_key.strip_prefix("m:") {
                             if let Some(tg) = rep.tps.filter(|x| x.is_finite() && *x > 0.0) {
-                                if let Some(entry) =
-                                    self.model_store.models.iter_mut().find(|x| x.name == mname)
+                                if let Some(idx) =
+                                    self.model_store.models.iter().position(|x| x.name == mname)
                                 {
-                                    let eng = script::resolve_engine(entry);
-                                    entry.record_engine_bench(
+                                    let prev = self.model_store.models[idx].clone();
+                                    let eng = script::resolve_engine(&self.model_store.models[idx]);
+                                    self.model_store.models[idx].record_engine_bench(
                                         eng,
                                         rep.prompt_tps.unwrap_or(0.0),
                                         tg,
                                     );
+                                    if !self.save_models() {
+                                        self.model_store.models[idx] = prev;
+                                    }
                                 }
-                                let _ = self.save_models();
                             }
                         }
                     } else if let Err(ref e) = res {
@@ -762,31 +765,38 @@ impl App {
                     llama,
                     strata,
                 } => {
-                    if let Some(entry) =
-                        self.model_store.models.iter_mut().find(|x| x.name == model_name)
-                    {
-                        if let Ok(ref lb) = llama {
-                            entry.record_engine_bench_full(
-                                "llama",
-                                lb.pp_tps,
-                                lb.tg_tps,
-                                lb.ttft_ms,
-                                lb.peak_vram_gb,
-                            );
-                        }
-                        if let Ok(ref sb) = strata {
-                            entry.record_engine_bench_full(
-                                "strata",
-                                sb.pp_tps,
-                                sb.tg_tps,
-                                sb.ttft_ms,
-                                sb.peak_vram_gb,
-                            );
-                        }
-                    }
+                    let mut saved_ok = true;
                     if llama.is_ok() || strata.is_ok() {
-                        let _ = self.save_models();
+                        if let Some(idx) =
+                            self.model_store.models.iter().position(|x| x.name == model_name)
+                        {
+                            let prev = self.model_store.models[idx].clone();
+                            let entry = &mut self.model_store.models[idx];
+                            if let Ok(ref lb) = llama {
+                                entry.record_engine_bench_full(
+                                    "llama",
+                                    lb.pp_tps,
+                                    lb.tg_tps,
+                                    lb.ttft_ms,
+                                    lb.peak_vram_gb,
+                                );
+                            }
+                            if let Ok(ref sb) = strata {
+                                entry.record_engine_bench_full(
+                                    "strata",
+                                    sb.pp_tps,
+                                    sb.tg_tps,
+                                    sb.ttft_ms,
+                                    sb.peak_vram_gb,
+                                );
+                            }
+                            if !self.save_models() {
+                                self.model_store.models[idx] = prev;
+                                saved_ok = false;
+                            }
+                        }
                     }
+                    if saved_ok {
                     match (&llama, &strata) {
                         (Ok(lb), Ok(sb)) => {
                             self.set_msg(
@@ -825,6 +835,7 @@ impl App {
                             );
                         }
                     }
+                    }
                     self.refresh();
                 }
                 BgUiResult::PickedStrataJsonForScript { script_path, path: Some(new_json) } => {
@@ -856,6 +867,7 @@ impl App {
                                 invalidate_strata_cfg_companions_cache(std::path::Path::new(&clean));
                                 self.strata_meta_path = None;
                                 self.strata_params_num = None;
+                                self.strata_cfg_path = None;
                                 self.detail_strata_cfg_key = None;
                                 self.set_msg(crate::tf!("已重新指定 Strata 配置文件：{}", clean), false);
                                 self.refresh();
@@ -875,6 +887,8 @@ impl App {
                 BgUiResult::LlamaVersionDeleted {
                     label,
                     was_active,
+                    prev_llama_path,
+                    fallback_llama_path,
                     res,
                 } => match res {
                     Ok(updated_list) => {
@@ -889,7 +903,24 @@ impl App {
                         }
                         self.set_msg(crate::tf!("已删除 llama.cpp 版本 {}", label), false);
                     }
-                    Err(e) => self.set_msg(e, true),
+                    Err(e) => {
+                        if was_active {
+                            if let Some(prev) = prev_llama_path {
+                                let still_on_fallback = fallback_llama_path
+                                    .as_deref()
+                                    .is_none_or(|fb| self.config.llama_path == fb);
+                                if still_on_fallback
+                                    && (prev.is_empty() || std::path::Path::new(&prev).is_dir())
+                                {
+                                    self.config.llama_path = prev;
+                                    let _ = self.save_config();
+                                    self.llama_ver = None;
+                                    self.sync_path_env_files();
+                                }
+                            }
+                        }
+                        self.set_msg(e, true);
+                    }
                 },
                 BgUiResult::PickedBackupImport(Some(src)) => {
                     match config::import_backup(&src) {
@@ -932,6 +963,7 @@ impl App {
                             i18n::reload_packs();
                             if !i18n::set_by_code(&self.config.lang) {
                                 self.config.lang = "zh".to_string();
+                                let _ = self.config.save();
                             }
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                                 i18n::t("模型启动器").to_string(),
@@ -970,6 +1002,9 @@ impl App {
                             self.lan_port_draw_buf = self.config.lan_port_draw.clone();
                             self.strata_api_key_cfg_buf = self.config.strata_api_key.clone();
                             self.strata_api_key_cfg_synced = self.config.strata_api_key.clone();
+                            self.strata_monitor_open = self.config.strata_monitor_open;
+                            self.strata_monitor_pinned_key = None;
+                            self.reset_strata_probe_state(true);
                             self.hub_download_dir = if !self.config.hub_download_dir.trim().is_empty() {
                                 self.config.hub_download_dir.clone()
                             } else {
@@ -998,16 +1033,35 @@ impl App {
                             }
                             self.router_strata_synced = false;
                             self.edit_key = None;
+                            self.editing = None;
+                            self.editing_buf.clear();
+                            self.tune_num = None;
+                            self.tune_params = None;
+                            self.tune_saved = None;
+                            self.tune_origin = None;
+                            self.strata_meta_path = None;
+                            self.strata_params_num = None;
+                            self.strata_cfg_path = None;
+                            self.detail_strata_cfg_key = None;
+                            if let Ok(mut g) = self.llama_stats_cache.lock() {
+                                *g = None;
+                            }
                             self.health_issues.clear();
                             self.dup_companions.clear();
+                            self.leftover_files.clear();
                             self.library_selected.clear();
                             self.sidebar_selected.clear();
+                            self.sidebar_anchor = None;
+                            self.confirm_batch_remove = None;
+                            self.confirm_sidebar_batch_delete = None;
+                            self.confirm_prune_missing = None;
                             if let Some(SelectedItem::Model(ref name)) = self.selected {
                                 if !self.model_store.models.iter().any(|m| m.name == *name) {
                                     self.selected = None;
                                 }
                             }
                             self.sync_path_env_files();
+                            self.router.clear_all();
                             self.sync_router();
                             self.refresh();
                             let msg = match snap_name {
@@ -1203,6 +1257,9 @@ impl App {
                         if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
                             self.last_launch = None;
                         }
+                        if let Some(mname) = k.strip_prefix("m:") {
+                            self.router.clear_resident(mname);
+                        }
                     }
                     if failed {
                         self.launching.remove(&tkey);
@@ -1217,14 +1274,7 @@ impl App {
                     }
                     if affects_dialog {
                         self.router.clear_active();
-                        self.strata_probe_at = None;
-                        self.strata_probe_fails
-                            .store(0, std::sync::atomic::Ordering::Relaxed);
-                        self.strata_stream.stop();
-                        self.strata_monitor_history.clear();
-                        if let Ok(mut g) = self.strata_cache.lock() {
-                            *g = None;
-                        }
+                        self.reset_strata_probe_state(true);
                         if let Ok(mut g) = self.llama_stats_cache.lock() {
                             *g = None;
                         }
@@ -1254,6 +1304,9 @@ impl App {
                             if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
                                 self.last_launch = None;
                             }
+                            if let Some(mname) = k.strip_prefix("m:") {
+                                self.router.clear_resident(mname);
+                            }
                         }
                     }
                     if keys.is_empty() {
@@ -1262,14 +1315,7 @@ impl App {
                         self.router.clear_active();
                     }
                     if affects_dialog {
-                        self.strata_probe_at = None;
-                        self.strata_probe_fails
-                            .store(0, std::sync::atomic::Ordering::Relaxed);
-                        self.strata_stream.stop();
-                        self.strata_monitor_history.clear();
-                        if let Ok(mut g) = self.strata_cache.lock() {
-                            *g = None;
-                        }
+                        self.reset_strata_probe_state(true);
                         if let Ok(mut g) = self.llama_stats_cache.lock() {
                             *g = None;
                         }
@@ -1286,15 +1332,11 @@ impl App {
                         if self.last_launch.as_ref().is_some_and(|(kk, _)| kk == k) {
                             self.last_launch = None;
                         }
+                        if let Some(mname) = k.strip_prefix("m:") {
+                            self.router.clear_resident(mname);
+                        }
                     }
-                    self.strata_probe_at = None;
-                    self.strata_probe_fails
-                        .store(0, std::sync::atomic::Ordering::Relaxed);
-                    self.strata_stream.stop();
-                    self.strata_monitor_history.clear();
-                    if let Ok(mut g) = self.strata_cache.lock() {
-                        *g = None;
-                    }
+                    self.reset_strata_probe_state(true);
                     if let Ok(mut g) = self.llama_stats_cache.lock() {
                         *g = None;
                     }

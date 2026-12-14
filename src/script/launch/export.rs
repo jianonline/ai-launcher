@@ -3,7 +3,8 @@
 use super::*;
 use super::direct::{
     build_llama_direct_args, build_strata_config_server_args, build_strata_direct_args,
-    find_installed_strata_config_for_model, resolve_installed_strata_entry,
+    can_fallback_strata_to_llama, find_installed_strata_config_for_model,
+    resolve_installed_strata_entry,
 };
 
 /// 将模型库条目一键导出为 `scripts/<llama|strata>/NN-xxx.<bat|sh>` 独立脚本，保留完整元数据与启动参数。
@@ -23,9 +24,13 @@ pub(crate) fn export_model_to_script_in(
     strata_bin: &str,
     model: &crate::model_store::LlamaModel,
 ) -> Result<PathBuf, String> {
-    let is_strata = resolve_engine(model) == "strata";
+    let fallback_to_llama = resolve_engine(model) == "strata"
+        && can_fallback_strata_to_llama(model, strata_bin, llama_bin_dir);
+    let eff_owned = fallback_to_llama.then(|| model.prepare_llama_fallback_clone());
+    let eff_model = eff_owned.as_ref().unwrap_or(model);
+    let is_strata = resolve_engine(eff_model) == "strata";
     let matched_owned = if is_strata {
-        find_installed_strata_config_for_model(&model.path, strata_bin).and_then(|cfg| {
+        find_installed_strata_config_for_model(&eff_model.path, strata_bin).and_then(|cfg| {
             let (work_dir, python, server_py, _) = resolve_installed_strata_entry(&cfg)?;
             Some((cfg, work_dir, python, server_py))
         })
@@ -40,7 +45,7 @@ pub(crate) fn export_model_to_script_in(
         is_win,
         llama_bin_dir,
         strata_bin,
-        model,
+        eff_model,
         matched_ref,
     )
 }
@@ -157,7 +162,10 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     if is_strata {
         if let Some((cfg_path, work_dir, python, server_py)) = matched_strata {
             let cfg_raw = cfg_path.display().to_string();
-            let cfg_clean = cfg_raw.strip_prefix(r"\\?\").unwrap_or(&cfg_raw).to_string();
+            let cfg_clean = cfg_raw
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&cfg_raw)
+                .replace(['\r', '\n'], "");
             let cfg_out = if is_win {
                 crate::script::sanitize_bat_metadata_value(&cfg_clean)
             } else {
@@ -207,7 +215,26 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 .join(" ");
             let clean_work_dir = work_dir.trim().replace(['\r', '\n'], "");
             let clean_python = python.trim().replace(['\r', '\n'], "");
+            let qwen4_env = match model.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
+                "main" => Some("1"),
+                "q4_lite" | "q4-lite" => Some("0"),
+                _ => None,
+            };
+            let rk_env = {
+                let t = model.params.ram_keep_gib.trim();
+                if t.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
+                    Some(t)
+                } else {
+                    None
+                }
+            };
             if is_win {
+                if let Some(val) = qwen4_env {
+                    lines.push(format!("set \"STRATA_QWEN4_ON_MAIN={}\"", val));
+                }
+                if let Some(rk) = rk_env {
+                    lines.push(format!("set \"STRATA_RAM_KEEP_GIB={}\"", bat_set_esc(rk)));
+                }
                 if !clean_work_dir.is_empty() {
                     lines.push(format!(
                         "cd /d \"{}\"",
@@ -216,6 +243,12 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 }
                 lines.push(format!("{} {}", bat_quote_arg(&clean_python.replace('%', "%%")), joined_args));
             } else {
+                if let Some(val) = qwen4_env {
+                    lines.push(format!("export STRATA_QWEN4_ON_MAIN={}", val));
+                }
+                if let Some(rk) = rk_env {
+                    lines.push(format!("export STRATA_RAM_KEEP_GIB={}", sh_quote_arg(rk)));
+                }
                 if !clean_work_dir.is_empty() {
                     lines.push(format!("cd {}", sh_quote_arg(&clean_work_dir)));
                 }
@@ -235,6 +268,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 }
             }
             let mut replace_next_access = false;
+            let mut replaced_access = false;
             for a in &mut args {
                 if replace_next_access {
                     *a = if is_win {
@@ -243,7 +277,8 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                         "${STRATA_ACCESS}".into()
                     };
                     replace_next_access = false;
-                } else if a == "--access" {
+                    replaced_access = true;
+                } else if !replaced_access && a == "--access" {
                     replace_next_access = true;
                 } else if a == "__AI_PORT__" {
                     *a = if is_win { "%PORT%".into() } else { "${PORT}".into() };
@@ -298,6 +333,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             }
         }
         let mut replace_next_host = false;
+        let mut replaced_host = false;
         for a in &mut args {
             if replace_next_host {
                 *a = if is_win {
@@ -306,7 +342,8 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                     "${LAN_HOST}".into()
                 };
                 replace_next_host = false;
-            } else if a == "--host" {
+                replaced_host = true;
+            } else if !replaced_host && a == "--host" {
                 replace_next_host = true;
             } else if a == "__AI_PORT__" {
                 *a = if is_win { "%PORT%".into() } else { "${PORT}".into() };
@@ -535,6 +572,71 @@ mod launch_export_tests {
             ..Default::default()
         };
         assert_eq!(super::direct::strata_model_preset(&empty_m), "model-128k");
+    }
+
+    #[test]
+    fn test_export_preserves_extra_host_and_llama_strips_extra_api_key_when_disabled() {
+        let base = std::env::temp_dir().join(format!("ai_launcher_export_extra_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let m = LlamaModel {
+            name: "ExtraHost".into(),
+            path: "/models/m.gguf".into(),
+            port: "8096".into(),
+            params: ModelParams {
+                no_api_key: true,
+                extra: "--host 0.0.0.0 --api-key stale-secret".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sh_path = export_model_to_script_in(&base, false, "/opt/llama", "", &m).unwrap();
+        let sh = std::fs::read_to_string(&sh_path).unwrap();
+        assert!(sh.contains("--host \"${LAN_HOST}\""));
+        assert!(sh.contains("--host 0.0.0.0"));
+        assert!(!sh.contains("stale-secret"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_export_model_falls_back_to_llama_script_when_strata_unavailable() {
+        let base = std::env::temp_dir().join(format!("ai_launcher_export_fb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let llama_dir = base.join("llama-bin");
+        std::fs::create_dir_all(&llama_dir).unwrap();
+        let srv = if crate::script::is_windows() { "llama-server.exe" } else { "llama-server" };
+        std::fs::write(llama_dir.join(srv), b"bin").unwrap();
+        let m = LlamaModel {
+            name: "Qwen4-Export-Fallback".into(),
+            path: base.join("Qwen4-35B-A3B.gguf").display().to_string(),
+            arch: "qwen35moe".into(),
+            engine: String::new(),
+            params: ModelParams {
+                kv: "int8".into(),
+                qwen4_route: "main".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dst = export_model_to_script_in(
+            &base,
+            false,
+            &llama_dir.display().to_string(),
+            "",
+            &m,
+        )
+        .unwrap();
+        assert!(
+            dst.to_string_lossy().contains("llama"),
+            "回落后应导出到 llama 目录: {}",
+            dst.display()
+        );
+        let sh = std::fs::read_to_string(&dst).unwrap();
+        assert!(sh.contains("# @kind llama"), "{sh}");
+        assert!(sh.contains("llama-server"), "{sh}");
+        assert!(!sh.contains("strata launch"), "{sh}");
+        assert!(!sh.contains("int8"), "{sh}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

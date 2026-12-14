@@ -100,7 +100,7 @@ impl App {
                     .iter()
                     .filter(|m| {
                         let (r, l, _) = self.model_state(m);
-                        r || l
+                        r || l || self.launching.contains(&format!("m:{}", m.name))
                     })
                     .map(|m| m.name.clone())
                     .collect();
@@ -158,6 +158,8 @@ impl App {
                 if fixed > 0 {
                     if self.save_models() {
                         self.edit_key = None;
+                        self.strata_params_num = None;
+                        self.detail_strata_cfg_key = None;
                         self.sync_router();
                         do_re_audit = true;
                         self.set_msg(crate::tf!("已自动修复 {} 项体检问题", fixed), false);
@@ -214,15 +216,20 @@ impl App {
             let mut do_close_lo = false;
             let mut do_sel_all_lo = false;
             let mut do_sel_none_lo = false;
-            let bg_busy_lo = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
-            let lo_total: u64 = self.leftover_files.iter().map(|(_, s, _)| *s).sum();
+            let bg_busy_lo = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.hub_dl_busy.load(std::sync::atomic::Ordering::SeqCst);
+            let lo_total: u64 = self
+                .leftover_files
+                .iter()
+                .map(|(_, s, _)| *s)
+                .fold(0u64, u64::saturating_add);
             let lo_sel_cnt = self.leftover_files.iter().filter(|(_, _, c)| *c).count();
             let lo_sel_bytes: u64 = self
                 .leftover_files
                 .iter()
                 .filter(|(_, _, c)| *c)
                 .map(|(_, s, _)| *s)
-                .sum();
+                .fold(0u64, u64::saturating_add);
             egui::CollapsingHeader::new(
                 egui::RichText::new(crate::tf!(
                     "⚠ 残留临时文件 ({} 个 · 共 {})",
@@ -422,6 +429,24 @@ impl App {
                                     touched = true;
                                 }
                             }
+                            for prof in [&mut m.llama_profile, &mut m.strata_profile] {
+                                if let Some(p) = prof.as_mut() {
+                                    for field in [
+                                        &mut p.params.shard,
+                                        &mut p.params.ple_gguf,
+                                        &mut p.params.ngram,
+                                    ] {
+                                        if !field.trim().is_empty()
+                                            && redundant.iter().any(|rp| same_model_path(field, rp))
+                                        {
+                                            invalidate_file_exists_cache(field);
+                                            invalidate_file_exists_cache(canonical);
+                                            *field = canonical.clone();
+                                            touched = true;
+                                        }
+                                    }
+                                }
+                            }
                             if touched {
                                 if m.llama_profile.is_some() || m.strata_profile.is_some() {
                                     m.sync_active_profile();
@@ -465,7 +490,6 @@ impl App {
                             for (p, _) in &cfg_snaps {
                                 invalidate_strata_cfg_companions_cache(p);
                             }
-                            crate::ui::invalidate_matched_strata_cfg_cache();
                             crate::ui::invalidate_matched_strata_cfg_cache();
                             for s in self.scripts.iter().filter(|s| s.kind == ScriptKind::Strata) {
                                 invalidate_script_health_cache(&s.path);
@@ -681,7 +705,9 @@ impl App {
                         .small()
                     };
                     let busy_now = self.engine_action_busy()
-                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
                     if ui
                         .add_enabled(sel_n > 0 && !busy_now, rem_btn)
                         .on_hover_text(if busy_now {
@@ -717,12 +743,16 @@ impl App {
                     let mut updated = 0usize;
                     for m in self.model_store.models.iter_mut() {
                         if self.library_selected.contains(&m.name) {
+                            let mut added_any = false;
                             for t in &new_tags {
                                 if !m.tags.iter().any(|x| x.eq_ignore_ascii_case(t)) && m.tags.len() < 10 {
                                     m.tags.push(t.to_string());
+                                    added_any = true;
                                 }
                             }
-                            updated += 1;
+                            if added_any {
+                                updated += 1;
+                            }
                         }
                     }
                     if updated > 0 {
@@ -733,6 +763,8 @@ impl App {
                         } else {
                             self.model_store.models = prev_models;
                         }
+                    } else {
+                        self.set_msg(i18n::t("所选模型已包含这些标签（或已达标签数量上限）"), false);
                     }
                 }
             }
@@ -757,11 +789,26 @@ impl App {
                 }
             }
             if let Some(eng) = batch_engine {
+                let active_names: std::collections::HashSet<String> = self
+                    .model_store
+                    .models
+                    .iter()
+                    .filter(|m| {
+                        let (r, l, _) = self.model_state(m);
+                        r || l || self.launching.contains(&format!("m:{}", m.name))
+                    })
+                    .map(|m| m.name.clone())
+                    .collect();
                 let prev_models = self.model_store.models.clone();
                 let mut updated = 0usize;
                 let mut skipped_strata = 0usize;
+                let mut skipped_running = 0usize;
                 for m in self.model_store.models.iter_mut() {
                     if self.library_selected.contains(&m.name) {
+                        if active_names.contains(&m.name) {
+                            skipped_running += 1;
+                            continue;
+                        }
                         match m.switch_engine(eng) {
                             model_store::EngineSwitchResult::RejectedStrataOnly => {
                                 skipped_strata += 1;
@@ -777,7 +824,20 @@ impl App {
                     if self.save_models() {
                         self.edit_key = None;
                         self.sync_router();
-                        let msg = if skipped_strata > 0 {
+                        let msg = if skipped_running > 0 && skipped_strata > 0 {
+                            crate::tf!(
+                                "已批量更新 {} 个模型的引擎设置（跳过 {} 个运行中、{} 个仅支持 Strata 的模型）",
+                                updated,
+                                skipped_running,
+                                skipped_strata
+                            )
+                        } else if skipped_running > 0 {
+                            crate::tf!(
+                                "已批量更新 {} 个模型的引擎设置（跳过 {} 个运行中模型）",
+                                updated,
+                                skipped_running
+                            )
+                        } else if skipped_strata > 0 {
                             crate::tf!(
                                 "已批量更新 {} 个模型的引擎设置（跳过 {} 个仅支持 Strata 的 .strata 模型）",
                                 updated,
@@ -790,6 +850,8 @@ impl App {
                     } else {
                         self.model_store.models = prev_models;
                     }
+                } else if skipped_running > 0 {
+                    self.set_msg(i18n::t("所选模型正在运行或加载中，请先停止后再切换引擎"), true);
                 } else if skipped_strata > 0 {
                     self.set_msg(i18n::t(".strata 格式模型仅支持 Strata 引擎"), true);
                 }
@@ -802,16 +864,23 @@ impl App {
                     .iter()
                     .filter(|m| {
                         let (r, l, _) = self.model_state(m);
-                        r || l
+                        r || l || self.launching.contains(&format!("m:{}", m.name))
                     })
                     .map(|m| m.name.clone())
                     .collect();
-                let mut used_ports: std::collections::HashSet<String> = self
-                    .scripts
-                    .iter()
-                    .map(|s| s.port.trim().to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect();
+                let mut used_ports: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for s in &self.scripts {
+                    let p = s.port.trim();
+                    if !p.is_empty() {
+                        used_ports.insert(p.to_string());
+                    }
+                    if let Some(ov) = script::port_override_for(&script::script_key(s)) {
+                        let ov = ov.trim();
+                        if !ov.is_empty() {
+                            used_ports.insert(ov.to_string());
+                        }
+                    }
+                }
                 used_ports.insert(self.config.lan_port_chat.trim().to_string());
                 used_ports.insert(self.config.lan_port_strata.trim().to_string());
                 used_ports.insert(self.config.lan_port_draw.trim().to_string());
@@ -827,6 +896,12 @@ impl App {
                             m.port.trim().to_string()
                         };
                         used_ports.insert(eff);
+                        if let Some(ov) = script::port_override_for(&format!("m:{}", m.name)) {
+                            let ov = ov.trim();
+                            if !ov.is_empty() {
+                                used_ports.insert(ov.to_string());
+                            }
+                        }
                     }
                 }
                 let mut updated = 0usize;
@@ -856,6 +931,8 @@ impl App {
                     } else {
                         self.model_store.models = prev_models;
                     }
+                } else {
+                    self.set_msg(i18n::t("所选模型均在运行或加载中，未重排端口"), false);
                 }
             }
             if let Some(preset) = batch_apply_preset {
@@ -867,7 +944,7 @@ impl App {
                         continue;
                     }
                     let eng = script::resolve_engine(m);
-                    if eng != preset.engine {
+                    if !eng.eq_ignore_ascii_case(preset.engine.trim()) {
                         skipped += 1;
                         continue;
                     }
@@ -952,6 +1029,8 @@ impl App {
                 // 启动/切换/A-B 测速/调优进行中时禁止批量移除，避免删掉目标模型
                 if self.engine_action_busy()
                     || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_running
                 {
                     self.set_msg(i18n::t("正在启动、切换、测速或调优中，稍后再批量移除"), true);
                     return true;
@@ -963,7 +1042,7 @@ impl App {
                         continue;
                     }
                     let (r, l, _) = self.model_state(m);
-                    if r || l {
+                    if r || l || self.launching.contains(&format!("m:{}", m.name)) {
                         skipped += 1;
                     } else {
                         targets.push(m.name.clone());

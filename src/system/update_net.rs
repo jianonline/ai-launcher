@@ -191,7 +191,7 @@ fn fetch_github_json(url: &str, token: Option<&str>) -> Option<String> {
              $ht = @{{ Uri='{}'; Headers=$h; TimeoutSec=12 }}; \
              if ($env:AI_LAUNCHER_PROXY) {{ $ht['Proxy'] = $env:AI_LAUNCHER_PROXY }}; \
              try {{ (Invoke-RestMethod @ht) | ConvertTo-Json -Compress -Depth 10 }} catch {{ exit 1 }}",
-            url
+            url.replace('\'', "''")
         );
         let mut cmd = crate::proc::hidden(crate::proc::sys_tool("powershell"));
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
@@ -215,7 +215,7 @@ fn fetch_github_json(url: &str, token: Option<&str>) -> Option<String> {
     #[cfg(not(target_os = "windows"))]
     let body = {
         let mut c = crate::proc::hidden("curl");
-        c.args(["-sL", "--max-time", "12", "-H", "User-Agent: ai-launcher"]);
+        c.args(["-fsSL", "--max-time", "12", "-H", "User-Agent: ai-launcher"]);
         if !proxy.is_empty() {
             c.args(["-x", &proxy]);
         }
@@ -330,6 +330,8 @@ pub(super) fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, 
         let url = asset
             .get("browser_download_url")
             .and_then(|u| u.as_str())
+            .map(str::trim)
+            .filter(|u| u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")))
             .map(str::to_string);
         let size = asset.get("size").and_then(|s| s.as_u64());
         let digest = asset

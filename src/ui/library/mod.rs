@@ -133,6 +133,27 @@ impl App {
         }
         self.router.clear_resident(name);
         self.model_states.remove(name);
+        self.was_running.remove(&mkey);
+        self.launching.remove(&mkey);
+        if self.quick_chat_history.0 == mkey {
+            self.quick_chat_history = (String::new(), Vec::new());
+            self.quick_chat_pending_prompt.clear();
+        }
+        if self.quick_chat_result.as_ref().is_some_and(|(k, _)| k == &mkey) {
+            self.quick_chat_result = None;
+        }
+        if self.strata_monitor_pinned_key.as_deref() == Some(mkey.as_str()) {
+            self.strata_monitor_pinned_key = None;
+        }
+        let strata_is_target = self
+            .strata_cache
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|(k, _)| k == &mkey))
+            || self.strata_probe_at.as_ref().is_some_and(|(k, _)| k == &mkey);
+        if strata_is_target {
+            self.reset_strata_probe_state(true);
+        }
         if self.last_launch.as_ref().is_some_and(|(k, _)| k == &mkey) {
             self.last_launch = None;
         }
@@ -145,6 +166,9 @@ impl App {
         }
         if matches!(&self.selected, Some(SelectedItem::Model(n)) if n == name) {
             self.selected = None;
+        }
+        if matches!(&self.sidebar_anchor, Some(SelectedItem::Model(n)) if n == name) {
+            self.sidebar_anchor = None;
         }
         self.sidebar_selected
             .remove(&SelectedItem::Model(name.to_string()));
@@ -327,7 +351,9 @@ impl App {
             if missing_top_n > 0 {
                 let confirming = self.confirm_prune_missing.is_some();
                 let prune_busy = self.engine_action_busy()
-                    || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                    || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_running;
                 let btn = if confirming {
                     egui::Button::new(
                         egui::RichText::new(crate::tf!(
@@ -628,7 +654,7 @@ impl App {
             .iter()
             .filter(|(exists, _)| *exists)
             .map(|(_, sz)| *sz)
-            .sum();
+            .fold(0u64, u64::saturating_add);
         let comps_all: Vec<script::ModelCompanions> = self
             .model_store
             .models
@@ -779,6 +805,8 @@ impl App {
         if do_prune_missing {
             if self.engine_action_busy()
                 || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_running
             {
                 self.set_msg(i18n::t("正在启动、切换、测速或调优中，稍后再清除缺失条目"), true);
                 return;
@@ -787,7 +815,7 @@ impl App {
             for (idx, m) in self.model_store.models.iter().enumerate() {
                 let (exists, _) = status_all[idx];
                 let (mrunning, mloading, _) = self.model_state(m);
-                if !exists && !mrunning && !mloading {
+                if !exists && !mrunning && !mloading && !self.launching.contains(&format!("m:{}", m.name)) {
                     targets.push(m.name.clone());
                 }
             }

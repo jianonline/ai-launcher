@@ -198,6 +198,9 @@ pub(crate) fn invalidate_model_file_status_cache(path: &str) {
     if let Ok(mut g) = model_shard_status_cell().lock() {
         g.remove(key);
     }
+    if let Ok(mut g) = sibling_mmproj_cache_cell().lock() {
+        g.remove(key);
+    }
     invalidate_gguf_meta_cache(key);
     invalidate_model_companions_cache(key);
     invalidate_file_exists_cache(key);
@@ -300,18 +303,24 @@ pub(crate) fn model_shard_status_cached(ctx: &egui::Context, path: &str) -> Opti
 
 type SiblingMmprojMap = std::collections::HashMap<String, (std::time::Instant, Vec<String>)>;
 
+fn sibling_mmproj_cache_cell() -> &'static std::sync::Mutex<SiblingMmprojMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<SiblingMmprojMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// 异步后台缓存同目录可用视觉投影文件列表（10 秒 TTL），供详情页「快速切换视觉」菜单使用。
 pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Vec<String> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     let key = model_path.trim();
     if key.is_empty() {
         return Vec::new();
     }
-    static CACHE: OnceLock<Mutex<SiblingMmprojMap>> = OnceLock::new();
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cell = sibling_mmproj_cache_cell();
     let now = Instant::now();
     let mut cached: Vec<String> = Vec::new();
     let mut stale = true;
@@ -656,6 +665,16 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
         return Some(i18n::t("脚本文件无法读取（可能被占用或无权限）").to_string());
     };
     let parent = path.parent();
+    let resolve_rel = |raw: &str| -> std::path::PathBuf {
+        let p = std::path::Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(dir) = parent {
+            dir.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
     match kind {
         script::ScriptKind::Strata => {
             if let Some(cfg) = parent.and_then(|d| script::strata_run_config_path(&content, d)) {
@@ -667,6 +686,9 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
                     .unwrap_or(true);
                 let mtp_off = script::load_strata_extra_from_config(&cfg)
                     .is_some_and(|e| e.qwen4_mtp_mode.eq_ignore_ascii_case("off"));
+                let drafting_mode = script::load_strata_params_from_config(&cfg)
+                    .map(|p| p.drafting.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
                 for (label, cpath, exists) in script::load_strata_config_companions(&cfg) {
                     if exists {
                         continue;
@@ -674,7 +696,14 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
                     if label == "视觉" && !vis_enabled {
                         continue;
                     }
-                    if label == "MTP" && mtp_off {
+                    if label == "MTP"
+                        && (mtp_off || drafting_mode == "off" || drafting_mode == "dflash2")
+                    {
+                        continue;
+                    }
+                    if label == "DFlash2"
+                        && (drafting_mode == "off" || drafting_mode == "mtp")
+                    {
                         continue;
                     }
                     let disp = companion_display_label(&label);
@@ -689,25 +718,44 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
                 if looks_path
                     && !mp.contains('%')
                     && !mp.contains('$')
-                    && !std::path::Path::new(&mp).is_file()
+                    && !resolve_rel(&mp).is_file()
                 {
                     return Some(crate::tf!("模型文件缺失：{}", mp));
                 }
             }
         }
         script::ScriptKind::Llama => {
+            let tp = script::TuneParams::from_content_in(&content, parent);
             if let Some(mp) = script::extract_model_path_in(&content, parent) {
-                if !mp.contains('%') && !mp.contains('$') && !std::path::Path::new(&mp).is_file() {
-                    return Some(crate::tf!("模型文件缺失：{}", mp));
+                if !mp.contains('%') && !mp.contains('$') {
+                    let mp_path = resolve_rel(&mp);
+                    if !mp_path.is_file() {
+                        return Some(crate::tf!("模型文件缺失：{}", mp));
+                    }
+                    if let Some(st) = check_gguf_shards(&mp_path) {
+                        let sh_trim = tp.shard.trim();
+                        let shard_covered = st.missing.len() == 1
+                            && !sh_trim.is_empty()
+                            && !sh_trim.contains('%')
+                            && !sh_trim.contains('$')
+                            && resolve_rel(sh_trim).is_file();
+                        if !st.missing.is_empty() && !shard_covered {
+                            return Some(crate::tf!(
+                                "分片模型不完整（{}/{}），缺少：{}",
+                                st.present,
+                                st.total,
+                                format_missing_shards(&st.missing)
+                            ));
+                        }
+                    }
                 }
             }
-            let tp = script::TuneParams::from_content_in(&content, parent);
             if tp.vision != "off" {
                 let mm = tp.mmproj.trim();
                 if !mm.is_empty()
                     && !mm.contains('%')
                     && !mm.contains('$')
-                    && !std::path::Path::new(mm).is_file()
+                    && !resolve_rel(mm).is_file()
                 {
                     return Some(crate::tf!("视觉文件缺失：{}", mm));
                 }
@@ -716,7 +764,7 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
             if !sh.is_empty()
                 && !sh.contains('%')
                 && !sh.contains('$')
-                && !std::path::Path::new(sh).is_file()
+                && !resolve_rel(sh).is_file()
             {
                 return Some(crate::tf!("伴随分片 (--shard) 缺失：{}", sh));
             }
@@ -726,7 +774,9 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
     None
 }
 
-type ScriptHealthMap = std::collections::HashMap<std::path::PathBuf, (std::time::Instant, Option<String>)>;
+type ScriptHealthKey = (std::path::PathBuf, script::ScriptKind);
+type ScriptHealthMap =
+    std::collections::HashMap<ScriptHealthKey, (std::time::Instant, Option<String>)>;
 
 fn script_health_cache_cell() -> &'static std::sync::Mutex<ScriptHealthMap> {
     use std::collections::HashMap;
@@ -737,7 +787,7 @@ fn script_health_cache_cell() -> &'static std::sync::Mutex<ScriptHealthMap> {
 
 pub(crate) fn invalidate_script_health_cache(path: &std::path::Path) {
     if let Ok(mut g) = script_health_cache_cell().lock() {
-        g.remove(path);
+        g.retain(|(p, _), _| p != path);
     }
 }
 
@@ -750,13 +800,14 @@ pub(crate) fn script_health_cached(
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static IN_FLIGHT: OnceLock<Mutex<HashSet<std::path::PathBuf>>> = OnceLock::new();
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<ScriptHealthKey>>> = OnceLock::new();
     let cell = script_health_cache_cell();
+    let key = (path.to_path_buf(), kind);
     let now = Instant::now();
     let mut cached: Option<String> = None;
     let mut stale = true;
     if let Ok(g) = cell.lock() {
-        if let Some((at, res)) = g.get(path) {
+        if let Some((at, res)) = g.get(&key) {
             cached = res.clone();
             if now.duration_since(*at) < Duration::from_secs(10) {
                 stale = false;
@@ -767,23 +818,23 @@ pub(crate) fn script_health_cached(
         let flight = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let start = flight
             .lock()
-            .map(|mut s| s.insert(path.to_path_buf()))
+            .map(|mut s| s.insert(key.clone()))
             .unwrap_or(false);
         if start {
-            let p_owned = path.to_path_buf();
+            let key_bg = key;
             let ctx2 = ctx.clone();
             std::thread::spawn(move || {
                 let _guard = InFlightGuard {
                     set: flight,
-                    key: Some(p_owned.clone()),
+                    key: Some(key_bg.clone()),
                 };
-                let res = check_script_health(&p_owned, kind);
+                let res = check_script_health(&key_bg.0, key_bg.1);
                 let ts = Instant::now();
                 if let Ok(mut g) = script_health_cache_cell().lock() {
                     if g.len() > 256 {
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     }
-                    g.insert(p_owned.clone(), (ts, res));
+                    g.insert(key_bg.clone(), (ts, res));
                 }
                 ctx2.request_repaint();
             });
@@ -846,5 +897,82 @@ pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: 
         }
     }
     cached
+}
+
+#[cfg(test)]
+mod cache_health_tests {
+    use super::*;
+
+    #[test]
+    fn test_check_script_health_skips_inactive_strata_draft_companions_and_resolves_llama_relpaths() {
+        let td = std::env::temp_dir().join(format!(
+            "ai-launcher-cache-health-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&td).unwrap();
+
+        let model_f = td.join("qwen4.gguf");
+        std::fs::write(&model_f, b"GGUF").unwrap();
+        let cfg_f = td.join("strata-qwen4.json");
+        let sh_strata = td.join("01-qwen4.sh");
+        std::fs::write(
+            &sh_strata,
+            format!("python3 serve/server.py --engine strata --config \"{}\"\n", cfg_f.display()),
+        )
+        .unwrap();
+
+        // drafting=off 时，缺失的 DFlash2 / MTP 伴随文件不应误报失效
+        std::fs::write(
+            &cfg_f,
+            format!(
+                "{{\"args\":[\"--model\",\"{}\",\"--dflash\",\"/nonexistent/dflash.gguf\"],\"qwen4_mtp\":\"/nonexistent/mtp\",\"drafting\":\"off\"}}",
+                model_f.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(check_script_health(&sh_strata, script::ScriptKind::Strata), None);
+
+        // drafting=mtp 时，缺失的 DFlash2 不应误报；drafting=dflash2 时，缺失的 DFlash2 应报错
+        std::fs::write(
+            &cfg_f,
+            format!(
+                "{{\"args\":[\"--model\",\"{}\",\"--dflash\",\"/nonexistent/dflash.gguf\"],\"drafting\":\"mtp\"}}",
+                model_f.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(check_script_health(&sh_strata, script::ScriptKind::Strata), None);
+
+        std::fs::write(
+            &cfg_f,
+            format!(
+                "{{\"args\":[\"--model\",\"{}\",\"--dflash\",\"/nonexistent/dflash.gguf\"],\"drafting\":\"dflash2\"}}",
+                model_f.display()
+            ),
+        )
+        .unwrap();
+        let err = check_script_health(&sh_strata, script::ScriptKind::Strata)
+            .expect("drafting=dflash2 且缺少 DFlash2 应报错");
+        assert!(err.contains("DFlash2"), "实际错误：{err}");
+
+        // llama.cpp 脚本中使用相对路径 --mmproj / --shard 时，应基于脚本目录解析而非进程 CWD
+        let mm_f = td.join("mmproj.gguf");
+        let sh_f = td.join("shard2.gguf");
+        std::fs::write(&mm_f, b"GGUF").unwrap();
+        std::fs::write(&sh_f, b"GGUF").unwrap();
+        let sh_llama = td.join("02-llama.sh");
+        std::fs::write(
+            &sh_llama,
+            "llama-server -m qwen4.gguf --mmproj mmproj.gguf --shard shard2.gguf\n",
+        )
+        .unwrap();
+        assert_eq!(check_script_health(&sh_llama, script::ScriptKind::Llama), None);
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
 }
 

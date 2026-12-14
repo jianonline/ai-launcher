@@ -30,14 +30,16 @@ impl App {
             .model_store
             .presets
             .iter()
-            .filter(|pr| pr.engine == "llama")
+            .filter(|pr| pr.engine.eq_ignore_ascii_case("llama"))
             .map(|pr| (pr.name.clone(), pr.params.clone()))
             .collect();
         let linked_model_name: Option<String> = self
             .find_linked_model_for_script(ui.ctx(), s)
             .map(|m| m.name.clone());
         let can_bench = !self.engine_action_busy()
-            && !self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+            && !self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
         let mut tune_pending_msg: Option<(String, bool)> = None;
         let mut save_llama_preset: Option<(String, TuneParams)> = None;
         let mut sync_to_model: Option<(String, TuneParams)> = None;
@@ -157,7 +159,14 @@ impl App {
                     } else {
                         0
                     };
-                    let mm_raw = if params.vision == "off" {
+                    let vis_raw = if !params.vision.trim().is_empty() {
+                        params.vision.as_str()
+                    } else {
+                        origin.vision.as_str()
+                    };
+                    let vis_gpu = !vis_raw.trim().eq_ignore_ascii_case("off")
+                        && !vis_raw.trim().eq_ignore_ascii_case("cpu");
+                    let mm_raw = if !vis_gpu {
                         ""
                     } else if !params.mmproj.trim().is_empty() {
                         params.mmproj.as_str()
@@ -185,6 +194,7 @@ impl App {
                     } else {
                         origin.ngl.as_str()
                     };
+                    let cpu_only = ngl_raw.trim() == "0";
                     let gpu_w = apply_ngl_gpu_weight(gpu_w, ngl_raw, meta.block_count);
                     let n_cpu_moe_raw = if !params.n_cpu_moe.trim().is_empty() {
                         params.n_cpu_moe.as_str()
@@ -192,10 +202,15 @@ impl App {
                         origin.n_cpu_moe.as_str()
                     };
                     let gpu_w = apply_moe_cpu_offload_weight(gpu_w, n_cpu_moe_raw, meta.block_count);
-                    let comp_sz = file_size_cached(mm_raw).saturating_add(mtp_extra);
+                    let mmproj_sz = file_size_cached(mm_raw);
+                    let comp_sz = if cpu_only {
+                        mmproj_sz
+                    } else {
+                        mmproj_sz.saturating_add(mtp_extra)
+                    };
                     let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
                         gpu_w.saturating_add(comp_sz),
-                        kv_per_tok,
+                        if cpu_only { 0 } else { kv_per_tok },
                         ctx_tokens,
                         kv_raw,
                         parallel,
@@ -457,18 +472,23 @@ impl App {
                 ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.spec_draft_n_max.is_empty() { none_lbl } else { &origin.spec_draft_n_max })).weak());
                 ui.end_row();
 
-                // vision 开关
+                // vision 开关（支持 GPU / CPU --no-mmproj-offload / 关闭）
                 param_label(
                     ui,
                     i18n::t("视觉 vision"),
-                    i18n::t("开启后加载 --mmproj 视觉投影文件以支持看图"),
+                    i18n::t("GPU 默认将视觉编码器放显存；CPU (--no-mmproj-offload) 省约 0.9GB 显存；关闭则不加载 --mmproj 以保留 --cache-reuse"),
                 );
-                let mut vision_on = params.vision == "on";
-                let vision_changed = !params.vision.is_empty() && params.vision != origin.vision;
-                let resp = ui.checkbox(&mut vision_on, if vision_changed { i18n::t("开（已改）") } else { i18n::t("开") });
-                if resp.changed() {
-                    params.vision = if vision_on { "on".to_string() } else { "off".to_string() };
-                }
+                ui.horizontal_wrapped(|ui| {
+                    for (v, l) in [
+                        ("on", i18n::t("GPU (默认)")),
+                        ("cpu", i18n::t("CPU (--no-mmproj-offload)")),
+                        ("off", i18n::t("关闭 (不加载)")),
+                    ] {
+                        if theme::pill(ui, l, params.vision.trim().eq_ignore_ascii_case(v)).clicked() {
+                            params.vision = v.to_string();
+                        }
+                    }
+                });
                 ui.label(egui::RichText::new(crate::tf!("原值: {}", if origin.vision.is_empty() { none_lbl } else { &origin.vision })).weak());
                 ui.end_row();
 

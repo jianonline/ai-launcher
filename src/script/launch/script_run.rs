@@ -70,7 +70,6 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
         }
 
         let mut out = String::with_capacity(line.len());
-        let mut last_kept_end = 0usize;
         let mut first_kept = true;
         for (idx, &(ws_start, tok_start, tok_end, _)) in tokens.iter().enumerate() {
             if drop_flags[idx] {
@@ -85,12 +84,13 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
                 out.push_str(&line[ws_start..tok_start]);
             }
             out.push_str(&line[tok_start..tok_end]);
-            last_kept_end = tok_end;
         }
         if first_kept {
             return String::new();
         }
-        out.push_str(&line[last_kept_end..]);
+        // 仅保留最后一个 token 之后的尾随空白，避免把行尾被剥离的 --api-key / --no-api-key 重新拼回
+        let trailing_start = tokens.last().map(|t| t.2).unwrap_or(line.len());
+        out.push_str(&line[trailing_start..]);
         out
     }
 
@@ -172,6 +172,10 @@ pub(in crate::script) fn rewrite_port_text(content: &str, old: &str, new: &str) 
     // --port 也认 `"--port" "8080"` 这种逐参数加引号的写法（Strata 导入脚本）。
     let pats = [
         format!(r#"(?P<pfx>(?:^|[^A-Za-z0-9_])PORT=\"?){}(?P<sfx>\"?(?:[^0-9]|$))"#, old_esc),
+        format!(
+            r#"(?P<pfx>(?:^|[^A-Za-z0-9_])PORT=\"?\$\{{[A-Za-z_][A-Za-z0-9_]*:-){}(?P<sfx>\}}\"?(?:[^0-9]|$))"#,
+            old_esc
+        ),
         format!(
             r#"(?P<pfx>(?:^|[\s"'])--port(?:["']?\s*=\s*|["']?\s+["']?)){}(?P<sfx>["']?(?:[^0-9]|$))"#,
             old_esc
@@ -466,14 +470,8 @@ pub fn start_script_keeping(
                 !is_script_comment_line(l) && l.to_ascii_lowercase().contains("--open")
             });
             // 从 Strata 原生导入的 run-*.bat 通常没写 --host %LAN_HOST%，仅靠环境变量 LAN_HOST 不会让 server.py 监听 0.0.0.0；
-            // 开启局域网共享且脚本未引用 LAN_HOST 变量时，显式追加 --host 0.0.0.0。
-            let uses_lan_host_var = content.lines().any(|l| {
-                !is_script_comment_line(l)
-                    && (l.contains("%LAN_HOST%")
-                        || l.contains("$LAN_HOST")
-                        || l.contains("${LAN_HOST}"))
-            });
-            if lan_share() && !uses_lan_host_var {
+            // 开启局域网共享且脚本未引用 LAN_HOST 变量（含 ${LAN_HOST:-127.0.0.1}）时，显式追加 --host 0.0.0.0。
+            if lan_share() && !script_uses_lan_host_var(&content) {
                 if !extra_args.trim().is_empty() {
                     extra_args.push(' ');
                 }
@@ -928,9 +926,57 @@ pub(in crate::script) fn resolve_unix_strata_bin(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+pub(in crate::script) fn script_uses_lan_host_var(content: &str) -> bool {
+    content.lines().any(|l| {
+        !is_script_comment_line(l)
+            && (l.contains("%LAN_HOST%")
+                || l.contains("$LAN_HOST")
+                || l.contains("${LAN_HOST"))
+    })
+}
+
 #[cfg(test)]
 mod script_run_tests {
-    use super::resolve_unix_strata_bin;
+    use super::{
+        resolve_unix_strata_bin, rewrite_port_text, script_uses_lan_host_var, strip_api_key_flags,
+    };
+
+    #[test]
+    fn strip_api_key_flags_removes_trailing_middle_and_leading_flags() {
+        // 1) 行尾 --api-key <val>、--api-key=<val>、--no-api-key（含尾随空格）
+        assert_eq!(
+            strip_api_key_flags("strata launch m --port 8080 --api-key oldsecret"),
+            "strata launch m --port 8080"
+        );
+        assert_eq!(
+            strip_api_key_flags("strata launch m --port 8080 --api-key=oldsecret  "),
+            "strata launch m --port 8080  "
+        );
+        assert_eq!(
+            strip_api_key_flags("strata launch m --port 8080 --no-api-key"),
+            "strata launch m --port 8080"
+        );
+        // 2) 行中带引号的 --api-key "old secret"
+        assert_eq!(
+            strip_api_key_flags("strata launch --api-key \"old secret\" --port 8080"),
+            "strata launch --port 8080"
+        );
+        // 3) 行首缩进 + --api-key old，且注释行原样保留并维持 CRLF
+        let crlf_src = "rem --api-key keepme\r\n  --api-key old --port 8080\r\n";
+        assert_eq!(
+            strip_api_key_flags(crlf_src),
+            "rem --api-key keepme\r\n  --port 8080\r\n"
+        );
+    }
+
+    #[test]
+    fn rewrite_port_text_handles_shell_default_value_syntax() {
+        let src = "#!/usr/bin/env bash\nPORT=${SAYA_PORT:-8081}\nexport PORT=\"${PORT:-8081}\"\nMY_PORT=${SAYA_PORT:-8081}\n";
+        let out = rewrite_port_text(src, "8081", "18081");
+        assert!(out.contains("PORT=${SAYA_PORT:-18081}"), "{out}");
+        assert!(out.contains("export PORT=\"${PORT:-18081}\""), "{out}");
+        assert!(out.contains("MY_PORT=${SAYA_PORT:-8081}"), "{out}");
+    }
 
     #[test]
     fn resolve_unix_strata_bin_handles_file_dirs_and_fallback() {
@@ -986,6 +1032,19 @@ mod script_run_tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn script_uses_lan_host_var_detects_shell_default_syntax() {
+        assert!(script_uses_lan_host_var(
+            "python3 server.py --host \"${LAN_HOST:-127.0.0.1}\" --port 8080\n"
+        ));
+        assert!(script_uses_lan_host_var(
+            "python server.py --host %LAN_HOST% --port 8080\r\n"
+        ));
+        assert!(!script_uses_lan_host_var(
+            "# ${LAN_HOST:-127.0.0.1}\npython3 server.py --port 8080\n"
+        ));
     }
 }
 

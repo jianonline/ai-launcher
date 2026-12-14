@@ -57,39 +57,48 @@ impl App {
         }
     }
 
-    /// 判断当前是否有任意 llama.cpp 脚本或模型库直启实例正在运行或加载中。
+    /// 判断当前是否有任意 llama.cpp 脚本、模型库直启实例或后台调优/测速/启停任务正在运行。
     pub(super) fn any_llama_active(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.engine_action_busy()
+            || self.tune_busy.load(Ordering::SeqCst)
+            || self.bench_busy.load(Ordering::SeqCst)
+        {
+            return true;
+        }
         if self.scripts.iter().any(|s| {
             s.kind == script::ScriptKind::Llama
                 && (s.running || s.loading || self.launching.contains(&script::script_key(s)))
         }) {
             return true;
         }
-        self.model_states.iter().any(|(name, (r, l, _))| {
-            (*r || *l)
-                && self
-                    .model_store
-                    .models
-                    .iter()
-                    .any(|m| m.name == *name && script::resolve_engine(m) != "strata")
+        self.model_store.models.iter().any(|m| {
+            if script::resolve_engine(m) == "strata" {
+                return false;
+            }
+            let (r, l, _) = self.model_state(m);
+            r || l || self.launching.contains(&format!("m:{}", m.name))
         })
     }
 
-    /// 判断当前是否有任意 Strata 脚本或模型库直启 Strata 实例正在运行或加载中。
+    /// 判断当前是否有任意 Strata 脚本、模型库直启实例或后台调参/对比/启停任务正在运行。
     pub(super) fn any_strata_active(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.engine_action_busy() || self.strata_tune_busy.load(Ordering::SeqCst) {
+            return true;
+        }
         if self.scripts.iter().any(|s| {
             s.kind == script::ScriptKind::Strata
                 && (s.running || s.loading || self.launching.contains(&script::script_key(s)))
         }) {
             return true;
         }
-        self.model_states.iter().any(|(name, (r, l, _))| {
-            (*r || *l)
-                && self
-                    .model_store
-                    .models
-                    .iter()
-                    .any(|m| m.name == *name && script::resolve_engine(m) == "strata")
+        self.model_store.models.iter().any(|m| {
+            if script::resolve_engine(m) != "strata" {
+                return false;
+            }
+            let (r, l, _) = self.model_state(m);
+            r || l || self.launching.contains(&format!("m:{}", m.name))
         })
     }
 }

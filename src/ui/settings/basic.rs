@@ -27,6 +27,7 @@ impl App {
             {
                 i18n::reload_packs();
                 if !i18n::set_by_code(&self.config.lang) {
+                    let _ = i18n::set_by_code("zh");
                     self.config.lang = "zh".to_string();
                     let _ = self.save_config();
                 }

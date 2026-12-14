@@ -214,8 +214,26 @@ fn read_version_txt(dir: &std::path::Path) -> Option<String> {
     Some(line)
 }
 
-/// llama.cpp 当前目录的版本标签：优先读取目录内 `version.txt`，
-/// 否则从目录名提取 `b<数字>`（兼容旧版 `llama-b12833-windows-cuda135-x64`）。
+fn extract_b_tag(name: &str) -> Option<String> {
+    // 抓第一段独立词边界上的 b<数字>（避免把 sub1 / lib2 误判成 b1 / b2）
+    let bytes: Vec<char> = name.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary_ok && bytes[i] == 'b' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            return Some(bytes[i..j].iter().collect());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// llama.cpp 当前目录的版本标签：优先读取目录（及最多两级父目录）内 `version.txt`，
+/// 否则从目录名（同样向上回溯最多 3 级以兼容 `.../llama-b12833.../build/bin`）提取 `b<数字>`。
 pub fn llama_tag_of(dir: &str) -> String {
     let t = dir.trim();
     if t.is_empty() {
@@ -230,23 +248,15 @@ pub fn llama_tag_of(dir: &str) -> String {
         }
         cur = dir.parent();
     }
-    let name = p
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    // 抓第一段独立词边界上的 b<数字>（避免把 sub1 / lib2 误判成 b1 / b2）
-    let bytes: Vec<char> = name.chars().collect();
-    let mut i = 0;
-    while i < bytes.len() {
-        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if boundary_ok && bytes[i] == 'b' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
+    let mut cur = Some(p);
+    for _ in 0..3 {
+        let Some(dir) = cur else { break };
+        if let Some(name) = dir.file_name().map(|s| s.to_string_lossy()) {
+            if let Some(tag) = extract_b_tag(&name) {
+                return tag;
             }
-            return bytes[i..j].iter().collect();
         }
-        i += 1;
+        cur = dir.parent();
     }
     String::new()
 }
@@ -451,6 +461,11 @@ pub fn list_llama_versions() -> Vec<LlamaInstalledVersion> {
 
 /// 安全删除 `root`（`llamacpp/`）下的某个版本目录（禁止删除 `downloads` 或越界路径）。
 pub fn delete_llama_version_in(root: &std::path::Path, target: &std::path::Path) -> Result<(), String> {
+    let target_meta = std::fs::symlink_metadata(target)
+        .map_err(|e| crate::tf!("目标版本目录不存在：{}", e))?;
+    if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+        return Err(crate::i18n::t("目标不是有效目录").to_string());
+    }
     let canon_root = std::fs::canonicalize(root)
         .map_err(|e| crate::tf!("无法访问引擎目录：{}", e))?;
     // target 可能指向子目录（如 build/bin），往上回溯到 root 的直接子目录再删整个版本包
@@ -906,7 +921,7 @@ try {{
   if (-not $pick) {{ throw '上游没有找到 Windows 版 llama.cpp 二进制包' }}
   $zip = Join-Path $dlDir $pick.name
   $ok = $false
-  if ((Test-Path -LiteralPath $zip) -and ((Get-Item -LiteralPath $zip).Length -eq $pick.size)) {{
+  if (($pick.size -gt 0) -and (Test-Path -LiteralPath $zip) -and ((Get-Item -LiteralPath $zip).Length -eq $pick.size)) {{
     if (Test-FileSha256 $zip $pick.digest '校验' $pick.tag) {{
       $ok = $true
       (Get-Item -LiteralPath $zip).LastWriteTimeUtc = [DateTime]::UtcNow
@@ -938,11 +953,11 @@ try {{
       $cudartPick = [ordered]@{{ name = $ca.name; url = $ca.browser_download_url; size = [int64]$ca.size; digest = [string]$ca.digest }}
       $cudartZip = Join-Path $dlDir $cudartPick.name
       $legacyCudart = Join-Path $root $cudartPick.name
-      if ((-not (Test-Path -LiteralPath $cudartZip)) -and (Test-Path -LiteralPath $legacyCudart) -and ((Get-Item -LiteralPath $legacyCudart).Length -eq $cudartPick.size)) {{
+      if (($cudartPick.size -gt 0) -and (-not (Test-Path -LiteralPath $cudartZip)) -and (Test-Path -LiteralPath $legacyCudart) -and ((Get-Item -LiteralPath $legacyCudart).Length -eq $cudartPick.size)) {{
         Move-Item -LiteralPath $legacyCudart -Destination $cudartZip -Force
       }}
       $rtOk = $false
-      if ((Test-Path -LiteralPath $cudartZip) -and ((Get-Item -LiteralPath $cudartZip).Length -eq $cudartPick.size)) {{
+      if (($cudartPick.size -gt 0) -and (Test-Path -LiteralPath $cudartZip) -and ((Get-Item -LiteralPath $cudartZip).Length -eq $cudartPick.size)) {{
         if (Test-FileSha256 $cudartZip $cudartPick.digest '校验 CUDA 运行库' $pick.tag) {{
           $rtOk = $true
           (Get-Item -LiteralPath $cudartZip).LastWriteTimeUtc = [DateTime]::UtcNow
@@ -994,6 +1009,8 @@ try {{
     $oldTag = ([IO.File]::ReadAllText($verFile).Trim())
   }}
   $sameTag = (-not [string]::IsNullOrEmpty($oldTag)) -and ($oldTag -eq $pick.tag)
+  if (Test-Path -LiteralPath $bak) {{ Remove-Item -LiteralPath $bak -Recurse -Force -ErrorAction SilentlyContinue }}
+  if (Test-Path -LiteralPath $rotTmp) {{ Remove-Item -LiteralPath $rotTmp -Recurse -Force -ErrorAction SilentlyContinue }}
   if ($sameTag -and (Test-Path -LiteralPath $dst)) {{
     Move-Item -LiteralPath $dst -Destination $bak -Force
     try {{
@@ -1300,7 +1317,8 @@ size="$(printf '%s' "$pick" | cut -f 4)"
 digest="$(printf '%s' "$pick" | cut -f 5)"
 archive="$root/downloads/$name"
 
-want_hash="$(printf '%s' "$digest" | sed 's/^sha256://' | tr 'A-F' 'a-f')"
+want_hash="$(printf '%s' "$digest" | tr 'A-F' 'a-f' | sed 's/^sha256://')"
+case "$want_hash" in *[!0-9a-f]*) want_hash="" ;; esac
 got_hash=""
 verify_archive_hash() {{
   got_hash=""
@@ -1739,7 +1757,7 @@ try {{
   $wantHash = if ($p.sha256) {{ ([string]$p.sha256).ToLower() }} else {{ '' }}
   if ([string]::IsNullOrEmpty($wantHash)) {{ throw 'Strata 发布清单缺少 sha256 校验值' }}
   $ok = $false
-  if ((Test-Path -LiteralPath $exe) -and ((Get-Item -LiteralPath $exe).Length -eq $size)) {{
+  if (($size -gt 0) -and (Test-Path -LiteralPath $exe) -and ((Get-Item -LiteralPath $exe).Length -eq $size)) {{
     SetProg '校验' 100 '正在校验缓存安装包 sha256' $false $false $ver ''
     $cachedHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLower()
     if ($cachedHash -eq $wantHash) {{
@@ -1797,7 +1815,7 @@ try {{
     }
 }
 
-/// 路径里是否有 Strata 启动命令（Windows 认 `strata.cmd`，macOS/Linux 认 `strata` 或 `components/`）。
+/// 路径里是否有 Strata 启动命令（Windows 认 `strata.cmd`，macOS/Linux 认 `strata` 或 `components/`，也支持直接指向可执行文件）。
 pub fn has_strata_cmd(dir: &str) -> bool {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
@@ -1806,11 +1824,25 @@ pub fn has_strata_cmd(dir: &str) -> bool {
     let base = std::path::Path::new(trimmed);
     #[cfg(target_os = "windows")]
     {
+        if base.is_file() {
+            return base
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| {
+                    n.eq_ignore_ascii_case("strata.cmd") || n.eq_ignore_ascii_case("strata.exe")
+                });
+        }
         base.join("control").join("bin").join("strata.cmd").is_file()
             || base.join("bin").join("strata.cmd").is_file()
     }
     #[cfg(not(target_os = "windows"))]
     {
+        if base.is_file() {
+            return base
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "strata");
+        }
         base.join("control").join("bin").join("strata").is_file()
             || base.join("bin").join("strata").is_file()
             || base.join("strata").is_file()
@@ -1905,6 +1937,17 @@ mod tests {
         assert!(!has_strata_cmd(""));
         assert!(!has_strata_cmd("   "));
         assert!(!has_strata_cmd("/nonexistent/strata/dir/123456"));
+
+        let td = std::env::temp_dir().join(format!("ai_launcher_strata_cmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let bin = if cfg!(windows) { td.join("strata.cmd") } else { td.join("strata") };
+        std::fs::write(&bin, b"echo ok").unwrap();
+        assert!(has_strata_cmd(&bin.to_string_lossy()));
+        let other = td.join("other.txt");
+        std::fs::write(&other, b"nope").unwrap();
+        assert!(!has_strata_cmd(&other.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]
@@ -1917,6 +1960,11 @@ mod tests {
         assert_eq!(llama_tag_of(&latest.to_string_lossy()), "b13089");
         assert_eq!(
             llama_tag_of(r"D:\llama\llama-b12833-windows-cuda135-x64"),
+            "b12833"
+        );
+        // 嵌套子目录（如 build/bin）无 version.txt 时应向上回溯提取祖先目录中的 b<数字>
+        assert_eq!(
+            llama_tag_of("/opt/llama-b12833-macos-arm64/build/bin"),
             "b12833"
         );
         // 目录名中的 sub1 / lib2 不应被误识别为版本号 b1 / b2
@@ -2042,7 +2090,9 @@ mod tests {
         assert!(ps.contains("if (-not (Test-LlamaInstall $dst))"));
         assert!(ps.contains("Move-Item -LiteralPath $restore -Destination $dst -Force"));
         assert!(ps.contains("if (Test-LlamaBackup $rotTmp)"));
-        assert!(!ps.contains("if (Test-Path -LiteralPath $rotTmp) { Remove-Item -LiteralPath $rotTmp -Recurse -Force -ErrorAction SilentlyContinue }"));
+        assert!(ps.contains("($pick.size -gt 0)"));
+        assert!(ps.contains("($cudartPick.size -gt 0)"));
+        assert!(ps.contains("$sameTag = (-not [string]::IsNullOrEmpty($oldTag)) -and ($oldTag -eq $pick.tag)\n  if (Test-Path -LiteralPath $bak)"));
     }
 
     #[test]

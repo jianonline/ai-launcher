@@ -1636,6 +1636,16 @@ fn test_find_shared_ple_file_and_stage_hardlink() {
     let found = find_shared_ple_file(&model_file.display().to_string(), &[]);
     assert_eq!(found.as_deref(), Some(ple_src.to_string_lossy().as_ref()));
 
+    // 无关模型家族（零词元重合）不应错挂 Qwen4 的共享 PLE
+    let other_dir = td.join("gemma-other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_model = other_dir.join("Gemma4-E4B-Q4_K_M.gguf");
+    std::fs::write(&other_model, b"GGUF").unwrap();
+    assert_eq!(
+        find_shared_ple_file(&other_model.display().to_string(), &[]),
+        None
+    );
+
     // 首次链接应创建同目录硬链接与 .done 校验标记
     let staged = launch::stage_strata_ple_into_model_dir(
         &model_file.display().to_string(),

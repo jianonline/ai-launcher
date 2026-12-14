@@ -343,20 +343,44 @@ fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std:
         .and_then(|n| n.to_str())
         .unwrap_or("data");
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), seq));
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(if private { 0o600 } else { 0o666 });
-    }
     #[cfg(not(unix))]
     let _ = private;
-    // create_new 避免跟随预置的同名 symlink，也不覆盖异常残留的临时文件。
-    let mut f = options.open(&tmp)?;
+    // create_new 避免跟随预置的同名 symlink；若因上次崩溃残留同 PID 序号 .tmp 碰撞，递增重试。
+    let mut seq = 0u64;
+    let mut tmp = PathBuf::new();
+    let mut f = {
+        let mut opened = None;
+        let mut last_err = None;
+        for _ in 0..16 {
+            seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tmp = path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), seq));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(if private { 0o600 } else { 0o666 });
+            }
+            match options.open(&tmp) {
+                Ok(file) => {
+                    opened = Some(file);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match opened {
+            Some(file) => file,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::AlreadyExists, "tmp file collision")
+                }))
+            }
+        }
+    };
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
@@ -456,7 +480,7 @@ pub fn snapshot_before_import_in(
     let mut dst = dir.join(format!("backup-before-import.{}.json", ts));
     if dst.exists() {
         for n in 1u32..=99 {
-            let cand = dir.join(format!("backup-before-import.{}-{}.json", ts, n));
+            let cand = dir.join(format!("backup-before-import.{}-{:02}.json", ts, n));
             if !cand.exists() {
                 dst = cand;
                 break;
@@ -523,13 +547,125 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
     }
     let mut bak: AppBackup = serde_json::from_value(v)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    for m in &mut bak.models.models {
-        if crate::script::is_strata_file(&m.path)
-            && m.engine.trim().eq_ignore_ascii_case("llama")
-        {
+    let strip_ctrl = |s: &str| -> String {
+        s.trim().chars().filter(|c| !c.is_control()).collect()
+    };
+    bak.config.llama_path = strip_ctrl(&bak.config.llama_path);
+    bak.config.sd_path = strip_ctrl(&bak.config.sd_path);
+    bak.config.comfy_path = strip_ctrl(&bak.config.comfy_path);
+    bak.config.strata_path = strip_ctrl(&bak.config.strata_path);
+    bak.config.output_path = strip_ctrl(&bak.config.output_path);
+    bak.config.hub_download_dir = strip_ctrl(&bak.config.hub_download_dir);
+    bak.config.lang = strip_ctrl(&bak.config.lang);
+    bak.config.theme = strip_ctrl(&bak.config.theme);
+    bak.config.proxy = strip_ctrl(&bak.config.proxy);
+    bak.config.github_token = strip_ctrl(&bak.config.github_token);
+    bak.config.hf_token = strip_ctrl(&bak.config.hf_token);
+    let cleaned_key = bak.config.strata_api_key.trim().to_string();
+    bak.config.strata_api_key = if crate::script::valid_api_key(&cleaned_key) {
+        cleaned_key
+    } else {
+        String::new()
+    };
+    let mut seen_res = std::collections::HashSet::new();
+    bak.config.router_resident_models.retain_mut(|name| {
+        let cleaned = strip_ctrl(name);
+        if cleaned.is_empty() || !seen_res.insert(cleaned.to_ascii_lowercase()) {
+            return false;
+        }
+        *name = cleaned;
+        true
+    });
+    let mut seen_dirs = std::collections::HashSet::new();
+    bak.config.model_dirs.retain_mut(|dir| {
+        let cleaned = strip_ctrl(dir);
+        let norm = cleaned
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if norm.is_empty() || !seen_dirs.insert(norm) {
+            return false;
+        }
+        *dir = cleaned;
+        true
+    });
+    let clean_port = |raw: &str| -> String {
+        let p = raw.trim();
+        if p.parse::<u16>().is_ok_and(|v| v > 0) {
+            p.to_string()
+        } else {
+            String::new()
+        }
+    };
+    let clean_api_key = |raw: &str| -> String {
+        let k = raw.trim();
+        if crate::script::valid_api_key(k) {
+            k.to_string()
+        } else {
+            String::new()
+        }
+    };
+    let mut seen_models = std::collections::HashSet::new();
+    bak.models.models.retain_mut(|m| {
+        let trimmed = strip_ctrl(&m.name);
+        if trimmed.is_empty() || !seen_models.insert(trimmed.to_ascii_lowercase()) {
+            return false;
+        }
+        m.name = trimmed;
+        m.path = strip_ctrl(&m.path);
+        m.mmproj = strip_ctrl(&m.mmproj);
+        m.engine = match m.engine.trim().to_ascii_lowercase().as_str() {
+            "llama" => "llama".to_string(),
+            "strata" => "strata".to_string(),
+            _ => String::new(),
+        };
+        if crate::script::is_strata_file(&m.path) && m.engine == "llama" {
             m.engine = "strata".to_string();
         }
-    }
+        m.port = clean_port(&m.port);
+        m.params.api_key = clean_api_key(&m.params.api_key);
+        m.params.shard = strip_ctrl(&m.params.shard);
+        m.params.ple_gguf = strip_ctrl(&m.params.ple_gguf);
+        m.params.ngram = strip_ctrl(&m.params.ngram);
+        for prof in [&mut m.llama_profile, &mut m.strata_profile].into_iter().flatten() {
+            prof.port = clean_port(&prof.port);
+            prof.params.api_key = clean_api_key(&prof.params.api_key);
+            prof.params.shard = strip_ctrl(&prof.params.shard);
+            prof.params.ple_gguf = strip_ctrl(&prof.params.ple_gguf);
+            prof.params.ngram = strip_ctrl(&prof.params.ngram);
+        }
+        let mut seen_tags = std::collections::HashSet::new();
+        m.tags.retain_mut(|t| {
+            let ct = strip_ctrl(t);
+            if ct.is_empty() || !seen_tags.insert(ct.to_ascii_lowercase()) {
+                return false;
+            }
+            *t = ct;
+            true
+        });
+        true
+    });
+    let mut seen_presets = std::collections::HashSet::new();
+    bak.models.presets.retain_mut(|p| {
+        let name = strip_ctrl(&p.name);
+        let eng = match p.engine.trim().to_ascii_lowercase().as_str() {
+            "llama" => "llama".to_string(),
+            "strata" => "strata".to_string(),
+            _ => return false,
+        };
+        if name.is_empty()
+            || !seen_presets.insert((eng.clone(), name.to_ascii_lowercase()))
+        {
+            return false;
+        }
+        p.name = name;
+        p.engine = eng;
+        p.params.api_key = clean_api_key(&p.params.api_key);
+        p.params.shard = strip_ctrl(&p.params.shard);
+        p.params.ple_gguf = strip_ctrl(&p.params.ple_gguf);
+        p.params.ngram = strip_ctrl(&p.params.ngram);
+        true
+    });
     Ok(bak)
 }
 
@@ -699,6 +835,44 @@ mod tests {
         std::fs::write(&bad, r#"{"hello":"world"}"#).unwrap();
         assert!(import_backup(&bad).is_err());
 
+        // 导入备份时自动清洗代理/Token/路径中的控制字符、拒绝非法 strata_api_key，并去重模型目录（含正反斜杠归一化）/预设/模型名/标签与常驻列表
+        let dirty = td.join("dirty.json");
+        std::fs::write(
+            &dirty,
+            r#"{"version":1,"config":{"llama_path":" D:\\llama\r\n","hub_download_dir":" /hub\t","proxy":" http://127.0.0.1:7890\r\n","github_token":"ghp_abc\n","hf_token":"hf_xyz\t","strata_api_key":"bad key with spaces","router_resident_models":["embed","EMBED"],"model_dirs":["D:\\Models\\A\\","D:/models/a","/models/a/","/MODELS/A"," /models/b\n"]},"models":{"models":[{"name":"  ","path":"/a.gguf"},{"name":" Qwen ","path":"/q1.gguf","engine":" LLAMA ","port":"0","tags":["主力","主力","work\n","WORK"]},{"name":"qwen","path":"/q2.gguf"},{"name":"Ink","path":"/ink.strata","engine":"LLAMA","port":"8195"}],"presets":[{"name":"  ","engine":"llama"},{"name":"Fast","engine":" LLAMA "},{"name":"fast","engine":"llama"},{"name":"Fast","engine":"STRATA"}]}}"#,
+        )
+        .unwrap();
+        let sanitized = import_backup(&dirty).unwrap();
+        assert_eq!(sanitized.config.llama_path, r"D:\llama");
+        assert_eq!(sanitized.config.hub_download_dir, "/hub");
+        assert_eq!(sanitized.config.proxy, "http://127.0.0.1:7890");
+        assert_eq!(sanitized.config.github_token, "ghp_abc");
+        assert_eq!(sanitized.config.hf_token, "hf_xyz");
+        assert_eq!(sanitized.config.strata_api_key, "");
+        assert_eq!(sanitized.config.router_resident_models, vec!["embed".to_string()]);
+        assert_eq!(
+            sanitized.config.model_dirs,
+            vec![
+                r"D:\Models\A\".to_string(),
+                "/models/a/".to_string(),
+                "/models/b".to_string()
+            ]
+        );
+        assert_eq!(sanitized.models.models.len(), 2);
+        assert_eq!(sanitized.models.models[0].name, "Qwen");
+        assert_eq!(sanitized.models.models[0].engine, "llama");
+        assert_eq!(sanitized.models.models[0].port, "");
+        assert_eq!(
+            sanitized.models.models[0].tags,
+            vec!["主力".to_string(), "work".to_string()]
+        );
+        assert_eq!(sanitized.models.models[1].name, "Ink");
+        assert_eq!(sanitized.models.models[1].engine, "strata");
+        assert_eq!(sanitized.models.models[1].port, "8195");
+        assert_eq!(sanitized.models.presets.len(), 2);
+        assert_eq!(sanitized.models.presets[0].engine, "llama");
+        assert_eq!(sanitized.models.presets[1].engine, "strata");
+
         // 同秒内连续生成 7 份快照，应保留最新 5 份且绝不删掉刚生成的最新快照
         let mut last_snap = snap;
         for _ in 0..6 {
@@ -726,6 +900,27 @@ mod tests {
             let mode = std::fs::metadata(&sh).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o755, "atomic_write 覆写脚本时应保留可执行权限");
         }
+
+        // 导入备份时单模型 api_key 与 profile 端口/api_key 也应清洗
+        let dirty_key = td.join("dirty_model_key.json");
+        std::fs::write(
+            &dirty_key,
+            r#"{"version":1,"config":{},"models":{"models":[{"name":"Bad\nKey","path":"/m.gguf\r","params":{"api_key":"bad key with spaces","ple_gguf":"/ple.gguf\n"},"llama_profile":{"port":"99999","params":{"api_key":"bad\nkey","shard":"/sh.gguf\r"}}}],"presets":[{"name":"Ghost","engine":"unknown","params":{}},{"name":"Valid","engine":"strata","params":{"api_key":"bad key","ngram":"/ng.gguf\t"}}]}}"#,
+        )
+        .unwrap();
+        let san2 = import_backup(&dirty_key).unwrap();
+        assert_eq!(san2.models.models[0].name, "BadKey");
+        assert_eq!(san2.models.models[0].path, "/m.gguf");
+        assert_eq!(san2.models.models[0].params.api_key, "");
+        assert_eq!(san2.models.models[0].params.ple_gguf, "/ple.gguf");
+        let lp = san2.models.models[0].llama_profile.as_ref().unwrap();
+        assert_eq!(lp.port, "");
+        assert_eq!(lp.params.api_key, "");
+        assert_eq!(lp.params.shard, "/sh.gguf");
+        assert_eq!(san2.models.presets.len(), 1);
+        assert_eq!(san2.models.presets[0].name, "Valid");
+        assert_eq!(san2.models.presets[0].params.api_key, "");
+        assert_eq!(san2.models.presets[0].params.ngram, "/ng.gguf");
 
         let _ = std::fs::remove_dir_all(&td);
     }

@@ -220,7 +220,16 @@ impl TuneParams {
         }
         let spec_type = get_flag(&["--spec-type"]);
         let spec_draft_n_max = get_num(&["--spec-draft-n-max", "--draft-max"]);
-        let vision = if has_mmproj { "on".to_string() } else { "off".to_string() };
+        let no_mmproj_offload = has_bool(&["--no-mmproj-offload"]);
+        let vision = if has_mmproj {
+            if no_mmproj_offload {
+                "cpu".to_string()
+            } else {
+                "on".to_string()
+            }
+        } else {
+            "off".to_string()
+        };
         let jinja = has_bool(&["--jinja"]);
         let no_mmap = has_bool(&["--no-mmap"]);
         let mlock = has_bool(&["--mlock"]);
@@ -406,9 +415,9 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
     let compiled: Vec<Regex> = aliases
         .iter()
         .filter_map(|flag| {
-            // 同时兼容未加引号（--config old.json）与 Strata run-*.bat 的逐参数引号写法（"--config" "old.json"）
+            // 同时兼容未加引号（--config old.json）、逐参数引号写法（"--config" "old.json"）以及行尾无值裸开关（如末尾的 -fa）
             let pat = format!(
-                r#"(^|[\s(])(["']?{}["']?)(\s+|=)("[^"]*"|'[^']*'|\S+)?"#,
+                r#"(^|[\s(])(["']?{}["']?)(?:(\s+|=)("[^"]*"|'[^']*'|\S+)?|$)"#,
                 regex::escape(flag)
             );
             Regex::new(&pat).ok()
@@ -438,12 +447,15 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
                     let is_next_flag = !sep.contains('=')
                         && next_val.starts_with('-')
                         && !next_val
-                            .trim_start_matches('-')
-                            .chars()
-                            .next()
+                            .strip_prefix('-')
+                            .and_then(|r| r.chars().next())
                             .is_some_and(|c| c.is_ascii_digit());
                     let is_cont = !sep.contains('=') && (next_val == "^" || next_val == "\\");
-                    let end = if is_next_flag || is_cont { flag_m.end() } else { full.end() };
+                    let end = if sep.is_empty() || is_next_flag || is_cont {
+                        flag_m.end()
+                    } else {
+                        full.end()
+                    };
                     let rep = format!("{}{} {}", lead, matched_flag, v);
                     cur.replace_range(full.start()..end, &rep);
                     replaced = true;
@@ -489,26 +501,14 @@ fn is_var_assign_line(line: &str) -> bool {
     false
 }
 
-/// 把参数片段追加到命令行末尾（保留行尾续行符 `^` / `\` 与输出重定向）。
+/// 把参数片段追加到命令行末尾（引号感知地保留行尾续行符 `^` / `\`、后台符 `&` 与输出重定向）。
 fn append_snippet_to_cmd_line(line: &str, snippet: &str) -> String {
     let trimmed = line.trim_end();
-    if let Some(body) = trimmed.strip_suffix('^') {
-        format!("{} {} ^", body.trim_end(), snippet)
-    } else if let Some(body) = trimmed.strip_suffix('\\') {
-        format!("{} {} \\", body.trim_end(), snippet)
-    } else if let Some(pos) = trimmed
-        .find(" >")
-        .or_else(|| trimmed.find(" 1>"))
-        .or_else(|| trimmed.find(" 2>"))
-    {
-        format!(
-            "{} {} {}",
-            trimmed[..pos].trim_end(),
-            snippet,
-            trimmed[pos..].trim_start()
-        )
+    let (body, suffix) = super::comfy::split_cmd_trailing_suffix(trimmed);
+    if suffix.is_empty() {
+        format!("{} {}", body.trim_end(), snippet)
     } else {
-        format!("{} {}", trimmed, snippet)
+        format!("{} {} {}", body.trim_end(), snippet, suffix)
     }
 }
 
@@ -654,7 +654,9 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     } else {
         mm_trimmed.to_string()
     };
-    if p.vision == "off" {
+    out = remove_bool_flag_non_comment(&out, "--no-mmproj-offload");
+    let vision_low = p.vision.trim().to_ascii_lowercase();
+    if vision_low == "off" {
         let prefix = if is_bat { "rem " } else { "# " };
         let mut lines: Vec<String> = Vec::new();
         for raw in out.lines() {
@@ -694,54 +696,31 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         }
         // 若 --mmproj 内联在 llama-server 行上，一并移除
         out = remove_kv_flag_non_comment(&out, "--mmproj");
-    } else if p.vision == "on" || !mm_formatted.is_empty() {
-        let lines: Vec<String> = out
-            .lines()
-            .map(|raw| {
-                let line = raw.trim_end_matches('\r');
-                let t = line.trim_start();
-                let uncommented = t
-                    .strip_prefix("rem ")
-                    .or_else(|| t.strip_prefix("REM "))
-                    .or_else(|| t.strip_prefix("Rem "))
-                    .or_else(|| t.strip_prefix("# "))
-                    .or_else(|| t.strip_prefix('#'));
-                if let Some(rest) = uncommented {
-                    let rt = rest.trim_start();
-                    if rt.starts_with("--mmproj ") || rt.starts_with("--mmproj=") {
-                        return rest.to_string();
-                    }
-                }
-                line.to_string()
-            })
-            .collect();
-        out = lines.join(nl);
-        if trailing_nl {
-            out.push_str(nl);
-        }
-        if !mm_formatted.is_empty() {
-            let mut handled = false;
-            if let Some(raw_mm) = raw_flag_value_non_comment(&out, "--mmproj") {
-                if let Some(vname) = extract_pure_var_ref(&raw_mm) {
-                    if expand_script_vars(&raw_mm, &out, None) == mm_trimmed {
-                        handled = true;
-                    } else {
-                        let (next, ok) = update_script_var_def(&out, &vname, mm_trimmed);
-                        if ok {
-                            out = next;
-                            handled = true;
-                        }
-                    }
-                }
-            }
-            if !handled {
-                let (next, hit) = replace_flag_non_comment(&out, &["--mmproj"], &mm_formatted);
-                if hit {
-                    out = next;
+    } else if !mm_formatted.is_empty() {
+        let mut handled = false;
+        if let Some(raw_mm) = raw_flag_value_non_comment(&out, "--mmproj") {
+            if let Some(vname) = extract_pure_var_ref(&raw_mm) {
+                if expand_script_vars(&raw_mm, &out, None) == mm_trimmed {
+                    handled = true;
                 } else {
-                    out = insert_llama_flag(&out, &format!("--mmproj {}", mm_formatted));
+                    let (next, ok) = update_script_var_def(&out, &vname, mm_trimmed);
+                    if ok {
+                        out = next;
+                        handled = true;
+                    }
                 }
             }
+        }
+        if !handled {
+            let (next, hit) = replace_flag_non_comment(&out, &["--mmproj"], &mm_formatted);
+            if hit {
+                out = next;
+            } else {
+                out = insert_llama_flag(&out, &format!("--mmproj {}", mm_formatted));
+            }
+        }
+        if vision_low == "cpu" {
+            out = insert_llama_flag(&out, "--no-mmproj-offload");
         }
     }
 
@@ -804,6 +783,8 @@ pub struct StrataTuneParams {
     pub kv_prealloc: bool,      // --set STRATA_INK_KV_PREALLOC=1（启动时预分配全部 KV）
     pub kv_offload: String,     // --set kv-offload=auto|on|off（空=默认）
     pub tune_allow_small: bool, // --tune-allow-small（调参允许轻微改措辞项）
+    pub qwen4_route: String,    // ""(自动) | "main"(STRATA_QWEN4_ON_MAIN=1) | "q4_lite"(STRATA_QWEN4_ON_MAIN=0)
+    pub ram_keep_gib: String,   // --set STRATA_RAM_KEEP_GIB=<N>（专家卸载时预留系统内存 GiB）
 }
 
 impl StrataTuneParams {
@@ -855,7 +836,6 @@ impl StrataTuneParams {
                 .any(|toks| toks.iter().any(|t| t == flag))
         };
         let get_set = |key: &str| -> String {
-            let k_eq = format!("{}=", key);
             for toks in &non_comment_lines {
                 for (i, tok) in toks.iter().enumerate() {
                     let pair = if let Some(rest) = tok.strip_prefix("--set=") {
@@ -865,8 +845,10 @@ impl StrataTuneParams {
                     } else {
                         continue;
                     };
-                    if let Some(v) = pair.strip_prefix(&k_eq) {
-                        return v.trim_matches('"').trim_matches('\'').to_string();
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case(key) {
+                            return v.trim_matches('"').trim_matches('\'').to_string();
+                        }
                     }
                 }
             }
@@ -898,6 +880,16 @@ impl StrataTuneParams {
         let lazy_load = has_flag("--lazy")
             || get_set("lazy-load") == "1"
             || get_set("lazy-load").eq_ignore_ascii_case("true");
+        let qwen4_route = match get_set("STRATA_QWEN4_ON_MAIN")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "1" | "true" | "on" | "yes" => "main".to_string(),
+            "0" | "false" | "off" | "no" => "q4_lite".to_string(),
+            _ => String::new(),
+        };
+        let ram_keep_gib = get_set("STRATA_RAM_KEEP_GIB");
 
         StrataTuneParams {
             context: get_val("--context"),
@@ -919,6 +911,8 @@ impl StrataTuneParams {
             kv_prealloc,
             kv_offload,
             tune_allow_small: has_flag("--tune-allow-small"),
+            qwen4_route,
+            ram_keep_gib,
         }
     }
 }
@@ -957,7 +951,7 @@ fn remove_bool_flag_non_comment(content: &str, flag: &str) -> String {
     let crlf = content.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
-    let pat = format!(r#"(?i)(^|\s){}(\s|$)"#, regex::escape(flag));
+    let pat = format!(r#"(?i)(^|\s)["']?{}["']?(\s|$)"#, regex::escape(flag));
     let Ok(re) = regex::Regex::new(&pat) else {
         return content.to_string();
     };
@@ -1024,10 +1018,12 @@ fn remove_set_key_non_comment(content: &str, key: &str) -> String {
     out
 }
 
-/// 把片段 `snippet` 插到第一个非注释 `launch` 关键字后面（兼容行尾与 Tab 分隔）。
+/// 把片段 `snippet` 插到第一个非注释 `launch`（含引号包裹的 `"launch"`/`'launch'`）关键字后面（兼容行尾与 Tab 分隔）。
 fn insert_after_launch(content: &str, snippet: &str) -> String {
     static LAUNCH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = LAUNCH_RE.get_or_init(|| regex::Regex::new(r"(^|\s)launch(\s|$)").expect("valid launch regex"));
+    let re = LAUNCH_RE.get_or_init(|| {
+        regex::Regex::new(r#"(^|\s)(["']?launch["']?)(\s|$)"#).expect("valid launch regex")
+    });
     let crlf = content.contains("\r\n");
     let nl = if crlf { "\r\n" } else { "\n" };
     let trailing_nl = content.ends_with('\n');
@@ -1039,9 +1035,10 @@ fn insert_after_launch(content: &str, snippet: &str) -> String {
             if let Some(m) = re.captures(line) {
                 if let Some(full) = m.get(0) {
                     let pre = m.get(1).map(|x| x.as_str()).unwrap_or("");
-                    let post = m.get(2).map(|x| x.as_str()).unwrap_or("");
+                    let tok = m.get(2).map(|x| x.as_str()).unwrap_or("launch");
+                    let post = m.get(3).map(|x| x.as_str()).unwrap_or("");
                     let mut l = line.to_string();
-                    let ins = format!("{}launch {}{}", pre, snippet, post);
+                    let ins = format!("{}{} {}{}", pre, tok, snippet, post);
                     l.replace_range(full.start()..full.end(), &ins);
                     lines.push(l);
                     inserted = true;
@@ -1064,7 +1061,9 @@ pub fn has_launch_line(content: &str) -> bool {
     use regex::Regex;
     use std::sync::OnceLock;
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(^|\s)launch(\s|$)").expect("valid launch regex"));
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(^|\s)(["']?launch["']?)(\s|$)"#).expect("valid launch regex")
+    });
     content
         .lines()
         .any(|l| !is_script_comment(l) && re.is_match(l))
@@ -1146,6 +1145,19 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         if !v.is_empty() {
             out = insert_after_launch(&out, &format!("--set {}={}", set_key, v));
         }
+    }
+
+    // Strata 0.2.30+ Qwen4 引擎路由与系统内存预留
+    out = remove_set_key_non_comment(&out, "STRATA_QWEN4_ON_MAIN");
+    match p.qwen4_route.trim().to_ascii_lowercase().as_str() {
+        "main" => out = insert_after_launch(&out, "--set STRATA_QWEN4_ON_MAIN=1"),
+        "q4_lite" | "q4-lite" => out = insert_after_launch(&out, "--set STRATA_QWEN4_ON_MAIN=0"),
+        _ => {}
+    }
+    out = remove_set_key_non_comment(&out, "STRATA_RAM_KEEP_GIB");
+    let rk = p.ram_keep_gib.trim();
+    if !rk.is_empty() && rk.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) {
+        out = insert_after_launch(&out, &format!("--set STRATA_RAM_KEEP_GIB={}", rk));
     }
 
     out
@@ -1324,6 +1336,8 @@ pub enum StrataScenePreset {
     Qwen4Mtp,
     /// Strata 0.2.29+ DFlash2 投机采样器：64k + int8 KV + dflash2 + 单并发
     Qwen4DFlash2,
+    /// Strata 0.2.30+ Qwen4 主引擎 RAM 卸载：64k + q4_0 KV + mtp + STRATA_QWEN4_ON_MAIN=1 + 预留 4 GiB RAM
+    Qwen4MainOffload,
     /// 64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载
     MultiSlot,
 }
@@ -1355,6 +1369,14 @@ impl StrataScenePreset {
                 p.kv = "int8".to_string();
                 p.drafting = "dflash2".to_string();
                 p.parallel = "1".to_string();
+            }
+            Self::Qwen4MainOffload => {
+                p.ctx = "64k".to_string();
+                p.kv = "q4_0".to_string();
+                p.drafting = "mtp".to_string();
+                p.parallel = "1".to_string();
+                p.qwen4_route = "main".to_string();
+                p.ram_keep_gib = "4".to_string();
             }
             Self::MultiSlot => {
                 p.ctx = "64k".to_string();
@@ -1391,6 +1413,14 @@ impl StrataScenePreset {
                 p.kv = "int8".to_string();
                 p.drafting = "dflash2".to_string();
                 p.parallel = "1".to_string();
+            }
+            Self::Qwen4MainOffload => {
+                p.context = "64k".to_string();
+                p.kv = "q4_0".to_string();
+                p.drafting = "mtp".to_string();
+                p.parallel = "1".to_string();
+                p.qwen4_route = "main".to_string();
+                p.ram_keep_gib = "4".to_string();
             }
             Self::MultiSlot => {
                 p.context = "64k".to_string();
@@ -1588,6 +1618,8 @@ pub fn apply_model_preset_to_strata(
         (&mut params.kv_resident, &p.kv_resident),
         (&mut params.turbo, &p.turbo),
         (&mut params.kv_offload, &p.kv_offload),
+        (&mut params.qwen4_route, &p.qwen4_route),
+        (&mut params.ram_keep_gib, &p.ram_keep_gib),
     ] {
         let v = src.trim();
         if !v.is_empty() {
@@ -1602,7 +1634,7 @@ pub fn apply_model_preset_to_strata(
     params.tune_allow_small = p.tune_allow_small;
 }
 
-/// 将 llama.cpp 脚本调参表单转为可跨模型复用的自定义预设（剥离视觉与伴随分片路径）。
+/// 将 llama.cpp 脚本调参表单转为可跨模型复用的自定义预设（剥离视觉、伴随分片路径与私有 API Key）。
 pub fn tune_params_to_model_params(p: &TuneParams) -> crate::model_store::ModelParams {
     crate::model_store::ModelParams {
         ctx: p.ctx.trim().to_string(),
@@ -1623,7 +1655,6 @@ pub fn tune_params_to_model_params(p: &TuneParams) -> crate::model_store::ModelP
         context_shift: p.context_shift.trim().to_string(),
         split_mode: p.split_mode.trim().to_string(),
         main_gpu: p.main_gpu.trim().to_string(),
-        api_key: p.api_key.trim().to_string(),
         reasoning: p.think.trim().to_string(),
         reasoning_format: p.reasoning_format.trim().to_string(),
         reasoning_budget: p.reasoning_budget.trim().to_string(),
@@ -1660,93 +1691,313 @@ pub fn strata_params_to_model_params(p: &StrataTuneParams) -> crate::model_store
         kv_prealloc: p.kv_prealloc,
         kv_offload: p.kv_offload.trim().to_string(),
         tune_allow_small: p.tune_allow_small,
+        qwen4_route: p.qwen4_route.trim().to_string(),
+        ram_keep_gib: p.ram_keep_gib.trim().to_string(),
         ..Default::default()
     }
 }
 
-/// 将 llama.cpp 脚本调参表单回写到模型库中的同名/同路径模型条目。
-pub fn sync_tune_params_to_model(entry: &mut crate::model_store::LlamaModel, tp: &TuneParams) {
+fn write_tune_params_into(dst_params: &mut crate::model_store::ModelParams, tp: &TuneParams) {
     for (dst, src) in [
-        (&mut entry.params.ctx, &tp.ctx),
-        (&mut entry.params.kv, &tp.kv),
-        (&mut entry.params.fa, &tp.fa),
-        (&mut entry.params.ngl, &tp.ngl),
-        (&mut entry.params.threads, &tp.threads),
-        (&mut entry.params.batch, &tp.batch),
-        (&mut entry.params.ubatch, &tp.ubatch),
-        (&mut entry.params.parallel, &tp.parallel),
-        (&mut entry.params.n_cpu_moe, &tp.n_cpu_moe),
-        (&mut entry.params.fit, &tp.fit),
-        (&mut entry.params.fit_target, &tp.fit_target),
-        (&mut entry.params.fit_ctx, &tp.fit_ctx),
-        (&mut entry.params.cache_ram, &tp.cache_ram),
-        (&mut entry.params.cache_reuse, &tp.cache_reuse),
-        (&mut entry.params.kv_unified, &tp.kv_unified),
-        (&mut entry.params.context_shift, &tp.context_shift),
-        (&mut entry.params.split_mode, &tp.split_mode),
-        (&mut entry.params.main_gpu, &tp.main_gpu),
-        (&mut entry.params.api_key, &tp.api_key),
-        (&mut entry.params.reasoning, &tp.think),
-        (&mut entry.params.reasoning_format, &tp.reasoning_format),
-        (&mut entry.params.reasoning_budget, &tp.reasoning_budget),
-        (&mut entry.params.reasoning_effort, &tp.reasoning_effort),
-        (&mut entry.params.spec_type, &tp.spec_type),
-        (&mut entry.params.spec_draft_n_max, &tp.spec_draft_n_max),
-        (&mut entry.params.shard, &tp.shard),
+        (&mut dst_params.ctx, &tp.ctx),
+        (&mut dst_params.kv, &tp.kv),
+        (&mut dst_params.fa, &tp.fa),
+        (&mut dst_params.ngl, &tp.ngl),
+        (&mut dst_params.threads, &tp.threads),
+        (&mut dst_params.batch, &tp.batch),
+        (&mut dst_params.ubatch, &tp.ubatch),
+        (&mut dst_params.parallel, &tp.parallel),
+        (&mut dst_params.n_cpu_moe, &tp.n_cpu_moe),
+        (&mut dst_params.fit, &tp.fit),
+        (&mut dst_params.fit_target, &tp.fit_target),
+        (&mut dst_params.fit_ctx, &tp.fit_ctx),
+        (&mut dst_params.cache_ram, &tp.cache_ram),
+        (&mut dst_params.cache_reuse, &tp.cache_reuse),
+        (&mut dst_params.kv_unified, &tp.kv_unified),
+        (&mut dst_params.context_shift, &tp.context_shift),
+        (&mut dst_params.split_mode, &tp.split_mode),
+        (&mut dst_params.main_gpu, &tp.main_gpu),
+        (&mut dst_params.api_key, &tp.api_key),
+        (&mut dst_params.reasoning, &tp.think),
+        (&mut dst_params.reasoning_format, &tp.reasoning_format),
+        (&mut dst_params.reasoning_budget, &tp.reasoning_budget),
+        (&mut dst_params.reasoning_effort, &tp.reasoning_effort),
+        (&mut dst_params.spec_type, &tp.spec_type),
+        (&mut dst_params.spec_draft_n_max, &tp.spec_draft_n_max),
+        (&mut dst_params.shard, &tp.shard),
     ] {
         let v = src.trim();
         if !v.is_empty() {
             *dst = v.to_string();
         }
     }
-    entry.params.jinja = tp.jinja;
-    entry.params.no_mmap = tp.no_mmap;
-    entry.params.mlock = tp.mlock;
-    entry.params.no_warmup = tp.no_warmup;
+    match tp.vision.trim().to_ascii_lowercase().as_str() {
+        "cpu" => dst_params.vision = "cpu".to_string(),
+        "off" => dst_params.vision = "off".to_string(),
+        "on" => dst_params.vision.clear(),
+        _ => {}
+    }
+    dst_params.jinja = tp.jinja;
+    dst_params.no_mmap = tp.no_mmap;
+    dst_params.mlock = tp.mlock;
+    dst_params.no_warmup = tp.no_warmup;
+}
+
+/// 将 llama.cpp 脚本调参表单回写到模型库中的同名/同路径模型条目。
+/// 若该模型当前激活引擎为 Strata，则写入独立 `llama_profile` 参数舱，避免覆盖正在使用的 Strata 参数。
+pub fn sync_tune_params_to_model(entry: &mut crate::model_store::LlamaModel, tp: &TuneParams) {
     if tp.vision != "off" && !tp.mmproj.trim().is_empty() {
         entry.mmproj = tp.mmproj.trim().to_string();
     }
+    if resolve_engine(entry) == "strata" {
+        let prof = entry
+            .llama_profile
+            .get_or_insert_with(crate::model_store::EngineProfile::default);
+        write_tune_params_into(&mut prof.params, tp);
+        return;
+    }
+    write_tune_params_into(&mut entry.params, tp);
     if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
         entry.sync_active_profile();
     }
 }
 
-/// 将 Strata 脚本启动参数表单回写到模型库中的匹配模型条目。
-pub fn sync_strata_params_to_model(
-    entry: &mut crate::model_store::LlamaModel,
+fn write_strata_params_into(
+    dst_params: &mut crate::model_store::ModelParams,
     sp: &StrataTuneParams,
 ) {
     for (dst, src) in [
-        (&mut entry.params.ctx, &sp.context),
-        (&mut entry.params.parallel, &sp.parallel),
-        (&mut entry.params.kv, &sp.kv),
-        (&mut entry.params.drafting, &sp.drafting),
-        (&mut entry.params.draft, &sp.draft),
-        (&mut entry.params.draft_vocab, &sp.draft_vocab),
-        (&mut entry.params.mtp, &sp.mtp),
-        (&mut entry.params.split_engine, &sp.split_engine),
-        (&mut entry.params.gpu, &sp.gpu),
-        (&mut entry.params.idle_unload, &sp.idle_unload),
-        (&mut entry.params.kv_resident, &sp.kv_resident),
-        (&mut entry.params.turbo, &sp.turbo),
-        (&mut entry.params.kv_offload, &sp.kv_offload),
+        (&mut dst_params.ctx, &sp.context),
+        (&mut dst_params.parallel, &sp.parallel),
+        (&mut dst_params.kv, &sp.kv),
+        (&mut dst_params.drafting, &sp.drafting),
+        (&mut dst_params.draft, &sp.draft),
+        (&mut dst_params.draft_vocab, &sp.draft_vocab),
+        (&mut dst_params.mtp, &sp.mtp),
+        (&mut dst_params.split_engine, &sp.split_engine),
+        (&mut dst_params.gpu, &sp.gpu),
+        (&mut dst_params.idle_unload, &sp.idle_unload),
+        (&mut dst_params.kv_resident, &sp.kv_resident),
+        (&mut dst_params.turbo, &sp.turbo),
+        (&mut dst_params.kv_offload, &sp.kv_offload),
+        (&mut dst_params.qwen4_route, &sp.qwen4_route),
+        (&mut dst_params.ram_keep_gib, &sp.ram_keep_gib),
     ] {
         let v = src.trim();
         if !v.is_empty() {
             *dst = v.to_string();
         }
     }
-    entry.params.no_api_key = sp.no_api_key;
+    dst_params.no_api_key = sp.no_api_key;
     if sp.no_api_key {
-        entry.params.api_key.clear();
+        dst_params.api_key.clear();
     }
-    entry.params.lazy_load = sp.lazy_load;
-    entry.params.fast_kernels = sp.fast_kernels;
-    entry.params.deterministic = sp.deterministic;
-    entry.params.kv_prealloc = sp.kv_prealloc;
-    entry.params.tune_allow_small = sp.tune_allow_small;
+    dst_params.lazy_load = sp.lazy_load;
+    dst_params.fast_kernels = sp.fast_kernels;
+    dst_params.deterministic = sp.deterministic;
+    dst_params.kv_prealloc = sp.kv_prealloc;
+    dst_params.tune_allow_small = sp.tune_allow_small;
+}
+
+/// 将 Strata 脚本启动参数表单回写到模型库中的匹配模型条目。
+/// 若该模型当前激活引擎为 llama.cpp，则写入独立 `strata_profile` 参数舱，避免覆盖正在使用的 llama 参数。
+pub fn sync_strata_params_to_model(
+    entry: &mut crate::model_store::LlamaModel,
+    sp: &StrataTuneParams,
+) {
+    if resolve_engine(entry) != "strata" {
+        let prof = entry
+            .strata_profile
+            .get_or_insert_with(crate::model_store::EngineProfile::default);
+        write_strata_params_into(&mut prof.params, sp);
+        return;
+    }
+    write_strata_params_into(&mut entry.params, sp);
     if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
         entry.sync_active_profile();
+    }
+}
+
+#[cfg(test)]
+mod round2_tests {
+    use super::*;
+
+    #[test]
+    fn test_tune_params_to_model_params_strips_api_key() {
+        let tp = TuneParams {
+            ctx: "65536".into(),
+            kv: "q8_0".into(),
+            api_key: "sk-secret-do-not-leak".into(),
+            shard: "/models/ngram.gguf".into(),
+            mmproj: "/models/mmproj.gguf".into(),
+            ..Default::default()
+        };
+        let mp = tune_params_to_model_params(&tp);
+        assert_eq!(mp.ctx, "65536");
+        assert_eq!(mp.kv, "q8_0");
+        assert!(mp.api_key.is_empty(), "可复用自定义预设不应携带脚本私有 api_key");
+        assert!(mp.shard.is_empty());
+    }
+
+    #[test]
+    fn test_sync_tune_and_strata_respect_active_engine_compartment() {
+        let mut entry = crate::model_store::LlamaModel {
+            name: "Qwen4-35B".into(),
+            path: "/models/Qwen4-35B.gguf".into(),
+            arch: "qwen4exp".into(),
+            engine: "strata".into(),
+            params: crate::model_store::ModelParams {
+                ctx: "128k".into(),
+                kv: "int8".into(),
+                turbo: "turbo".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 当前激活引擎是 strata，同步 llama 脚本参数不应污染 entry.params
+        let tp = TuneParams {
+            ctx: "65536".into(),
+            kv: "q8_0".into(),
+            ngl: "99".into(),
+            jinja: true,
+            ..Default::default()
+        };
+        sync_tune_params_to_model(&mut entry, &tp);
+        assert_eq!(entry.params.ctx, "128k");
+        assert_eq!(entry.params.kv, "int8");
+        assert_eq!(entry.params.turbo, "turbo");
+        assert!(entry.params.ngl.is_empty());
+        let lp = entry.llama_profile.as_ref().expect("应写入独立 llama_profile");
+        assert_eq!(lp.params.ctx, "65536");
+        assert_eq!(lp.params.ngl, "99");
+        assert!(lp.params.jinja);
+
+        // 反向：当前激活引擎是 llama，同步 strata 脚本参数不应污染 entry.params
+        let mut llama_entry = crate::model_store::LlamaModel {
+            name: "Qwen3-8B".into(),
+            path: "/models/Qwen3-8B.gguf".into(),
+            arch: "qwen3".into(),
+            engine: "llama".into(),
+            params: crate::model_store::ModelParams {
+                ctx: "32768".into(),
+                ngl: "99".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sp = StrataTuneParams {
+            context: "256k".into(),
+            kv: "q4_0".into(),
+            turbo: "turbo-max".into(),
+            no_api_key: true,
+            ..Default::default()
+        };
+        sync_strata_params_to_model(&mut llama_entry, &sp);
+        assert_eq!(llama_entry.params.ctx, "32768");
+        assert_eq!(llama_entry.params.ngl, "99");
+        assert!(llama_entry.params.turbo.is_empty());
+        let sp_prof = llama_entry
+            .strata_profile
+            .as_ref()
+            .expect("应写入独立 strata_profile");
+        assert_eq!(sp_prof.params.ctx, "256k");
+        assert_eq!(sp_prof.params.turbo, "turbo-max");
+        assert!(sp_prof.params.no_api_key);
+    }
+
+    #[test]
+    fn test_apply_tune_mmproj_from_comment_injects_into_cmd_and_preserves_quoted_gt() {
+        let script = "# --mmproj /models/mmproj.gguf\nllama-server -m /models/a.gguf --alias \"a > b\" --port 8080\n";
+        let mut tp = TuneParams::from_content(script);
+        assert_eq!(tp.vision, "off");
+        assert_eq!(tp.mmproj, "/models/mmproj.gguf");
+        tp.vision = "on".into();
+        let out = apply_tune(script, &tp);
+        assert!(out.starts_with("# --mmproj /models/mmproj.gguf\n"), "got: {out}");
+        assert!(
+            out.contains("llama-server -m /models/a.gguf --alias \"a > b\" --port 8080 --mmproj /models/mmproj.gguf"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn test_comfy_from_args_strips_quotes_on_reserve_and_preview() {
+        let p = super::super::comfy::ComfyParams::from_args(
+            "--reserve-vram \"2.5\" --preview-method='auto'",
+        );
+        assert_eq!(p.reserve, "2.5");
+        assert_eq!(p.preview, "auto");
+    }
+
+    #[test]
+    fn test_strata_quoted_launch_and_q4_lite_hyphen_and_main_offload_preset() {
+        let script = "#!/usr/bin/env bash\n\"/usr/local/bin/strata\" \"launch\" \"--model\" \"qwen4.strata\"\n";
+        assert!(has_launch_line(script));
+
+        let p = StrataTuneParams {
+            qwen4_route: "q4-lite".into(),
+            ram_keep_gib: "4".into(),
+            ..Default::default()
+        };
+        let out = apply_strata_tune(script, &p);
+        assert!(out.contains("\"launch\" "), "应保留原有引号包裹的 launch: {out}");
+        assert!(out.contains("--set STRATA_QWEN4_ON_MAIN=0"), "got: {out}");
+        assert!(out.contains("--set STRATA_RAM_KEEP_GIB=4"), "got: {out}");
+
+        let mut mp = crate::model_store::ModelParams::default();
+        StrataScenePreset::Qwen4MainOffload.apply_to_model_params(&mut mp);
+        assert_eq!(mp.ctx, "64k");
+        assert_eq!(mp.kv, "q4_0");
+        assert_eq!(mp.qwen4_route, "main");
+        assert_eq!(mp.ram_keep_gib, "4");
+
+        let mut sp = StrataTuneParams::default();
+        StrataScenePreset::Qwen4MainOffload.apply_to_strata_params(&mut sp);
+        assert_eq!(sp.context, "64k");
+        assert_eq!(sp.kv, "q4_0");
+        assert_eq!(sp.qwen4_route, "main");
+        assert_eq!(sp.ram_keep_gib, "4");
+    }
+
+    #[test]
+    fn test_sync_tune_params_propagates_vision_mode_and_strata_set_case_insensitive() {
+        let mut m = crate::model_store::LlamaModel {
+            name: "Qwen4-VL".into(),
+            path: "/models/qwen4.gguf".into(),
+            mmproj: "/models/mmproj.gguf".into(),
+            engine: "llama".into(),
+            ..Default::default()
+        };
+        let tp_cpu = TuneParams {
+            vision: "cpu".into(),
+            mmproj: "/models/mmproj.gguf".into(),
+            ..Default::default()
+        };
+        sync_tune_params_to_model(&mut m, &tp_cpu);
+        assert_eq!(m.params.vision, "cpu");
+
+        let tp_off = TuneParams {
+            vision: "off".into(),
+            ..Default::default()
+        };
+        sync_tune_params_to_model(&mut m, &tp_off);
+        assert_eq!(m.params.vision, "off");
+
+        let tp_on = TuneParams {
+            vision: "on".into(),
+            mmproj: "/models/mmproj.gguf".into(),
+            ..Default::default()
+        };
+        sync_tune_params_to_model(&mut m, &tp_on);
+        assert_eq!(m.params.vision, "");
+
+        let parsed = StrataTuneParams::from_content(
+            "strata launch --model qwen4 --set strata_qwen4_on_main=1 --set STRATA_RAM_KEEP_GIB=6 --set KV-OFFLOAD=auto",
+        );
+        assert_eq!(parsed.qwen4_route, "main");
+        assert_eq!(parsed.ram_keep_gib, "6");
+        assert_eq!(parsed.kv_offload, "auto");
     }
 }
 

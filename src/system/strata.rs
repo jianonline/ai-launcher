@@ -656,11 +656,12 @@ pub fn list_strata_engines() -> Vec<StrataEngine> {
         }
     }
 
-    // 排序：主引擎优先，随后按 shape 分组、同系列按版本号降序
+    // 排序：主引擎优先，随后按 shape 分组、同系列优先按 manifest/目录版本号降序
     out.sort_by(|a, b| {
         b.is_primary()
             .cmp(&a.is_primary())
             .then_with(|| a.shape.cmp(&b.shape))
+            .then_with(|| version_sort_key(&b.version).cmp(&version_sort_key(&a.version)))
             .then_with(|| version_sort_key(&b.variant).cmp(&version_sort_key(&a.variant)))
             .then_with(|| b.variant.cmp(&a.variant))
     });
@@ -826,37 +827,32 @@ pub(super) fn version_sort_key(name: &str) -> Vec<u64> {
         .collect()
 }
 
+pub(super) fn find_latest_main_engine_exe(engines: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut best: Option<(Vec<u64>, Vec<u64>, String, std::path::PathBuf)> = None;
+    for e in std::fs::read_dir(engines).ok()?.flatten() {
+        let Some(item) = inspect_strata_engine_dir(&e.path(), "") else {
+            continue;
+        };
+        let ver = version_sort_key(&item.version);
+        let var_ver = version_sort_key(&item.variant);
+        let key = (&ver, &var_ver, &item.variant);
+        if best
+            .as_ref()
+            .map(|(bv, bvv, bn, _)| key > (bv, bvv, bn))
+            .unwrap_or(true)
+        {
+            best = Some((ver, var_ver, item.variant, std::path::PathBuf::from(item.path)));
+        }
+    }
+    best.map(|(_, _, _, p)| p)
+}
+
 /// 真正干活的版本：主引擎 `--families` ∪ shapes 目录名。
-/// 从 `components/engine/<ver>/strata(.exe)` 里挑最新的一版主引擎。
+/// 从 `components/engine/<ver>/` 里按 manifest/目录版本号挑最新的一版主引擎。
 /// 只用来问 `--families`，不加载模型，所以挑哪版都行，取最新最稳。
 pub fn strata_engine_exe() -> Option<std::path::PathBuf> {
     let engines = strata_components_dir()?.join("engine");
-    let exe_name = if cfg!(target_os = "windows") {
-        "strata.exe"
-    } else {
-        "strata"
-    };
-    let mut best: Option<(Vec<u64>, String, std::path::PathBuf)> = None;
-    for e in std::fs::read_dir(&engines).ok()?.flatten() {
-        if !e.path().is_dir() {
-            continue;
-        }
-        let exe = e.path().join(exe_name);
-        if !exe.is_file() {
-            continue;
-        }
-        // 目录名形如 0.1.70-windows-x86_64-cuda-cuda12，按数值版本号降序并以目录名打破平局
-        let name = e.file_name().to_string_lossy().to_string();
-        let ver = version_sort_key(&name);
-        if best
-            .as_ref()
-            .map(|(bv, bn, _)| (&ver, &name) > (bv, bn))
-            .unwrap_or(true)
-        {
-            best = Some((ver, name, exe));
-        }
-    }
-    best.map(|(_, _, p)| p)
+    find_latest_main_engine_exe(&engines)
 }
 
 /// Strata 引擎到底支持哪些 gguf 架构（`general.architecture` 的值）。
@@ -902,14 +898,39 @@ pub(super) fn push_unique_arch(set: &mut Vec<String>, arch: &str) {
     }
 }
 
+/// 在单个 `shapes/<shape>/engine/` 目录下定位版本号最新的分引擎入口（兼容 `strata-q4-lite` / `strata-inkling` / manifest entrypoint / `strata`）。
+pub(super) fn find_latest_shape_engine_exe(
+    shape_dir: &std::path::Path,
+    shape: &str,
+) -> Option<std::path::PathBuf> {
+    let eng = shape_dir.join("engine");
+    let rd = std::fs::read_dir(&eng).ok()?;
+    let mut best: Option<(Vec<u64>, Vec<u64>, String, std::path::PathBuf)> = None;
+    for v in rd.flatten() {
+        let Some(item) = inspect_strata_engine_dir(&v.path(), shape) else {
+            continue;
+        };
+        let ver = version_sort_key(&item.version);
+        let var_ver = version_sort_key(&item.variant);
+        let key = (&ver, &var_ver, &item.variant);
+        if best
+            .as_ref()
+            .map(|(bv, bvv, bn, _)| key > (bv, bvv, bn))
+            .unwrap_or(true)
+        {
+            best = Some((ver, var_ver, item.variant, std::path::PathBuf::from(item.path)));
+        }
+    }
+    best.map(|(_, _, _, p)| p)
+}
+
 fn compute_strata_supported_archs() -> Vec<String> {
     let mut set: Vec<String> = vec!["qwen4exp".to_string(), "qwen35moe".to_string()];
     // 1) 主引擎自报：`strata.exe --families`
     if let Some(exe) = strata_engine_exe() {
         collect_families_from_exe(&exe, &mut set);
     }
-    // 2) 分系列/几何引擎目录（shapes/<shape>/engine/<ver>/）：既收集目录架构别名，也探测自带 `strata.exe --families`
-    let exe_name = if cfg!(target_os = "windows") { "strata.exe" } else { "strata" };
+    // 2) 分系列/几何引擎目录（shapes/<shape>/engine/<ver>/）：既收集目录架构别名，也探测自带分引擎 `--families`
     if let Some(comp) = strata_components_dir() {
         if let Ok(rd) = std::fs::read_dir(comp.join("shapes")) {
             for e in rd.flatten() {
@@ -930,28 +951,8 @@ fn compute_strata_supported_archs() -> Vec<String> {
                     }
                     _ => {}
                 }
-                // 扫描 shape 下的最新 strata.exe（例如 q4_lite 0.1.77 自带的 strata.exe 支持 hy_v4_flash 等）
-                let eng = e.path().join("engine");
-                if let Ok(rd2) = std::fs::read_dir(&eng) {
-                    let mut best: Option<(Vec<u64>, String, std::path::PathBuf)> = None;
-                    for v in rd2.flatten() {
-                        let p = v.path().join(exe_name);
-                        if !p.is_file() {
-                            continue;
-                        }
-                        let vname = v.file_name().to_string_lossy().to_string();
-                        let ver = version_sort_key(&vname);
-                        if best
-                            .as_ref()
-                            .map(|(bv, bn, _)| (&ver, &vname) > (bv, bn))
-                            .unwrap_or(true)
-                        {
-                            best = Some((ver, vname, p));
-                        }
-                    }
-                    if let Some((_, _, shape_strata)) = best {
-                        collect_families_from_exe(&shape_strata, &mut set);
-                    }
+                if let Some(shape_strata) = find_latest_shape_engine_exe(&e.path(), &n) {
+                    collect_families_from_exe(&shape_strata, &mut set);
                 }
             }
         }

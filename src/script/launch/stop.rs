@@ -23,6 +23,8 @@ pub(crate) fn is_killable_engine_proc(
     }
 
     // 2. 专有推理引擎二进制名：直接放行；ai-launcher 仅在 --wrap 包装模式下放行，绝不误杀 GUI 主进程
+    // 兼容 macOS `lsof -F c` 仅返回前 9 字符截断进程名（如 `llama-ser` / `llama_ser` / `ai-launch`），
+    // 截断名必须同时命中完整命令行指纹才放行，绝不误杀无关进程。
     if name.starts_with("llama-server")
         || name.starts_with("llama_server")
         || name.starts_with("strata")
@@ -32,7 +34,12 @@ pub(crate) fn is_killable_engine_proc(
     {
         return true;
     }
-    if name.starts_with("ai-launcher") {
+    if (name == "llama-ser" || name == "llama_ser")
+        && (cmd.contains("llama-server") || cmd.contains("llama_server"))
+    {
+        return true;
+    }
+    if name.starts_with("ai-launcher") || name == "ai-launch" {
         return cmd.contains("--wrap");
     }
 
@@ -41,8 +48,13 @@ pub(crate) fn is_killable_engine_proc(
         || name.starts_with("python")
         || name == "cmd.exe"
         || name == "cmd"
+        || name == "powershell.exe"
+        || name == "powershell"
+        || name == "pwsh"
+        || name == "pwsh.exe"
         || name == "bash"
         || name == "bash.exe"
+        || name == "zsh"
         || name == "sh";
     if is_generic {
         return cmd.contains("llama-server")
@@ -100,8 +112,10 @@ pub(crate) fn script_has_stop_handler(content: &str) -> bool {
         {
             continue;
         }
-        // 必须像真正的分支判断：case 模式 (`--stop)` / `|--stop`) 或条件判断 (`if` / `[` / `[[` / `==` / `=`)
+        // 必须像真正的分支判断：case 模式 (`--stop)` / `"--stop")` / `|--stop`) 或条件判断 (`if` / `[` / `[[` / `==` / `=`)
         let is_case_arm = t.contains("--stop)")
+            || t.contains("\"--stop\")")
+            || t.contains("'--stop')")
             || t.contains("--stop|")
             || t.contains("|--stop")
             || t.contains("| --stop");
@@ -117,6 +131,21 @@ pub(crate) fn script_has_stop_handler(content: &str) -> bool {
     false
 }
 
+/// 跨平台提取模型路径的文件名主干（兼容在 macOS/Linux 上读取含 Windows `\` 分隔符的路径）。
+pub(crate) fn model_file_stem(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fname = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    std::path::Path::new(fname)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// 停止直接启动的模型（先按记录 PID 杀进程树，再按该模型实际监听端口精准兜底——
 /// 特别是 Strata 直启记录的是 cmd.exe PID，cmd 退出后子服务仍监听端口，必须按端口再清一次；
 /// 杀前强制校验进程归属，绝不误杀恰好占用该端口的外部无关服务）。
@@ -130,10 +159,7 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
             model.port.trim().to_string()
         }
     });
-    let model_stem = std::path::Path::new(&model.path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::to_string);
+    let model_stem = model_file_stem(&model.path);
     let mut killed = kill_launch_pid(&mkey);
     clear_launch_mark(&mkey);
     clear_port_override(&mkey);
@@ -155,9 +181,9 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
             let p_str = port.trim();
             if p_str.parse::<u16>().is_ok_and(|n| n > 0) {
                 let pat = if resolve_engine(model) == "strata" {
-                    format!("(strata|serve/server\\.py|serve\\.server|server\\.py).*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str)
+                    format!("(strata|serve/server\\.py|serve\\.server|server\\.py|llama-server).*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
                 } else {
-                    format!("llama-server .*(--port|-p)(=|[[:space:]]+){}([[:space:]]|$)", p_str)
+                    format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
                 };
                 let mut pk = crate::proc::hidden("pkill");
                 pk.args(["-f", &pat]);
@@ -193,7 +219,8 @@ pub(super) fn model_log_path(model: &crate::model_store::LlamaModel) -> PathBuf 
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
         "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
-    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(&safe_name)) {
+    let stem = safe_name.split('.').next().unwrap_or("");
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
         safe_name = format!("m_{}", safe_name);
     }
     crate::engine::appdata_dir().join(format!("{}.log", safe_name))
@@ -278,8 +305,10 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
         // 若端口被别的东西占着，会误判成「我们起的」，状态又变成假的运行中。
         clear_port_override(&skey);
         clear_launch_pid(&skey);
-        metrics::set_port_api_key(&raw_port, "");
         invalidate_port_cache();
+        if !port.is_empty() && !port_listening_fresh(&port) {
+            metrics::set_port_api_key(&port, "");
+        }
         crate::tf!("已停止 {} 号", script_display_no(s))
     }
 
@@ -302,12 +331,12 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                 }
             }
         }
-        // 仅在非 .bat 的 shell 脚本且正文确实实现了 --stop 分支处理时才调用，避免把普通启动脚本或 .bat 重新拉起
+        // 仅在非 .bat/.cmd 的 shell 脚本且正文确实实现了 --stop 分支处理时才调用，避免把普通启动脚本或批处理重新拉起
         let is_bat = s
             .path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("bat"));
+            .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
         let has_stop_handler = !is_bat && script_has_stop_handler(&s.read_content());
         if has_stop_handler {
             let mut stop_cmd = crate::proc::hidden("bash");
@@ -325,7 +354,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                 let mut pk = crate::proc::hidden("pkill");
                 pk.args([
                     "-f",
-                    &format!("llama-server .*(--port|-p)(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                    &format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str),
                 ]);
                 let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
             } else if s.kind == ScriptKind::Strata {
@@ -333,7 +362,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                 pk.args([
                     "-f",
                     &format!(
-                        r"(strata|serve/server\.py|serve\.server|server\.py).*--port(=|[[:space:]]+){}([[:space:]]|$)",
+                        r#"(strata|serve/server\.py|serve\.server|server\.py).*(--port|-p)(=|[[:space:]]+)["']?{}["']?([[:space:]]|$)"#,
                         p_str
                     ),
                 ]);
@@ -379,10 +408,19 @@ mod stop_tests {
         assert!(is_killable_engine_proc("sd", "sd --port 8292", None));
         assert!(is_killable_engine_proc("python3", "python3 serve_saya.py --port 8292", None));
         assert!(is_killable_engine_proc("python3", "python3 -m diffusers_srv --port 8292", None));
+        assert!(is_killable_engine_proc("zsh", "zsh -c 'llama-server -m qwen4.gguf --port 8080'", Some("qwen4")));
+        assert!(is_killable_engine_proc("pwsh", "pwsh -Command llama-server -m qwen4.gguf", Some("qwen4")));
+        assert!(!is_killable_engine_proc("zsh", "zsh -c 'sleep 999'", None));
         assert!(!is_killable_engine_proc("python.exe", "python.exe -m http.server 8090", None));
         assert!(!is_killable_engine_proc("nginx.exe", "nginx.exe -c conf", None));
         assert!(!is_killable_engine_proc("node.exe", "node server.js", None));
         assert!(!is_killable_engine_proc("llama-server.exe", "llama-server.exe -m gemma.gguf", Some("qwen4")));
+        // macOS lsof -F c 9-char truncated process names
+        assert!(is_killable_engine_proc("llama-ser", "/opt/llama-server -m qwen4.gguf --port 8080", Some("qwen4")));
+        assert!(is_killable_engine_proc("llama_ser", "/opt/llama_server -m qwen4.gguf --port 8080", Some("qwen4")));
+        assert!(!is_killable_engine_proc("llama-ser", "/usr/bin/llama-service --port 8080", None));
+        assert!(is_killable_engine_proc("ai-launch", "/Applications/ai-launcher --wrap --port 8080", None));
+        assert!(!is_killable_engine_proc("ai-launch", "/Applications/ai-launcher", None));
     }
 
     #[test]
@@ -393,8 +431,35 @@ mod stop_tests {
         let real_case = "#!/usr/bin/env bash\ncase \"$1\" in\n  --stop) killall llama-server; exit 0 ;;\nesac\n";
         assert!(script_has_stop_handler(real_case));
 
+        let quoted_case = "#!/usr/bin/env bash\ncase \"$1\" in\n  \"--stop\") exit 0 ;;\nesac\n";
+        assert!(script_has_stop_handler(quoted_case));
+
         let real_if = "#!/usr/bin/env bash\nif [ \"$1\" = \"--stop\" ]; then exit 0; fi\n";
         assert!(script_has_stop_handler(real_if));
+    }
+
+    #[test]
+    fn test_model_log_path_escapes_dotted_windows_reserved_stem() {
+        let m = crate::model_store::LlamaModel {
+            name: "con.q4".to_string(),
+            ..Default::default()
+        };
+        let p = super::model_log_path(&m);
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert_eq!(fname, "m_con.q4.log");
+    }
+
+    #[test]
+    fn test_model_file_stem_handles_windows_and_unix_paths() {
+        assert_eq!(
+            super::model_file_stem(r"E:\models\Qwen4-35B-Q4_K_M.gguf").as_deref(),
+            Some("Qwen4-35B-Q4_K_M")
+        );
+        assert_eq!(
+            super::model_file_stem("/Volumes/SSD/models/qwen4.strata").as_deref(),
+            Some("qwen4")
+        );
+        assert_eq!(super::model_file_stem("   "), None);
     }
 }
 

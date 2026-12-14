@@ -33,6 +33,7 @@ impl App {
             let prev = self.config.comfy_pure;
             self.config.comfy_pure = pure;
             if self.save_config() {
+                self.sync_path_env_files();
                 self.set_msg(
                     if pure {
                         i18n::t("已开启纯净模式：从启动器起的 ComfyUI 是原版界面（其他自定义节点照常加载）")
@@ -265,7 +266,12 @@ impl App {
                     self.output_path_buf = v.clone();
                     self.output_path_synced = v;
                     let now = script::resolve_output_dir(&self.config.comfy_path, &self.config.output_path);
-                    self.set_msg(crate::tf!("出图目录已保存：{}", now), false);
+                    let msg = if now.is_empty() {
+                        i18n::t("已清除，恢复默认值").to_string()
+                    } else {
+                        crate::tf!("出图目录已保存：{}", now)
+                    };
+                    self.set_msg(msg, false);
                 } else {
                     self.config.output_path = prev.clone();
                     self.output_path_buf = prev.clone();
@@ -789,6 +795,8 @@ impl App {
                     self.strata_api_key_cfg_buf = v.clone();
                     self.strata_api_key_cfg_synced = v.clone();
                     script::set_strata_api_key(&v);
+                    self.strata_probe_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     self.strata_probe_at = None;
                     self.strata_probe_fails
                         .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -875,8 +883,17 @@ impl App {
 
         let cur_llama = script::llama_dir_resolved(&self.config.llama_path);
         let cur_tag = engine::llama_tag_of_cached(&cur_llama);
+        let llama_exe_name = if cfg!(target_os = "windows") {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
         let cur_llama_has_bin = !cur_llama.is_empty()
-            && !script::resolve_llama_dir(&cur_llama).is_empty();
+            && file_exists_cached(
+                &std::path::Path::new(&cur_llama)
+                    .join(llama_exe_name)
+                    .to_string_lossy(),
+            );
         let mut switch_llama_ver: Option<engine::LlamaInstalledVersion> = None;
         let mut delete_llama_ver: Option<engine::LlamaInstalledVersion> = None;
         let mut rescan_llama_vers = false;
@@ -1097,11 +1114,17 @@ impl App {
                 } else {
                     None
                 };
+                let mut prev_llama_path: Option<String> = None;
+                let mut fallback_llama_path: Option<String> = None;
                 let path_committed = if was_active {
                     let prev_llama = self.config.llama_path.clone();
-                    self.config.llama_path = fallback_path.unwrap_or_default();
+                    let next_llama = fallback_path.unwrap_or_default();
+                    self.config.llama_path = next_llama.clone();
                     if self.save_config() {
+                        self.llama_ver = None;
                         self.sync_path_env_files();
+                        prev_llama_path = Some(prev_llama);
+                        fallback_llama_path = Some(next_llama);
                         true
                     } else {
                         self.config.llama_path = prev_llama;
@@ -1129,6 +1152,8 @@ impl App {
                             g.push(BgUiResult::LlamaVersionDeleted {
                                 label,
                                 was_active,
+                                prev_llama_path,
+                                fallback_llama_path,
                                 res,
                             });
                         }

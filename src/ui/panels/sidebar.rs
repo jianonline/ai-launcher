@@ -572,7 +572,7 @@ impl App {
                                     self.edit_focus = true;
                                     ui.close_menu();
                                 }
-                                let api_suffix = if s.kind == ScriptKind::Sd { "/" } else { "/v1" };
+                                let api_suffix = if matches!(s.kind, ScriptKind::Sd | ScriptKind::Diffusers) { "/" } else { "/v1" };
                                 let api_url = format!("http://127.0.0.1:{}{}", s.port, api_suffix);
                                 if ui.button(i18n::t("复制接口地址")).clicked() {
                                     copy_url_target = Some(api_url);
@@ -631,9 +631,11 @@ impl App {
                             })
                             .filter_map(|(idx, m)| {
                                 let tags = crate::ui::library::classify_model(m);
+                                let (_, _, eff_port) = self.model_state(m);
                                 let hit = search_q.is_empty()
                                     || m.name.to_ascii_lowercase().contains(&search_q)
                                     || m.port.to_ascii_lowercase().contains(&search_q)
+                                    || eff_port.to_ascii_lowercase().contains(&search_q)
                                     || m.note.to_ascii_lowercase().contains(&search_q)
                                     || m.tags.iter().any(|t| t.to_ascii_lowercase().contains(&search_q))
                                     || tags.family.to_ascii_lowercase().contains(&search_q)
@@ -871,7 +873,7 @@ impl App {
                                         && !is_strata_m
                                         && !side_llama_dir.is_empty()
                                         && ui
-                                            .add_enabled(!active && !tune_busy, egui::Button::new(i18n::t("自动调优")))
+                                            .add_enabled(!active && !tune_busy && !side_action_busy, egui::Button::new(i18n::t("自动调优")))
                                             .clicked()
                                     {
                                         ctx_tune_model = Some(m_name.clone());
@@ -924,9 +926,11 @@ impl App {
                         }
                     }
 
-                    if (!search_q.is_empty() || self.sidebar_running_only || tag_filter_active) && !shown_any {
+                    if (!search_q.is_empty() || self.sidebar_running_only || self.sidebar_broken_only || tag_filter_active) && !shown_any {
                         ui.add_space(14.0);
-                        let empty_tip = if tag_filter_active && search_q.is_empty() && !self.sidebar_running_only {
+                        let empty_tip = if self.sidebar_broken_only && search_q.is_empty() && !self.sidebar_running_only && !tag_filter_active {
+                            i18n::t("当前筛选下没有失效脚本")
+                        } else if tag_filter_active && search_q.is_empty() && !self.sidebar_running_only {
                             i18n::t("当前标签筛选下没有匹配的模型")
                         } else if self.sidebar_running_only && search_q.is_empty() && !tag_filter_active {
                             i18n::t("当前没有正在运行的模型或脚本")
@@ -942,6 +946,12 @@ impl App {
                             ui.add_space(4.0);
                             if ui.small_button(i18n::t("清除标签筛选")).clicked() {
                                 self.sidebar_tag_filter.clear();
+                            }
+                        }
+                        if self.sidebar_broken_only {
+                            ui.add_space(4.0);
+                            if ui.small_button(i18n::t("显示全部")).clicked() {
+                                self.sidebar_broken_only = false;
                             }
                         }
                     }
@@ -1025,7 +1035,12 @@ impl App {
                     );
 
                     // 当前筛选下既没有脚本也没有模型库条目时再提示，避免只放了模型库模型却误报为空（且与上方搜索/标签空态不重复）
-                    if self.filter != Filter::All && search_q.is_empty() && !self.sidebar_running_only && !tag_filter_active {
+                    if self.filter != Filter::All
+                        && search_q.is_empty()
+                        && !self.sidebar_running_only
+                        && !tag_filter_active
+                        && !self.sidebar_broken_only
+                    {
                         let n_scripts = self
                             .scripts
                             .iter()

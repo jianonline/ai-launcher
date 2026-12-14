@@ -39,6 +39,29 @@ fn sanitize_strata_kv(raw: &str) -> Option<String> {
     }
 }
 
+fn strip_cli_api_key_flags(tokens: Vec<String>) -> Vec<String> {
+    let mut filtered: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let low = tokens[i].to_ascii_lowercase();
+        if low == "--no-api-key" || low.starts_with("--api-key=") {
+            i += 1;
+            continue;
+        }
+        if low == "--api-key" {
+            if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        filtered.push(tokens[i].clone());
+        i += 1;
+    }
+    filtered
+}
+
 /// 组装模型库 llama.cpp 直启参数（供启动与「复制完整启动命令」共用）。
 pub(in crate::script) fn build_llama_direct_args(
     model: &crate::model_store::LlamaModel,
@@ -81,8 +104,9 @@ pub(in crate::script) fn build_llama_direct_args(
     }
     let eff_kv = sanitize_llama_kv(&p.kv);
     let kv_quantized = eff_kv.as_deref().is_some_and(llama_kv_is_quantized);
+    let fa_low = p.fa.trim().to_ascii_lowercase();
     // llama.cpp 硬性要求：启用量化 V Cache（如 q8_0 / q4_0）时必须开启 FlashAttention，否则拒绝创建上下文
-    if kv_quantized && (p.fa.trim().is_empty() || p.fa.trim().eq_ignore_ascii_case("off")) {
+    if kv_quantized && matches!(fa_low.as_str(), "" | "off" | "0" | "false") {
         args.push("-fa".into());
         args.push("on".into());
     } else if !p.fa.trim().is_empty() {
@@ -177,9 +201,16 @@ pub(in crate::script) fn build_llama_direct_args(
         args.push("--main-gpu".into());
         args.push(p.main_gpu.trim().to_string());
     }
-    if !p.api_key.trim().is_empty() {
-        args.push("--api-key".into());
-        args.push(p.api_key.trim().to_string());
+    let mut strip_extra_key = false;
+    if p.no_api_key {
+        strip_extra_key = true;
+    } else {
+        let key = p.api_key.trim();
+        if !key.is_empty() && valid_api_key(key) {
+            args.push("--api-key".into());
+            args.push(key.to_string());
+            strip_extra_key = true;
+        }
     }
     if p.jinja {
         args.push("--jinja".into());
@@ -193,8 +224,13 @@ pub(in crate::script) fn build_llama_direct_args(
     if p.no_warmup {
         args.push("--no-warmup".into());
     }
-    // 用户自己加的额外参数，放最后（后面的覆盖前面的，方便临时改行为）
-    args.extend(parse_extra_args(&p.extra));
+    // 用户自己加的额外参数，放最后（后面的覆盖前面的，方便临时改行为）；
+    // 若表单明确勾选了无鉴权或填写了 API Key，则剥离 extra 中旧的 --api-key 防止与端口鉴权表失配
+    let mut extra_tokens = parse_extra_args(&p.extra);
+    if strip_extra_key {
+        extra_tokens = strip_cli_api_key_flags(extra_tokens);
+    }
+    args.extend(extra_tokens);
     args
 }
 
@@ -206,24 +242,49 @@ pub fn format_model_launch_command(
     model: &crate::model_store::LlamaModel,
     port_override: Option<&str>,
 ) -> String {
+    let fallback_to_llama = resolve_engine(model) == "strata"
+        && can_fallback_strata_to_llama(model, strata_bin, llama_bin_dir);
+    let eff_owned = fallback_to_llama.then(|| model.prepare_llama_fallback_clone());
+    let eff_model = eff_owned.as_ref().unwrap_or(model);
     let port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
         Some(p) => p.to_string(),
-        None if model.port.trim().is_empty() => model_default_port(model).to_string(),
-        None => model.port.trim().to_string(),
+        None if eff_model.port.trim().is_empty() => model_default_port(eff_model).to_string(),
+        None => eff_model.port.trim().to_string(),
     };
-    let (exe, args) = if resolve_engine(model) == "strata" {
+    let (exe, args) = if resolve_engine(eff_model) == "strata" {
         let gk = global_strata_api_key();
-        if let Some(cfg_path) = find_installed_strata_config_for_model(&model.path, strata_bin) {
+        if let Some(cfg_path) = find_installed_strata_config_for_model(&eff_model.path, strata_bin) {
             if let Some((_, python, server_py, _)) = resolve_installed_strata_entry(&cfg_path) {
                 let sargs = build_strata_config_server_args(
                     &server_py,
                     &cfg_path,
                     &port,
                     lan_host(),
-                    model,
+                    eff_model,
                     &gk,
                 );
-                let mut parts = Vec::with_capacity(sargs.len() + 1);
+                let mut parts = Vec::with_capacity(sargs.len() + 3);
+                match eff_model.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
+                    "main" => parts.push(if is_windows() {
+                        "set STRATA_QWEN4_ON_MAIN=1 &&".to_string()
+                    } else {
+                        "STRATA_QWEN4_ON_MAIN=1".to_string()
+                    }),
+                    "q4_lite" | "q4-lite" => parts.push(if is_windows() {
+                        "set STRATA_QWEN4_ON_MAIN=0 &&".to_string()
+                    } else {
+                        "STRATA_QWEN4_ON_MAIN=0".to_string()
+                    }),
+                    _ => {}
+                }
+                let rk = eff_model.params.ram_keep_gib.trim();
+                if !rk.is_empty() && rk.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
+                    parts.push(if is_windows() {
+                        format!("set STRATA_RAM_KEEP_GIB={} &&", rk)
+                    } else {
+                        format!("STRATA_RAM_KEEP_GIB={}", rk)
+                    });
+                }
                 parts.push(shell_quote_arg(&python));
                 for a in &sargs {
                     parts.push(shell_quote_arg(a));
@@ -236,7 +297,7 @@ pub fn format_model_launch_command(
         } else {
             strata_bin.trim().to_string()
         };
-        (bin, build_strata_direct_args_with_key(model, &port, lan_share(), &gk))
+        (bin, build_strata_direct_args_with_key(eff_model, &port, lan_share(), &gk))
     } else {
         let name = if is_windows() { "llama-server.exe" } else { "llama-server" };
         let bin = if llama_bin_dir.trim().is_empty() {
@@ -247,7 +308,7 @@ pub fn format_model_launch_command(
                 .display()
                 .to_string()
         };
-        (bin, build_llama_direct_args(model, &port))
+        (bin, build_llama_direct_args(eff_model, &port))
     };
     let mut parts = Vec::with_capacity(args.len() + 1);
     parts.push(shell_quote_arg(&exe));
@@ -342,6 +403,7 @@ fn start_llama_direct_inner(
     // 对话类同时只留本启动器拉起的一个模型，不按镜像名误杀外部同名进程；常驻小模型模式不杀主模型
     if kill_others {
         kill_owned_model_pids_except(keep_residents);
+        invalidate_port_cache();
     }
     // 跨平台统一实时检查端口冲突（杀掉旧进程后短暂等待端口释放，避免切换模型误报占用）
     for _ in 0..5 {
@@ -358,44 +420,26 @@ fn start_llama_direct_inner(
         ));
     }
 
-    #[cfg(target_os = "windows")]
+    // 每次启动截断旧日志，文件被占用时再回退追加，避免丢失启动失败日志与运行指标
+    let log_file = std::fs::File::create(&log)
+        .or_else(|_| std::fs::OpenOptions::new().create(true).append(true).open(&log))
+        .ok();
     let out = {
+        #[cfg(target_os = "windows")]
         let mut cmd = crate::proc::hidden(&server);
-        cmd.args(&args);
-        match std::fs::File::create(&log) {
-            Ok(f) => {
-                if let Ok(f2) = f.try_clone() {
-                    cmd.stdout(std::process::Stdio::from(f2));
-                } else {
-                    cmd.stdout(std::process::Stdio::null());
-                }
-                cmd.stderr(std::process::Stdio::from(f));
-            }
-            Err(_) => {
-                cmd.stdout(std::process::Stdio::null());
-                cmd.stderr(std::process::Stdio::null());
-            }
-        }
-        cmd.spawn()
-    };
-
-    #[cfg(not(target_os = "windows"))]
-    let out = {
+        #[cfg(not(target_os = "windows"))]
         let mut cmd = detached_cmd(&server);
         cmd.args(&args).stdin(std::process::Stdio::null());
-        match std::fs::File::create(&log) {
-            Ok(f) => {
-                if let Ok(f2) = f.try_clone() {
-                    cmd.stdout(std::process::Stdio::from(f2));
-                } else {
-                    cmd.stdout(std::process::Stdio::null());
-                }
-                cmd.stderr(std::process::Stdio::from(f));
-            }
-            Err(_) => {
+        if let Some(f) = log_file {
+            if let Ok(f2) = f.try_clone() {
+                cmd.stdout(std::process::Stdio::from(f2));
+            } else {
                 cmd.stdout(std::process::Stdio::null());
-                cmd.stderr(std::process::Stdio::null());
             }
+            cmd.stderr(std::process::Stdio::from(f));
+        } else {
+            cmd.stdout(std::process::Stdio::null());
+            cmd.stderr(std::process::Stdio::null());
         }
         cmd.spawn()
     };
@@ -426,7 +470,20 @@ fn start_llama_direct_inner(
             mark_launch(&mkey);
             set_port_override(&mkey, &port);
             // 仅在进程真正存活后再登记端口 API Key，避免冲突/早退覆盖仍在运行的旧服务鉴权信息
-            metrics::set_port_api_key(&port, &p.api_key);
+            let inline_extra_key = if p.no_api_key {
+                None
+            } else {
+                metrics::extract_inline_api_key(&p.extra)
+                    .filter(|k| valid_api_key(k.trim()))
+            };
+            let eff_llama_key = if !p.no_api_key && valid_api_key(p.api_key.trim()) {
+                p.api_key.trim()
+            } else if let Some(ref ek) = inline_extra_key {
+                ek.trim()
+            } else {
+                ""
+            };
+            metrics::set_port_api_key(&port, eff_llama_key);
             Ok(crate::tf!("已启动模型 {}（端口 {}，加载中）", model.name, port))
         }
         Err(e) => Err(crate::tf!("启动失败：{}", e)),
@@ -607,9 +664,7 @@ fn strata_config_matches_model_path_uncached(cfg_path: &Path, mp_trim: &str) -> 
     else {
         return false;
     };
-    let Some(args) = v.get("args").and_then(|a| a.as_array()) else {
-        return false;
-    };
+    let args = v.get("args").and_then(|a| a.as_array());
     let target_norm = norm_path_cmp(mp_trim);
     let target_path = Path::new(mp_trim);
     let target_dir = target_path
@@ -650,7 +705,7 @@ fn strata_config_matches_model_path_uncached(cfg_path: &Path, mp_trim: &str) -> 
         };
         norm_path_cmp(&resolved) == target_norm
     };
-    for arr_opt in [Some(args), v.get("user_args").and_then(|a| a.as_array())] {
+    for arr_opt in [args, v.get("user_args").and_then(|a| a.as_array())] {
         let Some(arr) = arr_opt else { continue };
         let strs: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
         let mut idx = 0usize;
@@ -1003,42 +1058,20 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
     push_opt(&mut args, "--split-engine", &m.params.split_engine);
     push_opt(&mut args, "--gpu", &m.params.gpu);
 
-    let strip_api_key_flags = |tokens: Vec<String>| -> Vec<String> {
-        let mut filtered: Vec<String> = Vec::with_capacity(tokens.len());
-        let mut i = 0usize;
-        while i < tokens.len() {
-            let low = tokens[i].to_ascii_lowercase();
-            if low == "--no-api-key" || low.starts_with("--api-key=") {
-                i += 1;
-                continue;
-            }
-            if low == "--api-key" {
-                if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            filtered.push(tokens[i].clone());
-            i += 1;
-        }
-        filtered
-    };
     let gk = global_key.trim();
     if !gk.is_empty() && valid_api_key(gk) {
         args.push("--api-key".into());
         args.push(gk.to_string());
-        extra_tokens = strip_api_key_flags(extra_tokens);
+        extra_tokens = strip_cli_api_key_flags(extra_tokens);
     } else if m.params.no_api_key {
         args.push("--no-api-key".into());
-        extra_tokens = strip_api_key_flags(extra_tokens);
+        extra_tokens = strip_cli_api_key_flags(extra_tokens);
     } else {
         let key = m.params.api_key.trim();
         if !key.is_empty() && valid_api_key(key) {
             args.push("--api-key".into());
             args.push(key.to_string());
-            extra_tokens = strip_api_key_flags(extra_tokens);
+            extra_tokens = strip_cli_api_key_flags(extra_tokens);
         }
     }
 
@@ -1075,6 +1108,22 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
     if !kvr.is_empty() {
         args.push("--set".into());
         args.push(format!("kv-resident={}", kvr));
+    }
+    match m.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
+        "main" => {
+            args.push("--set".into());
+            args.push("STRATA_QWEN4_ON_MAIN=1".into());
+        }
+        "q4_lite" | "q4-lite" => {
+            args.push("--set".into());
+            args.push("STRATA_QWEN4_ON_MAIN=0".into());
+        }
+        _ => {}
+    }
+    let rk = m.params.ram_keep_gib.trim();
+    if !rk.is_empty() && rk.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
+        args.push("--set".into());
+        args.push(format!("STRATA_RAM_KEEP_GIB={}", rk));
     }
     if m.params.tune_allow_small {
         args.push("--tune-allow-small".into());
@@ -1137,6 +1186,32 @@ pub(in crate::script) fn stage_strata_ple_into_model_dir(
         let _ = std::fs::copy(&done_src, &done_dst);
     }
     Ok(Some(dst))
+}
+
+/// 判断自动路由为 Strata 的非 `.strata` 模型（如 Qwen4 GGUF）在 Strata 不可用时能否自动回落到 llama.cpp：
+/// 仅当模型未显式强制锁定 `"strata"`、非 `.strata` 专有格式、本机无已安装 Strata 配置且无可用 Strata 可执行文件、
+/// 且 `llama-server` 存在时返回 `true`。
+pub fn can_fallback_strata_to_llama(
+    m: &crate::model_store::LlamaModel,
+    strata_bin: &str,
+    llama_dir: &str,
+) -> bool {
+    if is_strata_file(&m.path) || !m.engine.trim().is_empty() {
+        return false;
+    }
+    let sb = strata_bin.trim();
+    if resolve_installed_strata_config_for_model(&m.path, sb).is_some() {
+        return false;
+    }
+    if !sb.is_empty() && Path::new(sb).exists() {
+        return false;
+    }
+    let ld = llama_dir.trim();
+    if ld.is_empty() {
+        return false;
+    }
+    let exe = if is_windows() { "llama-server.exe" } else { "llama-server" };
+    Path::new(ld).join(exe).is_file()
 }
 
 /// 优先复用本机 Strata 已安装的 `strata-*.json` 运行配置（与 `run-*.bat` 一致直跑 `serve/server.py`），
@@ -1248,6 +1323,7 @@ fn start_strata_direct_inner(
     // 同组互斥：先清理本启动器拉起的非常驻模型库进程，再轮询等待端口释放后做冲突检查；常驻模式不杀主模型
     if kill_others {
         kill_owned_model_pids_except(keep_residents);
+        invalidate_port_cache();
     }
     for _ in 0..6 {
         if !port_listening_fresh(&port) {
@@ -1273,6 +1349,21 @@ fn start_strata_direct_inner(
         .ok();
 
     let global_key = global_strata_api_key();
+    let qwen4_route_res = super::tune::identify_strata_model(m)
+        .filter(|si| si.component.eq_ignore_ascii_case("strata-q4-lite"))
+        .map(|_| {
+            let engines = crate::system::list_strata_engines();
+            super::tune::resolve_qwen4_strata_route(&m.params.qwen4_route, &engines)
+        });
+    let qwen4_env_val = qwen4_route_res
+        .as_ref()
+        .and_then(|r| r.env_val)
+        .or_else(|| match m.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
+            "main" => Some("1"),
+            "q4_lite" | "q4-lite" => Some("0"),
+            _ => None,
+        });
+    let used_installed_cfg = matched_cfg.is_some();
     let json_api_key: Option<String>;
     let mut cmd = if let Some((cfg_path, (work_dir, python, server_py, jkey))) = matched_cfg {
         json_api_key = jkey;
@@ -1374,7 +1465,15 @@ fn start_strata_direct_inner(
     } else {
         json_api_key = None;
         let _ = stage_strata_ple_into_model_dir(&m.path, &m.params.ple_gguf)?;
-        let launch_args = build_strata_direct_args_with_key(m, &port, lan_share(), &global_key);
+        let mut m_cli = m.clone();
+        if let Some(ev) = qwen4_env_val {
+            m_cli.params.qwen4_route = if ev == "1" {
+                "main".to_string()
+            } else {
+                "q4_lite".to_string()
+            };
+        }
+        let launch_args = build_strata_direct_args_with_key(&m_cli, &port, lan_share(), &global_key);
         #[cfg(target_os = "windows")]
         let c = {
             let low = strata_bin.to_ascii_lowercase();
@@ -1404,6 +1503,14 @@ fn start_strata_direct_inner(
         };
         c
     };
+
+    if let Some(ev) = qwen4_env_val {
+        cmd.env("STRATA_QWEN4_ON_MAIN", ev);
+    }
+    let rk = m.params.ram_keep_gib.trim();
+    if !rk.is_empty() && rk.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
+        cmd.env("STRATA_RAM_KEEP_GIB", rk);
+    }
 
     if let Some(f) = out {
         if let Ok(f2) = f.try_clone() {
@@ -1463,15 +1570,12 @@ fn start_strata_direct_inner(
             record_launch_pid(&mkey, pid);
             mark_launch(&mkey);
             set_port_override(&mkey, &port);
-            let eff_key = if !global_key.trim().is_empty() && valid_api_key(global_key.trim()) {
-                global_key.trim().to_string()
-            } else if m.params.no_api_key {
-                String::new()
-            } else if !m.params.api_key.trim().is_empty() && valid_api_key(m.params.api_key.trim()) {
-                m.params.api_key.trim().to_string()
-            } else {
-                json_api_key.unwrap_or_default()
-            };
+            let eff_key = resolve_strata_port_api_key(
+                m,
+                &global_key,
+                used_installed_cfg,
+                json_api_key.as_deref(),
+            );
             metrics::set_port_api_key(&port, &eff_key);
             let url = format!("http://127.0.0.1:{}/v1", port);
             let lan_note = if lan_share() {
@@ -1479,16 +1583,99 @@ fn start_strata_direct_inner(
             } else {
                 ""
             };
-            Ok(crate::tf!(
+            let mut msg = crate::tf!(
                 "已用 Strata 启动 {}（端口 {}{}，PID {}），接口 {}；Strata 加载要两三分钟",
                 m.name,
                 port,
                 lan_note,
                 pid,
                 url
-            ))
+            );
+            if let Some(note) = qwen4_route_res.as_ref().and_then(|r| r.fallback_note.as_deref()) {
+                msg.push_str(" · ");
+                msg.push_str(note);
+            }
+            Ok(msg)
         }
         Err(e) => Err(crate::tf!("启动失败：{}", e)),
+    }
+}
+
+/// 计算 Strata 直启后应登记到端口鉴权表的有效 API Key，
+/// 与 `build_strata_config_server_args` / `build_strata_direct_args_with_key` 保持一致。
+fn resolve_strata_port_api_key(
+    m: &crate::model_store::LlamaModel,
+    global_key: &str,
+    used_installed_cfg: bool,
+    json_api_key: Option<&str>,
+) -> String {
+    let gk = global_key.trim();
+    if !gk.is_empty() && valid_api_key(gk) {
+        return gk.to_string();
+    }
+    if m.params.no_api_key {
+        return String::new();
+    }
+    let mk = m.params.api_key.trim();
+    if !mk.is_empty() && valid_api_key(mk) {
+        return mk.to_string();
+    }
+    if !used_installed_cfg {
+        if let Some(ek) = metrics::extract_inline_api_key(&m.params.extra)
+            .filter(|k| valid_api_key(k.trim()))
+        {
+            return ek.trim().to_string();
+        }
+    }
+    json_api_key.unwrap_or_default().to_string()
+}
+
+#[cfg(test)]
+mod launch_direct_tests {
+    use super::{build_strata_direct_args_with_key, resolve_strata_port_api_key};
+    use crate::model_store::{LlamaModel, ModelParams};
+
+    #[test]
+    fn test_strata_direct_args_accepts_q4_lite_hyphen_alias() {
+        let m = LlamaModel {
+            name: "Qwen4-35B".into(),
+            path: "/models/Qwen4-35B.gguf".into(),
+            params: ModelParams {
+                qwen4_route: "q4-lite".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let args = build_strata_direct_args_with_key(&m, "8190", false, "");
+        assert!(
+            args.windows(2).any(|w| w[0] == "--set" && w[1] == "STRATA_QWEN4_ON_MAIN=0"),
+            "q4-lite 别名应输出 STRATA_QWEN4_ON_MAIN=0: {args:?}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_strata_port_api_key_extracts_extra_inline_key_for_cli_launch() {
+        let m = LlamaModel {
+            name: "StrataInlineKey".into(),
+            path: "/models/m.strata".into(),
+            params: ModelParams {
+                extra: "--api-key inline-secret-123".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_strata_port_api_key(&m, "", false, None),
+            "inline-secret-123"
+        );
+        assert_eq!(
+            resolve_strata_port_api_key(&m, "", true, Some("cfg-secret")),
+            "cfg-secret"
+        );
+        assert_eq!(
+            resolve_strata_port_api_key(&m, "global-secret", false, Some("cfg-secret")),
+            "global-secret"
+        );
     }
 }
 

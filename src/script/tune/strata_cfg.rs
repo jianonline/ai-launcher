@@ -179,6 +179,7 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
         .get("arch")
         .and_then(|a| a.as_str())
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     match arch.as_str() {
         "qwen4exp_q4_lite" => {
@@ -186,7 +187,7 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
             if gguf { "--max-context" } else { "--max-ctx" }
         }
         "ling32" => "--ctx",
-        "hy4-flash" => "--context",
+        "hy4flash" | "hy_v4_flash" | "hy4-flash" => "--context",
         _ => "--max-context",
     }
 }
@@ -281,6 +282,31 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
         })
         .unwrap_or_default();
     p.lazy_load = v.get("lazy_load").and_then(|x| x.as_bool()).unwrap_or(false);
+    if let Some(env_obj) = v.get("env").and_then(|x| x.as_object()) {
+        if let Some(val) = env_obj.get("STRATA_QWEN4_ON_MAIN") {
+            let s = match val {
+                serde_json::Value::String(s) => s.trim().to_ascii_lowercase(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            };
+            p.qwen4_route = match s.as_str() {
+                "1" | "true" | "on" | "yes" => "main".to_string(),
+                "0" | "false" | "off" | "no" => "q4_lite".to_string(),
+                _ => String::new(),
+            };
+        }
+        if let Some(val) = env_obj.get("STRATA_RAM_KEEP_GIB") {
+            let s = match val {
+                serde_json::Value::String(s) => s.trim().to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            if !s.is_empty() {
+                p.ram_keep_gib = s;
+            }
+        }
+    }
     Some(p)
 }
 
@@ -295,7 +321,9 @@ fn strata_cfg_is_q4_lite_standalone(obj: &serde_json::Map<String, serde_json::Va
         .trim()
         .replace('\\', "/")
         .to_ascii_lowercase();
-    exe.contains("strata-q4-lite/strata-q4-lite")
+    exe == "strata-q4-lite"
+        || exe == "strata-q4-lite.exe"
+        || exe.contains("strata-q4-lite/strata-q4-lite")
         || exe.ends_with("/strata-q4-lite")
         || exe.ends_with("/strata-q4-lite.exe")
 }
@@ -523,8 +551,13 @@ pub fn save_strata_params_to_config(
             .split(',')
             .all(|part| !part.trim().is_empty() && part.trim().parse::<u64>().is_ok())
         {
-            obj.insert("gpu".to_string(), serde_json::Value::String(gpu_s.to_string()));
-            set_group(&mut groups, "--gpu", Some(gpu_s.to_string()));
+            let norm_gpu: String = gpu_s
+                .split(',')
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(",");
+            obj.insert("gpu".to_string(), serde_json::Value::String(norm_gpu.clone()));
+            set_group(&mut groups, "--gpu", Some(norm_gpu));
         } else {
             ignored.push("GPU 设备 (--gpu)".to_string());
         }
@@ -562,6 +595,52 @@ pub fn save_strata_params_to_config(
         }
     } else if !p.drafting.trim().is_empty() {
         ignored.push("预测草稿 (--drafting)".to_string());
+    }
+
+    // Strata 0.2.30+ Qwen4 引擎路由与内存预留（顶层 env 对象，保留其他 env 键）
+    let mut env_map = obj
+        .get("env")
+        .and_then(|x| x.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let had_env = obj.contains_key("env");
+    match p.qwen4_route.trim().to_ascii_lowercase().as_str() {
+        "main" => {
+            env_map.insert(
+                "STRATA_QWEN4_ON_MAIN".to_string(),
+                serde_json::Value::String("1".to_string()),
+            );
+        }
+        "q4_lite" | "q4-lite" => {
+            env_map.insert(
+                "STRATA_QWEN4_ON_MAIN".to_string(),
+                serde_json::Value::String("0".to_string()),
+            );
+        }
+        "" => {
+            env_map.remove("STRATA_QWEN4_ON_MAIN");
+        }
+        _ => {
+            ignored.push("Qwen4 引擎路由 (STRATA_QWEN4_ON_MAIN)".to_string());
+        }
+    }
+    let ram_keep = p.ram_keep_gib.trim();
+    if ram_keep.is_empty() {
+        env_map.remove("STRATA_RAM_KEEP_GIB");
+    } else if ram_keep.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
+        env_map.insert(
+            "STRATA_RAM_KEEP_GIB".to_string(),
+            serde_json::Value::String(ram_keep.to_string()),
+        );
+    } else {
+        ignored.push("内存预留 GiB (STRATA_RAM_KEEP_GIB)".to_string());
+    }
+    if env_map.is_empty() {
+        if had_env {
+            obj.remove("env");
+        }
+    } else {
+        obj.insert("env".to_string(), serde_json::Value::Object(env_map));
     }
 
     // 这些只有 `strata launch` 有，server.py + 运行配置的形态没有对应开关
@@ -674,10 +753,10 @@ pub fn set_strata_config_port(path: &Path, port: &str) -> std::io::Result<()> {
         .filter(|&p| p > 0)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "端口必须在 1-65535 之间"))?;
     v["port"] = serde_json::Value::from(n);
-    // 若 args / user_args 里显式带有旧 `--port <old>`，一并同步改写，避免读取时 CLI 优先返回旧端口
+    // 若 args / args_written / user_args 里显式带有旧 `--port <old>`，一并同步改写，避免读取时 CLI 优先返回旧端口
     if let Some(obj) = v.as_object_mut() {
         let port_str = n.to_string();
-        for key in ["args", "user_args"] {
+        for key in ["args", "args_written", "user_args"] {
             if let Some(arr) = obj.get_mut(key).and_then(|x| x.as_array_mut()) {
                 let mut i = 0usize;
                 while i < arr.len() {
@@ -1711,28 +1790,38 @@ pub fn absolutize_imported_script_paths(content: &str, src_dir: &Path) -> String
             {
                 replaced_line = Some(format!("cd \"{}\"", abs_src_dir));
             }
-            // 2b. 变量赋值行：MODEL / MMPROJ / BIN / SERVER / LLAMA_DIR
+            // 2b. 变量赋值行：MODEL / MMPROJ / BIN / SERVER / LLAMA_DIR（兼容大小写与 export）
             if replaced_line.is_none() {
                 for key in ["MODEL", "MMPROJ", "NGRAM", "SHARD", "PLE", "BIN", "SERVER", "LLAMA_DIR"] {
-                    let key_eq = format!("{}=", key);
                     if low.starts_with("set ") || low.starts_with("set\t") {
                         let rest = trimmed[3..].trim();
                         let quoted = rest.starts_with('"') && rest.ends_with('"');
                         let inner = rest.trim_matches('"');
-                        if let Some(val) = inner.strip_prefix(&key_eq) {
-                            if let Some(abs) = resolve_if_relative(val, true) {
-                                replaced_line = Some(if quoted || abs.contains(char::is_whitespace) {
-                                    format!("set \"{}={}\"", key, abs)
-                                } else {
-                                    format!("set {}={}", key, abs)
-                                });
-                                break;
+                        if let Some((lhs, val)) = inner.split_once('=') {
+                            if lhs.trim().eq_ignore_ascii_case(key) {
+                                if let Some(abs) = resolve_if_relative(val, true) {
+                                    replaced_line = Some(if quoted || abs.contains(char::is_whitespace) {
+                                        format!("set \"{}={}\"", lhs.trim(), abs)
+                                    } else {
+                                        format!("set {}={}", lhs.trim(), abs)
+                                    });
+                                    break;
+                                }
                             }
                         }
-                    } else if let Some(val) = trimmed.strip_prefix(&key_eq) {
-                        if let Some(abs) = resolve_if_relative(val, true) {
-                            replaced_line = Some(format!("{}=\"{}\"", key, abs));
-                            break;
+                    } else {
+                        let (export_pfx, assign_part) = if low.starts_with("export ") || low.starts_with("export\t") {
+                            ("export ", trimmed[6..].trim())
+                        } else {
+                            ("", trimmed)
+                        };
+                        if let Some((lhs, val)) = assign_part.split_once('=') {
+                            if lhs.trim().eq_ignore_ascii_case(key) {
+                                if let Some(abs) = resolve_if_relative(val, true) {
+                                    replaced_line = Some(format!("{}{}=\"{}\"", export_pfx, lhs.trim(), abs));
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -2290,6 +2379,9 @@ pub(in crate::script) fn canonical_q4_lite_model_name_for_custom_cfg(
         "qwen4-35b-a3b-compact.strata"
             | "qwen4-35b-a3b-balanced.strata"
             | "qwen4-35b-a3b-ultra.strata"
+            | "qwen4-35b-a3b-compact-v3.strata"
+            | "qwen4-35b-a3b-balanced-v3.strata"
+            | "qwen4-35b-a3b-ultra-v3.strata"
     ) {
         return None;
     }
@@ -2517,6 +2609,8 @@ pub fn model_params_to_strata_params(p: &crate::model_store::ModelParams) -> Str
         kv_prealloc: p.kv_prealloc,
         kv_offload: p.kv_offload.trim().to_string(),
         tune_allow_small: p.tune_allow_small,
+        qwen4_route: p.qwen4_route.trim().to_string(),
+        ram_keep_gib: p.ram_keep_gib.trim().to_string(),
     }
 }
 
@@ -2542,6 +2636,8 @@ pub fn apply_strata_config_to_model(
     params.gpu = sp.gpu;
     params.idle_unload = sp.idle_unload;
     params.lazy_load = sp.lazy_load;
+    params.qwen4_route = sp.qwen4_route;
+    params.ram_keep_gib = sp.ram_keep_gib;
     if let Some(ex) = load_strata_extra_from_config(cfg_path) {
         if !ex.ple_gguf.trim().is_empty() {
             params.ple_gguf = ex.ple_gguf.trim().to_string();
@@ -2626,6 +2722,82 @@ mod strata_cfg_gpu_tests {
         let user_args = json_arg_list(v.get("user_args"));
         assert!(!flag_present(&user_args, "--gpu"), "user_args 中的 --gpu 应被清除");
 
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_save_context_uses_hy4_flash_context_flag() {
+        for arch in ["hy4flash", "hy_v4_flash", " hy4-flash "] {
+            let tmp = std::env::temp_dir().join(format!(
+                "ai-launcher-strata-hy4-{}-{}.json",
+                arch.trim(),
+                std::process::id()
+            ));
+            let init = format!(
+                "{{\n  \"model_name\": \"hy4-test\",\n  \"arch\": \"{}\",\n  \"args\": [\"--model\", \"m.strata\"],\n  \"user_args\": []\n}}\n",
+                arch
+            );
+            std::fs::write(&tmp, init).unwrap();
+            let mut p = load_strata_params_from_config(&tmp).expect("load hy4 config");
+            p.context = "32k".to_string();
+            save_strata_params_to_config(&tmp, &p).expect("save hy4 ctx");
+            let raw = std::fs::read_to_string(&tmp).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let user_args = json_arg_list(v.get("user_args"));
+            assert_eq!(
+                flag_value(&user_args, "--context").as_deref(),
+                Some("32768"),
+                "arch={arch} 应写入 --context 而非 --max-context: {user_args:?}"
+            );
+            assert!(!flag_present(&user_args, "--max-context"));
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    #[test]
+    fn test_save_multi_gpu_trims_spaces_around_commas() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai-launcher-strata-gpu-trim-{}.json",
+            std::process::id()
+        ));
+        let init = "{\n  \"model_name\": \"gpu-trim-test\",\n  \"args\": [\"--model\", \"m.strata\"],\n  \"user_args\": []\n}\n";
+        std::fs::write(&tmp, init).unwrap();
+        let mut p = load_strata_params_from_config(&tmp).expect("load config");
+        p.gpu = " 0 , 1 ".to_string();
+        save_strata_params_to_config(&tmp, &p).expect("save trimmed multi-gpu");
+        let raw = std::fs::read_to_string(&tmp).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v.get("gpu").and_then(|x| x.as_str()), Some("0,1"));
+        let user_args = json_arg_list(v.get("user_args"));
+        assert_eq!(flag_value(&user_args, "--gpu").as_deref(), Some("0,1"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_set_strata_config_port_syncs_args_written_and_bare_q4_lite_exe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai-launcher-strata-port-sync-{}.json",
+            std::process::id()
+        ));
+        let init = r#"{
+  "model_name": "q4-test",
+  "exe": "strata-q4-lite.exe",
+  "port": 8080,
+  "args": ["--model", "m.strata", "--port", "8080"],
+  "args_written": ["--model", "m.strata", "--port=8080"],
+  "user_args": ["--kv-offload", "cpu"]
+}
+"#;
+        std::fs::write(&tmp, init).unwrap();
+        set_strata_config_port(&tmp, "18080").expect("set port");
+        assert!(repair_incompatible_strata_config_args(&tmp));
+        let raw = std::fs::read_to_string(&tmp).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["port"], serde_json::Value::from(18080u64));
+        let args_written = json_arg_list(v.get("args_written"));
+        assert_eq!(flag_value(&args_written, "--port").as_deref(), Some("18080"));
+        let user_args = json_arg_list(v.get("user_args"));
+        assert!(!flag_present(&user_args, "--kv-offload"));
         let _ = std::fs::remove_file(&tmp);
     }
 }

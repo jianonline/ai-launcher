@@ -72,6 +72,17 @@ fn bench_or_none<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(v).ok())
 }
 
+/// profile：对象则逐字段宽松解析，null 或非对象回落 None（防手改或损坏单个参数舱导致整份 models.json 被判损坏）。
+fn profile_or_none<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<EngineProfile>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    if !v.is_object() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(v).ok())
+}
+
 /// 单引擎最近一次测速记录（用于模型详情页对比 llama.cpp 与 Strata 的实际吞吐）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -170,10 +181,10 @@ pub struct LlamaModel {
     #[serde(deserialize_with = "string_vec_or_empty")]
     pub tags: Vec<String>,
     /// llama.cpp 独立参数舱（切到 Strata 时冻结保存，切回时原样恢复）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "profile_or_none")]
     pub llama_profile: Option<EngineProfile>,
     /// Strata 独立参数舱（切到 llama.cpp 时冻结保存，切回时原样恢复）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "profile_or_none")]
     pub strata_profile: Option<EngineProfile>,
 }
 
@@ -421,7 +432,27 @@ impl LlamaModel {
             || self.path.to_ascii_lowercase().contains("qwen4")
     }
 
-    fn seed_llama_from_strata(&self, old: &ModelParams) -> ModelParams {
+    /// 生成用于自动回落到 llama.cpp 的启动副本（不修改模型库原条目）：
+    /// 优先使用已初始化的 `llama_profile`，否则通过 `seed_llama_from_strata` 补齐 `-ngl 99` / `-fa on` / `batch` / `draft-mtp` 等必需项。
+    pub(crate) fn prepare_llama_fallback_clone(&self) -> Self {
+        let mut fb = self.clone();
+        fb.engine = "llama".to_string();
+        if let Some(saved) = self
+            .llama_profile
+            .as_ref()
+            .filter(|p| !Self::is_unseeded_profile(p))
+        {
+            fb.params = saved.params.clone();
+            if !saved.port.trim().is_empty() {
+                fb.port = saved.port.clone();
+            }
+        } else {
+            fb.params = self.seed_llama_from_strata(&self.params);
+        }
+        fb
+    }
+
+    pub(crate) fn seed_llama_from_strata(&self, old: &ModelParams) -> ModelParams {
         let mut np = ModelParams::default();
         let ctx_trimmed = old.ctx.trim();
         if !ctx_trimmed.is_empty() {
@@ -457,7 +488,9 @@ impl LlamaModel {
         if !old.reasoning_effort.trim().is_empty() {
             np.reasoning_effort = old.reasoning_effort.trim().to_string();
         }
-        if !old.api_key.trim().is_empty() {
+        if old.no_api_key {
+            np.no_api_key = true;
+        } else if !old.api_key.trim().is_empty() {
             np.api_key = old.api_key.trim().to_string();
         }
         if self.is_qwen4_like()
@@ -513,7 +546,10 @@ impl LlamaModel {
         if np.drafting.trim().is_empty() && old.spec_type.to_ascii_lowercase().contains("mtp") {
             np.drafting = "auto".to_string();
         }
-        if np.api_key.trim().is_empty() && !np.no_api_key && !old.api_key.trim().is_empty() {
+        if old.no_api_key {
+            np.no_api_key = true;
+            np.api_key.clear();
+        } else if np.api_key.trim().is_empty() && !np.no_api_key && !old.api_key.trim().is_empty() {
             np.api_key = old.api_key.trim().to_string();
         }
         np
@@ -772,6 +808,12 @@ pub struct ModelParams {
     /// Strata 专用：Qwen4 N-gram 权重路径 (--ngram)
     #[serde(deserialize_with = "string_or_number")]
     pub ngram: String,
+    /// Strata 0.2.30+ Qwen4 引擎路由：""(自动) / "main"(STRATA_QWEN4_ON_MAIN=1 主引擎 RAM 卸载) / "q4_lite"(STRATA_QWEN4_ON_MAIN=0 独立引擎)
+    #[serde(deserialize_with = "string_or_number")]
+    pub qwen4_route: String,
+    /// Strata 0.2.30+ 专家卸载到内存时为操作系统预留的内存 GiB (STRATA_RAM_KEEP_GIB)
+    #[serde(deserialize_with = "string_or_number")]
+    pub ram_keep_gib: String,
 }
 
 /// 用户自定义调参预设（持久化在 models.json，可跨模型一键套用）。
@@ -795,16 +837,42 @@ where
     let Some(items) = value.as_array() else {
         return Ok(Vec::new());
     };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items.iter().filter(|item| item.is_object()) {
+        if let Ok(mut preset) = serde_json::from_value::<TunePreset>(item.clone()) {
+            preset.name = preset.name.trim().to_string();
+            preset.engine = preset.engine.trim().to_ascii_lowercase();
+            if preset.name.is_empty() {
+                continue;
+            }
+            if seen.insert((preset.engine.clone(), preset.name.to_ascii_lowercase())) {
+                out.push(preset);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn models_or_default<'de, D>(deserializer: D) -> Result<Vec<LlamaModel>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let Some(items) = value.as_array() else {
+        return Ok(Vec::new());
+    };
     Ok(items
         .iter()
-        .filter_map(|item| serde_json::from_value::<TunePreset>(item.clone()).ok())
+        .filter(|item| item.is_object())
+        .filter_map(|item| serde_json::from_value::<LlamaModel>(item.clone()).ok())
         .collect())
 }
 
 /// 模型库（多个 llama / Strata 模型及自定义调参预设）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelStore {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "models_or_default")]
     pub models: Vec<LlamaModel>,
     #[serde(default, deserialize_with = "presets_or_default")]
     pub presets: Vec<TunePreset>,
@@ -951,8 +1019,8 @@ impl ModelStore {
 mod tests {
     use super::*;
 
-    /// ModelParams 全部 49 个 JSON key（含 shard / ple_gguf / ngram）。
-    const PARAM_KEYS: [&str; 51] = [
+    /// ModelParams 全部 53 个 JSON key（含 shard / ple_gguf / ngram / qwen4_route / ram_keep_gib）。
+    const PARAM_KEYS: [&str; 53] = [
         "ctx",
         "ngl",
         "fa",
@@ -1004,6 +1072,8 @@ mod tests {
         "tune_allow_small",
         "ple_gguf",
         "ngram",
+        "qwen4_route",
+        "ram_keep_gib",
     ];
 
     #[test]
@@ -1386,5 +1456,63 @@ mod tests {
             assert_eq!(store.models.len(), 1, "presets shape: {malformed}");
             assert!(store.presets.is_empty(), "presets shape: {malformed}");
         }
+
+        // 单个损坏的 model 条目或损坏的 llama_profile/strata_profile 不应丢弃整个模型库
+        let partial_bad: ModelStore = serde_json::from_str(
+            r#"{"models":[null,"bad",{"name":"ok-model","path":"/models/ok.gguf","llama_profile":"corrupt","strata_profile":123}]}"#,
+        )
+        .unwrap();
+        assert_eq!(partial_bad.models.len(), 1);
+        assert_eq!(partial_bad.models[0].name, "ok-model");
+        assert!(partial_bad.models[0].llama_profile.is_none());
+        assert!(partial_bad.models[0].strata_profile.is_none());
+
+        // presets 反序列化时应过滤空白名称并按 (engine, name) 忽略大小写去重
+        let dup_presets: ModelStore = serde_json::from_str(
+            r#"{"models":[],"presets":[{"name":"  ","engine":"llama"},{"name":"Fast","engine":" LLAMA "},{"name":"fast","engine":"llama"},{"name":"Fast","engine":"STRATA"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(dup_presets.presets.len(), 2);
+        assert_eq!(dup_presets.presets[0].engine, "llama");
+        assert_eq!(dup_presets.presets[1].engine, "strata");
+    }
+
+    #[test]
+    fn test_seed_engine_respects_no_api_key_over_stale_key() {
+        let mut s = LlamaModel {
+            name: "StrataNoAuth".into(),
+            path: "E:/models/qwen4.gguf".into(),
+            arch: "qwen4exp".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                no_api_key: true,
+                api_key: "sk-stale-secret".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fb = s.prepare_llama_fallback_clone();
+        assert!(fb.params.no_api_key);
+        assert!(fb.params.api_key.is_empty());
+
+        assert_eq!(s.switch_engine("llama"), EngineSwitchResult::Seeded("llama"));
+        assert!(s.params.no_api_key);
+        assert!(s.params.api_key.is_empty());
+
+        let mut l = LlamaModel {
+            name: "LlamaNoAuth".into(),
+            path: "E:/models/qwen4.gguf".into(),
+            arch: "qwen3".into(),
+            engine: "llama".into(),
+            params: ModelParams {
+                no_api_key: true,
+                api_key: "sk-stale-llama".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(l.switch_engine("strata"), EngineSwitchResult::Seeded("strata"));
+        assert!(l.params.no_api_key);
+        assert!(l.params.api_key.is_empty());
     }
 }

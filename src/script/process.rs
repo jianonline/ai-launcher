@@ -419,9 +419,19 @@ fn is_dialog_script_path(path: &Path) -> bool {
     kind.is_some_and(|k| kind_group(k) == 0)
 }
 
+/// 收集仍在 `launch_pids` 中受保护条目的端口覆盖集合（先释放 `launch_pids` 锁再调用，避免嵌套锁）。
+fn collect_protected_ports(remaining_keys: &[String]) -> std::collections::HashSet<String> {
+    remaining_keys
+        .iter()
+        .filter_map(|k| port_override_for(k))
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 /// 停止由本启动器拉起的对话类脚本（scripts/llama 与 scripts/strata），避免统一路由冷启模型库模型时发生显存 OOM 或端口冲突。
 pub fn kill_owned_dialog_script_pids() -> bool {
-    let (pids, snap) = launch_pids()
+    let (pids, remaining_keys, snap) = launch_pids()
         .lock()
         .ok()
         .map(|mut g| {
@@ -440,27 +450,34 @@ pub fn kill_owned_dialog_script_pids() -> bool {
                     out.push((k, p));
                 }
             }
+            let remaining: Vec<String> = g.keys().cloned().collect();
             let snap = if out.is_empty() { None } else { Some(g.clone()) };
-            (out, snap)
+            (out, remaining, snap)
         })
         .unwrap_or_default();
     if let Some(s) = snap {
         save_launch_pids(&s);
     }
+    let protected_ports = collect_protected_ports(&remaining_keys);
     let mut killed_any = false;
     for (k, rec) in pids {
         let prev_port = port_override_for(&k);
+        let port_protected = prev_port
+            .as_deref()
+            .is_some_and(|pt| protected_ports.contains(pt.trim()));
         if launch_pid_still_ours(&rec) {
             kill_pid_tree(rec.pid);
             killed_any = true;
         }
-        if kill_recorded_port_owner(&k) {
+        if !port_protected && kill_recorded_port_owner(&k) {
             killed_any = true;
         }
         clear_port_override(&k);
         clear_launch_mark(&k);
-        if let Some(pt) = prev_port {
-            metrics::set_port_api_key(&pt, "");
+        if !port_protected {
+            if let Some(pt) = prev_port {
+                metrics::set_port_api_key(&pt, "");
+            }
         }
     }
     if killed_any {
@@ -476,7 +493,7 @@ pub fn kill_owned_model_pids() {
 
 /// 清理本启动器拉起的模型库进程，但跳过 `keep_names` 中的常驻小模型（忽略大小写）。
 pub fn kill_owned_model_pids_except(keep_names: &[String]) {
-    let (pids, snap) = launch_pids()
+    let (pids, remaining_keys, snap) = launch_pids()
         .lock()
         .ok()
         .map(|mut g| {
@@ -497,23 +514,32 @@ pub fn kill_owned_model_pids_except(keep_names: &[String]) {
                     out.push((k, p));
                 }
             }
+            let remaining: Vec<String> = g.keys().cloned().collect();
             let snap = if out.is_empty() { None } else { Some(g.clone()) };
-            (out, snap)
+            (out, remaining, snap)
         })
         .unwrap_or_default();
     if let Some(s) = snap {
         save_launch_pids(&s);
     }
+    let protected_ports = collect_protected_ports(&remaining_keys);
     for (k, rec) in pids {
         let prev_port = port_override_for(&k);
+        let port_protected = prev_port
+            .as_deref()
+            .is_some_and(|pt| protected_ports.contains(pt.trim()));
         if launch_pid_still_ours(&rec) {
             kill_pid_tree(rec.pid);
         }
-        kill_recorded_port_owner(&k);
+        if !port_protected {
+            kill_recorded_port_owner(&k);
+        }
         clear_port_override(&k);
         clear_launch_mark(&k);
-        if let Some(pt) = prev_port {
-            metrics::set_port_api_key(&pt, "");
+        if !port_protected {
+            if let Some(pt) = prev_port {
+                metrics::set_port_api_key(&pt, "");
+            }
         }
     }
     invalidate_port_cache();
@@ -1023,7 +1049,7 @@ fn cmd_port(cmd: &str) -> Option<String> {
                 }
             }
         }
-        if let Some(rest) = w.strip_prefix("--port=") {
+        if let Some(rest) = w.strip_prefix("--port=").or_else(|| w.strip_prefix("-p=")) {
             let v = rest.trim_matches('"').trim_matches('\'');
             if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
                 return Some(v.to_string());
@@ -1241,6 +1267,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     // 端口还没监听：再看引擎进程在不在，在就是加载中。
     // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
     // 恰好提到 llama-server / sd-server 的 shell、编辑器等无关进程。
+    let actual_port = actual.trim();
     let engine_alive = if !s.model_files.is_empty() {
         // 命令行里带着本脚本的全部模型文件才算「自己的」进程。
         // 但同一个 gguf 常被几个脚本共用（测试/对话各一条），子串判定会让
@@ -1252,7 +1279,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
                 && s.model_files
                     .iter()
                     .all(|f| cmd_low.contains(&f.to_ascii_lowercase()))
-                && cmd_port(cmd).is_none_or(|p| p == actual.as_str())
+                && cmd_port(cmd).is_none_or(|p| p == actual_port)
         })
     } else {
         match s.kind {
@@ -1268,7 +1295,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
                     && cl.contains("comfyui")
                     && cl.contains("main.py")
                     // 端口对得上才算：本机可能同时有 8081 和 8188 两个 ComfyUI
-                    && cmd_port(cmd).is_none_or(|p| p == actual.as_str())
+                    && cmd_port(cmd).is_none_or(|p| p == actual_port)
             }),
             ScriptKind::Diffusers => {
                 has_proc(procs, &["sd-server.exe", "sd-server", "sd.exe", "sd", "_saya-proxy"])
@@ -1278,7 +1305,7 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
                         let cl = cmd.to_ascii_lowercase();
                         (nl.starts_with("python") || nl.starts_with("pythonw"))
                             && (cl.contains("serve_saya.py") || cl.contains("diffusers"))
-                            && cmd_port(cmd).is_none_or(|p| p == actual.as_str())
+                            && cmd_port(cmd).is_none_or(|p| p == actual_port)
                     })
             }
             ScriptKind::Llama => has_proc(procs, &["llama-server.exe", "llama-server"]),
@@ -1420,7 +1447,13 @@ fn collect_listening_ports() -> Option<std::collections::HashMap<String, u32>> {
                 let Some(p) = it.next() else { continue };
                 if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
                     let pid = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-                    map.entry(p.to_string()).or_insert(pid);
+                    map.entry(p.to_string())
+                        .and_modify(|v| {
+                            if *v == 0 && pid != 0 {
+                                *v = pid;
+                            }
+                        })
+                        .or_insert(pid);
                 }
             }
         }
@@ -1473,7 +1506,13 @@ fn collect_listening_ports() -> Option<std::collections::HashMap<String, u32>> {
                     })
                     .unwrap_or(0);
                 if let Some(p) = local.rsplit(':').next() {
-                    map.entry(p.to_string()).or_insert(pid);
+                    map.entry(p.to_string())
+                        .and_modify(|v| {
+                            if *v == 0 && pid != 0 {
+                                *v = pid;
+                            }
+                        })
+                        .or_insert(pid);
                 }
             }
         }
@@ -1748,9 +1787,9 @@ pub fn model_running(model: &crate::model_store::LlamaModel, procs: &str) -> boo
     let key = format!("m:{}", model.name);
     let port_override = port_override_for(&key);
     let port = match &port_override {
-        Some(p) => p.clone(),
-        None if model.port.is_empty() => model_default_port(model).to_string(),
-        None => model.port.clone(),
+        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+        _ if model.port.trim().is_empty() => model_default_port(model).to_string(),
+        _ => model.port.trim().to_string(),
     };
     let pids = listening_port_pids();
     let Some(&pid) = pids.get(port.trim()) else {
@@ -1836,6 +1875,13 @@ mod process_tests {
         ));
         // 畸形输出安全返回 false
         assert!(!parse_linux_proc_stat_pgrp_alive("malformed", 4000));
+    }
+
+    #[test]
+    fn test_cmd_port_parses_short_equals_and_quoted() {
+        assert_eq!(cmd_port("llama-server -p=8088 -m a.gguf").as_deref(), Some("8088"));
+        assert_eq!(cmd_port("llama-server --port=\"8090\" -m a.gguf").as_deref(), Some("8090"));
+        assert_eq!(cmd_port("llama-server -p 8091 -m a.gguf").as_deref(), Some("8091"));
     }
 }
 

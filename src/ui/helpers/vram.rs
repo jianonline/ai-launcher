@@ -2,8 +2,9 @@
 
 use crate::*;
 
-/// 解析分片 GGUF 文件名：`*-<idx>-of-<total>.gguf`，返回 `(prefix, idx, total, width, ext)`。
-pub(crate) fn parse_gguf_shard_parts(name: &str) -> Option<(String, u32, u32, usize, String)> {
+/// 解析分片 GGUF 文件名：`*-<idx>-of-<total>.gguf`，保留原文件名中的 `-of-` 大小写，
+/// 返回 `(prefix, idx, total, width, of_sep, ext)`。
+fn parse_gguf_shard_parts_with_sep(name: &str) -> Option<(String, u32, u32, usize, String, String)> {
     let low = name.to_ascii_lowercase();
     let ext_idx = low.rfind(".gguf")?;
     if ext_idx + 5 != low.len() {
@@ -14,6 +15,7 @@ pub(crate) fn parse_gguf_shard_parts(name: &str) -> Option<(String, u32, u32, us
     // 不区分大小写定位 `-of-`（兼容 `-Of-` / `-OF-` 等混合大小写），再从原 name 切片保留大小写
     let of_pos = stem_low.rfind("-of-")?;
     let before_of = &stem[..of_pos];
+    let of_sep = &stem[of_pos..of_pos + 4];
     let total_str = &stem[of_pos + 4..];
     if total_str.is_empty() || !total_str.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -29,7 +31,12 @@ pub(crate) fn parse_gguf_shard_parts(name: &str) -> Option<(String, u32, u32, us
     }
     let width = idx_str.len().max(total_str.len());
     let ext = name[ext_idx..].to_string();
-    Some((prefix.to_string(), idx, total, width, ext))
+    Some((prefix.to_string(), idx, total, width, of_sep.to_string(), ext))
+}
+
+/// 解析分片 GGUF 文件名：`*-<idx>-of-<total>.gguf`，返回 `(prefix, idx, total, width, ext)`。
+pub(crate) fn parse_gguf_shard_parts(name: &str) -> Option<(String, u32, u32, usize, String)> {
+    parse_gguf_shard_parts_with_sep(name).map(|(p, i, t, w, _, ext)| (p, i, t, w, ext))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,12 +49,16 @@ pub(crate) struct GgufShardStatus {
 /// 检查分片 GGUF（`*-00001-of-0000N.gguf`）同目录下 1..=N 全部分片是否完整。
 pub(crate) fn check_gguf_shards(p: &std::path::Path) -> Option<GgufShardStatus> {
     let name = p.file_name().and_then(|n| n.to_str())?;
-    let (prefix, _, total, width, ext) = parse_gguf_shard_parts(name)?;
+    let (prefix, _, total, width, of_sep, ext) = parse_gguf_shard_parts_with_sep(name)?;
     let dir = p.parent()?;
     let mut present = 0u32;
     let mut missing = Vec::new();
     for i in 1..=total {
-        let shard_name = format!("{}-{:0width$}-of-{:0width$}{}", prefix, i, total, ext, width = width);
+        let shard_name = format!(
+            "{}-{:0width$}{}{:0width$}{}",
+            prefix, i, of_sep, total, ext,
+            width = width
+        );
         if dir.join(shard_name).is_file() {
             present += 1;
         } else {
@@ -72,12 +83,19 @@ pub(crate) fn model_has_external_shard(m: &model_store::LlamaModel) -> bool {
 
 /// 文件名是否属于「常驻内存的查表类伴随文件」（N-gram 预测表 / PLE 逐层嵌入表），这类文件不占显存。
 pub(crate) fn is_ram_table_companion_path(path: &str) -> bool {
-    let name = std::path::Path::new(path.trim())
-        .file_name()
-        .and_then(|n| n.to_str())
+    let name = path
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    name.contains("ngram") || name.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "ple")
+    name.contains("ngram")
+        || name.contains("n-gram")
+        || name.contains("n_gram")
+        || name.contains("ngrm")
+        || name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "ple")
 }
 
 /// 估算真正占 GPU 显存的权重字节与常驻主机内存的查表字节：`(gpu_weight_bytes, host_ram_table_bytes)`。
@@ -94,12 +112,16 @@ pub(crate) fn estimate_gpu_weight_bytes(
     let mut main_shards_norm: Vec<String> = Vec::new();
     let mut shard2_norm = String::new();
     if let Some(fname) = std::path::Path::new(&m.path).file_name().and_then(|n| n.to_str()) {
-        if let Some((prefix, _, total, width, ext)) = parse_gguf_shard_parts(fname) {
+        if let Some((prefix, _, total, width, of_sep, ext)) = parse_gguf_shard_parts_with_sep(fname) {
             if let Some(dir) = std::path::Path::new(&m.path).parent() {
                 let mk = |i: u32| {
-                    dir.join(format!("{}-{:0width$}-of-{:0width$}{}", prefix, i, total, ext, width = width))
-                        .to_string_lossy()
-                        .to_string()
+                    dir.join(format!(
+                        "{}-{:0width$}{}{:0width$}{}",
+                        prefix, i, of_sep, total, ext,
+                        width = width
+                    ))
+                    .to_string_lossy()
+                    .to_string()
                 };
                 for i in 1..=total {
                     main_shards_norm.push(script::norm_path_cmp(&mk(i)));
@@ -128,6 +150,9 @@ pub(crate) fn estimate_gpu_weight_bytes(
                 }
             }
         }
+    }
+    if main_shards_norm.is_empty() && !m.path.trim().is_empty() {
+        main_shards_norm.push(script::norm_path_cmp(&m.path));
     }
     // 累加所有互不重复的常驻内存表伴随文件（如 ple_gguf + ngram 为不同文件时累加）；
     // 去重只按归一化路径：shard2 若已作为内存表计入，先 push 进 counted_ram，
@@ -231,7 +256,7 @@ pub(crate) fn total_model_file_size(p: &std::path::Path) -> u64 {
     let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
         return single;
     };
-    let Some((prefix, _, total, width, ext)) = parse_gguf_shard_parts(name) else {
+    let Some((prefix, _, total, width, of_sep, ext)) = parse_gguf_shard_parts_with_sep(name) else {
         return single;
     };
     let Some(dir) = p.parent() else {
@@ -239,7 +264,11 @@ pub(crate) fn total_model_file_size(p: &std::path::Path) -> u64 {
     };
     let mut sum = 0u64;
     for i in 1..=total {
-        let shard_name = format!("{}-{:0width$}-of-{:0width$}{}", prefix, i, total, ext, width = width);
+        let shard_name = format!(
+            "{}-{:0width$}{}{:0width$}{}",
+            prefix, i, of_sep, total, ext,
+            width = width
+        );
         let shard_path = dir.join(shard_name);
         if let Ok(sm) = std::fs::metadata(&shard_path) {
             if sm.is_file() {
@@ -323,6 +352,8 @@ pub(crate) fn recommend_optimal_params_with_strata_caps(
             p.kv = "int8".to_string();
             if allow_strata_inkling_flags {
                 p.kv_offload = "auto".to_string();
+            } else {
+                p.qwen4_route.clear();
             }
             p.kv_resident.clear();
             if allow_strata_inkling_flags {
@@ -335,6 +366,8 @@ pub(crate) fn recommend_optimal_params_with_strata_caps(
             p.kv = "q4_0".to_string();
             if allow_strata_inkling_flags {
                 p.kv_offload = "auto".to_string();
+            } else {
+                p.qwen4_route.clear();
             }
             p.kv_resident.clear();
             if allow_strata_inkling_flags {
@@ -356,7 +389,21 @@ pub(crate) fn recommend_optimal_params_with_strata_caps(
             if has_mmproj && !p.vision.trim().eq_ignore_ascii_case("off") {
                 p.vision = "cpu".to_string();
             }
-            if allow_strata_kv_resident {
+            let use_qwen4_main = !allow_strata_inkling_flags && headroom_gb < 0.0;
+            if use_qwen4_main {
+                p.qwen4_route = "main".to_string();
+                if p.ram_keep_gib.trim().is_empty() {
+                    p.ram_keep_gib = "4".to_string();
+                }
+            } else if !allow_strata_inkling_flags {
+                p.qwen4_route.clear();
+            }
+            if use_qwen4_main {
+                crate::tf!(
+                    "32K + q4_0 KV + 主引擎 RAM 卸载（适配 {}G 显存）",
+                    format!("{:.0}", total_gb)
+                )
+            } else if allow_strata_kv_resident {
                 crate::tf!("32K + q4_0 KV + 8K 常驻显存（适配 {}G 显存）", format!("{:.0}", total_gb))
             } else {
                 crate::tf!("32K + q4_0 KV（适配 {}G 显存）", format!("{:.0}", total_gb))
@@ -447,6 +494,102 @@ mod vram_tests {
         };
         let (rec, _) = recommend_optimal_params(&base, 14 * 1024 * 1024 * 1024, false, None, 16.0, false);
         assert!(rec.n_cpu_moe.is_empty(), "非 MoE 显存紧张分支应清除残留 n_cpu_moe");
+    }
+
+    #[test]
+    fn test_estimate_gpu_weight_bytes_single_file_does_not_double_count_self_shard() {
+        let path = if cfg!(windows) {
+            r"E:\models\qwen3-32b.gguf"
+        } else {
+            "/models/qwen3-32b.gguf"
+        };
+        let m = crate::model_store::LlamaModel {
+            name: "Qwen3-32B".into(),
+            path: path.into(),
+            ..Default::default()
+        };
+        let params = ModelParams {
+            shard: path.into(),
+            ..Default::default()
+        };
+        let (gpu_w, ram_tbl) = super::estimate_gpu_weight_bytes(&m, &params, 18_000, |_| 18_000);
+        assert_eq!(gpu_w, 18_000, "单文件模型 shard 指向自身时不应重复累加显存权重");
+        assert_eq!(ram_tbl, 0);
+    }
+
+    #[test]
+    fn test_mixed_case_of_shard_check_and_total_size() {
+        let base = std::env::temp_dir().join(format!("ai-launcher-mixed-of-{}", std::process::id()));
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        let s1 = base.join("Mix-00001-Of-00002.gguf");
+        let s2 = base.join("Mix-00002-Of-00002.gguf");
+        let _ = std::fs::write(&s1, vec![b'a'; 12]);
+        let _ = std::fs::write(&s2, vec![b'b'; 28]);
+        let st = super::check_gguf_shards(&s1).unwrap();
+        assert_eq!(st.total, 2);
+        assert_eq!(st.present, 2);
+        assert!(st.missing.is_empty());
+        assert_eq!(super::total_model_file_size(&s1), 40);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_recommend_optimal_params_qwen4_main_offload_and_clear() {
+        let base = ModelParams::default();
+        // 16G 显存跑 18G Qwen4 模型（headroom < 0）-> 推荐主引擎 RAM 卸载 + 4G 预留
+        let (tight, desc) = super::recommend_optimal_params_with_strata_caps(
+            &base,
+            18 * 1024 * 1024 * 1024,
+            false,
+            None,
+            16.0,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(tight.qwen4_route, "main");
+        assert_eq!(tight.ram_keep_gib, "4");
+        assert!(desc.contains("主引擎") || desc.contains("main-engine"), "{desc}");
+
+        // 显存紧平衡（16G 跑 13.5G 模型，headroom 处于 0..2.5 之间）-> 同样应清除残留主引擎路由
+        let (mid, _) = super::recommend_optimal_params_with_strata_caps(
+            &tight,
+            (13.5 * 1024.0 * 1024.0 * 1024.0) as u64,
+            false,
+            None,
+            16.0,
+            true,
+            false,
+            false,
+        );
+        assert!(mid.qwen4_route.is_empty(), "headroom >= 0 时应清除残留 qwen4_route");
+
+        // 显存充足（32G 跑 15G 模型，headroom >= 2.5）-> 清除残留主引擎路由，交回自动判定
+        let (ample, _) = super::recommend_optimal_params_with_strata_caps(
+            &tight,
+            15 * 1024 * 1024 * 1024,
+            false,
+            None,
+            32.0,
+            true,
+            false,
+            false,
+        );
+        assert!(ample.qwen4_route.is_empty(), "显存充足时应清除 qwen4_route");
+    }
+
+    #[test]
+    fn test_is_ram_table_companion_path_variants_and_win_backslash() {
+        assert!(super::is_ram_table_companion_path(r"D:\models\Qwen4-35B-n-gram.gguf"));
+        assert!(super::is_ram_table_companion_path(r"D:\models\Qwen4_n_gram.gguf"));
+        assert!(super::is_ram_table_companion_path(r"D:\models\Qwen4-ngrm.gguf"));
+        assert!(super::is_ram_table_companion_path(r"D:\models\Qwen4-PLE.gguf"));
+        assert!(
+            !super::is_ram_table_companion_path(r"D:\ple\Qwen4-35B-Q4_K_M.gguf"),
+            "父目录名包含 ple 时不应把常规模型分片误判为 RAM 查表"
+        );
     }
 }
 

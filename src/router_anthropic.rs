@@ -87,10 +87,15 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                                         "image_url": {"url": url}
                                     }));
                                 }
-                            } else if let Some(data) = src.get("data").and_then(|x| x.as_str()) {
+                            } else if let Some(data) = src
+                                .get("data")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
                                 let media = src
                                     .get("media_type")
                                     .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
                                     .unwrap_or("image/png");
                                 has_image = true;
                                 text_parts.push(serde_json::json!({
@@ -101,12 +106,25 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                         }
                     }
                     "tool_use" => {
-                        let id = b.get("id").and_then(|x| x.as_str()).unwrap_or("call_1");
-                        let name = b.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                        let args_str = b
-                            .get("input")
-                            .map(|x| x.to_string())
-                            .unwrap_or_else(|| "{}".to_string());
+                        let name = b
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let id = b
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("call_{}", tool_calls.len() + 1));
+                        let args_str = match b.get("input") {
+                            Some(v) if v.is_object() => v.to_string(),
+                            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                            _ => "{}".to_string(),
+                        };
                         tool_calls.push(serde_json::json!({
                             "id": id,
                             "type": "function",
@@ -117,12 +135,24 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                         let call_id = b
                             .get("tool_use_id")
                             .and_then(|x| x.as_str())
-                            .unwrap_or("call_1");
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("call_{}", tool_results.len() + 1));
                         let mut res_text = match b.get("content") {
                             Some(serde_json::Value::String(s)) => s.clone(),
                             Some(serde_json::Value::Array(items)) => items
                                 .iter()
                                 .filter_map(|i| {
+                                    if i.get("type").and_then(|t| t.as_str()) == Some("image") {
+                                        let media = i
+                                            .pointer("/source/media_type")
+                                            .and_then(|m| m.as_str())
+                                            .filter(|s| !s.is_empty());
+                                        return Some(match media {
+                                            Some(m) => format!("[image: {}]", m),
+                                            None => "[image]".to_string(),
+                                        });
+                                    }
                                     i.get("text")
                                         .and_then(|t| t.as_str())
                                         .map(|s| s.to_string())
@@ -130,8 +160,8 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
                                 })
                                 .collect::<Vec<_>>()
                                 .join("\n"),
+                            Some(serde_json::Value::Null) | None => String::new(),
                             Some(other) => other.to_string(),
-                            None => String::new(),
                         };
                         if b.get("is_error").and_then(|x| x.as_bool()) == Some(true) {
                             res_text = if res_text.is_empty() {
@@ -194,18 +224,30 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
         out.insert("top_p".into(), serde_json::json!(tp));
     }
     if let Some(stops) = v.get("stop_sequences").and_then(|x| x.as_array()) {
-        if !stops.is_empty() {
-            out.insert("stop".into(), serde_json::Value::Array(stops.clone()));
+        let valid_stops: Vec<serde_json::Value> = stops
+            .iter()
+            .filter_map(|x| {
+                x.as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| serde_json::Value::String(s.to_string()))
+            })
+            .collect();
+        if !valid_stops.is_empty() {
+            out.insert("stop".into(), serde_json::Value::Array(valid_stops));
         }
     }
     if let Some(tools) = v.get("tools").and_then(|x| x.as_array()) {
         let oa_tools: Vec<serde_json::Value> = tools
             .iter()
             .filter_map(|t| {
-                let name = t.get("name")?.as_str()?;
+                let name = t.get("name")?.as_str()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
                 let desc = t.get("description").and_then(|x| x.as_str()).unwrap_or("");
                 let params = t
                     .get("input_schema")
+                    .filter(|x| x.is_object())
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
                 Some(serde_json::json!({
@@ -230,6 +272,7 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
             Some("tool") => tc
                 .get("name")
                 .and_then(|x| x.as_str())
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|name| {
                     serde_json::json!({
@@ -263,6 +306,17 @@ fn map_finish_reason(reason: Option<&str>) -> &'static str {
     }
 }
 
+fn extract_non_empty_reasoning(obj: &serde_json::Value) -> Option<&str> {
+    obj.get("reasoning_content")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("reasoning")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        })
+}
+
 /// 将非流式 OpenAI 响应 JSON 转译为 Anthropic `/v1/messages` 响应 JSON。
 pub(crate) fn openai_to_anthropic_response(
     openai_json: &[u8],
@@ -273,7 +327,12 @@ pub(crate) fn openai_to_anthropic_response(
     let id = v
         .get("id")
         .and_then(|x| x.as_str())
-        .map(|s| format!("msg_{}", s.strip_prefix("chatcmpl-").unwrap_or(s)))
+        .map(|s| {
+            let t = s.trim();
+            t.strip_prefix("chatcmpl-").unwrap_or(t)
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("msg_{}", s))
         .unwrap_or_else(|| "msg_local".to_string());
     let choice = v.pointer("/choices/0");
     let msg = choice.and_then(|c| c.get("message"));
@@ -283,34 +342,46 @@ pub(crate) fn openai_to_anthropic_response(
 
     let mut content: Vec<serde_json::Value> = Vec::new();
     let mut has_tool_use = false;
-    if let Some(reason) = msg
-        .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(reason) = msg.and_then(extract_non_empty_reasoning) {
         content.push(serde_json::json!({"type": "thinking", "thinking": reason}));
     }
-    if let Some(txt) = msg
-        .and_then(|m| m.get("content"))
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        content.push(serde_json::json!({"type": "text", "text": txt}));
+    if let Some(cval) = msg.and_then(|m| m.get("content")) {
+        if let Some(txt) = cval.as_str().filter(|s| !s.is_empty()) {
+            content.push(serde_json::json!({"type": "text", "text": txt}));
+        } else if let Some(parts) = cval.as_array() {
+            let joined = parts
+                .iter()
+                .filter_map(|p| {
+                    p.as_str()
+                        .or_else(|| p.get("text").and_then(|t| t.as_str()))
+                })
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !joined.is_empty() {
+                content.push(serde_json::json!({"type": "text", "text": joined}));
+            }
+        }
     }
     if let Some(tcs) = msg
         .and_then(|m| m.get("tool_calls"))
         .and_then(|x| x.as_array())
     {
         for (i, tc) in tcs.iter().enumerate() {
-            let cid = tc
-                .get("id")
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("toolu_{}", i));
             let name = tc
                 .pointer("/function/name")
                 .and_then(|x| x.as_str())
+                .map(str::trim)
                 .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let cid = tc
+                .get("id")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("toolu_{}", i));
             let input: serde_json::Value = match tc.pointer("/function/arguments") {
                 Some(serde_json::Value::Object(obj)) => serde_json::Value::Object(obj.clone()),
                 Some(serde_json::Value::String(s)) => {
@@ -417,18 +488,26 @@ pub(crate) fn proxy_anthropic_non_stream(
     if raw.len() > MAX_ANTH_NON_STREAM_BYTES {
         return Err("Upstream response too large".into());
     }
-    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err("Upstream returned invalid HTTP response".into());
+    let mut rest = raw.as_slice();
+    let (hdr_str, status_code, body_slice) = loop {
+        let Some(hdr_end) = rest.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Err("Upstream returned invalid HTTP response".into());
+        };
+        let hdr_cow = String::from_utf8_lossy(&rest[..hdr_end]);
+        let code = hdr_cow
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(502);
+        let after = &rest[hdr_end + 4..];
+        if (100..200).contains(&code) {
+            rest = after;
+            continue;
+        }
+        break (hdr_cow.into_owned(), code, after);
     };
-    let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
-    let status_code = hdr_str
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(502);
     let is_chunked = crate::router::headers_have_chunked(&hdr_str);
-    let body_slice = &raw[hdr_end + 4..];
     let decoded_body;
     let body_bytes = if is_chunked {
         decoded_body = crate::router::try_decode_chunked_bytes(body_slice)
@@ -527,35 +606,41 @@ pub(crate) fn proxy_anthropic_stream(
     let upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
     let mut reader = BufReader::new(upstream);
     let mut line_bytes = Vec::with_capacity(256);
-    let n_status = read_line_capped(&mut reader, &mut line_bytes, MAX_ANTH_HEADER_LINE_BYTES)
-        .map_err(|e| format!("read upstream status failed: {}", e))?;
-    let status_line = String::from_utf8_lossy(&line_bytes).into_owned();
-    if n_status == 0 || status_line.trim().is_empty() {
-        return Err("Upstream closed connection without sending HTTP response".into());
-    }
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(502);
-    // 读取响应头并检测 Transfer-Encoding: chunked
-    let mut resp_headers = String::new();
-    loop {
-        match read_line_capped(&mut reader, &mut line_bytes, MAX_ANTH_HEADER_LINE_BYTES) {
-            Ok(0) => break,
-            Ok(_) => {
-                let h = String::from_utf8_lossy(&line_bytes);
-                if h.trim().is_empty() {
-                    break;
-                }
-                resp_headers.push_str(&h);
-                if resp_headers.len() > MAX_ANTH_HEADER_LINE_BYTES {
-                    return Err("Upstream response headers too large".into());
-                }
-            }
-            Err(e) => return Err(format!("read upstream headers failed: {}", e)),
+    let (status_code, resp_headers) = loop {
+        let n_status = read_line_capped(&mut reader, &mut line_bytes, MAX_ANTH_HEADER_LINE_BYTES)
+            .map_err(|e| format!("read upstream status failed: {}", e))?;
+        let status_line = String::from_utf8_lossy(&line_bytes).into_owned();
+        if n_status == 0 || status_line.trim().is_empty() {
+            return Err("Upstream closed connection without sending HTTP response".into());
         }
-    }
+        let code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(502);
+        // 读取响应头并检测 Transfer-Encoding: chunked
+        let mut hdrs = String::new();
+        loop {
+            match read_line_capped(&mut reader, &mut line_bytes, MAX_ANTH_HEADER_LINE_BYTES) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let h = String::from_utf8_lossy(&line_bytes);
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    hdrs.push_str(&h);
+                    if hdrs.len() > MAX_ANTH_HEADER_LINE_BYTES {
+                        return Err("Upstream response headers too large".into());
+                    }
+                }
+                Err(e) => return Err(format!("read upstream headers failed: {}", e)),
+            }
+        }
+        if (100..200).contains(&code) {
+            continue;
+        }
+        break (code, hdrs);
+    };
     let is_chunked = crate::router::headers_have_chunked(&resp_headers);
     let mut body_reader: Box<dyn BufRead> = if is_chunked {
         Box::new(BufReader::new(crate::router::ChunkedReader::new(reader)))
@@ -627,12 +712,17 @@ pub(crate) fn proxy_anthropic_stream(
     let mut active = ActiveBlock::None;
     // OpenAI tool_calls[].index -> Anthropic content block index（支持并发多工具与交错分片）
     let mut tool_blocks: BTreeMap<usize, usize> = BTreeMap::new();
+    // 兼容先下发 id、后续 chunk 才补 function.name 的流式后端，避免丢失上游 call_id
+    let mut pending_tool_ids: BTreeMap<usize, String> = BTreeMap::new();
     let mut emitted_tool_use = false;
     let mut stop_reason: &'static str = "end_turn";
     let mut in_tokens: Option<u64> = None;
     let mut out_tokens: u64 = 0;
 
-    let close_tool_blocks = |client: &mut TcpStream, tool_blocks: &mut BTreeMap<usize, usize>| -> bool {
+    let close_tool_blocks = |client: &mut TcpStream,
+                             tool_blocks: &mut BTreeMap<usize, usize>,
+                             pending_tool_ids: &mut BTreeMap<usize, String>|
+     -> bool {
         let mut idxs: Vec<usize> = tool_blocks.values().copied().collect();
         idxs.sort_unstable();
         let mut ok = true;
@@ -647,6 +737,7 @@ pub(crate) fn proxy_anthropic_stream(
             }
         }
         tool_blocks.clear();
+        pending_tool_ids.clear();
         ok
     };
 
@@ -683,13 +774,10 @@ pub(crate) fn proxy_anthropic_stream(
                     stop_reason = map_finish_reason(Some(fr));
                 }
                 if let Some(delta) = chunk.pointer("/choices/0/delta") {
-                    if let Some(rc) = delta
-                        .get("reasoning_content")
-                        .or_else(|| delta.get("reasoning"))
-                        .and_then(|x| x.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !tool_blocks.is_empty() && !close_tool_blocks(client, &mut tool_blocks) {
+                    if let Some(rc) = extract_non_empty_reasoning(delta) {
+                        if !tool_blocks.is_empty()
+                            && !close_tool_blocks(client, &mut tool_blocks, &mut pending_tool_ids)
+                        {
                             client_alive = false;
                             break 'stream;
                         }
@@ -742,7 +830,9 @@ pub(crate) fn proxy_anthropic_stream(
                         .and_then(|x| x.as_str())
                         .filter(|s| !s.is_empty())
                     {
-                        if !tool_blocks.is_empty() && !close_tool_blocks(client, &mut tool_blocks) {
+                        if !tool_blocks.is_empty()
+                            && !close_tool_blocks(client, &mut tool_blocks, &mut pending_tool_ids)
+                        {
                             client_alive = false;
                             break 'stream;
                         }
@@ -790,7 +880,11 @@ pub(crate) fn proxy_anthropic_stream(
                             break 'stream;
                         }
                     }
-                    if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                    if let Some(tcs) = delta
+                        .get("tool_calls")
+                        .and_then(|x| x.as_array())
+                        .filter(|a| !a.is_empty())
+                    {
                         if let ActiveBlock::Thinking(i) | ActiveBlock::Text(i) = active {
                             if !write_sse_event(
                                 client,
@@ -817,23 +911,28 @@ pub(crate) fn proxy_anthropic_stream(
                                     }
                                 }
                             };
+                            if let Some(id_str) = tc
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                pending_tool_ids.insert(oa_idx, id_str.to_string());
+                            }
                             if let std::collections::btree_map::Entry::Vacant(e) =
                                 tool_blocks.entry(oa_idx)
                             {
                                 if let Some(name) = tc
                                     .pointer("/function/name")
                                     .and_then(|x| x.as_str())
+                                    .map(str::trim)
                                     .filter(|s| !s.is_empty())
                                 {
                                     let i = next_idx;
                                     next_idx += 1;
                                     e.insert(i);
                                     emitted_tool_use = true;
-                                    let cid = tc
-                                        .get("id")
-                                        .and_then(|x| x.as_str())
-                                        .filter(|s| !s.is_empty())
-                                        .map(|s| s.to_string())
+                                    let cid = pending_tool_ids
+                                        .remove(&oa_idx)
                                         .unwrap_or_else(|| format!("toolu_{}", i));
                                     if !write_sse_event(
                                         client,
@@ -911,7 +1010,7 @@ pub(crate) fn proxy_anthropic_stream(
         }
     }
     if client_alive && !tool_blocks.is_empty() {
-        client_alive = close_tool_blocks(client, &mut tool_blocks);
+        client_alive = close_tool_blocks(client, &mut tool_blocks, &mut pending_tool_ids);
     }
     if emitted_tool_use && stop_reason == "end_turn" {
         stop_reason = "tool_use";
@@ -1085,6 +1184,104 @@ mod tests {
         let out = openai_to_anthropic_response(&serde_json::to_vec(&oa).unwrap(), "M1").unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["id"], "msg_abc");
+
+        // reasoning_content 为 null 或空串时不应遮蔽 reasoning 字段
+        let oa_null_rc = serde_json::json!({
+            "id": "chatcmpl-r1",
+            "choices": [{"message": {"reasoning_content": null, "reasoning": "fallback thought", "content": "hi"}}]
+        });
+        let out_r1 = openai_to_anthropic_response(&serde_json::to_vec(&oa_null_rc).unwrap(), "M1").unwrap();
+        let vr1: serde_json::Value = serde_json::from_slice(&out_r1).unwrap();
+        assert_eq!(vr1["content"][0]["type"], "thinking");
+        assert_eq!(vr1["content"][0]["thinking"], "fallback thought");
+
+        let oa_empty_rc = serde_json::json!({
+            "id": "chatcmpl-r2",
+            "choices": [{"message": {"reasoning_content": "", "reasoning": "second thought", "content": "hi"}}]
+        });
+        let out_r2 = openai_to_anthropic_response(&serde_json::to_vec(&oa_empty_rc).unwrap(), "M1").unwrap();
+        let vr2: serde_json::Value = serde_json::from_slice(&out_r2).unwrap();
+        assert_eq!(vr2["content"][0]["type"], "thinking");
+        assert_eq!(vr2["content"][0]["thinking"], "second thought");
+
+        // 空 id / 空 tool_call id 应回退到有效非空唯一 ID
+        let oa_empty_ids = serde_json::json!({
+            "id": "chatcmpl-",
+            "choices": [{"message": {"tool_calls": [
+                {"id": "", "function": {"name": "f1", "arguments": "{}"}},
+                {"function": {"name": "f2", "arguments": "{}"}}
+            ]}}]
+        });
+        let out_ids = openai_to_anthropic_response(&serde_json::to_vec(&oa_empty_ids).unwrap(), "M1").unwrap();
+        let vids: serde_json::Value = serde_json::from_slice(&out_ids).unwrap();
+        assert_eq!(vids["id"], "msg_local");
+        assert_eq!(vids["content"][0]["id"], "toolu_0");
+        assert_eq!(vids["content"][1]["id"], "toolu_1");
+
+        let req_multi_empty = serde_json::json!({
+            "model": "M1",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "", "name": "f1", "input": {}},
+                    {"type": "tool_use", "name": "f2", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "", "content": "r1"},
+                    {"type": "tool_result", "content": "r2"}
+                ]}
+            ]
+        });
+        let (oa_req, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req_multi_empty).unwrap()).unwrap();
+        let vreq: serde_json::Value = serde_json::from_slice(&oa_req).unwrap();
+        assert_eq!(vreq["messages"][0]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(vreq["messages"][0]["tool_calls"][1]["id"], "call_2");
+        assert_eq!(vreq["messages"][1]["tool_call_id"], "call_1");
+        assert_eq!(vreq["messages"][2]["tool_call_id"], "call_2");
+
+        // null input / null tool_result content / null input_schema 不得被序列化为 "null" 或透传 null
+        let req_nulls = serde_json::json!({
+            "model": "M1",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "c1", "name": "f1", "input": null}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": null}
+                ]}
+            ],
+            "tools": [{"name": "f1", "input_schema": null}]
+        });
+        let (oa_nulls, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req_nulls).unwrap()).unwrap();
+        let vn: serde_json::Value = serde_json::from_slice(&oa_nulls).unwrap();
+        assert_eq!(vn["messages"][0]["tool_calls"][0]["function"]["arguments"], "{}");
+        assert_eq!(vn["messages"][1]["content"], "");
+        assert_eq!(vn["tools"][0]["function"]["parameters"]["type"], "object");
+
+        // 空 base64 图片数据与空工具名应被跳过；后端数组形式 content 应正常合并
+        let req_edge = serde_json::json!({
+            "model": "M1",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "", "data": ""}}
+                ]
+            }],
+            "tools": [{"name": "  "}, {"name": "valid_tool"}]
+        });
+        let (oa_edge, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req_edge).unwrap()).unwrap();
+        let ve: serde_json::Value = serde_json::from_slice(&oa_edge).unwrap();
+        assert_eq!(ve["messages"][0]["content"], "hi");
+        assert_eq!(ve["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(ve["tools"][0]["function"]["name"], "valid_tool");
+
+        let oa_arr_resp = serde_json::json!({
+            "id": "chatcmpl-arr",
+            "choices": [{"message": {"content": [{"type": "text", "text": "line1"}, {"type": "text", "text": "line2"}]}}]
+        });
+        let anth_arr = openai_to_anthropic_response(&serde_json::to_vec(&oa_arr_resp).unwrap(), "M1").unwrap();
+        let va: serde_json::Value = serde_json::from_slice(&anth_arr).unwrap();
+        assert_eq!(va["content"][0]["text"], "line1\nline2");
     }
 
     #[test]
@@ -1124,5 +1321,78 @@ mod tests {
 
         proxy_t.join().unwrap();
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_anthropic_tool_result_image_compacted_and_stop_sequences_filtered() {
+        let req = serde_json::json!({
+            "model": "M1",
+            "stop_sequences": ["", null, 123, "</done>"],
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "c1",
+                    "content": [
+                        {"type": "text", "text": "screenshot:"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA_HUGE_BASE64_PAYLOAD"}}
+                    ]
+                }]
+            }]
+        });
+        let (oa_bytes, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req).unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
+        assert_eq!(v["messages"][0]["content"], "screenshot:\n[image: image/png]");
+        assert!(!v["messages"][0]["content"].as_str().unwrap().contains("AAAA_HUGE_BASE64_PAYLOAD"));
+        assert_eq!(v["stop"], serde_json::json!(["</done>"]));
+    }
+
+    #[test]
+    fn test_empty_tool_name_skipped_in_request_and_response() {
+        let req = serde_json::json!({
+            "model": "M1",
+            "tool_choice": {"type": "tool", "name": "   "},
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "bad1", "name": "   ", "input": {}},
+                    {"type": "tool_use", "id": "ok1", "name": "read_file", "input": {"path": "a.rs"}}
+                ]
+            }]
+        });
+        let (oa_bytes, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req).unwrap()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
+        assert!(v.get("tool_choice").is_none());
+        let tcs = v["messages"][0]["tool_calls"].as_array().unwrap();
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0]["id"], "ok1");
+        assert_eq!(tcs[0]["function"]["name"], "read_file");
+
+        let req_trim = serde_json::json!({
+            "model": "M1",
+            "tool_choice": {"type": "tool", "name": "  read_file  "},
+            "messages": []
+        });
+        let (oa_trim, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req_trim).unwrap()).unwrap();
+        let vt: serde_json::Value = serde_json::from_slice(&oa_trim).unwrap();
+        assert_eq!(vt["tool_choice"]["function"]["name"], "read_file");
+
+        let oa_resp = serde_json::json!({
+            "id": "chatcmpl-empty-tc",
+            "choices": [{
+                "message": {
+                    "content": "done",
+                    "tool_calls": [
+                        {"id": "call_empty", "function": {"name": " ", "arguments": "{}"}}
+                    ]
+                },
+                "finish_reason": "stop"
+            }]
+        });
+        let anth_bytes = openai_to_anthropic_response(&serde_json::to_vec(&oa_resp).unwrap(), "M1").unwrap();
+        let anth: serde_json::Value = serde_json::from_slice(&anth_bytes).unwrap();
+        assert_eq!(anth["stop_reason"], "end_turn");
+        assert_eq!(anth["content"].as_array().unwrap().len(), 1);
+        assert_eq!(anth["content"][0]["type"], "text");
     }
 }

@@ -146,8 +146,14 @@ impl ComfyParams {
         if !self.reserve.trim().is_empty() {
             v.push(format!("--reserve-vram {}", self.reserve.trim()));
         }
-        if !self.attention.is_empty() {
-            v.push(format!("--use-{}-attention", self.attention));
+        match self.attention.as_str() {
+            "pytorch" | "split" | "quad" => {
+                v.push(format!("--use-{}-cross-attention", self.attention));
+            }
+            a if !a.is_empty() => {
+                v.push(format!("--use-{}-attention", a));
+            }
+            _ => {}
         }
         match self.cache.as_str() {
             "ram" => v.push("--cache-ram".into()),
@@ -245,7 +251,7 @@ impl ComfyParams {
                 "--reserve-vram" => {
                     if let Some(v) = toks.get(i + 1) {
                         if !is_flag(v) {
-                            p.reserve = v.clone();
+                            p.reserve = v.trim_matches('"').trim_matches('\'').to_string();
                             i += 1;
                         }
                     }
@@ -261,7 +267,7 @@ impl ComfyParams {
                 "--preview-method" => {
                     if let Some(v) = toks.get(i + 1) {
                         if !is_flag(v) {
-                            p.preview = v.clone();
+                            p.preview = v.trim_matches('"').trim_matches('\'').to_string();
                             i += 1;
                         }
                     }
@@ -284,14 +290,20 @@ impl ComfyParams {
                     if other.starts_with("--port=") || other.starts_with("--listen=") {
                         // 端口和监听地址由启动器单独管理，等号形式一并跳过
                     } else if let Some(v) = other.strip_prefix("--reserve-vram=") {
-                        p.reserve = v.to_string();
+                        p.reserve = v.trim_matches('"').trim_matches('\'').to_string();
                     } else if let Some(v) = other.strip_prefix("--preview-method=") {
-                        p.preview = v.to_string();
+                        p.preview = v.trim_matches('"').trim_matches('\'').to_string();
                     } else if let Some(a) = other
                         .strip_prefix("--use-")
                         .and_then(|rest| rest.strip_suffix("-attention"))
                     {
-                        p.attention = a.to_string();
+                        let norm = match a {
+                            "pytorch-cross" => "pytorch",
+                            "split-cross" => "split",
+                            "quad-cross" => "quad",
+                            _ => a,
+                        };
+                        p.attention = norm.to_string();
                     } else if is_flag(other) {
                         p.extra.push_str(other);
                         p.extra.push(' ');
@@ -380,7 +392,7 @@ pub(super) fn inject_extra_args(content: &str, extra: &str) -> String {
 }
 
 /// 拆分命令行尾部可能存在的重定向（`>>` / `>` / `2>&1`）、后台符（`&`）或续行符（`^` / `\`）。
-fn split_cmd_trailing_suffix(line: &str) -> (&str, &str) {
+pub(super) fn split_cmd_trailing_suffix(line: &str) -> (&str, &str) {
     let mut in_single = false;
     let mut in_double = false;
     let bytes = line.as_bytes();
@@ -470,7 +482,7 @@ pub fn comfy_pure_args(root: &str) -> String {
         if cfg!(windows) {
             let cleaned = n.replace('"', "").replace('%', "%%");
             let needs_quote = cleaned.chars().any(|c| {
-                c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')' | '<' | '>' | '^' | '!')
+                c.is_whitespace() || matches!(c, '&' | '|' | ';' | ',' | '=' | '(' | ')' | '<' | '>' | '^' | '!')
             });
             if needs_quote {
                 names.push(format!("\"{}\"", cleaned));
@@ -517,7 +529,7 @@ pub struct ComfyWorkflow {
 
 /// 列出 ComfyUI 的工作流。root 可以是便携版根目录，也可以是 ComfyUI/ 本身。
 pub fn list_comfy_workflows(root: &str) -> Vec<ComfyWorkflow> {
-    let root = root.trim_end_matches(['/', '\\']);
+    let root = root.trim().trim_end_matches(['/', '\\']);
     if root.is_empty() {
         return Vec::new();
     }
@@ -771,8 +783,9 @@ pub fn make_workflow_script(
         "workflow".to_string()
     } else {
         let up = safe_trimmed.to_ascii_uppercase();
+        let base_stem = up.split('.').next().unwrap_or("");
         let reserved = matches!(
-            up.as_str(),
+            base_stem,
             "CON" | "PRN" | "AUX" | "NUL"
                 | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
                 | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
@@ -805,9 +818,13 @@ pub fn make_workflow_script(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
     }
-    set_meta(&path, "@num", &num)?;
-    set_meta(&path, "@name", &safe)?;
-    set_meta(&path, "@workflow", file)?;
+    if let Err(e) = set_meta(&path, "@num", &num)
+        .and_then(|()| set_meta(&path, "@name", &safe))
+        .and_then(|()| set_meta(&path, "@workflow", file))
+    {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path)
 }
 

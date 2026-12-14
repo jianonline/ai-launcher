@@ -47,7 +47,7 @@ pub fn is_windows() -> bool {
     cfg!(target_os = "windows")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ScriptKind {
     Llama,
     Strata,
@@ -925,15 +925,18 @@ fn extract_var(content: &str, var: &str) -> Option<String> {
         {
             continue;
         }
-        // .bat: set "VAR=value" / set VAR=value（兼容空格或制表符分隔，按字节切片避免非 ASCII 越界）
+        // .bat: set "VAR=value" / set VAR=value（Windows 环境变量名不区分大小写，按字节切片避免非 ASCII 越界）
         if line.len() >= 4
             && line.as_bytes()[..3].eq_ignore_ascii_case(b"set")
             && line.as_bytes()[3].is_ascii_whitespace()
         {
             let rest = line[4..].trim();
             let rest = rest.trim_start_matches('"');
-            if let Some(stripped) = rest.strip_prefix(var) {
-                let after = stripped.trim_start();
+            if rest.len() >= var.len()
+                && rest.is_char_boundary(var.len())
+                && rest[..var.len()].eq_ignore_ascii_case(var)
+            {
+                let after = rest[var.len()..].trim_start();
                 if let Some(v) = after.strip_prefix('=') {
                     let v = v.trim().trim_matches('"').trim_matches('\'');
                     return Some(v.to_string());
@@ -963,7 +966,7 @@ fn extract_model_files(content: &str) -> Vec<String> {
     let mut files = Vec::new();
     for key in ["MODEL", "MMPROJ", "NGRAM", "SHARD", "PLE", "MTP", "DIFFUSION", "LLM", "VAE", "LORA_FILE"] {
         if let Some(v) = extract_var(content, key) {
-            if let Some(name) = Path::new(&v).file_name().and_then(|n| n.to_str()) {
+            if let Some(name) = v.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()) {
                 let low = name.to_ascii_lowercase();
                 if low.ends_with(".gguf")
                     || low.ends_with(".strata")
@@ -1277,6 +1280,7 @@ pub fn update_port(content: &str, new_port: &str) -> String {
     static RE_META: OnceLock<Regex> = OnceLock::new();
     static RE_BAT: OnceLock<Regex> = OnceLock::new();
     static RE_SH: OnceLock<Regex> = OnceLock::new();
+    static RE_SH_DEFAULT: OnceLock<Regex> = OnceLock::new();
     // @port 元数据：支持 `# @port 8092` / `rem @port 8292` / `REM @port 8292` / `:: @port 8292`
     let re_meta = RE_META.get_or_init(|| {
         Regex::new(r"^(?P<pfx>\s*(?:#|(?i:rem)\s+|::)\s*@port\s+)\d+(?P<sfx>\s*)$")
@@ -1292,6 +1296,11 @@ pub fn update_port(content: &str, new_port: &str) -> String {
         Regex::new(r#"^(?P<pfx>\s*(?:export\s+)?PORT="?'?)\d+(?P<sfx>"?'?\s*)$"#)
             .expect("valid sh port regex")
     });
+    // .sh 带环境变量默认值：`PORT=${SAYA_PORT:-8081}` / `PORT="${PORT:-8081}"`
+    let re_sh_default = RE_SH_DEFAULT.get_or_init(|| {
+        Regex::new(r#"^(?P<pfx>\s*(?:export\s+)?PORT=["']?\$\{[A-Za-z_][A-Za-z0-9_]*:-)\d+(?P<sfx>\}["']?\s*)$"#)
+            .expect("valid sh default port regex")
+    });
 
     let mut updated_var = false;
     let mut lines: Vec<String> = Vec::new();
@@ -1303,6 +1312,9 @@ pub fn update_port(content: &str, new_port: &str) -> String {
             updated_var = true;
             format!("{}{}{}", &caps["pfx"], new_port, &caps["sfx"])
         } else if let Some(caps) = re_sh.captures(line) {
+            updated_var = true;
+            format!("{}{}{}", &caps["pfx"], new_port, &caps["sfx"])
+        } else if let Some(caps) = re_sh_default.captures(line) {
             updated_var = true;
             format!("{}{}{}", &caps["pfx"], new_port, &caps["sfx"])
         } else {
@@ -2097,6 +2109,9 @@ pub fn find_shared_ple_file(model_path: &str, extra_dirs: &[String]) -> Option<S
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .filter(|t| t.len() >= 2 && model_tokens.contains(*t))
                 .count();
+            if !model_tokens.is_empty() && overlap == 0 {
+                continue;
+            }
             let q8_rank: u8 = if fname_low.contains("q8") { 1 } else { 0 };
             let path_str = p.display().to_string();
             let path_low = path_str.to_ascii_lowercase();
@@ -2113,53 +2128,27 @@ pub fn find_shared_ple_file(model_path: &str, extra_dirs: &[String]) -> Option<S
 
 /// 从 strata 脚本内容里解析 `--model XXX`（`strata tune auto` 的 target）。
 ///
-/// 只认命令意义上的行（跳过 `rem` / `#` / `::` 注释），支持 `--model x`、`--model=x`
-/// 以及带单/双引号的值，避免把 `--model-path` 误匹配成 `-path`；取不到返回空串。
+/// 只认命令意义上的行（跳过 `rem` / `#` / `::` 注释），支持 `--model x`、`--model=x`、
+/// 逐参数加引号（`"--model" "x"`）以及带单/双引号的值，避免把 `--model-path` 误匹配成 `-path`；取不到返回空串。
 pub fn strata_model_of(content: &str) -> String {
     for raw in content.lines() {
-        let t = raw.trim();
-        let tl = t.to_ascii_lowercase();
-        if t.is_empty()
-            || t.starts_with('#')
-            || t.starts_with("::")
-            || tl.starts_with("rem ")
-            || tl.starts_with("rem\t")
-            || tl == "rem"
-        {
+        if tune::is_script_comment(raw) {
             continue;
         }
-        let mut search = t;
-        while let Some(pos) = search.find("--model") {
-            let prev_ok = pos == 0
-                || search[..pos]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace);
-            let after = &search[pos + "--model".len()..];
-            if prev_ok {
-                let val_part = if let Some(r) = after.strip_prefix('=') {
-                    Some(r.trim_start())
-                } else if after.starts_with(char::is_whitespace) {
-                    Some(after.trim_start())
-                } else {
-                    None
-                };
-                if let Some(rest) = val_part {
-                    let v = if let Some(q) = rest.strip_prefix('"') {
-                        q.split('"').next().unwrap_or("").to_string()
-                    } else if let Some(q) = rest.strip_prefix('\'') {
-                        q.split('\'').next().unwrap_or("").to_string()
-                    } else {
-                        rest.chars()
-                            .take_while(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
-                            .collect()
-                    };
-                    if !v.is_empty() {
-                        return v;
-                    }
-                }
+        let toks = tune::split_cmd_tokens(raw);
+        for (i, tok) in toks.iter().enumerate() {
+            let cand = if let Some(v) = tok.strip_prefix("--model=") {
+                v.trim_matches('"').trim_matches('\'')
+            } else if tok == "--model" {
+                toks.get(i + 1)
+                    .map(|s| s.trim_matches('"').trim_matches('\''))
+                    .unwrap_or("")
+            } else {
+                continue;
+            };
+            if !cand.is_empty() && !cand.starts_with('-') && cand != "^" && cand != "\\" {
+                return cand.to_string();
             }
-            search = after;
         }
     }
     String::new()

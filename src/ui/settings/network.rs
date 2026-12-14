@@ -57,7 +57,20 @@ impl App {
                         let prev = self.config.router_port.clone();
                         self.config.router_port = p.clone();
                         if self.save_config() {
-                            self.router_port_buf = p;
+                            self.router_port_buf = p.clone();
+                            if self.config.router_enabled {
+                                if let Some(err) = self.router.status().last_error {
+                                    self.set_msg(err, true);
+                                } else if p == self.config.lan_port_chat
+                                    || p == self.config.lan_port_strata
+                                    || p == self.config.lan_port_draw
+                                {
+                                    self.set_msg(
+                                        i18n::t("路由端口与局域网服务端口相同，同时开启时会发生端口冲突"),
+                                        true,
+                                    );
+                                }
+                            }
                         } else {
                             self.config.router_port = prev.clone();
                             self.router_port_buf = prev;
@@ -365,6 +378,11 @@ impl App {
                                     i18n::t("llama 端口与绘图端口相同，两者同时运行时会发生端口冲突"),
                                     true,
                                 );
+                            } else if self.config.router_enabled && p == eff_port_now {
+                                self.set_msg(
+                                    i18n::t("llama 端口与统一路由端口相同，同时开启时会发生端口冲突"),
+                                    true,
+                                );
                             } else if p == self.config.lan_port_strata {
                                 self.set_msg(
                                     i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
@@ -403,6 +421,11 @@ impl App {
                                     i18n::t("Strata 端口与绘图端口相同，两者同时运行时会发生端口冲突"),
                                     true,
                                 );
+                            } else if self.config.router_enabled && p == eff_port_now {
+                                self.set_msg(
+                                    i18n::t("Strata 端口与统一路由端口相同，同时开启时会发生端口冲突"),
+                                    true,
+                                );
                             } else if p == self.config.lan_port_chat {
                                 self.set_msg(
                                     i18n::t("Strata 端口与 llama 端口相同，切换引擎打开网页时浏览器缓存可能串页"),
@@ -439,6 +462,11 @@ impl App {
                             if p == self.config.lan_port_chat || p == self.config.lan_port_strata {
                                 self.set_msg(
                                     i18n::t("绘图端口与对话模型端口相同，两者同时运行时会发生端口冲突"),
+                                    true,
+                                );
+                            } else if self.config.router_enabled && p == eff_port_now {
+                                self.set_msg(
+                                    i18n::t("绘图端口与统一路由端口相同，同时开启时会发生端口冲突"),
                                     true,
                                 );
                             }

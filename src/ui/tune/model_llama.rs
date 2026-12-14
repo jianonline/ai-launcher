@@ -85,10 +85,13 @@ impl App {
                             .unwrap_or(m.file_size);
                         let (gpu_weight, _) =
                             estimate_gpu_weight_bytes(m, &self.m_edit, eff_sz, file_size_cached);
+                        let has_gpu_vision = !self.edit_mmproj.trim().is_empty()
+                            && !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
+                            && !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu");
                         let (rec, desc) = recommend_optimal_params(
                             &self.m_edit,
                             gpu_weight,
-                            !m.mmproj.trim().is_empty(),
+                            has_gpu_vision,
                             meta.as_ref(),
                             f64::from(total_vram),
                             false,
@@ -411,10 +414,13 @@ impl App {
                             ] {
                                 if theme::pill(ui, l, self.m_edit.kv.trim().eq_ignore_ascii_case(v)).clicked() {
                                     self.m_edit.kv = v.to_string();
+                                    let fa_t = self.m_edit.fa.trim();
                                     if !v.is_empty()
                                         && !matches!(v, "f16" | "bf16" | "f32")
-                                        && (self.m_edit.fa.trim().is_empty()
-                                            || self.m_edit.fa.trim().eq_ignore_ascii_case("off"))
+                                        && (fa_t.is_empty()
+                                            || fa_t.eq_ignore_ascii_case("off")
+                                            || fa_t == "0"
+                                            || fa_t.eq_ignore_ascii_case("false"))
                                     {
                                         self.m_edit.fa = "on".to_string();
                                     }
@@ -818,9 +824,13 @@ impl App {
                 let (mrunning, mloading, _) = self.model_state(m);
                 let mactive = mrunning || mloading;
                 let tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let busy = self.engine_action_busy()
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_running
+                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!mactive && !tuning, egui::Button::new(i18n::t("重新自动调优")))
+                        .add_enabled(!mactive && !tuning && !busy, egui::Button::new(i18n::t("重新自动调优")))
                         .clicked()
                     {
                         if llama_dir.is_empty() {
@@ -848,6 +858,20 @@ impl App {
                 });
 
                 let mut candidate = self.m_edit.clone();
+                candidate.ctx = candidate.ctx.trim().to_string();
+                candidate.ngl = candidate.ngl.trim().to_string();
+                candidate.threads = candidate.threads.trim().to_string();
+                candidate.batch = candidate.batch.trim().to_string();
+                candidate.ubatch = candidate.ubatch.trim().to_string();
+                candidate.parallel = candidate.parallel.trim().to_string();
+                candidate.n_cpu_moe = candidate.n_cpu_moe.trim().to_string();
+                candidate.fit_target = candidate.fit_target.trim().to_string();
+                candidate.fit_ctx = candidate.fit_ctx.trim().to_string();
+                candidate.cache_ram = candidate.cache_ram.trim().to_string();
+                candidate.cache_reuse = candidate.cache_reuse.trim().to_string();
+                candidate.reasoning_budget = candidate.reasoning_budget.trim().to_string();
+                candidate.spec_draft_n_max = candidate.spec_draft_n_max.trim().to_string();
+                candidate.main_gpu = candidate.main_gpu.trim().to_string();
                 candidate.api_key = candidate.api_key.trim().to_string();
                 candidate.shard = candidate.shard.trim().to_string();
                 let nmmproj = self.edit_mmproj.trim().to_string();
@@ -872,7 +896,11 @@ impl App {
                             if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
                                 entry.sync_active_profile();
                             }
+                            let saved_params = entry.params.clone();
+                            let saved_mmproj = entry.mmproj.clone();
                             if self.save_models() {
+                                self.m_edit = saved_params;
+                                self.edit_mmproj = saved_mmproj;
                                 if old_mmproj != new_mmproj {
                                     invalidate_file_exists_cache(&old_mmproj);
                                     invalidate_file_exists_cache(&new_mmproj);

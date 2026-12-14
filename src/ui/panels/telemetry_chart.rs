@@ -188,25 +188,38 @@ fn parse_vram_val_and_scale(part: &str) -> (Option<f32>, Option<f32>) {
     let mut buf = String::new();
     let mut started = false;
     let mut seen_dot = false;
+    let mut negative = false;
+    let mut prev_minus = false;
     let mut end_idx = part.len();
     for (idx, ch) in part.char_indices() {
         if ch.is_ascii_digit() {
+            if !started && prev_minus {
+                negative = true;
+            }
             buf.push(ch);
             started = true;
+            prev_minus = false;
         } else if ch == '.' && started && !seen_dot {
             buf.push(ch);
             seen_dot = true;
         } else if started {
             end_idx = idx;
             break;
+        } else {
+            prev_minus = ch == '-';
         }
     }
-    let val = buf.parse::<f32>().ok().filter(|v| v.is_finite());
+    let val = if negative {
+        None
+    } else {
+        buf.parse::<f32>().ok().filter(|v| v.is_finite())
+    };
     let rest = part[end_idx..].trim_start();
     let scale = match rest.chars().next().map(|c| c.to_ascii_lowercase()) {
         Some('t') => Some(1024.0),
         Some('g') => Some(1.0),
         Some('m') => Some(1.0 / 1024.0),
+        Some('k') => Some(1.0 / (1024.0 * 1024.0)),
         _ => None,
     };
     (val, scale)
@@ -230,15 +243,22 @@ pub(crate) fn parse_first_f32(s: &str) -> Option<f32> {
     let mut buf = String::new();
     let mut started = false;
     let mut seen_dot = false;
+    let mut prev_minus = false;
     for ch in s.chars() {
         if ch.is_ascii_digit() {
+            if !started && prev_minus {
+                buf.push('-');
+            }
             buf.push(ch);
             started = true;
+            prev_minus = false;
         } else if ch == '.' && started && !seen_dot {
             buf.push(ch);
             seen_dot = true;
         } else if started {
             break;
+        } else {
+            prev_minus = ch == '-';
         }
     }
     buf.parse::<f32>().ok().filter(|v| v.is_finite())
@@ -254,9 +274,14 @@ mod tests {
         assert_eq!(parse_vram_pair("512M / 24.0G"), (0.5, 24.0));
         assert_eq!(parse_vram_pair("8192 / 24576 MB"), (8.0, 24.0));
         assert_eq!(parse_vram_pair("0.5 / 1.0 TB"), (512.0, 1024.0));
+        let (kb_used, kb_tot) = parse_vram_pair("512 KB / 24.0 GB");
+        assert!((kb_used - 512.0 / (1024.0 * 1024.0)).abs() < 1e-6);
+        assert_eq!(kb_tot, 24.0);
+        assert_eq!(parse_vram_pair("-1 / 24.0 GB"), (0.0, 24.0));
         assert_eq!(parse_vram_pair("24.0 GB"), (0.0, 0.0));
         assert_eq!(parse_vram_pair("-/-"), (0.0, 0.0));
         assert_eq!(parse_first_f32("63°C"), Some(63.0));
+        assert_eq!(parse_first_f32("-5°C"), Some(-5.0));
         assert_eq!(parse_first_f32("87%"), Some(87.0));
         assert_eq!(parse_first_f32("-/-"), None);
 

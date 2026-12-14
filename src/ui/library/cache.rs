@@ -98,11 +98,11 @@ pub(crate) fn common_model_dirs_cached(ctx: &egui::Context, existing: &[String])
         let ex_owned = existing.to_vec();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
+            let _guard = crate::proc::StaticBusyGuard::new(busy);
             let found = discover_common_model_dirs(&ex_owned);
             if let Ok(mut g) = cell.lock() {
                 *g = Some((Instant::now(), ex_owned, found));
             }
-            busy.store(false, Ordering::SeqCst);
             ctx2.request_repaint();
         });
     }

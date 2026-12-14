@@ -327,7 +327,6 @@ fn bind_kill_on_close_job(child: &std::process::Child) -> Option<JobGuard> {
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn join_pump_threads_bounded(
     handles: Vec<std::thread::JoinHandle<()>>,
     timeout: Duration,
@@ -533,6 +532,8 @@ fn run_wrapped(cmd: &[String]) -> i32 {
                 .status();
             let mut alive = false;
             for _ in 0..12 {
+                // 先回收已退出的直系子进程，避免僵尸进程让 `kill -0 -- -pgid` 持续返回成功而空等并误发 SIGKILL
+                let _ = child.try_wait();
                 let st = crate::proc::hidden("kill")
                     .args(["-0", "--", &target])
                     .status();
@@ -551,15 +552,8 @@ fn run_wrapped(cmd: &[String]) -> i32 {
         }
     }
 
-    #[cfg(windows)]
-    {
-        // Job 绑定失败时，后代可能仍持有管道；丢弃未结束的 JoinHandle，绝不让 --wrap 永久挂起。
-        drop(join_pump_threads_bounded(handles, Duration::from_secs(2)));
-    }
-    #[cfg(not(windows))]
-    for h in handles {
-        let _ = h.join();
-    }
+    // Job 绑定失败或 Unix 脱离进程组的孙进程仍持有管道时，限时等待并丢弃未结束的 JoinHandle，绝不让 --wrap 永久挂起。
+    drop(join_pump_threads_bounded(handles, Duration::from_secs(2)));
 
     let code = match child.wait() {
         Ok(st) => {

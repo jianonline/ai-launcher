@@ -80,7 +80,8 @@ pub(crate) fn parse_hub_input(
     prefer_hf_mirror: bool,
     default_source: HubSource,
 ) -> Result<HubTarget, String> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let raw_trimmed = raw.trim();
+    let trimmed = raw_trimmed.trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(crate::i18n::t("请输入仓库 ID（如 Qwen/Qwen2.5-7B-Instruct-GGUF）或模型下载链接").to_string());
     }
@@ -91,7 +92,7 @@ pub(crate) fn parse_hub_input(
         HubSource::HuggingFace
     };
 
-    let trimmed_low = trimmed.to_ascii_lowercase();
+    let trimmed_low = raw_trimmed.to_ascii_lowercase();
     if let Some(prefix_len) = if trimmed_low.starts_with("hf:") {
         Some("hf:".len())
     } else if trimmed_low.starts_with("huggingface:") {
@@ -115,9 +116,13 @@ pub(crate) fn parse_hub_input(
     }
 
     if trimmed_low.starts_with("https://") {
-        let after_scheme = &trimmed["https://".len()..];
+        let after_scheme = &raw_trimmed["https://".len()..];
         let normalized_https = format!("https://{}", after_scheme);
-        let no_query = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+        let no_query = after_scheme
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(after_scheme)
+            .trim_end_matches('/');
         let (host, rest_path) = no_query.split_once('/').unwrap_or((no_query, ""));
         let host_low = host
             .rsplit_once('@')
@@ -172,23 +177,33 @@ pub(crate) fn parse_hub_input(
                 && is_valid_repo_seg(segs[2])
             {
                 let repo_id = format!("{}/{}", segs[1], segs[2]);
-                let revision = if segs.len() >= 5
+                let (revision, preselect_file) = if segs.len() >= 6
+                    && segs[3] == "file"
+                    && segs[4] == "view"
+                    && is_valid_repo_seg(segs[5])
+                {
+                    let rev = Some(segs[5].to_string());
+                    let pre = if segs.len() >= 7 {
+                        let fp = percent_decode(&segs[6..].join("/"));
+                        if is_model_ext(&fp) { Some(fp) } else { None }
+                    } else {
+                        None
+                    };
+                    (rev, pre)
+                } else if segs.len() >= 5
                     && matches!(segs[3], "resolve" | "files")
                     && is_valid_repo_seg(segs[4])
                 {
-                    Some(segs[4].to_string())
-                } else {
-                    None
-                };
-                let preselect_file = if segs.len() >= 6 && (segs[3] == "resolve" || segs[3] == "files") {
-                    let fp = percent_decode(&segs[5..].join("/"));
-                    if is_model_ext(&fp) {
-                        Some(fp)
+                    let rev = Some(segs[4].to_string());
+                    let pre = if segs.len() >= 6 {
+                        let fp = percent_decode(&segs[5..].join("/"));
+                        if is_model_ext(&fp) { Some(fp) } else { None }
                     } else {
                         None
-                    }
+                    };
+                    (rev, pre)
                 } else {
-                    None
+                    (None, None)
                 };
                 return Ok(HubTarget::Repo {
                     source: HubSource::ModelScope,
@@ -200,7 +215,11 @@ pub(crate) fn parse_hub_input(
             return Err(crate::i18n::t("无效的 ModelScope 仓库链接（格式应为 modelscope.cn/models/owner/repo）").to_string());
         }
 
-        if is_model_ext(no_query) {
+        if !host_low.is_empty()
+            && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+            && !segs.is_empty()
+            && is_model_ext(no_query)
+        {
             let fname = percent_decode(segs.last().copied().unwrap_or("model.gguf"));
             if !safe_hub_file_name(&fname) {
                 return Err(crate::i18n::t("下载链接包含非法文件名").to_string());
@@ -319,7 +338,12 @@ pub(crate) fn safe_repo_subdir(repo_id: &str) -> String {
     if segs.is_empty() {
         "hub-model".to_string()
     } else {
-        segs.join("--")
+        let joined = segs.join("--");
+        if !safe_hub_file_name(&joined) {
+            format!("repo-{}", joined)
+        } else {
+            joined
+        }
     }
 }
 
@@ -391,7 +415,10 @@ pub(crate) fn parse_hf_tree_json(
             .and_then(|n| n.to_str())
             .unwrap_or(path)
             .to_string();
-        if !safe_hub_file_name(&name) || path.split('/').any(|s| s == ".." || s == ".") {
+        if !safe_hub_file_name(&name)
+            || path.contains('\\')
+            || path.split('/').any(|s| !safe_hub_file_name(s))
+        {
             continue;
         }
         let is_vision = crate::script::is_vision_projector_file(Path::new(&name));
@@ -434,7 +461,10 @@ pub(crate) fn parse_ms_files_json(
     let mut out = Vec::new();
     for item in files {
         let typ = item.get("Type").and_then(|t| t.as_str()).unwrap_or("");
-        if typ == "tree" {
+        if typ.eq_ignore_ascii_case("tree")
+            || typ.eq_ignore_ascii_case("dir")
+            || typ.eq_ignore_ascii_case("directory")
+        {
             continue;
         }
         let Some(raw_path) = item.get("Path").and_then(|p| p.as_str()) else {
@@ -450,7 +480,10 @@ pub(crate) fn parse_ms_files_json(
             .and_then(|n| n.to_str())
             .unwrap_or(path)
             .to_string();
-        if !safe_hub_file_name(&name) || path.split('/').any(|s| s == ".." || s == ".") {
+        if !safe_hub_file_name(&name)
+            || path.contains('\\')
+            || path.split('/').any(|s| !safe_hub_file_name(s))
+        {
             continue;
         }
         let is_vision = crate::script::is_vision_projector_file(Path::new(&name));
@@ -622,6 +655,43 @@ pub(crate) fn visible_vision_files(files: &[HubFileEntry]) -> Vec<&HubFileEntry>
     files.iter().filter(|f| f.is_vision).collect()
 }
 
+/// 根据可选的预选文件路径解析初始选中的 `(主模型路径, 视觉文件路径)`：
+/// - 若预选文件是视觉投影文件，填入视觉槽位，主模型槽位仍取首个可见主模型；
+/// - 若预选文件是分片 GGUF 的后续分片（idx > 1），归一化到同目录同前缀的首个可见分片（idx == 1）。
+pub(crate) fn resolve_hub_preselect(
+    files: &[HubFileEntry],
+    preselect_file: Option<&str>,
+) -> (String, String) {
+    let default_model = visible_model_files(files)
+        .first()
+        .map(|f| f.path.clone())
+        .unwrap_or_default();
+    let default_vision = visible_vision_files(files)
+        .first()
+        .map(|f| f.path.clone())
+        .unwrap_or_default();
+    let Some(entry) = preselect_file.and_then(|pf| files.iter().find(|f| f.path == pf)) else {
+        return (default_model, default_vision);
+    };
+    if entry.is_vision {
+        return (default_model, entry.path.clone());
+    }
+    if let Some((ref prefix, idx, total)) = entry.shard_group {
+        if idx > 1 {
+            let entry_dir = Path::new(&entry.path).parent();
+            if let Some(first_shard) = visible_model_files(files).into_iter().find(|f| {
+                Path::new(&f.path).parent() == entry_dir
+                    && f.shard_group.as_ref().is_some_and(|(p, i, t)| {
+                        p.eq_ignore_ascii_case(prefix) && *i == 1 && *t == total
+                    })
+            }) {
+                return (first_shard.path.clone(), default_vision);
+            }
+        }
+    }
+    (entry.path.clone(), default_vision)
+}
+
 /// 计算某个主模型条目关联的整组大小（若为分片 GGUF，则累加同前缀全部分片大小）。
 pub(crate) fn grouped_model_size(files: &[HubFileEntry], entry: &HubFileEntry) -> u64 {
     if let Some((ref prefix, _, total)) = entry.shard_group {
@@ -632,10 +702,9 @@ pub(crate) fn grouped_model_size(files: &[HubFileEntry], entry: &HubFileEntry) -
                 std::path::Path::new(&f.path).parent() == entry_dir
                     && f.shard_group
                         .as_ref()
-                        .is_some_and(|(p, _, t)| p == prefix && *t == total)
+                        .is_some_and(|(p, _, t)| p.eq_ignore_ascii_case(prefix) && *t == total)
             })
-            .map(|f| f.size)
-            .sum();
+            .fold(0u64, |acc, f| acc.saturating_add(f.size));
         if sum > 0 {
             return sum;
         }
@@ -659,7 +728,7 @@ pub(crate) fn expand_download_queue(
                     std::path::Path::new(&f.path).parent() == primary_dir
                         && f.shard_group
                             .as_ref()
-                            .is_some_and(|(p, _, t)| p == prefix && *t == total)
+                            .is_some_and(|(p, _, t)| p.eq_ignore_ascii_case(prefix) && *t == total)
                 })
                 .cloned()
                 .collect();
@@ -742,10 +811,13 @@ pub(crate) fn remove_part_files(paths: &[PathBuf]) -> (usize, u64) {
     let mut count = 0usize;
     let mut freed = 0u64;
     for p in paths {
-        if !p.is_file() {
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
             continue;
         }
-        let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let sz = meta.len();
         if std::fs::remove_file(p).is_ok() {
             count += 1;
             freed = freed.saturating_add(sz);
@@ -763,6 +835,19 @@ fn has_gguf_magic(path: &Path) -> bool {
         && &head == b"GGUF"
 }
 
+/// 判断首次 `curl -C -` 失败是否属于服务端/代理不支持 Range（HTTP 416 / curl 退出码 33），
+/// 满足时应清理可能残留的 `.part` 并关闭 `-C -` 重试（即使 curl 在创建 `.part` 前就因 416/33 退出）。
+fn is_curl_range_retryable(attempt: u8, exit_code: Option<i32>, stderr: &str) -> bool {
+    if attempt != 0 {
+        return false;
+    }
+    let low = stderr.to_ascii_lowercase();
+    exit_code == Some(33)
+        || low.contains("416")
+        || low.contains("(33)")
+        || low.contains("byte range")
+}
+
 /// 使用系统 `curl -C -` 断点续传下载单个文件到 `dest`（临时写入 `.part`，完成后校验大小/魔数/SHA-256 再原子改名）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn download_file_resumable(
@@ -777,10 +862,14 @@ pub(crate) fn download_file_resumable(
     progress: &Arc<Mutex<HubDownloadProgress>>,
     ctx: Option<&eframe::egui::Context>,
 ) -> Result<PathBuf, String> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.load(Ordering::SeqCst) {
         return Err(crate::i18n::t("已取消下载（已保留 .part 断点文件）").to_string());
     }
-    if !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+    let url = url.trim();
+    if !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || url[8..].split(['/', '?', '#']).next().unwrap_or("").is_empty()
+    {
         return Err(crate::i18n::t("仅支持 HTTPS 下载链接").to_string());
     }
     let is_gguf = dest
@@ -949,7 +1038,7 @@ pub(crate) fn download_file_resumable(
         let mut retry_from_zero = false;
 
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::SeqCst) {
                 let _ = child.kill();
                 let _ = child.wait();
                 if let Some(h) = stderr_handle {
@@ -993,13 +1082,14 @@ pub(crate) fn download_file_resumable(
                         .unwrap_or_default();
                     if !status.success() {
                         let detail = err_buf.trim();
-                        let low = detail.to_ascii_lowercase();
-                        let range_err = status.code() == Some(33)
-                            || low.contains("416")
-                            || low.contains("(33)")
-                            || low.contains("byte range");
-                        if attempt == 0 && range_err && part.is_file() {
+                        if is_curl_range_retryable(attempt, status.code(), detail) {
                             let _ = std::fs::remove_file(&part);
+                            if let Ok(mut g) = progress.lock() {
+                                g.current_done = 0;
+                                g.total_done = completed_before;
+                                g.speed_bps = 0;
+                                g.eta_secs = None;
+                            }
                             retry_from_zero = true;
                             break;
                         }
@@ -1157,6 +1247,9 @@ mod hub_tests {
             }
         );
         assert!(parse_hub_input("http://huggingface.co/a/b", false, HubSource::HuggingFace).is_err());
+        assert!(parse_hub_input("https://evil.gguf", false, HubSource::HuggingFace).is_err());
+        assert!(parse_hub_input("https:///model.gguf", false, HubSource::HuggingFace).is_err());
+        assert!(parse_hub_input("https://cdn.invalid/a b.gguf", false, HubSource::HuggingFace).is_err());
     }
 
     #[test]
@@ -1197,7 +1290,7 @@ mod hub_tests {
         assert_eq!(visible_model_files(&ms_files).len(), 1);
         assert_eq!(visible_vision_files(&ms_files).len(), 1);
 
-        let hf_slash = r#"[{"type":"file","path":"/sub/model.gguf","lfs":{"size":100}}]"#;
+        let hf_slash = r#"[{"type":"file","path":"/sub/model.gguf","lfs":{"size":100}},{"type":"file","path":"..\\evil.gguf","lfs":{"size":100}},{"type":"file","path":"bad:dir/model.gguf","lfs":{"size":100}},{"type":"file","path":"CON/model.gguf","lfs":{"size":100}}]"#;
         let hf_slash_files = parse_hf_tree_json(hf_slash, "huggingface.co", "org/m", "main").unwrap();
         assert_eq!(hf_slash_files.len(), 1);
         assert_eq!(hf_slash_files[0].path, "sub/model.gguf");
@@ -1248,6 +1341,7 @@ mod hub_tests {
         assert_ne!(safe_repo_subdir("orgA/X-GGUF"), safe_repo_subdir("orgB/X-GGUF"));
         assert_eq!(safe_repo_subdir("org/bad:name*repo?"), "org--bad-name-repo");
         assert_eq!(safe_repo_subdir("///..."), "hub-model");
+        assert_eq!(safe_repo_subdir("CON"), "repo-CON");
 
         let digest = "a".repeat(64);
         let hf_json = format!(
@@ -1321,5 +1415,93 @@ mod hub_tests {
         assert!(!part.exists(), "stale .part should be removed when reusing dest");
 
         let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn test_parse_hub_input_preserves_query_trailing_slash() {
+        let url = "https://cdn.invalid/files/model.gguf?sig=abc/";
+        assert_eq!(
+            parse_hub_input(url, false, HubSource::HuggingFace).unwrap(),
+            HubTarget::DirectFile {
+                url: url.into(),
+                filename: "model.gguf".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_resolve_hub_preselect_handles_vision_and_secondary_shard() {
+        let hf_json = r#"[
+            {"type":"file","path":"Big-00001-of-00002.gguf","lfs":{"size":1000}},
+            {"type":"file","path":"Big-00002-of-00002.gguf","lfs":{"size":2000}},
+            {"type":"file","path":"mmproj-F16.gguf","lfs":{"size":500}},
+            {"type":"file","path":"mmproj-BF16.gguf","lfs":{"size":600}}
+        ]"#;
+        let files = parse_hf_tree_json(hf_json, "huggingface.co", "org/big", "main").unwrap();
+
+        // 预选视觉文件时应落到视觉槽位，而非主模型槽位
+        let (m, v) = resolve_hub_preselect(&files, Some("mmproj-F16.gguf"));
+        assert_eq!(m, "Big-00001-of-00002.gguf");
+        assert_eq!(v, "mmproj-F16.gguf");
+
+        // 预选后续分片时应归一化到可见的首个分片（00001）
+        let (m2, v2) = resolve_hub_preselect(&files, Some("Big-00002-of-00002.gguf"));
+        assert_eq!(m2, "Big-00001-of-00002.gguf");
+        assert_eq!(v2, "mmproj-BF16.gguf");
+
+        // 仅含视觉文件（如直链下载 mmproj）时主模型槽位为空，视觉槽位选中该文件
+        let only_vis = vec![files.iter().find(|f| f.path == "mmproj-F16.gguf").unwrap().clone()];
+        let (m3, v3) = resolve_hub_preselect(&only_vis, Some("mmproj-F16.gguf"));
+        assert!(m3.is_empty());
+        assert_eq!(v3, "mmproj-F16.gguf");
+    }
+
+    #[test]
+    fn test_modelscope_file_view_url_and_case_insensitive_shards() {
+        let ms_url = format!(
+            "https://{}/models/Qwen/Qwen3-8B-GGUF/file/view/master/sub/Qwen3%20Q4.gguf",
+            HubSource::ModelScope.host()
+        );
+        assert_eq!(
+            parse_hub_input(&ms_url, false, HubSource::HuggingFace).unwrap(),
+            HubTarget::Repo {
+                source: HubSource::ModelScope,
+                repo_id: "Qwen/Qwen3-8B-GGUF".into(),
+                revision: Some("master".into()),
+                preselect_file: Some("sub/Qwen3 Q4.gguf".into()),
+            }
+        );
+
+        let ms_json = r#"{"Data":{"Files":[
+            {"Type":"Tree","Path":"folder.gguf","Size":0},
+            {"Type":"blob","Path":"Big-00001-of-00002.gguf","Size":1000},
+            {"Type":"blob","Path":"big-00002-of-00002.gguf","Size":2000}
+        ]}}"#;
+        let files = parse_ms_files_json(ms_json, "org/big", "master").unwrap();
+        assert_eq!(files.len(), 2, "大写 Tree 目录项应被过滤");
+        let models = visible_model_files(&files);
+        assert_eq!(models.len(), 1);
+        assert_eq!(grouped_model_size(&files, models[0]), 3000);
+        let q = expand_download_queue(&files, "Big-00001-of-00002.gguf", None);
+        assert_eq!(q.len(), 2);
+        let (pre_m, _) = resolve_hub_preselect(&files, Some("big-00002-of-00002.gguf"));
+        assert_eq!(pre_m, "Big-00001-of-00002.gguf");
+    }
+
+    #[test]
+    fn test_curl_range_retryable_triggers_without_part_file() {
+        assert!(is_curl_range_retryable(0, Some(33), ""));
+        assert!(is_curl_range_retryable(
+            0,
+            Some(22),
+            "curl: (22) The requested URL returned error: 416"
+        ));
+        assert!(is_curl_range_retryable(
+            0,
+            Some(1),
+            "HTTP server doesn't seem to support byte ranges"
+        ));
+        assert!(!is_curl_range_retryable(1, Some(33), "416"));
+        assert!(!is_curl_range_retryable(0, Some(22), "404 Not Found"));
     }
 }

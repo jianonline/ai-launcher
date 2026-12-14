@@ -37,8 +37,10 @@ fn estimate_model_runtime_vram(
         0
     };
     let (mut gpu_w, _ram) = estimate_gpu_weight_bytes(m, &m.params, eff_sz, file_size_cached);
+    let cpu_only = !is_strata && m.params.ngl.trim() == "0";
     if let Some(meta) = meta {
         if !is_strata {
+            gpu_w = apply_ngl_gpu_weight(gpu_w, &m.params.ngl, meta.block_count);
             gpu_w = apply_moe_cpu_offload_weight(gpu_w, &m.params.n_cpu_moe, meta.block_count);
         }
         let kv_per_tok = meta.kv_bytes_per_token();
@@ -62,9 +64,14 @@ fn estimate_model_runtime_vram(
                 m.params.kv.trim()
             };
             let kv_tokens = effective_kv_vram_tokens(is_strata, ctx_tokens, &m.params.kv_resident);
+            let comp_sz = if cpu_only {
+                mmproj_sz
+            } else {
+                mmproj_sz.saturating_add(mtp_sz)
+            };
             let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
-                gpu_w.saturating_add(mmproj_sz).saturating_add(mtp_sz),
-                kv_per_tok,
+                gpu_w.saturating_add(comp_sz),
+                if cpu_only { 0 } else { kv_per_tok },
                 kv_tokens,
                 kv_tag,
                 parallel,
@@ -184,6 +191,23 @@ impl App {
                                 &format!("✓ {} {}", si.component, eng.version),
                                 egui::Color32::from_rgb(80, 200, 120),
                             );
+                        } else if si.component.eq_ignore_ascii_case("strata-q4-lite") {
+                            if let Some(main_eng) = engines.iter().find(|e| {
+                                e.shape.is_empty()
+                                    || e.component_id.eq_ignore_ascii_case("strata-engine")
+                            }) {
+                                theme::chip(
+                                    ui,
+                                    &crate::tf!("✓ 主引擎回落 strata-engine {}", main_eng.version),
+                                    egui::Color32::from_rgb(80, 200, 120),
+                                );
+                            } else if !si.shape.is_empty() {
+                                theme::chip(
+                                    ui,
+                                    &crate::tf!("⚠ 缺少 {}", si.component),
+                                    theme::WARN,
+                                );
+                            }
                         } else if !si.shape.is_empty() {
                             theme::chip(
                                 ui,
@@ -192,6 +216,15 @@ impl App {
                             );
                         }
                     }
+                }
+                if si.component.eq_ignore_ascii_case("strata-q4-lite")
+                    && m.params.qwen4_route.trim().eq_ignore_ascii_case("main")
+                {
+                    theme::chip(
+                        ui,
+                        i18n::t("主引擎路由"),
+                        egui::Color32::from_rgb(120, 170, 255),
+                    );
                 }
             });
         } else {
@@ -316,14 +349,16 @@ impl App {
                     .clicked()
                 {
                     let global = script::global_strata_api_key();
-                    if !global.trim().is_empty() {
-                        let k = global.trim().to_string();
+                    let g_trim = global.trim();
+                    let m_trim = m.params.api_key.trim();
+                    if !g_trim.is_empty() && script::valid_api_key(g_trim) {
+                        let k = g_trim.to_string();
                         ui.ctx().copy_text(k.clone());
                         self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
                     } else if m.params.no_api_key {
                         self.set_msg(i18n::t("当前模型以 --no-api-key 启动，无需 API Token"), false);
-                    } else if !m.params.api_key.trim().is_empty() {
-                        let k = m.params.api_key.trim().to_string();
+                    } else if !m_trim.is_empty() && script::valid_api_key(m_trim) {
+                        let k = m_trim.to_string();
                         ui.ctx().copy_text(k.clone());
                         self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
                     } else if let Some(pk) =
@@ -581,13 +616,16 @@ impl App {
 
         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
         let action_busy = self.engine_action_busy();
-        let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
         let can_start = model_file_exists && (is_strata || !llama_dir.is_empty());
         ui.horizontal_wrapped(|ui| {
             if can_start
                 && !mactive
                 && ui
-                    .add_enabled(!action_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
+                    .add_enabled(!action_busy && !tune_busy, egui::Button::new(i18n::t("▶ 启动")).min_size(egui::vec2(110.0, 40.0)))
                     .clicked()
             {
                 self.spawn_model_start(ctx, llama_dir.clone(), m.clone());
@@ -609,7 +647,7 @@ impl App {
                 && !llama_dir.is_empty()
                 && !is_strata
                 && ui
-                    .add_enabled(!mactive && !tune_busy, egui::Button::new(i18n::t("自动调优")).min_size(egui::vec2(110.0, 40.0)))
+                    .add_enabled(!mactive && !tune_busy && !action_busy, egui::Button::new(i18n::t("自动调优")).min_size(egui::vec2(110.0, 40.0)))
                     .clicked()
                 && self.spawn_auto_tune(
                     ui.ctx(),
@@ -683,7 +721,11 @@ impl App {
             let vram_over = match (total_gb, vram_est) {
                 (Some(tot_gb), Some((_, _, tot_b, ctx_toks))) if tot_gb > 0.0 => {
                     let est_gb = tot_b as f64 / (1024.0 * 1024.0 * 1024.0);
-                    let mitigated = !is_strata && m.params.fit.trim().eq_ignore_ascii_case("on");
+                    let mitigated = if is_strata {
+                        crate::ui::library::strata_vram_already_mitigated(&m)
+                    } else {
+                        m.params.fit.trim().eq_ignore_ascii_case("on")
+                    };
                     if !mitigated && est_gb > tot_gb * 0.95 {
                         Some((est_gb, tot_gb, ctx_toks))
                     } else {
@@ -806,6 +848,7 @@ impl App {
                             m = self.model_store.models[idx].clone();
                             self.m_edit = m.params.clone();
                             self.edit_key = None;
+                            self.sync_router();
                             self.set_msg(crate::tf!("已优化 {} 的显存配置", m.name), false);
                         } else {
                             self.model_store.models[idx] = prev;
@@ -926,7 +969,7 @@ impl App {
                     if model_file_exists && !llama_dir.is_empty() {
                         if ui
                             .add_enabled(
-                                !mactive && !action_busy && !ab_busy && !chat_busy,
+                                !mactive && !action_busy && !ab_busy && !chat_busy && !tune_busy,
                                 egui::Button::new(i18n::t("🏁 自动双引擎对比")).small(),
                             )
                             .on_hover_text(i18n::t(
@@ -959,6 +1002,9 @@ impl App {
                     run_auto_ab = false;
                 } else if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
                     self.set_msg(i18n::t("正在启动或切换其它模型，请稍候"), false);
+                    run_auto_ab = false;
+                } else if tune_busy {
+                    self.set_msg(i18n::t("正在自动调优或测速中，请稍候"), false);
                     run_auto_ab = false;
                 }
             }
@@ -1101,18 +1147,19 @@ impl App {
                         ctx2.request_repaint();
                         let bearer = if is_s {
                             let k = script::global_strata_api_key();
-                            if !k.trim().is_empty() {
-                                Some(k)
+                            let kt = k.trim();
+                            if !kt.is_empty() && script::valid_api_key(kt) {
+                                Some(kt.to_string())
+                            } else if m_eng.params.no_api_key {
+                                None
                             } else {
                                 script::port_api_key_for(&port).or_else(|| {
-                                    if m_eng.params.no_api_key {
-                                        None
-                                    } else {
-                                        let preset = script::strata_model_preset(&m_eng);
-                                        script::resolve_strata_preset_key(&mkey, &preset)
-                                    }
+                                    let preset = script::strata_model_preset(&m_eng);
+                                    script::resolve_strata_preset_key(&mkey, &preset)
                                 })
                             }
+                        } else if m_eng.params.no_api_key {
+                            None
                         } else {
                             script::port_api_key_for(&port)
                         };
@@ -1197,18 +1244,18 @@ impl App {
                     let bearer = match strata_target {
                         Some(UsageStrata::ModelPreset { cache_id, preset, no_api_key }) => {
                             let gk = script::global_strata_api_key();
-                            if !gk.trim().is_empty() {
-                                Some(gk)
+                            let gkt = gk.trim();
+                            if !gkt.is_empty() && script::valid_api_key(gkt) {
+                                Some(gkt.to_string())
+                            } else if no_api_key {
+                                None
                             } else {
                                 script::port_api_key_for(&port_owned).or_else(|| {
-                                    if no_api_key {
-                                        None
-                                    } else {
-                                        script::resolve_strata_preset_key(&cache_id, &preset)
-                                    }
+                                    script::resolve_strata_preset_key(&cache_id, &preset)
                                 })
                             }
                         }
+                        _ if no_api_key => None,
                         _ => script::port_api_key_for(&port_owned),
                     };
                     let res = script::quick_chat_test(&port_owned, &prompt, bearer.as_deref(), 128);

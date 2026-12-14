@@ -84,7 +84,7 @@ impl App {
                                     ("balanced", "balanced"),
                                     ("memory", "memory"),
                                 ] {
-                                    if theme::pill(ui, l, self.strata_extra_cfg.resource_profile == v).clicked() {
+                                    if theme::pill(ui, l, self.strata_extra_cfg.resource_profile.trim().eq_ignore_ascii_case(v)).clicked() {
                                         self.strata_extra_cfg.resource_profile = v.to_string();
                                     }
                                 }
@@ -150,7 +150,7 @@ impl App {
                                     ("on", "on"),
                                     ("off", "off"),
                                 ] {
-                                    if theme::pill(ui, l, self.strata_extra_cfg.thinking == v).clicked() {
+                                    if theme::pill(ui, l, self.strata_extra_cfg.thinking.trim().eq_ignore_ascii_case(v)).clicked() {
                                         self.strata_extra_cfg.thinking = v.to_string();
                                     }
                                 }
@@ -171,7 +171,7 @@ impl App {
                                     ("high", "high"),
                                     ("xhigh", "xhigh"),
                                 ] {
-                                    if theme::pill(ui, l, self.strata_extra_cfg.effort == v).clicked() {
+                                    if theme::pill(ui, l, self.strata_extra_cfg.effort.trim().eq_ignore_ascii_case(v)).clicked() {
                                         self.strata_extra_cfg.effort = v.to_string();
                                     }
                                 }
@@ -190,7 +190,7 @@ impl App {
                                     ("on", "on"),
                                     ("off", "off"),
                                 ] {
-                                    if theme::pill(ui, l, self.strata_extra_cfg.qwen4_mtp_mode == v).clicked() {
+                                    if theme::pill(ui, l, self.strata_extra_cfg.qwen4_mtp_mode.trim().eq_ignore_ascii_case(v)).clicked() {
                                         self.strata_extra_cfg.qwen4_mtp_mode = v.to_string();
                                     }
                                 }
@@ -550,6 +550,24 @@ impl App {
                     dir: pick_directory(),
                 });
             }
+            let invalidate_extra_paths = |old: &script::StrataConfigExtra, new: &script::StrataConfigExtra| {
+                for (a, b) in [
+                    (&old.qwen4_mtp, &new.qwen4_mtp),
+                    (&old.ple_gguf, &new.ple_gguf),
+                    (&old.ngram, &new.ngram),
+                    (&old.dflash, &new.dflash),
+                    (&old.expert_profile, &new.expert_profile),
+                    (&old.pack, &new.pack),
+                    (&old.native_gguf, &new.native_gguf),
+                    (&old.native_dense_gguf, &new.native_dense_gguf),
+                    (&old.tokenizer, &new.tokenizer),
+                ] {
+                    if a != b {
+                        invalidate_file_exists_cache(a);
+                        invalidate_file_exists_cache(b);
+                    }
+                }
+            };
             if auto_scan_extra {
                 let primary_path = script::strata_primary_model_file_from_config(&cfg_path)
                     .filter(|p| std::path::Path::new(p).exists())
@@ -560,7 +578,10 @@ impl App {
                             .map(|(_, cp, _)| cp.clone())
                     })
                     .or_else(|| {
-                        if std::path::Path::new(&self.strata_model_cache).exists() {
+                        if script_path_for_health.is_some()
+                            && !self.strata_model_cache.trim().is_empty()
+                            && std::path::Path::new(&self.strata_model_cache).exists()
+                        {
                             Some(self.strata_model_cache.clone())
                         } else {
                             None
@@ -608,6 +629,7 @@ impl App {
                     if filled > 0 {
                         match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
                             Ok(_) => {
+                                invalidate_extra_paths(&self.strata_extra_saved, &self.strata_extra_cfg);
                                 self.strata_extra_saved = self.strata_extra_cfg.clone();
                                 invalidate_strata_cfg_companions_cache(&cfg_path);
                                 invalidate_matched_strata_cfg_cache();
@@ -635,7 +657,9 @@ impl App {
                 self.strata_extra_cfg = self.strata_extra_origin.clone();
                 match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
                     Ok(_) => {
+                        invalidate_extra_paths(&self.strata_extra_saved, &self.strata_extra_cfg);
                         self.strata_extra_saved = self.strata_extra_cfg.clone();
+                        self.sync_strata_env_params_from_config(&cfg_path, salt_key);
                         invalidate_strata_cfg_companions_cache(&cfg_path);
                         invalidate_matched_strata_cfg_cache();
                         if let Some(sp) = script_path_for_health {
@@ -651,7 +675,9 @@ impl App {
             } else if self.strata_extra_cfg != self.strata_extra_saved && self.autosave_ready(ui.ctx()) {
                 match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
                     Ok(_) => {
+                        invalidate_extra_paths(&self.strata_extra_saved, &self.strata_extra_cfg);
                         self.strata_extra_saved = self.strata_extra_cfg.clone();
+                        self.sync_strata_env_params_from_config(&cfg_path, salt_key);
                         invalidate_strata_cfg_companions_cache(&cfg_path);
                         invalidate_matched_strata_cfg_cache();
                         if let Some(sp) = script_path_for_health {
@@ -664,6 +690,54 @@ impl App {
                     }
                 }
             }
+    }
+
+    fn sync_strata_env_params_from_config(&mut self, cfg_path: &std::path::Path, salt_key: &str) {
+        let Some(reloaded) = script::load_strata_params_from_config(cfg_path) else {
+            return;
+        };
+        if let Some(ref mut sp) = self.strata_params {
+            sp.qwen4_route = reloaded.qwen4_route.clone();
+            sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
+        }
+        if let Some(ref mut sp) = self.strata_params_saved {
+            sp.qwen4_route = reloaded.qwen4_route.clone();
+            sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
+        }
+        if let Some(mname) = salt_key.strip_prefix("m_") {
+            let mkey = format!("m:{}", mname);
+            let prefix = format!("{}|", mkey);
+            if self
+                .edit_key
+                .as_deref()
+                .is_some_and(|k| k == mkey || k.starts_with(&prefix))
+            {
+                self.m_edit.qwen4_route = reloaded.qwen4_route.clone();
+                self.m_edit.ram_keep_gib = reloaded.ram_keep_gib.clone();
+            }
+            if let Some(idx) = self
+                .model_store
+                .models
+                .iter()
+                .position(|x| x.name == mname)
+            {
+                let prev = self.model_store.models[idx].clone();
+                let changed = apply_strata_env_to_model_params(
+                    &mut self.model_store.models[idx].params,
+                    &reloaded.qwen4_route,
+                    &reloaded.ram_keep_gib,
+                );
+                if changed {
+                    let entry = &mut self.model_store.models[idx];
+                    if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                        entry.sync_active_profile();
+                    }
+                    if !self.save_models() {
+                        self.model_store.models[idx] = prev;
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn strata_auto_tune_section(
@@ -786,10 +860,17 @@ impl App {
                     if self.strata_vision_cfg != self.strata_vision_saved
                         && self.autosave_ready(ui.ctx())
                     {
+                        let old_mm = self.strata_vision_saved.mmproj.clone();
+                        let new_mm = self.strata_vision_cfg.mmproj.clone();
                         match script::save_strata_vision_to_config(&cfg_path, &self.strata_vision_cfg) {
                             Ok(_) => {
                                 self.strata_vision_saved = self.strata_vision_cfg.clone();
+                                if old_mm != new_mm {
+                                    invalidate_file_exists_cache(&old_mm);
+                                    invalidate_file_exists_cache(&new_mm);
+                                }
                                 invalidate_strata_cfg_companions_cache(&cfg_path);
+                                invalidate_matched_strata_cfg_cache();
                                 invalidate_script_health_cache(&s.path);
                             }
                             Err(e) => {
@@ -938,7 +1019,7 @@ impl App {
                 }
             if ui
                 .add_enabled(
-                    !busy && !bin.is_empty() && !model.is_empty(),
+                    !busy && !plan_busy && !bin.is_empty() && !model.is_empty(),
                     egui::Button::new(i18n::t("开始自动调参")),
                 )
                 .clicked()
@@ -952,6 +1033,8 @@ impl App {
                     .unwrap_or_else(|| s.port.clone());
                 if self.engine_action_busy()
                     || self.bench_running
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || plan_busy
                     || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                 {
                     self.set_msg(i18n::t("正在启动、切换或执行其他调优任务，请稍候再开始调参"), true);
@@ -1147,5 +1230,39 @@ impl App {
                 .weak()
                 .size(11.0),
         );
+    }
+}
+
+fn apply_strata_env_to_model_params(
+    params: &mut model_store::ModelParams,
+    qwen4_route: &str,
+    ram_keep_gib: &str,
+) -> bool {
+    let mut changed = false;
+    if params.qwen4_route != qwen4_route {
+        params.qwen4_route = qwen4_route.to_string();
+        changed = true;
+    }
+    if params.ram_keep_gib != ram_keep_gib {
+        params.ram_keep_gib = ram_keep_gib.to_string();
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(test)]
+mod strata_config_tests {
+    use super::apply_strata_env_to_model_params;
+
+    #[test]
+    fn test_apply_strata_env_to_model_params_tracks_changes() {
+        let mut p = crate::model_store::ModelParams::default();
+        assert!(!apply_strata_env_to_model_params(&mut p, "", ""));
+        assert!(apply_strata_env_to_model_params(&mut p, "main", "6"));
+        assert_eq!(p.qwen4_route, "main");
+        assert_eq!(p.ram_keep_gib, "6");
+        assert!(!apply_strata_env_to_model_params(&mut p, "main", "6"));
+        assert!(apply_strata_env_to_model_params(&mut p, "q4_lite", "6"));
+        assert_eq!(p.qwen4_route, "q4_lite");
     }
 }

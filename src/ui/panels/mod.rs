@@ -698,6 +698,11 @@ impl App {
                     if let Some(reason) = check_script_health(&self.scripts[idx].path, self.scripts[idx].kind) {
                         invalidate_script_health_cache(&self.scripts[idx].path);
                         self.set_msg(crate::tf!("启动失败：{}", reason), true);
+                    } else if self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running
+                    {
+                        self.set_msg(i18n::t("正在执行调优或压测，请稍候再切换模型"), true);
                     } else if self
                         .ab_bench_busy
                         .load(std::sync::atomic::Ordering::SeqCst)
@@ -865,6 +870,10 @@ impl App {
             } else if let Some((last, msg)) = imported_scripts.last().cloned() {
                 self.selected = Some(SelectedItem::Script(last));
                 self.tab = Tab::Detail;
+                self.tune_num = None;
+                self.strata_meta_path = None;
+                self.strata_params_num = None;
+                self.refresh_selected_log();
                 self.set_msg(msg, false);
             }
             if !other_paths.is_empty() {

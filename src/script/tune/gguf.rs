@@ -427,10 +427,19 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
                 if key == "tokenizer.ggml.tokens" && n > 0 {
                     tokens_vocab = n;
                 }
-                if et == 4 && n <= 4096 {
+                if matches!(et, 2 | 4 | 5 | 10 | 11) && n <= 4096 {
                     for _ in 0..n {
-                        let v = c.u32()? as u64;
-                        arr_max = Some(arr_max.map_or(v, |m: u64| m.max(v)));
+                        let v_opt = match et {
+                            2 => Some(c.u16()? as u64),
+                            4 => Some(c.u32()? as u64),
+                            5 => u64::try_from(c.i32()?).ok(),
+                            10 => Some(c.u64()?),
+                            11 => u64::try_from(c.i64()?).ok(),
+                            _ => None,
+                        };
+                        if let Some(v) = v_opt {
+                            arr_max = Some(arr_max.map_or(v, |m: u64| m.max(v)));
+                        }
                     }
                 } else if let Some(sz) = GgufReader::<std::io::BufReader<std::fs::File>>::scalar_size(et) {
                     let bytes = n.checked_mul(sz)?;
@@ -723,14 +732,14 @@ pub(in crate::script) fn estimate_ctx(model_path: &str, meta: &GgufMeta) -> Stri
         return String::new();
     }
     // 当前占用里含桌面/浏览器，按调优时的实测占用留出来
-    let free = total.saturating_sub(used) * 1024 * 1024;
+    let free = total.saturating_sub(used).saturating_mul(1024 * 1024);
     // 权重按 1.1 倍（激活/量化开销）；再留 3GB 给 CUDA context / compute buffer
     // （实测 9B Q4 + 262144 ctx 会把 20GB 卡吃到 19.5GB，必须留足余量）
     let usable = free
-        .saturating_sub(file_size + file_size / 10)
+        .saturating_sub(file_size.saturating_add(file_size / 10))
         .saturating_sub(3 * 1024 * 1024 * 1024);
     // 再打 85 折，避免刚好卡在边界上导致启动即 OOM
-    let usable = usable * 85 / 100;
+    let usable = usable.saturating_mul(85) / 100;
     let cap = if meta.context_length > 0 {
         meta.context_length.min(262144)
     } else {
@@ -884,7 +893,9 @@ pub(in crate::script) fn parse_bench_tg(md: &str) -> f64 {
                 .take_while(|c| c.is_ascii_digit() || *c == '.')
                 .collect();
             if let Ok(v) = num.parse::<f64>() {
-                return v;
+                if v.is_finite() && v > 0.0 {
+                    return v;
+                }
             }
         }
     }

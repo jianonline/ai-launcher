@@ -30,6 +30,7 @@ impl App {
         let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
         let action_busy = self.engine_action_busy();
         let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let strata_tune_busy = self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
         let total_vram_gb = parse_total_vram_gb(&self.status.vram);
         let mut action_idx: Option<(usize, &'static str)> = None;
         let mut shown = 0usize;
@@ -45,7 +46,8 @@ impl App {
                     shown += 1;
 
                     let (mrunning, mloading, mport) = self.model_state(m);
-                    let mactive = mrunning || mloading;
+                    let mlaunching = self.launching.contains(&format!("m:{}", m.name));
+                    let mactive = mrunning || mloading || mlaunching;
                     let is_strata = tags.engine == "Strata";
                     ui.group(|ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -324,7 +326,7 @@ impl App {
                             if !file_exists
                                 && ui
                                     .add_enabled(
-                                        !picking && !mactive,
+                                        !picking && !mactive && !tune_busy,
                                         egui::Button::new(
                                             egui::RichText::new(i18n::t("重新定位"))
                                                 .color(theme::WARN),
@@ -356,7 +358,11 @@ impl App {
                                 && !is_strata
                                 && ui
                                     .add_enabled(
-                                        !mactive && !tune_busy,
+                                        !mactive
+                                            && !action_busy
+                                            && !tune_busy
+                                            && !strata_tune_busy
+                                            && !self.bench_running,
                                         egui::Button::new(i18n::t("自动调优")),
                                     )
                                     .clicked()
