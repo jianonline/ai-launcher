@@ -21,7 +21,9 @@ pub(super) use strata_cfg::{
 };
 
 /// 调参参数（对齐最新 llama-server 常用参数与加速开关）。只针对 llama.cpp 组。
-#[derive(Clone, Default, PartialEq)]
+/// serde 仅服务 Tauri 壳：`default` 让前端可以省略未用字段，与 egui 默认全空语义一致。
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TuneParams {
     pub ctx: String,              // -c / --ctx-size
     pub kv: String,               // -ctk/-ctv

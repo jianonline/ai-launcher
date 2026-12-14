@@ -27,6 +27,8 @@ use ui::*;
 /// 薄封装：真正的实现在各业务模块里，这里只做可见性收敛，避免把整个模块树对外 public。
 pub mod api {
     pub use crate::script::ScriptKind;
+    // 调参表单的类型也要跨 crate：壳的 set_script_tune 入参直接用它反序列化。
+    pub use crate::script::TuneParams;
 
     /// 按路径优先、内容兜底判定脚本种类（\\ 与 / 分隔符都认）。
     pub fn detect_script_kind(path: &std::path::Path) -> Option<ScriptKind> {
@@ -134,6 +136,68 @@ pub mod api {
             .find(|x| x.path.to_string_lossy() == path)
             .ok_or_else(|| format!("脚本不在扫描结果中：{path}"))?;
         Ok(crate::script::stop_script(s))
+    }
+
+    /// 调参数据：llama.cpp 组返回完整参数表；strata 组目前只回 kind（走 strata 专用页）。
+    #[derive(Clone, serde::Serialize)]
+    pub struct ScriptTune {
+        pub path: String,
+        pub kind: String,
+        pub params: Option<crate::script::TuneParams>,
+    }
+
+    /// 读脚本当前的调参参数（llama.cpp 组）。同步 IO；壳侧应放到阻塞线程池调用。
+    pub fn load_script_tune(path: &str) -> Result<ScriptTune, String> {
+        use crate::script::detect_kind_from_path;
+        use std::path::Path;
+        let p = Path::new(path);
+        if !p.is_file() {
+            return Err(format!("脚本不存在：{path}"));
+        }
+        let kind = detect_kind_from_path(p)
+            .or_else(|| {
+                crate::script::read_script_text(p).as_deref().and_then(crate::script::detect_kind_from_content)
+            })
+            .ok_or_else(|| "无法判定脚本种类".to_string())?;
+        let kind_label = kind.label().to_string();
+        let params = if kind.label() == crate::script::ScriptKind::Llama.label() {
+            let content = crate::script::read_script_text(p).ok_or_else(|| "脚本读取失败".to_string())?;
+            Some(crate::script::TuneParams::from_content_in(
+                &content,
+                p.parent(),
+            ))
+        } else {
+            None
+        };
+        Ok(ScriptTune {
+            path: path.to_string(),
+            kind: kind_label,
+            params,
+        })
+    }
+
+    /// 把调参参数写回脚本（apply_tune 只改 llama.cpp 组；保存前重新解析种类防误写）。
+    /// 同步 IO；壳侧应放到阻塞线程池调用。
+    pub fn save_script_tune(path: &str, params: crate::script::TuneParams) -> Result<(), String> {
+        use std::path::Path;
+        let p = Path::new(path);
+        if !p.is_file() {
+            return Err(format!("脚本不存在：{path}"));
+        }
+        let kind = crate::script::detect_kind_from_path(p)
+            .or_else(|| {
+                crate::script::read_script_text(p).as_deref().and_then(crate::script::detect_kind_from_content)
+            })
+            .ok_or_else(|| "无法判定脚本种类".to_string())?;
+        if kind.label() != crate::script::ScriptKind::Llama.label() {
+            return Err(format!("{} 脚本不支持 llama.cpp 调参表单", kind.label()));
+        }
+        let content = crate::script::read_script_text(p).ok_or_else(|| "脚本读取失败".to_string())?;
+        let new_content = crate::script::apply_tune(&content, &params);
+        if new_content != content {
+            std::fs::write(p, new_content).map_err(|e| format!("写回失败：{e}"))?;
+        }
+        Ok(())
     }
 }
 

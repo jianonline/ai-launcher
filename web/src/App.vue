@@ -6,6 +6,7 @@ import ScriptList from "./components/ScriptList.vue";
 import TelemetryPanel from "./components/TelemetryPanel.vue";
 import LogViewer from "./components/LogViewer.vue";
 import HealthPanel from "./components/HealthPanel.vue";
+import TunePanel from "./components/TunePanel.vue";
 
 const info = ref<AppInfo | null>(null);
 const infoError = ref("");
@@ -43,6 +44,9 @@ onMounted(async () => {
         </n-gi>
         <n-gi span="2">
           <HealthPanel />
+        </n-gi>
+        <n-gi span="2">
+          <TunePanel />
         </n-gi>
       </n-grid>
     </div>

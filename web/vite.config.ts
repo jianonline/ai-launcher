@@ -14,6 +14,6 @@ export default defineConfig({
     target: "safari15",
     outDir: "dist",
     // ECharts + Naive UI 全量打包，本地桌面应用不追求分包，只消掉噪音警告
-    chunkSizeWarningLimit: 1600,
+    chunkSizeWarningLimit: 1800,
   },
 });

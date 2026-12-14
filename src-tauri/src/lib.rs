@@ -187,6 +187,22 @@ fn check_script_health(path: String) -> Result<ScriptHealth, String> {
     })
 }
 
+/// 调参：读脚本当前参数（llama.cpp 组）。同步 IO 走阻塞线程池，别堵 UI 线程。
+#[tauri::command]
+async fn get_script_tune(path: String) -> Result<ai_launcher::api::ScriptTune, String> {
+    tauri::async_runtime::spawn_blocking(move || ai_launcher::api::load_script_tune(&path))
+        .await
+        .map_err(|e| format!("任务失败：{e}"))?
+}
+
+/// 调参：把表单值写回脚本（只改 llama-server 行，注释与其它行原样保留）。
+#[tauri::command]
+async fn set_script_tune(path: String, params: ai_launcher::api::TuneParams) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || ai_launcher::api::save_script_tune(&path, params))
+        .await
+        .map_err(|e| format!("任务失败：{e}"))?
+}
+
 /// 读文件尾部 N 行（对应主 crate 的日志查看能力）。
 #[tauri::command]
 fn read_log_tail(path: String, lines: u32) -> Result<Vec<String>, String> {
@@ -292,6 +308,8 @@ pub fn run() {
             start_model_script,
             stop_model_script,
             check_script_health,
+            get_script_tune,
+            set_script_tune,
             system_status,
             read_log_tail,
             start_log_stream,
