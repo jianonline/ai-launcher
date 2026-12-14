@@ -1028,13 +1028,17 @@ mod cache_health_tests {
         )
         .unwrap();
 
-        // drafting=off 时，缺失的 DFlash2 / MTP 伴随文件不应误报失效
+        // drafting=off 时，缺失的 DFlash2 / MTP 伴随文件不应误报失效。
+        // 注意：必须用 serde_json 构造，直接 format! 会把 Windows 路径的反斜杠
+        // 塞成非法 JSON 转义（\U），导致整个配置解析失败、伴随表为空。
         std::fs::write(
             &cfg_f,
-            format!(
-                "{{\"args\":[\"--model\",\"{}\",\"--dflash\",\"/nonexistent/dflash.gguf\"],\"qwen4_mtp\":\"/nonexistent/mtp\",\"drafting\":\"off\"}}",
-                model_f.display()
-            ),
+            serde_json::json!({
+                "args": ["--model", model_f.display().to_string(), "--dflash", "/nonexistent/dflash.gguf"],
+                "qwen4_mtp": "/nonexistent/mtp",
+                "drafting": "off"
+            })
+            .to_string(),
         )
         .unwrap();
         assert_eq!(check_script_health(&sh_strata, script::ScriptKind::Strata), None);
@@ -1042,20 +1046,22 @@ mod cache_health_tests {
         // drafting=mtp 时，缺失的 DFlash2 不应误报；drafting=dflash2 时，缺失的 DFlash2 应报错
         std::fs::write(
             &cfg_f,
-            format!(
-                "{{\"args\":[\"--model\",\"{}\",\"--dflash\",\"/nonexistent/dflash.gguf\"],\"drafting\":\"mtp\"}}",
-                model_f.display()
-            ),
+            serde_json::json!({
+                "args": ["--model", model_f.display().to_string(), "--dflash", "/nonexistent/dflash.gguf"],
+                "drafting": "mtp"
+            })
+            .to_string(),
         )
         .unwrap();
         assert_eq!(check_script_health(&sh_strata, script::ScriptKind::Strata), None);
 
         std::fs::write(
             &cfg_f,
-            format!(
-                "{{\"args\":[\"--model\",\"{}\",\"--dflash\",\"/nonexistent/dflash.gguf\"],\"drafting\":\"dflash2\"}}",
-                model_f.display()
-            ),
+            serde_json::json!({
+                "args": ["--model", model_f.display().to_string(), "--dflash", "/nonexistent/dflash.gguf"],
+                "drafting": "dflash2"
+            })
+            .to_string(),
         )
         .unwrap();
         let err = check_script_health(&sh_strata, script::ScriptKind::Strata)
@@ -1078,4 +1084,3 @@ mod cache_health_tests {
         let _ = std::fs::remove_dir_all(&td);
     }
 }
-
