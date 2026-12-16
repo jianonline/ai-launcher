@@ -650,6 +650,10 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         m.name = trimmed;
         m.path = strip_ctrl(&m.path);
         m.mmproj = strip_ctrl(&m.mmproj);
+        m.shard_overrides.retain(|k, v| {
+            *v = strip_ctrl(v);
+            *k >= 2 && !v.is_empty()
+        });
         m.engine = match m.engine.trim().to_ascii_lowercase().as_str() {
             "llama" => "llama".to_string(),
             "strata" => "strata".to_string(),

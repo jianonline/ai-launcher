@@ -229,7 +229,7 @@ impl App {
 
         // 检查 llama.cpp 路径是否已设置
         let llama_dir = {
-            let d = script::llama_dir_resolved(&self.config.llama_path);
+            let d = llama_dir_resolved_cached(&self.config.llama_path);
             if d.is_empty() {
                 ui.colored_label(
                     theme::readable_accent(theme::WARN, dark),
@@ -241,6 +241,17 @@ impl App {
                 d
             }
         };
+
+        // 预计算每个模型的自动分类标签、异步文件存在性与体积（复用于顶部「一键清除缺失」与下方筛选/卡片）
+        let mut tags_all: Vec<ModelTags> = Vec::with_capacity(self.model_store.models.len());
+        let mut status_all: Vec<(bool, u64)> = Vec::with_capacity(self.model_store.models.len());
+        for m in &self.model_store.models {
+            tags_all.push(classify_model(m));
+            let (exists, live_sz) =
+                model_file_status_cached(ui.ctx(), &m.path).unwrap_or((true, m.file_size));
+            let eff_sz = if live_sz > 0 { live_sz } else { m.file_size };
+            status_all.push((exists, eff_sz));
+        }
 
         // 导入操作栏（单文件 / 文件夹后台递归扫描 / 一键同步常用目录 / 模型目录管理 / 重扫同目录视觉）
         let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
@@ -258,82 +269,65 @@ impl App {
         let mut do_clean_parts = false;
         let mut do_health_audit = false;
         let mut do_prune_missing = false;
-        // 缺失条目计数（与下方卡片区的异步探测共享缓存，不产生额外探测开销）
-        let missing_top_n = self
-            .model_store
-            .models
-            .iter()
-            .filter(|m| !model_file_status_cached(ui.ctx(), &m.path).unwrap_or((true, 0)).0)
-            .count();
+        let missing_top_n = status_all.iter().filter(|(exists, _)| !*exists).count();
+        let row1_enabled = !picking && !scanning;
         ui.horizontal_wrapped(|ui| {
             use egui_phosphor::regular as icons;
-            if ui
-                .add_enabled_ui(!picking && !scanning, |ui| {
-                    theme::icon_button_sized(
-                        ui,
-                        icons::PLUS,
-                        i18n::t("添加模型"),
-                        true,
-                        egui::vec2(108.0, 32.0),
-                    )
-                })
-                .inner
-                .on_hover_text(i18n::t("选择单个 .gguf / .strata 模型文件"))
-                .on_disabled_hover_text(i18n::t("文件选择器或目录扫描进行中，请稍候"))
-                .clicked()
+            if theme::icon_button_sized_enabled(
+                ui,
+                row1_enabled,
+                icons::PLUS,
+                i18n::t("添加模型"),
+                true,
+                egui::vec2(108.0, 32.0),
+            )
+            .on_hover_text(i18n::t("选择单个 .gguf / .strata 模型文件"))
+            .on_disabled_hover_text(i18n::t("文件选择器或目录扫描进行中，请稍候"))
+            .clicked()
             {
                 do_add = true;
             }
-            if ui
-                .add_enabled_ui(!picking && !scanning, |ui| {
-                    theme::soft_accent_button_sized(
-                        ui,
-                        icons::FOLDER_PLUS,
-                        i18n::t("导入文件夹"),
-                        egui::vec2(112.0, 32.0),
-                    )
-                })
-                .inner
-                .on_hover_text(i18n::t(
-                    "后台递归扫描文件夹（最多 3 层）批量导入 .gguf / .strata 模型，自动跳过视觉分片与后续分片",
-                ))
-                .on_disabled_hover_text(i18n::t("文件选择器或目录扫描进行中，请稍候"))
-                .clicked()
+            if theme::soft_accent_button_sized_enabled(
+                ui,
+                row1_enabled,
+                icons::FOLDER_PLUS,
+                i18n::t("导入文件夹"),
+                egui::vec2(112.0, 32.0),
+            )
+            .on_hover_text(i18n::t(
+                "后台递归扫描文件夹（最多 3 层）批量导入 .gguf / .strata 模型，自动跳过视觉分片与后续分片",
+            ))
+            .on_disabled_hover_text(i18n::t("文件选择器或目录扫描进行中，请稍候"))
+            .clicked()
             {
                 do_add_folder = true;
             }
-            if ui
-                .add_enabled_ui(!picking && !scanning, |ui| {
-                    theme::icon_button_sized(
-                        ui,
-                        icons::DOWNLOAD_SIMPLE,
-                        i18n::t("导入 Ollama / LM Studio"),
-                        false,
-                        egui::vec2(146.0, 32.0),
-                    )
-                })
-                .inner
-                .on_hover_text(i18n::t("自动扫描本机 Ollama (manifests/blobs) 与 LM Studio 本地模型目录并导入"))
-                .on_disabled_hover_text(i18n::t("文件选择器或目录扫描进行中，请稍候"))
-                .clicked()
+            if theme::icon_button_sized_enabled(
+                ui,
+                row1_enabled,
+                icons::DOWNLOAD_SIMPLE,
+                i18n::t("导入 Ollama / LM Studio"),
+                false,
+                egui::vec2(146.0, 32.0),
+            )
+            .on_hover_text(i18n::t("自动扫描本机 Ollama (manifests/blobs) 与 LM Studio 本地模型目录并导入"))
+            .on_disabled_hover_text(i18n::t("文件选择器或目录扫描进行中，请稍候"))
+            .clicked()
             {
                 do_import_ollama = true;
             }
             if !self.config.model_dirs.is_empty()
-                && ui
-                    .add_enabled_ui(!picking && !scanning, |ui| {
-                        theme::icon_button_sized(
-                            ui,
-                            icons::ARROW_CLOCKWISE,
-                            i18n::t("一键同步新增"),
-                            false,
-                            egui::vec2(118.0, 32.0),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(i18n::t("扫描全部已登记的常用模型目录，自动增量导入新增模型"))
-                    .on_disabled_hover_text(i18n::t("文件选择器或目录扫描进行中，请稍候"))
-                    .clicked()
+                && theme::icon_button_sized_enabled(
+                    ui,
+                    row1_enabled,
+                    icons::ARROW_CLOCKWISE,
+                    i18n::t("一键同步新增"),
+                    false,
+                    egui::vec2(118.0, 32.0),
+                )
+                .on_hover_text(i18n::t("扫描全部已登记的常用模型目录，自动增量导入新增模型"))
+                .on_disabled_hover_text(i18n::t("文件选择器或目录扫描进行中，请稍候"))
+                .clicked()
             {
                 do_sync_dirs = true;
             }
@@ -351,27 +345,19 @@ impl App {
             {
                 self.show_hub_download = !self.show_hub_download;
             }
-            let lib_mut_busy = self.engine_action_busy()
-                || self.engine_job.running
-                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                || self.bench_running;
-            if !self.model_store.models.is_empty()
-                && ui
-                    .add_enabled_ui(!picking && !scanning && !lib_mut_busy, |ui| {
-                        theme::small_icon_button(ui, icons::EYE, i18n::t("重扫同目录视觉"), false)
-                    })
-                    .inner
-                    .on_hover_text(i18n::t(
-                        "为未关联或视觉文件已失效的模型自动扫描并关联同目录下的 .strata / .gguf 视觉文件（无可用替换时自动清理失效引用）",
-                    ))
-                    .on_disabled_hover_text(i18n::t("当前有扫描、启停、调优或测速任务进行中，请稍候"))
-                    .clicked()
-            {
-                do_rescan_vision = true;
-            }
+        });
+        ui.add_space(4.0);
+        let lib_mut_busy = self.engine_action_busy()
+            || self.engine_job.running
+            || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
+        let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let hub_dl_now = self.hub_dl_busy.load(std::sync::atomic::Ordering::SeqCst);
+        ui.horizontal_wrapped(|ui| {
+            use egui_phosphor::regular as icons;
             if !self.model_store.models.is_empty()
                 && theme::pill(ui, i18n::t("批量操作"), self.library_batch_mode)
                     .on_hover_text(i18n::t("勾选多个模型进行批量加标签、切换引擎、重排端口或批量移除"))
@@ -380,50 +366,73 @@ impl App {
                 self.library_batch_mode = !self.library_batch_mode;
                 self.confirm_batch_remove = None;
             }
-            let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
             if !self.model_store.models.is_empty()
-                && ui
-                    .add_enabled_ui(!picking && !scanning && !bg_busy, |ui| {
-                        theme::small_icon_button(
-                            ui,
-                            icons::ARROW_CLOCKWISE,
-                            i18n::t("刷新元数据"),
-                            false,
-                        )
-                    })
-                    .inner
-                    .on_hover_text(i18n::t("后台重新扫描模型库条目的文件大小与 GGUF 架构信息"))
-                    .on_disabled_hover_text(i18n::t("后台扫描或刷新任务进行中，请稍候"))
+                && theme::pill(ui, i18n::t("一键体检"), self.show_health_panel)
+                    .on_hover_text(i18n::t(
+                        "全面扫描空 -ngl、显存超限、.strata 引擎错配、伴随失效与端口冲突，并支持一键自动修复",
+                    ))
                     .clicked()
             {
-                do_refresh_meta = true;
+                if self.show_health_panel {
+                    self.show_health_panel = false;
+                } else {
+                    do_health_audit = true;
+                }
             }
-            if !self.model_store.models.is_empty()
-                && ui
-                    .add_enabled_ui(!picking && !scanning && !bg_busy, |ui| {
-                        theme::small_icon_button(
-                            ui,
-                            icons::COPY,
-                            i18n::t("检测重复伴随"),
-                            false,
-                        )
-                    })
-                    .inner
-                    .on_hover_text(i18n::t("后台比对各模型引用的视觉与伴随权重，识别内容完全一致的重复副本并支持一键统一引用"))
-                    .on_disabled_hover_text(i18n::t("后台扫描或检测任务进行中，请稍候"))
-                    .clicked()
-            {
-                do_detect_dups = true;
-            }
-            let hub_dl_now = self.hub_dl_busy.load(std::sync::atomic::Ordering::SeqCst);
-            if ui
-                .add_enabled_ui(!hub_dl_now && !bg_busy, |ui| {
-                    theme::small_icon_button(ui, icons::BROOM, i18n::t("清理残留"), false)
-                })
-                .inner
-                .on_hover_text(i18n::t("后台扫描并清理下载目录与模型目录中残留的 .part 与 Strata .download 临时文件"))
-                .on_disabled_hover_text(i18n::t("下载或后台清理任务进行中，请稍候"))
+            if !self.model_store.models.is_empty() {
+                theme::btn_divider(ui);
+                if theme::small_icon_button_enabled(
+                    ui,
+                    !picking && !scanning && !lib_mut_busy,
+                    icons::EYE,
+                    i18n::t("重扫同目录视觉"),
+                    false,
+                )
+                .on_hover_text(i18n::t(
+                    "为未关联或视觉文件已失效的模型自动扫描并关联同目录下的 .strata / .gguf 视觉文件（无可用替换时自动清理失效引用）",
+                ))
+                .on_disabled_hover_text(i18n::t("当前有扫描、启停、调优或测速任务进行中，请稍候"))
                 .clicked()
+                {
+                    do_rescan_vision = true;
+                }
+                if theme::small_icon_button_enabled(
+                    ui,
+                    !picking && !scanning && !bg_busy,
+                    icons::ARROW_CLOCKWISE,
+                    i18n::t("刷新元数据"),
+                    false,
+                )
+                .on_hover_text(i18n::t("后台重新扫描模型库条目的文件大小与 GGUF 架构信息"))
+                .on_disabled_hover_text(i18n::t("后台扫描或刷新任务进行中，请稍候"))
+                .clicked()
+                {
+                    do_refresh_meta = true;
+                }
+                if theme::small_icon_button_enabled(
+                    ui,
+                    !picking && !scanning && !bg_busy,
+                    icons::COPY,
+                    i18n::t("检测重复伴随"),
+                    false,
+                )
+                .on_hover_text(i18n::t("后台比对各模型引用的视觉与伴随权重，识别内容完全一致的重复副本并支持一键统一引用"))
+                .on_disabled_hover_text(i18n::t("后台扫描或检测任务进行中，请稍候"))
+                .clicked()
+                {
+                    do_detect_dups = true;
+                }
+            }
+            if theme::small_icon_button_enabled(
+                ui,
+                !hub_dl_now && !bg_busy,
+                icons::BROOM,
+                i18n::t("清理残留"),
+                false,
+            )
+            .on_hover_text(i18n::t("后台扫描并清理下载目录与模型目录中残留的 .part 与 Strata .download 临时文件"))
+            .on_disabled_hover_text(i18n::t("下载或后台清理任务进行中，请稍候"))
+            .clicked()
             {
                 do_clean_parts = true;
             }
@@ -431,38 +440,30 @@ impl App {
                 self.confirm_prune_missing = None;
             } else {
                 let confirming = self.confirm_prune_missing.is_some();
-                let prune_busy = self.engine_action_busy()
-                    || self.engine_job.running
-                    || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.bench_running;
-                let resp = ui
-                    .add_enabled_ui(!prune_busy, |ui| {
-                        if confirming {
-                            ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new(crate::tf!(
-                                        "确认清除 {} 个缺失模型？",
-                                        missing_top_n
-                                    ))
-                                    .size(11.5)
-                                    .color(egui::Color32::WHITE)
-                                    .strong(),
-                                )
-                                .fill(theme::ERR)
-                                .rounding(6.0),
-                            )
-                        } else {
-                            theme::small_danger_button(
-                                ui,
-                                icons::TRASH,
-                                &crate::tf!("一键清除缺失 ({})", missing_top_n),
-                            )
-                        }
-                    })
-                    .inner;
+                let resp = if confirming {
+                    ui.add_enabled(
+                        !lib_mut_busy,
+                        egui::Button::new(
+                            egui::RichText::new(crate::tf!(
+                                "确认清除 {} 个缺失模型？",
+                                missing_top_n
+                            ))
+                            .size(11.5)
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .fill(theme::ERR)
+                        .rounding(6.0),
+                    )
+                } else {
+                    theme::small_danger_button_enabled(
+                        ui,
+                        !lib_mut_busy,
+                        icons::TRASH,
+                        &crate::tf!("一键清除缺失 ({})", missing_top_n),
+                    )
+                };
                 if resp
                     .on_hover_text(i18n::t(
                         "连续点击两次，从模型库中移除磁盘上已不存在的条目（不会删除任何文件，运行/加载中的条目会跳过）",
@@ -476,19 +477,6 @@ impl App {
                     } else {
                         self.confirm_prune_missing = Some(std::time::Instant::now());
                     }
-                }
-            }
-            if !self.model_store.models.is_empty()
-                && theme::pill(ui, i18n::t("一键体检"), self.show_health_panel)
-                    .on_hover_text(i18n::t(
-                        "全面扫描空 -ngl、显存超限、.strata 引擎错配、伴随失效与端口冲突，并支持一键自动修复",
-                    ))
-                    .clicked()
-            {
-                if self.show_health_panel {
-                    self.show_health_panel = false;
-                } else {
-                    do_health_audit = true;
                 }
             }
             if scanning {
@@ -547,6 +535,7 @@ impl App {
             }
         }
         if do_rescan_vision {
+            script::invalidate_companion_dir_snapshot();
             let prev_models = self.model_store.models.clone();
             let mut linked = 0usize;
             let mut cleared = 0usize;
@@ -731,17 +720,6 @@ impl App {
                 egui::RichText::new(i18n::t("（模型库为空，点「添加模型」或「导入文件夹」）")).weak(),
             );
             return;
-        }
-
-        // 预计算每个模型的自动分类标签、异步文件存在性与体积
-        let mut tags_all: Vec<ModelTags> = Vec::with_capacity(self.model_store.models.len());
-        let mut status_all: Vec<(bool, u64)> = Vec::with_capacity(self.model_store.models.len());
-        for m in &self.model_store.models {
-            tags_all.push(classify_model(m));
-            let (exists, live_sz) =
-                model_file_status_cached(ui.ctx(), &m.path).unwrap_or((true, m.file_size));
-            let eff_sz = if live_sz > 0 { live_sz } else { m.file_size };
-            status_all.push((exists, eff_sz));
         }
 
         let total_n = tags_all.len();

@@ -172,20 +172,41 @@ fn collect_dropped_model_paths_counted(
     out
 }
 
-/// 在后台线程中为单条模型路径读取体积、GGUF 架构与同目录视觉文件。
+/// 在后台线程中为单条模型路径读取体积、GGUF 架构与跨子目录伴随文件。
 pub(crate) fn probe_scanned_model(path: std::path::PathBuf) -> ScannedModel {
+    probe_scanned_model_in_dirs(path, &script::global_model_dirs())
+}
+
+/// 在后台线程中为单条模型路径探测跨 `extra_dirs` 子文件夹的可复用视觉、PLE、N-gram 与分片大小。
+pub(crate) fn probe_scanned_model_in_dirs(
+    path: std::path::PathBuf,
+    extra_dirs: &[String],
+) -> ScannedModel {
     let path_str = path.display().to_string();
-    let file_size = total_model_file_size(&path);
     let is_strata_ext = script::is_strata_file(&path_str);
-    let mmproj = script::find_mmproj(&path_str).unwrap_or_default();
-    let comps = script::find_model_companions(&path_str);
+    let mmproj = script::find_mmproj_in_dirs(&path_str, extra_dirs).unwrap_or_default();
+    let comps = script::find_model_companions_in_dirs(&path_str, extra_dirs);
     let ple_gguf = comps.ple_gguf.unwrap_or_default();
     let ngram = comps.ngram.unwrap_or_default();
     let shard = if !is_strata_ext {
-        ngram.clone()
+        if !ngram.is_empty() {
+            ngram.clone()
+        } else if !ple_gguf.is_empty()
+            && check_gguf_shards(&path).is_some_and(|st| st.total == 2 && !st.missing.is_empty())
+        {
+            ple_gguf.clone()
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
+    let file_size = total_model_file_size_with_shards(
+        &path,
+        &std::collections::BTreeMap::new(),
+        &shard,
+        extra_dirs,
+    );
     let arch = if is_strata_ext {
         String::new()
     } else {
@@ -426,6 +447,7 @@ impl App {
         let results = self.bg_ui_results.clone();
         let ctx2 = ctx.clone();
         self.set_msg(i18n::t("正在扫描 Ollama / LM Studio 本地模型…"), false);
+        let scan_extra_dirs = self.config.model_dirs.clone();
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let mut items: Vec<ScannedModel> = Vec::new();
@@ -435,7 +457,7 @@ impl App {
                     let k = normalized_path_key(&blob_path.display().to_string());
                     if seen.insert(k) {
                         found.fetch_add(1, Ordering::Relaxed);
-                        let mut sm = probe_scanned_model(blob_path);
+                        let mut sm = probe_scanned_model_in_dirs(blob_path, &scan_extra_dirs);
                         sm.display_name = Some(name);
                         items.push(sm);
                     }
@@ -443,10 +465,14 @@ impl App {
             }
             let lms_dirs = discover_lmstudio_dirs();
             if !lms_dirs.is_empty() {
+                let mut lms_extra = scan_extra_dirs;
+                for d in &lms_dirs {
+                    lms_extra.push(d.display().to_string());
+                }
                 for p in collect_dropped_model_paths_counted(lms_dirs, Some(&found)) {
                     let k = normalized_path_key(&p.display().to_string());
                     if seen.insert(k) {
-                        items.push(probe_scanned_model(p));
+                        items.push(probe_scanned_model_in_dirs(p, &lms_extra));
                     }
                 }
             }
@@ -479,12 +505,13 @@ impl App {
         let found = self.import_scan_found.clone();
         let results = self.bg_ui_results.clone();
         let ctx2 = ctx.clone();
+        let sync_extra = self.config.model_dirs.clone();
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let paths = collect_dropped_model_paths_counted(dirs, Some(&found));
             let mut items: Vec<ScannedModel> = Vec::with_capacity(paths.len());
             for p in paths {
-                items.push(probe_scanned_model(p));
+                items.push(probe_scanned_model_in_dirs(p, &sync_extra));
             }
             results
                 .lock()
@@ -512,13 +539,26 @@ impl App {
         let results = self.bg_ui_results.clone();
         let ctx2 = ctx.clone();
         self.set_msg(i18n::t("正在后台扫描模型目录…"), false);
+        let mut scan_roots = self.config.model_dirs.clone();
+        for rp in &raw_paths {
+            let root = if rp.is_dir() {
+                Some(rp.display().to_string())
+            } else {
+                rp.parent().map(|d| d.display().to_string())
+            };
+            if let Some(rs) = root {
+                if !rs.trim().is_empty() && !scan_roots.iter().any(|x| same_model_path(x, &rs)) {
+                    scan_roots.push(rs);
+                }
+            }
+        }
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let paths = collect_dropped_model_paths_counted(raw_paths, Some(&found));
             ctx2.request_repaint();
             let mut items: Vec<ScannedModel> = Vec::with_capacity(paths.len());
             for p in paths {
-                items.push(probe_scanned_model(p));
+                items.push(probe_scanned_model_in_dirs(p, &scan_roots));
             }
             results
                 .lock()
@@ -535,7 +575,11 @@ impl App {
         paths: Vec<std::path::PathBuf>,
         llama_dir: &str,
     ) {
-        let items: Vec<ScannedModel> = paths.into_iter().map(probe_scanned_model).collect();
+        let dirs = self.config.model_dirs.clone();
+        let items: Vec<ScannedModel> = paths
+            .into_iter()
+            .map(|p| probe_scanned_model_in_dirs(p, &dirs))
+            .collect();
         self.add_scanned_models(ctx, items, llama_dir);
     }
 
@@ -971,6 +1015,9 @@ pub(super) fn collect_shared_companions(
         record("--shard", &m.params.shard, &m.name);
         record("PLE", &m.params.ple_gguf, &m.name);
         record("N-gram", &m.params.ngram, &m.name);
+        for ov_path in m.shard_overrides.values() {
+            record(i18n::t("分片"), ov_path, &m.name);
+        }
         if let Some(c) = comps_all.get(idx) {
             if let Some(ref p) = c.mtp {
                 record("MTP", p, &m.name);
@@ -983,6 +1030,9 @@ pub(super) fn collect_shared_companions(
             }
             if let Some(ref p) = c.ngram {
                 record("N-gram", p, &m.name);
+            }
+            if let Some(ref p) = c.tokenizer {
+                record("Tokenizer", p, &m.name);
             }
         }
     }
@@ -1002,16 +1052,38 @@ pub(super) fn collect_shared_companions(
     (list, map)
 }
 
-/// 重扫单个模型同目录及子目录的视觉与伴随权重（mmproj / --shard / --ple-gguf / --ngram），
-/// 返回 `(新关联视觉数, 清理失效引用数, 新关联伴随文件数)`。
+/// 重扫单个模型同目录及常用模型目录子文件夹中的视觉与伴随权重（mmproj / --shard / --ple-gguf / --ngram），
+/// 同时清理失效的手动分片覆盖以恢复自动识别；返回 `(新关联视觉数, 清理失效引用数, 新关联伴随文件数)`。
 pub(super) fn rescan_model_companions(entry: &mut LlamaModel) -> (usize, usize, usize) {
+    rescan_model_companions_in_dirs(entry, &script::global_model_dirs())
+}
+
+/// 同 `rescan_model_companions`，显式指定跨子目录扫描根列表 `extra_dirs`。
+pub(super) fn rescan_model_companions_in_dirs(
+    entry: &mut LlamaModel,
+    extra_dirs: &[String],
+) -> (usize, usize, usize) {
     let mut linked = 0usize;
     let mut cleared = 0usize;
     let mut comp_linked = 0usize;
+    let prev_overrides_len = entry.shard_overrides.len();
+    entry.shard_overrides.retain(|idx, path| {
+        let p = path.trim();
+        let ok = *idx >= 2 && !p.is_empty() && std::path::Path::new(p).is_file();
+        if !ok && !p.is_empty() {
+            invalidate_file_exists_cache(p);
+        }
+        ok
+    });
+    if entry.shard_overrides.len() < prev_overrides_len {
+        cleared += prev_overrides_len - entry.shard_overrides.len();
+        invalidate_resolved_shards_cache(&entry.path);
+    }
+
     let mm_missing = !entry.mmproj.trim().is_empty()
         && !std::path::Path::new(entry.mmproj.trim()).is_file();
     if entry.mmproj.trim().is_empty() || mm_missing {
-        if let Some(found) = script::find_mmproj(&entry.path) {
+        if let Some(found) = script::find_mmproj_in_dirs(&entry.path, extra_dirs) {
             invalidate_file_exists_cache(&entry.mmproj);
             invalidate_file_exists_cache(&found);
             entry.mmproj = found;
@@ -1023,7 +1095,7 @@ pub(super) fn rescan_model_companions(entry: &mut LlamaModel) -> (usize, usize, 
         }
     }
     let is_strata = script::resolve_engine(entry) == "strata";
-    let comps = script::find_model_companions(&entry.path);
+    let comps = script::find_model_companions_in_dirs(&entry.path, extra_dirs);
     if is_strata {
         let ple_missing = !entry.params.ple_gguf.trim().is_empty()
             && !std::path::Path::new(entry.params.ple_gguf.trim()).is_file();
@@ -1057,7 +1129,15 @@ pub(super) fn rescan_model_companions(entry: &mut LlamaModel) -> (usize, usize, 
         let sh_missing = !entry.params.shard.trim().is_empty()
             && !std::path::Path::new(entry.params.shard.trim()).is_file();
         if entry.params.shard.trim().is_empty() || sh_missing {
-            if let Some(v) = comps.ngram {
+            let pick = comps.ngram.or_else(|| {
+                let p = std::path::Path::new(entry.path.trim());
+                if check_gguf_shards(p).is_some_and(|st| st.total == 2 && !st.missing.is_empty()) {
+                    comps.ple_gguf
+                } else {
+                    None
+                }
+            });
+            if let Some(v) = pick {
                 invalidate_file_exists_cache(&entry.params.shard);
                 invalidate_file_exists_cache(&v);
                 entry.params.shard = v;

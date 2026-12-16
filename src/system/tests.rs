@@ -341,8 +341,8 @@ mod strata_probe_tests {
 
     #[test]
     fn test_inspect_strata_engine_dir_and_display_names() {
-        assert_eq!(super::strata_shape_display_name(""), "Qwen3.8 / Qwen3.6 主引擎");
-        assert_eq!(super::strata_shape_display_name("q4_lite"), "Qwen4-35B-A3B (q4_lite)");
+        assert_eq!(super::strata_shape_display_name(""), "Qwen4 / Qwen3.8 / Qwen3.6 主引擎");
+        assert_eq!(super::strata_shape_display_name("q4_lite"), "Qwen4-35B-A3B");
         assert_eq!(super::strata_shape_display_name("inkling2"), "Inkling-2-Mini (inkling2)");
         assert_eq!(super::strata_shape_display_name("hy4"), "Hy4-Flash (hy4)");
         assert_eq!(super::strata_shape_display_name("ling32"), "Ling-3.2-Air (ling32)");

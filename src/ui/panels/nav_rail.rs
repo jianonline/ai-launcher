@@ -144,6 +144,21 @@ impl App {
 
                             if theme::nav_rail_item(
                                 ui,
+                                icons::CHAT_CIRCLE_TEXT,
+                                i18n::t("对话"),
+                                self.tab == Tab::Chat,
+                                true,
+                            )
+                            .on_hover_text(i18n::t("与当前运行中的模型直接对话并按模型保存记录"))
+                            .clicked()
+                            {
+                                self.tab = Tab::Chat;
+                                self.settings_menu_open = false;
+                                self.chat_ui.user_browsed_model = false;
+                            }
+
+                            if theme::nav_rail_item(
+                                ui,
                                 icons::SQUARES_FOUR,
                                 i18n::t("模型"),
                                 self.tab == Tab::Detail,
@@ -237,6 +252,20 @@ impl App {
                             .clicked()
                             {
                                 self.tab = Tab::Engines;
+                                self.settings_menu_open = false;
+                            }
+
+                            if theme::nav_rail_item(
+                                ui,
+                                icons::WRENCH,
+                                i18n::t("工具"),
+                                self.tab == Tab::Tools,
+                                true,
+                            )
+                            .on_hover_text(i18n::t("硬链接管理、重复文件对比与扫描"))
+                            .clicked()
+                            {
+                                self.tab = Tab::Tools;
                                 self.settings_menu_open = false;
                             }
                         });

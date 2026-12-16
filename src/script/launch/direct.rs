@@ -391,7 +391,20 @@ fn start_llama_direct_inner(
         _ => return Err(crate::tf!("端口号无效：{}（请输入 1~65535）", raw_port)),
     };
     let p = &model.params;
-    let args = build_llama_direct_args(model, &port);
+    let extra_has_shard = p
+        .extra
+        .split_whitespace()
+        .any(|t| t == "--shard" || t.starts_with("--shard="));
+    let fallback_shard = stage_external_shards_into_model_dir(model, &global_model_dirs(), false)?;
+    let mut args = build_llama_direct_args(model, &port);
+    if !extra_has_shard {
+        if let Some(sh_fb) = fallback_shard {
+            if model.params.shard.trim().is_empty() {
+                args.push("--shard".into());
+                args.push(sh_fb);
+            }
+        }
+    }
 
     // 日志：写文件，UI 的「日志/速度」和运行指标（预填/解码）都靠它
     let log = model_log_path(model);
@@ -1052,7 +1065,10 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if ple_fname.contains("ple-q4") || ple_fname.contains("ple_q4") {
+        if ple_fname.contains("bf16") {
+            args.push("--ple".into());
+            args.push("bf16".into());
+        } else if ple_fname.contains("ple-q4") || ple_fname.contains("ple_q4") {
             args.push("--ple".into());
             args.push("q4".into());
         } else if ple_fname.contains("ple-q8") || ple_fname.contains("ple_q8") {
@@ -1139,6 +1155,173 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
 
 /// 用 Strata 引擎直启模型库里的模型。
 ///
+fn file_identity_and_links(p: &Path) -> Option<(u64, u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.dev(), m.ino(), m.nlink()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let f = std::fs::File::open(p).ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0 {
+            let idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+            Some((
+                info.dwVolumeSerialNumber as u64,
+                idx,
+                info.nNumberOfLinks as u64,
+            ))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = p;
+        None
+    }
+}
+
+/// 当分片模型（`*-00001-of-0000N.gguf`）通过自动跨目录复用或用户手动指定挂载了其它目录下的分片时，
+/// 在启动前将第 `2..=N` 个外部/复用分片以 0 字节硬链接（失败再回退符号链接）并同步 `.done` 挂载到主模型同目录，
+/// 让 llama.cpp 与 Strata 原生按分片编号加载而不额外占用磁盘空间。
+/// 若 2-分片第 2 分片跨盘且无法创建符号链接，在 `llama.cpp` 模式下返回 `Ok(Some(src_path))` 回退为 `--shard`。
+pub(in crate::script) fn stage_external_shards_into_model_dir(
+    model: &crate::model_store::LlamaModel,
+    extra_dirs: &[String],
+    is_strata: bool,
+) -> Result<Option<String>, String> {
+    let legacy_shard = if is_strata { "" } else { &model.params.shard };
+    let summary = match resolve_model_shards(
+        &model.path,
+        &model.shard_overrides,
+        legacy_shard,
+        extra_dirs,
+    ) {
+        Some(s) => s,
+        None => return Ok(None),
+    };
+    if let Some(idx) = summary.broken_manual.first().copied() {
+        let bad_path = model
+            .shard_overrides
+            .get(&idx)
+            .map(String::as_str)
+            .unwrap_or("");
+        return Err(crate::tf!(
+            "手动指定的第 {} 分片文件不存在：{}（请在详情页清除或重新选择）",
+            format!("{:05}", idx),
+            bad_path
+        ));
+    }
+    let extra_has_shard = model
+        .params
+        .extra
+        .split_whitespace()
+        .any(|t| t == "--shard" || t.starts_with("--shard="));
+    if !summary.missing.is_empty() && !(summary.missing.len() == 1 && extra_has_shard) {
+        let mut parts: Vec<String> = summary
+            .missing
+            .iter()
+            .take(4)
+            .map(|n| format!("{:05}", n))
+            .collect();
+        if summary.missing.len() > 4 {
+            parts.push(format!("+{}…", summary.missing.len() - 4));
+        }
+        return Err(crate::tf!(
+            "分片模型不完整（{}/{}），缺少分片：{}",
+            summary.present.to_string(),
+            summary.total.to_string(),
+            parts.join(", ")
+        ));
+    }
+    let Some(model_dir) = Path::new(model.path.trim()).parent() else {
+        return Ok(None);
+    };
+    let mut fallback_shard: Option<String> = None;
+    let legacy_sh = model.params.shard.trim();
+    for s in summary.shards {
+        if s.index <= 1 || !matches!(s.source, ShardSource::Manual | ShardSource::AutoReused) {
+            continue;
+        }
+        let Some(src_str) = s.path.as_deref() else {
+            continue;
+        };
+        let src = Path::new(src_str);
+        if !src.is_file() {
+            return Err(crate::tf!(
+                "分片文件不存在：{}（请在详情页清除或重新选择）",
+                src_str
+            ));
+        }
+        // llama.cpp 双分片模式下，显式写入 `params.shard` 的单分片走 `--shard` 参数直传即可，避免多余链接
+        if !is_strata
+            && summary.total == 2
+            && s.index == 2
+            && !legacy_sh.is_empty()
+            && norm_path_cmp(src_str) == norm_path_cmp(legacy_sh)
+        {
+            continue;
+        }
+        let dst = model_dir.join(&s.expected_filename);
+        if norm_path_cmp(src_str) == norm_path_cmp(&dst.to_string_lossy()) {
+            continue;
+        }
+        if let (Some((sv, si, _)), Some((dv, di, _))) =
+            (file_identity_and_links(src), file_identity_and_links(&dst))
+        {
+            if sv == dv && si == di {
+                continue;
+            }
+        }
+        if let Ok(meta) = dst.symlink_metadata() {
+            let is_link = meta.file_type().is_symlink();
+            let multi_linked = file_identity_and_links(&dst)
+                .map(|(_, _, nlinks)| nlinks >= 2)
+                .unwrap_or(false);
+            if is_link || multi_linked {
+                let _ = std::fs::remove_file(&dst);
+            } else {
+                return Err(crate::tf!(
+                    "目标分片位置已存在独立本地文件 {}，未覆写以保护数据；如需使用手动指定分片请先移走该文件或清除手动覆盖",
+                    dst.display()
+                ));
+            }
+        }
+        if std::fs::hard_link(src, &dst).is_err() {
+            #[cfg(target_os = "windows")]
+            let sym_res = std::os::windows::fs::symlink_file(src, &dst);
+            #[cfg(not(target_os = "windows"))]
+            let sym_res = std::os::unix::fs::symlink(src, &dst);
+            if sym_res.is_err() {
+                if !is_strata && summary.total == 2 && s.index == 2 && legacy_sh.is_empty() {
+                    fallback_shard = Some(src.display().to_string());
+                    continue;
+                }
+                return Err(crate::tf!(
+                    "无法将第 {} 分片链接到模型目录（可能跨盘或缺少符号链接权限）：请将 {} 放到同盘或手动复制到 {}",
+                    format!("{:05}", s.index),
+                    src.display(),
+                    dst.display()
+                ));
+            }
+        }
+        let done_src = PathBuf::from(format!("{}.done", src.display()));
+        let done_dst = PathBuf::from(format!("{}.done", dst.display()));
+        if done_src.is_file() && !done_dst.exists() {
+            let _ = std::fs::copy(&done_src, &done_dst);
+        }
+        crate::script::invalidate_companion_dir_snapshot();
+    }
+    Ok(fallback_shard)
+}
+
 /// 当用户在模型库为 `strata launch` 指定了其他目录下的共享 PLE 文件时，
 /// 在模型同目录创建 0 字节占用硬链接（失败再回退符号链接）并同步 `.done` 校验标记，
 /// 避免 `strata launch` 因只在模型文件夹内查找而报错且不重复校验 21GB 文件。
@@ -1190,6 +1373,7 @@ pub(in crate::script) fn stage_strata_ple_into_model_dir(
     if done_src.is_file() && !done_dst.exists() {
         let _ = std::fs::copy(&done_src, &done_dst);
     }
+    crate::script::invalidate_companion_dir_snapshot();
     Ok(Some(dst))
 }
 
@@ -1295,6 +1479,7 @@ fn start_strata_direct_inner(
     {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
     }
+    let _ = stage_external_shards_into_model_dir(m, &global_model_dirs(), true)?;
     if matched_cfg.is_none() {
         let ple = m.params.ple_gguf.trim();
         if !ple.is_empty() && !std::path::Path::new(ple).is_file() {

@@ -3,6 +3,32 @@
 use crate::*;
 use egui_phosphor::regular as icons;
 
+/// 统一解析运行中推理端口的 Bearer API Key（Strata 脚本 / Strata 直启预设 / llama.cpp 端口密钥）。
+pub(super) fn resolve_chat_bearer(strata_target: Option<&UsageStrata>, port: &str) -> Option<String> {
+    match strata_target {
+        Some(UsageStrata::Script(sc)) => {
+            script::resolve_strata_api_key(sc).or_else(|| script::port_api_key_for(port))
+        }
+        Some(UsageStrata::ModelPreset {
+            cache_id,
+            preset,
+            no_api_key,
+        }) => {
+            let gk = script::global_strata_api_key();
+            let gkt = gk.trim();
+            if !gkt.is_empty() && script::valid_api_key(gkt) {
+                Some(gkt.to_string())
+            } else if *no_api_key {
+                None
+            } else {
+                script::port_api_key_for(port)
+                    .or_else(|| script::resolve_strata_preset_key(cache_id, preset))
+            }
+        }
+        None => script::port_api_key_for(port),
+    }
+}
+
 impl App {
     pub(crate) fn strata_bin_cached(&self) -> String {
         self.strata_slot
@@ -581,25 +607,7 @@ impl App {
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 let _guard = proc::BusyGuard::new(busy_q);
-                let bearer = match strata_target {
-                    Some(UsageStrata::Script(sc)) => {
-                        script::resolve_strata_api_key(&sc)
-                            .or_else(|| script::port_api_key_for(&port_owned))
-                    }
-                    Some(UsageStrata::ModelPreset { cache_id, preset, no_api_key }) => {
-                        let gk = script::global_strata_api_key();
-                        let gkt = gk.trim();
-                        if !gkt.is_empty() && script::valid_api_key(gkt) {
-                            Some(gkt.to_string())
-                        } else if no_api_key {
-                            None
-                        } else {
-                            script::port_api_key_for(&port_owned)
-                                .or_else(|| script::resolve_strata_preset_key(&cache_id, &preset))
-                        }
-                    }
-                    None => script::port_api_key_for(&port_owned),
-                };
+                let bearer = resolve_chat_bearer(strata_target.as_ref(), &port_owned);
                 let res = script::quick_chat_messages_test(
                     &port_owned,
                     &hist,

@@ -1943,3 +1943,192 @@ fn test_canonical_q4_lite_model_name_for_custom_cfg() {
 
     let _ = std::fs::remove_dir_all(&td);
 }
+
+#[test]
+fn test_strata_0232_qwen4_kquant_builds_and_main_engine_config_roundtrip() {
+    use tune::{identify_strata_config, identify_strata_series_from_fields};
+
+    // 1. Strata 0.2.31/0.2.32 新增 Qwen4 构建档位识别（K-quant / Q2_K_XL / UD-Q4_K_M / abliterated / UkisAI Swift）
+    for (fname, expected_build) in [
+        ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf", "GSQ-RCO-Q3_K_XXS"),
+        ("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", "GSQ-RCO-Q3_K"),
+        ("Qwen4-35B-A3B-GSQ-RCO-Q3_K_XL-00001-of-00002.gguf", "GSQ-RCO-Q3_K_XL"),
+        ("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf", "GSQ-RCO-Q4_K_S"),
+        ("Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf", "GSQ-RCO-Q2_K_XL"),
+        ("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "UD-Q4_K_M"),
+        ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00001-of-00002.gguf", "GSQ-RCO-IQ3_XXS-abliterated"),
+        ("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", "UkisAI-GSQ-RCO-IQ3_S"),
+        ("Swift-Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf", "UkisAI-GSQ-RCO-Q2_K_XL"),
+    ] {
+        let si = identify_strata_series_from_fields("qwen4exp", "", fname, fname)
+            .unwrap_or_else(|| panic!("应识别 Qwen4 构建: {fname}"));
+        assert_eq!(si.series, "Qwen4-35B-A3B");
+        assert_eq!(si.cli_build, Some(expected_build), "fname={fname}");
+        assert_eq!(si.engine_tag, "主引擎");
+    }
+
+    // 仅显式指向 strata-q4-lite 独立程序时才标记为 "q4-lite 独立"
+    let standalone_si = identify_strata_series_from_fields(
+        "qwen4exp_q4_lite",
+        "component:strata-q4-lite/strata-q4-lite",
+        "Qwen4-35B-A3B-Compact",
+        "Qwen4-35B-A3B-Compact.strata",
+    )
+    .unwrap();
+    assert_eq!(standalone_si.engine_tag, "q4-lite 独立");
+
+    let Some(td) = test_tmp_dir("strata_0232_main_cfg") else {
+        return;
+    };
+    // 2. exe=component:strata + qwen4_* 键应识别为 Qwen4 并使用 --max-context、支持 --kv-resident 与 vision 对象
+    let cfg = td.join("strata-qwen4-main.json");
+    let raw = serde_json::json!({
+        "exe": "component:strata",
+        "arch": "qwen4exp_q4_lite",
+        "model_name": "qwen4-35b-a3b-gsq-rco-q3_k_xl",
+        "args": [
+            "--pack", "E:/packs/q3_k_xl",
+            "--native", "E:/models/trunk40-Q3_K_XL.gguf",
+            "--ple-gguf", "E:/models/Qwen4-35B-A3B-ngram-BF16.gguf",
+            "--kv", "int8",
+            "--vision"
+        ],
+        "drafting": "off",
+        "qwen4_mtp_mode": "off",
+        "qwen4_ple": "bf16",
+        "vision": {
+            "exe": "strata-vision.exe",
+            "mmproj": "E:/models/mmproj-BF16.gguf",
+            "gpu": true
+        },
+        "ui_vision_enabled": true
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let si = identify_strata_config(&cfg).expect("应从 component:strata 配置识别 Qwen4");
+    assert_eq!(si.series, "Qwen4-35B-A3B");
+    assert_eq!(si.cli_build, Some("GSQ-RCO-Q3_K_XL"));
+    assert_eq!(si.engine_tag, "主引擎");
+    assert!(!tune::strata_cfg_uses_legacy_q4_lite(&cfg));
+
+    // 3. save_strata_params_to_config: 上下文写 --max-context、支持 --kv-resident、drafting=dflash2 联动清掉 qwen4_mtp_mode=off
+    let mut sp = load_strata_params_from_config(&cfg).unwrap();
+    sp.context = "128k".into();
+    sp.kv_resident = "32k".into();
+    sp.drafting = "dflash2".into();
+    let ignored = save_strata_params_to_config(&cfg, &sp).unwrap();
+    assert!(ignored.is_empty(), "{ignored:?}");
+    let v1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v1["drafting"], "dflash2");
+    assert_eq!(v1["qwen4_mtp_mode"], "auto", "dflash2 不得被 qwen4_mtp_mode=off 禁用");
+    let ua1: Vec<&str> = v1["user_args"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert!(ua1.windows(2).any(|w| w == ["--max-context", "131072"]), "{ua1:?}");
+    assert!(ua1.windows(2).any(|w| w == ["--kv-resident", "32768"]), "{ua1:?}");
+
+    // 4. Strata 0.2.32 新增字段 qwen4_ple / --pcie-frac / --batch / --ple-io / --kv-grow 往返 + qwen4_mtp_mode 反向同步 drafting
+    let mut ex = load_strata_extra_from_config(&cfg).unwrap();
+    assert_eq!(ex.qwen4_ple, "bf16");
+    ex.qwen4_ple = "default".into();
+    ex.ple_io = "direct".into();
+    ex.pcie_frac = "0.5".into();
+    ex.batch = "4".into();
+    ex.kv_grow = true;
+    ex.qwen4_mtp_mode = "on".into();
+    save_strata_extra_to_config(&cfg, &ex).unwrap();
+
+    let ex_re = load_strata_extra_from_config(&cfg).unwrap();
+    assert_eq!(ex_re.qwen4_ple, "default");
+    assert_eq!(ex_re.ple_io, "direct");
+    assert_eq!(ex_re.pcie_frac, "0.5");
+    assert_eq!(ex_re.batch, "4");
+    assert!(ex_re.kv_grow);
+    let v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(v2["drafting"], "mtp", "修改 qwen4_mtp_mode=on 应反向同步 drafting=mtp");
+
+    // 关闭 --kv-grow 并切 vision 到 cpu 确认不破坏 vision 对象
+    let mut ex_off = ex_re;
+    ex_off.kv_grow = false;
+    save_strata_extra_to_config(&cfg, &ex_off).unwrap();
+    assert!(!load_strata_extra_from_config(&cfg).unwrap().kv_grow);
+
+    let mut vis = load_strata_vision_from_config(&cfg).unwrap();
+    vis.gpu = false;
+    save_strata_vision_to_config(&cfg, &vis).unwrap();
+    let vis_re = load_strata_vision_from_config(&cfg).unwrap();
+    assert!(vis_re.enabled && !vis_re.gpu);
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_repair_missing_strata_config_tokenizer_from_sibling_subfolder() {
+    let Some(td) = test_tmp_dir("repair_tok_sibling") else {
+        return;
+    };
+    let quant_dir = td.join("Qwen4-35B-A3B-Q3_K_XL");
+    let base_tok = td.join("Qwen4-35B-A3B-Base").join("tokenizer");
+    let inst_dir = td.join("install");
+    std::fs::create_dir_all(&quant_dir).unwrap();
+    std::fs::create_dir_all(&base_tok).unwrap();
+    std::fs::create_dir_all(&inst_dir).unwrap();
+
+    let model_gguf = quant_dir.join("Qwen4-35B-A3B-Q3_K_XL.gguf");
+    std::fs::write(&model_gguf, b"GGUF").unwrap();
+    std::fs::write(base_tok.join("tokenizer.json"), b"{}").unwrap();
+
+    let cfg = inst_dir.join("strata-qwen4-q3.json");
+    let raw = serde_json::json!({
+        "exe": "strata.exe",
+        "arch": "qwen4_moe",
+        "model_name": "qwen4-35b-a3b-q3",
+        "args": ["--native", model_gguf.display().to_string()],
+        "own_gguf_files": {
+            "shard1": model_gguf.display().to_string()
+        },
+        "tokenizer": td.join("missing-tok").display().to_string()
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    assert!(tune::repair_missing_strata_config_tokenizer(&cfg));
+    let repaired: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(
+        repaired["tokenizer"].as_str(),
+        Some(base_tok.to_string_lossy().as_ref())
+    );
+
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_qwen4_q4_lite_full_path_main_exe_uses_max_context_flag() {
+    let Some(td) = test_tmp_dir("qwen4_full_path_exe_ctx") else {
+        return;
+    };
+    let cfg = td.join("strata-qwen4-main.json");
+    let raw = serde_json::json!({
+        "exe": r"D:\Strata\bin\strata.exe",
+        "arch": "qwen4exp_q4_lite",
+        "model_name": "qwen4-35b-a3b",
+        "args": ["--pack", td.display().to_string()],
+        "user_args": []
+    });
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let mut sp = load_strata_params_from_config(&cfg).unwrap();
+    sp.context = "65536".to_string();
+    save_strata_params_to_config(&cfg, &sp).unwrap();
+
+    let updated: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    let uargs: Vec<&str> = updated["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(uargs.contains(&"--max-context"), "expected --max-context, got {uargs:?}");
+    assert!(!uargs.contains(&"--max-ctx"), "unexpected --max-ctx in {uargs:?}");
+
+    let _ = std::fs::remove_dir_all(&td);
+}

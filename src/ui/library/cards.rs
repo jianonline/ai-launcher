@@ -42,17 +42,78 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("library_models_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
+                let avail_w = ui.available_width().max(240.0);
+                let width_bucket = (avail_w / 4.0).round() as i32;
+                let lang_code = i18n::current_code();
+                let height_cache_id = egui::Id::new("library_card_heights_v2");
+                type CardSig = (bool, bool, usize, bool, bool);
+                type CardHeightMap = std::collections::HashMap<String, (CardSig, f32)>;
+                type CardHeightCache = (i32, bool, String, CardHeightMap);
+                let mut cached_heights: CardHeightMap = ui.ctx().data_mut(|d| {
+                    let (prev_wb, prev_batch, prev_lang, map) = d
+                        .get_temp::<CardHeightCache>(height_cache_id)
+                        .unwrap_or_else(|| {
+                            (
+                                width_bucket,
+                                self.library_batch_mode,
+                                lang_code.clone(),
+                                std::collections::HashMap::new(),
+                            )
+                        });
+                    if prev_wb != width_bucket
+                        || prev_batch != self.library_batch_mode
+                        || prev_lang != lang_code
+                    {
+                        std::collections::HashMap::new()
+                    } else {
+                        map
+                    }
+                });
+                let origin_y = ui.cursor().top();
+                let overscan = 380.0_f32;
                 for &idx in filtered_indices {
                     let m = &self.model_store.models[idx];
                     let tags = &tags_all[idx];
                     let (file_exists, eff_size) = status_all[idx];
+                    let is_strata = tags.engine == "Strata";
+                    let comps_nonempty = comps_all
+                        .get(idx)
+                        .is_some_and(|c| !c.is_empty());
+                    let resolved_shards = if file_exists {
+                        resolved_model_shards_cached(
+                            ui.ctx(),
+                            &m.path,
+                            &m.shard_overrides,
+                            if is_strata { "" } else { &m.params.shard },
+                        )
+                    } else {
+                        None
+                    };
+                    let card_sig = (
+                        file_exists,
+                        comps_nonempty,
+                        m.tags.len(),
+                        !m.mmproj.trim().is_empty(),
+                        resolved_shards.is_some(),
+                    );
                     shown += 1;
+                    let y = ui.cursor().top() - origin_y;
+                    if let Some(&(prev_sig, cached_h)) = cached_heights.get(&m.name) {
+                        if prev_sig == card_sig
+                            && cached_h > 0.0
+                            && (y + cached_h < viewport.min.y - overscan
+                                || y > viewport.max.y + overscan)
+                        {
+                            ui.allocate_space(egui::vec2(avail_w, cached_h));
+                            ui.add_space(6.0);
+                            continue;
+                        }
+                    }
 
                     let (mrunning, mloading, mport) = self.model_state(m);
                     let mlaunching = self.launching.contains(&format!("m:{}", m.name));
                     let mactive = mrunning || mloading || mlaunching;
-                    let is_strata = tags.engine == "Strata";
                     let dark = ui.visuals().dark_mode;
                     let card_border = if mrunning {
                         egui::Color32::from_rgba_unmultiplied(52, 211, 153, if dark { 140 } else { 180 })
@@ -63,8 +124,9 @@ impl App {
                     } else {
                         th.border
                     };
-                    theme::card_bordered(ui, card_border, |ui| {
+                    let card_resp = theme::card_bordered(ui, card_border, |ui| {
                         use egui_phosphor::regular as icons;
+                        ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             if self.library_batch_mode {
                                 let mut checked = self.library_selected.contains(&m.name);
@@ -175,11 +237,12 @@ impl App {
                             if eff_size > 0 {
                                 theme::chip(ui, &fmt_bytes(eff_size), th.text_weak);
                                 if let Some(total_gb) = total_vram_gb {
-                                    let (card_gpu_w, _) = estimate_gpu_weight_bytes(
+                                    let (card_gpu_w, _) = estimate_gpu_weight_bytes_with_resolved(
                                         m,
                                         &m.params,
                                         eff_size,
-                                        file_size_cached,
+                                        resolved_shards.as_ref(),
+                                        |p| file_size_async_cached(ui.ctx(), p),
                                     );
                                     if let Some((fit, est_gb)) = estimate_model_fit(
                                         card_gpu_w,
@@ -208,7 +271,7 @@ impl App {
                             }
                             if !file_exists {
                                 theme::status_badge(ui, theme::StatusKind::Error, i18n::t("文件缺失"));
-                            } else if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
+                            } else if let Some(st) = resolved_shards {
                                 if !st.missing.is_empty() {
                                     if st.missing.len() == 1 && model_has_external_shard(m) {
                                         theme::chip(
@@ -231,6 +294,37 @@ impl App {
                                             format_missing_shards(&st.missing)
                                         ));
                                     }
+                                } else if st.manual > 0 || st.reused > 0 {
+                                    let tip: Vec<String> = st
+                                        .shards
+                                        .iter()
+                                        .filter(|s| {
+                                            matches!(
+                                                s.source,
+                                                script::ShardSource::Manual
+                                                    | script::ShardSource::AutoReused
+                                            )
+                                        })
+                                        .filter_map(|s| {
+                                            s.path
+                                                .as_ref()
+                                                .map(|p| format!("#{:05}: {}", s.index, p))
+                                        })
+                                        .collect();
+                                    let chip_lbl = if st.manual > 0 {
+                                        i18n::t("手动分片 ✓")
+                                    } else {
+                                        i18n::t("分片复用 ✓")
+                                    };
+                                    theme::chip(
+                                        ui,
+                                        chip_lbl,
+                                        theme::readable_accent(
+                                            egui::Color32::from_rgb(80, 200, 120),
+                                            dark,
+                                        ),
+                                    )
+                                    .on_hover_text(tip.join("\n"));
                                 }
                             }
                             if mrunning {
@@ -260,7 +354,7 @@ impl App {
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("");
-                            if file_exists_cached(&m.mmproj) {
+                            if file_exists_async_cached(ui.ctx(), &m.mmproj) {
                                 egui::RichText::new(crate::tf!("视觉 ✓ ({})", vname))
                                     .color(theme::readable_accent(theme::OK, dark))
                             } else {
@@ -378,36 +472,40 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             let has_primary_btn = !file_exists || mactive || can_start;
                             if !file_exists
-                                && ui
-                                    .add_enabled_ui(!picking && !mactive && !action_busy && !bg_locked, |ui| {
-                                        theme::small_soft_accent_button(ui, icons::FOLDER_OPEN, i18n::t("重新定位"))
-                                    })
-                                    .inner
-                                    .on_hover_text(i18n::t("原文件已移动或删除，点击重新指定模型文件并保留原有调参"))
-                                    .on_disabled_hover_text(i18n::t("当前有文件选择、启停、调优或测速任务进行中，请稍候"))
-                                    .clicked()
+                                && theme::small_soft_accent_button_enabled(
+                                    ui,
+                                    !picking && !mactive && !action_busy && !bg_locked,
+                                    icons::FOLDER_OPEN,
+                                    i18n::t("重新定位"),
+                                )
+                                .on_hover_text(i18n::t("原文件已移动或删除，点击重新指定模型文件并保留原有调参"))
+                                .on_disabled_hover_text(i18n::t("当前有文件选择、启停、调优或测速任务进行中，请稍候"))
+                                .clicked()
                             {
                                 action_idx = Some((idx, "relocate"));
                             }
                             if mactive {
-                                if ui
-                                    .add_enabled_ui(!action_busy && !bg_locked, |ui| {
-                                        theme::small_danger_button(ui, icons::STOP_CIRCLE, i18n::t("停止"))
-                                    })
-                                    .inner
-                                    .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
-                                    .clicked()
+                                if theme::small_danger_button_enabled(
+                                    ui,
+                                    !action_busy && !bg_locked,
+                                    icons::STOP_CIRCLE,
+                                    i18n::t("停止"),
+                                )
+                                .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
+                                .clicked()
                                 {
                                     action_idx = Some((idx, "stop"));
                                 }
                             } else if can_start
-                                && ui
-                                    .add_enabled_ui(!action_busy && !bg_locked, |ui| {
-                                        theme::small_icon_button(ui, icons::PLAY, i18n::t("启动"), true)
-                                    })
-                                    .inner
-                                    .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
-                                    .clicked()
+                                && theme::small_icon_button_enabled(
+                                    ui,
+                                    !action_busy && !bg_locked,
+                                    icons::PLAY,
+                                    i18n::t("启动"),
+                                    true,
+                                )
+                                .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
+                                .clicked()
                             {
                                 action_idx = Some((idx, "start"));
                             }
@@ -417,22 +515,19 @@ impl App {
                             if file_exists
                                 && !llama_dir.is_empty()
                                 && !is_strata
-                                && ui
-                                    .add_enabled_ui(!mactive && !action_busy && !bg_locked, |ui| {
-                                        theme::small_icon_button(
-                                            ui,
-                                            icons::SPARKLE,
-                                            i18n::t("自动调优"),
-                                            false,
-                                        )
-                                    })
-                                    .inner
-                                    .on_disabled_hover_text(if mactive {
-                                        i18n::t("请先停止当前模型再执行自动调优")
-                                    } else {
-                                        i18n::t("当前有启停、调优或测速任务进行中，请稍候")
-                                    })
-                                    .clicked()
+                                && theme::small_icon_button_enabled(
+                                    ui,
+                                    !mactive && !action_busy && !bg_locked,
+                                    icons::SPARKLE,
+                                    i18n::t("自动调优"),
+                                    false,
+                                )
+                                .on_disabled_hover_text(if mactive {
+                                    i18n::t("请先停止当前模型再执行自动调优")
+                                } else {
+                                    i18n::t("当前有启停、调优或测速任务进行中，请稍候")
+                                })
+                                .clicked()
                             {
                                 action_idx = Some((idx, "tune"));
                             }
@@ -450,30 +545,29 @@ impl App {
                                 i18n::t("点击浏览任意目录下的 .gguf / .strata 视觉投影文件")
                                     .to_string()
                             };
-                            if ui
-                                .add_enabled_ui(!picking && !action_busy && !bg_locked, |ui| {
-                                    theme::small_icon_button(ui, icons::EYE, vbtn_lbl, false)
-                                })
-                                .inner
-                                .on_hover_text(tip)
-                                .on_disabled_hover_text(i18n::t("当前有文件选择、启停、调优或测速任务进行中，请稍候"))
-                                .clicked()
+                            if theme::small_icon_button_enabled(
+                                ui,
+                                !picking && !action_busy && !bg_locked,
+                                icons::EYE,
+                                vbtn_lbl,
+                                false,
+                            )
+                            .on_hover_text(tip)
+                            .on_disabled_hover_text(i18n::t("当前有文件选择、启停、调优或测速任务进行中，请稍候"))
+                            .clicked()
                             {
                                 action_idx = Some((idx, "add_vision"));
                             }
-                            if ui
-                                .add_enabled_ui(!action_busy && !bg_locked, |ui| {
-                                    theme::small_icon_button(
-                                        ui,
-                                        icons::FILE_PLUS,
-                                        i18n::t("导出为脚本"),
-                                        false,
-                                    )
-                                })
-                                .inner
-                                .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
-                                .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
-                                .clicked()
+                            if theme::small_icon_button_enabled(
+                                ui,
+                                !action_busy && !bg_locked,
+                                icons::FILE_PLUS,
+                                i18n::t("导出为脚本"),
+                                false,
+                            )
+                            .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
+                            .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
+                            .clicked()
                             {
                                 action_idx = Some((idx, "export_script"));
                             }
@@ -488,24 +582,32 @@ impl App {
                                 action_idx = Some((idx, "detail"));
                             }
                             theme::btn_divider(ui);
-                            if ui
-                                .add_enabled_ui(!mactive && !bg_locked && !action_busy, |ui| {
-                                    theme::small_danger_button(ui, icons::TRASH, i18n::t("删除"))
-                                })
-                                .inner
-                                .on_disabled_hover_text(if mactive {
-                                    i18n::t("运行中不能删除，请先停止")
-                                } else {
-                                    i18n::t("当前有启停、调优或测速任务进行中，请稍候")
-                                })
-                                .clicked()
+                            if theme::small_danger_button_enabled(
+                                ui,
+                                !mactive && !bg_locked && !action_busy,
+                                icons::TRASH,
+                                i18n::t("删除"),
+                            )
+                            .on_disabled_hover_text(if mactive {
+                                i18n::t("运行中不能删除，请先停止")
+                            } else {
+                                i18n::t("当前有启停、调优或测速任务进行中，请稍候")
+                            })
+                            .clicked()
                             {
                                 action_idx = Some((idx, "delete"));
                             }
                         });
                     });
+                    cached_heights.insert(m.name.clone(), (card_sig, card_resp.response.rect.height()));
                     ui.add_space(6.0);
                 }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        height_cache_id,
+                        (width_bucket, self.library_batch_mode, lang_code, cached_heights),
+                    );
+                });
 
                 if shown == 0 {
                     ui.add_space(12.0);

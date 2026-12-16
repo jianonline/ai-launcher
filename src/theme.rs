@@ -346,12 +346,17 @@ pub fn icon_rich_job(
     icon_text_job(icon, icon_size, text, text_size, color)
 }
 
-fn dim_if_disabled(ui: &egui::Ui, color: Color32) -> Color32 {
-    if ui.is_enabled() {
+fn dim_if_disabled_flag(enabled: bool, color: Color32) -> Color32 {
+    if enabled {
         color
     } else {
         Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (color.a() as f32 * 0.48) as u8)
     }
+}
+
+#[allow(dead_code)]
+fn dim_if_disabled(ui: &egui::Ui, color: Color32) -> Color32 {
+    dim_if_disabled_flag(ui.is_enabled(), color)
 }
 
 fn soft_accent_palette(dark: bool) -> (Color32, Color32, Color32) {
@@ -370,6 +375,35 @@ fn soft_accent_palette(dark: bool) -> (Color32, Color32, Color32) {
     }
 }
 
+/// 单控件版带 Phosphor 图标按钮（在 `horizontal_wrapped` 中按整颗按钮自动换行，不触发内部文本竖排塌缩）。
+pub fn icon_button_sized_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: &str,
+    label: &str,
+    primary: bool,
+    min_size: Vec2,
+) -> egui::Response {
+    let eff_enabled = enabled && ui.is_enabled();
+    let t = Theme::from_ctx(ui.ctx());
+    let fg = dim_if_disabled_flag(eff_enabled, if primary { Color32::WHITE } else { t.text });
+    let job = icon_text_job(icon, 14.5, label, 13.0, fg);
+    let mut btn = egui::Button::new(job)
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .rounding(Rounding::same(8.0))
+        .min_size(min_size);
+    if primary {
+        let fill = dim_if_disabled_flag(eff_enabled, ACCENT);
+        let stroke_c = dim_if_disabled_flag(eff_enabled, Color32::from_rgb(129, 140, 248));
+        btn = btn.fill(fill).stroke(Stroke::new(1.0_f32, stroke_c));
+    }
+    let resp = ui.add_enabled(enabled, btn);
+    if eff_enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 /// 带 Phosphor 图标与自定义最小尺寸的现代按钮（`primary = true` 使用强调色实心填充）。
 pub fn icon_button_sized(
     ui: &mut egui::Ui,
@@ -378,28 +412,39 @@ pub fn icon_button_sized(
     primary: bool,
     min_size: Vec2,
 ) -> egui::Response {
-    let t = Theme::from_ctx(ui.ctx());
-    let fg = dim_if_disabled(ui, if primary { Color32::WHITE } else { t.text });
-    let job = icon_text_job(icon, 14.5, label, 13.0, fg);
-    let mut btn = egui::Button::new(job)
-        .rounding(Rounding::same(8.0))
-        .min_size(min_size);
-    if primary {
-        let fill = dim_if_disabled(ui, ACCENT);
-        let stroke_c = dim_if_disabled(ui, Color32::from_rgb(129, 140, 248));
-        btn = btn.fill(fill).stroke(Stroke::new(1.0_f32, stroke_c));
-    }
-    let resp = ui.add(btn);
-    if ui.is_enabled() && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
+    icon_button_sized_enabled(ui, ui.is_enabled(), icon, label, primary, min_size)
 }
 
 /// 带 Phosphor 图标的现代按钮（`primary = true` 使用强调色实心填充）。
 #[allow(dead_code)]
 pub fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, primary: bool) -> egui::Response {
     icon_button_sized(ui, icon, label, primary, Vec2::ZERO)
+}
+
+/// 单控件版柔和强调色次级按钮（在 `horizontal_wrapped` 中按整颗按钮换行）。
+#[allow(dead_code)]
+pub fn soft_accent_button_sized_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: &str,
+    label: &str,
+    min_size: Vec2,
+) -> egui::Response {
+    let eff_enabled = enabled && ui.is_enabled();
+    let t = Theme::from_ctx(ui.ctx());
+    let (fg, bg, stroke_c) = soft_accent_palette(t.dark);
+    let job = icon_text_job(icon, 14.0, label, 12.5, dim_if_disabled_flag(eff_enabled, fg));
+    let btn = egui::Button::new(job)
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .fill(dim_if_disabled_flag(eff_enabled, bg))
+        .stroke(Stroke::new(1.0_f32, dim_if_disabled_flag(eff_enabled, stroke_c)))
+        .rounding(Rounding::same(8.0))
+        .min_size(min_size);
+    let resp = ui.add_enabled(enabled, btn);
+    if eff_enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 /// 柔和强调色次级按钮（用于「自动调优」「快捷对话」「测速」等重要次级操作，与主 CTA 拉开层次）。
@@ -410,16 +455,28 @@ pub fn soft_accent_button_sized(
     label: &str,
     min_size: Vec2,
 ) -> egui::Response {
+    soft_accent_button_sized_enabled(ui, ui.is_enabled(), icon, label, min_size)
+}
+
+/// 单控件版紧凑柔和强调色按钮（在 `horizontal_wrapped` 中按整颗按钮换行）。
+#[allow(dead_code)]
+pub fn small_soft_accent_button_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: &str,
+    label: &str,
+) -> egui::Response {
+    let eff_enabled = enabled && ui.is_enabled();
     let t = Theme::from_ctx(ui.ctx());
     let (fg, bg, stroke_c) = soft_accent_palette(t.dark);
-    let job = icon_text_job(icon, 14.0, label, 12.5, dim_if_disabled(ui, fg));
+    let job = icon_text_job(icon, 13.0, label, 12.0, dim_if_disabled_flag(eff_enabled, fg));
     let btn = egui::Button::new(job)
-        .fill(dim_if_disabled(ui, bg))
-        .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, stroke_c)))
-        .rounding(Rounding::same(8.0))
-        .min_size(min_size);
-    let resp = ui.add(btn);
-    if ui.is_enabled() && resp.hovered() {
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .fill(dim_if_disabled_flag(eff_enabled, bg))
+        .stroke(Stroke::new(1.0_f32, dim_if_disabled_flag(eff_enabled, stroke_c)))
+        .rounding(Rounding::same(7.0));
+    let resp = ui.add_enabled(enabled, btn);
+    if eff_enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
@@ -428,15 +485,34 @@ pub fn soft_accent_button_sized(
 /// 紧凑版柔和强调色按钮（用于卡片、工具栏次级重点操作）。
 #[allow(dead_code)]
 pub fn small_soft_accent_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+    small_soft_accent_button_enabled(ui, ui.is_enabled(), icon, label)
+}
+
+/// 单控件版紧凑 Phosphor 图标按钮（在 `horizontal_wrapped` 中按整颗按钮换行）。
+pub fn small_icon_button_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: &str,
+    label: &str,
+    primary: bool,
+) -> egui::Response {
+    let eff_enabled = enabled && ui.is_enabled();
     let t = Theme::from_ctx(ui.ctx());
-    let (fg, bg, stroke_c) = soft_accent_palette(t.dark);
-    let job = icon_text_job(icon, 13.0, label, 12.0, dim_if_disabled(ui, fg));
-    let btn = egui::Button::new(job)
-        .fill(dim_if_disabled(ui, bg))
-        .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, stroke_c)))
+    let fg = dim_if_disabled_flag(eff_enabled, if primary { Color32::WHITE } else { t.text });
+    let job = icon_text_job(icon, 13.0, label, 12.0, fg);
+    let mut btn = egui::Button::new(job)
+        .wrap_mode(egui::TextWrapMode::Extend)
         .rounding(Rounding::same(7.0));
-    let resp = ui.add(btn);
-    if ui.is_enabled() && resp.hovered() {
+    if primary {
+        btn = btn
+            .fill(dim_if_disabled_flag(eff_enabled, ACCENT))
+            .stroke(Stroke::new(
+                1.0_f32,
+                dim_if_disabled_flag(eff_enabled, Color32::from_rgb(129, 140, 248)),
+            ));
+    }
+    let resp = ui.add_enabled(enabled, btn);
+    if eff_enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
@@ -444,20 +520,7 @@ pub fn small_soft_accent_button(ui: &mut egui::Ui, icon: &str, label: &str) -> e
 
 /// 紧凑版 Phosphor 图标按钮（用于工具栏、侧栏、卡片与日志操作栏）。
 pub fn small_icon_button(ui: &mut egui::Ui, icon: &str, label: &str, primary: bool) -> egui::Response {
-    let t = Theme::from_ctx(ui.ctx());
-    let fg = dim_if_disabled(ui, if primary { Color32::WHITE } else { t.text });
-    let job = icon_text_job(icon, 13.0, label, 12.0, fg);
-    let mut btn = egui::Button::new(job).rounding(Rounding::same(7.0));
-    if primary {
-        btn = btn
-            .fill(dim_if_disabled(ui, ACCENT))
-            .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, Color32::from_rgb(129, 140, 248))));
-    }
-    let resp = ui.add(btn);
-    if ui.is_enabled() && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
+    small_icon_button_enabled(ui, ui.is_enabled(), icon, label, primary)
 }
 
 /// 轻量化无边框幽灵按钮（用于「复制」「刷新」「打开目录」等低频辅助操作，减少工具栏视觉噪音）。
@@ -467,6 +530,7 @@ pub fn ghost_icon_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Re
     let fg = dim_if_disabled(ui, t.text_weak);
     let job = icon_text_job(icon, 13.0, label, 12.0, fg);
     let btn = egui::Button::new(job)
+        .wrap_mode(egui::TextWrapMode::Extend)
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::NONE)
         .rounding(Rounding::same(7.0));
@@ -517,6 +581,7 @@ pub fn danger_button_sized(
     let (fg, bg, stroke_c) = danger_palette(t.dark);
     let job = icon_text_job(icon, 14.5, label, 13.0, dim_if_disabled(ui, fg));
     let btn = egui::Button::new(job)
+        .wrap_mode(egui::TextWrapMode::Extend)
         .fill(dim_if_disabled(ui, bg))
         .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, stroke_c)))
         .rounding(Rounding::same(8.0))
@@ -533,20 +598,32 @@ pub fn danger_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Respon
     danger_button_sized(ui, icon, label, Vec2::new(124.0, 30.0))
 }
 
-/// 紧凑版语义化危险操作按钮（不强制最小宽度，适合卡片与侧栏）。
-pub fn small_danger_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+/// 单控件版紧凑危险操作按钮（在 `horizontal_wrapped` 中按整颗按钮换行）。
+pub fn small_danger_button_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    icon: &str,
+    label: &str,
+) -> egui::Response {
+    let eff_enabled = enabled && ui.is_enabled();
     let t = Theme::from_ctx(ui.ctx());
     let (fg, bg, stroke_c) = danger_palette(t.dark);
-    let job = icon_text_job(icon, 13.0, label, 12.0, dim_if_disabled(ui, fg));
+    let job = icon_text_job(icon, 13.0, label, 12.0, dim_if_disabled_flag(eff_enabled, fg));
     let btn = egui::Button::new(job)
-        .fill(dim_if_disabled(ui, bg))
-        .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, stroke_c)))
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .fill(dim_if_disabled_flag(eff_enabled, bg))
+        .stroke(Stroke::new(1.0_f32, dim_if_disabled_flag(eff_enabled, stroke_c)))
         .rounding(Rounding::same(7.0));
-    let resp = ui.add(btn);
-    if ui.is_enabled() && resp.hovered() {
+    let resp = ui.add_enabled(enabled, btn);
+    if eff_enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// 紧凑版语义化危险操作按钮（不强制最小宽度，适合卡片与侧栏）。
+pub fn small_danger_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+    small_danger_button_enabled(ui, ui.is_enabled(), icon, label)
 }
 
 /// 最左侧导航轨竖排图标按钮（上方图标 + 下方短标签）。
@@ -573,10 +650,10 @@ pub fn nav_rail_item(
 
     let (fill, stroke_color, fg) = if !enabled {
         let muted = Color32::from_rgba_unmultiplied(
-            t.text_muted.r(),
-            t.text_muted.g(),
-            t.text_muted.b(),
-            115,
+            t.text_weak.r(),
+            t.text_weak.g(),
+            t.text_weak.b(),
+            if t.dark { 130 } else { 155 },
         );
         (Color32::TRANSPARENT, Color32::TRANSPARENT, muted)
     } else if selected {
@@ -742,7 +819,7 @@ pub fn submenu_item(
 // 重新排版约上百次（行高、行宽、省略号全靠它），所以在这里加一层跨帧缓存。
 
 /// 缓存上限：条目超过这个数先清掉上一帧遗留的，还超就整表清空（兜底防膨胀）。
-const GALLEY_CACHE_MAX: usize = 512;
+const GALLEY_CACHE_MAX: usize = 2048;
 
 struct CachedGalley {
     galley: Arc<egui::Galley>,

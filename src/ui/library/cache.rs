@@ -28,7 +28,7 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-/// 后台缓存目录存在性（8 秒 TTL），避免「常用模型目录」展开时每帧在 UI 线程同步 stat 磁盘。
+/// 后台缓存目录存在性（30 秒 TTL），避免「常用模型目录」展开时每帧在 UI 线程同步 stat 磁盘。
 pub(crate) fn dir_exists_cached(ctx: &egui::Context, dir: &str) -> bool {
     use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, OnceLock};
@@ -43,7 +43,7 @@ pub(crate) fn dir_exists_cached(ctx: &egui::Context, dir: &str) -> bool {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((t, v)) = g.get(dir) {
             cached = *v;
-            if now.duration_since(*t) < Duration::from_secs(8) {
+            if now.duration_since(*t) < Duration::from_secs(30) {
                 stale = false;
             }
         }
@@ -57,7 +57,7 @@ pub(crate) fn dir_exists_cached(ctx: &egui::Context, dir: &str) -> bool {
         if start {
             let owned = dir.to_string();
             let ctx2 = ctx.clone();
-            std::thread::spawn(move || {
+            enqueue_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: owned.clone(),
@@ -67,11 +67,11 @@ pub(crate) fn dir_exists_cached(ctx: &egui::Context, dir: &str) -> bool {
                 {
                     let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
                     if g.len() > 128 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(120));
                     }
                     g.insert(owned, (ts, ok));
                 }
-                ctx2.request_repaint();
+                notify_cache_repaint(&ctx2);
             });
         }
     }
@@ -129,14 +129,32 @@ pub(crate) fn common_model_dirs_cached(ctx: &egui::Context, existing: &[String])
     cached
 }
 
-/// 缓存同目录视觉文件探测结果（5 秒 TTL，后台异步刷新），避免模型库页面在 UI 线程同步 read_dir。
+type HasMmprojMap = std::collections::HashMap<String, (std::time::Instant, bool)>;
+static HAS_MMPROJ_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn has_mmproj_cache_cell() -> &'static std::sync::Mutex<HasMmprojMap> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HasMmprojMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_has_mmproj_cache() {
+    HAS_MMPROJ_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    has_mmproj_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// 缓存同目录/跨目录视觉文件探测结果（60 秒 TTL，走共享有界后台池刷新），避免模型库页面卡顿与线程风暴。
 pub(crate) fn has_mmproj_cached(ctx: &egui::Context, model_path: &str) -> bool {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, bool)>>> = OnceLock::new();
     static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let cell = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cell = has_mmproj_cache_cell();
     let now = Instant::now();
     let mut cached = false;
     let mut stale = true;
@@ -144,7 +162,7 @@ pub(crate) fn has_mmproj_cached(ctx: &egui::Context, model_path: &str) -> bool {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((t, v)) = g.get(model_path) {
             cached = *v;
-            if now.duration_since(*t) < Duration::from_secs(5) {
+            if now.duration_since(*t) < Duration::from_secs(60) {
                 stale = false;
             }
         }
@@ -156,9 +174,10 @@ pub(crate) fn has_mmproj_cached(ctx: &egui::Context, model_path: &str) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .insert(model_path.to_string());
         if start {
+            let gen = HAS_MMPROJ_GEN.load(Ordering::Acquire);
             let path_owned = model_path.to_string();
             let ctx2 = ctx.clone();
-            std::thread::spawn(move || {
+            enqueue_cache_job(move || {
                 let _guard = InFlightGuard {
                     set: flight,
                     key: path_owned.clone(),
@@ -166,13 +185,17 @@ pub(crate) fn has_mmproj_cached(ctx: &egui::Context, model_path: &str) -> bool {
                 let found = script::find_mmproj(&path_owned).is_some();
                 let ts = Instant::now();
                 {
-                    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.len() > 256 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(30));
+                    let mut g = has_mmproj_cache_cell()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if HAS_MMPROJ_GEN.load(Ordering::Acquire) == gen {
+                        if g.len() > 256 {
+                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(120));
+                        }
+                        g.insert(path_owned, (ts, found));
                     }
-                    g.insert(path_owned, (ts, found));
                 }
-                ctx2.request_repaint();
+                notify_cache_repaint(&ctx2);
             });
         }
     }

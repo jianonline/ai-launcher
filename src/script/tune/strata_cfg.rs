@@ -184,7 +184,26 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
     match arch.as_str() {
         "qwen4exp_q4_lite" => {
             let gguf = args.iter().any(|a| a.to_ascii_lowercase().ends_with(".gguf"));
-            if gguf { "--max-context" } else { "--max-ctx" }
+            let exe = cfg
+                .get("exe")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .trim()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let is_explicit_main = !strata_cfg_is_q4_lite_standalone(cfg)
+                && (exe == "component:strata"
+                    || exe == "component:strata-engine"
+                    || exe.starts_with("component:strata-engine/")
+                    || exe == "strata"
+                    || exe == "strata.exe"
+                    || exe.ends_with("/strata")
+                    || exe.ends_with("/strata.exe"));
+            if gguf || is_explicit_main {
+                "--max-context"
+            } else {
+                "--max-ctx"
+            }
         }
         "ling32" => "--ctx",
         "hy4flash" | "hy_v4_flash" | "hy4-flash" => "--context",
@@ -335,7 +354,47 @@ fn strata_cfg_is_qwen4_engine(obj: &serde_json::Map<String, serde_json::Value>) 
         .and_then(|s| s.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    arch.eq_ignore_ascii_case("qwen4exp_q4_lite") || exe.contains("strata-q4-lite")
+    if arch.eq_ignore_ascii_case("qwen4exp_q4_lite") || exe.contains("strata-q4-lite") {
+        return true;
+    }
+    if [
+        "qwen4_mtp",
+        "qwen4_mtp_mode",
+        "qwen4_mtp_spec",
+        "qwen4_ple",
+        "qwen4_loop",
+        "qwen4_ngram",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k))
+    {
+        return true;
+    }
+    for k in ["family", "model_name"] {
+        if obj
+            .get(k)
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s.to_ascii_lowercase().contains("qwen4"))
+        {
+            return true;
+        }
+    }
+    let args = json_arg_list(obj.get("args"));
+    let user = json_arg_list(obj.get("user_args"));
+    let eff = effective_args(&args, &user);
+    flag_value(&eff, "--ple-gguf").is_some_and(|p| p.to_ascii_lowercase().contains("qwen4"))
+}
+
+/// 判断运行配置 JSON 是否仍指向独立的 `strata-q4-lite` 二进制（而非 Strata 0.2.32+ 主引擎 `strata`）。
+pub fn strata_cfg_uses_legacy_q4_lite(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(v) = parse_json_str(&raw) else {
+        return false;
+    };
+    v.as_object()
+        .is_some_and(strata_cfg_is_q4_lite_standalone)
 }
 
 fn strata_cfg_is_inkling_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -592,6 +651,21 @@ pub fn save_strata_params_to_config(
             obj.remove("drafting");
         } else {
             obj.insert("drafting".to_string(), serde_json::Value::String(dr.to_string()));
+        }
+        // Strata 0.2.32+ 桌面端与 Control 会同时维护 drafting 与 qwen4_mtp_mode，避免重开/准备时被旧值覆盖
+        if is_qwen4 || obj.contains_key("qwen4_mtp_mode") {
+            let sync_mode = match dr.to_ascii_lowercase().as_str() {
+                "off" => Some("off"),
+                "mtp" => Some("on"),
+                "auto" | "dflash2" => Some("auto"),
+                _ => None,
+            };
+            if let Some(m) = sync_mode {
+                obj.insert(
+                    "qwen4_mtp_mode".to_string(),
+                    serde_json::Value::String(m.to_string()),
+                );
+            }
         }
     } else if !p.drafting.trim().is_empty() {
         ignored.push("预测草稿 (--drafting)".to_string());
@@ -1008,6 +1082,11 @@ pub struct StrataConfigExtra {
     pub native_dense_gguf: String, // --native-dense-gguf（Qwen4 稠密层 GGUF 路径）
     pub expert_profile: String,    // --expert-profile（MoE 专家路由表 .bin 路径）
     pub ple_gguf: String,          // --ple-gguf（Qwen4 PLE 权重路径）
+    pub qwen4_ple: String,         // qwen4_ple（"" / default / bf16，Strata 0.2.32 词表精度选择）
+    pub ple_io: String,            // --ple-io（"" / direct / mmap / ram）
+    pub pcie_frac: String,         // --pcie-frac（PCIe 专家搬运占比，如 0.5 / 1）
+    pub batch: String,             // --batch（并发批处理槽位数，如 2..8）
+    pub kv_grow: bool,             // --kv-grow（按需动态增长 KV 显存）
     pub qwen4_mtp: String,         // qwen4_mtp 或 --mtp（Qwen4 MTP 文件 / mtp-rt-* 目录）
     pub qwen4_mtp_mode: String,    // qwen4_mtp_mode（"" / auto / on / off）
     pub qwen4_mtp_spec: String,    // qwen4_mtp_spec（Qwen4 MTP 投机步数，如 3）
@@ -1095,6 +1174,15 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
         native_dense_gguf: flag_value(&eff, "--native-dense-gguf").unwrap_or_default(),
         expert_profile: flag_value(&eff, "--expert-profile").unwrap_or_default(),
         ple_gguf: flag_value(&eff, "--ple-gguf").unwrap_or_default(),
+        qwen4_ple: v
+            .get("qwen4_ple")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        ple_io: flag_value(&eff, "--ple-io").unwrap_or_default(),
+        pcie_frac: flag_value(&eff, "--pcie-frac").unwrap_or_default(),
+        batch: flag_value(&eff, "--batch").unwrap_or_default(),
+        kv_grow: flag_present(&eff, "--kv-grow"),
         qwen4_mtp,
         qwen4_mtp_mode: v
             .get("qwen4_mtp_mode")
@@ -1317,8 +1405,15 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         );
     }
 
+    let prev_mtp_mode = obj
+        .get("qwen4_mtp_mode")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     for (key, val) in [
         ("qwen4_mtp_mode", &extra.qwen4_mtp_mode),
+        ("qwen4_ple", &extra.qwen4_ple),
         ("thinking", &extra.thinking),
         ("effort", &extra.effort),
         ("tokenizer", &extra.tokenizer),
@@ -1331,6 +1426,40 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
                 key.to_string(),
                 serde_json::Value::String(trimmed.to_string()),
             );
+        }
+    }
+    let new_mtp_mode = extra.qwen4_mtp_mode.trim().to_ascii_lowercase();
+    if new_mtp_mode != prev_mtp_mode
+        && (strata_cfg_is_qwen4_engine(obj) || obj.contains_key("drafting"))
+    {
+        match new_mtp_mode.as_str() {
+            "off" => {
+                obj.insert(
+                    "drafting".to_string(),
+                    serde_json::Value::String("off".to_string()),
+                );
+            }
+            "on" => {
+                obj.insert(
+                    "drafting".to_string(),
+                    serde_json::Value::String("mtp".to_string()),
+                );
+            }
+            "auto" => {
+                let cur_dr = obj
+                    .get("drafting")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if cur_dr.is_empty() || cur_dr == "off" || cur_dr == "mtp" {
+                    obj.insert(
+                        "drafting".to_string(),
+                        serde_json::Value::String("auto".to_string()),
+                    );
+                }
+            }
+            _ => {}
         }
     }
     let mtp_spec_trim = extra.qwen4_mtp_spec.trim();
@@ -1371,6 +1500,7 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         && !flag_present(&user, "--ngram");
     let mtp_cli_mode = extra.mtp_uses_cli_flag
         || (!obj.contains_key("qwen4_mtp")
+            && !strata_cfg_is_qwen4_engine(obj)
             && (flag_present(&args_list, "--mtp")
                 || obj
                     .get("exe")
@@ -1440,6 +1570,9 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         ("--expert-cache", extra.expert_cache.as_str(), true),
         ("--prefill", extra.prefill.as_str(), true),
         ("--ple-gguf", extra.ple_gguf.as_str(), true),
+        ("--ple-io", extra.ple_io.as_str(), true),
+        ("--pcie-frac", extra.pcie_frac.as_str(), true),
+        ("--batch", extra.batch.as_str(), true),
         ("--expert-profile", extra.expert_profile.as_str(), true),
         ("--pack", extra.pack.as_str(), false),
         ("--native", extra.native_gguf.as_str(), false),
@@ -1471,6 +1604,16 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         } else {
             set_group(&mut groups, flag, Some(trimmed.to_string()));
         }
+    }
+
+    if extra.kv_grow {
+        set_group(&mut groups, "--kv-grow", None);
+        if !flag_present(&args_list, "--kv-grow") {
+            groups.push(vec!["--kv-grow".to_string()]);
+        }
+    } else {
+        set_group(&mut groups, "--kv-grow", None);
+        clear_base(&mut base_groups, &mut base_changed, "--kv-grow");
     }
 
     if base_changed {
@@ -2247,7 +2390,7 @@ pub(in crate::script) fn repair_missing_strata_config_tokenizer(cfg_path: &Path)
         }
     }
 
-    // 3. 回退主模型文件所在目录或同级 tokenizer 子目录
+    // 3. 回退主模型文件所在目录、同级 tokenizer 子目录，以及跨其它模型子文件夹发现的可复用 Tokenizer
     if replacement.is_none() {
         if let Some(mfile) = strata_primary_model_file_from_config(cfg_path) {
             if let Some(mdir) = Path::new(&mfile).parent() {
@@ -2256,6 +2399,18 @@ pub(in crate::script) fn repair_missing_strata_config_tokenizer(cfg_path: &Path)
                     replacement = Some(sub);
                 } else if has_vocab(mdir) {
                     replacement = Some(mdir.to_path_buf());
+                }
+            }
+            if replacement.is_none() {
+                let comps = crate::script::find_model_companions_in_dirs(
+                    &mfile,
+                    &crate::script::global_model_dirs(),
+                );
+                if let Some(tok_dir) = comps.tokenizer {
+                    let cand = PathBuf::from(tok_dir);
+                    if has_vocab(&cand) {
+                        replacement = Some(cand);
+                    }
                 }
             }
         }

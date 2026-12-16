@@ -6,6 +6,7 @@
 // release 构建隐藏多余的控制台窗口（调试构建保留，便于看日志）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chat_store;
 mod config;
 mod engine;
 mod i18n;
@@ -193,6 +194,11 @@ pub(crate) enum BgUiResult {
         model_name: String,
         path: Option<std::path::PathBuf>,
     },
+    PickedShardSlotForModel {
+        model_name: String,
+        shard_index: u32,
+        path: Option<std::path::PathBuf>,
+    },
     AutoScanModelCompanions {
         model_name: String,
         model_path: String,
@@ -243,6 +249,7 @@ pub(crate) enum BgUiResult {
         res: Result<script::QuickChatReply, String>,
     },
     PickedChatImage(Option<std::path::PathBuf>),
+    PickedChatPanelImage(Option<std::path::PathBuf>),
     AbBenchDone {
         model_name: String,
         llama: Result<model_store::EngineBench, String>,
@@ -265,6 +272,23 @@ pub(crate) enum BgUiResult {
         error: Option<String>,
         /// 下载成功但跳过了 SHA-256 校验（系统缺哈希工具）时的警示文案
         warning: Option<String>,
+    },
+    PickedHardlinkQueryPath(Option<std::path::PathBuf>),
+    PickedHardlinkSrcFile(Option<std::path::PathBuf>),
+    PickedHardlinkDstDir(Option<std::path::PathBuf>),
+    HardlinkQueryDone {
+        target: String,
+        res: Result<crate::ui::panels::tools::HardlinkScanReport, String>,
+    },
+    PickedDupFileA(Option<std::path::PathBuf>),
+    PickedDupFileB(Option<std::path::PathBuf>),
+    PickedDupScanDir(Option<std::path::PathBuf>),
+    DupPairCompareDone(Result<crate::ui::panels::tools::PairCompareReport, String>),
+    DupDirScanDone(Result<crate::ui::panels::tools::DupScanReport, String>),
+    DupDedupeDone {
+        keep_src: String,
+        replace_dst: String,
+        res: Result<(), String>,
     },
 }
 
@@ -630,16 +654,21 @@ struct App {
     monitor_detailed: bool,
     monitor_energy_wh: f64,
     monitor_last_energy_at: Option<std::time::Instant>,
+    hardlink_tool: crate::ui::panels::tools::HardlinkToolState,
+    chat_store: chat_store::ChatStore,
+    chat_ui: crate::ui::panels::chat::ChatPanelState,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Chat,
     Detail,
     Tune,
     Monitor,
     Log,
     Usage,
     Engines,
+    Tools,
     Settings,
     Library,
 }
@@ -696,6 +725,7 @@ impl App {
         }
         script::set_lan_share(cfg0.lan_share);
         script::set_strata_api_key(&cfg0.strata_api_key);
+        script::set_global_model_dirs(cfg0.model_dirs.clone());
         let status = SystemStatus::default();
         // 如果上次退出前 engine-job.json 已经 done，启动时视为已处理，避免覆盖用户后来手动改过的路径
         let engine_job = engine::read_job();
@@ -958,6 +988,9 @@ impl App {
             monitor_detailed: true,
             monitor_energy_wh: 0.0,
             monitor_last_energy_at: None,
+            hardlink_tool: crate::ui::panels::tools::HardlinkToolState::default(),
+            chat_store: chat_store::ChatStore::load(),
+            chat_ui: crate::ui::panels::chat::ChatPanelState::default(),
         }
     }
 
@@ -1441,18 +1474,22 @@ impl App {
         if self.log_stats_cache.0 != self.log_gen {
             self.log_stats_cache = (self.log_gen, script::extract_stats(&self.log_cache));
         }
-        let mut stats = self.log_stats_cache.1.clone();
+        let log_stats = self.log_stats_cache.1.clone();
         let norm_port = script::normalize_port_token(port);
         if running && !norm_port.is_empty() {
-            self.spawn_llama_stats_probe(ctx, &norm_port);
+            if !(self.tab == Tab::Monitor && self.strata_monitor_paused) {
+                self.spawn_llama_stats_probe(ctx, &norm_port);
+            }
             let g = self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_port, live)) = g.as_ref() {
                 if cached_port == &norm_port {
-                    stats.merge_fallback(live);
+                    let mut stats = live.clone();
+                    stats.merge_fallback(&log_stats);
+                    return stats;
                 }
             }
         }
-        stats
+        log_stats
     }
 
     /// 立即刷新当前选中条目的日志尾部与实际路径缓存（切换条目或手动点击刷新共用）。
@@ -1557,6 +1594,10 @@ impl App {
             self.set_msg(crate::tf!("保存配置失败：{}", e), true);
             false
         } else {
+            if script::global_model_dirs() != self.config.model_dirs {
+                script::set_global_model_dirs(self.config.model_dirs.clone());
+                ui::invalidate_all_companion_caches();
+            }
             self.sync_router();
             true
         }
@@ -2195,8 +2236,32 @@ impl App {
             );
             return;
         }
-        if let Some(st) = check_gguf_shards(mpath) {
-            let shard_covered = st.missing.len() == 1 && model_has_external_shard(&m);
+        let is_strata_model = script::resolve_engine(&m) == "strata";
+        if let Some(st) = script::resolve_model_shards(
+            &m.path,
+            &m.shard_overrides,
+            if is_strata_model { "" } else { &m.params.shard },
+            &self.config.model_dirs,
+        ) {
+            if let Some(bidx) = st.broken_manual.first().copied() {
+                invalidate_model_file_status_cache(&m.path);
+                let bad = m
+                    .shard_overrides
+                    .get(&bidx)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                self.set_msg(
+                    crate::tf!(
+                        "启动失败：手动指定的第 {} 分片不存在（{}），请在详情页清除或重新选择",
+                        format!("{:05}", bidx),
+                        bad
+                    ),
+                    true,
+                );
+                return;
+            }
+            let shard_covered =
+                !is_strata_model && st.missing.len() == 1 && model_has_external_shard(&m);
             if !st.missing.is_empty() && !shard_covered {
                 invalidate_model_file_status_cache(&m.path);
                 self.set_msg(
@@ -2442,6 +2507,9 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        if let Some(ref st) = self.chat_ui.streaming {
+            st.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.strata_stream.stop();
         self.router.stop();
         // 关窗口时只收掉由本启动器拉起的脚本与模型进程树，并统一施加 ~5 秒总预算避免退出卡死。

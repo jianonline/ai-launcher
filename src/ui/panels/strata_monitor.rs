@@ -175,6 +175,19 @@ pub(crate) fn evaluate_strata_alerts(snap: &script::StrataSnapshot) -> Vec<Strat
         });
     }
 
+    let file_blobs = snap.last_file_blobs.unwrap_or(0);
+    let file_mb = snap.last_file_mb.filter(|mb| mb.is_finite() && *mb > 0.5);
+    if file_blobs > 0 || file_mb.is_some() {
+        let summary = match file_mb {
+            Some(mb) => crate::tf!("专家溢出至 SSD ({} MB)", format!("{:.1}", mb)),
+            None => crate::tf!("专家溢出至 SSD ({} 块)", file_blobs),
+        };
+        out.push(StrataAlert {
+            severity: StrataAlertSeverity::Warn,
+            summary,
+        });
+    }
+
     out.sort_by_key(|a| std::cmp::Reverse(a.severity));
     out
 }
@@ -386,21 +399,47 @@ impl StrataStreamHandle {
                     }
                 }
             };
-            let mut handle_snap = |snap: script::StrataSnapshot| {
-                if stop_flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                connected.store(true, Ordering::Relaxed);
-                fails_clone.store(0, Ordering::Relaxed);
-                *cache_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some((key.clone(), snap));
-                seq.fetch_add(1, Ordering::Release);
-                ctx_clone.request_repaint();
+            let mut last_tier_fetch: Option<Instant> = None;
+            let mut last_seen_reqs: Option<u64> = None;
+            let mut cached_tier: Option<script::StrataTierTelemetry> = None;
+            let run_stream = |tok: Option<&str>,
+                              last_tier_fetch: &mut Option<Instant>,
+                              last_seen_reqs: &mut Option<u64>,
+                              cached_tier: &mut Option<script::StrataTierTelemetry>| {
+                let mut handle_snap = |mut snap: script::StrataSnapshot| {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let reqs_changed = snap.totals_requests != *last_seen_reqs;
+                    let stale = last_tier_fetch
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+                    let req_due = reqs_changed
+                        && last_tier_fetch
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+                    if stale || req_due {
+                        if let Some(tier) = script::fetch_strata_tier_telemetry(&port, tok) {
+                            *cached_tier = Some(tier);
+                        }
+                        *last_tier_fetch = Some(Instant::now());
+                        *last_seen_reqs = snap.totals_requests;
+                    }
+                    if let Some(ref tier) = *cached_tier {
+                        tier.apply_to(&mut snap);
+                    }
+                    connected.store(true, Ordering::Relaxed);
+                    fails_clone.store(0, Ordering::Relaxed);
+                    *cache_clone.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((key.clone(), snap));
+                    seq.fetch_add(1, Ordering::Release);
+                    ctx_clone.request_repaint();
+                };
+                script::stream_strata_telemetry(&port, tok, &stop_flag, &mut handle_snap)
             };
-            let mut reason = script::stream_strata_telemetry(
-                &port,
+            let mut reason = run_stream(
                 bearer.as_deref(),
-                &stop_flag,
-                &mut handle_snap,
+                &mut last_tier_fetch,
+                &mut last_seen_reqs,
+                &mut cached_tier,
             );
             if reason == script::StrataStreamStop::AuthRequired
                 && !stop_flag.load(Ordering::Relaxed)
@@ -424,11 +463,11 @@ impl StrataStreamHandle {
                     }
                 };
                 if fresh != bearer && !stop_flag.load(Ordering::Relaxed) {
-                    reason = script::stream_strata_telemetry(
-                        &port,
+                    reason = run_stream(
                         fresh.as_deref(),
-                        &stop_flag,
-                        &mut handle_snap,
+                        &mut last_tier_fetch,
+                        &mut last_seen_reqs,
+                        &mut cached_tier,
                     );
                 }
             }
@@ -1015,5 +1054,20 @@ mod tests {
         h.ingest("s:legacy", Some(t1), None, &snap, t1);
         let seqs: Vec<u64> = h.merged_events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![1, 2]);
+    }
+
+    #[test]
+    fn test_evaluate_strata_alerts_ssd_overflow_warning() {
+        let snap = script::StrataSnapshot {
+            instance_state: "ready".to_string(),
+            model_loaded: Some(true),
+            last_file_blobs: Some(4),
+            last_file_mb: Some(24.5),
+            ..Default::default()
+        };
+        let alerts = evaluate_strata_alerts(&snap);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, StrataAlertSeverity::Warn);
+        assert!(alerts[0].summary.contains("24.5"), "{alerts:?}");
     }
 }

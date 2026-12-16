@@ -211,24 +211,27 @@ impl App {
             let mut clear = false;
             let path_locked = picking || engine_job_running || eng_mut_busy;
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled_ui(!path_locked, |ui| {
-                        theme::small_soft_accent_button(ui, icons::FOLDER_OPEN, i18n::t("选择文件夹"))
-                    })
-                    .inner
-                    .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
-                    .clicked()
+                if theme::small_soft_accent_button_enabled(
+                    ui,
+                    !path_locked,
+                    icons::FOLDER_OPEN,
+                    i18n::t("选择文件夹"),
+                )
+                .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
+                .clicked()
                 {
                     pick = true;
                 }
                 if !path.is_empty()
-                    && ui
-                        .add_enabled_ui(!engine_job_running && !eng_mut_busy, |ui| {
-                            theme::small_icon_button(ui, icons::X, i18n::t("清除"), false)
-                        })
-                        .inner
-                        .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
-                        .clicked()
+                    && theme::small_icon_button_enabled(
+                        ui,
+                        !engine_job_running && !eng_mut_busy,
+                        icons::X,
+                        i18n::t("清除"),
+                        false,
+                    )
+                    .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
+                    .clicked()
                 {
                     clear = true;
                 }
@@ -283,12 +286,14 @@ impl App {
                 if theme::small_soft_accent_button(ui, icons::FLOPPY_DISK, i18n::t("保存")).clicked() {
                     do_save = true;
                 }
-                if ui
-                    .add_enabled_ui(!picking, |ui| {
-                        theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("选择"), false)
-                    })
-                    .inner
-                    .clicked()
+                if theme::small_icon_button_enabled(
+                    ui,
+                    !picking,
+                    icons::FOLDER_OPEN,
+                    i18n::t("选择"),
+                    false,
+                )
+                .clicked()
                 {
                     do_pick = true;
                 }
@@ -487,11 +492,17 @@ impl App {
             ui.label(egui::RichText::new(text).color(color).size(FONT_BODY));
         } else {
             let fam_color = theme::readable_accent(egui::Color32::from_rgb(139, 157, 255), dark);
+            let has_primary = engines.iter().any(|e| e.is_primary());
+            let has_standalone_q4 = engines.iter().any(script::engine_has_standalone_q4_lite);
             for e in engines.iter() {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
                     let fam_display = if e.is_primary() {
-                        i18n::t("Qwen3.8 / Qwen3.6 主引擎").to_string()
+                        if has_standalone_q4 {
+                            i18n::t("Qwen3.8 / Qwen3.6 主引擎").to_string()
+                        } else {
+                            i18n::t("Strata 统一主引擎（含 Qwen4 / Qwen3.8 / Qwen3.6）").to_string()
+                        }
                     } else {
                         e.family.clone()
                     };
@@ -501,6 +512,16 @@ impl App {
                             .strong()
                             .size(FONT_TITLE_S),
                     );
+                    if e.is_primary() && !has_standalone_q4 {
+                        theme::chip(ui, i18n::t("已合并 Qwen4"), ok_col);
+                    }
+                    if e.shape == "q4_lite" {
+                        if script::engine_has_standalone_q4_lite(e) {
+                            theme::chip(ui, i18n::t("独立分引擎（仅 AMD HIP / 旧版）"), warn_col);
+                        } else {
+                            theme::chip(ui, i18n::t("已并入主引擎"), ok_col);
+                        }
+                    }
                     if !e.component_id.is_empty() {
                         theme::chip(ui, &e.component_id, ui.visuals().weak_text_color());
                     }
@@ -549,15 +570,29 @@ impl App {
                 });
                 ui.add_space(5.0);
             }
+            if has_primary || has_standalone_q4 {
+                let merge_note = if has_standalone_q4 {
+                    i18n::t("检测到独立 strata-q4-lite 分引擎（AMD HIP 平台或 0.2.31 旧版保留）；NVIDIA / Intel / Mac 在 Strata 0.2.32+ 已将 Qwen4 并入主引擎。")
+                } else {
+                    i18n::t("Strata 0.2.32+（NVIDIA / Intel / Mac）已将 Qwen4 并入统一主引擎，无需单独安装 strata-q4-lite；其余特殊系列引擎仍按需放入 components/shapes/<系列>/engine。")
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.add(egui::Label::new(egui::RichText::new(merge_note).weak().size(FONT_HINT)).wrap());
+                });
+            }
             // 给后续下载的引擎留位置：说明目录规则
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "新引擎装进 components/engine、components/shapes/<系列>/engine 或 engine-dsv41 后，点 ↻ 即可识别",
-                    ))
-                    .weak()
-                    .size(FONT_HINT),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(
+                            "新引擎装进 components/engine、components/shapes/<系列>/engine 或 engine-dsv41 后，点 ↻ 即可识别",
+                        ))
+                        .weak()
+                        .size(FONT_HINT),
+                    )
+                    .wrap(),
                 );
             });
         }
@@ -568,12 +603,13 @@ impl App {
             .strata_busy
             .load(std::sync::atomic::Ordering::SeqCst);
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled_ui(!checking, |ui| {
-                    theme::small_soft_accent_button(ui, icons::ARROWS_CLOCKWISE, i18n::t("检测最新版"))
-                })
-                .inner
-                .clicked()
+            if theme::small_soft_accent_button_enabled(
+                ui,
+                !checking,
+                icons::ARROWS_CLOCKWISE,
+                i18n::t("检测最新版"),
+            )
+            .clicked()
             {
                 do_check_latest = true;
             }
@@ -747,24 +783,27 @@ impl App {
         let mut strata_pick = false;
         let mut strata_clear = false;
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled_ui(!picking && !engine_job_running && !eng_mut_busy, |ui| {
-                    theme::small_soft_accent_button(ui, icons::FOLDER_OPEN, i18n::t("选择文件夹"))
-                })
-                .inner
-                .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
-                .clicked()
+            if theme::small_soft_accent_button_enabled(
+                ui,
+                !picking && !engine_job_running && !eng_mut_busy,
+                icons::FOLDER_OPEN,
+                i18n::t("选择文件夹"),
+            )
+            .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
+            .clicked()
             {
                 strata_pick = true;
             }
             if !self.config.strata_path.is_empty()
-                && ui
-                    .add_enabled_ui(!engine_job_running && !eng_mut_busy, |ui| {
-                        theme::small_icon_button(ui, icons::X, i18n::t("清除"), false)
-                    })
-                    .inner
-                    .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
-                    .clicked()
+                && theme::small_icon_button_enabled(
+                    ui,
+                    !engine_job_running && !eng_mut_busy,
+                    icons::X,
+                    i18n::t("清除"),
+                    false,
+                )
+                .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
+                .clicked()
             {
                 strata_clear = true;
             }

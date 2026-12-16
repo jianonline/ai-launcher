@@ -483,6 +483,58 @@ pub(crate) fn pick_save_backup_file() -> Option<std::path::PathBuf> {
     }
 }
 
+/// 选择任意单个文件（用于硬链接工具查询或选取源文件）。
+pub(crate) fn pick_any_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        rfd::FileDialog::new()
+            .add_filter(i18n::t("所有文件"), &["*"])
+            .add_filter(
+                i18n::t("模型与伴随文件"),
+                &["gguf", "strata", "json", "bin", "safetensors"],
+            )
+            .pick_file()
+            .filter(|p| p.is_file())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = escape_applescript_str(i18n::t("选择文件"));
+        let script = format!("POSIX path of (choose file with prompt \"{}\")", prompt);
+        let path = osascript_pick(&script)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            ("kdialog", kdialog_open_file_args("*"))
+        } else {
+            (
+                "zenity",
+                zenity_open_file_args(i18n::t("所有文件 | *"), i18n::t("所有文件")),
+            )
+        };
+        let out = crate::proc::hidden(prog).args(&args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        if path.is_empty() {
+            return None;
+        }
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod dialog_args_tests {
     use super::{

@@ -400,8 +400,8 @@ impl StrataLatest {
 /// 把 Strata 分引擎几何代号映射为用户易懂的模型系列名称。
 pub fn strata_shape_display_name(shape: &str) -> String {
     match shape.trim().to_ascii_lowercase().as_str() {
-        "" => "Qwen3.8 / Qwen3.6 主引擎".to_string(),
-        "q4_lite" => "Qwen4-35B-A3B (q4_lite)".to_string(),
+        "" => "Qwen4 / Qwen3.8 / Qwen3.6 主引擎".to_string(),
+        "q4_lite" => "Qwen4-35B-A3B".to_string(),
         "inkling2" => "Inkling-2-Mini (inkling2)".to_string(),
         "hy4" => "Hy4-Flash (hy4)".to_string(),
         "ling32" => "Ling-3.2-Air (ling32)".to_string(),

@@ -9,7 +9,102 @@ mod model_strata;
 mod strata_config;
 mod strata_script;
 
+/// 响应式计算参数表单左侧标签列宽度，避免在窄窗下挤压控件或在宽窗下过度留白。
+pub(super) fn tune_label_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() * 0.34).clamp(155.0, 235.0)
+}
+
+/// 不重叠的纯标签参数行（左侧固定宽度可截断标签 + 右侧独立纵向控件区，彻底避免 `egui::Grid` 折行文字与下一行重叠）。
+pub(super) fn tune_row_plain(
+    ui: &mut egui::Ui,
+    label_w: f32,
+    label: &str,
+    add_value: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let lw = label_w.min((ui.available_width() - 140.0).max(90.0));
+        ui.allocate_ui_with_layout(
+            egui::vec2(lw, 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add(egui::Label::new(label).truncate()).on_hover_text(label);
+            },
+        );
+        let right_w = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(right_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(right_w);
+                add_value(ui);
+            },
+        );
+    });
+    ui.add_space(6.0);
+}
+
+/// 不重叠的带提示（ⓘ）参数行：左侧固定宽度可截断标签 + ⓘ，右侧为自适应高度的可折行控件区。
+pub(super) fn tune_row(
+    ui: &mut egui::Ui,
+    label_w: f32,
+    label: &str,
+    tip: &str,
+    add_value: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let lw = label_w.min((ui.available_width() - 140.0).max(90.0));
+        ui.allocate_ui_with_layout(
+            egui::vec2(lw, 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let max_text_w = (lw - 18.0).max(60.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(max_text_w, 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add(egui::Label::new(label).truncate())
+                            .on_hover_text(format!("{}\n{}", label, tip));
+                    },
+                );
+                ui.label(egui::RichText::new("ⓘ").weak().size(11.0))
+                    .on_hover_text(tip);
+            },
+        );
+        let right_w = ui.available_width().max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(right_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(right_w);
+                add_value(ui);
+            },
+        );
+    });
+    ui.add_space(6.0);
+}
+
+/// 带「原值」说明的参数行：把原值字幕放在右侧控件正下方并自动换行，避免 3 列 Grid 横向碰撞或上下重叠。
+pub(super) fn tune_row_origin(
+    ui: &mut egui::Ui,
+    label_w: f32,
+    label: &str,
+    tip: &str,
+    origin_text: &str,
+    add_value: impl FnOnce(&mut egui::Ui),
+) {
+    tune_row(ui, label_w, label, tip, |ui| {
+        add_value(ui);
+        ui.add(
+            egui::Label::new(egui::RichText::new(origin_text).weak().size(11.0)).wrap(),
+        );
+    });
+}
+
 /// 带悬浮参数说明（ⓘ）的参数标签：鼠标悬停文字或 ⓘ 图标即可查看详细作用。
+#[allow(dead_code)]
 pub(super) fn param_label(ui: &mut egui::Ui, label: &str, tip: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -101,30 +196,46 @@ pub(super) fn render_vram_estimate_row(
     } else {
         th.text
     };
-    ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new(i18n::t("实时显存预估")).weak().size(11.5));
-        let est_txt = if let Some(vgb) = total_vram_gb {
-            crate::tf!(
-                "约 {} / 本机 {} GB（权重 {} + KV {} · ctx {} · {}）",
-                fmt_bytes(tot_b),
-                format!("{:.1}", vgb),
-                fmt_bytes(w_b),
-                fmt_bytes(kv_b),
-                ctx_tokens,
-                kv_tag
-            )
-        } else {
-            crate::tf!(
-                "约 {}（权重 {} + KV {} · ctx {} · {}）",
-                fmt_bytes(tot_b),
-                fmt_bytes(w_b),
-                fmt_bytes(kv_b),
-                ctx_tokens,
-                kv_tag
-            )
-        };
-        ui.label(egui::RichText::new(est_txt).size(11.5).color(color));
-    });
+    let est_txt = if let Some(vgb) = total_vram_gb {
+        crate::tf!(
+            "约 {} / 本机 {} GB（权重 {} + KV {} · ctx {} · {}）",
+            fmt_bytes(tot_b),
+            format!("{:.1}", vgb),
+            fmt_bytes(w_b),
+            fmt_bytes(kv_b),
+            ctx_tokens,
+            kv_tag
+        )
+    } else {
+        crate::tf!(
+            "约 {}（权重 {} + KV {} · ctx {} · {}）",
+            fmt_bytes(tot_b),
+            fmt_bytes(w_b),
+            fmt_bytes(kv_b),
+            ctx_tokens,
+            kv_tag
+        )
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &format!("{}  ", i18n::t("实时显存预估")),
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.5),
+            color: th.text_weak,
+            ..Default::default()
+        },
+    );
+    job.append(
+        &est_txt,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(11.5),
+            color,
+            ..Default::default()
+        },
+    );
+    ui.add(egui::Label::new(job).wrap());
     ui.add_space(4.0);
 }
 
@@ -145,25 +256,22 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
             for (pname, pparams) in &list {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if ui
-                        .small_button(pname)
-                        .on_hover_text(i18n::t("点击一键套用该自定义预设（保留当前模型的伴随文件路径）"))
-                        .clicked()
-                    {
-                        apply_preset = Some((pname.clone(), pparams.clone()));
-                    }
-                    if theme::ghost_icon_button(
-                        ui,
-                        egui_phosphor::regular::X,
-                        i18n::t("删除此预设"),
-                    )
+                if ui
+                    .small_button(pname)
+                    .on_hover_text(i18n::t("点击一键套用该自定义预设（保留当前模型的伴随文件路径）"))
                     .clicked()
-                    {
-                        del_preset = Some(pname.clone());
-                    }
-                });
+                {
+                    apply_preset = Some((pname.clone(), pparams.clone()));
+                }
+                if theme::ghost_icon_button(
+                    ui,
+                    egui_phosphor::regular::X,
+                    i18n::t("删除此预设"),
+                )
+                .clicked()
+                {
+                    del_preset = Some(pname.clone());
+                }
             }
             ui.menu_button(i18n::t("存为预设"), |ui| {
                 ui.set_min_width(200.0);

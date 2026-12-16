@@ -5,6 +5,52 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.4] - 2026-12-16
+
+### 简体中文
+
+#### 新功能与生态升级 (Features)
+- **Strata 0.2.32 统一主引擎全面适配 (`src/system/strata.rs`, `src/script/tune/strata_cfg.rs`, `src/ui/settings/engines.rs`, `src/ui/panels/model_detail.rs`)**：
+  - 适配非 AMD 平台将 Qwen4 (`strata-q4-lite`) 并入统一 `strata` 主引擎，保留 AMD HIP / 旧版 `strata-q4-lite` 分引擎识别与状态展示；支持 4 级专家调度遥测指标与 `strata-*.json` 双向同步 (`qwen4_mtp_mode` / `--drafting`)。
+- **内置「对话」工作区与思考程度联动 (`src/chat_store.rs`, `src/ui/panels/chat.rs`, `src/script/metrics.rs`)**：
+  - 左侧导航栏「模型」上方新增「对话」标签，默认自动连接当前运行中的 LLM 模型（`llama.cpp` / `Strata`），流式 SSE 实时输出 `<think>` 折叠思考与正式回复，按模型分组持久化对话历史到 `chat_history.json`，支持二级模型侧边栏切换、搜索、内联重命名与导出 Markdown。
+  - 在「附带图片」右侧新增引擎联动的思考程度开关（同步发送 `reasoning_effort` / `chat_template_kwargs.enable_thinking` / `reasoning_budget`），支持视觉图片提问与多轮历史降级容错。
+- **跨目录伴随文件 & GGUF 多分片复用与手动分片管理 (`src/script/companions.rs`, `src/ui/panels/model_form.rs`, `src/ui/panels/model_detail.rs`)**：
+  - 自动在当前目录与已配置模型目录的各子文件夹之间发现并复用 `mmproj`、`tokenizer`、`PLE`、`N-gram`、`MTP`、`DFlash2` 及 GGUF 第 `2..=N` 分片；支持逐片手动指定分片，启动前 0 字节硬链接挂载（跨盘自动回退）。
+- **左侧「工具」页：硬链接管理 & 重复文件排查 (`src/ui/panels/tools.rs`, `src/ui/panels/file_hash.rs`)**：
+  - 支持单文件/目录硬链接查询、跨模型共享硬链接创建（带同分区校验与重命名）以及保护最后一份真实数据的安全删除；支持双文件与目录重复文件扫描（先索引秒判硬链接，再流式校验 MD5 / SHA-256 并支持一键无损转为硬链接）。
+- **统一监控大屏风格 (`src/ui/panels/monitor.rs`, `src/script/metrics.rs`)**：
+  - 将 `llama.cpp` 监测页面全面统一为 Strata 监控大屏布局（KPI 卡片、实时速率曲线、`/metrics` 与 `/props` KV/槽位状态与一键复制 JSON 快照）。
+
+#### 性能优化与 Bug 修复 (Performance & Fixed)
+- **模型库流畅度重构 (`src/ui/library/*`, `src/ui/helpers/*`)**：
+  - 引入 3 线程有界异步探测池、8 秒共享目录快照（`dir_entries_cached`）、`show_viewport` 卡片视口裁剪及 `GALLEY_CACHE` 上限控制，消除大库卡顿与顶部按钮错位/大面积空白；修复「共享伴随文件」卡片换行与 `Tokenizer` 汇总遗漏。
+- **全仓深度审计修复**：
+  - 修复历史图片失效阻塞多轮对话、`delta.reasoning_content: null` 丢思考、SSE 尾行丢失/静默空成功、对话 IME/Enter 发送与内联重命名 `Escape` 判定、监控暂停采样与停止后残留缓存、Strata `drafting`/`qwen4_mtp_mode` 回写冲突、通用分片名跨模型误复用、硬链接/查重工具对符号链接/Unix 扫描根目录的安全防护，以及补全 `lang/en.json` 去重与英文词条。
+
+### English
+
+#### Features
+- **Strata 0.2.32 Unified Main Engine Support (`src/system/strata.rs`, `src/script/tune/strata_cfg.rs`, `src/ui/settings/engines.rs`, `src/ui/panels/model_detail.rs`)**:
+  - Updated detection and UI status for merging `strata-q4-lite` (Qwen4) into the unified main `strata` engine on non-AMD platforms while preserving standalone `strata-q4-lite` support for AMD HIP / legacy installs, with 4-tier telemetry metrics and `strata-*.json` sync (`qwen4_mtp_mode` / `--drafting`).
+- **Built-in Chat Tab with Engine-Linked Thinking Effort (`src/chat_store.rs`, `src/ui/panels/chat.rs`, `src/script/metrics.rs`)**:
+  - Added `Chat` above `Models` on the nav rail: auto-connects to active LLM servers (`llama.cpp` / `Strata`), streams SSE tokens with collapsible `<think>` reasoning, persists per-model conversation history in `chat_history.json`, and provides a secondary model-history sidebar with search, inline rename, and Markdown export.
+  - Added an engine-linked thinking effort selector next to `Attach Image` (sending `reasoning_effort`, `chat_template_kwargs.enable_thinking`, and `reasoning_budget` as appropriate), plus vision image attachment support.
+- **Cross-Folder Companion & Multi-Shard GGUF Reuse (`src/script/companions.rs`, `src/ui/panels/model_form.rs`, `src/ui/panels/model_detail.rs`)**:
+  - Automatically discovers reusable `mmproj`, `tokenizer`, `PLE`, `N-gram`, `MTP`, `DFlash2`, and `2..=N` GGUF shards across model subfolders with manual per-slot shard assignment and zero-byte hardlink staging on launch.
+- **Tools Tab: Hardlink Manager & Duplicate File Checker (`src/ui/panels/tools.rs`, `src/ui/panels/file_hash.rs`)**:
+  - Query hardlinks for files/folders, create hardlinks with same-volume verification and custom names, safely delete non-last links, compare pairs or scan directories (fast hardlink detection + streaming MD5 / SHA-256 verification), and deduplicate into hardlinks safely.
+- **Unified Strata-Style Monitor for `llama.cpp` (`src/ui/panels/monitor.rs`, `src/script/metrics.rs`)**:
+  - Redesigned the standard monitor view to match the Strata KPI/telemetry dashboard using live `/metrics` + `/props` data and JSON snapshot export.
+
+#### Performance & Bug Fixes
+- **Model Library Responsiveness & UI Polish (`src/ui/library/*`, `src/ui/helpers/*`)**:
+  - Added bounded background probe pools, 8s shared directory snapshots (`dir_entries_cached`), `show_viewport` card culling, and `Shared Companions` layout/tokenizer fixes.
+- **End-to-End Audit Fixes**:
+  - Fixed multi-turn chat bricking on deleted historical images, `delta.reasoning_content: null` fallback, SSE trailing-line & error handling, IME/Enter & inline rename `Escape` handling, monitor pause/stopped-state isolation, `strata-*.json` `drafting` sync overwrites, generic shard conflict guards, symlink/Unix root safety guards in Tools, cross-platform clippy/test issues, and `lang/en.json` deduplication/completeness.
+
+---
+
 ## [v1.5.3] - 2026-12-15
 
 ### 简体中文

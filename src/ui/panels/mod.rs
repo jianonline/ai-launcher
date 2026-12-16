@@ -4,6 +4,8 @@ use crate::*;
 
 mod actions;
 mod bg_results;
+pub(crate) mod chat;
+pub(crate) mod file_hash;
 mod model_detail;
 mod model_form;
 mod monitor;
@@ -13,6 +15,7 @@ mod sidebar;
 mod sidebar_actions;
 pub(crate) mod strata_monitor;
 pub(crate) mod telemetry_chart;
+pub(crate) mod tools;
 
 pub(super) struct CentralActionState {
     pub(super) switch_paths: Option<script::LaunchPaths>,
@@ -207,7 +210,8 @@ impl eframe::App for App {
             .swap(false, std::sync::atomic::Ordering::SeqCst);
         if probe_ready || scan_ready {
             self.refresh_from_bg(scan_ready);
-            if probe_ready {
+            let monitor_paused = self.tab == Tab::Monitor && self.strata_monitor_paused;
+            if probe_ready && !monitor_paused {
                 let now = std::time::Instant::now();
                 if let Some(pw) = self.status.ext.power_w.filter(|v| v.is_finite() && *v >= 0.0) {
                     if let Some(prev) = self.monitor_last_energy_at {
@@ -217,7 +221,9 @@ impl eframe::App for App {
                     self.monitor_last_energy_at = Some(now);
                 }
             }
-            if self.last_telemetry_at.elapsed() >= std::time::Duration::from_secs(2) {
+            if !monitor_paused
+                && self.last_telemetry_at.elapsed() >= std::time::Duration::from_secs(2)
+            {
                 self.last_telemetry_at = std::time::Instant::now();
                 let live_tps = self
                     .llama_stats_cache
@@ -277,6 +283,8 @@ impl eframe::App for App {
         self.draw_top_bar(ctx, th);
         if self.tab == Tab::Detail {
             self.draw_sidebar(ctx, th);
+        } else if self.tab == Tab::Chat {
+            self.draw_chat_sidebar(ctx, th);
         }
         if self.tab != Tab::Monitor {
             self.strata_stream.stop();
@@ -682,6 +690,12 @@ impl App {
                 dbg_slow("engines_tab", t0);
                 return;
             }
+            if self.tab == Tab::Tools {
+                let t0 = std::time::Instant::now();
+                self.tools_tab(ctx, ui, th);
+                dbg_slow("tools_tab", t0);
+                return;
+            }
             if self.tab == Tab::Settings {
                 let t0 = std::time::Instant::now();
                 self.settings_tab(ui);
@@ -704,6 +718,84 @@ impl App {
                 let t0 = std::time::Instant::now();
                 self.usage_table_tab(ctx, ui, th);
                 dbg_slow("usage_tab", t0);
+                return;
+            }
+            if self.tab == Tab::Chat {
+                let t0 = std::time::Instant::now();
+                self.draw_chat_panel(ctx, ui, th, &mut st);
+                dbg_slow("chat_tab", t0);
+                let CentralActionState {
+                    switch_paths,
+                    switch_to,
+                    ..
+                } = st;
+                if let Some(target_path) = switch_to {
+                    if let Some(idx) = self.scripts.iter().position(|x| x.path == target_path) {
+                        if let Some(reason) = check_script_health(&self.scripts[idx].path, self.scripts[idx].kind) {
+                            invalidate_script_health_cache(&self.scripts[idx].path);
+                            self.set_msg(crate::tf!("启动失败：{}", reason), true);
+                        } else if !self.engine_action_busy()
+                            && !self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                            && !self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                            && !self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                            && !self.bench_running
+                            && !self.engine_job.running
+                            && !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            self.router.clear_all();
+                            *self.llama_stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            let target = self.scripts[idx].clone();
+                            let tpath = target.path.clone();
+                            let tkey = script::script_key(&target);
+                            let all_scripts = self.scripts.clone();
+                            let active_models = running_models_now.clone();
+                            let paths = switch_paths.unwrap_or_default();
+                            let lan_port = self.lan_port_for(target.kind);
+                            let busy = self.switch_busy.clone();
+                            let slot = self.switch_result.clone();
+                            let ctx2 = ctx.clone();
+                            self.set_msg(crate::tf!("正在切换到 {}…", target.name), false);
+                            std::thread::spawn(move || {
+                                let _guard = proc::BusyGuard::new(busy);
+                                let mut killed = false;
+                                let mut stopped_keys: Vec<String> = Vec::new();
+                                for o in all_scripts
+                                    .iter()
+                                    .filter(|x| (x.running || x.loading) && x.path != tpath)
+                                {
+                                    let _ = script::stop_script(o);
+                                    stopped_keys.push(script::script_key(o));
+                                    killed = true;
+                                }
+                                for m in &active_models {
+                                    let _ = script::stop_llama_direct(m);
+                                    stopped_keys.push(format!("m:{}", m.name));
+                                    killed = true;
+                                }
+                                script::kill_owned_model_pids();
+                                if killed {
+                                    std::thread::sleep(std::time::Duration::from_millis(900));
+                                }
+                                let res = script::start_script(
+                                    &target,
+                                    &all_scripts,
+                                    &paths,
+                                    lan_port.as_deref(),
+                                );
+                                let failed = res.is_err();
+                                let msg = res.unwrap_or_else(|e| e);
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(BgActionResult::StartScript {
+                                        tkey,
+                                        stopped: stopped_keys,
+                                        msg,
+                                        failed,
+                                    });
+                                ctx2.request_repaint();
+                            });
+                        }
+                    }
+                }
                 return;
             }
             if matches!(self.tab, Tab::Tune | Tab::Log) {
@@ -872,6 +964,51 @@ impl App {
                 .collect()
         });
         if !raw_dropped.is_empty() {
+            if self.tab == Tab::Tools {
+                if self.hardlink_tool.subtab == 1 {
+                    let dirs: Vec<std::path::PathBuf> =
+                        raw_dropped.iter().filter(|p| p.is_dir()).cloned().collect();
+                    let files: Vec<std::path::PathBuf> =
+                        raw_dropped.iter().filter(|p| p.is_file()).cloned().collect();
+                    if !dirs.is_empty() {
+                        let first_s = dirs[0].display().to_string();
+                        self.hardlink_tool.dup_scan_dir = first_s.clone();
+                        let label = if dirs.len() == 1 {
+                            first_s
+                        } else {
+                            crate::tf!("拖入的 {} 个目录", dirs.len())
+                        };
+                        self.spawn_dup_dir_scan(ctx, dirs, label);
+                    } else if files.len() >= 2 {
+                        self.hardlink_tool.dup_path_a = files[0].display().to_string();
+                        self.hardlink_tool.dup_path_b = files[1].display().to_string();
+                        self.spawn_dup_pair_compare(ctx, files[0].clone(), files[1].clone());
+                    } else if let Some(f) = files.into_iter().next() {
+                        if self.hardlink_tool.dup_path_a.trim().is_empty()
+                            || !self.hardlink_tool.dup_path_b.trim().is_empty()
+                        {
+                            self.hardlink_tool.dup_path_a = f.display().to_string();
+                            self.hardlink_tool.dup_path_b.clear();
+                        } else {
+                            self.hardlink_tool.dup_path_b = f.display().to_string();
+                            let a = std::path::PathBuf::from(self.hardlink_tool.dup_path_a.trim());
+                            self.spawn_dup_pair_compare(ctx, a, f);
+                        }
+                    }
+                    return;
+                }
+                if let Some(first) = raw_dropped.first().cloned() {
+                    let s = first.display().to_string();
+                    self.hardlink_tool.query_path = s;
+                }
+                let label = if raw_dropped.len() == 1 {
+                    raw_dropped[0].display().to_string()
+                } else {
+                    crate::tf!("拖入的 {} 项", raw_dropped.len())
+                };
+                self.spawn_hardlink_query(ctx, raw_dropped, label);
+                return;
+            }
             let mut strata_jsons: Vec<std::path::PathBuf> = Vec::new();
             let mut script_files: Vec<std::path::PathBuf> = Vec::new();
             let mut image_files: Vec<std::path::PathBuf> = Vec::new();
@@ -906,7 +1043,19 @@ impl App {
             }
             let has_image = !image_files.is_empty();
             if let Some(img) = image_files.into_iter().next() {
-                if self.quick_chat_busy.load(std::sync::atomic::Ordering::Relaxed) {
+                if self.tab == Tab::Chat {
+                    if self.chat_ui.streaming.is_some() {
+                        self.set_msg(i18n::t("模型正在回复中，请等待完成后再更换图片"), true);
+                    } else {
+                        let fname = img
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        self.chat_ui.pending_image = Some(img);
+                        self.set_msg(crate::tf!("已附加图片到当前对话：{}", fname), false);
+                    }
+                } else if self.quick_chat_busy.load(std::sync::atomic::Ordering::Relaxed) {
                     self.set_msg(i18n::t("正在执行快速对话测试，请等待回复后再更换图片"), true);
                 } else {
                     let fname = img
@@ -1021,14 +1170,34 @@ impl App {
             painter.text(
                 center + egui::vec2(0.0, 2.0),
                 egui::Align2::CENTER_CENTER,
-                i18n::t("松开即可导入"),
+                if self.tab == Tab::Tools {
+                    if self.hardlink_tool.subtab == 1 {
+                        i18n::t("松开即可查重")
+                    } else {
+                        i18n::t("松开即可查询硬链接")
+                    }
+                } else if self.tab == Tab::Chat {
+                    i18n::t("松开即可附加视觉图片")
+                } else {
+                    i18n::t("松开即可导入")
+                },
                 egui::FontId::proportional(21.0),
                 egui::Color32::WHITE,
             );
             painter.text(
                 center + egui::vec2(0.0, 30.0),
                 egui::Align2::CENTER_CENTER,
-                i18n::t("支持 .gguf / .strata 模型、Strata .json 配置、脚本与视觉图片"),
+                if self.tab == Tab::Tools {
+                    if self.hardlink_tool.subtab == 1 {
+                        i18n::t("支持拖入 1~2 个文件进行硬链接与 MD5/SHA-256 比对，或拖入文件夹扫描重复")
+                    } else {
+                        i18n::t("支持拖入任意文件（查兄弟硬链接）或文件夹（扫描目录内硬链接组）")
+                    }
+                } else if self.tab == Tab::Chat {
+                    i18n::t("支持拖入 .png / .jpg / .webp / .gif 图片作为当前对话视觉提问")
+                } else {
+                    i18n::t("支持 .gguf / .strata 模型、Strata .json 配置、脚本与视觉图片")
+                },
                 egui::FontId::proportional(13.0),
                 egui::Color32::from_rgb(205, 214, 230),
             );

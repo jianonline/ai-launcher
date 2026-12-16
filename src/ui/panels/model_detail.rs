@@ -27,7 +27,7 @@ fn estimate_model_runtime_vram(
     let vis_gpu = !m.params.vision.trim().eq_ignore_ascii_case("off")
         && !m.params.vision.trim().eq_ignore_ascii_case("cpu");
     let mmproj_sz = if vis_gpu {
-        file_size_cached(&m.mmproj)
+        file_size_async_cached(ctx, &m.mmproj)
     } else {
         0
     };
@@ -36,7 +36,19 @@ fn estimate_model_runtime_vram(
     } else {
         0
     };
-    let (mut gpu_w, _ram) = estimate_gpu_weight_bytes(m, &m.params, eff_sz, file_size_cached);
+    let resolved_shards = resolved_model_shards_cached(
+        ctx,
+        &m.path,
+        &m.shard_overrides,
+        if is_strata { "" } else { &m.params.shard },
+    );
+    let (mut gpu_w, _ram) = estimate_gpu_weight_bytes_with_resolved(
+        m,
+        &m.params,
+        eff_sz,
+        resolved_shards.as_ref(),
+        |p| file_size_async_cached(ctx, p),
+    );
     let cpu_only = !is_strata && m.params.ngl.trim() == "0";
     if let Some(meta) = meta {
         if !is_strata {
@@ -150,8 +162,20 @@ impl App {
             theme::status_badge(ui, st_kind, st_lbl);
             theme::chip_mono(ui, &format!(":{}", mport), th.text_weak);
             if eff_sz > 0 {
-                let (hdr_gpu_w, hdr_ram) =
-                    estimate_gpu_weight_bytes(&m, &m.params, eff_sz, file_size_cached);
+                let is_strata_hdr = script::resolve_engine(&m) == "strata";
+                let resolved_hdr = resolved_model_shards_cached(
+                    ui.ctx(),
+                    &m.path,
+                    &m.shard_overrides,
+                    if is_strata_hdr { "" } else { &m.params.shard },
+                );
+                let (hdr_gpu_w, hdr_ram) = estimate_gpu_weight_bytes_with_resolved(
+                    &m,
+                    &m.params,
+                    eff_sz,
+                    resolved_hdr.as_ref(),
+                    |p| file_size_async_cached(ui.ctx(), p),
+                );
                 let size_chip = theme::chip(ui, &fmt_bytes(eff_sz), th.text_weak);
                 if hdr_ram > 0 {
                     size_chip.on_hover_text(crate::tf!(
@@ -186,8 +210,20 @@ impl App {
         };
         if let Some(ref si) = strata_series {
             ui.horizontal_wrapped(|ui| {
+                let comp_disp = if si.component.eq_ignore_ascii_case("strata-q4-lite")
+                    && !self
+                        .strata_engines
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|list| list.iter().any(script::engine_has_standalone_q4_lite))
+                {
+                    "strata"
+                } else {
+                    si.component.as_str()
+                };
                 ui.label(
-                    egui::RichText::new(format!("Strata · {} ({})", si.series, si.component))
+                    egui::RichText::new(format!("Strata · {} ({})", si.series, comp_disp))
                         .weak()
                         .size(12.0),
                 );
@@ -203,9 +239,16 @@ impl App {
                                     && e.component_id.eq_ignore_ascii_case(&si.component))
                         });
                         if let Some(eng) = matched {
+                            let label = if si.component.eq_ignore_ascii_case("strata-q4-lite")
+                                && !script::engine_has_standalone_q4_lite(eng)
+                            {
+                                format!("✓ strata {}", eng.version)
+                            } else {
+                                format!("✓ {} {}", si.component, eng.version)
+                            };
                             theme::chip(
                                 ui,
-                                &format!("✓ {} {}", si.component, eng.version),
+                                &label,
                                 theme::readable_accent(egui::Color32::from_rgb(80, 200, 120), th.dark),
                             );
                         } else if si.component.eq_ignore_ascii_case("strata-q4-lite") {
@@ -215,13 +258,13 @@ impl App {
                             }) {
                                 theme::chip(
                                     ui,
-                                    &crate::tf!("✓ 主引擎回落 strata-engine {}", main_eng.version),
+                                    &crate::tf!("✓ 主引擎 strata {}", main_eng.version),
                                     theme::readable_accent(egui::Color32::from_rgb(80, 200, 120), th.dark),
                                 );
                             } else if !si.shape.is_empty() {
                                 theme::chip(
                                     ui,
-                                    &crate::tf!("⚠ 缺少 {}", si.component),
+                                    &crate::tf!("⚠ 缺少 {}", "strata"),
                                     theme::readable_accent(theme::WARN, th.dark),
                                 );
                             }
@@ -234,14 +277,21 @@ impl App {
                         }
                     }
                 }
-                if si.component.eq_ignore_ascii_case("strata-q4-lite")
-                    && m.params.qwen4_route.trim().eq_ignore_ascii_case("main")
-                {
-                    theme::chip(
-                        ui,
-                        i18n::t("主引擎路由"),
-                        theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), th.dark),
-                    );
+                if si.component.eq_ignore_ascii_case("strata-q4-lite") {
+                    let route_low = m.params.qwen4_route.trim().to_ascii_lowercase();
+                    if route_low == "main" {
+                        theme::chip(
+                            ui,
+                            i18n::t("主引擎路由"),
+                            theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), th.dark),
+                        );
+                    } else if route_low == "q4_lite" || route_low == "q4-lite" {
+                        theme::chip(
+                            ui,
+                            i18n::t("q4-lite 独立"),
+                            theme::readable_accent(theme::WARN, th.dark),
+                        );
+                    }
                 }
             });
         } else {
@@ -325,10 +375,15 @@ impl App {
         }
 
         if model_file_exists {
-            if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
+            if let Some(st) = resolved_model_shards_cached(
+                ui.ctx(),
+                &m.path,
+                &m.shard_overrides,
+                if is_strata { "" } else { &m.params.shard },
+            ) {
                 if !st.missing.is_empty() {
                     ui.add_space(4.0);
-                    if st.missing.len() == 1 && model_has_external_shard(&m) {
+                    if !is_strata && st.missing.len() == 1 && model_has_external_shard(&m) {
                         ui.horizontal_wrapped(|ui| {
                             theme::chip(
                                 ui,
@@ -336,12 +391,15 @@ impl App {
                                 theme::readable_accent(egui::Color32::from_rgb(70, 200, 120), th.dark),
                             )
                             .on_hover_text(&m.params.shard);
-                            ui.label(
-                                egui::RichText::new(i18n::t(
-                                    "已用 --shard 替代缺失分片，无需手动硬链接 00002",
-                                ))
-                                .weak()
-                                .size(11.5),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(i18n::t(
+                                        "已用 --shard 替代缺失分片，无需手动硬链接 00002",
+                                    ))
+                                    .weak()
+                                    .size(11.5),
+                                )
+                                .wrap(),
                             );
                         });
                     } else {
@@ -355,6 +413,30 @@ impl App {
                             ),
                         );
                     }
+                } else if st.manual > 0 || st.reused > 0 {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let lbl = if st.manual > 0 {
+                            crate::tf!("分片手动指定 ({}/{}) ✓", st.present, st.total)
+                        } else {
+                            crate::tf!("跨目录分片复用 ({}/{}) ✓", st.present, st.total)
+                        };
+                        theme::chip(
+                            ui,
+                            &lbl,
+                            theme::readable_accent(egui::Color32::from_rgb(70, 200, 120), th.dark),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(i18n::t(
+                                    "已在下方「分片管理」识别外部可复用分片，启动时自动 0 字节硬链接挂载",
+                                ))
+                                .weak()
+                                .size(11.5),
+                            )
+                            .wrap(),
+                        );
+                    });
                 }
             }
         }

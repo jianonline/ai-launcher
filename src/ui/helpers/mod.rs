@@ -179,6 +179,7 @@ pub(crate) fn fmt_num(n: u64) -> String {
     out
 }
 
+#[allow(dead_code)]
 pub(crate) fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
     let t = theme::Theme::from_ctx(ui.ctx());
     let (fill, stroke, label_color) = (t.control, t.border, t.text_weak);
@@ -602,5 +603,66 @@ mod helpers_tests {
         assert!(!super::is_safe_browser_url(&bad_backslash));
         assert!(!super::is_safe_browser_url(&bad_scheme));
         assert!(!super::is_safe_browser_url("not-a-url"));
+    }
+
+    #[test]
+    fn test_estimate_gpu_weight_bytes_with_resolved_shards() {
+        let m = model_store::LlamaModel {
+            name: "Synthetic".into(),
+            path: "X:/nonexistent/Model-00001-of-00003.gguf".into(),
+            ..Default::default()
+        };
+        let params = model_store::ModelParams::default();
+        let resolved = script::ResolvedShardSummary {
+            total: 3,
+            present: 3,
+            reused: 1,
+            manual: 1,
+            missing: Vec::new(),
+            broken_manual: Vec::new(),
+            shards: vec![
+                script::ResolvedShard {
+                    index: 1,
+                    total: 3,
+                    expected_filename: "Model-00001-of-00003.gguf".into(),
+                    source: script::ShardSource::Local,
+                    path: Some("X:/nonexistent/Model-00001-of-00003.gguf".into()),
+                    candidates: Vec::new(),
+                },
+                script::ResolvedShard {
+                    index: 2,
+                    total: 3,
+                    expected_filename: "Model-00002-of-00003.gguf".into(),
+                    source: script::ShardSource::AutoReused,
+                    path: Some("X:/shared/Model-00002-of-00003.gguf".into()),
+                    candidates: Vec::new(),
+                },
+                script::ResolvedShard {
+                    index: 3,
+                    total: 3,
+                    expected_filename: "Model-00003-of-00003.gguf".into(),
+                    source: script::ShardSource::Manual,
+                    path: Some("X:/shared/Model-PLE-table.gguf".into()),
+                    candidates: Vec::new(),
+                },
+            ],
+        };
+        let (gpu_w, ram_tbl) = super::estimate_gpu_weight_bytes_with_resolved(
+            &m,
+            &params,
+            5_000,
+            Some(&resolved),
+            |p| {
+                if p.contains("00002-of-00003") {
+                    2_500
+                } else if p.contains("PLE") {
+                    1_200
+                } else {
+                    0
+                }
+            },
+        );
+        assert_eq!(gpu_w, 7_500);
+        assert_eq!(ram_tbl, 1_200);
     }
 }

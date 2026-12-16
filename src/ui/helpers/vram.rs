@@ -5,38 +5,12 @@ use crate::*;
 /// 解析分片 GGUF 文件名：`*-<idx>-of-<total>.gguf`，保留原文件名中的 `-of-` 大小写，
 /// 返回 `(prefix, idx, total, width, of_sep, ext)`。
 fn parse_gguf_shard_parts_with_sep(name: &str) -> Option<(String, u32, u32, usize, String, String)> {
-    let low = name.to_ascii_lowercase();
-    let ext_idx = low.rfind(".gguf")?;
-    if ext_idx + 5 != low.len() {
-        return None;
-    }
-    let stem = &name[..ext_idx];
-    let stem_low = &low[..ext_idx];
-    // 不区分大小写定位 `-of-`（兼容 `-Of-` / `-OF-` 等混合大小写），再从原 name 切片保留大小写
-    let of_pos = stem_low.rfind("-of-")?;
-    let before_of = &stem[..of_pos];
-    let of_sep = &stem[of_pos..of_pos + 4];
-    let total_str = &stem[of_pos + 4..];
-    if total_str.is_empty() || !total_str.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let (prefix, idx_str) = before_of.rsplit_once('-')?;
-    if idx_str.is_empty() || !idx_str.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let idx = idx_str.parse::<u32>().ok()?;
-    let total = total_str.parse::<u32>().ok()?;
-    if idx == 0 || idx > total || total <= 1 || total > 1024 {
-        return None;
-    }
-    let width = idx_str.len().max(total_str.len());
-    let ext = name[ext_idx..].to_string();
-    Some((prefix.to_string(), idx, total, width, of_sep.to_string(), ext))
+    script::parse_gguf_shard_parts_with_sep(name)
 }
 
 /// 解析分片 GGUF 文件名：`*-<idx>-of-<total>.gguf`，返回 `(prefix, idx, total, width, ext)`。
 pub(crate) fn parse_gguf_shard_parts(name: &str) -> Option<(String, u32, u32, usize, String)> {
-    parse_gguf_shard_parts_with_sep(name).map(|(p, i, t, w, _, ext)| (p, i, t, w, ext))
+    script::parse_gguf_shard_parts(name)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +47,11 @@ pub(crate) fn check_gguf_shards(p: &std::path::Path) -> Option<GgufShardStatus> 
 }
 
 /// 判断模型是否已通过 `--shard`（结构化字段或额外参数）挂载外部伴随分片（如 Qwen4 的 ngram/PLE 表）。
+/// Strata 引擎不使用 llama.cpp 的 `--shard` 参数，固定返回 `false`。
 pub(crate) fn model_has_external_shard(m: &model_store::LlamaModel) -> bool {
+    if script::resolve_engine(m) == "strata" {
+        return false;
+    }
     !m.params.shard.trim().is_empty()
         || m.params
             .extra
@@ -83,28 +61,16 @@ pub(crate) fn model_has_external_shard(m: &model_store::LlamaModel) -> bool {
 
 /// 文件名是否属于「常驻内存的查表类伴随文件」（N-gram 预测表 / PLE 逐层嵌入表），这类文件不占显存。
 pub(crate) fn is_ram_table_companion_path(path: &str) -> bool {
-    let name = path
-        .trim()
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    name.contains("ngram")
-        || name.contains("n-gram")
-        || name.contains("n_gram")
-        || name.contains("ngrm")
-        || name
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|t| t == "ple")
+    script::is_ram_table_companion_path(path)
 }
 
-/// 估算真正占 GPU 显存的权重字节与常驻主机内存的查表字节：`(gpu_weight_bytes, host_ram_table_bytes)`。
-/// 双分片 Qwen4 这类模型的第 2 分片（PLE / N-gram 表）与 `--ple-gguf` / `--ngram` / `--shard` 均只放内存，
-/// 不再被重复累加为显存。`params` 传入当前生效（或编辑中）的参数。
-pub(crate) fn estimate_gpu_weight_bytes(
+/// 按已解析的分片结果估算占 GPU 显存的权重字节与常驻主机内存的查表字节：`(gpu_weight_bytes, host_ram_table_bytes)`。
+/// 供 UI 帧循环复用 `resolved_model_shards_cached` 缓存，避免在主线程触发同步扫盘。
+pub(crate) fn estimate_gpu_weight_bytes_with_resolved(
     m: &model_store::LlamaModel,
     params: &model_store::ModelParams,
     total_disk_bytes: u64,
+    resolved: Option<&script::ResolvedShardSummary>,
     file_size_of: impl Fn(&str) -> u64,
 ) -> (u64, u64) {
     let mut gpu_w = total_disk_bytes;
@@ -195,7 +161,74 @@ pub(crate) fn estimate_gpu_weight_bytes(
             }
         }
     }
+    if let Some(resolved) = resolved {
+        let mut counted_gpu: std::collections::HashSet<String> =
+            main_shards_norm.iter().cloned().collect();
+        if !sh.is_empty() && !is_ram_table_companion_path(sh) {
+            counted_gpu.insert(script::norm_path_cmp(sh));
+        }
+        for s in &resolved.shards {
+            if s.index <= 1 || !matches!(s.source, script::ShardSource::Manual | script::ShardSource::AutoReused) {
+                continue;
+            }
+            let Some(sp) = s.path.as_deref() else {
+                continue;
+            };
+            let nsp = script::norm_path_cmp(sp);
+            let sz = file_size_of(sp);
+            if sz == 0 {
+                continue;
+            }
+            if is_ram_table_companion_path(sp) {
+                if !counted_ram.contains(&nsp) {
+                    counted_ram.push(nsp);
+                    ram_tbl = ram_tbl.saturating_add(sz);
+                }
+            } else {
+                if counted_ram.contains(&nsp) {
+                    continue;
+                }
+                if s.source == script::ShardSource::Manual {
+                    if let Some(dir) = std::path::Path::new(&m.path).parent() {
+                        let local_slot = dir.join(&s.expected_filename).to_string_lossy().to_string();
+                        let nlocal = script::norm_path_cmp(&local_slot);
+                        if nlocal != nsp
+                            && !counted_ram.contains(&nlocal)
+                            && counted_gpu.contains(&nlocal)
+                        {
+                            let local_sz = file_size_of(&local_slot);
+                            if local_sz > 0 {
+                                gpu_w = gpu_w.saturating_sub(local_sz);
+                                counted_gpu.remove(&nlocal);
+                            }
+                        }
+                    }
+                }
+                if counted_gpu.insert(nsp) {
+                    gpu_w = gpu_w.saturating_add(sz);
+                }
+            }
+        }
+    }
     (gpu_w, ram_tbl)
+}
+
+/// 估算真正占 GPU 显存的权重字节与常驻主机内存的查表字节：`(gpu_weight_bytes, host_ram_table_bytes)`。
+/// 双分片 Qwen4 这类模型的第 2 分片（PLE / N-gram 表）与 `--ple-gguf` / `--ngram` / `--shard` 均只放内存，
+/// 不再被重复累加为显存。`params` 传入当前生效（或编辑中）的参数。
+pub(crate) fn estimate_gpu_weight_bytes(
+    m: &model_store::LlamaModel,
+    params: &model_store::ModelParams,
+    total_disk_bytes: u64,
+    file_size_of: impl Fn(&str) -> u64,
+) -> (u64, u64) {
+    let resolved = script::resolve_model_shards(
+        &m.path,
+        &m.shard_overrides,
+        &params.shard,
+        &script::global_model_dirs(),
+    );
+    estimate_gpu_weight_bytes_with_resolved(m, params, total_disk_bytes, resolved.as_ref(), file_size_of)
 }
 
 /// `-ngl N`：按卸载到 GPU 的层数折算显存权重（`ngl=0` 为纯 CPU，显存权重归零；部分层按 `ngl / block_count` 折算）。
@@ -283,6 +316,40 @@ pub(crate) fn total_model_file_size(p: &std::path::Path) -> u64 {
         }
     }
     if sum > 0 { sum } else { single }
+}
+
+/// 同 `total_model_file_size`，但额外计入通过 `shard_overrides` / 跨子目录自动复用的分片字节数。
+pub(crate) fn total_model_file_size_with_shards(
+    p: &std::path::Path,
+    shard_overrides: &std::collections::BTreeMap<u32, String>,
+    legacy_shard: &str,
+    extra_dirs: &[String],
+) -> u64 {
+    let p_str = p.to_string_lossy();
+    let Some(summary) = script::resolve_model_shards(&p_str, shard_overrides, legacy_shard, extra_dirs) else {
+        return total_model_file_size(p);
+    };
+    let mut sum = 0u64;
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for s in summary.shards {
+        let Some(sp) = s.path else {
+            continue;
+        };
+        let key = script::norm_path_cmp(&sp);
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Ok(sm) = std::fs::metadata(&sp) {
+            if sm.is_file() {
+                sum = sum.saturating_add(sm.len());
+            }
+        }
+    }
+    if sum > 0 {
+        sum
+    } else {
+        total_model_file_size(p)
+    }
 }
 
 /// 根据本机总显存、模型 GGUF 元数据与目标引擎（llama.cpp / Strata），一键推荐最优安全参数组合。

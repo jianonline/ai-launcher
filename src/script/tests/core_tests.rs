@@ -535,12 +535,38 @@ llamacpp:tokens_predicted_total 500
 llamacpp:tokens_predicted_seconds_total 7.5
 llamacpp:spec_decode_num_draft_tokens_total 100
 llamacpp:spec_decode_num_accepted_tokens_total 80
+llamacpp:requests_processing 2
+llamacpp:requests_deferred 1
+llamacpp:kv_cache_usage_ratio 0.425
+llamacpp:kv_cache_tokens 3481
 "#;
         let raw2 = super::parse_llama_metrics_text(body2).expect("应解析出 metrics");
         let st2 = super::runtime_stats_from_metrics("test-port-1", &raw2);
         assert_eq!(st2.prompt_speed, "500.0 t/s");
         assert_eq!(st2.eval_speed, "80.0 t/s");
         assert_eq!(st2.draft_accept, "80.0%");
+        assert_eq!(st2.prompt_tps, Some(500.0));
+        assert_eq!(st2.eval_tps, Some(80.0));
+        assert_eq!(st2.prompt_tokens_total, Some(1500));
+        assert_eq!(st2.predicted_tokens_total, Some(500));
+        assert_eq!(st2.draft_offered, Some(100));
+        assert_eq!(st2.draft_accepted, Some(80));
+        assert_eq!(st2.requests_processing, Some(2));
+        assert_eq!(st2.requests_deferred, Some(1));
+        assert_eq!(st2.kv_cache_usage_ratio, Some(0.425));
+        assert_eq!(st2.kv_cache_tokens, Some(3481));
+
+        // /props 解析 n_ctx、total_slots 与 model_alias / model_path 兜底
+        let props1 = r#"{"total_slots":4,"model_alias":"Qwen3-32B","default_generation_settings":{"n_ctx":131072}}"#;
+        assert_eq!(
+            super::parse_llama_props_json(props1),
+            (Some(131072), Some(4), "Qwen3-32B".to_string())
+        );
+        let props2 = r#"{"total_slots":2,"n_ctx":65536,"model_path":"E:/models/Demo-Q4_K_M.gguf"}"#;
+        assert_eq!(
+            super::parse_llama_props_json(props2),
+            (Some(65536), Some(2), "Demo-Q4_K_M.gguf".to_string())
+        );
 
         // 日志缺失字段由 /metrics 补齐，日志已有字段保留不覆盖
         let mut combined = RuntimeStats {
@@ -551,6 +577,10 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
         assert_eq!(combined.prompt_speed, "222.2 t/s");
         assert_eq!(combined.eval_speed, "80.0 t/s");
         assert_eq!(combined.draft_accept, "80.0%");
+        assert_eq!(combined.requests_processing, Some(2));
+        assert_eq!(combined.requests_deferred, Some(1));
+        assert_eq!(combined.kv_cache_usage_ratio, Some(0.425));
+        assert_eq!(combined.kv_cache_tokens, Some(3481));
     }
 
     #[test]
@@ -562,6 +592,80 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
 "#;
         let tps = parse_bench_tg(md);
         assert_eq!(tps, 57.85, "应解析出 tg128 的 57.85，实际: {}", tps);
+    }
+
+    #[test]
+    fn test_parse_sse_chat_chunk_and_think_tag_splitter() {
+        let c1 = super::parse_sse_chat_chunk(
+            r#"data: {"choices":[{"delta":{"content":"你好","reasoning_content":"先想"}}],"timings":{"predicted_per_second":64.2},"usage":{"completion_tokens":12}}"#,
+        );
+        assert!(!c1.done);
+        assert_eq!(c1.content, "你好");
+        assert_eq!(c1.reasoning, "先想");
+        assert_eq!(c1.completion_tokens, Some(12));
+        assert_eq!(c1.tg_tps, Some(64.2));
+
+        let c_done = super::parse_sse_chat_chunk("data: [DONE]");
+        assert!(c_done.done);
+
+        // ThinkTagSplitter：跨分片切分的 `<think>` 与 `</think>`
+        let mut sp = super::ThinkTagSplitter::default();
+        let (a, ra) = sp.push("前缀<thi");
+        assert_eq!(a, "前缀");
+        assert_eq!(ra, "");
+        let (b, rb) = sp.push("nk>思考中</thi");
+        assert_eq!(b, "");
+        assert_eq!(rb, "思考中");
+        let (c, rc) = sp.push("nk>正文结尾");
+        assert_eq!(c, "正文结尾");
+        assert_eq!(rc, "");
+        let (d, rd) = sp.flush();
+        assert_eq!((d.as_str(), rd.as_str()), ("", ""));
+
+        // 未闭合 `<think>` 在 flush 时归入 reasoning
+        let mut sp2 = super::ThinkTagSplitter::default();
+        let (u1, ur1) = sp2.push("<think>半截思考");
+        let (u2, ur2) = sp2.flush();
+        assert_eq!(u1, "");
+        assert_eq!(u2, "");
+        assert_eq!(format!("{}{}", ur1, ur2), "半截思考");
+    }
+
+    #[test]
+    fn test_thinking_effort_normalization_and_chat_payload() {
+        assert_eq!(super::normalize_thinking_effort_for_engine("strata", ""), "");
+        assert_eq!(super::normalize_thinking_effort_for_engine("strata", "none"), "off");
+        assert_eq!(super::normalize_thinking_effort_for_engine("strata", "minimal"), "low");
+        assert_eq!(super::normalize_thinking_effort_for_engine("strata", "MAX"), "xhigh");
+        assert_eq!(super::normalize_thinking_effort_for_engine("llama", "minimal"), "minimal");
+        assert_eq!(super::normalize_thinking_effort_for_engine("llama", "max"), "max");
+
+        let msg = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+        // 1. "" 跟随引擎默认：不注入 reasoning_effort / chat_template_kwargs
+        let p_def = super::build_chat_completion_payload("llama", msg.clone(), 0.7, 1024, "");
+        assert!(p_def.get("reasoning_effort").is_none());
+        assert!(p_def.get("chat_template_kwargs").is_none());
+        assert!(p_def.get("reasoning_budget").is_none());
+
+        // 2. "off" 对 llama.cpp：reasoning_effort="none", enable_thinking=false, reasoning_budget=0
+        let p_llama_off =
+            super::build_chat_completion_payload("llama", msg.clone(), 0.7, 1024, "off");
+        assert_eq!(p_llama_off["reasoning_effort"], "none");
+        assert_eq!(p_llama_off["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(p_llama_off["reasoning_budget"], 0);
+
+        // 3. "off" 对 Strata：不带 llama 专属 reasoning_budget
+        let p_strata_off =
+            super::build_chat_completion_payload("strata", msg.clone(), 0.7, 1024, "off");
+        assert_eq!(p_strata_off["reasoning_effort"], "none");
+        assert_eq!(p_strata_off["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(p_strata_off.get("reasoning_budget").is_none());
+
+        // 4. "high" 对 Strata / llama：写入对应档位与 enable_thinking=true
+        let p_high = super::build_chat_completion_payload("strata", msg, 0.7, 1024, "high");
+        assert_eq!(p_high["reasoning_effort"], "high");
+        assert_eq!(p_high["chat_template_kwargs"]["enable_thinking"], true);
     }
 
     #[test]
@@ -1166,19 +1270,28 @@ llamacpp:spec_decode_num_accepted_tokens_total 80
 
     #[test]
     fn test_strata_v0230_qwen4_route_fallback_and_llama_fallback() {
-        let mk_eng = |id: &str, shape: &str| crate::system::StrataEngine {
+        let mk_eng = |id: &str, shape: &str, prog: &str| crate::system::StrataEngine {
             family: id.to_string(),
             shape: shape.to_string(),
             component_id: id.to_string(),
             backend: "cuda".to_string(),
-            programs: vec!["strata".to_string()],
-            version: "0.1.79".to_string(),
+            programs: vec![prog.to_string()],
+            version: "0.1.81".to_string(),
             path: String::new(),
-            variant: "0.1.79-cuda".to_string(),
+            variant: "0.1.81-cuda".to_string(),
         };
-        let only_main = vec![mk_eng("strata-engine", "")];
-        let only_q4 = vec![mk_eng("strata-q4-lite", "q4_lite")];
-        let both = vec![mk_eng("strata-engine", ""), mk_eng("strata-q4-lite", "q4_lite")];
+        let only_main = vec![mk_eng("strata-engine", "", "strata")];
+        let only_q4 = vec![mk_eng("strata-q4-lite", "q4_lite", "strata-q4-lite")];
+        let both = vec![
+            mk_eng("strata-engine", "", "strata"),
+            mk_eng("strata-q4-lite", "q4_lite", "strata-q4-lite"),
+        ];
+        // Strata 0.2.32 非 AMD 包：目录仍在 shapes/q4_lite，但仅含主引擎 strata.exe、无 strata-q4-lite
+        let unified_0232 = vec![mk_eng("strata-q4-lite", "q4_lite", "strata.exe")];
+        let r_unified = tune::resolve_qwen4_strata_route("q4_lite", &unified_0232);
+        assert_eq!(r_unified.env_val, Some("1"));
+        assert_eq!(r_unified.resolved_component, "strata-engine");
+        assert!(r_unified.fallback_note.is_some());
 
         // 指定 main 但仅装 q4_lite -> 自动回落到 q4_lite (0)
         let r1 = tune::resolve_qwen4_strata_route("main", &only_q4);
@@ -1972,5 +2085,80 @@ fn test_format_model_launch_command_falls_back_to_llama_when_strata_unavailable(
     assert!(!cmd.contains("int8"), "回落后不应携带 Strata 专属 kv=int8: {cmd}");
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_strata_0232_tier_telemetry_prometheus_and_ple_bf16_args() {
+    // 1. GET /metrics JSON 四级专家调度与投机采样字段解析
+    let metrics_json = r#"{
+        "engine": {"model": "qwen4-35b-a3b", "max_context": 131072},
+        "live": {"state": "generating", "tok_s": 144.2, "prefill_tok_s_mean": 3287.0},
+        "requests": [{
+            "id": "req-1",
+            "hit_rate": 0.875,
+            "pcie_share": 0.082,
+            "ram_blobs": 42,
+            "file_blobs": 3,
+            "file_mb": 18.5,
+            "drafts_offered": 120,
+            "drafts_accepted": 96
+        }],
+        "totals": {"requests": 5, "drafts_offered": 500, "drafts_accepted": 400}
+    }"#;
+    let tier = metrics::parse_strata_metrics_json(metrics_json).expect("应解析 Strata /metrics JSON");
+    assert_eq!(tier.last_hit_rate, Some(0.875));
+    assert_eq!(tier.last_pcie_share, Some(0.082));
+    assert_eq!(tier.last_ram_blobs, Some(42));
+    assert_eq!(tier.last_file_blobs, Some(3));
+    assert_eq!(tier.last_file_mb, Some(18.5));
+    assert_eq!(tier.last_drafts_offered, Some(120));
+    assert_eq!(tier.last_drafts_accepted, Some(96));
+    assert_eq!(tier.totals_drafts_offered, Some(500));
+    assert_eq!(tier.totals_drafts_accepted, Some(400));
+
+    let mut snap = metrics::StrataSnapshot::default();
+    tier.apply_to(&mut snap);
+    assert_eq!(snap.answer_tok_s, Some(144.2));
+    assert_eq!(snap.prefill_tok_s, Some(3287.0));
+    assert_eq!(snap.last_hit_rate, Some(0.875));
+    assert_eq!(snap.last_file_blobs, Some(3));
+
+    // 2. GET /metrics?format=prometheus: vllm:* 计数 + strata:live_* 速率解析
+    let prom_vllm = r#"
+# HELP vllm:prompt_tokens_total Prompt tokens
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{model_name="qwen4"} 1200
+vllm:prefix_cache_hits_total{model_name="qwen4"} 400
+vllm:generation_tokens_total{model_name="qwen4"} 350
+vllm:spec_decode_num_draft_tokens_total{model_name="qwen4"} 200
+vllm:spec_decode_num_accepted_tokens_total{model_name="qwen4"} 150
+strata:live_tok_s{model_name="qwen4"} 148.6
+strata:live_prefill_tok_s_mean{model_name="qwen4"} 2890.5
+strata:last_hit_rate{model_name="qwen4"} 0.912
+"#;
+    let usage = metrics::parse_usage_prometheus(prom_vllm).expect("应兼容 vllm:* 指标");
+    assert_eq!(usage.prompt, 1200);
+    assert_eq!(usage.cached, 400);
+    assert_eq!(usage.output, 350);
+    assert_eq!(usage.draft, 200);
+    assert_eq!(usage.accepted, 150);
+
+    let (lt, lp, lh) = metrics::parse_strata_prometheus_live(prom_vllm).expect("应解析 strata:live_*");
+    assert_eq!(lt, Some(148.6));
+    assert_eq!(lp, Some(2890.5));
+    assert_eq!(lh, Some(0.912));
+
+    // 3. BF16 PLE 权重文件名自动推断 --ple bf16
+    let mut m = crate::model_store::LlamaModel {
+        name: "Qwen4-GSQ".into(),
+        path: "E:/models/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf".into(),
+        ..Default::default()
+    };
+    m.params.ple_gguf = "E:/models/Qwen4-35B-A3B-ngram-BF16.gguf".into();
+    let dargs = launch::build_strata_direct_args(&m, "8192", false);
+    assert!(
+        dargs.windows(2).any(|w| w == ["--ple", "bf16"]),
+        "BF16 PLE 文件应自动注入 --ple bf16: {dargs:?}"
+    );
 }
 

@@ -83,6 +83,31 @@ fn profile_or_none<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(v).ok())
 }
 
+/// shard_overrides：解析 `{"2": "path", ...}` 为 `BTreeMap<u32, String>`，非对象、非法序号(<=1)或空路径自动跳过。
+fn shard_overrides_or_default<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<std::collections::BTreeMap<u32, String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            let Ok(idx) = k.trim().parse::<u32>() else {
+                continue;
+            };
+            if idx <= 1 {
+                continue;
+            }
+            if let Some(s) = val.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.insert(idx, t.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// 单引擎最近一次测速记录（用于模型详情页对比 llama.cpp 与 Strata 的实际吞吐）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -186,6 +211,13 @@ pub struct LlamaModel {
     /// Strata 独立参数舱（切到 llama.cpp 时冻结保存，切回时原样恢复）
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "profile_or_none")]
     pub strata_profile: Option<EngineProfile>,
+    /// 手动指定的分片路径映射（分片序号 2..=N -> 文件路径）；空时不序列化以保持旧版 JSON 兼容。
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "shard_overrides_or_default"
+    )]
+    pub shard_overrides: std::collections::BTreeMap<u32, String>,
 }
 
 fn translate_kv_to_llama(kv: &str) -> String {
@@ -1579,5 +1611,34 @@ mod tests {
         assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Restored("llama"));
         assert!(!m.params.no_api_key);
         assert_eq!(m.params.api_key, "sk-restored");
+    }
+
+    #[test]
+    fn test_shard_overrides_roundtrip_and_lenient_deser() {
+        // 空 shard_overrides 序列化时省略，确保旧版 JSON 结构保持不变
+        let base = LlamaModel::default();
+        let v_empty = serde_json::to_value(&base).unwrap();
+        assert!(v_empty.get("shard_overrides").is_none());
+
+        // 含有效映射时往返保留
+        let mut with_ov = base.clone();
+        with_ov.shard_overrides.insert(2, "E:/models/shared/s2.gguf".into());
+        with_ov.shard_overrides.insert(3, "E:/models/shared/s3.gguf".into());
+        let raw = serde_json::to_string(&with_ov).unwrap();
+        let back: LlamaModel = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.shard_overrides.get(&2).map(String::as_str), Some("E:/models/shared/s2.gguf"));
+        assert_eq!(back.shard_overrides.get(&3).map(String::as_str), Some("E:/models/shared/s3.gguf"));
+
+        // 宽松反序列化：忽略 <=1 序号、非数字键、空白值及非对象结构
+        let dirty: ModelStore = serde_json::from_str(
+            r#"{"models":[
+                {"name":"ok1","path":"/m-00001-of-00003.gguf","shard_overrides":{"0":"/bad0","1":"/bad1","bad":"/badk","2":"  ","3":" D:/s3.gguf "}},
+                {"name":"ok2","path":"/m2.gguf","shard_overrides":["not","an","object"]}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(dirty.models[0].shard_overrides.len(), 1);
+        assert_eq!(dirty.models[0].shard_overrides.get(&3).map(String::as_str), Some("D:/s3.gguf"));
+        assert!(dirty.models[1].shard_overrides.is_empty());
     }
 }

@@ -296,7 +296,16 @@ pub fn audit_models(
                 summary: i18n::t("主模型文件不存在或路径失效，需在详情页重新定位").to_string(),
                 auto_fixable: false,
             });
-        } else if let Some(st) = check_gguf_shards(mpath) {
+        } else if let Some(st) = script::resolve_model_shards(
+            &m.path,
+            &m.shard_overrides,
+            if script::resolve_engine(m) == "strata" {
+                ""
+            } else {
+                &m.params.shard
+            },
+            &script::global_model_dirs(),
+        ) {
             let shard_covered = st.missing.len() == 1 && model_has_external_shard(m);
             if !st.missing.is_empty() && !shard_covered {
                 issues.push(ModelHealthIssue {
@@ -308,7 +317,7 @@ pub fn audit_models(
                         st.total,
                         format_missing_shards(&st.missing)
                     ),
-                    auto_fixable: false,
+                    auto_fixable: !st.broken_manual.is_empty(),
                 });
             }
         }

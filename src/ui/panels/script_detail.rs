@@ -898,7 +898,7 @@ impl App {
             Tab::Log => {
                 self.log_tab(ui, &s);
             }
-            Tab::Usage | Tab::Engines | Tab::Settings | Tab::Library => {}
+            Tab::Chat | Tab::Usage | Tab::Engines | Tab::Tools | Tab::Settings | Tab::Library => {}
         }
     }
 }

@@ -416,15 +416,38 @@ impl App {
                 }
                 let sibling_mms = sibling_mmproj_cached(ui.ctx(), &self.edit_path);
                 if !sibling_mms.is_empty() && !engine_switch_busy {
+                    let model_dir_cmp = std::path::Path::new(&self.edit_path)
+                        .parent()
+                        .map(|d| script::norm_path_cmp(&d.to_string_lossy()))
+                        .unwrap_or_default();
                     let mut pick_sibling_mm: Option<String> = None;
                     ui.menu_button(i18n::t("快速切换视觉"), |ui| {
                         for smp in &sibling_mms {
-                            let sname = std::path::Path::new(smp)
+                            let sp = std::path::Path::new(smp);
+                            let sname = sp
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or(smp.as_str());
+                            let same_dir = sp
+                                .parent()
+                                .map(|d| script::norm_path_cmp(&d.to_string_lossy()) == model_dir_cmp)
+                                .unwrap_or(true);
+                            let disp = if same_dir {
+                                sname.to_string()
+                            } else {
+                                let pfolder = sp
+                                    .parent()
+                                    .and_then(|d| d.file_name())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("");
+                                if pfolder.is_empty() {
+                                    sname.to_string()
+                                } else {
+                                    format!("{}  [{}]", sname, pfolder)
+                                }
+                            };
                             let active = self.edit_mmproj.trim() == smp.as_str();
-                            if ui.selectable_label(active, sname).clicked() {
+                            if ui.selectable_label(active, disp).on_hover_text(smp).clicked() {
                                 pick_sibling_mm = Some(smp.clone());
                                 ui.close_menu();
                             }
@@ -503,7 +526,8 @@ impl App {
                         .on_hover_text(i18n::t(
                             "Qwen4 等模型的附加分片或 N-gram GGUF 文件路径（如 ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf），可保留原名不必改名成 00002",
                         ));
-                    let sh_w = (ui.available_width() - 180.0)
+                    let sh_btns_w = if self.m_edit.shard.trim().is_empty() { 185.0 } else { 245.0 };
+                    let sh_w = (ui.available_width() - sh_btns_w)
                         .clamp(120.0, 430.0)
                         .min(ui.available_width().max(80.0));
                     ui.add_enabled(
@@ -532,16 +556,17 @@ impl App {
                             theme::small_icon_button(ui, icons::MAGNIFYING_GLASS, i18n::t("自动扫描"), false)
                         })
                         .inner
-                        .on_hover_text(i18n::t("扫描模型同目录及 ngram/ 子目录自动填入 --shard 与视觉文件"))
+                        .on_hover_text(i18n::t("扫描同目录及已配置模型目录下的其它子文件夹，自动填入可复用的 --shard 与视觉文件"))
                         .clicked()
                     {
                         let ep = self.edit_path.clone();
+                        let dirs = self.config.model_dirs.clone();
                         let mname = m.name.clone();
                         let need_mm = self.edit_mmproj.trim().is_empty();
                         if self.spawn_bg_ui(ui.ctx(), move || {
-                            let comps = script::find_model_companions(&ep);
+                            let comps = script::find_model_companions_in_dirs(&ep, &dirs);
                             let mmproj = if need_mm {
-                                script::find_mmproj(&ep)
+                                script::find_mmproj_in_dirs(&ep, &dirs)
                             } else {
                                 None
                             };
@@ -573,66 +598,6 @@ impl App {
                         i18n::t("⚠ 伴随文件不存在（可能已被移动或删除）"),
                     );
                 }
-                if let Some(st) = model_shard_status_cached(ui.ctx(), &m.path) {
-                    if !st.missing.is_empty() {
-                        let has_ext_sh = model_has_external_shard(m) || !sh_check.is_empty();
-                        if st.missing.len() == 1 && has_ext_sh {
-                            ui.horizontal_wrapped(|ui| {
-                                theme::chip(
-                                    ui,
-                                    i18n::t("--shard 已挂载 ✓"),
-                                    theme::readable_accent(egui::Color32::from_rgb(70, 200, 120), dark),
-                                );
-                                ui.label(
-                                    egui::RichText::new(i18n::t(
-                                        "已用 --shard 替代缺失分片，无需手动硬链接 00002",
-                                    ))
-                                    .weak()
-                                    .size(11.5),
-                                );
-                            });
-                        } else if st.missing.len() == 1 {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(
-                                    theme::readable_accent(theme::WARN, dark),
-                                    crate::tf!(
-                                        "⚠ 缺少分片 {}：若为 Qwen4 N-gram 等外部伴随分片，可直接指定 --shard，无需硬链接",
-                                        format_missing_shards(&st.missing)
-                                    ),
-                                );
-                                if ui
-                                    .add_enabled_ui(!picking_sh && !engine_switch_busy, |ui| {
-                                        theme::small_soft_accent_button(
-                                            ui,
-                                            egui_phosphor::regular::FOLDER_OPEN,
-                                            i18n::t("指定 --shard…"),
-                                        )
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    let model_name = m.name.clone();
-                                    self.spawn_picker(ui.ctx(), move || {
-                                        BgUiResult::PickedShardForModel {
-                                            model_name,
-                                            path: pick_mmproj_file(),
-                                        }
-                                    });
-                                }
-                            });
-                        } else {
-                            ui.colored_label(
-                                theme::readable_accent(theme::ERR, dark),
-                                crate::tf!(
-                                    "⚠ 缺少分片：{}（{}/{}）",
-                                    format_missing_shards(&st.missing),
-                                    st.present,
-                                    st.total
-                                ),
-                            );
-                        }
-                    }
-                }
             } else {
                 let picking_ple = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let mut auto_find_ple = false;
@@ -641,7 +606,8 @@ impl App {
                         .on_hover_text(i18n::t(
                             "Qwen4 等模型所需的 Per-Layer Embeddings 权重（*-PLE-*.gguf）；若在其他模型目录，启动 Strata 时会自动在当前模型目录创建 0 空间硬链接",
                         ));
-                    let ple_w = (ui.available_width() - 180.0)
+                    let ple_btns_w = if self.m_edit.ple_gguf.trim().is_empty() { 185.0 } else { 245.0 };
+                    let ple_w = (ui.available_width() - ple_btns_w)
                         .clamp(120.0, 430.0)
                         .min(ui.available_width().max(80.0));
                     ui.add_enabled(
@@ -718,6 +684,308 @@ impl App {
                             .weak()
                             .size(11.5),
                         );
+                    }
+                }
+            }
+
+            // 分片管理（多片 GGUF）：优先自动跨子目录复用，也支持逐个分片手动浏览/挑选或恢复自动
+            let live_shard_overrides = self
+                .model_store
+                .models
+                .iter()
+                .find(|x| x.name == m.name)
+                .map(|x| x.shard_overrides.clone())
+                .unwrap_or_else(|| m.shard_overrides.clone());
+            let eff_legacy_shard = if is_strata { "" } else { self.m_edit.shard.trim() };
+            if let Some(sh_sum) = resolved_model_shards_cached(
+                ui.ctx(),
+                &self.edit_path,
+                &live_shard_overrides,
+                eff_legacy_shard,
+            ) {
+                let mut pick_slot: Option<u32> = None;
+                let mut set_slot: Option<(u32, String)> = None;
+                let mut clear_slot: Option<u32> = None;
+                let mut clear_all_slots = false;
+                let mut rescan_shards = false;
+                let picking_slot = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let ok_col = theme::readable_accent(egui::Color32::from_rgb(70, 200, 120), dark);
+                let info_col = theme::readable_accent(egui::Color32::from_rgb(90, 180, 240), dark);
+                let warn_col = theme::readable_accent(theme::WARN, dark);
+                let err_col = theme::readable_accent(theme::ERR, dark);
+
+                ui.add_space(4.0);
+                theme::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(crate::tf!(
+                                "分片管理 ({}/{})",
+                                sh_sum.present,
+                                sh_sum.total
+                            ))
+                            .strong()
+                            .size(12.0),
+                        );
+                        if sh_sum.missing.is_empty() && sh_sum.broken_manual.is_empty() {
+                            if sh_sum.manual > 0 {
+                                theme::chip(
+                                    ui,
+                                    &crate::tf!("手动指定 {} ✓", sh_sum.manual),
+                                    info_col,
+                                );
+                            } else if sh_sum.reused > 0 {
+                                theme::chip(
+                                    ui,
+                                    &crate::tf!("跨目录复用 {} ✓", sh_sum.reused),
+                                    ok_col,
+                                );
+                            } else {
+                                theme::chip(ui, i18n::t("全部就绪 ✓"), ok_col);
+                            }
+                        } else {
+                            theme::chip(
+                                ui,
+                                &crate::tf!("缺 {} 个分片", sh_sum.missing.len()),
+                                if sh_sum.missing.len() == 1 && !is_strata {
+                                    warn_col
+                                } else {
+                                    err_col
+                                },
+                            );
+                        }
+                        if theme::small_icon_button_enabled(
+                            ui,
+                            !engine_switch_busy,
+                            egui_phosphor::regular::ARROWS_CLOCKWISE,
+                            i18n::t("重新识别"),
+                            false,
+                        )
+                        .on_hover_text(i18n::t(
+                            "重新扫描当前目录与已配置模型目录下的其它子文件夹寻找可复用分片",
+                        ))
+                        .clicked()
+                        {
+                            rescan_shards = true;
+                        }
+                        if !live_shard_overrides.is_empty()
+                            && theme::small_icon_button_enabled(
+                                ui,
+                                !engine_switch_busy,
+                                egui_phosphor::regular::ARROW_COUNTER_CLOCKWISE,
+                                i18n::t("恢复全部自动"),
+                                false,
+                            )
+                            .clicked()
+                        {
+                            clear_all_slots = true;
+                        }
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t(
+                                "优先自动识别同目录与模型目录子文件夹中的可复用分片，也可逐片手动指定（启动时自动 0 字节硬链接挂载）",
+                            ))
+                            .weak()
+                            .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    for s in &sh_sum.shards {
+                        if s.index <= 1 {
+                            continue;
+                        }
+                        let row_w = ui.available_width().max(160.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(row_w, 26.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if live_shard_overrides.contains_key(&s.index)
+                                    && ui
+                                        .add_enabled_ui(!engine_switch_busy, |ui| {
+                                            theme::small_icon_button(
+                                                ui,
+                                                egui_phosphor::regular::X,
+                                                i18n::t("恢复自动"),
+                                                false,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                {
+                                    clear_slot = Some(s.index);
+                                }
+                                let show_cand_menu = !s.candidates.is_empty()
+                                    && (s.candidates.len() > 1
+                                        || s.source != script::ShardSource::AutoReused);
+                                if show_cand_menu && !engine_switch_busy {
+                                    ui.menu_button(i18n::t("候选 ▾"), |ui| {
+                                        for cand in &s.candidates {
+                                            let cp = std::path::Path::new(cand);
+                                            let cname = cp
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or(cand.as_str());
+                                            let cparent = cp
+                                                .parent()
+                                                .and_then(|d| d.file_name())
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("");
+                                            let clabel = if cparent.is_empty() {
+                                                cname.to_string()
+                                            } else {
+                                                format!("{}  [{}]", cname, cparent)
+                                            };
+                                            let active = s.path.as_deref() == Some(cand.as_str());
+                                            if ui
+                                                .selectable_label(active, clabel)
+                                                .on_hover_text(cand)
+                                                .clicked()
+                                            {
+                                                set_slot = Some((s.index, cand.clone()));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                }
+                                if ui
+                                    .add_enabled_ui(!picking_slot && !engine_switch_busy, |ui| {
+                                        theme::small_icon_button(
+                                            ui,
+                                            egui_phosphor::regular::FOLDER_OPEN,
+                                            i18n::t("浏览…"),
+                                            false,
+                                        )
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    pick_slot = Some(s.index);
+                                }
+                                let left_w = ui.available_width().max(40.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(left_w, 26.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("#{:05}", s.index))
+                                                .monospace()
+                                                .strong()
+                                                .size(11.5),
+                                        );
+                                        let is_broken = sh_sum.broken_manual.contains(&s.index);
+                                        let (badge_txt, badge_col) = match s.source {
+                                            script::ShardSource::Local => (i18n::t("同目录"), ok_col),
+                                            script::ShardSource::AutoReused => (i18n::t("跨目录复用"), ok_col),
+                                            script::ShardSource::Manual => (i18n::t("手动指定"), info_col),
+                                            script::ShardSource::Missing if is_broken => {
+                                                (i18n::t("路径失效"), err_col)
+                                            }
+                                            script::ShardSource::Missing => (i18n::t("缺失"), err_col),
+                                        };
+                                        theme::chip(ui, badge_txt, badge_col);
+                                        if let Some(ref sp) = s.path {
+                                            let p = std::path::Path::new(sp);
+                                            let fname = p
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or(sp.as_str());
+                                            let parent = p
+                                                .parent()
+                                                .and_then(|d| d.file_name())
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("");
+                                            let shown = if matches!(
+                                                s.source,
+                                                script::ShardSource::AutoReused
+                                                    | script::ShardSource::Manual
+                                            ) && !parent.is_empty()
+                                            {
+                                                format!("{}  [{}]", fname, parent)
+                                            } else {
+                                                fname.to_string()
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(shown)
+                                                        .monospace()
+                                                        .size(11.0),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(sp);
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&s.expected_filename)
+                                                        .weak()
+                                                        .monospace()
+                                                        .size(11.0),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    }
+                });
+
+                if rescan_shards {
+                    invalidate_model_file_status_cache(&self.edit_path);
+                    self.set_msg(i18n::t("已刷新跨目录分片识别缓存"), false);
+                }
+                if let Some(idx) = pick_slot {
+                    let model_name = m.name.clone();
+                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedShardSlotForModel {
+                        model_name,
+                        shard_index: idx,
+                        path: pick_gguf_file(),
+                    });
+                }
+                if set_slot.is_some() || clear_slot.is_some() || clear_all_slots {
+                    let prev_models = self.model_store.models.clone();
+                    if let Some(entry) =
+                        self.model_store.models.iter_mut().find(|x| x.name == m.name)
+                    {
+                        if clear_all_slots {
+                            for old in entry.shard_overrides.values() {
+                                invalidate_file_exists_cache(old);
+                            }
+                            entry.shard_overrides.clear();
+                        } else if let Some(cidx) = clear_slot {
+                            if let Some(old) = entry.shard_overrides.remove(&cidx) {
+                                invalidate_file_exists_cache(&old);
+                            }
+                        } else if let Some((sidx, spath)) = set_slot.clone() {
+                            if let Some(old) = entry.shard_overrides.get(&sidx) {
+                                invalidate_file_exists_cache(old);
+                            }
+                            invalidate_file_exists_cache(&spath);
+                            entry.shard_overrides.insert(sidx, spath);
+                        }
+                    }
+                    invalidate_model_file_status_cache(&self.edit_path);
+                    if self.save_models() {
+                        saved_in_frame = true;
+                        self.sync_router();
+                        if clear_all_slots {
+                            self.set_msg(i18n::t("已清除所有手动分片指定，恢复自动识别"), false);
+                        } else if let Some(cidx) = clear_slot {
+                            self.set_msg(
+                                crate::tf!("第 {} 分片已恢复自动识别", format!("{:05}", cidx)),
+                                false,
+                            );
+                        } else if let Some((sidx, _)) = set_slot {
+                            self.set_msg(
+                                crate::tf!("已指定第 {} 分片文件", format!("{:05}", sidx)),
+                                false,
+                            );
+                        }
+                    } else {
+                        self.model_store.models = prev_models;
                     }
                 }
             }
@@ -1189,6 +1457,21 @@ impl App {
                             invalidate_file_exists_cache(&entry.params.ngram);
                         }
                         if path_changed {
+                            if !entry.shard_overrides.is_empty() {
+                                let old_stem = std::path::Path::new(&old_path)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let new_stem = std::path::Path::new(&npath)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                if old_stem != new_stem {
+                                    entry.shard_overrides.clear();
+                                }
+                            }
                             invalidate_model_file_status_cache(&old_path);
                             invalidate_model_file_status_cache(&npath);
                             invalidate_gguf_meta_cache(&old_path);

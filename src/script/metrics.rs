@@ -416,11 +416,13 @@ impl TokenUsage {
     }
 }
 
-/// 解析 Prometheus 文本里的累计 token 用量（兼容 llama.cpp 与 Strata `/metrics/prometheus`）。
+/// 解析 Prometheus 文本里的累计 token 用量（兼容 llama.cpp、Strata `/metrics/prometheus` 与 Strata `vllm:*`）。
 pub(super) fn parse_usage_prometheus(body: &str) -> Option<TokenUsage> {
-    let mut u = TokenUsage::default();
+    let mut u_llama = TokenUsage::default();
+    let mut u_vllm = TokenUsage::default();
     // 至少认出一条指标才算解析成功：空响应/HTML 错误页之类一律当失败
-    let mut hit = false;
+    let mut hit_llama = false;
+    let mut hit_vllm = false;
     for line in body.lines() {
         let line = line.trim();
         // 注释行（# HELP / # TYPE）和空行跳过
@@ -435,25 +437,98 @@ pub(super) fn parse_usage_prometheus(body: &str) -> Option<TokenUsage> {
         }
         let v = v as u64;
         match metric {
-            "llamacpp:prompt_tokens_total" => u.prompt = u.prompt.saturating_add(v),
-            "llamacpp:prompt_tokens_cached_total" => u.cached = u.cached.saturating_add(v),
-            "llamacpp:tokens_predicted_total" => u.output = u.output.saturating_add(v),
+            "llamacpp:prompt_tokens_total" => {
+                u_llama.prompt = u_llama.prompt.saturating_add(v);
+                hit_llama = true;
+            }
+            "llamacpp:prompt_tokens_cached_total" => {
+                u_llama.cached = u_llama.cached.saturating_add(v);
+                hit_llama = true;
+            }
+            "llamacpp:tokens_predicted_total" => {
+                u_llama.output = u_llama.output.saturating_add(v);
+                hit_llama = true;
+            }
             "llamacpp:spec_decode_num_draft_tokens_total" | "strata:drafts_offered_total" => {
-                u.draft = u.draft.saturating_add(v)
+                u_llama.draft = u_llama.draft.saturating_add(v);
+                hit_llama = true;
             }
             "llamacpp:spec_decode_num_accepted_tokens_total" | "strata:drafts_accepted_total" => {
-                u.accepted = u.accepted.saturating_add(v)
+                u_llama.accepted = u_llama.accepted.saturating_add(v);
+                hit_llama = true;
             }
-            // 其它指标（以及 chunked 编码残留的半截行）一律忽略
-            _ => continue,
+            "vllm:prompt_tokens_total" => {
+                u_vllm.prompt = u_vllm.prompt.saturating_add(v);
+                hit_vllm = true;
+            }
+            "vllm:prefix_cache_hits_total" => {
+                u_vllm.cached = u_vllm.cached.saturating_add(v);
+                hit_vllm = true;
+            }
+            "vllm:generation_tokens_total" => {
+                u_vllm.output = u_vllm.output.saturating_add(v);
+                hit_vllm = true;
+            }
+            "vllm:spec_decode_num_draft_tokens_total" => {
+                u_vllm.draft = u_vllm.draft.saturating_add(v);
+                hit_vllm = true;
+            }
+            "vllm:spec_decode_num_accepted_tokens_total" => {
+                u_vllm.accepted = u_vllm.accepted.saturating_add(v);
+                hit_vllm = true;
+            }
+            _ => {}
         }
-        hit = true;
     }
-    if hit {
-        Some(u)
+    if hit_llama {
+        Some(u_llama)
+    } else if hit_vllm {
+        Some(u_vllm)
     } else {
         None
     }
+}
+
+/// 从 Strata 0.2.32 `GET /metrics?format=prometheus` 提取实时解码速率、预填充均值速率及最近请求专家命中率。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn parse_strata_prometheus_live(
+    body: &str,
+) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
+    let mut live_tok_s: Option<f64> = None;
+    let mut live_prefill_tok_s_mean: Option<f64> = None;
+    let mut last_hit_rate: Option<f64> = None;
+    let mut hit = false;
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((metric, raw)) = split_prometheus_metric_line(line) else {
+            continue;
+        };
+        let Ok(v) = raw.parse::<f64>() else {
+            continue;
+        };
+        if !v.is_finite() || v < 0.0 {
+            continue;
+        }
+        match metric {
+            "strata:live_tok_s" => {
+                live_tok_s = Some(v);
+                hit = true;
+            }
+            "strata:live_prefill_tok_s_mean" => {
+                live_prefill_tok_s_mean = Some(v);
+                hit = true;
+            }
+            "strata:last_hit_rate" => {
+                last_hit_rate = Some(v);
+                hit = true;
+            }
+            _ => {}
+        }
+    }
+    hit.then_some((live_tok_s, live_prefill_tok_s_mean, last_hit_rate))
 }
 
 /// 读一个端口的 /metrics（Prometheus 文本），解析累计 token。
@@ -684,17 +759,25 @@ fn strata_api_key_by_preset_cached(cache_id: &str, preset: &str, force_refresh: 
     fresh
 }
 
-/// 读 Strata 服务的 `/metrics/prometheus`（先用已知 Key / 无鉴权请求，仅 401/403 时才尝试刷新 Key）。
+/// 读 Strata 服务的 `/metrics/prometheus`（404 时兼容 `/metrics?format=prometheus`），自动鉴权并仅在 401/403 时刷新 Key。
 pub fn fetch_usage_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
+    let fetch_with = |tok: Option<&str>| -> Result<Option<TokenUsage>, u16> {
+        match http_get_auth_status(port, "/metrics/prometheus", tok) {
+            Ok(body) => Ok(parse_usage_prometheus(&body)),
+            Err(404) => match http_get_auth_status(port, "/metrics?format=prometheus", tok) {
+                Ok(body) => Ok(parse_usage_prometheus(&body)),
+                Err(code) => Err(code),
+            },
+            Err(code) => Err(code),
+        }
+    };
     let key = strata_fast_api_key(s, port);
-    match http_get_auth_status(port, "/metrics/prometheus", key.as_deref()) {
-        Ok(body) => parse_usage_prometheus(&body),
+    match fetch_with(key.as_deref()) {
+        Ok(u) => u,
         Err(401 | 403) if strata_preset_from_script(s).is_some() => {
             let fresh = strata_api_key_cached(s, key.is_some());
             if fresh != key {
-                http_get_auth_status(port, "/metrics/prometheus", fresh.as_deref())
-                    .ok()
-                    .and_then(|body| parse_usage_prometheus(&body))
+                fetch_with(fresh.as_deref()).ok().flatten()
             } else {
                 None
             }
@@ -703,22 +786,30 @@ pub fn fetch_usage_strata(port: &str, s: &ModelScript) -> Option<TokenUsage> {
     }
 }
 
-/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（先用已知 Key / 无鉴权请求，仅 401/403 且未显式 `--no-api-key` 时才尝试刷新 Key）。
+/// 读模型库直启 Strata 服务的 `/metrics/prometheus`（404 时兼容 `/metrics?format=prometheus`），仅在 401/403 且未显式 `--no-api-key` 时刷新 Key。
 pub fn fetch_usage_strata_preset(
     port: &str,
     cache_id: &str,
     preset: &str,
     no_api_key: bool,
 ) -> Option<TokenUsage> {
+    let fetch_with = |tok: Option<&str>| -> Result<Option<TokenUsage>, u16> {
+        match http_get_auth_status(port, "/metrics/prometheus", tok) {
+            Ok(body) => Ok(parse_usage_prometheus(&body)),
+            Err(404) => match http_get_auth_status(port, "/metrics?format=prometheus", tok) {
+                Ok(body) => Ok(parse_usage_prometheus(&body)),
+                Err(code) => Err(code),
+            },
+            Err(code) => Err(code),
+        }
+    };
     let key = strata_fast_api_key_preset(cache_id, port, no_api_key);
-    match http_get_auth_status(port, "/metrics/prometheus", key.as_deref()) {
-        Ok(body) => parse_usage_prometheus(&body),
+    match fetch_with(key.as_deref()) {
+        Ok(u) => u,
         Err(401 | 403) if !no_api_key => {
             let fresh = strata_api_key_by_preset_cached(cache_id, preset, key.is_some());
             if fresh != key {
-                http_get_auth_status(port, "/metrics/prometheus", fresh.as_deref())
-                    .ok()
-                    .and_then(|body| parse_usage_prometheus(&body))
+                fetch_with(fresh.as_deref()).ok().flatten()
             } else {
                 None
             }
@@ -738,6 +829,10 @@ pub(super) struct LlamaMetricsRaw {
     pub predicted_tps: f64,
     pub draft_tokens: f64,
     pub accepted_tokens: f64,
+    pub requests_processing: Option<u64>,
+    pub requests_deferred: Option<u64>,
+    pub kv_cache_usage_ratio: Option<f64>,
+    pub kv_cache_tokens: Option<u64>,
 }
 
 /// 解析 llama-server `/metrics` 的 Prometheus 文本（纯函数，便于单测）。
@@ -763,6 +858,18 @@ pub(super) fn parse_llama_metrics_text(body: &str) -> Option<LlamaMetricsRaw> {
             "llamacpp:predicted_tokens_seconds" => r.predicted_tps = v,
             "llamacpp:spec_decode_num_draft_tokens_total" => r.draft_tokens += v,
             "llamacpp:spec_decode_num_accepted_tokens_total" => r.accepted_tokens += v,
+            "llamacpp:requests_processing" => {
+                r.requests_processing = Some(v.round().max(0.0) as u64);
+            }
+            "llamacpp:requests_deferred" => {
+                r.requests_deferred = Some(v.round().max(0.0) as u64);
+            }
+            "llamacpp:kv_cache_usage_ratio" => {
+                r.kv_cache_usage_ratio = Some(v.clamp(0.0, 1.0));
+            }
+            "llamacpp:kv_cache_tokens" => {
+                r.kv_cache_tokens = Some(v.round().max(0.0) as u64);
+            }
             _ => continue,
         }
         hit = true;
@@ -851,16 +958,14 @@ pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> R
         }
     }
 
-    let prompt_speed = if p_tps.is_finite() && p_tps > 0.0 {
-        format!("{:.1} t/s", p_tps)
-    } else {
-        String::new()
-    };
-    let eval_speed = if e_tps.is_finite() && e_tps > 0.0 {
-        format!("{:.1} t/s", e_tps)
-    } else {
-        String::new()
-    };
+    let prompt_tps_opt = (p_tps.is_finite() && p_tps > 0.0).then_some(p_tps);
+    let eval_tps_opt = (e_tps.is_finite() && e_tps > 0.0).then_some(e_tps);
+    let prompt_speed = prompt_tps_opt
+        .map(|v| format!("{:.1} t/s", v))
+        .unwrap_or_default();
+    let eval_speed = eval_tps_opt
+        .map(|v| format!("{:.1} t/s", v))
+        .unwrap_or_default();
     let draft_accept = if raw.draft_tokens > 0.0 {
         let pct = raw.accepted_tokens / raw.draft_tokens * 100.0;
         if pct.is_finite() && pct >= 0.0 {
@@ -877,48 +982,93 @@ pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> R
         eval_speed,
         draft_accept,
         kv_ctx: String::new(),
+        prompt_tps: prompt_tps_opt,
+        eval_tps: eval_tps_opt,
+        prompt_tokens_total: (raw.prompt_tokens > 0.0).then_some(raw.prompt_tokens.round() as u64),
+        predicted_tokens_total: (raw.predicted_tokens > 0.0)
+            .then_some(raw.predicted_tokens.round() as u64),
+        draft_offered: (raw.draft_tokens > 0.0).then_some(raw.draft_tokens.round() as u64),
+        draft_accepted: (raw.draft_tokens > 0.0).then_some(raw.accepted_tokens.round() as u64),
+        requests_processing: raw.requests_processing,
+        requests_deferred: raw.requests_deferred,
+        kv_cache_usage_ratio: raw.kv_cache_usage_ratio,
+        kv_cache_tokens: raw.kv_cache_tokens,
+        ..Default::default()
     }
 }
 
-/// 从 llama-server 的 `/props` 读取 `default_generation_settings.n_ctx`（日志滚出尾部时兜底显示 KV 缓存）。
-fn fetch_llama_kv_ctx(port: &str) -> String {
-    let Some(body) = http_get(port, "/props") else {
-        return String::new();
-    };
+/// 解析 llama-server `/props` JSON，提取 `(n_ctx, total_slots, model_alias)`。
+pub(super) fn parse_llama_props_json(body: &str) -> (Option<u64>, Option<u64>, String) {
     // 兼容 chunked 传输：截取最外层 JSON 对象
     let slice = match (body.find('{'), body.rfind('}')) {
         (Some(a), Some(b)) if a < b => &body[a..=b],
-        _ => body.as_str(),
+        _ => body,
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(slice) else {
-        return String::new();
+        return (None, None, String::new());
     };
     let n_ctx = v
         .get("default_generation_settings")
         .and_then(|g| g.get("n_ctx"))
         .and_then(|x| x.as_u64())
-        .or_else(|| v.get("n_ctx").and_then(|x| x.as_u64()));
-    match n_ctx {
-        Some(n) if n > 0 => format_ctx_tokens(n),
-        _ => String::new(),
-    }
+        .or_else(|| v.get("n_ctx").and_then(|x| x.as_u64()))
+        .filter(|&n| n > 0);
+    let total_slots = v
+        .get("total_slots")
+        .and_then(|x| x.as_u64())
+        .filter(|&n| n > 0);
+    let alias_raw = v
+        .get("model_alias")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model_alias = match alias_raw {
+        Some(a) => a.to_string(),
+        None => v
+            .get("model_path")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_default(),
+    };
+    (n_ctx, total_slots, model_alias)
 }
 
-/// 通过 HTTP `/metrics`（以及 `/props`）实时抓取运行中 llama-server 的速度/草稿接受率/KV 上下文。
+/// 通过 HTTP `/metrics`（以及 `/props`）实时抓取运行中 llama-server 的速度/草稿接受率/KV 上下文/槽位/请求计数。
 /// 应在后台线程调用，不要在 UI 主线程同步调用。
 pub fn fetch_llama_runtime_stats(port: &str) -> Option<RuntimeStats> {
     let mut stats = http_get(port, "/metrics")
         .and_then(|body| parse_llama_metrics_text(&body))
         .map(|raw| runtime_stats_from_metrics(port, &raw))
         .unwrap_or_default();
-    let kv = fetch_llama_kv_ctx(port);
-    if !kv.is_empty() {
-        stats.kv_ctx = kv;
+    if let Some(props_body) = http_get(port, "/props") {
+        let (n_ctx, total_slots, model_alias) = parse_llama_props_json(&props_body);
+        if let Some(n) = n_ctx {
+            stats.n_ctx = Some(n);
+            stats.kv_ctx = format_ctx_tokens(n);
+        }
+        if total_slots.is_some() {
+            stats.total_slots = total_slots;
+        }
+        if !model_alias.is_empty() {
+            stats.model_alias = model_alias;
+        }
     }
     if stats.prompt_speed.is_empty()
         && stats.eval_speed.is_empty()
         && stats.draft_accept.is_empty()
         && stats.kv_ctx.is_empty()
+        && stats.n_ctx.is_none()
+        && stats.total_slots.is_none()
+        && stats.requests_processing.is_none()
+        && stats.kv_cache_usage_ratio.is_none()
+        && stats.model_alias.is_empty()
     {
         None
     } else {
@@ -1685,6 +1835,679 @@ pub fn quick_chat_bench_stream(
     })
 }
 
+/// 完整对话页使用的单条消息负载。
+#[derive(Clone, Debug)]
+pub struct ChatCompletionMsg {
+    pub role: String,
+    pub content: String,
+    pub image_path: Option<std::path::PathBuf>,
+}
+
+/// SSE 流式响应中解析出的单行增量块。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SseChatChunk {
+    pub content: String,
+    pub reasoning: String,
+    pub completion_tokens: Option<u64>,
+    pub tg_tps: Option<f64>,
+    pub pp_tps: Option<f64>,
+    pub error: Option<String>,
+    pub done: bool,
+}
+
+/// 解析 `/v1/chat/completions` 流式 SSE 单行，提取文本/思考增量、完成 token 数与速度指标。
+pub fn parse_sse_chat_chunk(line: &str) -> SseChatChunk {
+    let trimmed = line.trim();
+    let Some(json_str) = trimmed.strip_prefix("data:").map(str::trim) else {
+        return SseChatChunk::default();
+    };
+    if json_str.is_empty() {
+        return SseChatChunk::default();
+    }
+    if json_str == "[DONE]" {
+        return SseChatChunk {
+            done: true,
+            ..Default::default()
+        };
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return SseChatChunk::default();
+    };
+    if let Some(err) = v.get("error") {
+        let err_msg = err
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                err.get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| err.to_string());
+        return SseChatChunk {
+            error: Some(err_msg),
+            ..Default::default()
+        };
+    }
+    let delta = v.pointer("/choices/0/delta");
+    let content = delta
+        .and_then(|d| d.get("content"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let reasoning = delta
+        .and_then(|d| {
+            d.get("reasoning_content")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    d.get("reasoning")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+        })
+        .unwrap_or("")
+        .to_string();
+    let completion_tokens = v
+        .pointer("/usage/completion_tokens")
+        .and_then(|x| x.as_u64())
+        .filter(|&n| n > 0);
+    let pp_tps = v
+        .pointer("/timings/prompt_per_second")
+        .and_then(|x| x.as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0);
+    let tg_tps = v
+        .pointer("/timings/predicted_per_second")
+        .and_then(|x| x.as_f64())
+        .filter(|x| x.is_finite() && *x > 0.0);
+    SseChatChunk {
+        content,
+        reasoning,
+        completion_tokens,
+        tg_tps,
+        pp_tps,
+        error: None,
+        done: false,
+    }
+}
+
+/// 状态机：将部分模型混写在 `delta.content` 里的 `<think>...</think>` 块实时拆分为 `(content, reasoning)`。
+#[derive(Clone, Debug, Default)]
+pub struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagSplitter {
+    pub fn push(&mut self, text: &str) -> (String, String) {
+        self.pending.push_str(text);
+        self.drain(false)
+    }
+
+    pub fn flush(&mut self) -> (String, String) {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, eof: bool) -> (String, String) {
+        const OPEN: &str = "<think>";
+        const CLOSE: &str = "</think>";
+        let mut out_c = String::new();
+        let mut out_r = String::new();
+
+        loop {
+            let tag = if self.in_think { CLOSE } else { OPEN };
+            if let Some(idx) = self.pending.find(tag) {
+                let prefix = &self.pending[..idx];
+                if self.in_think {
+                    out_r.push_str(prefix);
+                } else {
+                    out_c.push_str(prefix);
+                }
+                let rest = self.pending[idx + tag.len()..].to_string();
+                self.pending = rest;
+                self.in_think = !self.in_think;
+                continue;
+            }
+            if eof {
+                let tail = std::mem::take(&mut self.pending);
+                if self.in_think {
+                    out_r.push_str(&tail);
+                } else {
+                    out_c.push_str(&tail);
+                }
+                break;
+            }
+            // 保留可能成为不完整 `<think>` / `</think>` 前缀的尾部字符
+            let mut keep_bytes = 0usize;
+            for max_len in (1..tag.len()).rev() {
+                if self.pending.len() >= max_len && self.pending.is_char_boundary(self.pending.len() - max_len) {
+                    let suffix = &self.pending[self.pending.len() - max_len..];
+                    if tag.starts_with(suffix) {
+                        keep_bytes = max_len;
+                        break;
+                    }
+                }
+            }
+            let emit_len = self.pending.len() - keep_bytes;
+            if emit_len > 0 {
+                let head = &self.pending[..emit_len];
+                if self.in_think {
+                    out_r.push_str(head);
+                } else {
+                    out_c.push_str(head);
+                }
+                self.pending = self.pending[emit_len..].to_string();
+            }
+            break;
+        }
+        (out_c, out_r)
+    }
+}
+
+/// 按目标引擎归一化对话页选择的思考强度：
+/// - `""`：留空（不覆盖，完全沿用引擎启动默认配置）；
+/// - `"off" | "none"` -> `"off"`；
+/// - `engine == "strata"` 支持 `"low" | "medium" | "high" | "xhigh"`（`minimal -> low`，`max -> xhigh`）；
+/// - `llama.cpp` 支持 `"minimal" | "low" | "medium" | "high" | "xhigh" | "max"`。
+pub fn normalize_thinking_effort_for_engine(engine: &str, effort: &str) -> &'static str {
+    let e = effort.trim().to_ascii_lowercase();
+    if e.is_empty() {
+        return "";
+    }
+    if matches!(e.as_str(), "off" | "none" | "false" | "0") {
+        return "off";
+    }
+    if engine.trim().eq_ignore_ascii_case("strata") {
+        match e.as_str() {
+            "minimal" | "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" | "max" => "xhigh",
+            _ => "",
+        }
+    } else {
+        match e.as_str() {
+            "minimal" => "minimal",
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            "xhigh" => "xhigh",
+            "max" => "max",
+            _ => "",
+        }
+    }
+}
+
+/// 构造 OpenAI `/v1/chat/completions` 请求 JSON，根据引擎类型附带思考开关/强度参数。
+pub fn build_chat_completion_payload(
+    engine: &str,
+    json_msgs: Vec<serde_json::Value>,
+    temperature: f32,
+    max_tokens: u32,
+    thinking_effort: &str,
+) -> serde_json::Value {
+    let max_tok = max_tokens.clamp(16, 16384);
+    let temp = if temperature.is_finite() {
+        temperature.clamp(0.0, 2.0)
+    } else {
+        0.7
+    };
+    let mut obj = serde_json::Map::new();
+    obj.insert("model".into(), serde_json::json!("local"));
+    obj.insert("messages".into(), serde_json::Value::Array(json_msgs));
+    obj.insert("max_tokens".into(), serde_json::json!(max_tok));
+    obj.insert("temperature".into(), serde_json::json!(temp));
+    obj.insert("stream".into(), serde_json::json!(true));
+    obj.insert(
+        "stream_options".into(),
+        serde_json::json!({"include_usage": true}),
+    );
+
+    match normalize_thinking_effort_for_engine(engine, thinking_effort) {
+        "" => {}
+        "off" => {
+            obj.insert("reasoning_effort".into(), serde_json::json!("none"));
+            obj.insert(
+                "chat_template_kwargs".into(),
+                serde_json::json!({"enable_thinking": false}),
+            );
+            if !engine.trim().eq_ignore_ascii_case("strata") {
+                obj.insert("reasoning_budget".into(), serde_json::json!(0));
+            }
+        }
+        eff => {
+            obj.insert("reasoning_effort".into(), serde_json::json!(eff));
+            obj.insert(
+                "chat_template_kwargs".into(),
+                serde_json::json!({"enable_thinking": true}),
+            );
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+/// 流式发起 OpenAI `/v1/chat/completions` 对话请求，实时回调增量并支持随时取消。
+#[allow(clippy::too_many_arguments)]
+pub fn stream_chat_completion(
+    engine: &str,
+    port: &str,
+    system_prompt: &str,
+    messages: &[ChatCompletionMsg],
+    bearer: Option<&str>,
+    temperature: f32,
+    max_tokens: u32,
+    thinking_effort: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_chunk: impl FnMut(&str, &str),
+) -> Result<QuickChatReply, String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let p = port.trim();
+    let sock: SocketAddr = format!("127.0.0.1:{}", p)
+        .parse()
+        .map_err(|_| crate::tf!("无效端口：{}", p))?;
+
+    let mut json_msgs: Vec<serde_json::Value> = Vec::with_capacity(messages.len() + 1);
+    let sys_trim = system_prompt.trim();
+    if !sys_trim.is_empty() {
+        json_msgs.push(serde_json::json!({
+            "role": "system",
+            "content": sys_trim,
+        }));
+    }
+    for (idx, m) in messages.iter().enumerate() {
+        let is_latest = idx + 1 == messages.len();
+        if let Some(img_p) = m.image_path.as_deref() {
+            let meta_res = std::fs::metadata(img_p);
+            let loaded_img = match meta_res {
+                Ok(meta) if meta.len() > 8 * 1024 * 1024 => {
+                    if is_latest {
+                        return Err(crate::i18n::t("图片不能超过 8 MB").to_string());
+                    }
+                    None
+                }
+                Ok(_) => match std::fs::read(img_p) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        if is_latest {
+                            return Err(crate::tf!("读取图片失败：{}", e));
+                        }
+                        None
+                    }
+                },
+                Err(e) => {
+                    if is_latest {
+                        return Err(crate::tf!("读取图片失败：{}", e));
+                    }
+                    None
+                }
+            };
+            if let Some(bytes) = loaded_img {
+                let ext = img_p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mime = match ext.as_str() {
+                    "png" => "image/png",
+                    "webp" => "image/webp",
+                    "gif" => "image/gif",
+                    _ => "image/jpeg",
+                };
+                let data_url = format!("data:{};base64,{}", mime, base64_encode(&bytes));
+                json_msgs.push(serde_json::json!({
+                    "role": m.role,
+                    "content": [
+                        {"type": "text", "text": m.content},
+                        {"type": "image_url", "image_url": {"url": data_url}}
+                    ]
+                }));
+            } else {
+                let fallback_txt = if m.content.trim().is_empty() {
+                    crate::i18n::t("[历史图片已不可访问]").to_string()
+                } else {
+                    m.content.clone()
+                };
+                json_msgs.push(serde_json::json!({
+                    "role": m.role,
+                    "content": fallback_txt,
+                }));
+            }
+        } else {
+            json_msgs.push(serde_json::json!({
+                "role": m.role,
+                "content": m.content,
+            }));
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(3))
+        .map_err(|e| crate::tf!("连接 127.0.0.1:{} 失败：{}", p, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let payload = build_chat_completion_payload(
+        engine,
+        json_msgs,
+        temperature,
+        max_tokens,
+        thinking_effort,
+    )
+    .to_string();
+
+    let fallback_key = port_api_key(p);
+    let eff_bearer = bearer
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or(fallback_key.as_deref());
+    let auth_hdr = match eff_bearer
+        .map(|k| k.trim().replace(['\r', '\n'], ""))
+        .filter(|k| !k.is_empty())
+    {
+        Some(k) => format!("Authorization: Bearer {}\r\n", k),
+        None => String::new(),
+    };
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n{}",
+        p,
+        payload.len(),
+        auth_hdr,
+        payload
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| crate::tf!("发送请求失败：{}", e))?;
+
+    let mut reader = BufReader::new(stream);
+    let (status, status_line, resp_headers) =
+        read_http_status_and_headers_capped(&mut reader, Some(cancel)).map_err(|e| match e {
+            HttpHeaderReadErr::TooLarge => crate::i18n::t("响应头过大").to_string(),
+            HttpHeaderReadErr::Eof => {
+                crate::i18n::t("服务端未返回有效 HTTP 响应（可能仍在加载或已超时）").to_string()
+            }
+            HttpHeaderReadErr::Cancelled => crate::i18n::t("已取消生成").to_string(),
+            HttpHeaderReadErr::Io(msg) => crate::tf!("读取响应失败：{}", msg),
+        })?;
+    let is_chunked = crate::router::headers_have_chunked(&resp_headers);
+    let content_len: Option<usize> = if is_chunked {
+        None
+    } else {
+        resp_headers.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+    };
+    let mut body_reader: Box<dyn BufRead> = if is_chunked {
+        Box::new(BufReader::new(crate::router::ChunkedReader::new(reader)))
+    } else {
+        Box::new(reader)
+    };
+
+    if status != 200 {
+        let max_err = content_len.map(|n| n.min(64 * 1024)).unwrap_or(64 * 1024);
+        let mut err_buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while err_buf.len() < max_err && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+            let need = (max_err - err_buf.len()).min(tmp.len());
+            match body_reader.read(&mut tmp[..need]) {
+                Ok(0) => break,
+                Ok(n) => err_buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        let err_body = String::from_utf8_lossy(&err_buf);
+        let trimmed = err_body.trim();
+        if trimmed.contains('{') {
+            if let Err(msg) = parse_quick_chat_json(trimmed, t0.elapsed().as_millis() as u64) {
+                return Err(format!("{} — {}", status_line.trim(), msg));
+            }
+        }
+        if !trimmed.is_empty() {
+            let snippet: String = trimmed.chars().take(240).collect();
+            return Err(format!("{} — {}", status_line.trim(), snippet));
+        }
+        return Err(crate::tf!("请求失败：{}", status_line.trim()));
+    }
+
+    let is_json_ct = resp_headers.lines().any(|l| {
+        let low = l.trim_start().to_ascii_lowercase();
+        low.starts_with("content-type:") && low.contains("application/json")
+    });
+    if is_json_ct {
+        let max_json = content_len
+            .map(|n| n.min(2 * 1024 * 1024))
+            .unwrap_or(2 * 1024 * 1024);
+        let mut full_buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        while full_buf.len() < max_json && !cancel.load(Ordering::Relaxed) {
+            if t0.elapsed() > Duration::from_secs(180) {
+                break;
+            }
+            let need = (max_json - full_buf.len()).min(tmp.len());
+            match body_reader.read(&mut tmp[..need]) {
+                Ok(0) => break,
+                Ok(n) => full_buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::i18n::t("已停止生成").to_string());
+        }
+        let body = String::from_utf8_lossy(&full_buf);
+        let rep = parse_quick_chat_json(&body, t0.elapsed().as_millis() as u64)?;
+        if !rep.content.is_empty() || !rep.reasoning.is_empty() {
+            on_chunk(&rep.content, &rep.reasoning);
+        }
+        return Ok(rep);
+    }
+
+    const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+    let mut raw_line: Vec<u8> = Vec::new();
+    let mut splitter = ThinkTagSplitter::default();
+    let mut content_acc = String::new();
+    let mut reasoning_acc = String::new();
+    let mut non_sse_buf = String::new();
+    let mut saw_sse_line = false;
+    let mut comp_tokens: u64 = 0;
+    let mut chunk_count: u64 = 0;
+    let mut tg_tps: Option<f64> = None;
+    let mut pp_tps: Option<f64> = None;
+    let mut first_tok_at: Option<Instant> = None;
+    let mut stream_io_err: Option<String> = None;
+    let mut timed_out = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(300) {
+            timed_out = true;
+            break;
+        }
+        let take_cap = (MAX_SSE_LINE_BYTES + 1).saturating_sub(raw_line.len()) as u64;
+        if take_cap == 0 {
+            return Err(crate::i18n::t("服务端返回异常超长流式行").to_string());
+        }
+        let reached_eof = match body_reader
+            .by_ref()
+            .take(take_cap)
+            .read_until(b'\n', &mut raw_line)
+        {
+            Ok(0) => {
+                if raw_line.is_empty() {
+                    break;
+                }
+                true
+            }
+            Ok(_) if raw_line.len() > MAX_SSE_LINE_BYTES => {
+                return Err(crate::i18n::t("服务端返回异常超长流式行").to_string());
+            }
+            Ok(_) => false,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                stream_io_err = Some(e.to_string());
+                if raw_line.is_empty() {
+                    break;
+                }
+                true
+            }
+        };
+
+        let line = String::from_utf8_lossy(&raw_line).into_owned();
+        raw_line.clear();
+
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with("data:")
+            && !trimmed.starts_with("event:")
+            && !trimmed.starts_with("id:")
+            && !trimmed.starts_with("retry:")
+            && !trimmed.starts_with(':')
+        {
+            if !saw_sse_line {
+                non_sse_buf.push_str(&line);
+            }
+            if reached_eof {
+                break;
+            }
+            continue;
+        }
+        if !trimmed.is_empty() {
+            saw_sse_line = true;
+        }
+
+        let chunk = parse_sse_chat_chunk(&line);
+        if let Some(err_msg) = chunk.error {
+            return Err(err_msg);
+        }
+        if chunk.done {
+            break;
+        }
+        if let Some(c) = chunk.completion_tokens {
+            comp_tokens = c;
+        }
+        if let Some(v) = chunk.tg_tps {
+            tg_tps = Some(v);
+        }
+        if let Some(v) = chunk.pp_tps {
+            pp_tps = Some(v);
+        }
+
+        let mut delta_c = String::new();
+        let mut delta_r = String::new();
+        if !chunk.reasoning.is_empty() {
+            delta_r.push_str(&chunk.reasoning);
+        }
+        if !chunk.content.is_empty() {
+            let (sc, sr) = splitter.push(&chunk.content);
+            delta_c.push_str(&sc);
+            delta_r.push_str(&sr);
+        }
+        if !delta_c.is_empty() || !delta_r.is_empty() {
+            if first_tok_at.is_none() {
+                first_tok_at = Some(Instant::now());
+            }
+            chunk_count = chunk_count.saturating_add(1);
+            content_acc.push_str(&delta_c);
+            reasoning_acc.push_str(&delta_r);
+            on_chunk(&delta_c, &delta_r);
+        }
+        if reached_eof {
+            break;
+        }
+    }
+
+    let (fc, fr) = splitter.flush();
+    if !fc.is_empty() || !fr.is_empty() {
+        content_acc.push_str(&fc);
+        reasoning_acc.push_str(&fr);
+        on_chunk(&fc, &fr);
+    }
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if !saw_sse_line && !non_sse_buf.trim().is_empty() {
+        let rep = parse_quick_chat_json(&non_sse_buf, elapsed_ms)?;
+        if !rep.content.is_empty() || !rep.reasoning.is_empty() {
+            on_chunk(&rep.content, &rep.reasoning);
+        }
+        return Ok(rep);
+    }
+
+    if content_acc.is_empty() && reasoning_acc.is_empty() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::i18n::t("已停止生成").to_string());
+        }
+        if timed_out {
+            return Err(crate::i18n::t("流式生成超时（超过 300 秒）").to_string());
+        }
+        if let Some(err) = stream_io_err {
+            return Err(crate::tf!("流式连接中断：{}", err));
+        }
+        return Err(crate::i18n::t("模型返回了空内容").to_string());
+    }
+
+    let eff_tokens = if comp_tokens > 0 { comp_tokens } else { chunk_count };
+    let eff_tps = tg_tps.or_else(|| {
+        if eff_tokens > 1 {
+            let secs = first_tok_at
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or_else(|| t0.elapsed().as_secs_f64());
+            (secs > 0.05).then(|| (eff_tokens - 1) as f64 / secs)
+        } else {
+            None
+        }
+    });
+
+    Ok(QuickChatReply {
+        content: content_acc,
+        reasoning: reasoning_acc,
+        elapsed_ms,
+        completion_tokens: eff_tokens,
+        tps: eff_tps,
+        prompt_tps: pp_tps,
+    })
+}
+
 /// 在原始字节流上解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体，避免跨块多字节 UTF-8 被提前有损解码破坏。
 fn decode_chunked_body_bytes(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len());
@@ -2113,6 +2936,53 @@ pub struct StrataSnapshot {
     pub active_requests: Vec<StrataRequestInfo>,
     pub recent_requests: Vec<StrataRequestInfo>,
     pub activity_events: Vec<StrataActivityEvent>,
+    // Strata 0.2.32 主引擎四级内存层级与投机采样遥测（来自 GET /metrics JSON）
+    pub last_hit_rate: Option<f64>,
+    pub last_pcie_share: Option<f64>,
+    pub last_ram_blobs: Option<u64>,
+    pub last_file_blobs: Option<u64>,
+    pub last_file_mb: Option<f64>,
+    pub last_drafts_offered: Option<u64>,
+    pub last_drafts_accepted: Option<u64>,
+    pub totals_drafts_offered: Option<u64>,
+    pub totals_drafts_accepted: Option<u64>,
+}
+
+/// Strata `GET /metrics` JSON 返回的四级内存专家调度与投机采样遥测摘要。
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct StrataTierTelemetry {
+    pub last_hit_rate: Option<f64>,
+    pub last_pcie_share: Option<f64>,
+    pub last_ram_blobs: Option<u64>,
+    pub last_file_blobs: Option<u64>,
+    pub last_file_mb: Option<f64>,
+    pub last_drafts_offered: Option<u64>,
+    pub last_drafts_accepted: Option<u64>,
+    pub totals_drafts_offered: Option<u64>,
+    pub totals_drafts_accepted: Option<u64>,
+    pub live_tok_s: Option<f64>,
+    pub live_prefill_tok_s_mean: Option<f64>,
+}
+
+impl StrataTierTelemetry {
+    /// 将四级专家调度与投机采样指标合并到 `StrataSnapshot`（不覆盖已有非空速率）。
+    pub fn apply_to(&self, snap: &mut StrataSnapshot) {
+        snap.last_hit_rate = self.last_hit_rate;
+        snap.last_pcie_share = self.last_pcie_share;
+        snap.last_ram_blobs = self.last_ram_blobs;
+        snap.last_file_blobs = self.last_file_blobs;
+        snap.last_file_mb = self.last_file_mb;
+        snap.last_drafts_offered = self.last_drafts_offered;
+        snap.last_drafts_accepted = self.last_drafts_accepted;
+        snap.totals_drafts_offered = self.totals_drafts_offered;
+        snap.totals_drafts_accepted = self.totals_drafts_accepted;
+        if snap.answer_tok_s.is_none() {
+            snap.answer_tok_s = self.live_tok_s;
+        }
+        if snap.prefill_tok_s.is_none() {
+            snap.prefill_tok_s = self.live_prefill_tok_s_mean;
+        }
+    }
 }
 
 /// 解析 Strata CLI 可执行路径：先读 scripts/strata-path.bat，再回落到本机 probe。
@@ -2455,6 +3325,7 @@ pub(super) fn parse_strata_telemetry_json(body: &str) -> Option<StrataSnapshot> 
         active_requests,
         recent_requests,
         activity_events,
+        ..Default::default()
     })
 }
 
@@ -2500,19 +3371,67 @@ fn strata_telemetry_env_key() -> Option<String> {
     }
 }
 
+/// 解析 Strata `GET /metrics` JSON 中的四级专家调度与投机采样遥测字段。
+pub(super) fn parse_strata_metrics_json(body: &str) -> Option<StrataTierTelemetry> {
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let v = serde_json::from_str::<serde_json::Value>(&body[start..=end]).ok()?;
+    if v.get("engine").is_none()
+        && v.get("live").is_none()
+        && v.get("totals").is_none()
+        && v.get("requests").is_none()
+    {
+        return None;
+    }
+    let last_req = v
+        .get("requests")
+        .and_then(|r| r.as_array())
+        .and_then(|arr| arr.first());
+    let totals = v.get("totals");
+    let live = v.get("live");
+    Some(StrataTierTelemetry {
+        last_hit_rate: json_opt_f64(last_req.and_then(|r| r.get("hit_rate"))),
+        last_pcie_share: json_opt_f64(last_req.and_then(|r| r.get("pcie_share"))),
+        last_ram_blobs: json_opt_u64(last_req.and_then(|r| r.get("ram_blobs"))),
+        last_file_blobs: json_opt_u64(last_req.and_then(|r| r.get("file_blobs"))),
+        last_file_mb: json_opt_f64(last_req.and_then(|r| r.get("file_mb"))),
+        last_drafts_offered: json_opt_u64(last_req.and_then(|r| r.get("drafts_offered"))),
+        last_drafts_accepted: json_opt_u64(last_req.and_then(|r| r.get("drafts_accepted"))),
+        totals_drafts_offered: json_opt_u64(totals.and_then(|t| t.get("drafts_offered"))),
+        totals_drafts_accepted: json_opt_u64(totals.and_then(|t| t.get("drafts_accepted"))),
+        live_tok_s: json_opt_f64(live.and_then(|l| l.get("tok_s"))),
+        live_prefill_tok_s_mean: json_opt_f64(live.and_then(|l| l.get("prefill_tok_s_mean"))),
+    })
+}
+
+/// 通过 `GET /metrics` 拉取 Strata 四级专家调度与投机采样遥测（失败静默返回 `None`）。
+pub fn fetch_strata_tier_telemetry(port: &str, key: Option<&str>) -> Option<StrataTierTelemetry> {
+    let body = http_get_auth_status(port, "/metrics", key).ok()?;
+    parse_strata_metrics_json(&body)
+}
+
 fn strata_telemetry_with_fallback(
     port: &str,
     primary_key: Option<&str>,
 ) -> Result<Option<StrataSnapshot>, u16> {
-    match http_get_auth_status(port, "/v1/telemetry", primary_key) {
-        Ok(body) => Ok(parse_strata_telemetry_json(&body)),
+    let mut snap_res = match http_get_auth_status(port, "/v1/telemetry", primary_key) {
+        Ok(body) => parse_strata_telemetry_json(&body),
         Err(404) => match http_get_auth_status(port, "/v1/status", primary_key) {
-            Ok(status_body) => Ok(parse_strata_status_fallback_json(&status_body)),
-            Err(code @ (401 | 403)) => Err(code),
-            Err(_) => Err(404),
+            Ok(status_body) => parse_strata_status_fallback_json(&status_body),
+            Err(code @ (401 | 403)) => return Err(code),
+            Err(_) => return Err(404),
         },
-        Err(code) => Err(code),
+        Err(code) => return Err(code),
+    };
+    if let Some(ref mut snap) = snap_res {
+        if let Some(tier) = fetch_strata_tier_telemetry(port, primary_key) {
+            tier.apply_to(snap);
+        }
     }
+    Ok(snap_res)
 }
 
 /// 通过本机 HTTP `GET /v1/telemetry` 零子进程拉取 Strata 实时快照。
@@ -2845,13 +3764,26 @@ pub fn extract_speed(log: &str) -> (String, String) {
     (prompt, eval)
 }
 
-/// 运行时统计（预填/解码速度、草稿接受率、KV 上下文）。
+/// 运行时统计（预填/解码速度、草稿接受率、KV 上下文、槽位与请求计数）。
 #[derive(Clone, Default, Debug)]
 pub struct RuntimeStats {
     pub prompt_speed: String,
     pub eval_speed: String,
     pub draft_accept: String,
     pub kv_ctx: String,
+    pub prompt_tps: Option<f64>,
+    pub eval_tps: Option<f64>,
+    pub prompt_tokens_total: Option<u64>,
+    pub predicted_tokens_total: Option<u64>,
+    pub draft_offered: Option<u64>,
+    pub draft_accepted: Option<u64>,
+    pub requests_processing: Option<u64>,
+    pub requests_deferred: Option<u64>,
+    pub kv_cache_usage_ratio: Option<f64>,
+    pub kv_cache_tokens: Option<u64>,
+    pub n_ctx: Option<u64>,
+    pub total_slots: Option<u64>,
+    pub model_alias: String,
 }
 
 impl RuntimeStats {
@@ -2868,6 +3800,45 @@ impl RuntimeStats {
         }
         if self.kv_ctx.is_empty() && !other.kv_ctx.is_empty() {
             self.kv_ctx = other.kv_ctx.clone();
+        }
+        if self.prompt_tps.is_none() {
+            self.prompt_tps = other.prompt_tps;
+        }
+        if self.eval_tps.is_none() {
+            self.eval_tps = other.eval_tps;
+        }
+        if self.prompt_tokens_total.is_none() {
+            self.prompt_tokens_total = other.prompt_tokens_total;
+        }
+        if self.predicted_tokens_total.is_none() {
+            self.predicted_tokens_total = other.predicted_tokens_total;
+        }
+        if self.draft_offered.is_none() {
+            self.draft_offered = other.draft_offered;
+        }
+        if self.draft_accepted.is_none() {
+            self.draft_accepted = other.draft_accepted;
+        }
+        if self.requests_processing.is_none() {
+            self.requests_processing = other.requests_processing;
+        }
+        if self.requests_deferred.is_none() {
+            self.requests_deferred = other.requests_deferred;
+        }
+        if self.kv_cache_usage_ratio.is_none() {
+            self.kv_cache_usage_ratio = other.kv_cache_usage_ratio;
+        }
+        if self.kv_cache_tokens.is_none() {
+            self.kv_cache_tokens = other.kv_cache_tokens;
+        }
+        if self.n_ctx.is_none() {
+            self.n_ctx = other.n_ctx;
+        }
+        if self.total_slots.is_none() {
+            self.total_slots = other.total_slots;
+        }
+        if self.model_alias.is_empty() && !other.model_alias.is_empty() {
+            self.model_alias = other.model_alias.clone();
         }
     }
 }
@@ -2944,6 +3915,7 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
     // 1. 原始 llama.cpp：`n_ctx_slot = 262144` 或 `n_ctx = 262144`
     // 2. `--wrap` 中文：`上下文 262144 tokens`
     let mut kv_ctx = String::new();
+    let mut n_ctx_num: Option<u64> = None;
     for line in log.lines() {
         if let Some(idx) = line.find("n_ctx_slot") {
             let rest = &line[idx + "n_ctx_slot".len()..];
@@ -2952,6 +3924,7 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
                 let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
                 if let Ok(v) = digits.parse::<u64>() {
                     if v > 0 {
+                        n_ctx_num = Some(v);
                         kv_ctx = format_ctx_tokens(v);
                     }
                 }
@@ -2962,6 +3935,7 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
             let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
             if let Ok(v) = digits.parse::<u64>() {
                 if v > 0 {
+                    n_ctx_num = Some(v);
                     kv_ctx = format_ctx_tokens(v);
                 }
             }
@@ -2971,17 +3945,31 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
             let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
             if let Ok(v) = digits.parse::<u64>() {
                 if v >= 512 {
+                    n_ctx_num = Some(v);
                     kv_ctx = format_ctx_tokens(v);
                 }
             }
         }
     }
 
+    let parse_tps = |s: &str| {
+        s.split_whitespace()
+            .next()
+            .and_then(|x| x.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let prompt_tps = parse_tps(&prompt_speed);
+    let eval_tps = parse_tps(&eval_speed);
+
     RuntimeStats {
         prompt_speed,
         eval_speed,
         draft_accept,
         kv_ctx,
+        prompt_tps,
+        eval_tps,
+        n_ctx: n_ctx_num,
+        ..Default::default()
     }
 }
 
@@ -3440,6 +4428,18 @@ llamacpp:tokens_predicted_total -5.0\n";
         assert_eq!(rs.prompt_speed, "");
         assert_eq!(rs.eval_speed, "");
         assert_eq!(rs.draft_accept, "");
+    }
+
+    #[test]
+    fn test_parse_sse_chat_chunk_null_reasoning_fallback_and_error() {
+        let null_rc = r#"data: {"choices":[{"delta":{"reasoning_content":null,"reasoning":"step-1","content":""}}]}"#;
+        let c1 = super::parse_sse_chat_chunk(null_rc);
+        assert_eq!(c1.reasoning, "step-1");
+        assert!(c1.error.is_none());
+
+        let err_line = r#"data: {"error":{"message":"context window exceeded"}}"#;
+        let c2 = super::parse_sse_chat_chunk(err_line);
+        assert_eq!(c2.error.as_deref(), Some("context window exceeded"));
     }
 }
 

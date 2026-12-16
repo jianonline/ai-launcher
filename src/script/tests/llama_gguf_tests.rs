@@ -968,3 +968,140 @@ fn test_read_gguf_meta_parses_non_u32_array_head_count_kv() {
     assert_eq!(meta.head_count, 32);
     assert_eq!(meta.head_count_kv, 8);
 }
+
+#[test]
+fn test_cross_subfolder_companion_and_shard_reuse_priority_and_isolation() {
+    let root = std::env::temp_dir().join(format!(
+        "ai_launcher_cross_reuse_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 布局：同一根目录下有多个子目录
+    let dir_q4_km = root.join("Qwen4-35B-A3B-Q4_K_M");
+    let dir_base = root.join("Qwen4-35B-A3B-Base");
+    let dir_iq3 = root.join("Qwen4-35B-A3B-IQ3_XXS");
+    let dir_gemma = root.join("Gemma4-26B-A4B");
+    let dir_manual = root.join("manual-overrides");
+    std::fs::create_dir_all(dir_base.join("tokenizer")).unwrap();
+    std::fs::create_dir_all(&dir_q4_km).unwrap();
+    std::fs::create_dir_all(&dir_iq3).unwrap();
+    std::fs::create_dir_all(&dir_gemma).unwrap();
+    std::fs::create_dir_all(&dir_manual).unwrap();
+
+    // 1) Base 子目录持有可复用的 generic mmproj-BF16.gguf + tokenizer/ + Qwen4-35B-A3B-PLE-Q8_0.gguf + Q4_K_M 分片 2/3
+    let base_mmproj = dir_base.join("mmproj-BF16.gguf");
+    let base_tok_dir = dir_base.join("tokenizer");
+    let base_ple = dir_base.join("Qwen4-35B-A3B-PLE-Q8_0.gguf");
+    let base_s2_q4km = dir_base.join("Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf");
+    let base_s3_q4km = dir_base.join("Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf");
+    std::fs::write(&base_mmproj, b"MMPROJ").unwrap();
+    std::fs::write(base_tok_dir.join("tokenizer.json"), b"{}").unwrap();
+    std::fs::write(&base_ple, b"PLE8").unwrap();
+    std::fs::write(&base_s2_q4km, b"SHARD2_Q4").unwrap();
+    std::fs::write(&base_s3_q4km, b"SHARD3_Q4").unwrap();
+
+    // 2) Q4_K_M 3-分片模型仅有本地分片 1 和本地分片 3，缺少分片 2；也没有本地 mmproj/tokenizer/PLE
+    let q4km_s1 = dir_q4_km.join("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf");
+    let q4km_s3_local = dir_q4_km.join("Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf");
+    std::fs::write(&q4km_s1, b"SHARD1").unwrap();
+    std::fs::write(&q4km_s3_local, b"SHARD3_LOCAL").unwrap();
+
+    // 3) IQ3_XXS 2-分片 Qwen4 仅有分片 1，且 Base 目录里的 Q8_0 第 2 分片或 PLE 可作为其第 2 分片复用
+    let iq3_s1 = dir_iq3.join("Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf");
+    std::fs::write(&iq3_s1, b"IQ3_S1").unwrap();
+
+    // 4) 不同家族模型 Gemma4-26B-A4B 绝不能误复用 Qwen4-35B-A3B 的 mmproj / PLE / tokenizer / 分片
+    let gemma_s1 = dir_gemma.join("Gemma4-26B-A4B-Q4_K_M-00001-of-00003.gguf");
+    std::fs::write(&gemma_s1, b"GEMMA").unwrap();
+
+    let dirs = vec![root.display().to_string()];
+
+    // 验证 mmproj / PLE / tokenizer 跨子目录复用
+    assert_eq!(
+        find_mmproj_in_dirs(&q4km_s1.display().to_string(), &dirs).as_deref(),
+        Some(base_mmproj.to_string_lossy().as_ref())
+    );
+    let comps = find_model_companions_in_dirs(&q4km_s1.display().to_string(), &dirs);
+    assert_eq!(comps.ple_gguf.as_deref(), Some(base_ple.to_string_lossy().as_ref()));
+    assert_eq!(comps.tokenizer.as_deref(), Some(base_tok_dir.to_string_lossy().as_ref()));
+
+    // 家族隔离：Gemma4 不应错绑 Qwen4 伴随文件
+    assert_eq!(find_mmproj_in_dirs(&gemma_s1.display().to_string(), &dirs), None);
+    let gemma_comps = find_model_companions_in_dirs(&gemma_s1.display().to_string(), &dirs);
+    assert_eq!(gemma_comps.ple_gguf, None);
+    assert_eq!(gemma_comps.tokenizer, None);
+
+    // 验证 3-分片优先级：本地(3) > 跨目录自动复用(2) > 缺失
+    let overrides = std::collections::BTreeMap::new();
+    let sum = resolve_model_shards(&q4km_s1.display().to_string(), &overrides, "", &dirs).unwrap();
+    assert_eq!(sum.total, 3);
+    assert_eq!(sum.present, 3);
+    assert_eq!(sum.reused, 1);
+    assert_eq!(sum.manual, 0);
+    assert!(sum.missing.is_empty());
+    assert_eq!(sum.shards[1].source, ShardSource::AutoReused);
+    assert_eq!(sum.shards[1].path.as_deref(), Some(base_s2_q4km.to_string_lossy().as_ref()));
+    assert_eq!(sum.shards[2].source, ShardSource::Local);
+    assert_eq!(sum.shards[2].path.as_deref(), Some(q4km_s3_local.to_string_lossy().as_ref()));
+
+    // 验证手动指定优先于本地分片和自动识别
+    let manual_s2 = dir_manual.join("custom-s2.gguf");
+    let manual_s3 = dir_manual.join("custom-s3.gguf");
+    std::fs::write(&manual_s2, b"MANUAL2").unwrap();
+    std::fs::write(&manual_s3, b"MANUAL3").unwrap();
+    let mut ov = std::collections::BTreeMap::new();
+    ov.insert(2, manual_s2.display().to_string());
+    ov.insert(3, manual_s3.display().to_string());
+    let sum_ov = resolve_model_shards(&q4km_s1.display().to_string(), &ov, "", &dirs).unwrap();
+    assert_eq!(sum_ov.manual, 2);
+    assert_eq!(sum_ov.shards[1].source, ShardSource::Manual);
+    assert_eq!(sum_ov.shards[1].path.as_deref(), Some(manual_s2.to_string_lossy().as_ref()));
+    assert_eq!(sum_ov.shards[2].source, ShardSource::Manual);
+    assert_eq!(sum_ov.shards[2].path.as_deref(), Some(manual_s3.to_string_lossy().as_ref()));
+
+    // 取消手动指定后恢复自动识别/本地分片
+    ov.remove(&2);
+    let sum_partial = resolve_model_shards(&q4km_s1.display().to_string(), &ov, "", &dirs).unwrap();
+    assert_eq!(sum_partial.shards[1].source, ShardSource::AutoReused);
+    assert_eq!(sum_partial.shards[2].source, ShardSource::Manual);
+
+    // 验证 Qwen4 2-分片模型允许跨量化目录自动复用 PLE 作为第 2 分片
+    let iq3_sum = resolve_model_shards(&iq3_s1.display().to_string(), &Default::default(), "", &dirs).unwrap();
+    assert!(iq3_sum.missing.is_empty());
+    assert_eq!(iq3_sum.shards[1].source, ShardSource::AutoReused);
+    assert_eq!(iq3_sum.shards[1].path.as_deref(), Some(base_ple.to_string_lossy().as_ref()));
+
+    // Gemma4 3-分片同量化缺失，不应混用 Qwen4 的 00002/00003 分片
+    let gemma_sum = resolve_model_shards(&gemma_s1.display().to_string(), &Default::default(), "", &dirs).unwrap();
+    assert_eq!(gemma_sum.missing, vec![2, 3]);
+
+    // 验证启动前 0 字节硬链接挂载：先把自动复用 shard 2 挂载到 q4km 目录，再切换为手动覆盖文件重新链接
+    let mut lm = crate::model_store::LlamaModel {
+        name: "Qwen4-Q4KM".into(),
+        path: q4km_s1.display().to_string(),
+        ..Default::default()
+    };
+    let fb = launch::stage_external_shards_into_model_dir(&lm, &dirs, false).unwrap();
+    assert_eq!(fb, None);
+    let staged_s2 = dir_q4_km.join("Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf");
+    assert_eq!(std::fs::read(&staged_s2).unwrap(), b"SHARD2_Q4");
+
+    // 切换成手动分片 manual_s2（因为 staged_s2 只是硬链接 nlink>=2，应能安全替换且不改动原 base_s2_q4km）
+    lm.shard_overrides.insert(2, manual_s2.display().to_string());
+    launch::stage_external_shards_into_model_dir(&lm, &dirs, false).unwrap();
+    assert_eq!(std::fs::read(&staged_s2).unwrap(), b"MANUAL2");
+    assert_eq!(std::fs::read(&base_s2_q4km).unwrap(), b"SHARD2_Q4");
+
+    // 但对于独立的本地文件 q4km_s3_local (nlink == 1)，若强制手动覆盖目标位置同名文件，必须安全报错不覆盖用户数据
+    lm.shard_overrides.insert(3, manual_s3.display().to_string());
+    let err = launch::stage_external_shards_into_model_dir(&lm, &dirs, false).unwrap_err();
+    assert!(err.contains("独立本地文件"), "{err}");
+    assert_eq!(std::fs::read(&q4km_s3_local).unwrap(), b"SHARD3_LOCAL");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

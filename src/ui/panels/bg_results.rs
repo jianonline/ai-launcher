@@ -4,6 +4,7 @@ use crate::*;
 
 impl App {
     pub(super) fn consume_bg_results(&mut self, ctx: &egui::Context) {
+        self.poll_chat_stream(ctx);
         // 消费后台 UI 辅助任务结果（文件选择器 / 代理测试 / 防火墙 / IP / 版本探测 / 复制 Token）
         let ui_results: Vec<BgUiResult> = self
             .bg_ui_results
@@ -384,6 +385,22 @@ impl App {
                     {
                         let prev = self.model_store.models[idx].clone();
                         let entry = &mut self.model_store.models[idx];
+                        let old_stem = std::path::Path::new(&entry.path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let new_stem = std::path::Path::new(&npath)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if !entry.shard_overrides.is_empty() && old_stem != new_stem {
+                            for ov in entry.shard_overrides.values() {
+                                invalidate_file_exists_cache(ov);
+                            }
+                            entry.shard_overrides.clear();
+                        }
                         invalidate_model_file_status_cache(&entry.path);
                         invalidate_model_file_status_cache(&npath);
                         invalidate_gguf_meta_cache(&entry.path);
@@ -400,7 +417,7 @@ impl App {
                         let mm_missing = !entry.mmproj.trim().is_empty()
                             && !file_exists_cached(&entry.mmproj);
                         if entry.mmproj.trim().is_empty() || mm_missing {
-                            if let Some(mm) = script::find_mmproj(&npath) {
+                            if let Some(mm) = script::find_mmproj_in_dirs(&npath, &self.config.model_dirs) {
                                 invalidate_file_exists_cache(&entry.mmproj);
                                 invalidate_file_exists_cache(&mm);
                                 entry.mmproj = mm;
@@ -577,6 +594,82 @@ impl App {
                     }
                 }
                 BgUiResult::PickedShardForModel { path: None, .. } => {}
+                BgUiResult::PickedShardSlotForModel {
+                    model_name,
+                    shard_index,
+                    path: Some(p),
+                } => {
+                    let mut_busy = self.engine_job.running
+                        || self.engine_action_busy()
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
+                    if mut_busy {
+                        self.set_msg(i18n::t("正在启动、切换、测速或调优中，已取消分片路径修改"), true);
+                        continue;
+                    }
+                    if shard_index < 2 {
+                        self.set_msg(i18n::t("主分片 00001 不可在分片槽位中覆盖"), true);
+                        continue;
+                    }
+                    let is_gguf = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+                    if !p.is_file() || !is_gguf {
+                        self.set_msg(i18n::t("请选择有效的 .gguf 分片文件"), true);
+                        continue;
+                    }
+                    let ps = p.display().to_string();
+                    if let Some(idx) = self
+                        .model_store
+                        .models
+                        .iter()
+                        .position(|x| x.name == model_name)
+                    {
+                        let prev = self.model_store.models[idx].clone();
+                        if crate::ui::library::same_model_path(&ps, &prev.path) {
+                            self.set_msg(i18n::t("不能把主分片本身设为其它分片槽位"), true);
+                            continue;
+                        }
+                        if prev
+                            .shard_overrides
+                            .iter()
+                            .any(|(&k, v)| k != shard_index && crate::ui::library::same_model_path(&ps, v))
+                        {
+                            self.set_msg(i18n::t("该分片文件已被指定给其它分片槽位"), true);
+                            continue;
+                        }
+                        let entry = &mut self.model_store.models[idx];
+                        if let Some(old) = entry.shard_overrides.get(&shard_index) {
+                            invalidate_file_exists_cache(old);
+                        }
+                        invalidate_file_exists_cache(&ps);
+                        invalidate_model_file_status_cache(&entry.path);
+                        entry.shard_overrides.insert(shard_index, ps);
+                        if self.save_models() {
+                            self.sync_router();
+                            self.set_msg(
+                                crate::tf!(
+                                    "已为 {} 手动指定第 {} 分片",
+                                    model_name,
+                                    format!("{:05}", shard_index)
+                                ),
+                                false,
+                            );
+                        } else {
+                            self.model_store.models[idx] = prev;
+                        }
+                    } else {
+                        self.set_msg(
+                            crate::tf!("模型 {} 不存在（可能已被改名或删除），分片未设置", model_name),
+                            true,
+                        );
+                    }
+                }
+                BgUiResult::PickedShardSlotForModel { path: None, .. } => {}
                 BgUiResult::PickedPleForModel { model_name, path: Some(p) } => {
                     let mut_busy = self.engine_job.running
                         || self.engine_action_busy()
@@ -669,6 +762,17 @@ impl App {
                             self.quick_chat_prompt = i18n::t("请简要描述这张图片里的内容。").to_string();
                         }
                         self.set_msg(crate::tf!("已挂载视觉测试图片：{}", fname), false);
+                    }
+                }
+                BgUiResult::PickedChatPanelImage(img) => {
+                    if let Some(p) = img {
+                        let fname = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_string();
+                        self.chat_ui.pending_image = Some(p);
+                        self.set_msg(crate::tf!("已附加图片到当前对话：{}", fname), false);
                     }
                 }
                 BgUiResult::QuickChatDone { target_key, res } => {
@@ -780,6 +884,7 @@ impl App {
                                         }
                                     }
                                 }
+                                invalidate_resolved_shards_cache(&model_path);
                                 self.sync_router();
                                 self.set_msg(i18n::t("已自动扫描并绑定伴随文件"), false);
                             } else {
@@ -1336,6 +1441,167 @@ impl App {
                         (None, None) => {}
                     }
                 }
+                BgUiResult::PickedHardlinkQueryPath(Some(p)) => {
+                    let s = p.display().to_string();
+                    self.hardlink_tool.query_path = s.clone();
+                    self.spawn_hardlink_query(ctx, vec![p], s);
+                }
+                BgUiResult::PickedHardlinkQueryPath(None) => {}
+                BgUiResult::PickedHardlinkSrcFile(Some(p)) => {
+                    let s = p.display().to_string();
+                    self.hardlink_tool.create_src = s;
+                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                        if self.hardlink_tool.create_dst_name.trim().is_empty()
+                            || self.hardlink_tool.create_dst_name == self.hardlink_tool.last_auto_dst_name
+                        {
+                            self.hardlink_tool.create_dst_name = fname.to_string();
+                            self.hardlink_tool.last_auto_dst_name = fname.to_string();
+                        }
+                    }
+                }
+                BgUiResult::PickedHardlinkSrcFile(None) => {}
+                BgUiResult::PickedHardlinkDstDir(Some(p)) => {
+                    self.hardlink_tool.create_dst_dir = p.display().to_string();
+                }
+                BgUiResult::PickedHardlinkDstDir(None) => {}
+                BgUiResult::HardlinkQueryDone { target, res } => {
+                    match res {
+                        Ok(rep) => {
+                            let msg = if rep.is_single_file {
+                                let links = rep.groups.first().map(|g| g.nlinks).unwrap_or(0);
+                                crate::tf!("硬链接查询完成：{}（链接数 {}）", target, links)
+                            } else {
+                                crate::tf!(
+                                    "硬链接扫描完成：{}，发现 {} 组硬链接",
+                                    target,
+                                    rep.groups.len()
+                                )
+                            };
+                            self.hardlink_tool.last_error = None;
+                            self.hardlink_tool.report = Some(rep);
+                            self.set_msg(msg, false);
+                        }
+                        Err(e) => {
+                            self.hardlink_tool.last_error = Some(e.clone());
+                            self.set_msg(e, true);
+                        }
+                    }
+                }
+                BgUiResult::PickedDupFileA(Some(p)) => {
+                    self.hardlink_tool.dup_path_a = p.display().to_string();
+                    self.hardlink_tool.dup_pair_report = None;
+                    self.hardlink_tool.dup_pair_error = None;
+                    self.hardlink_tool.confirm_dedupe = None;
+                }
+                BgUiResult::PickedDupFileA(None) => {}
+                BgUiResult::PickedDupFileB(Some(p)) => {
+                    self.hardlink_tool.dup_path_b = p.display().to_string();
+                    self.hardlink_tool.dup_pair_report = None;
+                    self.hardlink_tool.dup_pair_error = None;
+                    self.hardlink_tool.confirm_dedupe = None;
+                }
+                BgUiResult::PickedDupFileB(None) => {}
+                BgUiResult::PickedDupScanDir(Some(p)) => {
+                    let s = p.display().to_string();
+                    self.hardlink_tool.dup_scan_dir = s.clone();
+                    self.spawn_dup_dir_scan(ctx, vec![p], s);
+                }
+                BgUiResult::PickedDupScanDir(None) => {}
+                BgUiResult::DupPairCompareDone(res) => match res {
+                    Ok(rep) => {
+                        let msg = match &rep.verdict {
+                            crate::ui::panels::tools::PairCompareVerdict::SamePath => {
+                                i18n::t("比对完成：两路径指向同一文件").to_string()
+                            }
+                            crate::ui::panels::tools::PairCompareVerdict::Hardlink { nlinks } => {
+                                crate::tf!("比对完成：两者是硬链接（链接数 {}）", nlinks)
+                            }
+                            crate::ui::panels::tools::PairCompareVerdict::DifferentSize => {
+                                i18n::t("比对完成：大小不同，不是相同文件").to_string()
+                            }
+                            crate::ui::panels::tools::PairCompareVerdict::SameContent { .. } => {
+                                i18n::t("比对完成：不是硬链接，MD5 / SHA-256 完全相同（重复文件）")
+                                    .to_string()
+                            }
+                            crate::ui::panels::tools::PairCompareVerdict::DifferentContent {
+                                ..
+                            } => i18n::t("比对完成：不是硬链接，MD5 / SHA-256 不一致（内容不同）")
+                                .to_string(),
+                        };
+                        self.hardlink_tool.dup_pair_error = None;
+                        self.hardlink_tool.dup_pair_report = Some(rep);
+                        self.set_msg(msg, false);
+                    }
+                    Err(e) => {
+                        self.hardlink_tool.dup_pair_report = None;
+                        self.hardlink_tool.confirm_dedupe = None;
+                        self.hardlink_tool.dup_pair_error = Some(e.clone());
+                        self.set_msg(e, true);
+                    }
+                },
+                BgUiResult::DupDirScanDone(res) => match res {
+                    Ok(rep) => {
+                        let msg = crate::tf!(
+                            "目录查重完成：发现 {} 组独立重复文件，{} 组已硬链接",
+                            rep.dup_groups.len(),
+                            rep.hardlink_only_groups.len()
+                        );
+                        self.hardlink_tool.dup_scan_error = None;
+                        self.hardlink_tool.dup_scan_report = Some(rep);
+                        self.set_msg(msg, false);
+                    }
+                    Err(e) => {
+                        self.hardlink_tool.dup_scan_error = Some(e.clone());
+                        self.set_msg(e, true);
+                    }
+                },
+                BgUiResult::DupDedupeDone {
+                    keep_src,
+                    replace_dst,
+                    res,
+                } => match res {
+                    Ok(()) => {
+                        invalidate_file_exists_cache(&keep_src);
+                        invalidate_file_exists_cache(&replace_dst);
+                        invalidate_all_companion_caches();
+                        self.set_msg(crate::tf!("已将副本转为硬链接：{}", replace_dst), false);
+                        let a_trim = self.hardlink_tool.dup_path_a.trim().to_string();
+                        let b_trim = self.hardlink_tool.dup_path_b.trim().to_string();
+                        if !a_trim.is_empty() && !b_trim.is_empty() {
+                            let na = script::norm_path_cmp(&a_trim);
+                            let nb = script::norm_path_cmp(&b_trim);
+                            let nkeep = script::norm_path_cmp(&keep_src);
+                            let nrep = script::norm_path_cmp(&replace_dst);
+                            if na == nrep || nb == nrep || na == nkeep || nb == nkeep {
+                                self.spawn_dup_pair_compare(
+                                    ctx,
+                                    std::path::PathBuf::from(&a_trim),
+                                    std::path::PathBuf::from(&b_trim),
+                                );
+                            }
+                        }
+                        if let Some(ref rep) = self.hardlink_tool.dup_scan_report {
+                            let nkeep = script::norm_path_cmp(&keep_src);
+                            let nrep = script::norm_path_cmp(&replace_dst);
+                            let affects_scan = rep.dup_groups.iter().any(|g| {
+                                g.copies.iter().any(|c| {
+                                    c.paths.iter().any(|p| {
+                                        let np = script::norm_path_cmp(p);
+                                        np == nkeep || np == nrep
+                                    })
+                                })
+                            });
+                            if affects_scan && !rep.targets.is_empty() {
+                                let targets = rep.targets.clone();
+                                let label = rep.target_label.clone();
+                                self.spawn_dup_dir_scan(ctx, targets, label);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.set_msg(e, true);
+                    }
+                },
             }
         }
 

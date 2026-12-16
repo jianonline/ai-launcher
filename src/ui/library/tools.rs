@@ -46,6 +46,7 @@ impl App {
             let mut fix_one: Option<ModelHealthIssue> = None;
             let mut jump_model: Option<String> = None;
             theme::card(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     let (hdr_ico, hdr_col, hdr) = if self.health_issues.is_empty() {
                         (
@@ -60,20 +61,17 @@ impl App {
                             crate::tf!("模型库体检报告 ({} 项)", self.health_issues.len()),
                         )
                     };
-                    ui.label(egui::RichText::new(hdr_ico).color(hdr_col).size(14.0));
+                    theme::icon_label(ui, hdr_ico, 14.0, hdr_col);
                     ui.label(egui::RichText::new(hdr).strong().size(13.0));
                     if fixable_n > 0
-                        && ui
-                            .add_enabled_ui(!mut_busy, |ui| {
-                                theme::small_soft_accent_button(
-                                    ui,
-                                    icons::WRENCH,
-                                    &crate::tf!("一键修复全部可自动项 ({})", fixable_n),
-                                )
-                            })
-                            .inner
-                            .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
-                            .clicked()
+                        && theme::small_soft_accent_button_enabled(
+                            ui,
+                            !mut_busy,
+                            icons::WRENCH,
+                            &crate::tf!("一键修复全部可自动项 ({})", fixable_n),
+                        )
+                        .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
+                        .clicked()
                     {
                         do_fix_all = true;
                     }
@@ -106,13 +104,14 @@ impl App {
                                 jump_model = Some(iss.model_name.clone());
                             }
                             if iss.auto_fixable
-                                && ui
-                                    .add_enabled_ui(!mut_busy, |ui| {
-                                        theme::small_soft_accent_button(ui, icons::WRENCH, i18n::t("修复"))
-                                    })
-                                    .inner
-                                    .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
-                                    .clicked()
+                                && theme::small_soft_accent_button_enabled(
+                                    ui,
+                                    !mut_busy,
+                                    icons::WRENCH,
+                                    i18n::t("修复"),
+                                )
+                                .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
+                                .clicked()
                             {
                                 fix_one = Some(iss.clone());
                             }
@@ -293,14 +292,15 @@ impl App {
                     } else {
                         crate::tf!("确认清理选中 ({})", lo_sel_cnt)
                     };
-                    if ui
-                        .add_enabled_ui(!bg_busy_lo && lo_sel_cnt > 0, |ui| {
-                            theme::small_danger_button(ui, icons::TRASH, &clean_lbl)
-                        })
-                        .inner
-                        .on_hover_text(i18n::t("永久删除已勾选的 .part / .download 临时文件，请确认没有其它窗口正在下载"))
-                        .on_disabled_hover_text(i18n::t("后台下载或清理任务进行中，或尚未勾选文件"))
-                        .clicked()
+                    if theme::small_danger_button_enabled(
+                        ui,
+                        !bg_busy_lo && lo_sel_cnt > 0,
+                        icons::TRASH,
+                        &clean_lbl,
+                    )
+                    .on_hover_text(i18n::t("永久删除已勾选的 .part / .download 临时文件，请确认没有其它窗口正在下载"))
+                    .on_disabled_hover_text(i18n::t("后台下载或清理任务进行中，或尚未勾选文件"))
+                    .clicked()
                     {
                         do_confirm_clean = true;
                     }
@@ -419,14 +419,15 @@ impl App {
                                 )
                                 .wrap(),
                             );
-                            if ui
-                                .add_enabled_ui(!mut_busy, |ui| {
-                                    theme::small_soft_accent_button(ui, icons::LINK, i18n::t("统一指向首个"))
-                                })
-                                .inner
-                                .on_hover_text(i18n::t("将组内所有模型与 Strata JSON 引用统一改为首个保留路径（不会删除磁盘文件）"))
-                                .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
-                                .clicked()
+                            if theme::small_soft_accent_button_enabled(
+                                ui,
+                                !mut_busy,
+                                icons::LINK,
+                                i18n::t("统一指向首个"),
+                            )
+                            .on_hover_text(i18n::t("将组内所有模型与 Strata JSON 引用统一改为首个保留路径（不会删除磁盘文件）"))
+                            .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
+                            .clicked()
                             {
                                 unify_idx = Some(gi);
                             }
@@ -627,42 +628,96 @@ impl App {
                 .id_salt("library_shared_companions")
                 .default_open(false)
                 .show(ui, |ui| {
-                    for sc in shared_list {
-                        let sc_kind_lbl = if sc.kind == "视觉" { i18n::t("视觉") } else { sc.kind };
-                        ui.horizontal_wrapped(|ui| {
-                            theme::chip(ui, sc_kind_lbl, theme::readable_accent(egui::Color32::from_rgb(80, 195, 220), th.dark));
-                            let fname = std::path::Path::new(&sc.path)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(&sc.path);
-                            let sz = file_size_cached(&sc.path);
-                            let name_txt = if sz > 0 {
-                                format!("{} ({})", fname, fmt_bytes(sz))
-                            } else {
-                                fname.to_string()
-                            };
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(name_txt).strong().size(11.5))
-                                    .wrap(),
-                            )
-                            .on_hover_text(&sc.path);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(crate::tf!(
-                                        "被 {} 个模型共享：{}",
-                                        sc.models.len(),
-                                        sc.models.join("、")
-                                    ))
-                                    .weak()
-                                    .size(11.0),
-                                )
-                                .wrap(),
-                            );
-                            if theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("打开所在位置"), false).clicked() {
-                                reveal_shared = Some(std::path::PathBuf::from(&sc.path));
+                    egui::ScrollArea::vertical()
+                        .id_salt("library_shared_companions_scroll")
+                        .max_height(280.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for sc in shared_list {
+                                let sc_kind_lbl = if sc.kind == "视觉" { i18n::t("视觉") } else { sc.kind };
+                                let fname = std::path::Path::new(&sc.path)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(&sc.path);
+                                let sz = file_size_async_cached(ui.ctx(), &sc.path);
+                                let name_txt = if sz > 0 {
+                                    format!("{} ({})", fname, fmt_bytes(sz))
+                                } else {
+                                    fname.to_string()
+                                };
+                                egui::Frame::none()
+                                    .fill(th.surface)
+                                    .stroke(egui::Stroke::new(1.0_f32, th.border))
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let row_w = ui.available_width().max(120.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(row_w, 24.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if theme::small_icon_button(
+                                                    ui,
+                                                    icons::FOLDER_OPEN,
+                                                    i18n::t("打开所在位置"),
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    reveal_shared =
+                                                        Some(std::path::PathBuf::from(&sc.path));
+                                                }
+                                                let left_w = ui.available_width().max(40.0);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(left_w, 24.0),
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        theme::chip(
+                                                            ui,
+                                                            sc_kind_lbl,
+                                                            theme::readable_accent(
+                                                                egui::Color32::from_rgb(
+                                                                    80, 195, 220,
+                                                                ),
+                                                                th.dark,
+                                                            ),
+                                                        );
+                                                        theme::chip_mono(
+                                                            ui,
+                                                            &format!("×{}", sc.models.len()),
+                                                            th.text_weak,
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&name_txt)
+                                                                    .strong()
+                                                                    .size(11.5),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(&sc.path);
+                                                    },
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(crate::tf!(
+                                                    "被 {} 个模型共享：{}",
+                                                    sc.models.len(),
+                                                    sc.models.join("、")
+                                                ))
+                                                .weak()
+                                                .size(11.0),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
                             }
                         });
-                    }
                 });
             if let Some(p) = reveal_shared {
                 match script::reveal_file(&p) {
@@ -709,6 +764,7 @@ impl App {
                 || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
                 || self.bench_running;
             theme::card(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(crate::tf!("已选 {} 个", sel_n))
@@ -806,24 +862,27 @@ impl App {
                     }
                     theme::btn_divider(ui);
                     let confirming_rem = self.confirm_batch_remove.is_some();
-                    let rem_resp = ui
-                        .add_enabled_ui(sel_n > 0 && !busy_now, |ui| {
-                            if confirming_rem {
-                                ui.add(
-                                    egui::Button::new(
-                                        egui::RichText::new(crate::tf!("确认移除 {} 个？", sel_n))
-                                            .color(egui::Color32::WHITE)
-                                            .strong(),
-                                    )
-                                    .fill(theme::ERR)
-                                    .rounding(egui::Rounding::same(6.0))
-                                    .small(),
-                                )
-                            } else {
-                                theme::small_danger_button(ui, icons::TRASH, i18n::t("批量移除"))
-                            }
-                        })
-                        .inner;
+                    let rem_resp = if confirming_rem {
+                        ui.add_enabled(
+                            sel_n > 0 && !busy_now,
+                            egui::Button::new(
+                                egui::RichText::new(crate::tf!("确认移除 {} 个？", sel_n))
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .fill(theme::ERR)
+                            .rounding(egui::Rounding::same(6.0))
+                            .small(),
+                        )
+                    } else {
+                        theme::small_danger_button_enabled(
+                            ui,
+                            sel_n > 0 && !busy_now,
+                            icons::TRASH,
+                            i18n::t("批量移除"),
+                        )
+                    };
                     let rem_resp = rem_resp.on_disabled_hover_text(if busy_now {
                         i18n::t("正在启动、切换、测速或调优中，稍后再批量移除")
                     } else {
@@ -1126,6 +1185,7 @@ impl App {
                 }
             }
             if do_batch_rescan_comp {
+                script::invalidate_companion_dir_snapshot();
                 let prev_models = self.model_store.models.clone();
                 let mut linked = 0usize;
                 let mut cleared = 0usize;

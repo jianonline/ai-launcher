@@ -1374,8 +1374,10 @@ mod native_proc_probe {
         let rel_start = start - base;
         let rel_end = end - base;
         let units: Vec<u16> = buf[rel_start..rel_end]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         utf16_lossy_trimmed(&units)
     }

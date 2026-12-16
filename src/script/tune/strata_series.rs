@@ -31,7 +31,7 @@ pub fn identify_strata_series_from_fields(
     path: &str,
 ) -> Option<StrataSeriesInfo> {
     let arch_low = arch.trim().to_ascii_lowercase();
-    let exe_low = exe.trim().to_ascii_lowercase();
+    let exe_low = exe.trim().replace('\\', "/").to_ascii_lowercase();
     let parent = std::path::Path::new(path.trim())
         .parent()
         .and_then(|p| p.file_name())
@@ -53,12 +53,24 @@ pub fn identify_strata_series_from_fields(
         || low.contains("q4-lite")
         || (arch_low == "qwen4exp" && low.contains("35b") && low.contains("a3b"));
     if is_qwen4 {
-        const QWEN4_BUILDS: [&str; 12] = [
+        const QWEN4_BUILDS: &[&str] = &[
+            "UkisAI-GSQ-RCO-IQ3_XXS",
+            "UkisAI-GSQ-RCO-IQ3_S",
+            "UkisAI-GSQ-RCO-Q2_K_XL",
+            "UkisAI-GSQ-RCO-IQ2_S",
+            "GSQ-RCO-IQ3_XXS-abliterated",
+            "GSQ-RCO-IQ2_S-abliterated",
+            "GSQ-RCO-Q3_K_XXS",
+            "GSQ-RCO-Q3_K_XL",
+            "GSQ-RCO-Q3_K",
+            "GSQ-RCO-Q4_K_S",
+            "GSQ-RCO-Q2_K_XL",
             "GSQ-RCO-IQ3_XXS",
             "GSQ-RCO-IQ3_S",
             "GSQ-RCO-IQ2_S",
             "UD-IQ3_XXS",
             "UD-Q4_K_XL",
+            "UD-Q4_K_M",
             "UD-IQ4_XS",
             "UD-Q5_K_XL",
             "UD-Q6_K_XL",
@@ -67,14 +79,34 @@ pub fn identify_strata_series_from_fields(
             "Balanced",
             "Ultra",
         ];
-        let cli_build = QWEN4_BUILDS
-            .into_iter()
+        let mut cli_build = QWEN4_BUILDS
+            .iter()
+            .copied()
             .find(|b| contains_ci(&combined, b));
+        if low.contains("swift") && !low.contains("abliterated") {
+            cli_build = match cli_build {
+                Some("GSQ-RCO-IQ3_XXS") => Some("UkisAI-GSQ-RCO-IQ3_XXS"),
+                Some("GSQ-RCO-IQ3_S") => Some("UkisAI-GSQ-RCO-IQ3_S"),
+                Some("GSQ-RCO-Q2_K_XL") => Some("UkisAI-GSQ-RCO-Q2_K_XL"),
+                Some("GSQ-RCO-IQ2_S") => Some("UkisAI-GSQ-RCO-IQ2_S"),
+                other => other,
+            };
+        }
+        let is_standalone_q4_lite = exe_low == "strata-q4-lite"
+            || exe_low == "strata-q4-lite.exe"
+            || exe_low.contains("strata-q4-lite/strata-q4-lite")
+            || exe_low.ends_with("/strata-q4-lite")
+            || exe_low.ends_with("/strata-q4-lite.exe");
+        let engine_tag = if is_standalone_q4_lite {
+            "q4-lite 独立".to_string()
+        } else {
+            "主引擎".to_string()
+        };
         return Some(StrataSeriesInfo {
             series: "Qwen4-35B-A3B".to_string(),
             component: "strata-q4-lite".to_string(),
             shape: "q4_lite".to_string(),
-            engine_tag: "q4_lite 专用".to_string(),
+            engine_tag,
             cli_family: Some("qwen4-35b-a3b"),
             cli_build,
         });
@@ -253,11 +285,14 @@ pub fn identify_strata_config(cfg_path: &Path) -> Option<StrataSeriesInfo> {
         .unwrap_or_default();
     let mut arg_model = "";
     let mut arg_native = "";
+    let mut arg_ple = "";
     for pair in args_strs.windows(2) {
         if pair[0] == "--model" && arg_model.is_empty() {
             arg_model = pair[1].trim();
         } else if pair[0] == "--native" && arg_native.is_empty() {
             arg_native = pair[1].trim();
+        } else if pair[0] == "--ple-gguf" && arg_ple.is_empty() {
+            arg_ple = pair[1].trim();
         }
     }
     let shard1 = v
@@ -267,11 +302,22 @@ pub fn identify_strata_config(cfg_path: &Path) -> Option<StrataSeriesInfo> {
         .unwrap_or("");
     let dir = v.get("own_gguf_dir").and_then(|x| x.as_str()).unwrap_or("");
     let fname_fallback = cfg_path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
-    let display = format!(
+    let has_qwen4_hint = v.as_object().is_some_and(|obj| {
+        obj.contains_key("qwen4_mtp")
+            || obj.contains_key("qwen4_mtp_mode")
+            || obj.contains_key("qwen4_mtp_spec")
+            || obj.contains_key("qwen4_ple")
+            || obj.contains_key("qwen4_loop")
+            || obj.contains_key("qwen4_ngram")
+    }) || arg_ple.to_ascii_lowercase().contains("qwen4");
+    let mut display = format!(
         "{} {} {} {} {} {} {} {}",
         family, model, model_name, shape_title, display_name, base_family, base_model, fname_fallback
     );
-    let path_hint = [arg_model, arg_native, shard1, dir]
+    if has_qwen4_hint && !display.to_ascii_lowercase().contains("qwen4-35b-a3b") {
+        display.push_str(" qwen4-35b-a3b");
+    }
+    let path_hint = [arg_model, arg_native, shard1, dir, arg_ple]
         .into_iter()
         .find(|s| !s.trim().is_empty())
         .unwrap_or_else(|| cfg_path.to_str().unwrap_or(""));
@@ -347,17 +393,42 @@ pub struct Qwen4RouteResolution {
     pub resolved_component: &'static str,
 }
 
+/// 判断已安装的 `StrataEngine` 是否实际包含独立的 `strata-q4-lite` 可执行文件。
+/// Strata 0.2.32+ 非 AMD 平台已移除 `strata-q4-lite` 二进制，统一由主 `strata` 承担。
+pub fn engine_has_standalone_q4_lite(e: &crate::system::StrataEngine) -> bool {
+    if e.shape != "q4_lite" && !e.component_id.eq_ignore_ascii_case("strata-q4-lite") {
+        return false;
+    }
+    if e.programs
+        .iter()
+        .any(|p| p.to_ascii_lowercase().starts_with("strata-q4-lite"))
+    {
+        return true;
+    }
+    if !e.programs.is_empty()
+        && e.programs
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("strata") || p.eq_ignore_ascii_case("strata.exe"))
+    {
+        return false;
+    }
+    true
+}
+
 /// 结合用户指定的 Qwen4 路由（`""` 自动 / `"main"` 主引擎 RAM 卸载 / `"q4_lite"` 独立引擎）与本机已安装的 Strata 组件，
 /// 在目标组件缺失但另一路由可用时自动回落，避免启动直接报错。
 pub fn resolve_qwen4_strata_route(
     requested_route: &str,
     engines: &[crate::system::StrataEngine],
 ) -> Qwen4RouteResolution {
-    let has_q4_lite = engines.iter().any(|e| {
-        e.shape == "q4_lite" || e.component_id.eq_ignore_ascii_case("strata-q4-lite")
-    });
+    let has_q4_lite = engines.iter().any(engine_has_standalone_q4_lite);
     let has_main = engines.iter().any(|e| {
-        e.shape.is_empty() || e.component_id.eq_ignore_ascii_case("strata-engine")
+        e.shape.is_empty()
+            || e.component_id.eq_ignore_ascii_case("strata-engine")
+            || (e.shape == "q4_lite"
+                && e.programs
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case("strata") || p.eq_ignore_ascii_case("strata.exe")))
     });
     match requested_route.trim().to_ascii_lowercase().as_str() {
         "main" => {
@@ -395,8 +466,10 @@ pub fn resolve_qwen4_strata_route(
                 Qwen4RouteResolution {
                     env_val: Some("1"),
                     fallback_note: Some(
-                        crate::i18n::t("未检测到 strata-q4-lite，已自动回落到主引擎 strata-engine")
-                            .to_string(),
+                        crate::i18n::t(
+                            "未检测到 strata-q4-lite（Strata 0.2.32+ 非 AMD 已并入主引擎），已自动回落到主引擎 strata",
+                        )
+                        .to_string(),
                     ),
                     resolved_component: "strata-engine",
                 }
@@ -413,8 +486,10 @@ pub fn resolve_qwen4_strata_route(
                 Qwen4RouteResolution {
                     env_val: Some("1"),
                     fallback_note: Some(
-                        crate::i18n::t("未检测到 strata-q4-lite，已自动回落到主引擎 strata-engine")
-                            .to_string(),
+                        crate::i18n::t(
+                            "未检测到 strata-q4-lite（Strata 0.2.32+ 非 AMD 已并入主引擎），已自动回落到主引擎 strata",
+                        )
+                        .to_string(),
                     ),
                     resolved_component: "strata-engine",
                 }

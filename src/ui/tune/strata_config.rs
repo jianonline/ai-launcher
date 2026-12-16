@@ -1,6 +1,6 @@
 //! Strata 运行配置高级参数（资源/投机/Qwen4 伴随组件）、视觉配置与自动调参。
 
-use super::{mmproj_missing_warn, param_label};
+use super::{mmproj_missing_warn, tune_label_width, tune_row, tune_row_plain};
 use crate::*;
 
 impl App {
@@ -57,6 +57,11 @@ impl App {
             || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.bench_running;
         let has_qwen4_extra = !self.strata_extra_cfg.ple_gguf.trim().is_empty()
+            || !self.strata_extra_cfg.qwen4_ple.trim().is_empty()
+            || !self.strata_extra_cfg.ple_io.trim().is_empty()
+            || !self.strata_extra_cfg.pcie_frac.trim().is_empty()
+            || !self.strata_extra_cfg.batch.trim().is_empty()
+            || self.strata_extra_cfg.kv_grow
             || !self.strata_extra_cfg.qwen4_mtp.trim().is_empty()
             || !self.strata_extra_cfg.dflash.trim().is_empty()
             || !self.strata_extra_cfg.ngram.trim().is_empty()
@@ -68,515 +73,633 @@ impl App {
             || !self.strata_extra_cfg.env_vars.trim().is_empty();
         let cfg_comps = strata_cfg_companions_cached(ui.ctx(), &cfg_path);
         let extra_busy_tip = i18n::t("正在执行引擎、调优或压测任务，请稍候");
+        let legacy_q4_no_bin = strata_cfg_legacy_q4_cached(ui.ctx(), &cfg_path)
+            && self
+                .strata_engines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|engines| !engines.iter().any(script::engine_has_standalone_q4_lite));
         egui::CollapsingHeader::new(i18n::t("Strata 运行配置高级参数（资源与投机）"))
             .id_salt(format!("strata_cfg_extra_{}", salt_key))
             .default_open(has_qwen4_extra)
             .show(ui, |ui| {
+                if legacy_q4_no_bin {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t(
+                                "此配置仍指向旧版 strata-q4-lite；Strata 0.2.32+ 非 AMD 已并入主引擎，可运行 strata models move-to-main 零下载迁移",
+                            ))
+                            .size(11.5)
+                            .color(theme::readable_accent(theme::WARN, th.dark)),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                }
+                let lw = tune_label_width(ui);
                 ui.add_enabled_ui(!extra_mut_busy, |ui| {
-                egui::Grid::new(format!("strata_cfg_extra_grid_{}", salt_key))
-                    .num_columns(2)
-                    .spacing([10.0, 8.0])
-                    .show(ui, |ui| {
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("显存预留 (vram_reserve_mib)"),
                                 i18n::t("为系统桌面与其它程序预留的显存容量（MiB，如 1024），避免显存吃满卡顿"),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.vram_reserve_mib)
+                                            .desired_width(120.0)
+                                            .hint_text("1024"),
+                                    );
+                                },
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.vram_reserve_mib)
-                                    .desired_width(120.0)
-                                    .hint_text("1024"),
-                            );
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("资源档位 (ui_resource_profile)"),
                                 i18n::t("Strata 原生 UI 的资源调度预设：performance 性能优先 / balanced 均衡 / memory 省内存"),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (v, l) in [
+                                            ("", i18n::t("引擎默认")),
+                                            ("performance", "performance"),
+                                            ("balanced", "balanced"),
+                                            ("memory", "memory"),
+                                        ] {
+                                            if theme::pill(ui, l, self.strata_extra_cfg.resource_profile.trim().eq_ignore_ascii_case(v)).clicked() {
+                                                self.strata_extra_cfg.resource_profile = v.to_string();
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                for (v, l) in [
-                                    ("", i18n::t("引擎默认")),
-                                    ("performance", "performance"),
-                                    ("balanced", "balanced"),
-                                    ("memory", "memory"),
-                                ] {
-                                    if theme::pill(ui, l, self.strata_extra_cfg.resource_profile.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        self.strata_extra_cfg.resource_profile = v.to_string();
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("投机步数 (--spec)"),
                                 i18n::t("每次投机解码向前猜测的 token 步数（如 4），越大潜在加速越高但校验开销增加"),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec)
+                                            .desired_width(120.0)
+                                            .hint_text(i18n::t("如 4")),
+                                    );
+                                },
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec)
-                                    .desired_width(120.0)
-                                    .hint_text(i18n::t("如 4")),
-                            );
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("投机概率阈值 (--spec-min-p)"),
                                 i18n::t("草稿 token 的最小置信概率阈值（如 0.5），越高越保守、接受率越稳"),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec_min_p)
+                                            .desired_width(120.0)
+                                            .hint_text(i18n::t("如 0.5")),
+                                    );
+                                },
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec_min_p)
-                                    .desired_width(120.0)
-                                    .hint_text(i18n::t("如 0.5")),
-                            );
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("专家缓存 (--expert-cache)"),
                                 i18n::t("MoE 活跃专家在显存中的缓存策略（auto 自动 / on / off 或指定大小）"),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.expert_cache)
+                                            .desired_width(120.0)
+                                            .hint_text("auto"),
+                                    );
+                                },
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.expert_cache)
-                                    .desired_width(120.0)
-                                    .hint_text("auto"),
-                            );
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("预填策略 (--prefill)"),
                                 i18n::t("长提示词预填（Prefill）调度模式（常用 auto）"),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.prefill)
+                                            .desired_width(120.0)
+                                            .hint_text("auto"),
+                                    );
+                                },
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_extra_cfg.prefill)
-                                    .desired_width(120.0)
-                                    .hint_text("auto"),
-                            );
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("思考开关 (thinking)"),
                                 i18n::t("控制 Qwen4 等支持原生思考开关的配置（on 开启 / off 关闭）"),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (v, l) in [
+                                            ("", i18n::t("引擎默认")),
+                                            ("on", "on"),
+                                            ("off", "off"),
+                                        ] {
+                                            if theme::pill(ui, l, self.strata_extra_cfg.thinking.trim().eq_ignore_ascii_case(v)).clicked() {
+                                                self.strata_extra_cfg.thinking = v.to_string();
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                for (v, l) in [
-                                    ("", i18n::t("引擎默认")),
-                                    ("on", "on"),
-                                    ("off", "off"),
-                                ] {
-                                    if theme::pill(ui, l, self.strata_extra_cfg.thinking.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        self.strata_extra_cfg.thinking = v.to_string();
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("推理强度 (effort)"),
                                 i18n::t("思考推理强度档位（off / low / medium / high / xhigh）"),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (v, l) in [
+                                            ("", i18n::t("引擎默认")),
+                                            ("off", "off"),
+                                            ("low", "low"),
+                                            ("medium", "medium"),
+                                            ("high", "high"),
+                                            ("xhigh", "xhigh"),
+                                        ] {
+                                            if theme::pill(ui, l, self.strata_extra_cfg.effort.trim().eq_ignore_ascii_case(v)).clicked() {
+                                                self.strata_extra_cfg.effort = v.to_string();
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                for (v, l) in [
-                                    ("", i18n::t("引擎默认")),
-                                    ("off", "off"),
-                                    ("low", "low"),
-                                    ("medium", "medium"),
-                                    ("high", "high"),
-                                    ("xhigh", "xhigh"),
-                                ] {
-                                    if theme::pill(ui, l, self.strata_extra_cfg.effort.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        self.strata_extra_cfg.effort = v.to_string();
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("Qwen4 MTP 模式 (qwen4_mtp_mode)"),
-                                i18n::t("Qwen4 多步预测草稿模式（auto 自动 / on 开启 / off 关闭）及步数 qwen4_mtp_spec（推荐 3）"),
+                                i18n::t("Qwen4 多步预测草稿模式（auto 自动 / on 开启 / off 关闭；与 drafting 联动）及步数 qwen4_mtp_spec（24GB 及以下推荐 3，32GB+ 可试 4）"),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (v, l) in [
+                                            ("", i18n::t("引擎默认")),
+                                            ("auto", "auto"),
+                                            ("on", "on"),
+                                            ("off", "off"),
+                                        ] {
+                                            if theme::pill(ui, l, self.strata_extra_cfg.qwen4_mtp_mode.trim().eq_ignore_ascii_case(v)).clicked() {
+                                                self.strata_extra_cfg.qwen4_mtp_mode = v.to_string();
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(egui::RichText::new("qwen4_mtp_spec").weak().size(11.0));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.qwen4_mtp_spec)
+                                                .desired_width(48.0)
+                                                .hint_text("3"),
+                                        );
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                for (v, l) in [
-                                    ("", i18n::t("引擎默认")),
-                                    ("auto", "auto"),
-                                    ("on", "on"),
-                                    ("off", "off"),
-                                ] {
-                                    if theme::pill(ui, l, self.strata_extra_cfg.qwen4_mtp_mode.trim().eq_ignore_ascii_case(v)).clicked() {
-                                        self.strata_extra_cfg.qwen4_mtp_mode = v.to_string();
-                                    }
-                                }
-                                ui.add_space(6.0);
-                                ui.label(egui::RichText::new("qwen4_mtp_spec").weak().size(11.0));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.qwen4_mtp_spec)
-                                        .desired_width(48.0)
-                                        .hint_text("3"),
-                                );
-                            });
-                            ui.end_row();
 
                             let mtp_row_lbl = if self.strata_extra_cfg.mtp_uses_cli_flag {
                                 i18n::t("MTP 路径 (--mtp)")
                             } else {
                                 i18n::t("Qwen4 MTP 文件 (qwen4_mtp)")
                             };
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 mtp_row_lbl,
                                 i18n::t("Qwen4 / Strata MTP 草稿权重文件（*-MTP.strata）或运行时目录（如 mtp-rt-* / mtp/rt）路径"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        let p = self.strata_extra_cfg.qwen4_mtp.trim();
+                                        let btns_w = if p.is_empty() { 150.0 } else { 245.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.qwen4_mtp)
+                                                .desired_width((ui.available_width() - btns_w).clamp(100.0, 320.0))
+                                                .hint_text(i18n::t("可选，*-MTP.strata 或 mtp-rt-* 目录")),
+                                        );
+                                        if ui
+                                            .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
+                                            .clicked()
+                                        {
+                                            pick_extra_file = Some(0);
+                                        }
+                                        if ui
+                                            .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("选目录…")))
+                                            .clicked()
+                                        {
+                                            pick_extra_mtp_dir = true;
+                                        }
+                                        if !self.strata_extra_cfg.qwen4_mtp.trim().is_empty()
+                                            && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
+                                        {
+                                            self.strata_extra_cfg.qwen4_mtp.clear();
+                                        }
+                                        let p = self.strata_extra_cfg.qwen4_mtp.trim();
+                                        if !p.is_empty() {
+                                            if path_exists_cached(p) {
+                                                ui.colored_label(ok_col, "✓");
+                                            } else {
+                                                ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.qwen4_mtp)
-                                        .desired_width(
-                                            (ui.available_width() - 230.0)
-                                                .clamp(100.0, 280.0)
-                                                .min((ui.available_width() - 8.0).max(80.0)),
-                                        )
-                                        .hint_text(i18n::t("可选，*-MTP.strata 或 mtp-rt-* 目录")),
-                                );
-                                if ui
-                                    .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
-                                    .clicked()
-                                {
-                                    pick_extra_file = Some(0);
-                                }
-                                if ui
-                                    .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("选目录…")))
-                                    .clicked()
-                                {
-                                    pick_extra_mtp_dir = true;
-                                }
-                                if !self.strata_extra_cfg.qwen4_mtp.trim().is_empty()
-                                    && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
-                                {
-                                    self.strata_extra_cfg.qwen4_mtp.clear();
-                                }
-                                let p = self.strata_extra_cfg.qwen4_mtp.trim();
-                                if !p.is_empty() {
-                                    if path_exists_cached(p) {
-                                        ui.colored_label(ok_col, "✓");
-                                    } else {
-                                        ui.colored_label(err_col, i18n::t("⚠ 缺失"));
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("PLE 权重 (--ple-gguf)"),
                                 i18n::t("Qwen4 Per-Layer Embeddings 权重文件（*-PLE-*.gguf）路径"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        let p = self.strata_extra_cfg.ple_gguf.trim();
+                                        let btns_w = if p.is_empty() { 80.0 } else { 175.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.ple_gguf)
+                                                .desired_width((ui.available_width() - btns_w).clamp(100.0, 340.0))
+                                                .hint_text(i18n::t("可选，*-PLE-*.gguf 路径")),
+                                        );
+                                        if ui
+                                            .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
+                                            .clicked()
+                                        {
+                                            pick_extra_file = Some(1);
+                                        }
+                                        if !self.strata_extra_cfg.ple_gguf.trim().is_empty()
+                                            && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
+                                        {
+                                            self.strata_extra_cfg.ple_gguf.clear();
+                                        }
+                                        let p = self.strata_extra_cfg.ple_gguf.trim();
+                                        if !p.is_empty() {
+                                            if file_exists_cached(p) {
+                                                ui.colored_label(ok_col, "✓");
+                                            } else {
+                                                ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.ple_gguf)
-                                        .desired_width(
-                                            (ui.available_width() - 170.0)
-                                                .clamp(100.0, 300.0)
-                                                .min((ui.available_width() - 8.0).max(80.0)),
-                                        )
-                                        .hint_text(i18n::t("可选，*-PLE-*.gguf 路径")),
-                                );
-                                if ui
-                                    .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
-                                    .clicked()
-                                {
-                                    pick_extra_file = Some(1);
-                                }
-                                if !self.strata_extra_cfg.ple_gguf.trim().is_empty()
-                                    && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
-                                {
-                                    self.strata_extra_cfg.ple_gguf.clear();
-                                }
-                                let p = self.strata_extra_cfg.ple_gguf.trim();
-                                if !p.is_empty() {
-                                    if file_exists_cached(p) {
-                                        ui.colored_label(ok_col, "✓");
-                                    } else {
-                                        ui.colored_label(err_col, i18n::t("⚠ 缺失"));
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
+                                i18n::t("Qwen4 词表精度 (qwen4_ple)"),
+                                i18n::t("Strata 0.2.32+ GSQ-RCO 可选词表精度：default 为标准 8-bit，bf16 为全精度 BF16 词表（约 41 GB）"),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (v, l) in [
+                                            ("", i18n::t("引擎默认")),
+                                            ("default", i18n::t("标准 8-bit")),
+                                            ("bf16", "BF16 (~41 GB)"),
+                                        ] {
+                                            if theme::pill(
+                                                ui,
+                                                l,
+                                                self.strata_extra_cfg.qwen4_ple.trim().eq_ignore_ascii_case(v),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.strata_extra_cfg.qwen4_ple = v.to_string();
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+
+                            tune_row(
+                                ui,
+                                lw,
+                                i18n::t("PLE 读取模式 (--ple-io)"),
+                                i18n::t("静态词表的磁盘读取方式：direct（绕过系统缓存直读）/ mmap / ram（常驻内存）"),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (v, l) in [
+                                            ("", i18n::t("引擎默认")),
+                                            ("direct", "direct"),
+                                            ("mmap", "mmap"),
+                                            ("ram", "ram"),
+                                        ] {
+                                            if theme::pill(
+                                                ui,
+                                                l,
+                                                self.strata_extra_cfg.ple_io.trim().eq_ignore_ascii_case(v),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.strata_extra_cfg.ple_io = v.to_string();
+                                            }
+                                        }
+                                    });
+                                },
+                            );
+
+                            tune_row(
+                                ui,
+                                lw,
+                                i18n::t("PCIe 专家搬运占比 (--pcie-frac)"),
+                                i18n::t("显存未命中专家经 PCIe 实时搬运到 GPU 计算的比例上限（如 0.5 或 1）"),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.pcie_frac)
+                                            .desired_width(120.0)
+                                            .hint_text("0.5"),
+                                    );
+                                },
+                            );
+
+                            tune_row(
+                                ui,
+                                lw,
+                                i18n::t("批处理窗口 (--batch)"),
+                                i18n::t("主引擎并发槽位/批处理窗口大小（如 2~8；留空由显存与上下文自动决定）"),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.batch)
+                                                .desired_width(120.0)
+                                                .hint_text(i18n::t("自动（如 2~8）")),
+                                        );
+                                        ui.checkbox(
+                                            &mut self.strata_extra_cfg.kv_grow,
+                                            i18n::t("按需增长 KV 显存 (--kv-grow)"),
+                                        );
+                                    });
+                                },
+                            );
+
+                            tune_row(
+                                ui,
+                                lw,
                                 i18n::t("N-gram 权重 (--ngram)"),
                                 i18n::t("Qwen4 N-gram 词表/加速权重文件（*-ngram* / *-ngrm*）路径"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        let p = self.strata_extra_cfg.ngram.trim();
+                                        let btns_w = if p.is_empty() { 80.0 } else { 175.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.ngram)
+                                                .desired_width((ui.available_width() - btns_w).clamp(100.0, 340.0))
+                                                .hint_text(i18n::t("可选，*-ngram* / *-ngrm* 路径")),
+                                        );
+                                        if ui
+                                            .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
+                                            .clicked()
+                                        {
+                                            pick_extra_file = Some(2);
+                                        }
+                                        if !self.strata_extra_cfg.ngram.trim().is_empty()
+                                            && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
+                                        {
+                                            self.strata_extra_cfg.ngram.clear();
+                                        }
+                                        let p = self.strata_extra_cfg.ngram.trim();
+                                        if !p.is_empty() {
+                                            if file_exists_cached(p) {
+                                                ui.colored_label(ok_col, "✓");
+                                            } else {
+                                                ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.ngram)
-                                        .desired_width(
-                                            (ui.available_width() - 170.0)
-                                                .clamp(100.0, 300.0)
-                                                .min((ui.available_width() - 8.0).max(80.0)),
-                                        )
-                                        .hint_text(i18n::t("可选，*-ngram* / *-ngrm* 路径")),
-                                );
-                                if ui
-                                    .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
-                                    .clicked()
-                                {
-                                    pick_extra_file = Some(2);
-                                }
-                                if !self.strata_extra_cfg.ngram.trim().is_empty()
-                                    && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
-                                {
-                                    self.strata_extra_cfg.ngram.clear();
-                                }
-                                let p = self.strata_extra_cfg.ngram.trim();
-                                if !p.is_empty() {
-                                    if file_exists_cached(p) {
-                                        ui.colored_label(ok_col, "✓");
-                                    } else {
-                                        ui.colored_label(err_col, i18n::t("⚠ 缺失"));
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("DFlash2 权重 (--dflash)"),
                                 i18n::t("Strata 0.2.29+ 可选 DFlash2 投机草稿模型（如 Qwen4-35B-A3B-Dflash2）路径"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        let p = self.strata_extra_cfg.dflash.trim();
+                                        let btns_w = if p.is_empty() { 80.0 } else { 175.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.dflash)
+                                                .desired_width((ui.available_width() - btns_w).clamp(100.0, 340.0))
+                                                .hint_text(i18n::t("可选，*dflash2* 权重路径")),
+                                        );
+                                        if ui
+                                            .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
+                                            .clicked()
+                                        {
+                                            pick_extra_file = Some(3);
+                                        }
+                                        if !self.strata_extra_cfg.dflash.trim().is_empty()
+                                            && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
+                                        {
+                                            self.strata_extra_cfg.dflash.clear();
+                                        }
+                                        let p = self.strata_extra_cfg.dflash.trim();
+                                        if !p.is_empty() {
+                                            if file_exists_cached(p) {
+                                                ui.colored_label(ok_col, "✓");
+                                            } else {
+                                                ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.dflash)
-                                        .desired_width(
-                                            (ui.available_width() - 170.0)
-                                                .clamp(100.0, 300.0)
-                                                .min((ui.available_width() - 8.0).max(80.0)),
-                                        )
-                                        .hint_text(i18n::t("可选，*dflash2* 权重路径")),
-                                );
-                                if ui
-                                    .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
-                                    .clicked()
-                                {
-                                    pick_extra_file = Some(3);
-                                }
-                                if !self.strata_extra_cfg.dflash.trim().is_empty()
-                                    && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
-                                {
-                                    self.strata_extra_cfg.dflash.clear();
-                                }
-                                let p = self.strata_extra_cfg.dflash.trim();
-                                if !p.is_empty() {
-                                    if file_exists_cached(p) {
-                                        ui.colored_label(ok_col, "✓");
-                                    } else {
-                                        ui.colored_label(err_col, i18n::t("⚠ 缺失"));
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("DFlash2 置信阈值 / 窗口上限"),
-                                i18n::t("--draft-conf 推荐 0.35；--draft-cap 为单步最大草稿窗口（默认 6）"),
+                                i18n::t("--draft-conf 推荐 0.35~0.5；--draft-cap 为单步最大草稿窗口（默认 6 或 8）"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.draft_conf)
+                                                .desired_width(80.0)
+                                                .hint_text("0.35"),
+                                        );
+                                        ui.label(egui::RichText::new("--draft-cap").weak().size(11.0));
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.draft_cap)
+                                                .desired_width(70.0)
+                                                .hint_text("6"),
+                                        );
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.draft_conf)
-                                        .desired_width(80.0)
-                                        .hint_text("0.35"),
-                                );
-                                ui.label(egui::RichText::new("--draft-cap").weak().size(11.0));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.draft_cap)
-                                        .desired_width(70.0)
-                                        .hint_text("6"),
-                                );
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("Expert 路由表 (--expert-profile)"),
                                 i18n::t("MoE 专家路由统计文件（expert-profile-*.bin）路径，用于加速专家缓存预热与路由命中"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        let p = self.strata_extra_cfg.expert_profile.trim();
+                                        let btns_w = if p.is_empty() { 80.0 } else { 175.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.expert_profile)
+                                                .desired_width((ui.available_width() - btns_w).clamp(100.0, 340.0))
+                                                .hint_text(i18n::t("可选，expert-profile-*.bin 路径")),
+                                        );
+                                        if ui
+                                            .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
+                                            .clicked()
+                                        {
+                                            pick_extra_file = Some(4);
+                                        }
+                                        if !self.strata_extra_cfg.expert_profile.trim().is_empty()
+                                            && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
+                                        {
+                                            self.strata_extra_cfg.expert_profile.clear();
+                                        }
+                                        let p = self.strata_extra_cfg.expert_profile.trim();
+                                        if !p.is_empty() {
+                                            if file_exists_cached(p) {
+                                                ui.colored_label(ok_col, "✓");
+                                            } else {
+                                                ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.expert_profile)
-                                        .desired_width(
-                                            (ui.available_width() - 170.0)
-                                                .clamp(100.0, 300.0)
-                                                .min((ui.available_width() - 8.0).max(80.0)),
-                                        )
-                                        .hint_text(i18n::t("可选，expert-profile-*.bin 路径")),
-                                );
-                                if ui
-                                    .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
-                                    .clicked()
-                                {
-                                    pick_extra_file = Some(4);
-                                }
-                                if !self.strata_extra_cfg.expert_profile.trim().is_empty()
-                                    && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
-                                {
-                                    self.strata_extra_cfg.expert_profile.clear();
-                                }
-                                let p = self.strata_extra_cfg.expert_profile.trim();
-                                if !p.is_empty() {
-                                    if file_exists_cached(p) {
-                                        ui.colored_label(ok_col, "✓");
-                                    } else {
-                                        ui.colored_label(err_col, i18n::t("⚠ 缺失"));
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("Pack 目录 (--pack)"),
                                 i18n::t("Strata 模型 pack 目录路径（含 tokenizer/manifest 等元信息）"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        let p = self.strata_extra_cfg.pack.trim();
+                                        let btns_w = if p.is_empty() { 90.0 } else { 185.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.pack)
+                                                .desired_width((ui.available_width() - btns_w).clamp(100.0, 340.0))
+                                                .hint_text(i18n::t("可选，pack 目录路径")),
+                                        );
+                                        if ui
+                                            .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("选目录…")))
+                                            .clicked()
+                                        {
+                                            pick_extra_pack_dir = true;
+                                        }
+                                        if !self.strata_extra_cfg.pack.trim().is_empty()
+                                            && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
+                                        {
+                                            self.strata_extra_cfg.pack.clear();
+                                        }
+                                        let p = self.strata_extra_cfg.pack.trim();
+                                        if !p.is_empty() {
+                                            if path_exists_cached(p) {
+                                                ui.colored_label(ok_col, "✓");
+                                            } else {
+                                                ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.pack)
-                                        .desired_width(
-                                            (ui.available_width() - 170.0)
-                                                .clamp(100.0, 300.0)
-                                                .min((ui.available_width() - 8.0).max(80.0)),
-                                        )
-                                        .hint_text(i18n::t("可选，pack 目录路径")),
-                                );
-                                if ui
-                                    .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("选目录…")))
-                                    .clicked()
-                                {
-                                    pick_extra_pack_dir = true;
-                                }
-                                if !self.strata_extra_cfg.pack.trim().is_empty()
-                                    && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
-                                {
-                                    self.strata_extra_cfg.pack.clear();
-                                }
-                                let p = self.strata_extra_cfg.pack.trim();
-                                if !p.is_empty() {
-                                    if path_exists_cached(p) {
-                                        ui.colored_label(ok_col, "✓");
-                                    } else {
-                                        ui.colored_label(err_col, i18n::t("⚠ 缺失"));
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("Native / Dense 权重"),
                                 i18n::t("--native 与 --native-dense-gguf 对应的主干 / 稠密层权重文件路径（Qwen4 GSQ-RCO 使用）"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("--native").weak().size(11.0));
+                                        let was_empty = self.strata_extra_cfg.native_gguf.trim().is_empty();
+                                        let extra_w = if was_empty { 64.0 } else { 114.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.native_gguf)
+                                                .desired_width((ui.available_width() - extra_w).clamp(100.0, 320.0))
+                                                .hint_text(i18n::t("可选，trunk*.gguf / 主权重路径")),
+                                        );
+                                        let p = self.strata_extra_cfg.native_gguf.trim();
+                                        if !p.is_empty() {
+                                            if file_exists_cached(p) {
+                                                ui.colored_label(ok_col, "✓");
+                                            } else {
+                                                ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("--native-dense-gguf").weak().size(11.0));
+                                        let was_empty = self.strata_extra_cfg.native_dense_gguf.trim().is_empty();
+                                        let extra_w = if was_empty { 132.0 } else { 182.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.native_dense_gguf)
+                                                .desired_width((ui.available_width() - extra_w).clamp(90.0, 280.0))
+                                                .hint_text(i18n::t("可选，稠密层 .gguf 路径")),
+                                        );
+                                        let p = self.strata_extra_cfg.native_dense_gguf.trim();
+                                        if !p.is_empty() {
+                                            if file_exists_cached(p) {
+                                                ui.colored_label(ok_col, "✓");
+                                            } else {
+                                                ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.vertical(|ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(egui::RichText::new("--native").weak().size(11.0));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.native_gguf)
-                                            .desired_width(
-                                                (ui.available_width() - 120.0)
-                                                    .clamp(100.0, 300.0)
-                                                    .min((ui.available_width() - 8.0).max(80.0)),
-                                            )
-                                            .hint_text(i18n::t("可选，trunk*.gguf / 主权重路径")),
-                                    );
-                                    let p = self.strata_extra_cfg.native_gguf.trim();
-                                    if !p.is_empty() {
-                                        if file_exists_cached(p) {
-                                            ui.colored_label(ok_col, "✓");
-                                        } else {
-                                            ui.colored_label(err_col, i18n::t("⚠ 缺失"));
-                                        }
-                                    }
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(egui::RichText::new("--native-dense-gguf").weak().size(11.0));
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.native_dense_gguf)
-                                            .desired_width(
-                                                (ui.available_width() - 165.0)
-                                                    .clamp(100.0, 280.0)
-                                                    .min((ui.available_width() - 8.0).max(80.0)),
-                                            )
-                                            .hint_text(i18n::t("可选，稠密层 .gguf 路径")),
-                                    );
-                                    let p = self.strata_extra_cfg.native_dense_gguf.trim();
-                                    if !p.is_empty() {
-                                        if file_exists_cached(p) {
-                                            ui.colored_label(ok_col, "✓");
-                                        } else {
-                                            ui.colored_label(err_col, i18n::t("⚠ 缺失"));
-                                        }
-                                    }
-                                });
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("Tokenizer 目录 (tokenizer)"),
                                 i18n::t("Qwen4 等 Strata 包外置分词器目录路径"),
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        let p = self.strata_extra_cfg.tokenizer.trim();
+                                        let btns_w = if p.is_empty() { 80.0 } else { 175.0 };
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.tokenizer)
+                                                .desired_width((ui.available_width() - btns_w).clamp(100.0, 340.0))
+                                                .hint_text(i18n::t("可选，tokenizer 目录路径")),
+                                        );
+                                        if ui
+                                            .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
+                                            .clicked()
+                                        {
+                                            pick_extra_tok_dir = true;
+                                        }
+                                        if !self.strata_extra_cfg.tokenizer.trim().is_empty()
+                                            && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
+                                        {
+                                            self.strata_extra_cfg.tokenizer.clear();
+                                        }
+                                        let p = self.strata_extra_cfg.tokenizer.trim();
+                                        if !p.is_empty() {
+                                            if path_exists_cached(p) {
+                                                ui.colored_label(ok_col, "✓");
+                                            } else {
+                                                ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                        }
+                                    });
+                                },
                             );
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.strata_extra_cfg.tokenizer)
-                                        .desired_width(
-                                            (ui.available_width() - 170.0)
-                                                .clamp(100.0, 300.0)
-                                                .min((ui.available_width() - 8.0).max(80.0)),
-                                        )
-                                        .hint_text(i18n::t("可选，tokenizer 目录路径")),
-                                );
-                                if ui
-                                    .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
-                                    .clicked()
-                                {
-                                    pick_extra_tok_dir = true;
-                                }
-                                if !self.strata_extra_cfg.tokenizer.trim().is_empty()
-                                    && ui.add_enabled(!extra_mut_busy, egui::Button::new(i18n::t("清除"))).clicked()
-                                {
-                                    self.strata_extra_cfg.tokenizer.clear();
-                                }
-                                let p = self.strata_extra_cfg.tokenizer.trim();
-                                if !p.is_empty() {
-                                    if path_exists_cached(p) {
-                                        ui.colored_label(ok_col, "✓");
-                                    } else {
-                                        ui.colored_label(err_col, i18n::t("⚠ 缺失"));
-                                    }
-                                }
-                            });
-                            ui.end_row();
 
-                            param_label(
+                            tune_row(
                                 ui,
+                                lw,
                                 i18n::t("环境变量 (env)"),
-                                i18n::t("写入运行配置 env 对象的引擎环境变量，每行一条 KEY=VALUE（如 STRATA_ROUTE_TAIL_SKIP=0）"),
+                                i18n::t("写入运行配置 env 对象的引擎环境变量，每行一条 KEY=VALUE（如 STRATA_PCIE_FAST_LINK=1 / STRATA_HIP_MMVQ_IL=1 / STRATA_SOURCE=modelscope）"),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.strata_extra_cfg.env_vars)
+                                            .desired_rows(2)
+                                            .desired_width(ui.available_width().clamp(140.0, 380.0))
+                                            .hint_text("STRATA_PCIE_FAST_LINK=1"),
+                                    );
+                                },
                             );
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.strata_extra_cfg.env_vars)
-                                    .desired_rows(2)
-                                    .desired_width(
-                                        (ui.available_width() - 40.0)
-                                            .clamp(120.0, 360.0)
-                                            .min((ui.available_width() - 8.0).max(80.0)),
-                                    )
-                                    .hint_text("STRATA_ROUTE_TAIL_SKIP=0"),
-                            );
-                            ui.end_row();
-                        });
                 });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
@@ -589,7 +712,7 @@ impl App {
                                 )
                             })
                             .inner
-                            .on_hover_text(i18n::t("扫描主模型同目录及 ngram/ple/mtp 子目录，自动填入未设置的 MTP / PLE / N-gram / Tokenizer"))
+                            .on_hover_text(i18n::t("扫描主模型同目录、ngram/ple/mtp 子目录及已配置模型目录下的可复用组件，自动填入 MTP / PLE / N-gram / Tokenizer"))
                             .on_disabled_hover_text(extra_busy_tip)
                             .clicked()
                         {
@@ -690,7 +813,7 @@ impl App {
                         }
                     });
                 if let Some(mp) = primary_path {
-                    let comps = script::find_model_companions(&mp);
+                    let comps = script::find_model_companions_in_dirs(&mp, &self.config.model_dirs);
                     let mut filled = 0usize;
                     if self.strata_extra_cfg.qwen4_mtp.trim().is_empty() {
                         if let Some(v) = comps.mtp {
@@ -804,10 +927,12 @@ impl App {
         if let Some(ref mut sp) = self.strata_params {
             sp.qwen4_route = reloaded.qwen4_route.clone();
             sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
+            sp.drafting = reloaded.drafting.clone();
         }
         if let Some(ref mut sp) = self.strata_params_saved {
             sp.qwen4_route = reloaded.qwen4_route.clone();
             sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
+            sp.drafting = reloaded.drafting.clone();
         }
         if let Some(mname) = salt_key.strip_prefix("m_") {
             let mkey = format!("m:{}", mname);
@@ -819,6 +944,7 @@ impl App {
             {
                 self.m_edit.qwen4_route = reloaded.qwen4_route.clone();
                 self.m_edit.ram_keep_gib = reloaded.ram_keep_gib.clone();
+                self.m_edit.drafting = reloaded.drafting.clone();
             }
             if let Some(idx) = self
                 .model_store
@@ -827,11 +953,15 @@ impl App {
                 .position(|x| x.name == mname)
             {
                 let prev = self.model_store.models[idx].clone();
-                let changed = apply_strata_env_to_model_params(
+                let mut changed = apply_strata_env_to_model_params(
                     &mut self.model_store.models[idx].params,
                     &reloaded.qwen4_route,
                     &reloaded.ram_keep_gib,
                 );
+                if self.model_store.models[idx].params.drafting != reloaded.drafting {
+                    self.model_store.models[idx].params.drafting = reloaded.drafting.clone();
+                    changed = true;
+                }
                 if changed {
                     let entry = &mut self.model_store.models[idx];
                     if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
@@ -870,114 +1000,114 @@ impl App {
         ui.separator();
         ui.add_space(6.0);
 
+        let tune_lw = tune_label_width(ui);
         ui.add_enabled_ui(!tune_mut_busy, |ui| {
-        egui::Grid::new("strata_tune_grid")
-            .num_columns(2)
-            .spacing([10.0, 8.0])
-            .show(ui, |ui| {
-                ui.label(i18n::t("模式"));
-                ui.horizontal_wrapped(|ui| {
-                    for (v, l) in [
-                        ("quick", i18n::t("quick（约 20 分钟）")),
-                        ("thorough", i18n::t("thorough（最多 2 小时，更准）")),
-                    ] {
-                        if theme::pill(ui, l, self.strata_mode == v).clicked() {
-                            self.strata_mode = v.to_string();
+                tune_row_plain(ui, tune_lw, i18n::t("模式"), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (v, l) in [
+                            ("quick", i18n::t("quick（约 20 分钟）")),
+                            ("thorough", i18n::t("thorough（最多 2 小时，更准）")),
+                        ] {
+                            if theme::pill(ui, l, self.strata_mode == v).clicked() {
+                                self.strata_mode = v.to_string();
+                            }
                         }
-                    }
+                    });
                 });
-                ui.end_row();
 
-                ui.label(i18n::t("目标"));
-                ui.horizontal_wrapped(|ui| {
-                    for (v, l) in [
-                        ("speed", i18n::t("最快")),
-                        ("room", i18n::t("多留显存")),
-                        ("room:2048", i18n::t("留 2G 显存")),
-                    ] {
-                        if theme::pill(ui, l, self.strata_goal == v).clicked() {
-                            self.strata_goal = v.to_string();
+                tune_row_plain(ui, tune_lw, i18n::t("目标"), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (v, l) in [
+                            ("speed", i18n::t("最快")),
+                            ("room", i18n::t("多留显存")),
+                            ("room:2048", i18n::t("留 2G 显存")),
+                        ] {
+                            if theme::pill(ui, l, self.strata_goal == v).clicked() {
+                                self.strata_goal = v.to_string();
+                            }
                         }
-                    }
+                    });
                 });
-                ui.end_row();
 
-                ui.label(i18n::t("用途"));
-                ui.horizontal_wrapped(|ui| {
-                    for (v, l) in [
-                        ("chat", i18n::t("聊天")),
-                        ("coding", i18n::t("写代码（也算长提示词速度）")),
-                    ] {
-                        if theme::pill(ui, l, self.strata_use == v).clicked() {
-                            self.strata_use = v.to_string();
+                tune_row_plain(ui, tune_lw, i18n::t("用途"), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (v, l) in [
+                            ("chat", i18n::t("聊天")),
+                            ("coding", i18n::t("写代码（也算长提示词速度）")),
+                        ] {
+                            if theme::pill(ui, l, self.strata_use == v).clicked() {
+                                self.strata_use = v.to_string();
+                            }
                         }
-                    }
+                    });
                 });
-                ui.end_row();
 
-                param_label(
-                    ui,
-                    i18n::t("视觉"),
-                    i18n::t("启用多模态看图能力；Strata 运行配置支持直接指定任意目录下的 mmproj 文件并选择 GPU/CPU 运行"),
-                );
                 if let Some(cfg_path) = self.strata_cfg_path.clone() {
                     let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                     let mut pick_vis_mmproj = false;
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut self.strata_vision_cfg.enabled, i18n::t("启用视觉"));
-                            ui.add_space(8.0);
-                            ui.label(egui::RichText::new(i18n::t("设备")).weak());
-                            if theme::pill(ui, "CPU", !self.strata_vision_cfg.gpu).clicked() {
-                                self.strata_vision_cfg.gpu = false;
-                            }
-                            if theme::pill(ui, "GPU", self.strata_vision_cfg.gpu).clicked() {
-                                self.strata_vision_cfg.gpu = true;
-                            }
-                            ui.add_space(8.0);
-                            ui.label(egui::RichText::new("max_tokens").weak())
-                                .on_hover_text(i18n::t("视觉编码器单张图片描述最大 token 数（如 300）"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_vision_cfg.max_tokens)
-                                    .desired_width(56.0)
-                                    .hint_text("300"),
-                            );
-                            ui.label(egui::RichText::new("threads").weak())
-                                .on_hover_text(i18n::t("视觉编码器 CPU 推理线程数（如 12）"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_vision_cfg.threads)
-                                    .desired_width(48.0)
-                                    .hint_text("12"),
-                            );
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.strata_vision_cfg.mmproj)
-                                    .desired_width(
-                                        (ui.available_width() - 160.0)
-                                            .clamp(110.0, 340.0)
-                                            .min((ui.available_width() - 8.0).max(80.0)),
-                                    )
-                                    .hint_text(i18n::t("指定任意目录下的 .gguf / .strata 视觉文件路径")),
-                            );
-                            if ui
-                                .add_enabled(!picking && !tune_mut_busy, egui::Button::new(i18n::t("浏览…")))
-                                .on_disabled_hover_text(if picking { i18n::t("文件选择窗口已打开") } else { tune_busy_tip })
-                                .clicked()
-                            {
-                                pick_vis_mmproj = true;
-                            }
-                            if !self.strata_vision_cfg.mmproj.trim().is_empty()
-                                && ui
-                                    .add_enabled(!tune_mut_busy, egui::Button::new(i18n::t("清除")))
-                                    .on_disabled_hover_text(tune_busy_tip)
+                    tune_row(
+                        ui,
+                        tune_lw,
+                        i18n::t("视觉"),
+                        i18n::t("启用多模态看图能力；Strata 运行配置支持直接指定任意目录下的 mmproj 文件并选择 GPU/CPU 运行"),
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut self.strata_vision_cfg.enabled, i18n::t("启用视觉"));
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new(i18n::t("设备")).weak());
+                                if theme::pill(ui, "CPU", !self.strata_vision_cfg.gpu).clicked() {
+                                    self.strata_vision_cfg.gpu = false;
+                                }
+                                if theme::pill(ui, "GPU", self.strata_vision_cfg.gpu).clicked() {
+                                    self.strata_vision_cfg.gpu = true;
+                                }
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("max_tokens").weak())
+                                    .on_hover_text(i18n::t("视觉编码器单张图片描述最大 token 数（如 300）"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_vision_cfg.max_tokens)
+                                        .desired_width(56.0)
+                                        .hint_text("300"),
+                                );
+                                ui.label(egui::RichText::new("threads").weak())
+                                    .on_hover_text(i18n::t("视觉编码器 CPU 推理线程数（如 12）"));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_vision_cfg.threads)
+                                        .desired_width(48.0)
+                                        .hint_text("12"),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let btns_w = if self.strata_vision_cfg.mmproj.trim().is_empty() {
+                                    72.0
+                                } else {
+                                    135.0
+                                };
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.strata_vision_cfg.mmproj)
+                                        .desired_width((ui.available_width() - btns_w).clamp(110.0, 360.0))
+                                        .hint_text(i18n::t("指定任意目录下的 .gguf / .strata 视觉文件路径")),
+                                );
+                                if ui
+                                    .add_enabled(!picking && !tune_mut_busy, egui::Button::new(i18n::t("浏览…")))
+                                    .on_disabled_hover_text(if picking { i18n::t("文件选择窗口已打开") } else { tune_busy_tip })
                                     .clicked()
-                            {
-                                self.strata_vision_cfg.mmproj.clear();
-                            }
-                        });
-                        mmproj_missing_warn(ui, &self.strata_vision_cfg.mmproj);
-                    });
+                                {
+                                    pick_vis_mmproj = true;
+                                }
+                                if !self.strata_vision_cfg.mmproj.trim().is_empty()
+                                    && ui
+                                        .add_enabled(!tune_mut_busy, egui::Button::new(i18n::t("清除")))
+                                        .on_disabled_hover_text(tune_busy_tip)
+                                        .clicked()
+                                {
+                                    self.strata_vision_cfg.mmproj.clear();
+                                }
+                            });
+                            mmproj_missing_warn(ui, &self.strata_vision_cfg.mmproj);
+                        },
+                    );
                     if pick_vis_mmproj {
                         let cp = cfg_path.clone();
                         self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForStrataCfg {
@@ -1011,31 +1141,36 @@ impl App {
                 } else {
                     let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                     let mut pick_link_json = false;
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let cur = self.strata_vision_cache.clone();
-                            for (v, l) in [
-                                ("auto", i18n::t("自动（推荐）")),
-                                ("on", i18n::t("开启")),
-                                ("gpu", "GPU"),
-                                ("cpu", "CPU"),
-                                ("off", i18n::t("关闭")),
-                            ] {
-                                let selected = if v == "auto" {
-                                    cur.trim().is_empty() || cur.trim() == "auto"
-                                } else {
-                                    cur.trim() == v
-                                };
-                                if theme::pill(ui, l, selected).clicked() {
-                                    let val = if v == "auto" { "" } else { v };
-                                    match script::set_meta(&s.path, "@vision", val) {
-                                        Ok(_) => self.strata_vision_cache = val.to_string(),
-                                        Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                    tune_row(
+                        ui,
+                        tune_lw,
+                        i18n::t("视觉"),
+                        i18n::t("启用多模态看图能力；Strata 运行配置支持直接指定任意目录下的 mmproj 文件并选择 GPU/CPU 运行"),
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let cur = self.strata_vision_cache.clone();
+                                for (v, l) in [
+                                    ("auto", i18n::t("自动（推荐）")),
+                                    ("on", i18n::t("开启")),
+                                    ("gpu", "GPU"),
+                                    ("cpu", "CPU"),
+                                    ("off", i18n::t("关闭")),
+                                ] {
+                                    let selected = if v == "auto" {
+                                        cur.trim().is_empty() || cur.trim() == "auto"
+                                    } else {
+                                        cur.trim() == v
+                                    };
+                                    if theme::pill(ui, l, selected).clicked() {
+                                        let val = if v == "auto" { "" } else { v };
+                                        match script::set_meta(&s.path, "@vision", val) {
+                                            Ok(_) => self.strata_vision_cache = val.to_string(),
+                                            Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
+                                        }
                                     }
                                 }
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
+                            });
+                            ui.add_space(4.0);
                             if ui
                                 .add_enabled(!picking && !tune_mut_busy, egui::Button::new(i18n::t("关联 Strata 配置 (.json)")).small())
                                 .on_disabled_hover_text(if picking { i18n::t("文件选择窗口已打开") } else { tune_busy_tip })
@@ -1043,15 +1178,18 @@ impl App {
                             {
                                 pick_link_json = true;
                             }
-                            ui.label(
-                                egui::RichText::new(i18n::t(
-                                    "关联后可直接编辑自定义 mmproj、资源预留与投机参数",
-                                ))
-                                .weak()
-                                .size(11.0),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(i18n::t(
+                                        "关联后可直接编辑自定义 mmproj、资源预留与投机参数",
+                                    ))
+                                    .weak()
+                                    .size(11.0),
+                                )
+                                .wrap(),
                             );
-                        });
-                    });
+                        },
+                    );
                     if pick_link_json {
                         let sp = s.path.clone();
                         self.spawn_picker(ui.ctx(), move || BgUiResult::PickedStrataJsonForScript {
@@ -1060,49 +1198,44 @@ impl App {
                         });
                     }
                 }
-                ui.end_row();
 
-                ui.label(i18n::t("API Key"));
-                ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut self.strata_api_key_buf)
-                                .password(true)
-                                .desired_width(
-                                    (ui.available_width() - 180.0)
-                                        .clamp(110.0, 280.0)
-                                        .min((ui.available_width() - 8.0).max(80.0)),
-                                )
-                                .hint_text(i18n::t("留空 = strata 自动生成")),
-                        );
-                        let commit = !tune_mut_busy
-                            && (r.lost_focus()
-                                || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))));
-                        if commit {
-                            let trimmed = self.strata_api_key_buf.trim().to_string();
-                            let bad = !script::valid_api_key(&trimmed);
-                            if bad {
-                                self.strata_api_key_buf = self.strata_api_key_saved.clone();
-                                self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
-                            } else if trimmed != self.strata_api_key_saved {
-                                match script::set_meta(&s.path, "@api_key", &trimmed) {
-                                    Ok(_) => {
-                                        self.strata_api_key_saved = trimmed.clone();
-                                        self.strata_api_key_buf = trimmed;
-                                    }
-                                    Err(e) => {
-                                        self.strata_api_key_buf = self.strata_api_key_saved.clone();
-                                        self.set_msg(crate::tf!("保存失败：{}", e), true);
-                                    }
+                tune_row_plain(ui, tune_lw, i18n::t("API Key"), |ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.strata_api_key_buf)
+                            .password(true)
+                            .desired_width(ui.available_width().clamp(120.0, 280.0))
+                            .hint_text(i18n::t("留空 = strata 自动生成")),
+                    );
+                    let commit = !tune_mut_busy
+                        && (r.lost_focus()
+                            || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))));
+                    if commit {
+                        let trimmed = self.strata_api_key_buf.trim().to_string();
+                        let bad = !script::valid_api_key(&trimmed);
+                        if bad {
+                            self.strata_api_key_buf = self.strata_api_key_saved.clone();
+                            self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                        } else if trimmed != self.strata_api_key_saved {
+                            match script::set_meta(&s.path, "@api_key", &trimmed) {
+                                Ok(_) => {
+                                    self.strata_api_key_saved = trimmed.clone();
+                                    self.strata_api_key_buf = trimmed;
+                                }
+                                Err(e) => {
+                                    self.strata_api_key_buf = self.strata_api_key_saved.clone();
+                                    self.set_msg(crate::tf!("保存失败：{}", e), true);
                                 }
                             }
                         }
-                        ui.label(
+                    }
+                    ui.add(
+                        egui::Label::new(
                             egui::RichText::new(i18n::t("固定 key：填了就用它启动，留空则随机"))
                                 .weak()
                                 .size(11.0),
-                        );
-                    });
+                        )
+                        .wrap(),
+                    );
                     if !self.config.strata_api_key.trim().is_empty() {
                         ui.add(
                             egui::Label::new(
@@ -1116,8 +1249,6 @@ impl App {
                         );
                     }
                 });
-                ui.end_row();
-            });
         });
 
         ui.add_space(8.0);

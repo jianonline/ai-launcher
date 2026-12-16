@@ -10,19 +10,17 @@ impl App {
             let mut remove_dir_idx: Option<usize> = None;
             let mut add_suggested: Option<String> = None;
             theme::card(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("常用模型目录")).strong().size(12.0));
-                    if ui
-                        .add_enabled_ui(!picking, |ui| {
-                            theme::small_soft_accent_button(
-                                ui,
-                                egui_phosphor::regular::FOLDER_PLUS,
-                                i18n::t("添加目录"),
-                            )
-                        })
-                        .inner
-                        .on_disabled_hover_text(i18n::t("文件选择器已打开，请先完成当前选择"))
-                        .clicked()
+                    if theme::small_soft_accent_button_enabled(
+                        ui,
+                        !picking,
+                        egui_phosphor::regular::FOLDER_PLUS,
+                        i18n::t("添加目录"),
+                    )
+                    .on_disabled_hover_text(i18n::t("文件选择器已打开，请先完成当前选择"))
+                    .clicked()
                     {
                         do_add_root_dir = true;
                     }
