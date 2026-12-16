@@ -9,12 +9,15 @@ impl App {
             .id_salt("llama_model_tune_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "支持最新版 llama-server 常用参数与加速开关；修改即时自动保存，留空表示交由引擎默认决定，下次启动生效。",
-                    ))
-                    .weak()
-                    .size(12.0),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(
+                            "支持最新版 llama-server 常用参数与加速开关；修改即时自动保存，留空表示交由引擎默认决定，下次启动生效。",
+                        ))
+                        .weak()
+                        .size(12.0),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(8.0);
 
@@ -36,75 +39,88 @@ impl App {
                 }
                 let mut dirty = false;
                 let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let mut_busy = self.engine_action_busy()
+                    || self.engine_job.running
+                    || tuning
+                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_running;
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
-                    if ui
-                        .small_button(i18n::t("超长上下文省显存"))
-                        .on_hover_text(i18n::t("q4_0 KV + FlashAttn + 显存自适应 + 上下文滚动 + 单并发"))
-                        .clicked()
-                    {
-                        script::LlamaScenePreset::LongCtx.apply_to_model_params(&mut self.m_edit);
-                        dirty = true;
-                    }
-                    if ui
-                        .small_button(i18n::t("代码 / 思考优先"))
-                        .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256"))
-                        .clicked()
-                    {
-                        script::LlamaScenePreset::CodeThink.apply_to_model_params(&mut self.m_edit);
-                        dirty = true;
-                    }
-                    if ui
-                        .small_button(i18n::t("Qwen4 / 3.5 推荐"))
-                        .on_hover_text(i18n::t("-ngl 99 + draft-mtp(3) + 64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek + 缓存复用 256 + 单并发"))
-                        .clicked()
-                    {
-                        script::LlamaScenePreset::Qwen4Rec.apply_to_model_params(&mut self.m_edit);
-                        dirty = true;
-                    }
-                    if ui
-                        .small_button(i18n::t("多并发服务"))
-                        .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存"))
-                        .clicked()
-                    {
-                        script::LlamaScenePreset::MultiSlot.apply_to_model_params(&mut self.m_edit);
-                        dirty = true;
-                    }
-                    let (_, total_vram) =
-                        crate::ui::panels::telemetry_chart::parse_vram_pair(&self.status.vram);
-                    if total_vram > 0.0
-                        && ui
-                            .small_button(crate::tf!("✨ 按本机 {}G 显存配参", format!("{:.0}", total_vram)))
+                ui.add_enabled_ui(!mut_busy, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
+                        if ui
+                            .small_button(i18n::t("超长上下文省显存"))
+                            .on_hover_text(i18n::t("q4_0 KV + FlashAttn + 显存自适应 + 上下文滚动 + 单并发"))
+                            .clicked()
+                        {
+                            script::LlamaScenePreset::LongCtx.apply_to_model_params(&mut self.m_edit);
+                            dirty = true;
+                        }
+                        if ui
+                            .small_button(i18n::t("代码 / 思考优先"))
+                            .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 开启思考(deepseek) + Jinja + 缓存复用 256"))
+                            .clicked()
+                        {
+                            script::LlamaScenePreset::CodeThink.apply_to_model_params(&mut self.m_edit);
+                            dirty = true;
+                        }
+                        if ui
+                            .small_button(i18n::t("Qwen4 / 3.5 推荐"))
+                            .on_hover_text(i18n::t("-ngl 99 + draft-mtp(3) + 64k 上下文 + q8_0 KV + FlashAttn + Jinja + deepseek + 缓存复用 256 + 单并发"))
+                            .clicked()
+                        {
+                            script::LlamaScenePreset::Qwen4Rec.apply_to_model_params(&mut self.m_edit);
+                            dirty = true;
+                        }
+                        if ui
+                            .small_button(i18n::t("多并发服务"))
+                            .on_hover_text(i18n::t("q8_0 KV + FlashAttn + 统一共享 KV + 4 并发 + 8G Prompt 缓存"))
+                            .clicked()
+                        {
+                            script::LlamaScenePreset::MultiSlot.apply_to_model_params(&mut self.m_edit);
+                            dirty = true;
+                        }
+                        let (_, total_vram) =
+                            crate::ui::panels::telemetry_chart::parse_vram_pair(&self.status.vram);
+                        if total_vram > 0.0
+                            && theme::small_soft_accent_button(
+                                ui,
+                                egui_phosphor::regular::SPARKLE,
+                                &crate::tf!("按本机 {}G 显存配参", format!("{:.0}", total_vram)),
+                            )
                             .on_hover_text(i18n::t("根据本机显存与模型权重大小，一键填入最优安全的 ctx / KV / ngl / MoE 卸载参数"))
                             .clicked()
-                    {
-                        let meta = gguf_meta_cached(ui.ctx(), &m.path);
-                        let eff_sz = model_file_status_cached(ui.ctx(), &m.path)
-                            .map(|(_, sz)| sz)
-                            .filter(|&sz| sz > 0)
-                            .unwrap_or(m.file_size);
-                        let (gpu_weight, _) =
-                            estimate_gpu_weight_bytes(m, &self.m_edit, eff_sz, file_size_cached);
-                        let has_gpu_vision = !self.edit_mmproj.trim().is_empty()
-                            && !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
-                            && !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu");
-                        let (rec, desc) = recommend_optimal_params(
-                            &self.m_edit,
-                            gpu_weight,
-                            has_gpu_vision,
-                            meta.as_ref(),
-                            f64::from(total_vram),
-                            false,
-                        );
-                        self.m_edit = rec;
+                        {
+                            let meta = gguf_meta_cached(ui.ctx(), &m.path);
+                            let eff_sz = model_file_status_cached(ui.ctx(), &m.path)
+                                .map(|(_, sz)| sz)
+                                .filter(|&sz| sz > 0)
+                                .unwrap_or(m.file_size);
+                            let (gpu_weight, _) =
+                                estimate_gpu_weight_bytes(m, &self.m_edit, eff_sz, file_size_cached);
+                            let has_gpu_vision = !self.edit_mmproj.trim().is_empty()
+                                && !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
+                                && !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu");
+                            let (rec, desc) = recommend_optimal_params(
+                                &self.m_edit,
+                                gpu_weight,
+                                has_gpu_vision,
+                                meta.as_ref(),
+                                f64::from(total_vram),
+                                false,
+                            );
+                            self.m_edit = rec;
+                            dirty = true;
+                            self.set_msg(crate::tf!("已按本机显存推荐配参：{}", desc), false);
+                        }
+                    });
+                    if self.custom_presets_bar(ui, "llama") {
                         dirty = true;
-                        self.set_msg(crate::tf!("已按本机显存推荐配参：{}", desc), false);
                     }
                 });
-                if self.custom_presets_bar(ui, "llama") {
-                    dirty = true;
-                }
                 ui.add_space(4.0);
 
                 if let Some(meta) = gguf_meta_cached(ui.ctx(), &m.path) {
@@ -174,6 +190,8 @@ impl App {
                 }
 
                 let mut pick_model_shard = false;
+                let mut pick_model_mmproj = false;
+                ui.add_enabled_ui(!mut_busy, |ui| {
                 egui::Grid::new("llama_model_tune_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
@@ -184,23 +202,48 @@ impl App {
                             i18n::t("指定多模态视觉投影文件（mmproj-*.gguf）路径，可位于任意目录，无需放在模型同目录下"),
                         );
                         ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.edit_mmproj)
-                                        .desired_width((ui.available_width() - 130.0).clamp(160.0, 340.0))
+                                        .desired_width(
+                                            (ui.available_width() - 160.0)
+                                                .clamp(110.0, 340.0)
+                                                .min((ui.available_width() - 8.0).max(80.0)),
+                                        )
                                         .hint_text(i18n::t("可选，支持浏览任意目录下的 mmproj-*.gguf")),
                                 );
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
                                 }
-                                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
-                                    let model_name = m.name.clone();
-                                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
-                                        model_name,
-                                        path: pick_mmproj_file(),
-                                    });
+                                if ui
+                                    .add_enabled_ui(!picking && !mut_busy, |ui| {
+                                        theme::small_icon_button(
+                                            ui,
+                                            egui_phosphor::regular::FOLDER_OPEN,
+                                            i18n::t("浏览…"),
+                                            false,
+                                        )
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(i18n::t("文件选择器已打开或正在执行引擎/调优任务"))
+                                    .clicked()
+                                {
+                                    pick_model_mmproj = true;
                                 }
-                                if !self.edit_mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                                if !self.edit_mmproj.trim().is_empty()
+                                    && ui
+                                        .add_enabled_ui(!mut_busy, |ui| {
+                                            theme::small_icon_button(
+                                                ui,
+                                                egui_phosphor::regular::X,
+                                                i18n::t("清除"),
+                                                false,
+                                            )
+                                        })
+                                        .inner
+                                        .on_disabled_hover_text(i18n::t("正在执行引擎、调优或压测任务，请稍候"))
+                                        .clicked()
+                                {
                                     self.edit_mmproj.clear();
                                     dirty = true;
                                 }
@@ -242,19 +285,48 @@ impl App {
                             i18n::t("Qwen4 等模型的附加分片或 N-gram GGUF 文件路径（如 ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf），可保留原名不必改名成 00002"),
                         );
                         ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.shard)
-                                        .desired_width((ui.available_width() - 130.0).clamp(160.0, 340.0))
+                                        .desired_width(
+                                            (ui.available_width() - 160.0)
+                                                .clamp(110.0, 340.0)
+                                                .min((ui.available_width() - 8.0).max(80.0)),
+                                        )
                                         .hint_text(i18n::t("可选，如 ngram/*-ngram-*.gguf")),
                                 );
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
                                 }
-                                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                if ui
+                                    .add_enabled_ui(!picking && !mut_busy, |ui| {
+                                        theme::small_icon_button(
+                                            ui,
+                                            egui_phosphor::regular::FOLDER_OPEN,
+                                            i18n::t("浏览…"),
+                                            false,
+                                        )
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(i18n::t("文件选择器已打开或正在执行引擎/调优任务"))
+                                    .clicked()
+                                {
                                     pick_model_shard = true;
                                 }
-                                if !self.m_edit.shard.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                                if !self.m_edit.shard.trim().is_empty()
+                                    && ui
+                                        .add_enabled_ui(!mut_busy, |ui| {
+                                            theme::small_icon_button(
+                                                ui,
+                                                egui_phosphor::regular::X,
+                                                i18n::t("清除"),
+                                                false,
+                                            )
+                                        })
+                                        .inner
+                                        .on_disabled_hover_text(i18n::t("正在执行引擎、调优或压测任务，请稍候"))
+                                        .clicked()
+                                {
                                     self.m_edit.shard.clear();
                                     dirty = true;
                                 }
@@ -300,7 +372,7 @@ impl App {
                             i18n::t("GPU 层数 ngl"),
                             i18n::t("卸载到 GPU 显存的模型层数；99 表示全放 GPU，0 表示纯 CPU"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [("99", "99"), ("0", "0")] {
                                 if theme::pill(ui, l, self.m_edit.ngl.trim() == v).clicked() {
                                     self.m_edit.ngl = v.to_string();
@@ -338,7 +410,7 @@ impl App {
                             i18n::t("批大小 batch"),
                             i18n::t("逻辑批处理大小，影响长提示词预填吞吐，常用 2048"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for v in ["512", "1024", "2048"] {
                                 if theme::pill(ui, v, self.m_edit.batch.trim() == v).clicked() {
                                     self.m_edit.batch = v.to_string();
@@ -361,7 +433,7 @@ impl App {
                             i18n::t("并行槽 parallel"),
                             i18n::t("同时处理的并发请求槽位数，单人使用建议 1"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for v in ["1", "2", "4"] {
                                 if theme::pill(ui, v, self.m_edit.parallel.trim() == v).clicked() {
                                     self.m_edit.parallel = v.to_string();
@@ -384,7 +456,7 @@ impl App {
                             i18n::t("FlashAttn fa"),
                             i18n::t("Flash Attention 加速：显著降低长上下文显存占用并提升速度，建议开启或 auto"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("auto", "auto"),
@@ -404,7 +476,7 @@ impl App {
                             i18n::t("KV 量化 (-ctk/-ctv)"),
                             i18n::t("KV Cache 量化精度：q8_0 几乎无损且省一半 KV 显存，q4_0 更省显存，f16/bf16 精度最高"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("f16", "f16"),
@@ -436,7 +508,7 @@ impl App {
                             i18n::t("统一共享 KV (--kv-unified)"),
                             i18n::t("多个并发槽位共享同一块 KV 缓存池，提升显存利用率"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("on", i18n::t("开启")),
@@ -470,7 +542,7 @@ impl App {
                             i18n::t("MoE CPU 卸载 (--n-cpu-moe)"),
                             i18n::t("将大 MoE 模型前 N 层专家权重放内存由 CPU 计算，显著省显存"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.m_edit.n_cpu_moe)
                                     .desired_width(90.0)
@@ -488,7 +560,7 @@ impl App {
                             i18n::t("显存自适应 (--fit)"),
                             i18n::t("启动时自动测量可用显存，动态调整 GPU 层数与上下文长度防止 OOM"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("on", i18n::t("开启")),
@@ -507,7 +579,7 @@ impl App {
                             i18n::t("自适应余量 / 最小上下文"),
                             i18n::t("--fit 模式每卡预留的显存余量（MiB）与允许缩减到的最小上下文"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let r1 = ui.add(
                                 egui::TextEdit::singleline(&mut self.m_edit.fit_target)
                                     .desired_width(90.0)
@@ -533,7 +605,7 @@ impl App {
                             i18n::t("思考开关 (--reasoning)"),
                             i18n::t("控制支持深度思考的模型（如 DeepSeek-R1 / Qwen3）是否输出思考过程"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("auto", "auto"),
@@ -553,7 +625,7 @@ impl App {
                             i18n::t("思考格式 (--reasoning-format)"),
                             i18n::t("指定思考内容在 OpenAI API 中的返回字段格式（如 deepseek 拆分为 reasoning_content）"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("auto", "auto"),
@@ -574,7 +646,7 @@ impl App {
                             i18n::t("思考预算 (--reasoning-budget)"),
                             i18n::t("深度思考 token 上限：-1 不限，0 立即停止思考，正数为上限"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.m_edit.reasoning_budget)
                                     .desired_width(90.0)
@@ -592,7 +664,7 @@ impl App {
                             i18n::t("思考强度 (--reasoning-effort)"),
                             i18n::t("控制推理深度档位（minimal → max），越高思考越充分但耗时更长"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("minimal", "minimal"),
@@ -637,7 +709,7 @@ impl App {
                             i18n::t("投机步数 (--spec-draft-n-max)"),
                             i18n::t("投机解码单步最多预测的草稿 token 数（Qwen4 draft-mtp 推荐 3）"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for v in ["3", "4", "8", "16"] {
                                 if theme::pill(ui, v, self.m_edit.spec_draft_n_max.trim() == v).clicked() {
                                     self.m_edit.spec_draft_n_max = v.to_string();
@@ -655,6 +727,13 @@ impl App {
                         });
                         ui.end_row();
                     });
+                if pick_model_mmproj {
+                    let model_name = m.name.clone();
+                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
+                        model_name,
+                        path: pick_mmproj_file(),
+                    });
+                }
                 if pick_model_shard {
                     let model_name = m.name.clone();
                     self.spawn_picker(ui.ctx(), move || BgUiResult::PickedShardForModel {
@@ -696,7 +775,7 @@ impl App {
                                     i18n::t("Prompt 缓存 (--cache-ram)"),
                                     i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"),
                                 );
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     let r = ui.add(
                                         egui::TextEdit::singleline(&mut self.m_edit.cache_ram)
                                             .desired_width(90.0)
@@ -714,7 +793,7 @@ impl App {
                                     i18n::t("缓存位移复用 (--cache-reuse)"),
                                     i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"),
                                 );
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     let r = ui.add(
                                         egui::TextEdit::singleline(&mut self.m_edit.cache_reuse)
                                             .desired_width(90.0)
@@ -732,7 +811,7 @@ impl App {
                                     i18n::t("上下文滚动 (--context-shift)"),
                                     i18n::t("对话超过上下文上限时自动滑动窗口丢弃最早内容，避免报错中断"),
                                 );
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     for (v, l) in [
                                         ("", i18n::t("引擎默认")),
                                         ("on", i18n::t("开启")),
@@ -751,7 +830,7 @@ impl App {
                                     i18n::t("多卡切分 (--split-mode)"),
                                     i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"),
                                 );
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     for (v, l) in [
                                         ("", i18n::t("引擎默认")),
                                         ("none", "none"),
@@ -782,11 +861,15 @@ impl App {
                                 }
                                 ui.end_row();
 
-                                ui.label("API Key (--api-key)");
+                                param_label(
+                                    ui,
+                                    "API Key (--api-key)",
+                                    i18n::t("为 OpenAI 兼容接口设置 Bearer 访问密钥，留空不鉴权"),
+                                );
                                 let r = ui.add(
                                     egui::TextEdit::singleline(&mut self.m_edit.api_key)
                                         .password(true)
-                                        .desired_width(220.0)
+                                        .desired_width(220.0_f32.min((ui.available_width() - 8.0).max(80.0)))
                                         .hint_text(i18n::t("留空=不鉴权")),
                                 );
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
@@ -819,20 +902,31 @@ impl App {
                             }
                         });
                     });
+                });
 
                 ui.add_space(10.0);
                 let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 let (mrunning, mloading, _) = self.model_state(m);
                 let mactive = mrunning || mloading;
-                let tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
-                let busy = self.engine_action_busy()
-                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.bench_running
-                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!mactive && !tuning && !busy, egui::Button::new(i18n::t("重新自动调优")))
-                        .clicked()
+                ui.horizontal_wrapped(|ui| {
+                    let tune_btn = ui
+                        .add_enabled_ui(!mactive && !mut_busy, |ui| {
+                            theme::soft_accent_button_sized(
+                                ui,
+                                egui_phosphor::regular::SPARKLE,
+                                i18n::t("重新自动调优"),
+                                egui::vec2(130.0, 28.0),
+                            )
+                        })
+                        .inner;
+                    let tune_btn = if mactive {
+                        tune_btn.on_disabled_hover_text(i18n::t("请先停止当前模型再进行自动调优"))
+                    } else if mut_busy {
+                        tune_btn.on_disabled_hover_text(i18n::t("正在执行其他引擎、调优或压测任务，请稍候"))
+                    } else {
+                        tune_btn
+                    };
+                    if tune_btn.clicked()
                     {
                         if llama_dir.is_empty() {
                             self.set_msg(i18n::t("请先在设置里指定 llama.cpp 目录"), true);
@@ -876,7 +970,7 @@ impl App {
                 candidate.api_key = candidate.api_key.trim().to_string();
                 candidate.shard = candidate.shard.trim().to_string();
                 let nmmproj = self.edit_mmproj.trim().to_string();
-                if candidate != m.params || nmmproj != m.mmproj {
+                if !mut_busy && (candidate != m.params || nmmproj != m.mmproj) {
                     if !script::valid_api_key(&candidate.api_key) {
                         if dirty {
                             self.m_edit.api_key = m.params.api_key.clone();

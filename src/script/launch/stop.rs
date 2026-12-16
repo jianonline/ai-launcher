@@ -60,11 +60,11 @@ pub(crate) fn is_killable_engine_proc(
         return cmd.contains("llama-server")
             || cmd.contains("llama_server")
             || cmd.contains("strata")
-            || cmd.contains("server.py")
+            || cmd_has_script_name(&cmd, "server.py")
             || cmd.contains("comfyui")
-            || cmd.contains("main.py")
+            || cmd_has_script_name(&cmd, "main.py")
             || cmd.contains("sd-server")
-            || cmd.contains("serve_saya.py")
+            || cmd_has_script_name(&cmd, "serve_saya.py")
             || cmd.contains("diffusers")
             || cmd.contains(".gguf")
             || cmd.contains(".strata")
@@ -72,6 +72,28 @@ pub(crate) fn is_killable_engine_proc(
     }
 
     // 4. 其它非引擎进程名（如 nginx / node / postgres / java / explorer 等）一律不杀
+    false
+}
+
+/// 按路径/参数边界匹配命令行中的脚本文件名（避免 `domain.py` 误命中 `main.py` 或 `my_server.py` 误命中 `server.py`）。
+fn cmd_has_script_name(cmd: &str, script_name: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = cmd[start..].find(script_name) {
+        let idx = start + rel;
+        let end = idx + script_name.len();
+        let left_ok = cmd[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '"' | '\'' | '='));
+        let right_ok = cmd[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\''));
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + script_name.len();
+    }
     false
 }
 
@@ -118,6 +140,7 @@ pub(crate) fn script_has_stop_handler(content: &str) -> bool {
             || t.contains("\"--stop\")")
             || t.contains("'--stop')")
             || t.contains("--stop|")
+            || t.contains("--stop |")
             || t.contains("|--stop")
             || t.contains("| --stop");
         let is_cond = (t.starts_with("if ")
@@ -130,6 +153,17 @@ pub(crate) fn script_has_stop_handler(content: &str) -> bool {
         }
     }
     false
+}
+
+/// 校验停止脚本所用的监听端口：仅接受 1..=65535 的合法端口，拒绝空值、0 及正则元字符（防注入 `pkill -f`）。
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn valid_stop_port(raw: &str) -> String {
+    normalize_port_token(raw)
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .map(|p| p.to_string())
+        .unwrap_or_default()
 }
 
 /// 跨平台提取模型路径的文件名主干（兼容在 macOS/Linux 上读取含 Windows `\` 分隔符的路径）。
@@ -262,7 +296,7 @@ pub fn stop_script(s: &ModelScript) -> String {
         //    关键：所有参数经环境变量传入，且明确排除 `$_.ProcessId -ne $PID`，
         //    防止 PowerShell 自身命令行命中脚本名而在循环中途自杀导致后续进程漏杀。
         let raw_port = port_override_for(&skey).unwrap_or_else(|| s.port.clone());
-        let port = match raw_port.trim().parse::<u16>() {
+        let port = match normalize_port_token(&raw_port).parse::<u16>() {
             Ok(n) if n > 0 => n.to_string(),
             _ => String::new(),
         };
@@ -320,8 +354,8 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
     {
         let mut killed = kill_launch_pid(&skey);
         // 局域网共享时服务跑在 8090 之类的新端口上，脚本自己的 --stop 只会找原端口，
-        // 所以先按「实际监听的端口」把进程收掉。
-        let port = normalize_port_token(&port_override_for(&skey).unwrap_or_else(|| s.port.clone()));
+        // 所以先按「实际监听的端口」把进程收掉；同时强校验为合法非零 u16，避免异常 @port 注入 pkill 正则。
+        let port = valid_stop_port(&port_override_for(&skey).unwrap_or_else(|| s.port.clone()));
         let mut foreign_on_port = false;
         if !port.is_empty() {
             if let Some((p, pname)) = port_proc(&port) {
@@ -428,6 +462,11 @@ mod stop_tests {
         assert!(!is_killable_engine_proc("llama-ser", "/usr/bin/llama-service --port 8080", None));
         assert!(is_killable_engine_proc("ai-launch", "/Applications/ai-launcher --wrap --port 8080", None));
         assert!(!is_killable_engine_proc("ai-launch", "/Applications/ai-launcher", None));
+        // 子串边界防护：domain.py / my_server.py 不得误命中 main.py / server.py
+        assert!(!is_killable_engine_proc("python3", "python3 /srv/domain.py --port 8080", None));
+        assert!(!is_killable_engine_proc("python3", "python3 /srv/my_server.py --port 8080", None));
+        assert!(is_killable_engine_proc("python3", "python3 /opt/ComfyUI/main.py --port 8188", None));
+        assert!(is_killable_engine_proc("python3", "python3 \"C:\\ComfyUI\\main.py\" --port 8188", None));
     }
 
     #[test]
@@ -437,6 +476,9 @@ mod stop_tests {
 
         let real_case = "#!/usr/bin/env bash\ncase \"$1\" in\n  --stop) killall llama-server; exit 0 ;;\nesac\n";
         assert!(script_has_stop_handler(real_case));
+
+        let spaced_or_case = "#!/usr/bin/env bash\ncase \"$1\" in\n  --stop | -s) exit 0 ;;\nesac\n";
+        assert!(script_has_stop_handler(spaced_or_case));
 
         let quoted_case = "#!/usr/bin/env bash\ncase \"$1\" in\n  \"--stop\") exit 0 ;;\nesac\n";
         assert!(script_has_stop_handler(quoted_case));
@@ -467,6 +509,16 @@ mod stop_tests {
             Some("qwen4")
         );
         assert_eq!(super::model_file_stem("   "), None);
+    }
+
+    #[test]
+    fn test_valid_stop_port_rejects_regex_metachars_and_zero() {
+        assert_eq!(super::valid_stop_port(":08092"), "8092");
+        assert_eq!(super::valid_stop_port(" 8190 "), "8190");
+        assert_eq!(super::valid_stop_port("0"), "");
+        assert_eq!(super::valid_stop_port("99999"), "");
+        assert_eq!(super::valid_stop_port(".*"), "");
+        assert_eq!(super::valid_stop_port("8080|.*"), "");
     }
 }
 

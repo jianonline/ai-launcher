@@ -1,6 +1,7 @@
 //! 跨面板共享操作：导出脚本、外部端口占用横幅、快捷对话测试抽屉与脚本导入模型库。
 
 use crate::*;
+use egui_phosphor::regular as icons;
 
 impl App {
     pub(crate) fn strata_bin_cached(&self) -> String {
@@ -206,41 +207,58 @@ impl App {
             .inner_margin(egui::Margin::symmetric(10.0, 6.0))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(banner_text)
-                            .size(12.0)
-                            .color(if th.dark {
-                                egui::Color32::from_rgb(252, 211, 77)
-                            } else {
-                                egui::Color32::from_rgb(146, 64, 14)
-                            }),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(banner_text)
+                                .size(12.0)
+                                .color(if th.dark {
+                                    egui::Color32::from_rgb(252, 211, 77)
+                                } else {
+                                    egui::Color32::from_rgb(146, 64, 14)
+                                }),
+                        )
+                        .wrap(),
                     );
                     if let Some(cfg_path) = occ.strata_config.as_ref() {
                         let pstr = cfg_path.display().to_string();
                         if file_exists_cached(&pstr)
-                            && ui
-                                .small_button(i18n::t("导入该 Strata 配置"))
-                                .on_hover_text(&pstr)
-                                .clicked()
+                            && theme::small_soft_accent_button(
+                                ui,
+                                icons::DOWNLOAD_SIMPLE,
+                                i18n::t("导入该 Strata 配置"),
+                            )
+                            .on_hover_text(&pstr)
+                            .clicked()
                         {
                             import_cfg = Some(cfg_path.clone());
                         }
                     }
-                    let kill_btn = if confirming {
-                        egui::Button::new(
-                            egui::RichText::new(crate::tf!("确认结束 PID {}？", occ.pid))
-                                .color(theme::ERR)
-                                .strong(),
-                        )
-                        .small()
-                    } else {
-                        egui::Button::new(i18n::t("结束进程")).small()
-                    };
-                    if ui
-                        .add_enabled(!bg_busy, kill_btn)
+                    let kill_clicked = ui
+                        .add_enabled_ui(!bg_busy, |ui| {
+                            if confirming {
+                                ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(crate::tf!(
+                                            "确认结束 PID {}？",
+                                            occ.pid
+                                        ))
+                                        .size(11.5)
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                    )
+                                    .fill(theme::ERR)
+                                    .rounding(6.0)
+                                    .small(),
+                                )
+                            } else {
+                                theme::small_danger_button(ui, icons::X, i18n::t("结束进程"))
+                            }
+                        })
+                        .inner
                         .on_hover_text(i18n::t("连续点击两次以结束占用该端口的外部进程树"))
-                        .clicked()
-                    {
+                        .on_disabled_hover_text(i18n::t("后台操作进行中，请稍候"))
+                        .clicked();
+                    if kill_clicked {
                         if confirming {
                             kill_pid_now = Some(occ.pid);
                         } else {
@@ -297,12 +315,15 @@ impl App {
             .id_salt(format!("quick_chat_{}", target_key))
             .default_open(false)
             .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "支持多轮上下文测试与视觉图片验证（可直接拖入 .png/.jpg 图片验证 mmproj 是否生效）",
-                    ))
-                    .weak()
-                    .size(11.0),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(
+                            "支持多轮上下文测试与视觉图片验证（可直接拖入 .png/.jpg 图片验证 mmproj 是否生效）",
+                        ))
+                        .weak()
+                        .size(11.0),
+                    )
+                    .wrap(),
                 );
                 let mut clear_history = false;
                 let mut pick_img = false;
@@ -320,8 +341,18 @@ impl App {
                         .quick_chat_busy
                         .load(std::sync::atomic::Ordering::SeqCst);
                     if ui
-                        .add_enabled(!picking && !chat_busy, egui::Button::new(i18n::t("🖼 附带图片")).small())
-                        .on_hover_text(i18n::t("选择本地图片（或直接拖拽到窗口）测试多模态视觉推理"))
+                        .add_enabled_ui(!picking && !chat_busy, |ui| {
+                            theme::small_icon_button(ui, icons::IMAGE, i18n::t("附带图片"), false)
+                        })
+                        .inner
+                        .on_hover_text(i18n::t(
+                            "选择本地图片（或直接拖拽到窗口）测试多模态视觉推理",
+                        ))
+                        .on_disabled_hover_text(if picking {
+                            i18n::t("文件选择窗口已打开")
+                        } else {
+                            i18n::t("正在等待模型回复，请稍候")
+                        })
                         .clicked()
                     {
                         pick_img = true;
@@ -331,8 +362,19 @@ impl App {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("image");
-                        theme::chip(ui, &crate::tf!("图片：{}", fname), egui::Color32::from_rgb(120, 170, 255));
-                        if ui.small_button("×").on_hover_text(i18n::t("移除测试图片")).clicked() {
+                        let dark_img = ui.visuals().dark_mode;
+                        theme::chip(
+                            ui,
+                            &crate::tf!("图片：{}", fname),
+                            theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), dark_img),
+                        );
+                        if ui
+                            .add_enabled_ui(!chat_busy, |ui| {
+                                theme::ghost_icon_button(ui, icons::X, i18n::t("移除测试图片"))
+                            })
+                            .inner
+                            .clicked()
+                        {
                             clear_img = true;
                         }
                     }
@@ -343,7 +385,11 @@ impl App {
                                 .size(11.0),
                         );
                         if ui
-                            .add_enabled(!chat_busy, egui::Button::new(i18n::t("清空对话")).small())
+                            .add_enabled_ui(!chat_busy, |ui| {
+                                theme::small_icon_button(ui, icons::TRASH, i18n::t("清空对话"), false)
+                            })
+                            .inner
+                            .on_disabled_hover_text(i18n::t("正在等待模型回复，请稍候"))
                             .clicked()
                         {
                             clear_history = true;
@@ -382,16 +428,26 @@ impl App {
                     .show(ui, |ui| {
                         let hist_len = self.quick_chat_history.1.len();
                         for (u, a) in &self.quick_chat_history.1[..hist_len.saturating_sub(1)] {
-                            ui.label(egui::RichText::new(format!("Q: {}", u)).weak().size(11.5));
-                            ui.label(egui::RichText::new(format!("A: {}", a)).size(11.5));
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(format!("Q: {}", u)).weak().size(11.5))
+                                    .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(format!("A: {}", a)).size(11.5))
+                                    .wrap(),
+                            );
                             ui.add_space(2.0);
                         }
                     });
                 }
-                ui.horizontal(|ui| {
+                let dark = ui.visuals().dark_mode;
+                ui.horizontal_wrapped(|ui| {
+                    let prompt_w = (ui.available_width() - 120.0)
+                        .clamp(120.0, 420.0)
+                        .min((ui.available_width() - 8.0).max(80.0));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_chat_prompt)
-                            .desired_width((ui.available_width() - 100.0).clamp(160.0, 420.0))
+                            .desired_width(prompt_w)
                             .hint_text(i18n::t("输入一句测试提示词…")),
                     );
                     let enter = (r.lost_focus() || r.has_focus())
@@ -399,10 +455,24 @@ impl App {
                     let chat_busy = self
                         .quick_chat_busy
                         .load(std::sync::atomic::Ordering::SeqCst);
-                    let can_send = !chat_busy && !self.quick_chat_prompt.trim().is_empty();
-                    if ui.add_enabled(can_send, egui::Button::new(i18n::t("发送测试"))).clicked()
-                        || (enter && can_send)
-                    {
+                    let can_send = !chat_busy
+                        && !self.quick_chat_prompt.trim().is_empty()
+                        && !script::normalize_port_token(port).is_empty();
+                    let send_disabled_tip = if chat_busy {
+                        i18n::t("正在等待模型回复，请稍候")
+                    } else if script::normalize_port_token(port).is_empty() {
+                        i18n::t("当前目标未配置有效端口")
+                    } else {
+                        i18n::t("请先输入测试提示词")
+                    };
+                    let btn_clicked = ui
+                        .add_enabled_ui(can_send, |ui| {
+                            theme::small_icon_button(ui, icons::PLAY, i18n::t("发送测试"), true)
+                        })
+                        .inner
+                        .on_disabled_hover_text(send_disabled_tip)
+                        .clicked();
+                    if btn_clicked || (enter && can_send) {
                         send_now = true;
                     }
                     if chat_busy {
@@ -414,7 +484,7 @@ impl App {
                         ui.add_space(4.0);
                         match res {
                             Ok(rep) => {
-                                let meta = if let Some(tps) = rep.tps {
+                                let meta = if let Some(tps) = rep.tps.filter(|v| v.is_finite() && *v >= 0.0) {
                                     crate::tf!(
                                         "耗时 {} ms · 输出 {} tokens · {} t/s",
                                         rep.elapsed_ms,
@@ -431,13 +501,13 @@ impl App {
                                     crate::tf!("耗时 {} ms", rep.elapsed_ms)
                                 };
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.colored_label(egui::Color32::from_rgb(70, 200, 120), meta);
+                                    ui.colored_label(theme::readable_accent(theme::OK, dark), meta);
                                     if !rep.content.trim().is_empty()
-                                        && ui.small_button(i18n::t("复制回复")).clicked()
+                                        && theme::small_soft_accent_button(ui, icons::COPY, i18n::t("复制回复")).clicked()
                                     {
                                         copy_reply = Some(rep.content.trim().to_string());
                                     }
-                                    if ui.small_button(i18n::t("清空")).clicked() {
+                                    if theme::small_icon_button(ui, icons::X, i18n::t("清空"), false).clicked() {
                                         clear_res = true;
                                     }
                                 });
@@ -446,10 +516,13 @@ impl App {
                                         .id_salt(format!("quick_chat_reason_{}", target_key))
                                         .default_open(false)
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(rep.reasoning.trim())
-                                                    .weak()
-                                                    .size(11.5),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(rep.reasoning.trim())
+                                                        .weak()
+                                                        .size(11.5),
+                                                )
+                                                .wrap(),
                                             );
                                         });
                                 }
@@ -460,12 +533,18 @@ impl App {
                                 } else {
                                     i18n::t("（无正文输出）")
                                 };
-                                ui.label(reply_txt);
+                                ui.add(egui::Label::new(reply_txt).wrap());
                             }
                             Err(err) => {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.colored_label(theme::ERR, err);
-                                    if ui.small_button(i18n::t("清空")).clicked() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(err)
+                                                .color(theme::readable_accent(theme::ERR, dark)),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if theme::small_icon_button(ui, icons::X, i18n::t("清空"), false).clicked() {
                                         clear_res = true;
                                     }
                                 });

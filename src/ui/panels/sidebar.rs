@@ -22,6 +22,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0)),
             )
             .show(ctx, |ui| {
+                let dark = ui.visuals().dark_mode;
                 ui.add_space(2.0);
                 // 分组过滤按钮
                 let prev_filter = self.filter;
@@ -54,8 +55,10 @@ impl App {
                 }
                 let mut search_consumed_esc = false;
                 let row_w = ui.available_width().max(180.0);
+                let row_h = ui.spacing().interact_size.y.max(28.0);
+                let text_h = ui.spacing().interact_size.y.max(24.0);
                 ui.allocate_ui_with_layout(
-                    egui::vec2(row_w, 28.0),
+                    egui::vec2(row_w, row_h),
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         if theme::pill(ui, i18n::t("仅看运行中"), self.sidebar_running_only)
@@ -65,8 +68,7 @@ impl App {
                             self.sidebar_running_only = !self.sidebar_running_only;
                         }
                         if !self.sidebar_search.is_empty()
-                            && ui
-                                .small_button("×")
+                            && theme::ghost_icon_button(ui, egui_phosphor::regular::X, "")
                                 .on_hover_text(i18n::t("清空搜索"))
                                 .clicked()
                         {
@@ -74,7 +76,7 @@ impl App {
                         }
                         let text_w = ui.available_width().max(60.0);
                         let resp = ui.add_sized(
-                            [text_w, 24.0],
+                            [text_w, text_h],
                             egui::TextEdit::singleline(&mut self.sidebar_search)
                                 .hint_text(i18n::t("搜索名称 / 编号 / 端口… (Ctrl+F)")),
                         );
@@ -132,11 +134,13 @@ impl App {
                 let tag_filter_active = !self.sidebar_tag_filter.is_empty();
 
                 // 导入/删除/多选按钮（右键菜单与顶部「删除选中」共用 delete_target）
-                if self
-                    .confirm_sidebar_batch_delete
-                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(6))
-                {
-                    self.confirm_sidebar_batch_delete = None;
+                if let Some(t) = self.confirm_sidebar_batch_delete {
+                    let timeout = std::time::Duration::from_secs(6);
+                    if t.elapsed() >= timeout {
+                        self.confirm_sidebar_batch_delete = None;
+                    } else {
+                        ctx.request_repaint_after(timeout.saturating_sub(t.elapsed()));
+                    }
                 }
                 if self.sidebar_multi_mode
                     && self.editing.is_none()
@@ -174,6 +178,13 @@ impl App {
                 let mut do_import_model = false;
                 let mut do_import = false;
                 let side_action_busy = self.engine_action_busy();
+                let side_ab_busy = self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst);
+                let side_bg_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || side_ab_busy
+                    || self.bench_running
+                    || self.engine_job.running;
                 let side_picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                 let side_llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                 ui.horizontal_wrapped(|ui| {
@@ -184,6 +195,7 @@ impl App {
                         })
                         .inner
                         .on_hover_text(i18n::t("直接导入 .gguf / .strata 模型文件（自动分类并关联同目录视觉文件）"))
+                        .on_disabled_hover_text(i18n::t("文件选择器已打开，请先完成选择"))
                         .clicked()
                     {
                         do_import_model = true;
@@ -194,24 +206,26 @@ impl App {
                         })
                         .inner
                         .on_hover_text(i18n::t("支持导入 .bat / .sh 脚本或 Strata 运行配置 (.json)"))
+                        .on_disabled_hover_text(i18n::t("文件选择器已打开，请先完成选择"))
                         .clicked()
                     {
                         do_import = true;
                     }
-                    if !self.sidebar_multi_mode
-                        && ui
-                            .add_enabled_ui(self.selected.is_some() && !side_action_busy, |ui| {
-                                theme::small_danger_button(ui, icons::TRASH, i18n::t("删除选中"))
-                            })
+                    if !self.sidebar_multi_mode {
+                        let del_sel_resp = ui
+                            .add_enabled_ui(
+                                self.selected.is_some() && !side_action_busy && !side_bg_busy,
+                                |ui| theme::small_danger_button(ui, icons::TRASH, i18n::t("删除选中")),
+                            )
                             .inner
-                            .on_hover_text(if side_action_busy {
-                                i18n::t("正在启动或切换中，稍后再删除")
+                            .on_disabled_hover_text(if side_action_busy || side_bg_busy {
+                                i18n::t("正在启动、调优或压测中，稍后再删除")
                             } else {
-                                ""
-                            })
-                            .clicked()
-                    {
-                        delete_target = self.selected.clone();
+                                i18n::t("请先选择左侧脚本或模型")
+                            });
+                        if del_sel_resp.clicked() {
+                            delete_target = self.selected.clone();
+                        }
                     }
                     if theme::pill(ui, i18n::t("多选"), self.sidebar_multi_mode)
                         .on_hover_text(i18n::t("进入多选模式批量删除左侧脚本或模型（支持 Ctrl+点选 / Shift+区间连选）"))
@@ -228,11 +242,15 @@ impl App {
                 if self.sidebar_multi_mode {
                     let sel_cnt = self.sidebar_selected.len();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.small_button(i18n::t("全选可见")).clicked() {
+                        use egui_phosphor::regular as icons;
+                        if theme::small_icon_button(ui, icons::CHECK_SQUARE, i18n::t("全选可见"), false).clicked() {
                             do_select_all_visible = true;
                         }
                         if ui
-                            .add_enabled(sel_cnt > 0, egui::Button::new(i18n::t("清空")).small())
+                            .add_enabled_ui(sel_cnt > 0, |ui| {
+                                theme::small_icon_button(ui, icons::X, i18n::t("清空"), false)
+                            })
+                            .inner
                             .clicked()
                         {
                             self.sidebar_selected.clear();
@@ -244,24 +262,30 @@ impl App {
                         } else {
                             crate::tf!("批量删除 ({})", sel_cnt)
                         };
-                        let del_btn = if confirming {
-                            egui::Button::new(
-                                egui::RichText::new(del_lbl).color(egui::Color32::WHITE),
-                            )
-                            .fill(theme::ERR)
-                            .small()
+                        let del_resp = ui
+                            .add_enabled_ui(sel_cnt > 0 && !side_action_busy && !side_bg_busy, |ui| {
+                                if confirming {
+                                    ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new(&del_lbl)
+                                                .size(11.5)
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(theme::ERR)
+                                        .rounding(6.0),
+                                    )
+                                } else {
+                                    theme::small_danger_button(ui, icons::TRASH, &del_lbl)
+                                }
+                            })
+                            .inner;
+                        let del_resp = del_resp.on_disabled_hover_text(if side_action_busy || side_bg_busy {
+                            i18n::t("正在启动、调优或压测中，稍后再删除")
                         } else {
-                            egui::Button::new(egui::RichText::new(del_lbl).color(if sel_cnt > 0 {
-                                theme::ERR
-                            } else {
-                                th.text_weak
-                            }))
-                            .small()
-                        };
-                        if ui
-                            .add_enabled(sel_cnt > 0 && !side_action_busy, del_btn)
-                            .clicked()
-                        {
+                            i18n::t("请先勾选至少一项")
+                        });
+                        if del_resp.clicked() {
                             if confirming {
                                 self.confirm_sidebar_batch_delete = None;
                                 batch_delete = true;
@@ -395,7 +419,7 @@ impl App {
                             if self.editing.as_ref() == Some(&item) {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.editing_buf)
-                                        .desired_width(ui.available_width() - 12.0),
+                                        .desired_width((ui.available_width() - 12.0).max(80.0)),
                                 );
                                 if self.edit_focus {
                                     resp.request_focus();
@@ -421,13 +445,13 @@ impl App {
                                 None
                             };
                             let color = if s.running {
-                                egui::Color32::from_rgb(70, 200, 120)
+                                theme::readable_accent(theme::OK, dark)
                             } else if s.loading {
-                                egui::Color32::from_rgb(230, 180, 60)
+                                theme::readable_accent(theme::WARN, dark)
                             } else if broken_reason.is_some() {
-                                theme::ERR
+                                theme::readable_accent(theme::ERR, dark)
                             } else {
-                                egui::Color32::from_rgb(150, 150, 150)
+                                th.text_weak
                             };
                             let no = format!("{}{}", script::no_prefix(s.kind), s.num);
                             let port_lbl = if broken_reason.is_some() {
@@ -520,21 +544,46 @@ impl App {
                                 }
                             }
                             resp.context_menu(|ui| {
+                                use egui_phosphor::regular as icons;
                                 let active = s.running || s.loading;
                                 if active {
+                                    let can_stop = !side_action_busy && !side_bg_busy;
                                     if ui
-                                        .add_enabled(!side_action_busy, egui::Button::new(i18n::t("停止")))
+                                        .add_enabled(
+                                            can_stop,
+                                            egui::Button::new(theme::icon_rich_job(
+                                                icons::STOP,
+                                                12.5,
+                                                i18n::t("停止"),
+                                                12.5,
+                                                if can_stop { th.text } else { th.text_weak },
+                                            )),
+                                        )
+                                        .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
                                         .clicked()
                                     {
                                         ctx_stop_script = Some(s.path.clone());
                                         ui.close_menu();
                                     }
-                                } else if ui
-                                    .add_enabled(!side_action_busy, egui::Button::new(i18n::t("▶ 启动")))
-                                    .clicked()
-                                {
-                                    ctx_start_script = Some(s.path.clone());
-                                    ui.close_menu();
+                                } else {
+                                    let can_start = !side_action_busy && !side_bg_busy;
+                                    if ui
+                                        .add_enabled(
+                                            can_start,
+                                            egui::Button::new(theme::icon_rich_job(
+                                                icons::PLAY,
+                                                12.5,
+                                                i18n::t("启动"),
+                                                12.5,
+                                                if can_start { th.text } else { th.text_weak },
+                                            )),
+                                        )
+                                        .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
+                                        .clicked()
+                                    {
+                                        ctx_start_script = Some(s.path.clone());
+                                        ui.close_menu();
+                                    }
                                 }
                                 ui.separator();
                                 if ui.button(i18n::t("打开所在位置")).clicked() {
@@ -545,7 +594,12 @@ impl App {
                                     open_editor_target = Some(s.path.clone());
                                     ui.close_menu();
                                 }
-                                if ui.button(i18n::t("改名")).clicked() {
+                                let rename_locked = active || side_action_busy || side_bg_busy;
+                                if ui
+                                    .add_enabled(!rename_locked, egui::Button::new(i18n::t("改名")))
+                                    .on_disabled_hover_text(i18n::t("运行、切换或调优中暂不可改名"))
+                                    .clicked()
+                                {
                                     self.editing = Some(item.clone());
                                     self.editing_buf = s.name.clone();
                                     self.edit_focus = true;
@@ -562,16 +616,22 @@ impl App {
                                     ui.close_menu();
                                 }
                                 ui.separator();
+                                let locked = active || side_action_busy || side_bg_busy;
+                                let del_color = if locked {
+                                    th.text_weak
+                                } else {
+                                    theme::readable_accent(theme::ERR, dark)
+                                };
                                 if ui
                                     .add_enabled(
-                                        !active && !side_action_busy,
-                                        egui::Button::new(
-                                            egui::RichText::new(i18n::t("删除")).color(if active {
-                                                th.text_weak
-                                            } else {
-                                                theme::ERR
-                                            }),
-                                        ),
+                                        !locked,
+                                        egui::Button::new(theme::icon_rich_job(
+                                            icons::TRASH,
+                                            12.5,
+                                            i18n::t("删除"),
+                                            12.5,
+                                            del_color,
+                                        )),
                                     )
                                     .clicked()
                                 {
@@ -639,9 +699,6 @@ impl App {
                             shown_any = true;
                             ui.add_space(6.0);
                             theme::section(ui, i18n::t("模型库"));
-                            let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
-                            let strata_tune_busy =
-                                self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
                             for (idx, tags) in model_rows.iter() {
                                 let (m_name, m_path, m_pinned, m_is_strata_file) = {
                                     let m = &self.model_store.models[*idx];
@@ -656,7 +713,7 @@ impl App {
                                 if self.editing.as_ref() == Some(&item) {
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.editing_buf)
-                                            .desired_width(ui.available_width() - 12.0),
+                                            .desired_width((ui.available_width() - 12.0).max(80.0)),
                                     );
                                     if self.edit_focus {
                                         resp.request_focus();
@@ -683,16 +740,16 @@ impl App {
                                     .map(|(e, _)| e)
                                     .unwrap_or(true);
                                 let dot_color = if running {
-                                    egui::Color32::from_rgb(150, 240, 190)
+                                    theme::readable_accent(theme::OK, dark)
                                 } else if loading {
-                                    egui::Color32::from_rgb(230, 180, 60)
+                                    theme::readable_accent(theme::WARN, dark)
                                 } else if !file_exists {
-                                    theme::ERR
+                                    theme::readable_accent(theme::ERR, dark)
                                 } else {
-                                    egui::Color32::from_rgb(200, 180, 255)
+                                    theme::readable_accent(theme::ACCENT, dark)
                                 };
                                 let (badge, badge_color) = if !file_exists {
-                                    (i18n::t("缺失").to_string(), theme::ERR)
+                                    (i18n::t("缺失").to_string(), theme::readable_accent(theme::ERR, dark))
                                 } else {
                                     let fallback_quant = if tags.quant.is_empty() && !m_is_strata_file {
                                         gguf_meta_cached(ui.ctx(), &m_path)
@@ -700,7 +757,8 @@ impl App {
                                     } else {
                                         None
                                     };
-                                    tags.sidebar_badge_with_fallback(fallback_quant)
+                                    let (b_txt, b_col) = tags.sidebar_badge_with_fallback(fallback_quant);
+                                    (b_txt, theme::readable_accent(b_col, dark))
                                 };
                                 let mut resp = if self.sidebar_multi_mode {
                                     ui.horizontal(|ui| {
@@ -796,24 +854,50 @@ impl App {
                                 let is_strata_m = tags.engine == "Strata";
                                 let can_start_m = file_exists && (is_strata_m || !side_llama_dir.is_empty());
                                 resp.context_menu(|ui| {
+                                    use egui_phosphor::regular as icons;
                                     let active = running || loading;
                                     if active {
+                                        let can_stop = !side_action_busy && !side_bg_busy;
                                         if ui
-                                            .add_enabled(!side_action_busy, egui::Button::new(i18n::t("停止")))
+                                            .add_enabled(
+                                                can_stop,
+                                                egui::Button::new(theme::icon_rich_job(
+                                                    icons::STOP,
+                                                    12.5,
+                                                    i18n::t("停止"),
+                                                    12.5,
+                                                    if can_stop { th.text } else { th.text_weak },
+                                                )),
+                                            )
+                                            .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
                                             .clicked()
                                         {
                                             ctx_stop_model = Some(m_name.clone());
                                             ui.close_menu();
                                         }
-                                    } else if ui
-                                        .add_enabled(
-                                            can_start_m && !side_action_busy,
-                                            egui::Button::new(i18n::t("▶ 启动")),
-                                        )
-                                        .clicked()
-                                    {
-                                        ctx_start_model = Some(m_name.clone());
-                                        ui.close_menu();
+                                    } else {
+                                        let can_start = can_start_m && !side_action_busy && !side_bg_busy;
+                                        if ui
+                                            .add_enabled(
+                                                can_start,
+                                                egui::Button::new(theme::icon_rich_job(
+                                                    icons::PLAY,
+                                                    12.5,
+                                                    i18n::t("启动"),
+                                                    12.5,
+                                                    if can_start { th.text } else { th.text_weak },
+                                                )),
+                                            )
+                                            .on_disabled_hover_text(if !can_start_m {
+                                                i18n::t("文件缺失或尚未配置 llama.cpp 路径")
+                                            } else {
+                                                i18n::t("正在启动、切换、测速或调优中，请稍候")
+                                            })
+                                            .clicked()
+                                        {
+                                            ctx_start_model = Some(m_name.clone());
+                                            ui.close_menu();
+                                        }
                                     }
                                     let pin_lbl = if m_pinned {
                                         i18n::t("取消收藏")
@@ -843,9 +927,7 @@ impl App {
                                             .add_enabled(
                                                 !side_picking
                                                     && !active
-                                                    && !tune_busy
-                                                    && !strata_tune_busy
-                                                    && !self.bench_running
+                                                    && !side_bg_busy
                                                     && !side_action_busy,
                                                 egui::Button::new(i18n::t("重新定位")),
                                             )
@@ -864,9 +946,7 @@ impl App {
                                         && ui
                                             .add_enabled(
                                                 !active
-                                                    && !tune_busy
-                                                    && !strata_tune_busy
-                                                    && !self.bench_running
+                                                    && !side_bg_busy
                                                     && !side_action_busy,
                                                 egui::Button::new(i18n::t("自动调优")),
                                             )
@@ -880,7 +960,12 @@ impl App {
                                         reveal_target = Some(std::path::PathBuf::from(&m_path));
                                         ui.close_menu();
                                     }
-                                    if ui.button(i18n::t("改名")).clicked() {
+                                    let rename_locked = active || side_bg_busy || side_action_busy;
+                                    if ui
+                                        .add_enabled(!rename_locked, egui::Button::new(i18n::t("改名")))
+                                        .on_disabled_hover_text(i18n::t("运行、切换或调优中暂不可改名"))
+                                        .clicked()
+                                    {
                                         self.editing = Some(item.clone());
                                         self.editing_buf = m_name.clone();
                                         self.edit_focus = true;
@@ -900,21 +985,22 @@ impl App {
                                         ui.close_menu();
                                     }
                                     ui.separator();
-                                    let locked = active
-                                        || tune_busy
-                                        || strata_tune_busy
-                                        || self.bench_running
-                                        || side_action_busy;
+                                    let locked = active || side_bg_busy || side_action_busy;
+                                    let del_color = if locked {
+                                        th.text_weak
+                                    } else {
+                                        theme::readable_accent(theme::ERR, dark)
+                                    };
                                     if ui
                                         .add_enabled(
                                             !locked,
-                                            egui::Button::new(
-                                                egui::RichText::new(i18n::t("删除")).color(if locked {
-                                                    th.text_weak
-                                                } else {
-                                                    theme::ERR
-                                                }),
-                                            ),
+                                            egui::Button::new(theme::icon_rich_job(
+                                                icons::TRASH,
+                                                12.5,
+                                                i18n::t("删除"),
+                                                12.5,
+                                                del_color,
+                                            )),
                                         )
                                         .clicked()
                                     {
@@ -937,20 +1023,23 @@ impl App {
                         } else {
                             i18n::t("没有匹配的脚本或模型")
                         };
-                        ui.label(
-                            egui::RichText::new(empty_tip)
-                                .size(12.0)
-                                .color(th.text_weak),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(empty_tip)
+                                    .size(12.0)
+                                    .color(th.text_weak),
+                            )
+                            .wrap(),
                         );
                         if tag_filter_active {
                             ui.add_space(4.0);
-                            if ui.small_button(i18n::t("清除标签筛选")).clicked() {
+                            if theme::small_soft_accent_button(ui, egui_phosphor::regular::X, i18n::t("清除标签筛选")).clicked() {
                                 self.sidebar_tag_filter.clear();
                             }
                         }
                         if self.sidebar_broken_only {
                             ui.add_space(4.0);
-                            if ui.small_button(i18n::t("显示全部")).clicked() {
+                            if theme::small_soft_accent_button(ui, egui_phosphor::regular::LIST, i18n::t("显示全部")).clicked() {
                                 self.sidebar_broken_only = false;
                             }
                         }
@@ -1058,15 +1147,21 @@ impl App {
                             .count();
                         if n_scripts == 0 && n_models == 0 {
                             ui.add_space(14.0);
-                            ui.label(
-                                egui::RichText::new(i18n::t("这个筛选下没有脚本"))
-                                    .size(12.0)
-                                    .color(th.text_weak),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(i18n::t("这个筛选下没有脚本"))
+                                        .size(12.0)
+                                        .color(th.text_weak),
+                                )
+                                .wrap(),
                             );
-                            ui.label(
-                                egui::RichText::new(i18n::t("点上面的「全部」看全部脚本"))
-                                    .size(11.0)
-                                    .color(th.text_weak),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(i18n::t("点上面的「全部」看全部脚本"))
+                                        .size(11.0)
+                                        .color(th.text_weak),
+                                )
+                                .wrap(),
                             );
                         }
                     }

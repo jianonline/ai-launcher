@@ -149,6 +149,9 @@ mod imp {
         let tip = to_wide_null("AI Launcher");
         let copy_len = tip.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+        if copy_len > 0 {
+            nid.szTip[copy_len - 1] = 0;
+        }
         Shell_NotifyIconW(NIM_ADD, &nid);
     }
 
@@ -181,8 +184,10 @@ mod imp {
         pub fn start(ctx: egui::Context) -> Self {
             let (tx, rx) = mpsc::channel();
             let cell = SINK.get_or_init(|| std::sync::Mutex::new(None));
-            let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-            *g = Some(TraySink { tx, ctx });
+            {
+                let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+                *g = Some(TraySink { tx, ctx });
+            }
             let hwnd_cell = Arc::new(AtomicIsize::new(0));
             let hwnd_bg = Arc::clone(&hwnd_cell);
             let stop_cell = Arc::new(AtomicBool::new(false));

@@ -98,8 +98,12 @@ impl App {
         let (mrunning, mloading, mport) = self.model_state(&m);
         let mactive = mrunning || mloading;
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(&m.name).size(20.0).strong());
-            let star_color = if m.pinned { theme::WARN } else { th.text_muted };
+            ui.add(egui::Label::new(egui::RichText::new(&m.name).size(20.0).strong()).wrap());
+            let star_color = if m.pinned {
+                theme::readable_accent(theme::WARN, th.dark)
+            } else {
+                th.text_muted
+            };
             if ui
                 .add(
                     egui::Button::new(
@@ -109,6 +113,7 @@ impl App {
                     )
                     .frame(false),
                 )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(if m.pinned {
                     i18n::t("取消收藏置顶")
                 } else {
@@ -162,7 +167,7 @@ impl App {
                         total_gb,
                         cfg!(target_os = "macos"),
                     ) {
-                        theme::chip(ui, fit.label(), fit.color()).on_hover_text(
+                        theme::chip(ui, fit.label(), theme::readable_accent(fit.color(), th.dark)).on_hover_text(
                             crate::tf!(
                                 "预计显存占用约 {} GB / 本机 {} GB",
                                 format!("{:.1}", est_gb),
@@ -182,13 +187,9 @@ impl App {
         if let Some(ref si) = strata_series {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(crate::tf!(
-                        "strata · {} ({}) · 端口 {}",
-                        si.series,
-                        si.component,
-                        mport
-                    ))
-                    .weak(),
+                    egui::RichText::new(format!("Strata · {} ({})", si.series, si.component))
+                        .weak()
+                        .size(12.0),
                 );
                 {
                     let guard = self
@@ -205,7 +206,7 @@ impl App {
                             theme::chip(
                                 ui,
                                 &format!("✓ {} {}", si.component, eng.version),
-                                egui::Color32::from_rgb(80, 200, 120),
+                                theme::readable_accent(egui::Color32::from_rgb(80, 200, 120), th.dark),
                             );
                         } else if si.component.eq_ignore_ascii_case("strata-q4-lite") {
                             if let Some(main_eng) = engines.iter().find(|e| {
@@ -215,20 +216,20 @@ impl App {
                                 theme::chip(
                                     ui,
                                     &crate::tf!("✓ 主引擎回落 strata-engine {}", main_eng.version),
-                                    egui::Color32::from_rgb(80, 200, 120),
+                                    theme::readable_accent(egui::Color32::from_rgb(80, 200, 120), th.dark),
                                 );
                             } else if !si.shape.is_empty() {
                                 theme::chip(
                                     ui,
                                     &crate::tf!("⚠ 缺少 {}", si.component),
-                                    theme::WARN,
+                                    theme::readable_accent(theme::WARN, th.dark),
                                 );
                             }
                         } else if !si.shape.is_empty() {
                             theme::chip(
                                 ui,
                                 &crate::tf!("⚠ 缺少 {}", si.component),
-                                theme::WARN,
+                                theme::readable_accent(theme::WARN, th.dark),
                             );
                         }
                     }
@@ -239,13 +240,13 @@ impl App {
                     theme::chip(
                         ui,
                         i18n::t("主引擎路由"),
-                        egui::Color32::from_rgb(120, 170, 255),
+                        theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), th.dark),
                     );
                 }
             });
         } else {
-            let eng_label = if is_strata { "strata" } else { "llama" };
-            ui.label(egui::RichText::new(crate::tf!("{} · 端口 {}", eng_label, mport)).weak());
+            let eng_label = if is_strata { "Strata" } else { "llama.cpp" };
+            ui.label(egui::RichText::new(eng_label).weak().size(12.0));
         }
         let linked_script_info: Option<(std::path::PathBuf, String, String, bool, bool, String)> = self
             .find_linked_script_for_model(ctx, &m)
@@ -262,20 +263,29 @@ impl App {
             });
         if let Some((ref lpath, ref lno, ref lname, ls_r, ls_l, ref lport)) = linked_script_info {
             let mut jump_to_script = false;
-            ui.add_space(2.0);
+            ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
                 theme::chip(
                     ui,
                     &crate::tf!("关联脚本：{} · {}", lno, lname),
-                    egui::Color32::from_rgb(120, 170, 255),
+                    theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), th.dark),
                 );
-                if ui.small_button(i18n::t("跳转脚本")).clicked() {
+                if theme::small_soft_accent_button(
+                    ui,
+                    egui_phosphor::regular::ARROW_SQUARE_OUT,
+                    i18n::t("跳转脚本"),
+                )
+                .clicked()
+                {
                     jump_to_script = true;
                 }
                 if !mactive && (ls_r || ls_l) {
-                    ui.colored_label(
-                        theme::WARN,
-                        crate::tf!("同模型正通过脚本 {} 运行中（:{}）", lno, lport),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(crate::tf!("同模型正通过脚本 {} 运行中（:{}）", lno, lport))
+                                .color(theme::readable_accent(theme::WARN, th.dark)),
+                        )
+                        .wrap(),
                     );
                 }
             });
@@ -306,65 +316,7 @@ impl App {
             if let Some(tg) = snap.answer_tok_s.filter(|x| x.is_finite() && *x > 0.0) {
                 live_speed = Some((snap.prefill_tok_s.filter(|x| x.is_finite() && *x > 0.0).unwrap_or(0.0), tg));
             }
-            if mactive {
-                ui.add_space(6.0);
-                let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
-                if ui
-                    .add_enabled_ui(!bg_busy, |ui| {
-                        theme::small_icon_button(
-                            ui,
-                            egui_phosphor::regular::COPY,
-                            i18n::t("复制 API Token"),
-                            false,
-                        )
-                    })
-                    .inner
-                    .clicked()
-                {
-                    let global = script::global_strata_api_key();
-                    let g_trim = global.trim();
-                    let m_trim = m.params.api_key.trim();
-                    if !g_trim.is_empty() && script::valid_api_key(g_trim) {
-                        let k = g_trim.to_string();
-                        ui.ctx().copy_text(k.clone());
-                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
-                    } else if m.params.no_api_key {
-                        self.set_msg(i18n::t("当前模型以 --no-api-key 启动，无需 API Token"), false);
-                    } else if !m_trim.is_empty() && script::valid_api_key(m_trim) {
-                        let k = m_trim.to_string();
-                        ui.ctx().copy_text(k.clone());
-                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
-                    } else if let Some(pk) =
-                        script::port_api_key_for(&mport).filter(|s| !s.trim().is_empty())
-                    {
-                        let k = pk.trim().to_string();
-                        ui.ctx().copy_text(k.clone());
-                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
-                    } else {
-                        let preset = script::strata_model_preset(&m);
-                        if self.spawn_bg_ui(ui.ctx(), move || {
-                            match script::strata_api_key_for_preset(&preset) {
-                                Some(k) => BgUiResult::CopyText {
-                                    msg: crate::tf!("已复制 API Token：{}", k),
-                                    text: k,
-                                },
-                                None if mrunning => BgUiResult::Toast {
-                                    msg: i18n::t("当前 Strata 配置未启用 API Key（免鉴权）")
-                                        .to_string(),
-                                    err: false,
-                                },
-                                None => BgUiResult::Toast {
-                                    msg: i18n::t("取不到 API Token：请先启动一次该 Strata 模型再复制")
-                                        .to_string(),
-                                    err: true,
-                                },
-                            }
-                        }) {
-                            self.set_msg(i18n::t("正在读取 API Token…"), false);
-                        }
-                    }
-                }
-            }
+            // 「复制 API Token」已收归下方主操作栏
         } else {
             let stats = self.llama_runtime_stats(ui.ctx(), &mport, mrunning);
             if let Some(tg) = parse_tps_str(&stats.eval_speed) {
@@ -381,7 +333,7 @@ impl App {
                             theme::chip(
                                 ui,
                                 i18n::t("--shard 已挂载 ✓"),
-                                egui::Color32::from_rgb(70, 200, 120),
+                                theme::readable_accent(egui::Color32::from_rgb(70, 200, 120), th.dark),
                             )
                             .on_hover_text(&m.params.shard);
                             ui.label(
@@ -394,7 +346,7 @@ impl App {
                         });
                     } else {
                         ui.colored_label(
-                            theme::ERR,
+                            theme::readable_accent(theme::ERR, th.dark),
                             crate::tf!(
                                 "⚠ 分片模型不完整（{}/{}），缺少分片：{}",
                                 st.present,
@@ -415,10 +367,18 @@ impl App {
                         theme::chip(ui, &meta.arch, th.text_weak);
                     }
                     if !meta.size_label.is_empty() {
-                        theme::chip(ui, &meta.size_label, egui::Color32::from_rgb(120, 170, 255));
+                        theme::chip(
+                            ui,
+                            &meta.size_label,
+                            theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), th.dark),
+                        );
                     }
                     if let Some(qname) = meta.quant_name() {
-                        theme::chip(ui, qname, egui::Color32::from_rgb(200, 160, 255));
+                        theme::chip(
+                            ui,
+                            qname,
+                            theme::readable_accent(egui::Color32::from_rgb(200, 160, 255), th.dark),
+                        );
                     }
                     if meta.block_count > 0 {
                         theme::chip(ui, &crate::tf!("{} 层", meta.block_count), th.text_weak);
@@ -526,7 +486,7 @@ impl App {
                         i18n::t("无内置模板")
                     };
                     let tpl_color = if meta.has_chat_template {
-                        egui::Color32::from_rgb(80, 200, 120)
+                        theme::readable_accent(egui::Color32::from_rgb(80, 200, 120), th.dark)
                     } else {
                         th.text_weak
                     };
@@ -554,7 +514,14 @@ impl App {
                         .id_salt(format!("chat_tpl_{}", m.name))
                         .default_open(false)
                         .show(ui, |ui| {
-                            if ui.small_button(i18n::t("复制模板")).clicked() {
+                            if theme::small_icon_button(
+                                ui,
+                                egui_phosphor::regular::COPY,
+                                i18n::t("复制模板"),
+                                false,
+                            )
+                            .clicked()
+                            {
                                 ui.ctx().copy_text(meta.chat_template.clone());
                                 self.set_msg(i18n::t("已复制聊天模板"), false);
                             }
@@ -577,10 +544,13 @@ impl App {
 
         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
         let action_busy = self.engine_action_busy();
+        let ab_busy = self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst);
         let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-            || self.bench_running;
+            || ab_busy
+            || self.bench_running
+            || self.engine_job.running;
         let can_start = model_file_exists && (is_strata || !llama_dir.is_empty());
         ui.horizontal_wrapped(|ui| {
             use egui_phosphor::regular as icons;
@@ -593,47 +563,62 @@ impl App {
                             icons::PLAY,
                             i18n::t("启动"),
                             true,
-                            egui::vec2(116.0, 38.0),
+                            egui::vec2(110.0, 36.0),
                         )
                     })
                     .inner
+                    .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
                     .clicked()
             {
                 self.spawn_model_start(ctx, llama_dir.clone(), m.clone());
             }
             if mactive
                 && ui
-                    .add_enabled_ui(!action_busy, |ui| {
+                    .add_enabled_ui(!action_busy && !tune_busy, |ui| {
                         theme::danger_button_sized(
                             ui,
                             icons::STOP_CIRCLE,
                             i18n::t("停止"),
-                            egui::vec2(116.0, 38.0),
+                            egui::vec2(110.0, 36.0),
                         )
                     })
                     .inner
+                    .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
                     .clicked()
             {
                 self.spawn_model_stop(ctx, m.clone());
             }
             if ui
                 .add_enabled_ui(mrunning, |ui| {
-                    theme::icon_button_sized(
-                        ui,
-                        icons::ARROW_SQUARE_OUT,
-                        i18n::t("打开网页"),
-                        false,
-                        egui::vec2(116.0, 38.0),
-                    )
+                    if mrunning {
+                        theme::soft_accent_button_sized(
+                            ui,
+                            icons::ARROW_SQUARE_OUT,
+                            i18n::t("打开网页"),
+                            egui::vec2(110.0, 36.0),
+                        )
+                    } else {
+                        theme::icon_button_sized(
+                            ui,
+                            icons::ARROW_SQUARE_OUT,
+                            i18n::t("打开网页"),
+                            false,
+                            egui::vec2(110.0, 36.0),
+                        )
+                    }
                 })
                 .inner
+                .on_disabled_hover_text(i18n::t("模型启动就绪后可打开内置网页"))
                 .clicked()
             {
                 open_in_browser(&format!("http://127.0.0.1:{}/", mport));
             }
-            if model_file_exists
-                && !llama_dir.is_empty()
-                && !is_strata
+            let show_auto_tune = model_file_exists && !llama_dir.is_empty() && !is_strata;
+            let show_api_token = is_strata && mactive;
+            if show_auto_tune || show_api_token {
+                theme::btn_divider(ui);
+            }
+            if show_auto_tune
                 && ui
                     .add_enabled_ui(!mactive && !tune_busy && !action_busy, |ui| {
                         theme::icon_button_sized(
@@ -641,19 +626,84 @@ impl App {
                             icons::SPARKLE,
                             i18n::t("自动调优"),
                             false,
-                            egui::vec2(116.0, 38.0),
+                            egui::vec2(110.0, 36.0),
                         )
                     })
                     .inner
+                    .on_disabled_hover_text(if mactive {
+                        i18n::t("请先停止当前模型再执行自动调优")
+                    } else {
+                        i18n::t("当前有启停、调优或测速任务进行中，请稍候")
+                    })
                     .clicked()
                 && self.spawn_auto_tune(
                     ui.ctx(),
                     llama_dir.clone(),
                     m.path.clone(),
                     m.name.clone(),
-                ) {
-                    self.set_msg(crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name), false);
+                )
+            {
+                self.set_msg(crate::tf!("正在对 {} 调优（约 1~3 分钟）…", m.name), false);
+            }
+            if show_api_token {
+                let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+                if ui
+                    .add_enabled_ui(!bg_busy, |ui| {
+                        theme::icon_button_sized(
+                            ui,
+                            icons::COPY,
+                            i18n::t("复制 API Token"),
+                            false,
+                            egui::vec2(138.0, 36.0),
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    let global = script::global_strata_api_key();
+                    let g_trim = global.trim();
+                    let m_trim = m.params.api_key.trim();
+                    if !g_trim.is_empty() && script::valid_api_key(g_trim) {
+                        let k = g_trim.to_string();
+                        ui.ctx().copy_text(k.clone());
+                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                    } else if m.params.no_api_key {
+                        self.set_msg(i18n::t("当前模型以 --no-api-key 启动，无需 API Token"), false);
+                    } else if !m_trim.is_empty() && script::valid_api_key(m_trim) {
+                        let k = m_trim.to_string();
+                        ui.ctx().copy_text(k.clone());
+                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                    } else if let Some(pk) =
+                        script::port_api_key_for(&mport).filter(|s| !s.trim().is_empty())
+                    {
+                        let k = pk.trim().to_string();
+                        ui.ctx().copy_text(k.clone());
+                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                    } else {
+                        let preset = script::strata_model_preset(&m);
+                        if self.spawn_bg_ui(ui.ctx(), move || {
+                            match script::strata_api_key_for_preset(&preset) {
+                                Some(k) => BgUiResult::CopyText {
+                                    msg: crate::tf!("已复制 API Token：{}", k),
+                                    text: k,
+                                },
+                                None if mrunning => BgUiResult::Toast {
+                                    msg: i18n::t("当前 Strata 配置未启用 API Key（免鉴权）")
+                                        .to_string(),
+                                    err: false,
+                                },
+                                None => BgUiResult::Toast {
+                                    msg: i18n::t("取不到 API Token：请先启动一次该 Strata 模型再复制")
+                                        .to_string(),
+                                    err: true,
+                                },
+                            }
+                        }) {
+                            self.set_msg(i18n::t("正在读取 API Token…"), false);
+                        }
+                    }
                 }
+            }
             if action_busy || tune_busy {
                 ui.spinner();
             }
@@ -673,23 +723,31 @@ impl App {
                 } else {
                     egui::Color32::from_rgb(254, 226, 226)
                 })
-                .stroke(egui::Stroke::new(1.0_f32, theme::ERR))
+                .stroke(egui::Stroke::new(1.0_f32, theme::readable_accent(theme::ERR, th.dark)))
                 .rounding(8.0)
                 .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(i18n::t(
-                                "⚠ 模型文件不存在（可能已被移动、删除或外接盘未挂载）",
-                            ))
-                            .size(12.0)
-                            .color(theme::ERR),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(i18n::t(
+                                    "⚠ 模型文件不存在（可能已被移动、删除或外接盘未挂载）",
+                                ))
+                                .size(12.0)
+                                .color(theme::readable_accent(theme::ERR, th.dark)),
+                            )
+                            .wrap(),
                         );
                         if ui
-                            .add_enabled(
-                                !picking,
-                                egui::Button::new(i18n::t("重新定位文件")).small(),
-                            )
+                            .add_enabled_ui(!picking && !action_busy && !tune_busy, |ui| {
+                                theme::small_soft_accent_button(
+                                    ui,
+                                    egui_phosphor::regular::FOLDER_OPEN,
+                                    i18n::t("重新定位文件"),
+                                )
+                            })
+                            .inner
+                            .on_disabled_hover_text(i18n::t("当前有文件选择、启停、调优或测速任务进行中，请稍候"))
                             .clicked()
                         {
                             let model_name = m.name.clone();
@@ -744,55 +802,108 @@ impl App {
                     } else {
                         egui::Color32::from_rgb(254, 243, 199)
                     })
-                    .stroke(egui::Stroke::new(1.0_f32, theme::WARN))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::readable_accent(theme::WARN, th.dark)))
                     .rounding(8.0)
                     .inner_margin(egui::Margin::symmetric(10.0, 6.0))
                     .show(ui, |ui| {
                         if empty_ngl {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new(i18n::t(
-                                        "⚠ 当前 llama.cpp 未设置 -ngl（GPU 层数），启动时可能退回纯 CPU 导致速度骤降",
-                                    ))
-                                    .size(12.0)
-                                    .color(theme::WARN),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(i18n::t(
+                                            "⚠ 当前 llama.cpp 未设置 -ngl（GPU 层数），启动时可能退回纯 CPU 导致速度骤降",
+                                        ))
+                                        .size(12.0)
+                                        .color(theme::readable_accent(theme::WARN, th.dark)),
+                                    )
+                                    .wrap(),
                                 );
-                                if ui.small_button(i18n::t("一键设为 -ngl 99")).clicked() {
+                                if ui
+                                    .add_enabled_ui(!action_busy && !tune_busy, |ui| {
+                                        theme::small_soft_accent_button(
+                                            ui,
+                                            egui_phosphor::regular::LIGHTNING,
+                                            i18n::t("一键设为 -ngl 99"),
+                                        )
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
+                                    .clicked()
+                                {
                                     set_ngl_99 = true;
                                 }
                             });
                         }
                         if let Some((est_gb, tot_gb, ctx_toks)) = vram_over {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new(crate::tf!(
-                                        "⚠ 预计显存占用 {} GB 超出本机 {} GB，可能 OOM 或部分回退 CPU",
-                                        format!("{:.1}", est_gb),
-                                        format!("{:.1}", tot_gb)
-                                    ))
-                                    .size(12.0)
-                                    .color(theme::WARN),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(crate::tf!(
+                                            "⚠ 预计显存占用 {} GB 超出本机 {} GB，可能 OOM 或部分回退 CPU",
+                                            format!("{:.1}", est_gb),
+                                            format!("{:.1}", tot_gb)
+                                        ))
+                                        .size(12.0)
+                                        .color(theme::readable_accent(theme::WARN, th.dark)),
+                                    )
+                                    .wrap(),
                                 );
                                 if !is_strata
                                     && !m.params.fit.trim().eq_ignore_ascii_case("on")
-                                    && ui.small_button(i18n::t("开启 --fit")).clicked()
+                                    && ui
+                                        .add_enabled_ui(!action_busy && !tune_busy, |ui| {
+                                            theme::small_soft_accent_button(
+                                                ui,
+                                                egui_phosphor::regular::WRENCH,
+                                                i18n::t("开启 --fit"),
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
                                 {
                                     enable_fit = true;
                                 }
                                 if !m.mmproj.trim().is_empty()
                                     && !m.params.vision.trim().eq_ignore_ascii_case("cpu")
                                     && !m.params.vision.trim().eq_ignore_ascii_case("off")
-                                    && ui.small_button(i18n::t("视觉切 CPU")).clicked()
+                                    && ui
+                                        .add_enabled_ui(!action_busy && !tune_busy, |ui| {
+                                            theme::small_soft_accent_button(
+                                                ui,
+                                                egui_phosphor::regular::CPU,
+                                                i18n::t("视觉切 CPU"),
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
                                 {
                                     set_vis_cpu = true;
                                 }
                                 if !m.params.kv.trim().eq_ignore_ascii_case("q4_0")
-                                    && ui.small_button(i18n::t("KV 改 q4_0")).clicked()
+                                    && ui
+                                        .add_enabled_ui(!action_busy && !tune_busy, |ui| {
+                                            theme::small_soft_accent_button(
+                                                ui,
+                                                egui_phosphor::regular::SLIDERS,
+                                                i18n::t("KV 改 q4_0"),
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
                                 {
                                     set_kv_q4 = true;
                                 }
                                 if ctx_toks > 65536
-                                    && ui.small_button(i18n::t("上下文降 64K")).clicked()
+                                    && ui
+                                        .add_enabled_ui(!action_busy && !tune_busy, |ui| {
+                                            theme::small_soft_accent_button(
+                                                ui,
+                                                egui_phosphor::regular::ARROWS_IN_SIMPLE,
+                                                i18n::t("上下文降 64K"),
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
                                 {
                                     set_ctx_64k = true;
                                 }
@@ -858,7 +969,6 @@ impl App {
         // 同模型 llama.cpp vs Strata 双引擎实测对比卡
         let llama_bench = m.llama_profile.as_ref().and_then(|p| p.bench.as_ref()).cloned();
         let strata_bench = m.strata_profile.as_ref().and_then(|p| p.bench.as_ref()).cloned();
-        let ab_busy = self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst);
         let ab_status_txt = if ab_busy {
             self.ab_bench_status
                 .lock()
@@ -911,7 +1021,7 @@ impl App {
                         ui,
                         &fmt_bench("llama.cpp", llama_bench.as_ref()),
                         if llama_bench.is_some() {
-                            egui::Color32::from_rgb(120, 170, 255)
+                            theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), th.dark)
                         } else {
                             th.text_weak
                         },
@@ -920,7 +1030,7 @@ impl App {
                         ui,
                         &fmt_bench("Strata", strata_bench.as_ref()),
                         if strata_bench.is_some() {
-                            egui::Color32::from_rgb(80, 200, 120)
+                            theme::readable_accent(egui::Color32::from_rgb(80, 200, 120), th.dark)
                         } else {
                             th.text_weak
                         },
@@ -934,26 +1044,44 @@ impl App {
                             } else {
                                 i18n::t("两引擎速度接近").to_string()
                             };
-                            theme::chip(ui, &ratio_lbl, egui::Color32::from_rgb(80, 200, 120));
+                            theme::chip(
+                                ui,
+                                &ratio_lbl,
+                                theme::readable_accent(egui::Color32::from_rgb(80, 200, 120), th.dark),
+                            );
                         }
                     }
                     if mrunning {
                         if ui
-                            .add_enabled(
-                                !chat_busy && !ab_busy,
-                                egui::Button::new(i18n::t("⚡ 一键测速")).small(),
-                            )
+                            .add_enabled_ui(!chat_busy && !ab_busy, |ui| {
+                                theme::small_soft_accent_button(
+                                    ui,
+                                    egui_phosphor::regular::LIGHTNING,
+                                    i18n::t("一键测速"),
+                                )
+                            })
+                            .inner
                             .on_hover_text(i18n::t(
                                 "对当前运行中引擎发一条标准测试请求，测完自动写入当前引擎对比记录",
                             ))
+                            .on_disabled_hover_text(i18n::t("测速或对比进行中，请稍候"))
                             .clicked()
                         {
                             run_std_bench = true;
                         }
                         if live_speed.is_some()
                             && ui
-                                .small_button(i18n::t("记录当前速度"))
+                                .add_enabled_ui(!ab_busy, |ui| {
+                                    theme::small_icon_button(
+                                        ui,
+                                        egui_phosphor::regular::FLOPPY_DISK,
+                                        i18n::t("记录当前速度"),
+                                        false,
+                                    )
+                                })
+                                .inner
                                 .on_hover_text(i18n::t("把上面刚显示的实时吞吐速度写入当前引擎对比记录"))
+                                .on_disabled_hover_text(i18n::t("双引擎对比进行中，请稍候"))
                                 .clicked()
                         {
                             save_live_bench = true;
@@ -964,13 +1092,25 @@ impl App {
                     }
                     if model_file_exists && !llama_dir.is_empty() {
                         if ui
-                            .add_enabled(
+                            .add_enabled_ui(
                                 !mactive && !action_busy && !ab_busy && !chat_busy && !tune_busy,
-                                egui::Button::new(i18n::t("🏁 自动双引擎对比")).small(),
+                                |ui| {
+                                    theme::small_soft_accent_button(
+                                        ui,
+                                        egui_phosphor::regular::FLAG_CHECKERED,
+                                        i18n::t("自动双引擎对比"),
+                                    )
+                                },
                             )
+                            .inner
                             .on_hover_text(i18n::t(
                                 "全自动依次启动 llama.cpp 与 Strata 跑同一条流式测试，记录 TTFT / 预填 / 解码 / 峰值显存并生成对比",
                             ))
+                            .on_disabled_hover_text(if mactive {
+                                i18n::t("请先停止当前模型再执行双引擎对比")
+                            } else {
+                                i18n::t("当前有测速、调优或启停任务进行中，请稍候")
+                            })
                             .clicked()
                         {
                             run_auto_ab = true;
@@ -988,15 +1128,15 @@ impl App {
                 let any_other_chat = self
                     .scripts
                     .iter()
-                    .any(|x| (x.running || x.loading) && script::kind_group(x.kind) == 0)
+                    .any(|x| (x.running || x.loading || self.launching.contains(&script::script_key(x))) && script::kind_group(x.kind) == 0)
                     || self.model_store.models.iter().any(|om| {
                         let (r, l, _) = self.model_state(om);
-                        r || l
+                        r || l || self.launching.contains(&format!("m:{}", om.name))
                     });
                 if any_other_chat {
                     self.set_msg(i18n::t("当前有其他对话模型在运行，请先停止再执行双引擎对比"), true);
                     run_auto_ab = false;
-                } else if self.switch_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                } else if self.engine_action_busy() {
                     self.set_msg(i18n::t("正在启动或切换其它模型，请稍候"), false);
                     run_auto_ab = false;
                 } else if tune_busy {
@@ -1280,14 +1420,14 @@ impl App {
                     }
                     ui.separator();
                 }
+                let search_w = ui.available_width().clamp(80.0, 145.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.log_search)
                         .hint_text(i18n::t("搜索日志关键词…"))
-                        .desired_width(145.0),
+                        .desired_width(search_w),
                 );
                 if !self.log_search.is_empty()
-                    && ui
-                        .small_button("×")
+                    && theme::ghost_icon_button(ui, egui_phosphor::regular::X, "")
                         .on_hover_text(i18n::t("清空搜索"))
                         .clicked()
                 {
@@ -1305,8 +1445,7 @@ impl App {
                 )
                 .clicked()
                 {
-                    self.log_cache = script::read_model_log_tail(&m, 200);
-                    self.log_gen = self.log_gen.wrapping_add(1);
+                    self.refresh_selected_log();
                 }
                 if theme::small_icon_button(
                     ui,
@@ -1345,6 +1484,7 @@ impl App {
                         self.set_msg(i18n::t("操作记录已清空"), false);
                     } else if script::clear_model_log(&m) {
                         self.log_cache.clear();
+                        self.log_file_sig = None;
                         self.log_gen = self.log_gen.wrapping_add(1);
                         self.set_msg(i18n::t("日志已清空"), false);
                     } else {
@@ -1367,8 +1507,18 @@ impl App {
                         Err(e) => self.set_msg(e, true),
                     }
                 }
-                ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
-                ui.monospace(mlog);
+                if !mlog.is_empty() {
+                    ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(mlog)
+                                .monospace()
+                                .size(11.0)
+                                .color(th.text_weak),
+                        )
+                        .wrap(),
+                    );
+                }
             });
             // 用满剩余高度：日志短的时候也不会在下方留一大块空白
             if self.log_show_launch {

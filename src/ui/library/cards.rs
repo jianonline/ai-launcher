@@ -31,8 +31,9 @@ impl App {
         let action_busy = self.engine_action_busy();
         let tune_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst);
         let strata_tune_busy = self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst);
+        let ab_busy = self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst);
         let bench_busy = self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-            || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || ab_busy
             || self.bench_running;
         let total_vram_gb = parse_total_vram_gb(&self.status.vram);
         let mut action_idx: Option<(usize, &'static str)> = None;
@@ -52,12 +53,13 @@ impl App {
                     let mlaunching = self.launching.contains(&format!("m:{}", m.name));
                     let mactive = mrunning || mloading || mlaunching;
                     let is_strata = tags.engine == "Strata";
+                    let dark = ui.visuals().dark_mode;
                     let card_border = if mrunning {
-                        egui::Color32::from_rgba_unmultiplied(52, 211, 153, 140)
+                        egui::Color32::from_rgba_unmultiplied(52, 211, 153, if dark { 140 } else { 180 })
                     } else if mloading || mlaunching {
-                        egui::Color32::from_rgba_unmultiplied(245, 158, 11, 140)
+                        egui::Color32::from_rgba_unmultiplied(245, 158, 11, if dark { 140 } else { 180 })
                     } else if !file_exists {
-                        theme::ERR
+                        theme::readable_accent(theme::ERR, dark)
                     } else {
                         th.border
                     };
@@ -74,7 +76,11 @@ impl App {
                                     }
                                 }
                             }
-                            let star_color = if m.pinned { theme::WARN } else { th.text_muted };
+                            let star_color = if m.pinned {
+                                theme::readable_accent(theme::WARN, dark)
+                            } else {
+                                th.text_muted
+                            };
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -84,6 +90,7 @@ impl App {
                                     )
                                     .frame(false),
                                 )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(if m.pinned {
                                     i18n::t("取消收藏置顶")
                                 } else {
@@ -96,8 +103,10 @@ impl App {
                             if ui
                                 .add(
                                     egui::Label::new(egui::RichText::new(&m.name).strong())
+                                        .wrap()
                                         .sense(egui::Sense::click()),
                                 )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text(i18n::t("点击查看详情"))
                                 .clicked()
                             {
@@ -105,11 +114,14 @@ impl App {
                             }
                             ui.label(egui::RichText::new(format!(":{}", mport)).monospace().weak());
                             // 自动分类徽标
-                            let eng_color = if is_strata {
-                                egui::Color32::from_rgb(190, 145, 255)
-                            } else {
-                                egui::Color32::from_rgb(120, 170, 255)
-                            };
+                            let eng_color = theme::readable_accent(
+                                if is_strata {
+                                    egui::Color32::from_rgb(190, 145, 255)
+                                } else {
+                                    egui::Color32::from_rgb(120, 170, 255)
+                                },
+                                dark,
+                            );
                             if let Some(ref si) = tags.strata_series {
                                 let chip_lbl = crate::tf!("Strata · {}", si.engine_tag);
                                 theme::chip(ui, &chip_lbl, eng_color).on_hover_text(crate::tf!(
@@ -120,7 +132,11 @@ impl App {
                             } else {
                                 theme::chip(ui, tags.engine, eng_color);
                             }
-                            theme::chip(ui, tags.category.label(), tags.category.color());
+                            theme::chip(
+                                ui,
+                                tags.category.label(),
+                                theme::readable_accent(tags.category.color(), dark),
+                            );
                             if let Some(ref si) = tags.strata_series {
                                 theme::chip(ui, &si.series, th.text_weak);
                             } else if !tags.family.is_empty() {
@@ -170,18 +186,25 @@ impl App {
                                         total_gb,
                                         cfg!(target_os = "macos"),
                                     ) {
-                                        theme::chip(ui, fit.label(), fit.color()).on_hover_text(
-                                            crate::tf!(
-                                                "预计显存占用约 {} GB / 本机 {} GB",
-                                                format!("{:.1}", est_gb),
-                                                format!("{:.1}", total_gb)
-                                            ),
-                                        );
+                                        theme::chip(
+                                            ui,
+                                            fit.label(),
+                                            theme::readable_accent(fit.color(), dark),
+                                        )
+                                        .on_hover_text(crate::tf!(
+                                            "预计显存占用约 {} GB / 本机 {} GB",
+                                            format!("{:.1}", est_gb),
+                                            format!("{:.1}", total_gb)
+                                        ));
                                     }
                                 }
                             }
                             for utag in &m.tags {
-                                theme::chip(ui, &format!("#{}", utag), theme::ACCENT);
+                                theme::chip(
+                                    ui,
+                                    &format!("#{}", utag),
+                                    theme::readable_accent(theme::ACCENT, dark),
+                                );
                             }
                             if !file_exists {
                                 theme::status_badge(ui, theme::StatusKind::Error, i18n::t("文件缺失"));
@@ -191,14 +214,17 @@ impl App {
                                         theme::chip(
                                             ui,
                                             i18n::t("--shard 已挂载 ✓"),
-                                            egui::Color32::from_rgb(80, 200, 120),
+                                            theme::readable_accent(
+                                                egui::Color32::from_rgb(80, 200, 120),
+                                                dark,
+                                            ),
                                         )
                                         .on_hover_text(&m.params.shard);
                                     } else {
                                         theme::chip(
                                             ui,
                                             &crate::tf!("⚠ 缺分片 ({}/{})", st.present, st.total),
-                                            theme::ERR,
+                                            theme::readable_accent(theme::ERR, dark),
                                         )
                                         .on_hover_text(crate::tf!(
                                             "缺少分片：{}",
@@ -213,10 +239,17 @@ impl App {
                                 theme::status_badge(ui, theme::StatusKind::Loading, i18n::t("加载中…"));
                             }
                         });
-                        ui.label(
-                            egui::RichText::new(&m.path)
-                                .color(if file_exists { th.text_weak } else { theme::ERR })
-                                .size(11.0),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&m.path)
+                                    .color(if file_exists {
+                                        th.text_weak
+                                    } else {
+                                        theme::readable_accent(theme::ERR, dark)
+                                    })
+                                    .size(11.0),
+                            )
+                            .wrap(),
                         );
 
                         // 视觉状态（同时支持 llama.cpp .gguf 与 Strata .strata/.gguf 同目录自动识别、手动指定与缺失告警）
@@ -229,26 +262,29 @@ impl App {
                                 .unwrap_or("");
                             if file_exists_cached(&m.mmproj) {
                                 egui::RichText::new(crate::tf!("视觉 ✓ ({})", vname))
-                                    .color(egui::Color32::from_rgb(80, 200, 120))
+                                    .color(theme::readable_accent(theme::OK, dark))
                             } else {
                                 egui::RichText::new(crate::tf!("⚠ 视觉文件缺失 ({})", vname))
-                                    .color(theme::ERR)
+                                    .color(theme::readable_accent(theme::ERR, dark))
                             }
                         } else if vision_supported {
                             egui::RichText::new(i18n::t("视觉（检测到同目录文件，可一键关联）"))
-                                .color(egui::Color32::from_rgb(120, 170, 255))
+                                .color(theme::readable_accent(theme::ACCENT, dark))
                         } else {
                             egui::RichText::new(i18n::t("未关联视觉文件")).weak()
                         };
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(vision_text.size(11.0));
+                            ui.add(egui::Label::new(vision_text.size(11.0)).wrap());
                             if !m.mmproj.trim().is_empty() {
                                 let vk = fast_path_key(&m.mmproj);
                                 if let Some(sharers) = shared_map.get(&vk) {
                                     theme::chip(
                                         ui,
                                         &crate::tf!("共享 ×{}", sharers.len()),
-                                        egui::Color32::from_rgb(80, 195, 220),
+                                        theme::readable_accent(
+                                            egui::Color32::from_rgb(80, 195, 220),
+                                            dark,
+                                        ),
                                     )
                                     .on_hover_text(crate::tf!(
                                         "被 {} 个模型共享：{}",
@@ -264,7 +300,14 @@ impl App {
                             let comps = &comps_all[idx];
                             if !comps.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
-                                    let comp_color = egui::Color32::from_rgb(130, 195, 255);
+                                    let comp_color = theme::readable_accent(
+                                        egui::Color32::from_rgb(130, 195, 255),
+                                        dark,
+                                    );
+                                    let shared_color = theme::readable_accent(
+                                        egui::Color32::from_rgb(80, 195, 220),
+                                        dark,
+                                    );
                                     for (lbl, opt) in [
                                         ("PLE ✓", comps.ple_gguf.as_deref()),
                                         ("MTP ✓", comps.mtp.as_deref()),
@@ -285,7 +328,7 @@ impl App {
                                                         sharers.join("、")
                                                     )
                                                 );
-                                                theme::chip(ui, &chip_lbl, egui::Color32::from_rgb(80, 195, 220))
+                                                theme::chip(ui, &chip_lbl, shared_color)
                                                     .on_hover_text(tip);
                                             } else {
                                                 theme::chip(ui, lbl, comp_color).on_hover_text(p);
@@ -325,68 +368,70 @@ impl App {
                             }
                             s
                         };
-                        ui.label(egui::RichText::new(summary).weak().size(11.0));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(summary).weak().size(11.0)).wrap(),
+                        );
 
                         let can_start = file_exists && (is_strata || !llama_dir.is_empty());
+                        let bg_locked =
+                            tune_busy || strata_tune_busy || bench_busy || self.engine_job.running;
                         ui.horizontal_wrapped(|ui| {
+                            let has_primary_btn = !file_exists || mactive || can_start;
                             if !file_exists
                                 && ui
-                                    .add_enabled(
-                                        !picking
-                                            && !mactive
-                                            && !action_busy
-                                            && !tune_busy
-                                            && !strata_tune_busy
-                                            && !bench_busy,
-                                        egui::Button::new(
-                                            egui::RichText::new(i18n::t("重新定位"))
-                                                .color(theme::WARN),
-                                        ),
-                                    )
+                                    .add_enabled_ui(!picking && !mactive && !action_busy && !bg_locked, |ui| {
+                                        theme::small_soft_accent_button(ui, icons::FOLDER_OPEN, i18n::t("重新定位"))
+                                    })
+                                    .inner
                                     .on_hover_text(i18n::t("原文件已移动或删除，点击重新指定模型文件并保留原有调参"))
+                                    .on_disabled_hover_text(i18n::t("当前有文件选择、启停、调优或测速任务进行中，请稍候"))
                                     .clicked()
                             {
                                 action_idx = Some((idx, "relocate"));
                             }
-                            if can_start
+                            if mactive {
+                                if ui
+                                    .add_enabled_ui(!action_busy && !bg_locked, |ui| {
+                                        theme::small_danger_button(ui, icons::STOP_CIRCLE, i18n::t("停止"))
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
+                                    .clicked()
+                                {
+                                    action_idx = Some((idx, "stop"));
+                                }
+                            } else if can_start
                                 && ui
-                                    .add_enabled_ui(!mactive && !action_busy, |ui| {
+                                    .add_enabled_ui(!action_busy && !bg_locked, |ui| {
                                         theme::small_icon_button(ui, icons::PLAY, i18n::t("启动"), true)
                                     })
                                     .inner
+                                    .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
                                     .clicked()
                             {
                                 action_idx = Some((idx, "start"));
                             }
-                            if ui
-                                .add_enabled_ui(mactive && !action_busy, |ui| {
-                                    theme::small_danger_button(ui, icons::STOP_CIRCLE, i18n::t("停止"))
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                action_idx = Some((idx, "stop"));
+                            if has_primary_btn {
+                                theme::btn_divider(ui);
                             }
                             if file_exists
                                 && !llama_dir.is_empty()
                                 && !is_strata
                                 && ui
-                                    .add_enabled_ui(
-                                        !mactive
-                                            && !action_busy
-                                            && !tune_busy
-                                            && !strata_tune_busy
-                                            && !bench_busy,
-                                        |ui| {
-                                            theme::small_icon_button(
-                                                ui,
-                                                icons::SPARKLE,
-                                                i18n::t("自动调优"),
-                                                false,
-                                            )
-                                        },
-                                    )
+                                    .add_enabled_ui(!mactive && !action_busy && !bg_locked, |ui| {
+                                        theme::small_icon_button(
+                                            ui,
+                                            icons::SPARKLE,
+                                            i18n::t("自动调优"),
+                                            false,
+                                        )
+                                    })
                                     .inner
+                                    .on_disabled_hover_text(if mactive {
+                                        i18n::t("请先停止当前模型再执行自动调优")
+                                    } else {
+                                        i18n::t("当前有启停、调优或测速任务进行中，请稍候")
+                                    })
                                     .clicked()
                             {
                                 action_idx = Some((idx, "tune"));
@@ -406,23 +451,29 @@ impl App {
                                     .to_string()
                             };
                             if ui
-                                .add_enabled_ui(!picking, |ui| {
+                                .add_enabled_ui(!picking && !action_busy && !bg_locked, |ui| {
                                     theme::small_icon_button(ui, icons::EYE, vbtn_lbl, false)
                                 })
                                 .inner
                                 .on_hover_text(tip)
+                                .on_disabled_hover_text(i18n::t("当前有文件选择、启停、调优或测速任务进行中，请稍候"))
                                 .clicked()
                             {
                                 action_idx = Some((idx, "add_vision"));
                             }
-                            if theme::small_icon_button(
-                                ui,
-                                icons::FILE_PLUS,
-                                i18n::t("导出为脚本"),
-                                false,
-                            )
-                            .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
-                            .clicked()
+                            if ui
+                                .add_enabled_ui(!action_busy && !bg_locked, |ui| {
+                                    theme::small_icon_button(
+                                        ui,
+                                        icons::FILE_PLUS,
+                                        i18n::t("导出为脚本"),
+                                        false,
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
+                                .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
+                                .clicked()
                             {
                                 action_idx = Some((idx, "export_script"));
                             }
@@ -436,16 +487,17 @@ impl App {
                             {
                                 action_idx = Some((idx, "detail"));
                             }
+                            theme::btn_divider(ui);
                             if ui
-                                .add_enabled_ui(
-                                    !mactive
-                                        && !tune_busy
-                                        && !strata_tune_busy
-                                        && !bench_busy
-                                        && !action_busy,
-                                    |ui| theme::small_danger_button(ui, icons::TRASH, i18n::t("删除")),
-                                )
+                                .add_enabled_ui(!mactive && !bg_locked && !action_busy, |ui| {
+                                    theme::small_danger_button(ui, icons::TRASH, i18n::t("删除"))
+                                })
                                 .inner
+                                .on_disabled_hover_text(if mactive {
+                                    i18n::t("运行中不能删除，请先停止")
+                                } else {
+                                    i18n::t("当前有启停、调优或测速任务进行中，请稍候")
+                                })
                                 .clicked()
                             {
                                 action_idx = Some((idx, "delete"));

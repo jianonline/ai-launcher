@@ -1,6 +1,7 @@
 //! 模型库残留临时文件、重复伴随文件提示与批量操作工具条。
 
 use super::*;
+use egui_phosphor::regular as icons;
 
 /// 写 Strata JSON 前快照原文，供 models.json 保存失败时整体回滚，避免跨文件半提交。
 fn snapshot_strata_cfg_contents(paths: impl Iterator<Item = std::path::PathBuf>) -> Vec<(std::path::PathBuf, String)> {
@@ -30,6 +31,13 @@ impl App {
         th: theme::Theme,
         shared_list: &[SharedCompanion],
     ) {
+        let mut_busy = self.engine_job.running
+            || self.engine_action_busy()
+            || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
         if self.show_health_panel {
             let fixable_n = self.health_issues.iter().filter(|x| x.auto_fixable).count();
             let mut do_re_audit = false;
@@ -39,45 +47,73 @@ impl App {
             let mut jump_model: Option<String> = None;
             theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let hdr = if self.health_issues.is_empty() {
-                        i18n::t("✓ 模型库体检报告：状态健康").to_string()
+                    let (hdr_ico, hdr_col, hdr) = if self.health_issues.is_empty() {
+                        (
+                            icons::CHECK_CIRCLE,
+                            theme::readable_accent(theme::OK, th.dark),
+                            i18n::t("模型库体检报告：状态健康").to_string(),
+                        )
                     } else {
-                        crate::tf!("🩺 模型库体检报告 ({} 项)", self.health_issues.len())
+                        (
+                            icons::HEARTBEAT,
+                            theme::readable_accent(theme::WARN, th.dark),
+                            crate::tf!("模型库体检报告 ({} 项)", self.health_issues.len()),
+                        )
                     };
+                    ui.label(egui::RichText::new(hdr_ico).color(hdr_col).size(14.0));
                     ui.label(egui::RichText::new(hdr).strong().size(13.0));
                     if fixable_n > 0
                         && ui
-                            .small_button(crate::tf!("一键修复全部可自动项 ({})", fixable_n))
+                            .add_enabled_ui(!mut_busy, |ui| {
+                                theme::small_soft_accent_button(
+                                    ui,
+                                    icons::WRENCH,
+                                    &crate::tf!("一键修复全部可自动项 ({})", fixable_n),
+                                )
+                            })
+                            .inner
+                            .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
                             .clicked()
                     {
                         do_fix_all = true;
                     }
-                    if ui.small_button(i18n::t("重新体检")).clicked() {
+                    if theme::small_icon_button(ui, icons::ARROWS_CLOCKWISE, i18n::t("重新体检"), false).clicked() {
                         do_re_audit = true;
                     }
-                    if ui.small_button(i18n::t("关闭")).clicked() {
+                    if theme::small_icon_button(ui, icons::X, i18n::t("关闭"), false).clicked() {
                         do_close_health = true;
                     }
                 });
                 if self.health_issues.is_empty() {
-                    ui.label(
-                        egui::RichText::new(i18n::t(
-                            "未检测到空 -ngl、显存超限、引擎错配、伴随失效或端口冲突。",
-                        ))
-                        .weak()
-                        .size(11.5),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t(
+                                "未检测到空 -ngl、显存超限、引擎错配、伴随失效或端口冲突。",
+                            ))
+                            .weak()
+                            .size(11.5),
+                        )
+                        .wrap(),
                     );
                 } else {
                     ui.add_space(4.0);
                     for iss in &self.health_issues {
                         ui.horizontal_wrapped(|ui| {
-                            theme::chip(ui, iss.kind.label(), iss.kind.color());
+                            theme::chip(ui, iss.kind.label(), theme::readable_accent(iss.kind.color(), th.dark));
                             ui.label(egui::RichText::new(&iss.model_name).strong().size(11.5));
-                            ui.label(egui::RichText::new(&iss.summary).weak().size(11.5));
-                            if ui.small_button(i18n::t("定位")).clicked() {
+                            ui.add(egui::Label::new(egui::RichText::new(&iss.summary).weak().size(11.5)).wrap());
+                            if theme::small_icon_button(ui, icons::CROSSHAIR, i18n::t("定位"), false).clicked() {
                                 jump_model = Some(iss.model_name.clone());
                             }
-                            if iss.auto_fixable && ui.small_button(i18n::t("修复")).clicked() {
+                            if iss.auto_fixable
+                                && ui
+                                    .add_enabled_ui(!mut_busy, |ui| {
+                                        theme::small_soft_accent_button(ui, icons::WRENCH, i18n::t("修复"))
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
+                                    .clicked()
+                            {
                                 fix_one = Some(iss.clone());
                             }
                         });
@@ -94,8 +130,8 @@ impl App {
                 self.show_health_panel = false;
             }
             if do_fix_all || fix_one.is_some() {
-                if self.engine_action_busy() {
-                    self.set_msg(i18n::t("正在启动或切换中，请稍后再执行自动修复"), true);
+                if mut_busy {
+                    self.set_msg(i18n::t("正在启动、切换、测速或调优中，请稍后再执行自动修复"), true);
                     return;
                 }
                 let active_names: std::collections::HashSet<String> = self
@@ -240,16 +276,16 @@ impl App {
                     self.leftover_files.len(),
                     fmt_bytes(lo_total)
                 ))
-                .color(theme::WARN),
+                .color(theme::readable_accent(theme::WARN, ui.visuals().dark_mode)),
             )
             .id_salt("library_leftover_files")
             .default_open(true)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.small_button(i18n::t("全选")).clicked() {
+                    if theme::small_icon_button(ui, icons::CHECK_SQUARE, i18n::t("全选"), false).clicked() {
                         do_sel_all_lo = true;
                     }
-                    if ui.small_button(i18n::t("取消全选")).clicked() {
+                    if theme::small_icon_button(ui, icons::SQUARE, i18n::t("取消全选"), false).clicked() {
                         do_sel_none_lo = true;
                     }
                     let clean_lbl = if lo_sel_bytes > 0 {
@@ -258,16 +294,17 @@ impl App {
                         crate::tf!("确认清理选中 ({})", lo_sel_cnt)
                     };
                     if ui
-                        .add_enabled(
-                            !bg_busy_lo && lo_sel_cnt > 0,
-                            egui::Button::new(egui::RichText::new(clean_lbl).color(theme::ERR)).small(),
-                        )
+                        .add_enabled_ui(!bg_busy_lo && lo_sel_cnt > 0, |ui| {
+                            theme::small_danger_button(ui, icons::TRASH, &clean_lbl)
+                        })
+                        .inner
                         .on_hover_text(i18n::t("永久删除已勾选的 .part / .download 临时文件，请确认没有其它窗口正在下载"))
+                        .on_disabled_hover_text(i18n::t("后台下载或清理任务进行中，或尚未勾选文件"))
                         .clicked()
                     {
                         do_confirm_clean = true;
                     }
-                    if ui.small_button(i18n::t("关闭")).clicked() {
+                    if theme::small_icon_button(ui, icons::X, i18n::t("关闭"), false).clicked() {
                         do_close_lo = true;
                     }
                 });
@@ -277,8 +314,15 @@ impl App {
                         if *sz > 0 {
                             theme::chip(ui, &fmt_bytes(*sz), th.text_weak);
                         }
-                        ui.label(egui::RichText::new(path.display().to_string()).monospace().size(11.0));
-                        if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(path.display().to_string())
+                                    .monospace()
+                                    .size(11.0),
+                            )
+                            .wrap(),
+                        );
+                        if theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("打开所在位置"), false).clicked() {
                             reveal_lo = Some(path.clone());
                         }
                     });
@@ -346,7 +390,7 @@ impl App {
                     self.dup_companions.len(),
                     fmt_bytes(dup_wasted)
                 ))
-                .color(theme::WARN),
+                .color(theme::readable_accent(theme::WARN, ui.visuals().dark_mode)),
             )
             .id_salt("library_dup_companions")
             .default_open(true)
@@ -356,7 +400,7 @@ impl App {
                         let kind_lbl = if g.kind == "视觉" { i18n::t("视觉") } else { g.kind };
                         let save_bytes = g.file_size.saturating_mul(g.paths.len().saturating_sub(1) as u64);
                         ui.horizontal_wrapped(|ui| {
-                            theme::chip(ui, kind_lbl, theme::WARN);
+                            theme::chip(ui, kind_lbl, theme::readable_accent(theme::WARN, th.dark));
                             ui.label(
                                 egui::RichText::new(crate::tf!(
                                     "{} × {} 份（可省 {}）",
@@ -367,14 +411,21 @@ impl App {
                                 .strong()
                                 .size(11.5),
                             );
-                            ui.label(
-                                egui::RichText::new(crate::tf!("涉及模型：{}", g.models.join("、")))
-                                    .weak()
-                                    .size(11.0),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(crate::tf!("涉及模型：{}", g.models.join("、")))
+                                        .weak()
+                                        .size(11.0),
+                                )
+                                .wrap(),
                             );
                             if ui
-                                .small_button(i18n::t("统一指向首个"))
+                                .add_enabled_ui(!mut_busy, |ui| {
+                                    theme::small_soft_accent_button(ui, icons::LINK, i18n::t("统一指向首个"))
+                                })
+                                .inner
                                 .on_hover_text(i18n::t("将组内所有模型与 Strata JSON 引用统一改为首个保留路径（不会删除磁盘文件）"))
+                                .on_disabled_hover_text(i18n::t("正在启动、切换、测速或调优中，请稍候"))
                                 .clicked()
                             {
                                 unify_idx = Some(gi);
@@ -383,12 +434,12 @@ impl App {
                         for (pi, p) in g.paths.iter().enumerate() {
                             ui.horizontal_wrapped(|ui| {
                                 if pi == 0 {
-                                    theme::chip(ui, i18n::t("保留"), egui::Color32::from_rgb(70, 200, 120));
+                                    theme::chip(ui, i18n::t("保留"), theme::readable_accent(theme::OK, th.dark));
                                 } else {
                                     theme::chip(ui, i18n::t("重复"), th.text_weak);
                                 }
-                                ui.label(egui::RichText::new(p).monospace().size(11.0));
-                                if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                                ui.add(egui::Label::new(egui::RichText::new(p).monospace().size(11.0)).wrap());
+                                if theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("打开所在位置"), false).clicked() {
                                     reveal_dup = Some(std::path::PathBuf::from(p));
                                 }
                             });
@@ -403,8 +454,8 @@ impl App {
                 }
             }
             if let Some(gi) = unify_idx {
-                if self.engine_action_busy() {
-                    self.set_msg(i18n::t("正在启动或切换中，请稍后再统一伴随引用"), true);
+                if mut_busy {
+                    self.set_msg(i18n::t("正在启动、切换、测速或调优中，请稍后再统一伴随引用"), true);
                 } else if let Some(g) = self.dup_companions.get(gi).cloned() {
                     if let Some(canonical) = g.paths.first() {
                         let prev_models = self.model_store.models.clone();
@@ -577,8 +628,9 @@ impl App {
                 .default_open(false)
                 .show(ui, |ui| {
                     for sc in shared_list {
+                        let sc_kind_lbl = if sc.kind == "视觉" { i18n::t("视觉") } else { sc.kind };
                         ui.horizontal_wrapped(|ui| {
-                            theme::chip(ui, sc.kind, egui::Color32::from_rgb(80, 195, 220));
+                            theme::chip(ui, sc_kind_lbl, theme::readable_accent(egui::Color32::from_rgb(80, 195, 220), th.dark));
                             let fname = std::path::Path::new(&sc.path)
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -589,18 +641,24 @@ impl App {
                             } else {
                                 fname.to_string()
                             };
-                            ui.label(egui::RichText::new(name_txt).strong().size(11.5))
-                                .on_hover_text(&sc.path);
-                            ui.label(
-                                egui::RichText::new(crate::tf!(
-                                    "被 {} 个模型共享：{}",
-                                    sc.models.len(),
-                                    sc.models.join("、")
-                                ))
-                                .weak()
-                                .size(11.0),
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(name_txt).strong().size(11.5))
+                                    .wrap(),
+                            )
+                            .on_hover_text(&sc.path);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(crate::tf!(
+                                        "被 {} 个模型共享：{}",
+                                        sc.models.len(),
+                                        sc.models.join("、")
+                                    ))
+                                    .weak()
+                                    .size(11.0),
+                                )
+                                .wrap(),
                             );
-                            if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                            if theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("打开所在位置"), false).clicked() {
                                 reveal_shared = Some(std::path::PathBuf::from(&sc.path));
                             }
                         });
@@ -643,75 +701,99 @@ impl App {
             let mut batch_apply_preset: Option<model_store::TunePreset> = None;
             let mut do_batch_remove = false;
             let presets_snap: Vec<model_store::TunePreset> = self.model_store.presets.clone();
+            let busy_now = self.engine_job.running
+                || self.engine_action_busy()
+                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_running;
             theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(crate::tf!("已选 {} 个", sel_n))
                             .strong()
-                            .color(theme::ACCENT),
+                            .color(theme::readable_accent(theme::ACCENT, ui.visuals().dark_mode)),
                     );
-                    if ui.small_button(i18n::t("全选当前")).clicked() {
+                    if theme::small_icon_button(ui, icons::CHECK_SQUARE, i18n::t("全选当前"), false).clicked() {
                         do_sel_all = true;
                     }
-                    if sel_n > 0 && ui.small_button(i18n::t("清空选择")).clicked() {
+                    if sel_n > 0 && theme::small_icon_button(ui, icons::X, i18n::t("清空选择"), false).clicked() {
                         do_clear_sel = true;
                     }
-                    ui.separator();
-                    ui.add(
+                    theme::btn_divider(ui);
+                    let batch_disabled_tip = if busy_now {
+                        i18n::t("正在启动、切换、测速或调优中，请稍候")
+                    } else {
+                        i18n::t("请先勾选至少一个模型")
+                    };
+                    ui.add_enabled(
+                        !busy_now,
                         egui::TextEdit::singleline(&mut self.batch_tag_buf)
-                            .desired_width(130.0)
+                            .desired_width((ui.available_width() - 8.0).clamp(80.0, 130.0))
                             .hint_text(i18n::t("输入标签…")),
                     );
                     if ui
                         .add_enabled(
-                            sel_n > 0 && !self.batch_tag_buf.trim().is_empty(),
+                            sel_n > 0 && !busy_now && !self.batch_tag_buf.trim().is_empty(),
                             egui::Button::new(i18n::t("批量加标签")).small(),
                         )
+                        .on_disabled_hover_text(if !busy_now && sel_n > 0 {
+                            i18n::t("请先输入要添加的标签")
+                        } else {
+                            batch_disabled_tip
+                        })
                         .clicked()
                     {
                         do_batch_tag = true;
                     }
                     if ui
-                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("批量清标签")).small())
+                        .add_enabled(sel_n > 0 && !busy_now, egui::Button::new(i18n::t("批量清标签")).small())
                         .on_hover_text(i18n::t("清空所选模型的全部自定义标签"))
+                        .on_disabled_hover_text(batch_disabled_tip)
                         .clicked()
                     {
                         do_batch_clear_tags = true;
                     }
-                    ui.separator();
+                    theme::btn_divider(ui);
                     if ui
-                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("设为自动")).small())
+                        .add_enabled(sel_n > 0 && !busy_now, egui::Button::new(i18n::t("设为自动")).small())
+                        .on_disabled_hover_text(batch_disabled_tip)
                         .clicked()
                     {
                         batch_engine = Some("");
                     }
                     if ui
-                        .add_enabled(sel_n > 0, egui::Button::new("llama.cpp").small())
+                        .add_enabled(sel_n > 0 && !busy_now, egui::Button::new("llama.cpp").small())
+                        .on_disabled_hover_text(batch_disabled_tip)
                         .clicked()
                     {
                         batch_engine = Some("llama");
                     }
                     if ui
-                        .add_enabled(sel_n > 0, egui::Button::new("Strata").small())
+                        .add_enabled(sel_n > 0 && !busy_now, egui::Button::new("Strata").small())
+                        .on_disabled_hover_text(batch_disabled_tip)
                         .clicked()
                     {
                         batch_engine = Some("strata");
                     }
                     if ui
-                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("重排端口")).small())
+                        .add_enabled(sel_n > 0 && !busy_now, egui::Button::new(i18n::t("重排端口")).small())
                         .on_hover_text(i18n::t("为所选非运行中模型重新分配不冲突的连续端口"))
+                        .on_disabled_hover_text(batch_disabled_tip)
                         .clicked()
                     {
                         do_batch_repack_ports = true;
                     }
                     if ui
-                        .add_enabled(sel_n > 0, egui::Button::new(i18n::t("批量重扫伴随")).small())
+                        .add_enabled(sel_n > 0 && !busy_now, egui::Button::new(i18n::t("批量重扫伴随")).small())
                         .on_hover_text(i18n::t("仅对所选模型重扫同目录视觉与伴随分片（mmproj / --shard / PLE / N-gram）并清理失效引用"))
+                        .on_disabled_hover_text(batch_disabled_tip)
                         .clicked()
                     {
                         do_batch_rescan_comp = true;
                     }
-                    if sel_n > 0 && !presets_snap.is_empty() {
+                    if sel_n > 0 && !busy_now && !presets_snap.is_empty() {
                         ui.menu_button(i18n::t("批量套用预设"), |ui| {
                             for pr in &presets_snap {
                                 let eng_lbl = if pr.engine == "strata" { "Strata" } else { "llama" };
@@ -722,35 +804,32 @@ impl App {
                             }
                         });
                     }
+                    theme::btn_divider(ui);
                     let confirming_rem = self.confirm_batch_remove.is_some();
-                    let rem_btn = if confirming_rem {
-                        egui::Button::new(
-                            egui::RichText::new(crate::tf!("确认移除 {} 个？", sel_n))
-                                .color(theme::ERR)
-                                .strong(),
-                        )
-                        .small()
-                    } else {
-                        egui::Button::new(
-                            egui::RichText::new(i18n::t("批量移除")).color(theme::ERR),
-                        )
-                        .small()
-                    };
-                    let busy_now = self.engine_action_busy()
-                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                        || self.bench_running;
-                    if ui
-                        .add_enabled(sel_n > 0 && !busy_now, rem_btn)
-                        .on_hover_text(if busy_now {
-                            i18n::t("正在启动、切换、测速或调优中，稍后再批量移除")
-                        } else {
-                            ""
+                    let rem_resp = ui
+                        .add_enabled_ui(sel_n > 0 && !busy_now, |ui| {
+                            if confirming_rem {
+                                ui.add(
+                                    egui::Button::new(
+                                        egui::RichText::new(crate::tf!("确认移除 {} 个？", sel_n))
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(theme::ERR)
+                                    .rounding(egui::Rounding::same(6.0))
+                                    .small(),
+                                )
+                            } else {
+                                theme::small_danger_button(ui, icons::TRASH, i18n::t("批量移除"))
+                            }
                         })
-                        .clicked()
-                    {
+                        .inner;
+                    let rem_resp = rem_resp.on_disabled_hover_text(if busy_now {
+                        i18n::t("正在启动、切换、测速或调优中，稍后再批量移除")
+                    } else {
+                        batch_disabled_tip
+                    });
+                    if rem_resp.clicked() {
                         if confirming_rem {
                             do_batch_remove = true;
                             self.confirm_batch_remove = None;
@@ -823,8 +902,8 @@ impl App {
                 }
             }
             if let Some(eng) = batch_engine {
-                if self.engine_action_busy() {
-                    self.set_msg(i18n::t("正在启动或切换中，请稍后再批量切换引擎"), true);
+                if busy_now {
+                    self.set_msg(i18n::t("正在启动、切换、测速或调优中，请稍后再批量切换引擎"), true);
                     return true;
                 }
                 let active_names: std::collections::HashSet<String> = self
@@ -895,8 +974,8 @@ impl App {
                 }
             }
             if do_batch_repack_ports {
-                if self.engine_action_busy() {
-                    self.set_msg(i18n::t("正在启动或切换中，请稍后再重排端口"), true);
+                if busy_now {
+                    self.set_msg(i18n::t("正在启动、切换、测速或调优中，请稍后再重排端口"), true);
                     return true;
                 }
                 let prev_models = self.model_store.models.clone();
@@ -1080,14 +1159,8 @@ impl App {
                 }
             }
             if do_batch_remove {
-                // 启动/切换/A-B 测速/调优进行中时禁止批量移除，避免删掉目标模型
-                if self.engine_action_busy()
-                    || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    || self.bench_running
-                {
+                // 启动/切换/引擎任务/A-B 测速/调优进行中时禁止批量移除，避免删掉目标模型
+                if busy_now {
                     self.set_msg(i18n::t("正在启动、切换、测速或调优中，稍后再批量移除"), true);
                     return true;
                 }

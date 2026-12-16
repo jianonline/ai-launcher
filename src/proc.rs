@@ -23,19 +23,24 @@ pub fn hidden<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
     cmd
 }
 
-/// 检查字符串是否包含 Windows `cmd.exe` 批处理危险元字符或换行注入字符。
+/// 检查字符串是否包含 Windows `cmd.exe` 批处理危险元字符、换行注入或 NUL 字符。
 pub(crate) fn has_win_cmd_meta(s: &str) -> bool {
-    s.chars()
-        .any(|c| matches!(c, '&' | '|' | '^' | '%' | '!' | '<' | '>' | '"' | '\r' | '\n'))
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '&' | '|' | '^' | '%' | '!' | '<' | '>' | '"' | '\r' | '\n' | '\0'
+        )
+    })
 }
 
 /// 组装 Windows `cmd /c` 执行 `.cmd` / `.bat` 时的完整外层双引号参数串：
 /// `cmd /c` 见到两个及以上双引号时会剥掉最外层首尾引号，因此把整条 `"batch" "arg1" ...`
-/// 再套一层外层引号，确保含空格、逗号、分号、等号的批处理路径与参数都不会被拆坏。
+/// 再套一层外层引号，确保含空格、逗号、分号、等号的批处理路径与参数都不会被拆坏；
+/// 同时对带引号参数的末尾反斜杠进行成对转义，避免转发 `%*` 给原生程序时 `\"` 吃掉闭合引号。
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn format_win_cmd_batch_arg<S: AsRef<str>>(batch: &str, args: &[S]) -> String {
     let quote = |s: &str| {
-        let sanitized = s.replace(['\r', '\n'], " ");
+        let sanitized = s.replace(['\r', '\n', '\0'], " ");
         let escaped = sanitized.replace('"', "\"\"");
         if escaped.is_empty()
             || escaped.chars().any(|c| {
@@ -46,12 +51,17 @@ pub(crate) fn format_win_cmd_batch_arg<S: AsRef<str>>(batch: &str, args: &[S]) -
                     )
             })
         {
-            format!("\"{}\"", escaped)
+            let trailing_bs = escaped.chars().rev().take_while(|&c| c == '\\').count();
+            if trailing_bs > 0 {
+                format!("\"{}{}\"", escaped, "\\".repeat(trailing_bs))
+            } else {
+                format!("\"{}\"", escaped)
+            }
         } else {
             escaped
         }
     };
-    let clean_batch = batch.replace(['\r', '\n'], "");
+    let clean_batch = batch.replace(['\r', '\n', '\0'], "");
     let mut inner = format!("\"{}\"", clean_batch.replace('"', "\"\""));
     for a in args {
         inner.push(' ');
@@ -77,9 +87,12 @@ pub fn spawn_and_reap(cmd: &mut Command) -> std::io::Result<()> {
     #[cfg(not(target_os = "windows"))]
     {
         let mut child = child;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+        // 使用 Builder::spawn 避免极端情况下 OS 线程耗尽时直接 panic 崩溃 GUI
+        let _ = std::thread::Builder::new()
+            .name("reap-child".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
     #[cfg(target_os = "windows")]
     {
@@ -142,7 +155,7 @@ impl Drop for StaticBusyGuard {
 
 #[cfg(test)]
 mod proc_tests {
-    use super::format_win_cmd_batch_arg;
+    use super::{format_win_cmd_batch_arg, has_win_cmd_meta};
 
     #[test]
     fn test_format_win_cmd_batch_arg_double_wraps_spaced_paths() {
@@ -152,6 +165,21 @@ mod proc_tests {
         );
         assert!(s.starts_with("\"\"C:\\Program Files\\Strata\\strata.cmd\""));
         assert!(s.ends_with("\"E:\\My Models\\Qwen4.gguf\"\""));
+    }
+
+    #[test]
+    fn test_format_win_cmd_batch_arg_escapes_trailing_backslash_and_meta_rejects_nul() {
+        let s = format_win_cmd_batch_arg(
+            "C:\\Program Files\\Strata\\strata\0.cmd",
+            &["--dir", r"E:\My Models\"],
+        );
+        assert!(!s.contains('\0'), "批处理路径与参数都不应残留 NUL 字符，实际: {s}");
+        assert!(
+            s.ends_with("\"E:\\My Models\\\\\"\""),
+            "带引号参数的末尾反斜杠应成对转义，实际: {s}"
+        );
+        assert!(has_win_cmd_meta("foo\0bar"));
+        assert!(!has_win_cmd_meta(r"E:\My Models\Qwen4.gguf"));
     }
 
     #[cfg(target_os = "windows")]

@@ -228,7 +228,7 @@ fn rules() -> &'static Rules {
 }
 
 fn num(x: &str) -> Option<f64> {
-    x.parse::<f64>().ok()
+    x.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// `Some(v)` 就把数字格式化成一位小数，`None` 就原样回退成字符串。
@@ -910,5 +910,16 @@ mod tests {
             .captures("draft acceptance = 0.85 ( 17 accepted / 20 generated)")
             .expect("draft acceptance 样例行应命中");
         assert_eq!(caps.get(2).map(|m| m.as_str()), Some("17"));
+    }
+
+    #[test]
+    fn tps_rejects_non_finite_and_negative_values() {
+        assert_eq!(tps("58.54"), "58.5 tok/s");
+        assert_eq!(tps("0"), "0.0 tok/s");
+        assert_eq!(tps("NaN"), "NaN");
+        assert_eq!(tps("inf"), "inf");
+        assert_eq!(tps("-inf"), "-inf");
+        assert_eq!(tps("-12.3"), "-12.3");
+        assert_eq!(tps("n/a"), "n/a");
     }
 }

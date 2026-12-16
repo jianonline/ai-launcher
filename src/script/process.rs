@@ -1271,14 +1271,15 @@ pub fn run_state(s: &ModelScript, procs: &str, launching: &std::collections::Has
     let key = script_key(s);
     let override_port = port_override_for(&key);
     let actual = override_port.clone().unwrap_or_else(|| s.port.clone());
+    let actual_port = normalize_port_str(&actual);
     let owned_by_launcher = launching.contains(&key) || launch_pid_alive(&key);
-    if let Some(&pid) = listening_port_pids().get(actual.trim()) {
+    if let Some(&pid) = listening_port_pids().get(actual_port.as_str()) {
         return (port_matches_script(s, pid, procs, owned_by_launcher), false);
     }
     // 端口还没监听：再看引擎进程在不在，在就是加载中。
     // 只看进程名（all_processes 输出 "名字|命令行"），避免撞上命令行里
     // 恰好提到 llama-server / sd-server 的 shell、编辑器等无关进程。
-    let actual_port = actual.trim();
+    let actual_port = actual_port.as_str();
     let engine_alive = if !s.model_files.is_empty() {
         // 命令行里带着本脚本的全部模型文件才算「自己的」进程。
         // 但同一个 gguf 常被几个脚本共用（测试/对话各一条），子串判定会让

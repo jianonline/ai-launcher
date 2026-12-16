@@ -168,6 +168,9 @@ pub(crate) fn estimate_gpu_weight_bytes(
             let np = script::norm_path_cmp(trimmed);
             let sz = file_size_of(trimmed);
             if !counted_ram.contains(&np) {
+                if main_shards_norm.contains(&np) {
+                    gpu_w = gpu_w.saturating_sub(sz);
+                }
                 counted_ram.push(np);
                 ram_tbl = ram_tbl.saturating_add(sz);
             }
@@ -179,6 +182,9 @@ pub(crate) fn estimate_gpu_weight_bytes(
             let np = script::norm_path_cmp(sh);
             let sz = file_size_of(sh);
             if !counted_ram.contains(&np) {
+                if main_shards_norm.contains(&np) {
+                    gpu_w = gpu_w.saturating_sub(sz);
+                }
                 counted_ram.push(np);
                 ram_tbl = ram_tbl.saturating_add(sz);
             }
@@ -590,6 +596,56 @@ mod vram_tests {
             !super::is_ram_table_companion_path(r"D:\ple\Qwen4-35B-Q4_K_M.gguf"),
             "父目录名包含 ple 时不应把常规模型分片误判为 RAM 查表"
         );
+    }
+
+    #[test]
+    fn test_estimate_gpu_weight_bytes_three_shard_ple_not_double_counted() {
+        let p1 = "/models/M-00001-of-00003.gguf";
+        let p2 = "/models/M-00002-of-00003.gguf";
+        let p3 = "/models/M-00003-of-00003.gguf";
+        let m = crate::model_store::LlamaModel {
+            name: "M".into(),
+            path: p1.into(),
+            ..Default::default()
+        };
+        let params = ModelParams {
+            ple_gguf: p3.into(),
+            ..Default::default()
+        };
+        let (gpu_w, ram_tbl) = super::estimate_gpu_weight_bytes(&m, &params, 30_000, |p| {
+            if p == p1 || p == p2 || p == p3 {
+                10_000
+            } else {
+                0
+            }
+        });
+        assert_eq!(gpu_w, 20_000, "3 分片中显式指定为 PLE 的分片应从 GPU 权重扣除");
+        assert_eq!(ram_tbl, 10_000);
+    }
+
+    #[test]
+    fn test_estimate_gpu_weight_bytes_three_shard_ram_shard_deducts_gpu() {
+        let p1 = "/models/M-ngram-00001-of-00003.gguf";
+        let p2 = "/models/M-ngram-00002-of-00003.gguf";
+        let p3 = "/models/M-ngram-00003-of-00003.gguf";
+        let m = crate::model_store::LlamaModel {
+            name: "M".into(),
+            path: p1.into(),
+            ..Default::default()
+        };
+        let params = ModelParams {
+            shard: p3.into(),
+            ..Default::default()
+        };
+        let (gpu_w, ram_tbl) = super::estimate_gpu_weight_bytes(&m, &params, 30_000, |p| {
+            if p == p1 || p == p2 || p == p3 {
+                10_000
+            } else {
+                0
+            }
+        });
+        assert_eq!(gpu_w, 20_000, "3 分片中通过 --shard 指定的 RAM 查表分片应从 GPU 权重扣除");
+        assert_eq!(ram_tbl, 10_000);
     }
 }
 

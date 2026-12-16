@@ -3,7 +3,7 @@
 use super::*;
 use super::proc_gpu::{parse_macos_gpu_stats, parse_macos_ps, parse_macos_vm_stat, parse_windows_fallback_gpu, parse_windows_gpu_csv, resolve_linux_gpu_status, smooth_windows_gpu_util};
 use super::strata::{infer_strata_root, parse_strata_version, version_from_dir};
-use super::update_net::{extract_json_string, json_path_num, json_path_str, parse_ifconfig_ipv4, pick_platform_asset};
+use super::update_net::{extract_json_string, is_valid_firewall_port_range, json_path_num, json_path_str, parse_ifconfig_ipv4, pick_platform_asset};
 
 #[cfg(test)]
 mod core_tests {
@@ -508,5 +508,33 @@ mod strata_probe_tests {
         assert_eq!(ext2.power_w, None);
         assert_eq!(ext2.fan_pct, None);
         assert_eq!(ext2.pcie_gen, None);
+    }
+
+    #[test]
+    fn test_firewall_port_range_and_asset_url_validation() {
+        assert!(super::is_valid_firewall_port_range("8080"));
+        assert!(super::is_valid_firewall_port_range("8000-8099"));
+        assert!(super::is_valid_firewall_port_range("8080,8090-8099,65535"));
+        assert!(!super::is_valid_firewall_port_range(""));
+        assert!(!super::is_valid_firewall_port_range("-"));
+        assert!(!super::is_valid_firewall_port_range(","));
+        assert!(!super::is_valid_firewall_port_range("8080-"));
+        assert!(!super::is_valid_firewall_port_range("8090-8080"));
+        assert!(!super::is_valid_firewall_port_range("0"));
+        assert!(!super::is_valid_firewall_port_range("65536"));
+        assert!(!super::is_valid_firewall_port_range("8080-8090-8100"));
+        assert!(!super::is_valid_firewall_port_range("8080, "));
+
+        if let Some(want) = super::platform_asset_name() {
+            let bad = serde_json::json!({
+                "assets": [{
+                    "name": want,
+                    "browser_download_url": "https://example.com/bad url\n--config"
+                }]
+            });
+            let (name, url, _, _) = super::pick_platform_asset(&bad);
+            assert_eq!(name, None);
+            assert_eq!(url, None);
+        }
     }
 }

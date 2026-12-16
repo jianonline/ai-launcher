@@ -2,15 +2,36 @@
 
 use crate::*;
 use super::{invalidate_strata_engine_exe_cache, strata_engine_exe_cached};
+use egui_phosphor::regular as icons;
 
 impl App {
     /// 设置 · 引擎：数据目录、ComfyUI 界面、程序路径、出图目录、Strata、一键更新。
     pub(super) fn settings_engines(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let ok_col = theme::readable_accent(theme::OK, dark);
+        let warn_col = theme::readable_accent(theme::WARN, dark);
+        let err_col = theme::readable_accent(theme::ERR, dark);
+        let engine_job_running = self.engine_job.running;
+        let eng_mut_busy = self.engine_action_busy()
+            || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
         ui.label(egui::RichText::new(i18n::t("数据目录")).strong());
         let data_dir = script::scripts_dir();
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(data_dir.display().to_string()).weak().size(12.0));
-            if ui.small_button(i18n::t("打开")).clicked() {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(data_dir.display().to_string())
+                        .weak()
+                        .size(12.0),
+                )
+                .wrap(),
+            );
+            if theme::small_icon_button(ui, icons::ARROW_SQUARE_OUT, i18n::t("打开"), false)
+                .clicked()
+            {
                 match script::open_folder(&data_dir.display().to_string()) {
                     Ok(m) => self.set_msg(m, false),
                     Err(e) => self.set_msg(e, true),
@@ -136,7 +157,7 @@ impl App {
                 1 => i18n::t("含 sd-server 的目录"),
                 _ => i18n::t("ComfyUI 工作目录"),
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(name).strong());
                 ui.label(egui::RichText::new(hint).weak());
             });
@@ -148,7 +169,7 @@ impl App {
             };
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("  路径：")).weak());
-                ui.monospace(&cur);
+                ui.add(egui::Label::new(egui::RichText::new(&cur).monospace()).wrap());
             });
 
             // 三个程序都显示版本号
@@ -165,7 +186,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("  版本：")).weak());
                 if !cur_ver.is_empty() {
-                    ui.label(egui::RichText::new(&cur_ver).color(egui::Color32::from_rgb(80, 200, 120)));
+                    ui.label(egui::RichText::new(&cur_ver).color(ok_col));
                 } else if path.is_empty() {
                     ui.label(egui::RichText::new(i18n::t("选择文件夹后自动检测")).weak());
                 } else if !probed {
@@ -182,20 +203,33 @@ impl App {
                         1 => i18n::t("⚠ 该目录下没找到 sd-server / sd"),
                         _ => i18n::t("⚠ 该目录下没找到 comfyui_version.py"),
                     };
-                    ui.label(egui::RichText::new(hint).color(egui::Color32::from_rgb(220, 160, 60)));
+                    ui.label(egui::RichText::new(hint).color(warn_col));
                 }
             });
 
             let mut pick = false;
             let mut clear = false;
-            ui.horizontal(|ui| {
+            let path_locked = picking || engine_job_running || eng_mut_busy;
+            ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(!picking, egui::Button::new(i18n::t("选择文件夹")).min_size(egui::vec2(140.0, 30.0)))
+                    .add_enabled_ui(!path_locked, |ui| {
+                        theme::small_soft_accent_button(ui, icons::FOLDER_OPEN, i18n::t("选择文件夹"))
+                    })
+                    .inner
+                    .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
                     .clicked()
                 {
                     pick = true;
                 }
-                if !path.is_empty() && ui.button(i18n::t("清除")).clicked() {
+                if !path.is_empty()
+                    && ui
+                        .add_enabled_ui(!engine_job_running && !eng_mut_busy, |ui| {
+                            theme::small_icon_button(ui, icons::X, i18n::t("清除"), false)
+                        })
+                        .inner
+                        .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
+                        .clicked()
+                {
                     clear = true;
                 }
             });
@@ -218,9 +252,12 @@ impl App {
             if resolved_out.is_empty() {
                 ui.label(egui::RichText::new(i18n::t("（先设置 ComfyUI 目录）")).weak());
             } else {
-                ui.monospace(&resolved_out);
+                ui.add(egui::Label::new(egui::RichText::new(&resolved_out).monospace()).wrap());
             }
-            if !resolved_out.is_empty() && ui.button(i18n::t("打开")).clicked() {
+            if !resolved_out.is_empty()
+                && theme::small_icon_button(ui, icons::ARROW_SQUARE_OUT, i18n::t("打开"), false)
+                    .clicked()
+            {
                 out_open = true;
             }
         });
@@ -234,18 +271,30 @@ impl App {
             let mut do_clear = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("  自定义：")).weak());
-                let w = (ui.available_width() - 160.0).clamp(180.0, 520.0);
+                let w = (ui.available_width() - 220.0)
+                    .clamp(120.0, 520.0)
+                    .min(ui.available_width().max(80.0));
                 let resp = ui.add_sized([w, 24.0], egui::TextEdit::singleline(&mut self.output_path_buf));
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if (resp.lost_focus() || resp.has_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
                     do_save = true;
                 }
-                if ui.button(i18n::t("保存")).clicked() {
+                if theme::small_soft_accent_button(ui, icons::FLOPPY_DISK, i18n::t("保存")).clicked() {
                     do_save = true;
                 }
-                if ui.add_enabled(!picking, egui::Button::new(i18n::t("选择"))).clicked() {
+                if ui
+                    .add_enabled_ui(!picking, |ui| {
+                        theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("选择"), false)
+                    })
+                    .inner
+                    .clicked()
+                {
                     do_pick = true;
                 }
-                if !self.output_path_buf.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                if !self.output_path_buf.trim().is_empty()
+                    && theme::small_icon_button(ui, icons::X, i18n::t("清除"), false).clicked()
+                {
                     do_clear = true;
                 }
             });
@@ -261,7 +310,12 @@ impl App {
             }
             if do_save {
                 let prev = self.config.output_path.clone();
-                let v = self.output_path_buf.trim().to_string();
+                let v: String = self
+                    .output_path_buf
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 self.config.output_path = v.clone();
                 if self.save_config() {
                     self.output_path_buf = v.clone();
@@ -326,7 +380,6 @@ impl App {
         // ---- Strata 引擎：按引擎分开列出 ----
         // Strata 按模型架构分引擎：Qwen 及其他模型一套，inkling2 另一套，
         // 版本号各自独立（本机 0.1.70 vs 0.1.71），只报一个会让人以为另一个丢了。
-        ui.separator();
         ui.label(egui::RichText::new(i18n::t("Strata 引擎")).strong());
         ui.label(
             egui::RichText::new(i18n::t("Strata 按模型架构分引擎，版本号各自独立，这里分开列出"))
@@ -382,7 +435,10 @@ impl App {
                     .size(FONT_TITLE_S),
             );
             if ui
-                .add_enabled(!scanning_engines, egui::Button::new("↻").small())
+                .add_enabled_ui(!scanning_engines, |ui| {
+                    theme::ghost_icon_button(ui, icons::ARROWS_CLOCKWISE, "")
+                })
+                .inner
                 .on_hover_text(i18n::t("重新扫描引擎目录"))
                 .clicked()
             {
@@ -424,17 +480,14 @@ impl App {
 
         if engines.is_empty() {
             let (text, color) = if probing || scanning_engines {
-                (i18n::t("检测中…").to_string(), egui::Color32::from_rgb(150, 150, 150))
+                (i18n::t("检测中…").to_string(), ui.visuals().weak_text_color())
             } else {
-                (
-                    i18n::t("未检测到 Strata 引擎").to_string(),
-                    egui::Color32::from_rgb(200, 160, 80),
-                )
+                (i18n::t("未检测到 Strata 引擎").to_string(), warn_col)
             };
             ui.label(egui::RichText::new(text).color(color).size(FONT_BODY));
         } else {
+            let fam_color = theme::readable_accent(egui::Color32::from_rgb(139, 157, 255), dark);
             for e in engines.iter() {
-                let fam_color = egui::Color32::from_rgb(139, 157, 255);
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(12.0);
                     let fam_display = if e.is_primary() {
@@ -452,14 +505,18 @@ impl App {
                         theme::chip(ui, &e.component_id, ui.visuals().weak_text_color());
                     }
                     if !e.backend.is_empty() {
-                        theme::chip(ui, &e.backend, egui::Color32::from_rgb(120, 170, 255));
+                        theme::chip(
+                            ui,
+                            &e.backend,
+                            theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), dark),
+                        );
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(22.0);
                     ui.label(
                         egui::RichText::new(&e.version)
-                            .color(egui::Color32::from_rgb(80, 200, 120))
+                            .color(ok_col)
                             .size(FONT_BODY),
                     );
                     ui.label(egui::RichText::new(&e.variant).weak().size(FONT_BODY));
@@ -480,10 +537,14 @@ impl App {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(22.0);
-                    ui.monospace(
-                        egui::RichText::new(&e.path)
-                            .size(FONT_PATH)
-                            .color(ui.visuals().weak_text_color()),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&e.path)
+                                .monospace()
+                                .size(FONT_PATH)
+                                .color(ui.visuals().weak_text_color()),
+                        )
+                        .wrap(),
                     );
                 });
                 ui.add_space(5.0);
@@ -506,9 +567,12 @@ impl App {
         let checking = self
             .strata_busy
             .load(std::sync::atomic::Ordering::SeqCst);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!checking, egui::Button::new(i18n::t("检测最新版")))
+                .add_enabled_ui(!checking, |ui| {
+                    theme::small_soft_accent_button(ui, icons::ARROWS_CLOCKWISE, i18n::t("检测最新版"))
+                })
+                .inner
                 .clicked()
             {
                 do_check_latest = true;
@@ -568,10 +632,10 @@ impl App {
             .clone()
         {
             ui.add_space(2.0);
-            let blue = egui::Color32::from_rgb(120, 170, 255);
-            let amber = egui::Color32::from_rgb(230, 180, 60);
-            let green = egui::Color32::from_rgb(80, 200, 120);
-            ui.horizontal(|ui| {
+            let blue = theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), dark);
+            let amber = warn_col;
+            let green = ok_col;
+            ui.horizontal_wrapped(|ui| {
                 ui.add_sized(
                     [86.0, 18.0],
                     egui::Label::new(egui::RichText::new(i18n::t("引擎")).weak().size(12.0)),
@@ -609,7 +673,7 @@ impl App {
                 }
             });
             if !latest.control_installed.is_empty() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_sized(
                         [86.0, 18.0],
                         egui::Label::new(egui::RichText::new("Control").weak().size(12.0)),
@@ -638,7 +702,7 @@ impl App {
                 });
             }
             if !latest.app_offered.is_empty() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.add_sized(
                         [86.0, 18.0],
                         egui::Label::new(
@@ -646,14 +710,13 @@ impl App {
                         ),
                     );
                     ui.label(egui::RichText::new(&latest.app_offered).color(blue).strong());
-                    if ui
-                        .selectable_label(
-                            false,
-                            egui::RichText::new(i18n::t("前往下载页面"))
-                                .color(blue)
-                                .size(11.5),
-                        )
-                        .clicked()
+                    if theme::small_icon_button(
+                        ui,
+                        icons::ARROW_SQUARE_OUT,
+                        i18n::t("前往下载页面"),
+                        false,
+                    )
+                    .clicked()
                     {
                         open_in_browser("https://github.com/Niko1221/Strata/releases/latest");
                     }
@@ -678,22 +741,31 @@ impl App {
         };
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("  路径：")).weak());
-            ui.monospace(&strata_cur);
+            ui.add(egui::Label::new(egui::RichText::new(&strata_cur).monospace()).wrap());
         });
 
         let mut strata_pick = false;
         let mut strata_clear = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(
-                    !picking,
-                    egui::Button::new(i18n::t("选择文件夹")).min_size(egui::vec2(140.0, 30.0)),
-                )
+                .add_enabled_ui(!picking && !engine_job_running && !eng_mut_busy, |ui| {
+                    theme::small_soft_accent_button(ui, icons::FOLDER_OPEN, i18n::t("选择文件夹"))
+                })
+                .inner
+                .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
                 .clicked()
             {
                 strata_pick = true;
             }
-            if !self.config.strata_path.is_empty() && ui.button(i18n::t("清除")).clicked() {
+            if !self.config.strata_path.is_empty()
+                && ui
+                    .add_enabled_ui(!engine_job_running && !eng_mut_busy, |ui| {
+                        theme::small_icon_button(ui, icons::X, i18n::t("清除"), false)
+                    })
+                    .inner
+                    .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
+                    .clicked()
+            {
                 strata_clear = true;
             }
         });
@@ -735,7 +807,9 @@ impl App {
         let mut copy_strata_key = false;
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(i18n::t("固定 API Key：")).weak());
-            let kw = (ui.available_width() - 230.0).clamp(160.0, 320.0);
+            let kw = (ui.available_width() - 230.0)
+                .clamp(120.0, 320.0)
+                .min(ui.available_width().max(80.0));
             let resp = ui.add_sized(
                 [kw, 22.0],
                 egui::TextEdit::singleline(&mut self.strata_api_key_cfg_buf)
@@ -744,27 +818,37 @@ impl App {
             );
             let enter = (resp.lost_focus() || resp.has_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui
-                .button(if self.show_strata_api_key {
+            if theme::small_icon_button(
+                ui,
+                if self.show_strata_api_key {
+                    icons::EYE_SLASH
+                } else {
+                    icons::EYE
+                },
+                if self.show_strata_api_key {
                     i18n::t("隐藏")
                 } else {
                     i18n::t("显示")
-                })
-                .clicked()
+                },
+                false,
+            )
+            .clicked()
             {
                 self.show_strata_api_key = !self.show_strata_api_key;
             }
-            if ui.button(i18n::t("保存")).clicked() || enter {
+            if theme::small_soft_accent_button(ui, icons::FLOPPY_DISK, i18n::t("保存")).clicked()
+                || enter
+            {
                 commit_strata_key = true;
             }
             if !self.config.strata_api_key.trim().is_empty()
-                && ui.button(i18n::t("复制")).clicked()
+                && theme::small_icon_button(ui, icons::COPY, i18n::t("复制"), false).clicked()
             {
                 copy_strata_key = true;
             }
             if (!self.strata_api_key_cfg_buf.trim().is_empty()
                 || !self.config.strata_api_key.trim().is_empty())
-                && ui.button(i18n::t("清除")).clicked()
+                && theme::small_icon_button(ui, icons::X, i18n::t("清除"), false).clicked()
             {
                 clear_strata_key = true;
             }
@@ -844,12 +928,14 @@ impl App {
         let mut pick_strata = false;
         let mut open_dir: Option<std::path::PathBuf> = None;
 
-        if self
-            .confirm_del_llama_ver
-            .as_ref()
-            .is_some_and(|(_, t)| t.elapsed() >= std::time::Duration::from_secs(6))
-        {
-            self.confirm_del_llama_ver = None;
+        if let Some((_, t)) = self.confirm_del_llama_ver {
+            let timeout = std::time::Duration::from_secs(6);
+            if t.elapsed() >= timeout {
+                self.confirm_del_llama_ver = None;
+            } else {
+                ui.ctx()
+                    .request_repaint_after(timeout.saturating_sub(t.elapsed()));
+            }
         }
         if self
             .llama_versions
@@ -902,7 +988,7 @@ impl App {
         } else {
             egui::Color32::from_rgb(247, 248, 251)
         };
-        let warn = egui::Color32::from_rgb(230, 180, 60);
+        let warn = warn_col;
 
         egui::Frame::none()
             .fill(card_fill)
@@ -914,10 +1000,16 @@ impl App {
                     ui.label(egui::RichText::new("llama.cpp").size(13.5).strong());
                     if !cur_tag.is_empty() {
                         ui.label(egui::RichText::new(format!("v{}", cur_tag)).size(12.5));
-                        ui.label(egui::RichText::new(&cur_llama).weak().size(11.0));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&cur_llama).weak().size(11.0))
+                                .wrap(),
+                        );
                     } else if cur_llama_has_bin {
-                        ui.colored_label(egui::Color32::from_rgb(80, 200, 120), i18n::t("已就绪"));
-                        ui.label(egui::RichText::new(&cur_llama).weak().size(11.0));
+                        ui.colored_label(ok_col, i18n::t("已就绪"));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&cur_llama).weak().size(11.0))
+                                .wrap(),
+                        );
                     } else {
                         ui.colored_label(warn, i18n::t("未找到"));
                     }
@@ -942,16 +1034,27 @@ impl App {
                         i18n::t("自动匹配本机架构与 GPU（Metal / CUDA / ROCm / Vulkan / CPU），装到 llamacpp/latest 并保留最多 3 份历史版本")
                     };
                     if ui
-                        .add_enabled(!busy, egui::Button::new(i18n::t("检查并更新")))
+                        .add_enabled_ui(!busy && !eng_mut_busy, |ui| {
+                            theme::soft_accent_button_sized(ui, icons::CLOUD_ARROW_DOWN, i18n::t("检查并更新"), egui::vec2(124.0, 28.0))
+                        })
+                        .inner
                         .on_hover_text(llama_hover)
+                        .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
                         .clicked()
                     {
                         act_llama = true;
                     }
-                    if ui.add_enabled(!busy && !picking, egui::Button::new(i18n::t("指定目录"))).clicked() {
+                    if ui
+                        .add_enabled_ui(!busy && !picking && !eng_mut_busy, |ui| {
+                            theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("指定目录"), false)
+                        })
+                        .inner
+                        .on_disabled_hover_text(i18n::t("当前有文件选择、引擎更新或启停任务进行中，请稍候"))
+                        .clicked()
+                    {
                         pick_llama = true;
                     }
-                    if ui.button(i18n::t("打开目录")).clicked() {
+                    if theme::small_icon_button(ui, icons::ARROW_SQUARE_OUT, i18n::t("打开目录"), false).clicked() {
                         open_dir = Some(engine::llama_root());
                     }
                 });
@@ -975,7 +1078,10 @@ impl App {
                         );
                     }
                     if ui
-                        .add_enabled(!scanning_llama_vers, egui::Button::new("↻").small())
+                        .add_enabled_ui(!scanning_llama_vers, |ui| {
+                            theme::ghost_icon_button(ui, icons::ARROWS_CLOCKWISE, "")
+                        })
+                        .inner
                         .on_hover_text(i18n::t("重新扫描 llamacpp/ 版本列表"))
                         .clicked()
                     {
@@ -993,8 +1099,14 @@ impl App {
                         let active = !cur_llama.is_empty()
                             && script::paths_same_model(&ver.path.to_string_lossy(), &cur_llama);
                         let (slot_lbl, slot_col) = match ver.slot_name.as_str() {
-                            "latest" => (i18n::t("最新").to_string(), egui::Color32::from_rgb(80, 200, 120)),
-                            "prev-1" => (i18n::t("上一版").to_string(), egui::Color32::from_rgb(120, 170, 255)),
+                            "latest" => (
+                                i18n::t("最新").to_string(),
+                                theme::readable_accent(egui::Color32::from_rgb(80, 200, 120), dark),
+                            ),
+                            "prev-1" => (
+                                i18n::t("上一版").to_string(),
+                                theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), dark),
+                            ),
                             "prev-2" => (i18n::t("更早").to_string(), ui.visuals().weak_text_color()),
                             _ => (i18n::t("旧目录").to_string(), warn),
                         };
@@ -1019,33 +1131,53 @@ impl App {
                                     .size(11.0),
                             );
                             if active {
-                                theme::chip(ui, i18n::t("当前使用"), egui::Color32::from_rgb(80, 200, 120));
+                                theme::chip(
+                                    ui,
+                                    i18n::t("当前使用"),
+                                    theme::readable_accent(egui::Color32::from_rgb(80, 200, 120), dark),
+                                );
                             } else if ui
-                                .add_enabled(!busy, egui::Button::new(i18n::t("切换")).small())
+                                .add_enabled_ui(!busy && !eng_mut_busy, |ui| {
+                                    theme::small_soft_accent_button(ui, icons::ARROWS_LEFT_RIGHT, i18n::t("切换"))
+                                })
+                                .inner
+                                .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
                                 .clicked()
                             {
                                 switch_llama_ver = Some(ver.clone());
                             }
-                            let del_disabled = busy || (active && llama_running_now);
-                            let del_lbl = if confirming {
-                                i18n::t("确认删除?")
-                            } else {
-                                i18n::t("删除")
-                            };
-                            let del_btn = if confirming {
-                                egui::Button::new(
-                                    egui::RichText::new(del_lbl).color(theme::ERR),
-                                )
-                                .small()
-                            } else {
-                                egui::Button::new(del_lbl).small()
-                            };
-                            let resp = ui.add_enabled(!del_disabled, del_btn);
-                            let resp = if active && llama_running_now {
-                                resp.on_hover_text(i18n::t("当前有 llama.cpp 模型正在运行，请先停止后再删除"))
-                            } else {
-                                resp.on_hover_text(ver.path.display().to_string())
-                            };
+                            let del_disabled = busy
+                                || eng_mut_busy
+                                || self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst)
+                                || (active && llama_running_now);
+                            let resp = ui
+                                .add_enabled_ui(!del_disabled, |ui| {
+                                    if confirming {
+                                        ui.add(
+                                            egui::Button::new(
+                                                egui::RichText::new(i18n::t("确认删除?"))
+                                                    .color(egui::Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(theme::ERR)
+                                            .rounding(egui::Rounding::same(6.0))
+                                            .small(),
+                                        )
+                                    } else {
+                                        theme::small_danger_button(
+                                            ui,
+                                            icons::TRASH,
+                                            i18n::t("删除"),
+                                        )
+                                    }
+                                })
+                                .inner
+                                .on_hover_text(ver.path.display().to_string())
+                                .on_disabled_hover_text(if active && llama_running_now {
+                                    i18n::t("当前有 llama.cpp 模型正在运行，请先停止后再删除")
+                                } else {
+                                    i18n::t("当前有引擎更新、调优或后台任务进行中，请稍候")
+                                });
                             if resp.clicked() {
                                 if confirming {
                                     delete_llama_ver = Some(ver.clone());
@@ -1074,25 +1206,29 @@ impl App {
             });
         }
         if let Some(ver) = switch_llama_ver {
-            let pstr = ver.path.display().to_string();
-            let label = if ver.tag.is_empty() {
-                ver.slot_name.clone()
+            if eng_mut_busy {
+                self.set_msg(i18n::t("正在启动、切换、测速或调优中，请稍后再切换引擎版本"), true);
             } else {
-                ver.tag.clone()
-            };
-            let prev = std::mem::replace(&mut self.config.llama_path, pstr);
-            if self.save_config() {
-                self.llama_ver = None;
-                self.confirm_del_llama_ver = None;
-                self.sync_path_env_files();
-                self.set_msg(crate::tf!("已切换 llama.cpp 到 {}", label), false);
-            } else {
-                self.config.llama_path = prev;
+                let pstr = ver.path.display().to_string();
+                let label = if ver.tag.is_empty() {
+                    ver.slot_name.clone()
+                } else {
+                    ver.tag.clone()
+                };
+                let prev = std::mem::replace(&mut self.config.llama_path, pstr);
+                if self.save_config() {
+                    self.llama_ver = None;
+                    self.confirm_del_llama_ver = None;
+                    self.sync_path_env_files();
+                    self.set_msg(crate::tf!("已切换 llama.cpp 到 {}", label), false);
+                } else {
+                    self.config.llama_path = prev;
+                }
             }
         }
         if let Some(ver) = delete_llama_ver {
             self.confirm_del_llama_ver = None;
-            if self.any_llama_active() || self.engine_action_busy() {
+            if self.any_llama_active() || eng_mut_busy {
                 self.set_msg(i18n::t("请先停止正在运行的 llama.cpp 模型，再删除引擎版本"), true);
             } else if !self
                 .bg_ui_busy
@@ -1195,7 +1331,9 @@ impl App {
                         } else {
                             cur_strata.clone()
                         };
-                        ui.label(egui::RichText::new(&shown).weak().size(11.0));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&shown).weak().size(11.0)).wrap(),
+                        );
                     } else {
                         ui.colored_label(warn, i18n::t("未找到"));
                     }
@@ -1213,16 +1351,27 @@ impl App {
                         i18n::t("运行 Strata 官方 install.sh 安装到 ~/.local/bin 与用户数据目录（支持 Linux 与 macOS Apple Silicon）")
                     };
                     if ui
-                        .add_enabled(!busy, egui::Button::new(strata_btn_label))
+                        .add_enabled_ui(!busy && !eng_mut_busy, |ui| {
+                            theme::soft_accent_button_sized(ui, icons::CLOUD_ARROW_DOWN, strata_btn_label, egui::vec2(148.0, 28.0))
+                        })
+                        .inner
                         .on_hover_text(strata_btn_hover)
+                        .on_disabled_hover_text(i18n::t("当前有引擎更新、调优或启停任务进行中，请稍候"))
                         .clicked()
                     {
                         act_strata = true;
                     }
-                    if ui.add_enabled(!busy && !picking, egui::Button::new(i18n::t("指定目录"))).clicked() {
+                    if ui
+                        .add_enabled_ui(!busy && !picking && !eng_mut_busy, |ui| {
+                            theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("指定目录"), false)
+                        })
+                        .inner
+                        .on_disabled_hover_text(i18n::t("当前有文件选择、引擎更新或启停任务进行中，请稍候"))
+                        .clicked()
+                    {
                         pick_strata = true;
                     }
-                    if ui.button(i18n::t("打开目录")).clicked() {
+                    if theme::small_icon_button(ui, icons::ARROW_SQUARE_OUT, i18n::t("打开目录"), false).clicked() {
                         open_dir = Some(engine::strata_root());
                     }
                 });
@@ -1230,30 +1379,32 @@ impl App {
 
         if !job.phase.is_empty() {
             ui.add_space(8.0);
+            let pct = if job.pct.is_finite() {
+                job.pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
             let text = if job.running {
-                format!("{}  {:.0}%", job.phase, job.pct)
+                format!("{}  {:.0}%", job.phase, pct)
             } else {
                 job.phase.clone()
             };
             ui.add(
-                egui::ProgressBar::new((job.pct / 100.0).clamp(0.0, 1.0))
+                egui::ProgressBar::new(pct / 100.0)
                     .text(text)
-                    .desired_width(ui.available_width().clamp(180.0, 380.0)),
+                    .desired_width(ui.available_width().clamp(80.0, 380.0)),
             );
             if !job.detail.is_empty() {
-                ui.label(egui::RichText::new(&job.detail).weak().size(11.0));
+                ui.add(egui::Label::new(egui::RichText::new(&job.detail).weak().size(11.0)).wrap());
             }
             if job.done {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if job.ok {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(90, 190, 120),
-                            crate::tf!("完成：{}", job.version),
-                        );
+                        ui.colored_label(ok_col, crate::tf!("完成：{}", job.version));
                     } else {
-                        ui.colored_label(egui::Color32::from_rgb(230, 110, 110), i18n::t("失败"));
+                        ui.colored_label(err_col, i18n::t("失败"));
                     }
-                    if ui.small_button(i18n::t("清除")).clicked() {
+                    if theme::small_icon_button(ui, icons::X, i18n::t("清除"), false).clicked() {
                         engine::clear_job();
                         self.engine_job = engine::Job::default();
                     }
@@ -1262,8 +1413,8 @@ impl App {
         }
 
         if act_llama {
-            if self.any_llama_active() || self.engine_action_busy() {
-                self.set_msg(i18n::t("请先停止正在运行的 llama.cpp 模型，再更新引擎"), true);
+            if self.any_llama_active() || eng_mut_busy {
+                self.set_msg(i18n::t("请先停止正在运行的 llama.cpp 模型或等待调优/测速结束，再更新引擎"), true);
             } else {
                 match engine::spawn_llama_update() {
                     Ok(_) => {
@@ -1282,7 +1433,7 @@ impl App {
             }
         }
         if act_strata {
-            if self.any_strata_active() || self.engine_action_busy() {
+            if self.any_strata_active() || eng_mut_busy {
                 self.set_msg(i18n::t("有 Strata 模型正在运行或加载中，请先停止后再更新引擎"), true);
             } else {
                 match engine::spawn_strata_install() {
@@ -1324,11 +1475,15 @@ impl App {
         ui.add_space(12.0);
         ui.separator();
         ui.label(egui::RichText::new(i18n::t("说明")).weak());
-        ui.label(i18n::t("· 选根目录时，llama.cpp 和 sd.cpp 会自动识别含可执行文件的子目录"));
-        ui.label(i18n::t("· ComfyUI 直接使用所选目录（不自动识别）"));
-        ui.label(i18n::t("· Strata 自动探测安装目录和版本号，也可手动指定"));
-        ui.label(i18n::t("· 留空则用脚本里写死的默认版本"));
-        ui.label(i18n::t("· 配置保存在项目根目录 config.json"));
+        for tip in [
+            i18n::t("· 选根目录时，llama.cpp 和 sd.cpp 会自动识别含可执行文件的子目录"),
+            i18n::t("· ComfyUI 直接使用所选目录（不自动识别）"),
+            i18n::t("· Strata 自动探测安装目录和版本号，也可手动指定"),
+            i18n::t("· 留空则用脚本里写死的默认版本"),
+            i18n::t("· 配置保存在项目根目录 config.json"),
+        ] {
+            ui.add(egui::Label::new(tip).wrap());
+        }
     }
 
 }

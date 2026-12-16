@@ -712,7 +712,12 @@ pub(crate) fn strata_components_dir_with_hint(hint: Option<&str>) -> Option<std:
         let trimmed = h.trim();
         if !trimmed.is_empty() {
             let hp = std::path::PathBuf::from(trimmed);
-            if hp.file_name().and_then(|n| n.to_str()) == Some("components") && hp.is_dir() {
+            if hp
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("components"))
+                && hp.is_dir()
+            {
                 return Some(hp);
             }
             let mut cur: Option<&std::path::Path> = Some(hp.as_path());

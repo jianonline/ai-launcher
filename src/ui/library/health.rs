@@ -203,7 +203,8 @@ pub(super) fn detect_strata_config_drift(
     }
     let norm_strata_kv = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
         "f16" => "fp16".to_string(),
-        "q8_0" => "int8".to_string(),
+        "q8_0" | "k8v8" => "int8".to_string(),
+        "k4v4" => "q4_0".to_string(),
         other => other.to_string(),
     };
     if !m.params.kv.trim().is_empty()
@@ -268,6 +269,9 @@ pub fn audit_models(
     };
     for s in scripts {
         if let Some(p) = parse_norm_port(&s.port) {
+            reserved_set.insert(p);
+        }
+        if let Some(p) = parse_norm_port(&script::configured_port(s)) {
             reserved_set.insert(p);
         }
         if let Some(ov) = script::port_override_for(&script::script_key(s)) {
@@ -436,6 +440,7 @@ pub fn collect_used_ports(
     };
     for s in scripts {
         insert_port(&s.port);
+        insert_port(&script::configured_port(s));
         if let Some(ov) = script::port_override_for(&script::script_key(s)) {
             insert_port(&ov);
         }
@@ -654,5 +659,40 @@ mod health_tests {
         let used = collect_used_ports(&[model], &[], &[" 08093 ".to_string()]);
         assert!(used.contains("8092"));
         assert!(used.contains("8093"));
+    }
+
+    #[test]
+    fn test_detect_strata_config_drift_kv_aliases() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ai-launcher-health-drift-{}.json",
+            std::process::id()
+        ));
+        let cfg = r#"{
+  "model_name": "drift-test",
+  "args": ["--model", "m.strata", "--kv", "int8", "--max-context", "65536"],
+  "user_args": []
+}
+"#;
+        std::fs::write(&tmp, cfg).unwrap();
+
+        let mut m = LlamaModel {
+            name: "DriftModel".into(),
+            path: "/tmp/m.strata".into(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+        m.params.ctx = "64k".into();
+        m.params.kv = "k8v8".into();
+        assert!(
+            detect_strata_config_drift(&m, &tmp).is_none(),
+            "k8v8 与 int8 语义等价，不应误报配置漂移"
+        );
+
+        m.params.kv = "q4_0".into();
+        let iss = detect_strata_config_drift(&m, &tmp).expect("q4_0 与 int8 应检出配置漂移");
+        assert_eq!(iss.kind, ModelHealthKind::StrataConfigDrift);
+        assert!(iss.summary.contains("kv"));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

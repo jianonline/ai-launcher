@@ -106,12 +106,12 @@ impl App {
                 } else if self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                     || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                     || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
                     || self.bench_running
+                    || self.engine_job.running
                 {
                     self.set_msg(i18n::t("正在执行调优或压测，请稍候再启动模型"), true);
-                } else if !self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    && !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
-                {
+                } else if !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     let tkey = script::script_key(&s);
                     let group = script::kind_group(s.kind);
                     if group == 0 {
@@ -185,9 +185,16 @@ impl App {
         }
         if let Some(sp) = ctx_stop_script {
             if let Some(s) = self.scripts.iter().find(|x| x.path == sp).cloned() {
-                if !self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-                    && !self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
+                if self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_running
+                    || self.engine_job.running
+                    || self.switch_busy.swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
+                    self.set_msg(i18n::t("正在启动、切换、测速或调优中，请稍候"), false);
+                } else {
                     let stop_key = script::script_key(&s);
                     let busy = self.switch_busy.clone();
                     let slot = self.switch_result.clone();
@@ -266,10 +273,32 @@ impl App {
             }
         }
         if let Some(mname) = ctx_relocate_model {
-            self.spawn_picker(ctx, move || BgUiResult::PickedModelRelocate {
-                model_name: mname,
-                path: pick_gguf_file(),
-            });
+            let mkey = format!("m:{}", mname);
+            let is_running = self.launching.contains(&mkey)
+                || self
+                    .model_store
+                    .models
+                    .iter()
+                    .find(|x| x.name == mname)
+                    .is_some_and(|m| {
+                        let (r, l, _) = self.model_state(m);
+                        r || l
+                    });
+            let mut_busy = self.engine_action_busy()
+                || self.engine_job.running
+                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_running;
+            if is_running || mut_busy {
+                self.set_msg(i18n::t("模型正在运行、切换或调优，请先停止再重新定位"), true);
+            } else {
+                self.spawn_picker(ctx, move || BgUiResult::PickedModelRelocate {
+                    model_name: mname,
+                    path: pick_gguf_file(),
+                });
+            }
         }
         if let Some(mname) = ctx_log_model {
             self.selected = Some(SelectedItem::Model(mname));
@@ -314,7 +343,13 @@ impl App {
             }
         }
         if let Some(item) = commit_edit {
-            let new = self.editing_buf.trim().to_string();
+            let new: String = self
+                .editing_buf
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string();
             self.editing = None;
             match &item {
                 SelectedItem::Model(old) => {
@@ -338,7 +373,11 @@ impl App {
                         || self
                             .bench_busy
                             .load(std::sync::atomic::Ordering::SeqCst)
-                        || self.bench_running;
+                        || self
+                            .ab_bench_busy
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running
+                        || self.engine_job.running;
                     if new == *old {
                         // 名称未改动，直接结束编辑而不提示重名错误
                     } else if is_running || is_tuning || self.engine_action_busy() {
@@ -415,16 +454,30 @@ impl App {
                     }
                 }
                 SelectedItem::Script(path) => {
+                    let mut_busy = self.engine_action_busy()
+                        || self.engine_job.running
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
                     if new.is_empty() {
                         self.set_msg(i18n::t("名字不能为空"), true);
-                    } else if let Some(sc) = self.scripts.iter().find(|x| &x.path == path) {
+                    } else if let Some(sc) = self.scripts.iter().find(|x| &x.path == path).cloned() {
                         if new != sc.name {
-                            match script::set_meta(&sc.path, "@name", &new) {
-                                Ok(_) => {
-                                    self.set_msg(crate::tf!("已改名为 {}", new), false);
-                                    self.refresh();
+                            let is_running = sc.running
+                                || sc.loading
+                                || self.launching.contains(&script::script_key(&sc));
+                            if is_running || mut_busy {
+                                self.set_msg(i18n::t("脚本正在运行、切换或调优，请先停止再改名"), true);
+                            } else {
+                                match script::set_meta(&sc.path, "@name", &new) {
+                                    Ok(_) => {
+                                        self.set_msg(crate::tf!("已改名为 {}", new), false);
+                                        self.refresh();
+                                    }
+                                    Err(e) => self.set_msg(crate::tf!("改名失败：{}", e), true),
                                 }
-                                Err(e) => self.set_msg(crate::tf!("改名失败：{}", e), true),
                             }
                         }
                     }
@@ -435,8 +488,8 @@ impl App {
 
     fn delete_sidebar_script(&mut self, path: &std::path::Path) -> Result<String, String> {
         // 启动/切换线程可能正停同组脚本（文件即将被读写），此时删文件有竞态
-        if self.engine_action_busy() {
-            return Err(i18n::t("正在启动或切换中，稍后再删除").to_string());
+        if self.engine_action_busy() || self.engine_job.running {
+            return Err(i18n::t("正在启动、切换或更新引擎中，稍后再删除").to_string());
         }
         let Some(s) = self.scripts.iter().find(|x| x.path == path).cloned() else {
             return Err(i18n::t("删除失败：脚本不存在").to_string());
@@ -448,6 +501,7 @@ impl App {
         if self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.bench_running
         {
             return Err(i18n::t("正在调优或压测中，稍后再删除").to_string());
@@ -559,8 +613,8 @@ impl App {
     fn delete_sidebar_model(&mut self, name: &str) -> Result<model_store::LlamaModel, String> {
         // 启动/切换线程进行中（预检→停同组脚本→Strata 探测的窗口里运行态仍是 false），
         // 此时删除会让引擎起来后条目已不存在，必须一并拒绝
-        if self.engine_action_busy() {
-            return Err(i18n::t("正在启动或切换中，稍后再删除").to_string());
+        if self.engine_action_busy() || self.engine_job.running {
+            return Err(i18n::t("正在启动、切换或更新引擎中，稍后再删除").to_string());
         }
         let mkey = format!("m:{}", name);
         let is_running = self.launching.contains(&mkey)
@@ -576,6 +630,7 @@ impl App {
         let is_tuning = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.bench_running;
         if is_running || is_tuning {
             return Err(i18n::t("模型在运行，先停止再删除").to_string());
@@ -587,8 +642,8 @@ impl App {
 
     fn delete_sidebar_selected_batch(&mut self) {
         // 与单删同理：启动/切换线程进行中时批量删除可能命中「尚未标运行」的条目
-        if self.engine_action_busy() {
-            self.set_msg(i18n::t("正在启动或切换中，稍后再批量删除"), true);
+        if self.engine_action_busy() || self.engine_job.running {
+            self.set_msg(i18n::t("正在启动、切换或更新引擎中，稍后再批量删除"), true);
             self.confirm_sidebar_batch_delete = None;
             return;
         }
@@ -606,7 +661,9 @@ impl App {
         let any_tune_or_bench = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.bench_running;
+        let mut model_targets: Vec<String> = Vec::new();
         for item in targets {
             match &item {
                 SelectedItem::Script(path) => {
@@ -643,11 +700,21 @@ impl App {
                     if active {
                         skipped += 1;
                         remaining.insert(item);
-                    } else if self.delete_sidebar_model(name).is_ok() {
-                        del_models += 1;
                     } else {
-                        failed += 1;
-                        remaining.insert(item);
+                        model_targets.push(name.clone());
+                    }
+                }
+            }
+        }
+        if !model_targets.is_empty() {
+            match self.purge_models_ui_state(&model_targets) {
+                Ok(removed) => {
+                    del_models = removed.len();
+                }
+                Err(_) => {
+                    failed += model_targets.len();
+                    for name in model_targets {
+                        remaining.insert(SelectedItem::Model(name));
                     }
                 }
             }

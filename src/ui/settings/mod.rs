@@ -11,7 +11,12 @@ impl App {
     /// 独立全宽「引擎」管理页（不再嵌套设置中间二级菜单栏）。
     pub(crate) fn engines_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            theme::icon_label(ui, egui_phosphor::regular::CPU, 18.0, theme::ACCENT);
+            theme::icon_label(
+                ui,
+                egui_phosphor::regular::CPU,
+                18.0,
+                theme::readable_accent(theme::ACCENT, ui.visuals().dark_mode),
+            );
             ui.label(egui::RichText::new(i18n::t("引擎")).size(17.0).strong());
         });
         ui.add_space(8.0);
@@ -44,44 +49,100 @@ impl App {
         });
         ui.add_space(10.0);
 
-        // 左侧卡片式二级菜单（与左下角弹出菜单同源）+ 右侧内容区。
+        // 宽屏：左侧卡片式二级菜单 + 右侧内容区；窄屏/高缩放：折叠为顶部横向胶囊栏。
         let sections = crate::ui::panels::nav_rail::settings_submenu_items();
         let mut picked: Option<usize> = None;
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(236.0);
-                theme::card(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(
-                        egui::RichText::new(i18n::t("设置"))
-                            .size(12.0)
-                            .color(th.text_weak)
-                            .strong(),
-                    );
-                    ui.add_space(4.0);
-                    for (idx, icon, title, subtitle) in sections {
-                        if theme::submenu_item(ui, icon, title, subtitle, self.settings_section == idx)
-                            .clicked()
-                        {
-                            picked = Some(idx);
-                        }
-                    }
-                });
-            });
-            ui.add_space(12.0);
-            ui.vertical(|ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(2.0);
-                        match self.settings_section {
-                            0 => self.settings_basic(ui),
-                            2 => self.settings_network(ui),
-                            _ => self.settings_about(ui),
+        let avail_w = ui.available_width();
+        let has_update = self.update_ready.is_some() || self.app_update.is_some();
+        if avail_w >= 680.0 {
+            let left_w = (avail_w * 0.28).clamp(216.0, 240.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    theme::card(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.label(
+                            egui::RichText::new(i18n::t("设置"))
+                                .size(12.0)
+                                .color(th.text_weak)
+                                .strong(),
+                        );
+                        ui.add_space(4.0);
+                        for (idx, icon, title, subtitle) in sections {
+                            let sub_text = if idx == 3 && self.update_ready.is_some() {
+                                i18n::t("新版本已就绪，点击重启更新")
+                            } else if idx == 3 && has_update {
+                                i18n::t("发现新版本可更新")
+                            } else {
+                                subtitle
+                            };
+                            let item_resp = theme::submenu_item(
+                                ui,
+                                icon,
+                                title,
+                                sub_text,
+                                self.settings_section == idx,
+                            );
+                            if idx == 3 && has_update {
+                                let dark = ui.visuals().dark_mode;
+                                let dot_col = if self.update_ready.is_some() {
+                                    theme::readable_accent(theme::OK, dark)
+                                } else {
+                                    theme::readable_accent(theme::WARN, dark)
+                                };
+                                let dot_pos = egui::pos2(
+                                    item_resp.rect.right() - 10.0,
+                                    item_resp.rect.center().y,
+                                );
+                                ui.painter().circle_filled(dot_pos, 4.0, dot_col);
+                                ui.painter().circle_stroke(
+                                    dot_pos,
+                                    4.0,
+                                    egui::Stroke::new(1.5_f32, th.surface),
+                                );
+                            }
+                            if item_resp.clicked() {
+                                picked = Some(idx);
+                            }
                         }
                     });
+                });
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_content_scroll_wide")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(2.0);
+                            match self.settings_section {
+                                0 => self.settings_basic(ui),
+                                2 => self.settings_network(ui),
+                                _ => self.settings_about(ui),
+                            }
+                        });
+                });
             });
-        });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for (idx, _icon, title, _subtitle) in sections {
+                    if theme::pill(ui, title, self.settings_section == idx).clicked() {
+                        picked = Some(idx);
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .id_salt("settings_content_scroll_narrow")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(2.0);
+                    match self.settings_section {
+                        0 => self.settings_basic(ui),
+                        2 => self.settings_network(ui),
+                        _ => self.settings_about(ui),
+                    }
+                });
+        }
         if let Some(v) = picked {
             self.settings_section = v;
         }
@@ -93,6 +154,7 @@ impl App {
         if self.engine_action_busy()
             || self.tune_busy.load(Ordering::SeqCst)
             || self.bench_busy.load(Ordering::SeqCst)
+            || self.ab_bench_busy.load(Ordering::SeqCst)
             || self.bench_running
         {
             return true;
@@ -115,7 +177,12 @@ impl App {
     /// 判断当前是否有任意 Strata 脚本、模型库直启实例或后台调参/对比/启停任务正在运行。
     pub(super) fn any_strata_active(&self) -> bool {
         use std::sync::atomic::Ordering;
-        if self.engine_action_busy() || self.strata_tune_busy.load(Ordering::SeqCst) {
+        if self.engine_action_busy()
+            || self.strata_tune_busy.load(Ordering::SeqCst)
+            || self.bench_busy.load(Ordering::SeqCst)
+            || self.ab_bench_busy.load(Ordering::SeqCst)
+            || self.bench_running
+        {
             return true;
         }
         if self.scripts.iter().any(|s| {

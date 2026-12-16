@@ -217,8 +217,11 @@ fn normalize_ctx_for_strata(raw: &str) -> String {
         "16384" => "16k".to_string(),
         "32768" => "32k".to_string(),
         "65536" => "64k".to_string(),
+        "98304" => "96k".to_string(),
         "131072" => "128k".to_string(),
+        "196608" => "192k".to_string(),
         "262144" => "256k".to_string(),
+        "524288" => "512k".to_string(),
         _ => t.to_string(),
     }
 }
@@ -304,10 +307,20 @@ impl LlamaModel {
                 other.ngram = curr.shard.trim().to_string();
             }
         }
+        if prev.no_api_key != curr.no_api_key {
+            other.no_api_key = curr.no_api_key;
+            if curr.no_api_key {
+                other.api_key.clear();
+            }
+        }
         if prev.api_key.trim() != curr.api_key.trim() {
-            other.api_key = curr.api_key.trim().to_string();
-            if !active_is_strata && !other.api_key.is_empty() {
-                other.no_api_key = false;
+            if curr.no_api_key {
+                other.api_key.clear();
+            } else {
+                other.api_key = curr.api_key.trim().to_string();
+                if !other.api_key.is_empty() {
+                    other.no_api_key = false;
+                }
             }
         }
     }
@@ -1530,5 +1543,41 @@ mod tests {
         assert_eq!(l.switch_engine("strata"), EngineSwitchResult::Seeded("strata"));
         assert!(l.params.no_api_key);
         assert!(l.params.api_key.is_empty());
+    }
+
+    #[test]
+    fn test_sync_shared_params_handles_extended_ctx_and_no_api_key() {
+        assert_eq!(normalize_ctx_for_strata("98304"), "96k");
+        assert_eq!(normalize_ctx_for_strata("196608"), "192k");
+        assert_eq!(normalize_ctx_for_strata("524288"), "512k");
+
+        let mut m = LlamaModel {
+            name: "Qwen4-512K".into(),
+            path: "E:/models/Qwen4-35B.gguf".into(),
+            arch: "qwen4exp".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                ctx: "128k".into(),
+                api_key: "sk-init".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Seeded("llama"));
+        m.params.ctx = "524288".into();
+        m.params.no_api_key = true;
+        m.sync_active_profile();
+
+        assert_eq!(m.switch_engine("strata"), EngineSwitchResult::Restored("strata"));
+        assert_eq!(m.params.ctx, "512k");
+        assert!(m.params.no_api_key);
+        assert!(m.params.api_key.is_empty());
+
+        m.params.no_api_key = false;
+        m.params.api_key = "sk-restored".into();
+        m.sync_active_profile();
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Restored("llama"));
+        assert!(!m.params.no_api_key);
+        assert_eq!(m.params.api_key, "sk-restored");
     }
 }

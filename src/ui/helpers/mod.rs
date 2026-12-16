@@ -49,14 +49,28 @@ pub(crate) fn draw_client_connect_card(
         });
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button(i18n::t("复制 CherryStudio / Cursor 配置")).clicked() {
+            if theme::small_icon_button(
+                ui,
+                egui_phosphor::regular::COPY,
+                i18n::t("复制 CherryStudio / Cursor 配置"),
+                false,
+            )
+            .clicked()
+            {
                 let txt = format!(
                     "Base URL: {}\nAPI Key: {}\nModel ID: {}",
                     base_url, eff_key, model_id
                 );
                 copied = Some((txt, i18n::t("已复制 CherryStudio / Cursor 接入配置").to_string()));
             }
-            if ui.small_button(i18n::t("复制 Cline / Continue JSON")).clicked() {
+            if theme::small_icon_button(
+                ui,
+                egui_phosphor::regular::COPY,
+                i18n::t("复制 Cline / Continue JSON"),
+                false,
+            )
+            .clicked()
+            {
                 let json = serde_json::json!({
                     "title": model_id,
                     "provider": "openai",
@@ -67,7 +81,14 @@ pub(crate) fn draw_client_connect_card(
                 let txt = serde_json::to_string_pretty(&json).unwrap_or_default();
                 copied = Some((txt, i18n::t("已复制 Cline / Continue JSON 片段").to_string()));
             }
-            if ui.small_button(i18n::t("复制 curl 命令")).clicked() {
+            if theme::small_icon_button(
+                ui,
+                egui_phosphor::regular::COPY,
+                i18n::t("复制 curl 命令"),
+                false,
+            )
+            .clicked()
+            {
                 let payload = serde_json::json!({
                     "model": model_id,
                     "messages": [{"role": "user", "content": "Hello"}],
@@ -120,7 +141,8 @@ pub(crate) fn param_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint
     }
     // 在 Grid 里 desired_width 会被可用宽度压回去，用 add_sized 才能真的撑开（窄窗下按可用宽度钳制）
     let w = ui.available_width().clamp(140.0, 260.0);
-    ui.add_sized([w, 22.0], te);
+    let h = ui.spacing().interact_size.y.max(24.0);
+    ui.add_sized([w, h], te);
 
     // 调优后的数值直接显示出来，方便对照
     if t.is_empty() {
@@ -159,30 +181,12 @@ pub(crate) fn fmt_num(n: u64) -> String {
 
 pub(crate) fn status_card(ui: &mut egui::Ui, label: &str, value: &str, color: egui::Color32) {
     let t = theme::Theme::from_ctx(ui.ctx());
-    let (fill, stroke, label_color) = if t.dark {
-        (
-            egui::Color32::from_rgb(36, 39, 47),
-            egui::Color32::from_rgb(58, 63, 75),
-            t.text_weak,
-        )
-    } else {
-        (
-            egui::Color32::from_rgb(247, 248, 251),
-            egui::Color32::from_rgb(231, 235, 242),
-            t.text_weak,
-        )
-    };
+    let (fill, stroke, label_color) = (t.control, t.border, t.text_weak);
     // 调用方常传 WHITE 或暗色系亮色，浅色主题下统一压深以保证白底对比度
     let value_color = if color == egui::Color32::WHITE {
         ui.visuals().strong_text_color()
-    } else if !t.dark {
-        egui::Color32::from_rgb(
-            (color.r() as f32 * 0.62) as u8,
-            (color.g() as f32 * 0.62) as u8,
-            (color.b() as f32 * 0.62) as u8,
-        )
     } else {
-        color
+        theme::readable_accent(color, t.dark)
     };
     egui::Frame::none()
         .fill(fill)
@@ -252,7 +256,7 @@ pub(crate) fn is_safe_browser_url(url: &str) -> bool {
         return false;
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !host.is_empty()
+    !host.is_empty() && !host.starts_with(':') && !host.contains('\\')
 }
 
 pub fn open_in_browser(url: &str) {
@@ -585,5 +589,18 @@ mod helpers_tests {
         assert_eq!(script::ctx_label_tokens("99999999999999999999k"), None);
         assert_eq!(script::ctx_label_tokens("18014398509481984k"), None);
         assert_eq!(script::ctx_label_tokens("128k").as_deref(), Some("131072"));
+    }
+
+    #[test]
+    fn test_is_safe_browser_url_rejects_malformed_hosts() {
+        let ok_local = format!("{}://127.0.0.1:8080/v1", "http");
+        let bad_port_only = format!("{}://:8080/test", "http");
+        let bad_backslash = format!("{}://bad\\host/path", "http");
+        let bad_scheme = format!("{}://127.0.0.1/file", "ftp");
+        assert!(super::is_safe_browser_url(&ok_local));
+        assert!(!super::is_safe_browser_url(&bad_port_only));
+        assert!(!super::is_safe_browser_url(&bad_backslash));
+        assert!(!super::is_safe_browser_url(&bad_scheme));
+        assert!(!super::is_safe_browser_url("not-a-url"));
     }
 }

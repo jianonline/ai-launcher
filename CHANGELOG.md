@@ -5,6 +5,48 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.3] - 2026-12-15
+
+### 简体中文
+
+#### 视觉与布局优化 (UI & Layout)
+- **新 UI 视觉、排版、窄屏与高缩放适配 (`src/theme.rs`, `src/ui/*`)**：
+  - 全面打磨导航栏、顶部状态栏、底部运行栏、侧边栏、监控页、用量统计页、模型库、详情页、调参页与设置页的响应式布局、间距层次、长路径/模型名截断与自动换行（`.wrap()`），修复窄窗口与高 DPI 缩放下的文字错位、溢出与截断问题。
+  - 全项目补齐浅色主题可读对比度（`theme::readable_accent` 覆盖模型库工具/徽章、侧边栏微标、用量表运行圆点与状态提示），同步补齐导航栏更新状态联动与设置「关于」子项状态点。
+  - 为全界面禁用态按钮统一补充 `on_disabled_hover_text` 说明（引擎管理、模型库、侧边栏、详情页、调参表单与关于页），并优化侧边栏批量删除 6 秒确认自动重绘复位。
+
+#### 深层 Bug 修复与健壮性加固 (Fixed & Improved)
+- **并发互斥守卫与异步回调安全 (`src/ui/panels/*`, `src/ui/tune/*`, `src/ui/library/*`, `src/ui/settings/*`)**：
+  - 为托盘/底栏一键停止、侧边栏与详情页停止/转入模型库、模型表单与 Strata/ComfyUI 调参控件全面补齐调优/压测/引擎任务并发互斥守卫，防止并发编辑与自动保存竞态。
+  - 在 `bg_results.rs` 的异步文件选择器回调（重定位、`mmproj`、`--shard`、`--ple-gguf`、Strata JSON）中复核运行态与忙锁，避免打开对话框期间新启动的服务被异步覆盖。
+  - `delete_sidebar_selected_batch` 将多模型批量删除合并为单次事务写盘（`purge_models_ui_state`），消除循环多次落盘风险。
+- **Strata 监控、协议与底层边界加固 (`src/ui/panels/strata_monitor.rs`, `src/router_anthropic.rs`, `src/script/metrics.rs`, `src/model_hub.rs`, `src/proc.rs`, `src/tray.rs`)**：
+  - Strata SSE 退避与不支持缓存改为按 `"{key}@{port}"` 维度键控，修复更改端口后误继承旧端口 60 秒退避的问题；`strata_reset` 成功后清理残留自动保存重试标记。
+  - 补全 `proc::format_win_cmd_batch_arg` 对批处理路径中 NUL 字符的剔除，并确保 Win32 托盘 `NOTIFYICONDATAW.szTip` 始终以 NUL 结尾。
+  - 持续加固 Anthropic SSE 协议转译、遥测解析、下载器校验、配置/模型库容错及跨平台对话框与进程治理。
+- **回归测试与静态检查**：`cargo test --offline --locked`（335 passed / 0 failed）与 `cargo clippy --offline --locked --all-targets -- -D warnings`（0 警告）全量通过。
+
+### English
+
+#### UI & Layout
+- **Modern UI visual polish, responsive wrapping & high-DPI scaling (`src/theme.rs`, `src/ui/*`)**:
+  - Refined spacing, truncation with full-path hover tooltips, and `.wrap()` text flow across the nav rail, top/bottom bars, sidebar, Monitor/Usage tabs, Model Library, Detail views, Tune tabs, and Settings, fixing text misalignment and clipping under narrow viewports and high-DPI scaling.
+  - Applied `theme::readable_accent` across Model Library tools/chips, sidebar badges, and Usage running indicators for crisp light-theme contrast, and synced update status indicators across the nav rail and Settings -> About.
+  - Added clear `on_disabled_hover_text` explanations on disabled buttons across Settings, Model Library, Sidebar, Detail, and Tune views, and scheduled repaint wakeups so the 6-second batch-delete confirmation resets automatically.
+
+#### Fixed & Improved
+- **Concurrency mutual-exclusion guards & async callback safety (`src/ui/panels/*`, `src/ui/tune/*`, `src/ui/library/*`, `src/ui/settings/*`)**:
+  - Extended busy/running guards across Stop All (tray & runbar), sidebar/detail Stop & Import-to-Library, Model Form, and Strata/ComfyUI tune grids to prevent mid-tune/mid-bench/mid-launch races.
+  - Re-validated running and busy state inside async file-picker callbacks in `bg_results.rs` (`PickedGgufForEdit`, `PickedMmprojForModel`, `PickedShardForModel`, `PickedPleForModel`, `PickedStrataJsonForScript`).
+  - Batched multi-model deletion in `delete_sidebar_selected_batch` into a single `purge_models_ui_state` write instead of N separate disk writes.
+- **Strata monitor, protocol & low-level hardening (`src/ui/panels/strata_monitor.rs`, `src/router_anthropic.rs`, `src/script/metrics.rs`, `src/model_hub.rs`, `src/proc.rs`, `src/tray.rs`)**:
+  - Keyed Strata SSE `unsupported_keys` and `retry_after` by `"{key}@{port}"` so changing a port never inherits a stale 60s backoff; cleared pending tune autosave retries on `strata_reset`.
+  - Stripped NUL bytes from `batch` paths in `proc::format_win_cmd_batch_arg` and guaranteed NUL termination on Win32 `NOTIFYICONDATAW.szTip`.
+  - Further hardened Anthropic SSE translation, telemetry parsing, Model Hub verification, config/store resilience, and cross-platform dialogs/process management.
+- **Tests & lint**: `cargo test --offline --locked` (335 passed / 0 failed) and `cargo clippy --offline --locked --all-targets -- -D warnings` (0 warnings) pass cleanly.
+
+---
+
 ## [v1.5.2] - 2026-12-14
 
 ### 简体中文

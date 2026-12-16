@@ -493,7 +493,10 @@ pub(crate) fn parse_http_request_head(head_str: &str) -> Option<ParsedRequestHea
     let mut parts = first.split_whitespace();
     let method = parts.next()?.to_ascii_uppercase();
     let path = parts.next()?.to_string();
-    if method.is_empty()
+    let version = parts.next();
+    if parts.next().is_some()
+        || version.is_some_and(|v| !v.starts_with("HTTP/"))
+        || method.is_empty()
         || !method.bytes().all(|b| b.is_ascii_alphabetic())
         || path.is_empty()
         || path.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -513,7 +516,10 @@ pub(crate) fn parse_http_request_head(head_str: &str) -> Option<ParsedRequestHea
         let (k, v) = line.split_once(':')?;
         let key = k.trim().to_string();
         let val = v.trim().to_string();
-        if key.is_empty() || key.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        if key.is_empty()
+            || key.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
             return None;
         }
         if key.eq_ignore_ascii_case("content-length") {
@@ -2286,6 +2292,8 @@ mod tests {
     fn test_parse_http_head_rejects_colonless_header_and_zero_port() {
         assert!(parse_http_request_head("GET /v1/models HTTP/1.1\r\nMalformedHeaderLine").is_none());
         assert!(parse_http_request_head("POST /v1/chat HTTP/1.1\r\nContent-Length: +5").is_none());
+        assert!(parse_http_request_head("GET /v1/models EXTRA HTTP/1.1\r\nHost: 127.0.0.1").is_none());
+        assert!(parse_http_request_head("GET /v1/models HTTP/1.1\r\nX-Test: a\x00b").is_none());
         assert!(parse_http_request_head("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1").is_some());
 
         let mut h = RouterHandle::new();

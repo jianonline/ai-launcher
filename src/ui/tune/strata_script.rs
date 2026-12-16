@@ -2,6 +2,7 @@
 
 use super::param_label;
 use crate::*;
+use egui_phosphor::regular as icons;
 
 impl App {
     pub(crate) fn strata_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) {
@@ -78,23 +79,37 @@ impl App {
             .map(|i| i.bin.clone())
             .unwrap_or_default();
 
-        ui.label(
-            egui::RichText::new(i18n::t("Strata 自带调参：测量本机、逐轮试单参数、只保留超过噪声的收益，最后存成 preset，以后每次启动自动应用"))
-                .weak(),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(i18n::t("Strata 自带调参：测量本机、逐轮试单参数、只保留超过噪声的收益，最后存成 preset，以后每次启动自动应用"))
+                    .weak(),
+            )
+            .wrap(),
         );
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
+        let dark = ui.visuals().dark_mode;
+        ui.horizontal_wrapped(|ui| {
             ui.label(i18n::t("调参对象："));
             if model.is_empty() {
                 ui.colored_label(
-                    egui::Color32::from_rgb(210, 140, 50),
+                    theme::readable_accent(theme::WARN, dark),
                     i18n::t("未指定 --model（仅可改启动参数）"),
                 );
             } else {
-                ui.label(egui::RichText::new(&model).strong());
+                ui.add(egui::Label::new(egui::RichText::new(&model).strong()).wrap())
+                    .on_hover_text(&model);
             }
-            ui.label(egui::RichText::new(crate::tf!("（引擎：{}）", if bin.is_empty() { i18n::t("未检测到") } else { bin.as_str() })).weak());
+            let bin_text = crate::tf!(
+                "（引擎：{}）",
+                if bin.is_empty() {
+                    i18n::t("未检测到")
+                } else {
+                    bin.as_str()
+                }
+            );
+            ui.add(egui::Label::new(egui::RichText::new(bin_text).weak()).wrap())
+                .on_hover_text(if bin.is_empty() { i18n::t("未检测到") } else { bin.as_str() });
         });
         ui.add_space(4.0);
 
@@ -137,6 +152,13 @@ impl App {
         let mut strata_pending_msg: Option<(String, bool)> = None;
         let mut save_strata_preset: Option<(String, script::StrataTuneParams)> = None;
         let mut sync_strata_to_model: Option<(String, script::StrataTuneParams)> = None;
+        let engine_busy = self.engine_action_busy() || self.engine_job.running;
+        let strata_mut_busy = engine_busy
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
         let p = self.strata_params.get_or_insert_with(Default::default);
         ui.add_space(4.0);
         ui.separator();
@@ -146,81 +168,84 @@ impl App {
         } else {
             i18n::t("启动参数（修改即时自动写回脚本，下次启动生效）")
         };
-        ui.label(egui::RichText::new(params_title).strong());
+        ui.add(egui::Label::new(egui::RichText::new(params_title).strong()).wrap());
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
-            if ui
-                .small_button(i18n::t("超长上下文省显存"))
-                .on_hover_text(i18n::t("256k 上下文 + q4_0 KV + KV 自动卸载 + 单并发"))
-                .clicked()
-            {
-                script::StrataScenePreset::LongCtx.apply_to_strata_params(p);
-            }
-            if ui
-                .small_button(i18n::t("代码 / 速度优先"))
-                .on_hover_text(i18n::t("128k 上下文 + int8 KV + 自动预测草稿 + --turbo + 单并发"))
-                .clicked()
-            {
-                script::StrataScenePreset::CodeSpeed.apply_to_strata_params(p);
-            }
-            if ui
-                .small_button(i18n::t("Qwen4-35B 推荐"))
-                .on_hover_text(i18n::t("64k 上下文 + int8 KV + 阿里官方新版 MTP 草稿 + 单并发"))
-                .clicked()
-            {
-                script::StrataScenePreset::Qwen4Mtp.apply_to_strata_params(p);
-            }
-            if ui
-                .small_button(i18n::t("Qwen4 DFlash2 加速"))
-                .on_hover_text(i18n::t("Strata 0.2.29+ 可选 DFlash2 投机采样器（RTX 20+ 约占 0.8GB）：64k + int8 KV + dflash2"))
-                .clicked()
-            {
-                script::StrataScenePreset::Qwen4DFlash2.apply_to_strata_params(p);
-            }
-            if ui
-                .small_button(i18n::t("Qwen4 主引擎卸载"))
-                .on_hover_text(i18n::t("Strata 0.2.30+ Qwen4 走主引擎并卸载专家到内存（适合 12G~24G 显存）：64k + q4_0 KV + 预留 4G 内存"))
-                .clicked()
-            {
-                script::StrataScenePreset::Qwen4MainOffload.apply_to_strata_params(p);
-            }
-            if ui
-                .small_button(i18n::t("多并发服务"))
-                .on_hover_text(i18n::t("64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载"))
-                .clicked()
-            {
-                script::StrataScenePreset::MultiSlot.apply_to_strata_params(p);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
-            for (pname, pparams) in &custom_strata_presets {
+        ui.add_enabled_ui(!strata_mut_busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(i18n::t("场景预设")).weak());
                 if ui
-                    .small_button(pname)
-                    .on_hover_text(i18n::t("点击一键套用该自定义预设（修改即时自动保存）"))
+                    .small_button(i18n::t("超长上下文省显存"))
+                    .on_hover_text(i18n::t("256k 上下文 + q4_0 KV + KV 自动卸载 + 单并发"))
                     .clicked()
                 {
-                    script::apply_model_preset_to_strata(p, pparams);
-                    strata_pending_msg = Some((crate::tf!("已套用自定义预设：{}", pname), false));
+                    script::StrataScenePreset::LongCtx.apply_to_strata_params(p);
                 }
-            }
-            ui.menu_button(i18n::t("存为预设"), |ui| {
-                ui.set_min_width(200.0);
-                ui.label(egui::RichText::new(i18n::t("将当前参数保存为可复用预设")).weak().size(11.0));
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.preset_name_buf)
-                        .hint_text(i18n::t("输入预设名称，如 35B-128K"))
-                        .desired_width(180.0),
-                );
-                let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let trimmed = self.preset_name_buf.trim().to_string();
-                if ui.add_enabled(!trimmed.is_empty(), egui::Button::new(i18n::t("保存预设"))).clicked()
-                    || (enter && !trimmed.is_empty())
+                if ui
+                    .small_button(i18n::t("代码 / 速度优先"))
+                    .on_hover_text(i18n::t("128k 上下文 + int8 KV + 自动预测草稿 + --turbo + 单并发"))
+                    .clicked()
                 {
-                    save_strata_preset = Some((trimmed, p.clone()));
-                    ui.close_menu();
+                    script::StrataScenePreset::CodeSpeed.apply_to_strata_params(p);
                 }
+                if ui
+                    .small_button(i18n::t("Qwen4-35B 推荐"))
+                    .on_hover_text(i18n::t("64k 上下文 + int8 KV + 阿里官方新版 MTP 草稿 + 单并发"))
+                    .clicked()
+                {
+                    script::StrataScenePreset::Qwen4Mtp.apply_to_strata_params(p);
+                }
+                if ui
+                    .small_button(i18n::t("Qwen4 DFlash2 加速"))
+                    .on_hover_text(i18n::t("Strata 0.2.29+ 可选 DFlash2 投机采样器（RTX 20+ 约占 0.8GB）：64k + int8 KV + dflash2"))
+                    .clicked()
+                {
+                    script::StrataScenePreset::Qwen4DFlash2.apply_to_strata_params(p);
+                }
+                if ui
+                    .small_button(i18n::t("Qwen4 主引擎卸载"))
+                    .on_hover_text(i18n::t("Strata 0.2.30+ Qwen4 走主引擎并卸载专家到内存（适合 12G~24G 显存）：64k + q4_0 KV + 预留 4G 内存"))
+                    .clicked()
+                {
+                    script::StrataScenePreset::Qwen4MainOffload.apply_to_strata_params(p);
+                }
+                if ui
+                    .small_button(i18n::t("多并发服务"))
+                    .on_hover_text(i18n::t("64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载"))
+                    .clicked()
+                {
+                    script::StrataScenePreset::MultiSlot.apply_to_strata_params(p);
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(i18n::t("自定义预设")).weak());
+                for (pname, pparams) in &custom_strata_presets {
+                    if ui
+                        .small_button(pname)
+                        .on_hover_text(i18n::t("点击一键套用该自定义预设（修改即时自动保存）"))
+                        .clicked()
+                    {
+                        script::apply_model_preset_to_strata(p, pparams);
+                        strata_pending_msg = Some((crate::tf!("已套用自定义预设：{}", pname), false));
+                    }
+                }
+                ui.menu_button(i18n::t("存为预设"), |ui| {
+                    ui.set_min_width(200.0);
+                    ui.label(egui::RichText::new(i18n::t("将当前参数保存为可复用预设")).weak().size(11.0));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.preset_name_buf)
+                            .hint_text(i18n::t("输入预设名称，如 35B-128K"))
+                            .desired_width(180.0),
+                    );
+                    let enter = (r.lost_focus() || r.has_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let trimmed = self.preset_name_buf.trim().to_string();
+                    if ui.add_enabled(!trimmed.is_empty(), egui::Button::new(i18n::t("保存预设"))).clicked()
+                        || (enter && !trimmed.is_empty())
+                    {
+                        save_strata_preset = Some((trimmed, p.clone()));
+                        ui.close_menu();
+                    }
+                });
             });
         });
         ui.add_space(4.0);
@@ -253,6 +278,7 @@ impl App {
         } else {
             p.draft_vocab.clone()
         };
+        ui.add_enabled_ui(!strata_mut_busy, |ui| {
         egui::Grid::new("strata_launch_params")
             .num_columns(2)
             .spacing([10.0, 8.0])
@@ -329,7 +355,7 @@ impl App {
                     i18n::t("Inkling 草稿 (--draft)"),
                     i18n::t("控制 Inkling-2-Mini 的 DFlash 2 投机草稿开关；关闭可省少量显存"),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
                         ("on", i18n::t("强制开启")),
@@ -369,7 +395,7 @@ impl App {
                     i18n::t("MTP 层 (--mtp)"),
                     i18n::t("Multi-Token Prediction 多步预测层：开启可加速解码，关闭可释放部分显存"),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
                         ("on", i18n::t("开启")),
@@ -387,7 +413,7 @@ impl App {
                     i18n::t("多卡切分 (--split-engine)"),
                     i18n::t("多张显卡时自动将模型层切分到不同 GPU 协同推理"),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
                         ("auto", i18n::t("自动")),
@@ -408,7 +434,7 @@ impl App {
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut p.gpu)
-                        .desired_width(120.0)
+                        .desired_width(ui.available_width().clamp(80.0, 120.0))
                         .hint_text(i18n::t("如 0 或 0,1")),
                 );
                 ui.end_row();
@@ -418,7 +444,7 @@ impl App {
                     i18n::t("KV 卸载 (--set kv-offload)"),
                     i18n::t("显存不足时将部分 KV Cache 卸载到系统内存，防止超长上下文 OOM"),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
                         ("auto", i18n::t("自动")),
@@ -439,7 +465,7 @@ impl App {
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut p.kv_resident)
-                        .desired_width(120.0)
+                        .desired_width(ui.available_width().clamp(80.0, 120.0))
                         .hint_text(i18n::t("如 32768")),
                 );
                 ui.end_row();
@@ -451,7 +477,7 @@ impl App {
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut p.idle_unload)
-                        .desired_width(120.0)
+                        .desired_width(ui.available_width().clamp(80.0, 120.0))
                         .hint_text(i18n::t("分钟，如 60")),
                 );
                 ui.end_row();
@@ -481,7 +507,7 @@ impl App {
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut p.ram_keep_gib)
-                        .desired_width(120.0)
+                        .desired_width(ui.available_width().clamp(80.0, 120.0))
                         .hint_text(i18n::t("如 4")),
                 );
                 ui.end_row();
@@ -491,7 +517,7 @@ impl App {
                     i18n::t("专家剪枝加速"),
                     i18n::t("MoE 模型跳过低权重专家计算：--turbo 提速约 3% 几乎无感，--turbo-max 提速约 16% 轻微影响措辞"),
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (v, l) in [
                         ("", i18n::t("关闭（精确）")),
                         ("turbo", "--turbo (~3%)"),
@@ -528,31 +554,47 @@ impl App {
                     "启用启动调参时允许尝试可能轻微改变措辞的加速参数",
                 ));
         });
+        });
         ui.add_space(4.0);
         let mut strata_reset = false;
         let can_write_script_launch = self.strata_cfg_path.is_some() || self.strata_has_launch;
+
         ui.horizontal_wrapped(|ui| {
-            if ui.button(i18n::t("还原")).clicked() {
+            if ui
+                .add_enabled_ui(!strata_mut_busy, |ui| {
+                    theme::small_icon_button(ui, icons::ARROW_COUNTER_CLOCKWISE, i18n::t("还原"), false)
+                })
+                .inner
+                .on_disabled_hover_text(i18n::t("引擎或后台任务执行中，请稍候"))
+                .clicked()
+            {
                 strata_reset = true;
             }
             if let Some(ref mname) = linked_strata_model {
                 if ui
-                    .button(i18n::t("同步到模型库"))
+                    .add_enabled_ui(!strata_mut_busy, |ui| {
+                        theme::small_soft_accent_button(ui, icons::ARROWS_CLOCKWISE, i18n::t("同步到模型库"))
+                    })
+                    .inner
                     .on_hover_text(crate::tf!("将当前调参写回模型库中的同名模型「{}」", mname))
+                    .on_disabled_hover_text(i18n::t("引擎或后台任务执行中，请稍候"))
                     .clicked()
                 {
                     sync_strata_to_model = Some((mname.clone(), p.clone()));
                 }
             }
-            ui.label(
-                egui::RichText::new(i18n::t("修改即时自动保存；上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认"))
-                    .weak()
-                    .size(12.0),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(i18n::t("修改即时自动保存；上下文 8K→512K；并行最高 64（Inkling-2-Mini）；清空选项恢复引擎默认"))
+                        .weak()
+                        .size(12.0),
+                )
+                .wrap(),
             );
         });
         if !can_write_script_launch {
             ui.colored_label(
-                theme::WARN,
+                theme::readable_accent(theme::WARN, dark),
                 i18n::t("这个脚本里没有可写回的 launch 行，也没有 --config 运行配置，参数存不了"),
             );
         }
@@ -571,6 +613,7 @@ impl App {
                         Ok(_) => {
                             self.strata_params = Some(orig.clone());
                             self.strata_params_saved = Some(orig);
+                            self.clear_tune_autosave_retry();
                             if let Some(fresh_extra) = script::load_strata_extra_from_config(&cfg) {
                                 self.strata_extra_cfg.env_vars = fresh_extra.env_vars.clone();
                                 self.strata_extra_saved.env_vars = fresh_extra.env_vars;
@@ -592,6 +635,7 @@ impl App {
                             Ok(_) => {
                                 self.strata_params = Some(orig.clone());
                                 self.strata_params_saved = Some(orig);
+                                self.clear_tune_autosave_retry();
                                 invalidate_script_health_cache(&s.path);
                                 strata_pending_msg = Some((i18n::t("已还原启动参数").to_string(), false));
                             }
@@ -602,14 +646,17 @@ impl App {
                     } else {
                         self.strata_params = Some(orig.clone());
                         self.strata_params_saved = Some(orig);
+                        self.clear_tune_autosave_retry();
                         strata_pending_msg = Some((i18n::t("已还原启动参数").to_string(), false));
                     }
                 } else {
                     self.strata_params = Some(orig.clone());
                     self.strata_params_saved = Some(orig);
+                    self.clear_tune_autosave_retry();
                 }
             }
-        } else if self.strata_params_saved.as_ref() != Some(&p_snapshot)
+        } else if !strata_mut_busy
+            && self.strata_params_saved.as_ref() != Some(&p_snapshot)
             && self.autosave_ready(ui.ctx())
             && self.tune_autosave_retry_ready(ui.ctx())
         {

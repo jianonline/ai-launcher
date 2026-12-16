@@ -332,7 +332,10 @@ pub(super) fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, 
             .get("browser_download_url")
             .and_then(|u| u.as_str())
             .map(str::trim)
-            .filter(|u| u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+            .filter(|u| {
+                u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                    && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
             .map(str::to_string);
         let size = asset.get("size").and_then(|s| s.as_u64());
         let digest = asset
@@ -501,16 +504,42 @@ pub fn lan_ips() -> Vec<String> {
     }
 }
 
+/// 校验 Windows 防火墙端口范围表达式（如 `"8080"`、`"8000-8099"`、`"8080,8090-8099"`）：
+/// 每一段必须为 `1..=65535` 的单个端口或 `start-end`（`1 <= start <= end <= 65535`）。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(super) fn is_valid_firewall_port_range(port_range: &str) -> bool {
+    let s = port_range.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let parse_port = |tok: &str| -> Option<u16> {
+        if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let p = tok.parse::<u16>().ok()?;
+        (p >= 1).then_some(p)
+    };
+    for part in s.split(',') {
+        if let Some((a, b)) = part.split_once('-') {
+            let (Some(start), Some(end)) = (parse_port(a), parse_port(b)) else {
+                return false;
+            };
+            if start > end {
+                return false;
+            }
+        } else if parse_port(part).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// 让 Windows 防火墙放行一段端口（局域网共享用）。返回 `(是否成功, 提示文案)`。
 pub fn open_firewall(port_range: &str) -> (bool, String) {
     #[cfg(target_os = "windows")]
     {
         let port_range = port_range.trim();
-        if port_range.is_empty()
-            || !port_range
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '-' || c == ',')
-        {
+        if !is_valid_firewall_port_range(port_range) {
             return (false, crate::tf!("端口范围格式无效：{}", port_range));
         }
         // 先尝试原地更新现有规则（不先删后加，避免非管理员失败时把旧规则白删掉）

@@ -13,29 +13,58 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("常用模型目录")).strong().size(12.0));
                     if ui
-                        .add_enabled(!picking, egui::Button::new(i18n::t("添加目录")).small())
+                        .add_enabled_ui(!picking, |ui| {
+                            theme::small_soft_accent_button(
+                                ui,
+                                egui_phosphor::regular::FOLDER_PLUS,
+                                i18n::t("添加目录"),
+                            )
+                        })
+                        .inner
+                        .on_disabled_hover_text(i18n::t("文件选择器已打开，请先完成当前选择"))
                         .clicked()
                     {
                         do_add_root_dir = true;
                     }
                 });
                 if self.config.model_dirs.is_empty() {
-                    ui.label(
-                        egui::RichText::new(i18n::t("尚未添加常用目录；每次「导入文件夹」也会自动记住目录"))
-                            .weak()
-                            .size(11.0),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t("尚未添加常用目录；每次「导入文件夹」也会自动记住目录"))
+                                .weak()
+                                .size(11.0),
+                        )
+                        .wrap(),
                     );
                 } else {
+                    let dark = ui.visuals().dark_mode;
                     for (i, d) in self.config.model_dirs.iter().enumerate() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let ok = dir_exists_cached(ui.ctx(), d);
-                            ui.label(
-                                egui::RichText::new(d)
+                            let lbl = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(if ok {
+                                        d.clone()
+                                    } else {
+                                        format!("⚠ {}", d)
+                                    })
                                     .monospace()
                                     .size(11.0)
-                                    .color(if ok { th.text } else { theme::ERR }),
+                                    .color(if ok {
+                                        th.text
+                                    } else {
+                                        theme::readable_accent(theme::ERR, dark)
+                                    }),
+                                )
+                                .wrap(),
                             );
-                            if ui.small_button("×").on_hover_text(i18n::t("移除该目录")).clicked() {
+                            if !ok {
+                                lbl.on_hover_text(i18n::t("目录不存在或无法访问"));
+                            }
+                            if theme::ghost_icon_button(ui, egui_phosphor::regular::X, "")
+                                .on_hover_text(i18n::t("移除该目录"))
+                                .clicked()
+                            {
                                 remove_dir_idx = Some(i);
                             }
                         });
@@ -46,7 +75,22 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("发现本机目录：")).weak().size(11.0));
                         for s in suggested {
-                            if ui.small_button(format!("+ {}", s)).clicked() {
+                            let char_cnt = s.chars().count();
+                            let short_s = if char_cnt > 32 {
+                                let tail: String = s.chars().skip(char_cnt - 30).collect();
+                                format!("…{tail}")
+                            } else {
+                                s.clone()
+                            };
+                            if theme::small_icon_button(
+                                ui,
+                                egui_phosphor::regular::PLUS,
+                                &short_s,
+                                false,
+                            )
+                            .on_hover_text(crate::tf!("添加模型目录：{}", s))
+                            .clicked()
+                            {
                                 add_suggested = Some(s);
                             }
                         }

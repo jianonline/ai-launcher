@@ -121,6 +121,7 @@ impl App {
                             self.register_model_dir(parent);
                         }
                         invalidate_model_file_status_cache(&primary_str);
+                        invalidate_gguf_meta_cache(&primary_str);
                         if let Some(idx) = self
                             .model_store
                             .models
@@ -237,6 +238,7 @@ impl App {
                                 && crate::ui::library::same_model_path(&x.path, &scanned_path)
                         }) {
                             invalidate_gguf_meta_cache(&m.path);
+                            invalidate_model_file_status_cache(&m.path);
                             let mut changed = false;
                             if fsz > 0 && m.file_size != fsz {
                                 m.file_size = fsz;
@@ -338,6 +340,31 @@ impl App {
                     }
                 }
                 BgUiResult::PickedModelRelocate { model_name, path: Some(new_path) } => {
+                    let mkey = format!("m:{}", model_name);
+                    let is_running = self.launching.contains(&mkey)
+                        || self
+                            .model_store
+                            .models
+                            .iter()
+                            .find(|x| x.name == model_name)
+                            .is_some_and(|m| {
+                                let (r, l, _) = self.model_state(m);
+                                r || l
+                            });
+                    let mut_busy = self.engine_job.running
+                        || self.engine_action_busy()
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
+                    if is_running || mut_busy {
+                        self.set_msg(
+                            i18n::t("模型正在运行、切换或调优，已取消重新定位"),
+                            true,
+                        );
+                        continue;
+                    }
                     let npath = new_path.display().to_string();
                     let fsz = total_model_file_size(&new_path);
                     let is_strata_ext = script::is_strata_file(&npath);
@@ -407,6 +434,28 @@ impl App {
                     self.spawn_proc_probe(ctx);
                 }
                 BgUiResult::PickedGgufForEdit { model_key, path: Some(p) } => {
+                    let mut_busy = self.engine_job.running
+                        || self.engine_action_busy()
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
+                    let mname = model_key.strip_prefix("m:").unwrap_or(&model_key);
+                    let is_running = self.launching.contains(&model_key)
+                        || self
+                            .model_store
+                            .models
+                            .iter()
+                            .find(|x| x.name == mname)
+                            .is_some_and(|m| {
+                                let (r, l, _) = self.model_state(m);
+                                r || l
+                            });
+                    if is_running || mut_busy {
+                        self.set_msg(i18n::t("模型正在运行、切换或调优，已取消路径修改"), true);
+                        continue;
+                    }
                     let prefix = format!("{}|", model_key);
                     if self
                         .edit_key
@@ -418,6 +467,17 @@ impl App {
                 }
                 BgUiResult::PickedGgufForEdit { path: None, .. } => {}
                 BgUiResult::PickedMmprojForModel { model_name, path: Some(p) } => {
+                    let mut_busy = self.engine_job.running
+                        || self.engine_action_busy()
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
+                    if mut_busy {
+                        self.set_msg(i18n::t("正在启动、切换、测速或调优中，已取消视觉文件修改"), true);
+                        continue;
+                    }
                     let mm = p.display().to_string();
                     let mkey = format!("m:{}", model_name);
                     let prefix = format!("{}|", mkey);
@@ -468,6 +528,17 @@ impl App {
                 }
                 BgUiResult::PickedMmprojForStrataCfg { path: None, .. } => {}
                 BgUiResult::PickedShardForModel { model_name, path: Some(p) } => {
+                    let mut_busy = self.engine_job.running
+                        || self.engine_action_busy()
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
+                    if mut_busy {
+                        self.set_msg(i18n::t("正在启动、切换、测速或调优中，已取消 --shard 修改"), true);
+                        continue;
+                    }
                     let ps = p.display().to_string();
                     if let Some(idx) = self
                         .model_store
@@ -507,6 +578,17 @@ impl App {
                 }
                 BgUiResult::PickedShardForModel { path: None, .. } => {}
                 BgUiResult::PickedPleForModel { model_name, path: Some(p) } => {
+                    let mut_busy = self.engine_job.running
+                        || self.engine_action_busy()
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
+                    if mut_busy {
+                        self.set_msg(i18n::t("正在启动、切换、测速或调优中，已取消 PLE 权重修改"), true);
+                        continue;
+                    }
                     let ps = p.display().to_string();
                     if let Some(idx) = self
                         .model_store
@@ -617,11 +699,11 @@ impl App {
                                 {
                                     let prev = self.model_store.models[idx].clone();
                                     let eng = script::resolve_engine(&self.model_store.models[idx]);
-                                    self.model_store.models[idx].record_engine_bench(
-                                        eng,
-                                        rep.prompt_tps.unwrap_or(0.0),
-                                        tg,
-                                    );
+                                    let pp = rep
+                                        .prompt_tps
+                                        .filter(|x| x.is_finite() && *x >= 0.0)
+                                        .unwrap_or(0.0);
+                                    self.model_store.models[idx].record_engine_bench(eng, pp, tg);
                                     if !self.save_models() {
                                         self.model_store.models[idx] = prev;
                                     }
@@ -839,9 +921,23 @@ impl App {
                     self.refresh();
                 }
                 BgUiResult::PickedStrataJsonForScript { script_path, path: Some(new_json) } => {
+                    let mut_busy = self.engine_job.running
+                        || self.engine_action_busy()
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
                     if !script::is_strata_json_config(&new_json) {
                         self.set_msg(i18n::t("不是有效的 Strata 配置文件（缺少 args 参数数组）"), true);
                     } else if let Some(sc) = self.scripts.iter().find(|x| x.path == script_path).cloned() {
+                        let sc_active = sc.running
+                            || sc.loading
+                            || self.launching.contains(&script::script_key(&sc));
+                        if sc_active || mut_busy {
+                            self.set_msg(i18n::t("脚本正在运行、切换或调优中，已取消配置文件修改"), true);
+                            continue;
+                        }
                         let content = sc.read_content();
                         let has_cfg = sc
                             .path
@@ -853,7 +949,11 @@ impl App {
                                 .unwrap_or(new_json)
                                 .display()
                                 .to_string();
-                            let clean = abs.strip_prefix(r"\\?\").unwrap_or(&abs).to_string();
+                            let clean = if let Some(unc) = abs.strip_prefix(r"\\?\UNC\") {
+                                format!(r"\\{}", unc)
+                            } else {
+                                abs.strip_prefix(r"\\?\").unwrap_or(&abs).to_string()
+                            };
                             let updated = script::update_strata_run_config_path(&content, &clean);
                             sc.write_content(&updated)
                                 .map(|_| clean)
@@ -922,6 +1022,20 @@ impl App {
                     }
                 },
                 BgUiResult::PickedBackupImport(Some(src)) => {
+                    let mut_busy = self.engine_action_busy()
+                        || self.engine_job.running
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
+                    if mut_busy {
+                        self.set_msg(
+                            i18n::t("正在启动、切换、调优或安装引擎，请稍后再还原配置备份"),
+                            true,
+                        );
+                        continue;
+                    }
                     match config::import_backup(&src) {
                         Ok(bak) => {
                             let snap_name = config::snapshot_before_import(&self.config, &self.model_store)
@@ -1041,6 +1155,13 @@ impl App {
                             self.confirm_batch_remove = None;
                             self.confirm_sidebar_batch_delete = None;
                             self.confirm_prune_missing = None;
+                            self.confirm_kill_pid = None;
+                            self.confirm_del_llama_ver = None;
+                            self.edit_script_port_key = None;
+                            self.comfy_num = None;
+                            self.quick_chat_history = (String::new(), Vec::new());
+                            self.quick_chat_pending_prompt.clear();
+                            self.quick_chat_result = None;
                             if let Some(SelectedItem::Model(ref name)) = self.selected {
                                 if !self.model_store.models.iter().any(|m| m.name == *name) {
                                     self.selected = None;
@@ -1373,6 +1494,13 @@ impl App {
             }
             if job.done && !job.ok {
                 self.engine_applied = false;
+                let eng_label = if job.kind == "strata" { "Strata" } else { "llama.cpp" };
+                let msg = if job.detail.trim().is_empty() {
+                    crate::tf!("{} 安装/更新失败", eng_label)
+                } else {
+                    crate::tf!("{} 安装/更新失败：{}", eng_label, job.detail.trim())
+                };
+                self.set_msg(msg, true);
             }
             self.engine_job = job;
         }

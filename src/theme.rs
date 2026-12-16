@@ -8,6 +8,12 @@ use std::sync::Arc;
 
 /// 强调色（靛蓝），选中项、链接、主按钮都用它
 pub const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
+
+/// 按给定不透明度 `alpha`（`0.0..=1.0`）构造带透明度的着色，用于语义胶囊底色与描边。
+pub(crate) fn tint(c: Color32, alpha: f32) -> Color32 {
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
 /// 运行中
 pub const OK: Color32 = Color32::from_rgb(34, 197, 94);
 pub const ERR: Color32 = Color32::from_rgb(239, 68, 68);
@@ -77,13 +83,19 @@ impl Theme {
         Rounding::same(12.0)
     }
 
-    /// 卡片：浮于画布之上的圆角表面容器
+    /// 卡片：浮于画布之上的圆角表面容器（附柔和阴影增强层次感）
     pub fn card(&self) -> egui::Frame {
         egui::Frame::none()
             .fill(self.surface)
             .stroke(Stroke::new(1.0_f32, self.border))
             .rounding(self.rounding())
-            .inner_margin(egui::Margin::symmetric(16.0, 12.0))
+            .inner_margin(egui::Margin::symmetric(16.0, 14.0))
+            .shadow(egui::epaint::Shadow {
+                offset: Vec2::new(0.0, 2.0),
+                blur: 8.0,
+                spread: 0.0,
+                color: Color32::from_black_alpha(if self.dark { 28 } else { 10 }),
+            })
     }
 }
 
@@ -112,8 +124,8 @@ pub fn apply(ctx: &egui::Context) {
     v.hyperlink_color = ACCENT;
     v.selection.bg_fill = t.accent_soft;
     v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    v.warn_fg_color = WARN;
-    v.error_fg_color = Color32::from_rgb(220, 80, 80);
+    v.warn_fg_color = readable_accent(WARN, dark);
+    v.error_fg_color = readable_accent(ERR, dark);
     v.window_stroke = Stroke::new(1.0_f32, t.border);
     v.window_rounding = Rounding::same(12.0);
     v.menu_rounding = Rounding::same(10.0);
@@ -240,8 +252,18 @@ pub fn status_badge(ui: &mut egui::Ui, kind: StatusKind, text: &str) -> egui::Re
     let border = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if t.dark { 88 } else { 78 });
 
     let font = egui::FontId::proportional(11.5);
-    let galley = layout_no_wrap_cached(ui.painter(), text, &font, base);
-    let size = Vec2::new(10.0 + 10.0 + 6.0 + galley.size().x + 10.0, 24.0);
+    let full_galley = layout_no_wrap_cached(ui.painter(), text, &font, base);
+    let avail = ui.available_width().max(64.0);
+    let max_text_w = (avail - 34.0).max(24.0);
+    let shown = truncate_to_width(ui.painter(), text, &full_galley, &font, base, max_text_w);
+    let galley = if shown == text {
+        full_galley
+    } else {
+        layout_no_wrap_cached(ui.painter(), &shown, &font, base)
+    };
+    let height = (galley.size().y + 8.0).max(24.0);
+    let rounding = Rounding::same(height * 0.5);
+    let size = Vec2::new((24.0 + galley.size().x + 10.0).min(avail), height);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let painter = ui.painter();
     let fill = if resp.hovered() {
@@ -249,23 +271,27 @@ pub fn status_badge(ui: &mut egui::Ui, kind: StatusKind, text: &str) -> egui::Re
     } else {
         bg
     };
-    painter.rect_filled(rect, Rounding::same(12.0), fill);
-    painter.rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0_f32, border));
+    painter.rect_filled(rect, rounding, fill);
+    painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, border));
 
-    let dot_center = egui::pos2(rect.left() + 14.0, rect.center().y);
+    let dot_center = egui::pos2(rect.left() + 13.0, rect.center().y);
     if matches!(kind, StatusKind::Running | StatusKind::Loading) {
         let glow = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 68);
         painter.circle_filled(dot_center, 5.5, glow);
     }
     painter.circle_filled(dot_center, 3.0, base);
 
-    let text_pos = egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5);
-    painter.galley(text_pos, galley, base);
+    let text_pos = egui::pos2(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5);
+    painter.with_clip_rect(rect.shrink2(Vec2::new(4.0, 1.0))).galley(text_pos, galley, base);
 
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp
+    if shown != text {
+        resp.on_hover_text(text)
+    } else {
+        resp
+    }
 }
 
 /// 专用于 Phosphor 图标的独立字体族，避免被正文/等宽字体 PUA 码位抢占（例如 Inter 的 `0xE150`/`0xE272`）。
@@ -290,18 +316,22 @@ fn icon_text_job(icon: &str, icon_size: f32, label: &str, label_size: f32, color
         egui::TextFormat {
             font_id: icon_font(icon_size),
             color,
+            valign: egui::Align::Center,
             ..Default::default()
         },
     );
-    job.append(
-        &format!("  {}", label),
-        0.0,
-        egui::TextFormat {
-            font_id: egui::FontId::proportional(label_size),
-            color,
-            ..Default::default()
-        },
-    );
+    if !label.is_empty() {
+        job.append(
+            &format!("  {}", label),
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(label_size),
+                color,
+                valign: egui::Align::Center,
+                ..Default::default()
+            },
+        );
+    }
     job
 }
 
@@ -316,6 +346,30 @@ pub fn icon_rich_job(
     icon_text_job(icon, icon_size, text, text_size, color)
 }
 
+fn dim_if_disabled(ui: &egui::Ui, color: Color32) -> Color32 {
+    if ui.is_enabled() {
+        color
+    } else {
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (color.a() as f32 * 0.48) as u8)
+    }
+}
+
+fn soft_accent_palette(dark: bool) -> (Color32, Color32, Color32) {
+    if dark {
+        (
+            Color32::from_rgb(165, 180, 252),
+            Color32::from_rgba_unmultiplied(99, 102, 241, 34),
+            Color32::from_rgba_unmultiplied(129, 140, 248, 88),
+        )
+    } else {
+        (
+            Color32::from_rgb(67, 56, 202),
+            Color32::from_rgb(238, 242, 255),
+            Color32::from_rgb(199, 210, 254),
+        )
+    }
+}
+
 /// 带 Phosphor 图标与自定义最小尺寸的现代按钮（`primary = true` 使用强调色实心填充）。
 pub fn icon_button_sized(
     ui: &mut egui::Ui,
@@ -325,17 +379,21 @@ pub fn icon_button_sized(
     min_size: Vec2,
 ) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
-    let fg = if primary { Color32::WHITE } else { t.text };
+    let fg = dim_if_disabled(ui, if primary { Color32::WHITE } else { t.text });
     let job = icon_text_job(icon, 14.5, label, 13.0, fg);
     let mut btn = egui::Button::new(job)
         .rounding(Rounding::same(8.0))
         .min_size(min_size);
     if primary {
-        btn = btn
-            .fill(ACCENT)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(129, 140, 248)));
+        let fill = dim_if_disabled(ui, ACCENT);
+        let stroke_c = dim_if_disabled(ui, Color32::from_rgb(129, 140, 248));
+        btn = btn.fill(fill).stroke(Stroke::new(1.0_f32, stroke_c));
     }
-    ui.add(btn)
+    let resp = ui.add(btn);
+    if ui.is_enabled() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 /// 带 Phosphor 图标的现代按钮（`primary = true` 使用强调色实心填充）。
@@ -344,18 +402,92 @@ pub fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, primary: bool) ->
     icon_button_sized(ui, icon, label, primary, Vec2::ZERO)
 }
 
+/// 柔和强调色次级按钮（用于「自动调优」「快捷对话」「测速」等重要次级操作，与主 CTA 拉开层次）。
+#[allow(dead_code)]
+pub fn soft_accent_button_sized(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    min_size: Vec2,
+) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let (fg, bg, stroke_c) = soft_accent_palette(t.dark);
+    let job = icon_text_job(icon, 14.0, label, 12.5, dim_if_disabled(ui, fg));
+    let btn = egui::Button::new(job)
+        .fill(dim_if_disabled(ui, bg))
+        .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, stroke_c)))
+        .rounding(Rounding::same(8.0))
+        .min_size(min_size);
+    let resp = ui.add(btn);
+    if ui.is_enabled() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 紧凑版柔和强调色按钮（用于卡片、工具栏次级重点操作）。
+#[allow(dead_code)]
+pub fn small_soft_accent_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let (fg, bg, stroke_c) = soft_accent_palette(t.dark);
+    let job = icon_text_job(icon, 13.0, label, 12.0, dim_if_disabled(ui, fg));
+    let btn = egui::Button::new(job)
+        .fill(dim_if_disabled(ui, bg))
+        .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, stroke_c)))
+        .rounding(Rounding::same(7.0));
+    let resp = ui.add(btn);
+    if ui.is_enabled() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 /// 紧凑版 Phosphor 图标按钮（用于工具栏、侧栏、卡片与日志操作栏）。
 pub fn small_icon_button(ui: &mut egui::Ui, icon: &str, label: &str, primary: bool) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
-    let fg = if primary { Color32::WHITE } else { t.text };
+    let fg = dim_if_disabled(ui, if primary { Color32::WHITE } else { t.text });
     let job = icon_text_job(icon, 13.0, label, 12.0, fg);
     let mut btn = egui::Button::new(job).rounding(Rounding::same(7.0));
     if primary {
         btn = btn
-            .fill(ACCENT)
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(129, 140, 248)));
+            .fill(dim_if_disabled(ui, ACCENT))
+            .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, Color32::from_rgb(129, 140, 248))));
     }
-    ui.add(btn)
+    let resp = ui.add(btn);
+    if ui.is_enabled() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 轻量化无边框幽灵按钮（用于「复制」「刷新」「打开目录」等低频辅助操作，减少工具栏视觉噪音）。
+#[allow(dead_code)]
+pub fn ghost_icon_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+    let t = Theme::from_ctx(ui.ctx());
+    let fg = dim_if_disabled(ui, t.text_weak);
+    let job = icon_text_job(icon, 13.0, label, 12.0, fg);
+    let btn = egui::Button::new(job)
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(7.0));
+    let resp = ui.add(btn);
+    if ui.is_enabled() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// 工具栏/按钮组之间的柔和竖向分隔线（视觉区分主操作 / 辅助操作 / 危险操作）。
+#[allow(dead_code)]
+pub fn btn_divider(ui: &mut egui::Ui) {
+    let t = Theme::from_ctx(ui.ctx());
+    let h = ui.spacing().interact_size.y.clamp(20.0, 28.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(6.0, h), egui::Sense::hover());
+    let x = rect.center().x;
+    ui.painter().line_segment(
+        [egui::pos2(x, rect.top() + 4.0), egui::pos2(x, rect.bottom() - 4.0)],
+        Stroke::new(1.0_f32, t.border),
+    );
 }
 
 fn danger_palette(dark: bool) -> (Color32, Color32, Color32) {
@@ -383,13 +515,17 @@ pub fn danger_button_sized(
 ) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
     let (fg, bg, stroke_c) = danger_palette(t.dark);
-    let job = icon_text_job(icon, 14.5, label, 13.0, fg);
+    let job = icon_text_job(icon, 14.5, label, 13.0, dim_if_disabled(ui, fg));
     let btn = egui::Button::new(job)
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, stroke_c))
+        .fill(dim_if_disabled(ui, bg))
+        .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, stroke_c)))
         .rounding(Rounding::same(8.0))
         .min_size(min_size);
-    ui.add(btn)
+    let resp = ui.add(btn);
+    if ui.is_enabled() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 /// 语义化危险操作按钮（如「一键停止」「删除」）。
@@ -401,12 +537,16 @@ pub fn danger_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Respon
 pub fn small_danger_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
     let (fg, bg, stroke_c) = danger_palette(t.dark);
-    let job = icon_text_job(icon, 13.0, label, 12.0, fg);
+    let job = icon_text_job(icon, 13.0, label, 12.0, dim_if_disabled(ui, fg));
     let btn = egui::Button::new(job)
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, stroke_c))
+        .fill(dim_if_disabled(ui, bg))
+        .stroke(Stroke::new(1.0_f32, dim_if_disabled(ui, stroke_c)))
         .rounding(Rounding::same(7.0));
-    ui.add(btn)
+    let resp = ui.add(btn);
+    if ui.is_enabled() && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 /// 最左侧导航轨竖排图标按钮（上方图标 + 下方短标签）。
@@ -423,7 +563,13 @@ pub fn nav_rail_item(
     } else {
         egui::Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(56.0, 52.0), sense);
+    let icon_f = icon_font(19.0);
+    let lbl_font = egui::FontId::proportional(11.0);
+    let item_w = ui.available_width().clamp(52.0, 60.0);
+    let probe_icon_h = layout_no_wrap_cached(ui.painter(), icon, &icon_f, t.text).size().y;
+    let probe_lbl_h = layout_no_wrap_cached(ui.painter(), label, &lbl_font, t.text).size().y;
+    let item_h = (probe_icon_h + 4.0 + probe_lbl_h + 14.0).max(52.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(item_w, item_h), sense);
 
     let (fill, stroke_color, fg) = if !enabled {
         let muted = Color32::from_rgba_unmultiplied(
@@ -459,27 +605,43 @@ pub fn nav_rail_item(
     if stroke_color != Color32::TRANSPARENT {
         painter.rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, stroke_color));
     }
+    if selected && enabled {
+        let bar = egui::Rect::from_min_size(
+            rect.left_top() + Vec2::new(1.0, 12.0),
+            Vec2::new(3.0, (rect.height() - 24.0).max(12.0)),
+        );
+        painter.rect_filled(bar, Rounding::same(1.5), ACCENT);
+    }
 
-    let icon_f = icon_font(19.0);
     let icon_galley = layout_no_wrap_cached(painter, icon, &icon_f, fg);
-    let icon_pos = egui::pos2(
-        rect.center().x - icon_galley.size().x * 0.5,
-        rect.top() + 8.0,
-    );
-    painter.galley(icon_pos, icon_galley, fg);
-
-    let lbl_font = egui::FontId::proportional(11.0);
-    let lbl_galley = layout_no_wrap_cached(painter, label, &lbl_font, fg);
+    let lbl_full = layout_no_wrap_cached(painter, label, &lbl_font, fg);
+    let max_lbl_w = (rect.width() - 6.0).max(24.0);
+    let lbl_shown = truncate_to_width(painter, label, &lbl_full, &lbl_font, fg, max_lbl_w);
+    let lbl_galley = if lbl_shown == label {
+        lbl_full
+    } else {
+        layout_no_wrap_cached(painter, &lbl_shown, &lbl_font, fg)
+    };
+    let gap = 3.0;
+    let total_h = icon_galley.size().y + gap + lbl_galley.size().y;
+    let top_y = rect.center().y - total_h * 0.5;
+    let icon_pos = egui::pos2(rect.center().x - icon_galley.size().x * 0.5, top_y);
     let lbl_pos = egui::pos2(
         rect.center().x - lbl_galley.size().x * 0.5,
-        rect.bottom() - lbl_galley.size().y - 6.0,
+        top_y + icon_galley.size().y + gap,
     );
-    painter.galley(lbl_pos, lbl_galley, fg);
+    let clipped = painter.with_clip_rect(rect.shrink(1.0));
+    clipped.galley(icon_pos, icon_galley, fg);
+    clipped.galley(lbl_pos, lbl_galley, fg);
 
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp
+    if lbl_shown != label {
+        resp.on_hover_text(label)
+    } else {
+        resp
+    }
 }
 
 /// 二级菜单项（左图标 + 主标题 + 副标题，用于设置弹出菜单及设置页左侧导航卡片）。
@@ -491,8 +653,14 @@ pub fn submenu_item(
     selected: bool,
 ) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
+    let title_font = egui::FontId::proportional(13.5);
+    let sub_font = egui::FontId::proportional(11.5);
+    let title_h = layout_no_wrap_cached(ui.painter(), title, &title_font, t.text).size().y;
+    let sub_h = layout_no_wrap_cached(ui.painter(), subtitle, &sub_font, t.text_muted).size().y;
+    let line_gap = 2.0;
+    let height = (title_h + line_gap + sub_h + 18.0).max(54.0);
     let width = ui.available_width().max(180.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 52.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
 
     let (fill, stroke_c, icon_c, title_c) = if selected {
         let sel_bg = if t.dark {
@@ -531,27 +699,27 @@ pub fn submenu_item(
 
     let text_x = rect.left() + 42.0;
     let max_text_w = (rect.right() - 12.0 - text_x).max(40.0);
+    let block_top = rect.center().y - (title_h + line_gap + sub_h) * 0.5;
 
-    let title_font = egui::FontId::proportional(13.5);
     let title_full = layout_no_wrap_cached(painter, title, &title_font, title_c);
     let title_shown = truncate_to_width(painter, title, &title_full, &title_font, title_c, max_text_w);
+    let clipped = painter.with_clip_rect(rect.shrink2(Vec2::new(6.0, 2.0)));
     text_cached(
-        painter,
-        egui::pos2(text_x, rect.top() + 9.0),
+        &clipped,
+        egui::pos2(text_x, block_top),
         egui::Align2::LEFT_TOP,
         &title_shown,
         &title_font,
         title_c,
     );
 
-    let sub_font = egui::FontId::proportional(11.5);
     let sub_c = if selected && t.dark { t.text_weak } else { t.text_muted };
     let sub_full = layout_no_wrap_cached(painter, subtitle, &sub_font, sub_c);
     let sub_shown = truncate_to_width(painter, subtitle, &sub_full, &sub_font, sub_c, max_text_w);
     text_cached(
-        painter,
-        egui::pos2(text_x, rect.bottom() - 9.0),
-        egui::Align2::LEFT_BOTTOM,
+        &clipped,
+        egui::pos2(text_x, block_top + title_h + line_gap),
+        egui::Align2::LEFT_TOP,
         &sub_shown,
         &sub_font,
         sub_c,
@@ -560,7 +728,11 @@ pub fn submenu_item(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp
+    if title_shown != title || sub_shown != subtitle {
+        resp.on_hover_text(format!("{}\n{}", title, subtitle))
+    } else {
+        resp
+    }
 }
 
 // ============================ galley 缓存 ============================
@@ -744,10 +916,12 @@ fn truncate_to_width(
 /// 胶囊标签（过滤按钮用）：选中 = 实心强调色 + 白字
 pub fn pill(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
-    let font = egui::FontId::proportional(13.0);
+    let font = egui::FontId::proportional(12.5);
     let color = if selected { Color32::WHITE } else { t.text };
     let galley = layout_no_wrap_cached(ui.painter(), text, &font, color);
-    let size = Vec2::new(galley.size().x + 22.0, 28.0);
+    let height = (galley.size().y + 10.0).max(28.0);
+    let rounding = Rounding::same(height * 0.5);
+    let size = Vec2::new(galley.size().x + 22.0, height);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let fill = if selected {
         ACCENT
@@ -757,9 +931,9 @@ pub fn pill(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
         t.surface
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(14.0), fill);
+    painter.rect_filled(rect, rounding, fill);
     if !selected {
-        painter.rect_stroke(rect, Rounding::same(14.0), Stroke::new(1.0_f32, t.border));
+        painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, t.border));
     }
     let pos = egui::pos2(
         rect.center().x - galley.size().x * 0.5,
@@ -783,8 +957,10 @@ pub fn list_row(
     running: bool,
 ) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+    let name_font = egui::FontId::proportional(13.0);
+    let row_h = (layout_no_wrap_cached(ui.painter(), "Ag", &name_font, t.text).size().y + 14.0).max(34.0);
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), egui::Sense::click());
 
     let fill = if selected {
         t.accent_soft
@@ -807,7 +983,7 @@ pub fn list_row(
     if selected {
         let bar = egui::Rect::from_min_size(
             rect.left_top() + Vec2::new(0.0, 8.0),
-            Vec2::new(3.0, rect.height() - 16.0),
+            Vec2::new(3.0, (rect.height() - 16.0).max(10.0)),
         );
         painter.rect_filled(bar, Rounding::same(2.0), ACCENT);
     }
@@ -821,7 +997,7 @@ pub fn list_row(
         Color32::from_rgb(20, 138, 72)
     };
     let name_color = if selected {
-        ACCENT
+        readable_accent(ACCENT, t.dark)
     } else if running {
         run_green
     } else {
@@ -832,15 +1008,11 @@ pub fn list_row(
 
     if !num.is_empty() {
         let num_font = egui::FontId::monospace(11.0);
-        text_cached(
-            painter,
-            egui::pos2(x, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            num,
-            &num_font,
-            weak_color,
-        );
-        x += 22.0;
+        let num_g = layout_no_wrap_cached(painter, num, &num_font, weak_color);
+        let num_w = num_g.size().x;
+        let anchored = egui::Align2::LEFT_CENTER.anchor_size(egui::pos2(x, rect.center().y), num_g.size());
+        painter.galley(anchored.min, num_g, weak_color);
+        x += num_w.max(20.0) + 6.0;
     }
 
     // 名字按可用宽度截断，给右侧端口留位置（端口使用等宽字体对齐并缓存复用）
@@ -851,12 +1023,12 @@ pub fn list_row(
         Some(layout_no_wrap_cached(painter, port, &port_font, weak_color))
     };
     let port_w = port_galley.as_ref().map_or(0.0, |g| g.size().x);
-    let name_max = (rect.right() - 12.0 - port_w - 20.0 - x).max(20.0);
-    let name_font = egui::FontId::proportional(13.0);
+    let name_max = (rect.right() - 12.0 - port_w - 10.0 - x).max(20.0);
     let name_galley = layout_no_wrap_cached(painter, name, &name_font, name_color);
     let shown = truncate_to_width(painter, name, &name_galley, &name_font, name_color, name_max);
+    let clipped = painter.with_clip_rect(rect.shrink2(Vec2::new(4.0, 1.0)));
     text_cached(
-        painter,
+        &clipped,
         egui::pos2(x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         &shown,
@@ -893,8 +1065,10 @@ pub fn model_list_row(
     missing: bool,
 ) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), egui::Sense::click());
+    let name_font = egui::FontId::proportional(13.0);
+    let row_h = (layout_no_wrap_cached(ui.painter(), "Ag", &name_font, t.text).size().y + 14.0).max(34.0);
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), egui::Sense::click());
 
     let fill = if selected {
         t.accent_soft
@@ -916,7 +1090,7 @@ pub fn model_list_row(
     if selected {
         let bar = egui::Rect::from_min_size(
             rect.left_top() + Vec2::new(0.0, 8.0),
-            Vec2::new(3.0, rect.height() - 16.0),
+            Vec2::new(3.0, (rect.height() - 16.0).max(10.0)),
         );
         painter.rect_filled(bar, Rounding::same(2.0), ACCENT);
     }
@@ -929,9 +1103,9 @@ pub fn model_list_row(
         Color32::from_rgb(20, 138, 72)
     };
     let name_color = if missing {
-        ERR
+        readable_accent(ERR, t.dark)
     } else if selected {
-        ACCENT
+        readable_accent(ACCENT, t.dark)
     } else if running {
         run_green
     } else {
@@ -948,9 +1122,9 @@ pub fn model_list_row(
             egui::Align2::LEFT_CENTER,
             egui_phosphor::regular::STAR,
             &star_font,
-            WARN,
+            readable_accent(WARN, t.dark),
         );
-        x += 14.0;
+        x += 15.0;
     }
 
     let port_font = egui::FontId::monospace(11.5);
@@ -961,21 +1135,24 @@ pub fn model_list_row(
     };
     let port_w = port_galley.as_ref().map_or(0.0, |g| g.size().x);
 
+    let eff_badge_color = readable_accent(badge_color, t.dark);
     let badge_font = egui::FontId::proportional(10.0);
     let badge_galley = if badge.is_empty() {
         None
     } else {
-        Some(layout_no_wrap_cached(painter, badge, &badge_font, badge_color))
+        Some(layout_no_wrap_cached(painter, badge, &badge_font, eff_badge_color))
     };
     let badge_box_w = badge_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
-    let right_reserved = port_w + if badge_box_w > 0.0 { badge_box_w + 6.0 } else { 0.0 };
+    let avail_with_badge = rect.right() - 10.0 - port_w - (if badge_box_w > 0.0 { badge_box_w + 6.0 } else { 0.0 }) - 8.0 - x;
+    let show_badge = badge_galley.is_some() && avail_with_badge >= 44.0;
+    let right_reserved = port_w + if show_badge { badge_box_w + 6.0 } else { 0.0 };
 
-    let name_max = (rect.right() - 12.0 - right_reserved - 8.0 - x).max(20.0);
-    let name_font = egui::FontId::proportional(13.0);
+    let name_max = (rect.right() - 10.0 - right_reserved - 8.0 - x).max(20.0);
     let name_galley = layout_no_wrap_cached(painter, name, &name_font, name_color);
     let shown = truncate_to_width(painter, name, &name_galley, &name_font, name_color, name_max);
+    let clipped = painter.with_clip_rect(rect.shrink2(Vec2::new(4.0, 1.0)));
     text_cached(
-        painter,
+        &clipped,
         egui::pos2(x, rect.center().y),
         egui::Align2::LEFT_CENTER,
         &shown,
@@ -991,23 +1168,26 @@ pub fn model_list_row(
         painter.galley(anchored.min, g.clone(), weak_color);
     }
 
-    if let Some(bg) = &badge_galley {
-        let badge_right = rect.right() - 10.0 - port_w - 6.0;
-        let badge_rect = egui::Rect::from_min_size(
-            egui::pos2(badge_right - badge_box_w, rect.center().y - 8.5),
-            Vec2::new(badge_box_w, 17.0),
-        );
-        let pill_bg = if t.dark {
-            Color32::from_rgb(42, 46, 56)
-        } else {
-            Color32::from_rgb(238, 241, 247)
-        };
-        painter.rect_filled(badge_rect, Rounding::same(6.0), pill_bg);
-        let pos = egui::pos2(
-            badge_rect.center().x - bg.size().x * 0.5,
-            badge_rect.center().y - bg.size().y * 0.5,
-        );
-        painter.galley(pos, bg.clone(), badge_color);
+    if show_badge {
+        if let Some(bg) = &badge_galley {
+            let badge_h = (bg.size().y + 4.0).max(17.0);
+            let badge_right = rect.right() - 10.0 - port_w - 6.0;
+            let badge_rect = egui::Rect::from_min_size(
+                egui::pos2(badge_right - badge_box_w, rect.center().y - badge_h * 0.5),
+                Vec2::new(badge_box_w, badge_h),
+            );
+            let pill_bg = if t.dark {
+                Color32::from_rgb(42, 46, 56)
+            } else {
+                Color32::from_rgb(238, 241, 247)
+            };
+            painter.rect_filled(badge_rect, Rounding::same(6.0), pill_bg);
+            let pos = egui::pos2(
+                badge_rect.center().x - bg.size().x * 0.5,
+                badge_rect.center().y - bg.size().y * 0.5,
+            );
+            painter.galley(pos, bg.clone(), eff_badge_color);
+        }
     }
 
     if resp.hovered() {
@@ -1026,6 +1206,24 @@ pub fn chip_mono(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Respons
     chip_with_font(ui, text, color, egui::FontId::monospace(11.5))
 }
 
+/// 浅色主题下把过亮的语义色（如亮绿/浅蓝/浅紫/亮琥珀）适度压深，保证浅底可读性。
+pub(crate) fn readable_accent(color: Color32, dark: bool) -> Color32 {
+    if dark {
+        return color;
+    }
+    let lum = 0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32;
+    if lum > 130.0 {
+        Color32::from_rgba_unmultiplied(
+            (color.r() as f32 * 0.62) as u8,
+            (color.g() as f32 * 0.62) as u8,
+            (color.b() as f32 * 0.62) as u8,
+            color.a(),
+        )
+    } else {
+        color
+    }
+}
+
 fn chip_with_font(
     ui: &mut egui::Ui,
     text: &str,
@@ -1033,33 +1231,66 @@ fn chip_with_font(
     font: egui::FontId,
 ) -> egui::Response {
     let t = Theme::from_ctx(ui.ctx());
-    let galley = layout_no_wrap_cached(ui.painter(), text, &font, color);
-    let size = Vec2::new(galley.size().x + 18.0, 24.0);
+    let fg = readable_accent(color, t.dark);
+    let galley = layout_no_wrap_cached(ui.painter(), text, &font, fg);
+    let height = (galley.size().y + 8.0).max(24.0);
+    let rounding = Rounding::same(height * 0.5);
+    let size = Vec2::new(galley.size().x + 18.0, height);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let painter = ui.painter();
     let bg = if t.dark {
-        Color32::from_rgb(38, 42, 50)
+        Color32::from_rgb(36, 41, 52)
     } else {
-        Color32::from_rgb(243, 245, 249)
+        Color32::from_rgb(243, 245, 250)
     };
-    painter.rect_filled(rect, Rounding::same(12.0), bg);
+    painter.rect_filled(rect, rounding, bg);
+    painter.rect_stroke(rect, rounding, Stroke::new(1.0_f32, t.border));
     let pos = egui::pos2(
         rect.center().x - galley.size().x * 0.5,
         rect.center().y - galley.size().y * 0.5,
     );
-    painter.galley(pos, galley, color);
+    painter.galley(pos, galley, fg);
     resp
 }
 
-/// 分区小标题
+/// 分区小标题（带左侧细强调色指示条，提升卡片与表单分区层次）
 pub fn section(ui: &mut egui::Ui, text: &str) {
     let t = Theme::from_ctx(ui.ctx());
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new(text)
-            .size(11.0)
-            .color(t.text_weak)
-            .strong(),
-    );
-    ui.add_space(2.0);
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 12.0), egui::Sense::hover());
+        ui.painter().rect_filled(bar_rect, Rounding::same(1.5), ACCENT);
+        ui.label(
+            egui::RichText::new(text)
+                .size(11.5)
+                .color(t.text_weak)
+                .strong(),
+        );
+    });
+    ui.add_space(3.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_readable_accent_and_tint_bounds() {
+        // 深色主题保持原色
+        assert_eq!(readable_accent(WARN, true), WARN);
+        assert_eq!(readable_accent(OK, true), OK);
+        // 浅色主题下过亮的语义色应被压深
+        let light_warn = readable_accent(WARN, false);
+        assert!(light_warn.r() < WARN.r() && light_warn.g() < WARN.g());
+        let light_ok = readable_accent(OK, false);
+        assert!(light_ok.g() < OK.g());
+        // 已经足够深的颜色在浅色主题下保持不变
+        let dark_indigo = Color32::from_rgb(55, 48, 163);
+        assert_eq!(readable_accent(dark_indigo, false), dark_indigo);
+        // tint 边界裁剪
+        assert_eq!(tint(ACCENT, -0.5).a(), 0);
+        assert_eq!(tint(ACCENT, 2.0).a(), 255);
+        assert_eq!(tint(ACCENT, 0.5).a(), 128);
+    }
 }

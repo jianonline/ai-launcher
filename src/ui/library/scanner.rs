@@ -65,10 +65,14 @@ fn normalized_path_key(p: &str) -> String {
     let resolved = std::fs::canonicalize(trimmed)
         .map(|c| c.display().to_string())
         .unwrap_or_else(|_| trimmed.to_string());
-    let mut cleaned = resolved
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&resolved)
-        .replace('\\', "/");
+    let mut cleaned = if let Some(unc) = resolved.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else {
+        resolved
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&resolved)
+            .replace('\\', "/")
+    };
     let min_len = if cfg!(windows) { 3 } else { 1 };
     while cleaned.len() > min_len && cleaned.ends_with('/') {
         cleaned.pop();
@@ -306,13 +310,14 @@ fn walk_ollama_manifests(
         let Some(digest) = model_digest else {
             continue;
         };
-        let Some(hex) = digest.strip_prefix("sha256:") else {
-            continue;
+        let hex = match digest.trim().get(..7) {
+            Some(p) if p.eq_ignore_ascii_case("sha256:") => &digest.trim()[7..],
+            _ => continue,
         };
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let blob_name = format!("sha256-{}", hex);
+        let blob_name = format!("sha256-{}", hex.to_ascii_lowercase());
         let blob_path = blobs_dir.join(&blob_name);
         if !blob_path.is_file() || !is_gguf_header(&blob_path) {
             continue;
@@ -690,6 +695,7 @@ impl App {
             self.model_store.models = prev_models;
             return;
         }
+        self.sync_router();
         if added.len() == 1 {
             self.selected = Some(SelectedItem::Model(added[0].0.clone()));
             self.edit_key = None;
@@ -742,12 +748,17 @@ impl App {
 /// 零磁盘 IO 的路径归一化键（供 UI 每帧统计共享伴随文件使用，避免 `canonicalize` 阻塞界面）。
 pub(super) fn fast_path_key(p: &str) -> String {
     let s = p.trim();
-    let cleaned = s
-        .strip_prefix(r"\\?\")
-        .unwrap_or(s)
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_string();
+    let cleaned = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+            .trim_end_matches('/')
+            .to_string()
+    } else {
+        s.strip_prefix(r"\\?\")
+            .unwrap_or(s)
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
+    };
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         cleaned.to_ascii_lowercase()
     } else {
@@ -764,14 +775,26 @@ pub(crate) struct DuplicateCompanionGroup {
     pub(crate) models: Vec<String>,
 }
 
-/// 读取文件头部 64 KiB + 尾部 64 KiB 作为轻量内容指纹（零新增依赖，毫秒级完成）。
-fn file_head_tail_fingerprint(p: &std::path::Path, size: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+type FileFingerprint = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// 读取文件头部 64 KiB + 中部 64 KiB（大于 128 KiB 时）+ 尾部 64 KiB 作为轻量内容指纹（零新增依赖，毫秒级完成），
+/// 防止仅头部元数据与尾部填充一致的不同伴随权重文件被误判为重复并删除。
+fn file_head_tail_fingerprint(p: &std::path::Path, size: u64) -> Option<FileFingerprint> {
     use std::io::{Read, Seek, SeekFrom};
     const CHUNK: usize = 64 * 1024;
     let mut f = std::fs::File::open(p).ok()?;
     let head_len = size.min(CHUNK as u64) as usize;
     let mut head = vec![0u8; head_len];
     f.read_exact(&mut head).ok()?;
+    let mid = if size > (CHUNK as u64) * 2 {
+        let mid_off = (size / 2).saturating_sub((CHUNK / 2) as u64);
+        f.seek(SeekFrom::Start(mid_off)).ok()?;
+        let mut buf = vec![0u8; CHUNK];
+        f.read_exact(&mut buf).ok()?;
+        buf
+    } else {
+        Vec::new()
+    };
     let tail = if size > CHUNK as u64 {
         f.seek(SeekFrom::Start(size - CHUNK as u64)).ok()?;
         let mut buf = vec![0u8; CHUNK];
@@ -780,7 +803,7 @@ fn file_head_tail_fingerprint(p: &std::path::Path, size: u64) -> Option<(Vec<u8>
     } else {
         Vec::new()
     };
-    Some((head, tail))
+    Some((head, mid, tail))
 }
 
 /// 读取文件底层物理标识（用于识别跨目录硬链接，避免把同一物理文件误报为重复副本）。
@@ -873,7 +896,7 @@ pub(crate) fn detect_duplicate_companions(
         if items.len() < 2 {
             continue;
         }
-        let mut by_fp: HashMap<(Vec<u8>, Vec<u8>), Vec<UniqueEntry>> = HashMap::new();
+        let mut by_fp: HashMap<FileFingerprint, Vec<UniqueEntry>> = HashMap::new();
         for item in items {
             if let Some(fp) = file_head_tail_fingerprint(std::path::Path::new(&item.1), size) {
                 by_fp.entry(fp).or_default().push(item);

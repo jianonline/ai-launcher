@@ -22,12 +22,28 @@ pub(crate) struct TelemetryHistory {
     samples: VecDeque<TelemetrySample>,
 }
 
+fn sanitize_non_neg(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
 impl TelemetryHistory {
     pub(crate) fn push(&mut self, s: TelemetrySample) {
         if self.samples.len() >= MAX_SAMPLES {
             self.samples.pop_front();
         }
-        self.samples.push_back(s);
+        self.samples.push_back(TelemetrySample {
+            vram_used_gb: sanitize_non_neg(s.vram_used_gb),
+            vram_total_gb: sanitize_non_neg(s.vram_total_gb),
+            temp_c: if s.temp_c.is_finite() { s.temp_c } else { 0.0 },
+            util_pct: sanitize_non_neg(s.util_pct).min(100.0),
+            decode_tps: sanitize_non_neg(s.decode_tps),
+            power_w: sanitize_non_neg(s.power_w),
+            cpu_pct: sanitize_non_neg(s.cpu_pct).min(100.0),
+        });
     }
 
     pub(crate) fn push_from_status(&mut self, st: &system::SystemStatus, decode_tps: f32) {
@@ -73,24 +89,37 @@ impl TelemetryHistory {
         let Some(last) = self.latest() else {
             return;
         };
-        let col_vram = egui::Color32::from_rgb(96, 165, 250);
-        let col_temp = egui::Color32::from_rgb(245, 158, 11);
-        let col_tps = egui::Color32::from_rgb(52, 211, 153);
+        let col_vram = if th.dark {
+            egui::Color32::from_rgb(96, 165, 250)
+        } else {
+            egui::Color32::from_rgb(37, 99, 235)
+        };
+        let col_temp = if th.dark {
+            egui::Color32::from_rgb(245, 158, 11)
+        } else {
+            egui::Color32::from_rgb(217, 119, 6)
+        };
+        let col_tps = if th.dark {
+            egui::Color32::from_rgb(52, 211, 153)
+        } else {
+            egui::Color32::from_rgb(5, 150, 105)
+        };
 
         let peak_vram = self
             .samples
             .iter()
-            .map(|s| s.vram_used_gb)
+            .map(|s| if s.vram_used_gb.is_finite() { s.vram_used_gb } else { 0.0 })
             .fold(0.0f32, f32::max);
         let peak_tps = self
             .samples
             .iter()
-            .map(|s| s.decode_tps)
+            .map(|s| if s.decode_tps.is_finite() { s.decode_tps } else { 0.0 })
             .fold(0.0f32, f32::max);
 
         theme::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(i18n::t("实时趋势")).strong().size(12.0));
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 4.0);
+                ui.label(egui::RichText::new(i18n::t("实时趋势")).strong().size(12.5));
                 if last.vram_total_gb > 0.0 {
                     ui.label(
                         egui::RichText::new(crate::tf!(
@@ -99,7 +128,7 @@ impl TelemetryHistory {
                             format!("{:.1}", last.vram_total_gb),
                             format!("{:.1}", peak_vram)
                         ))
-                        .size(11.0)
+                        .size(11.5)
                         .color(col_vram),
                     );
                 }
@@ -110,7 +139,16 @@ impl TelemetryHistory {
                             format!("{:.0}", last.temp_c),
                             format!("{:.0}", last.util_pct)
                         ))
-                        .size(11.0)
+                        .size(11.5)
+                        .color(col_temp),
+                    );
+                } else if last.util_pct > 0.0 {
+                    ui.label(
+                        egui::RichText::new(crate::tf!(
+                            "● GPU {}%",
+                            format!("{:.0}", last.util_pct)
+                        ))
+                        .size(11.5)
                         .color(col_temp),
                     );
                 }
@@ -121,41 +159,46 @@ impl TelemetryHistory {
                             format!("{:.1}", last.decode_tps),
                             format!("{:.1}", peak_tps)
                         ))
-                        .size(11.0)
+                        .size(11.5)
                         .color(col_tps),
                     );
                 }
             });
-            ui.add_space(3.0);
+            ui.add_space(6.0);
 
-            let desired_w = ui.available_width().max(180.0);
-            let desired_h = 62.0;
-            let (rect, _resp) =
+            let desired_w = ui.available_width().max(100.0);
+            let desired_h = 74.0;
+            let (rect, resp) =
                 ui.allocate_exact_size(egui::vec2(desired_w, desired_h), egui::Sense::hover());
             let painter = ui.painter_at(rect);
 
-            // 背景与网格线
+            // 背景、边框与网格线
             let bg = if th.dark {
-                egui::Color32::from_rgb(20, 22, 28)
+                egui::Color32::from_rgb(18, 20, 26)
             } else {
-                egui::Color32::from_rgb(245, 247, 250)
+                egui::Color32::from_rgb(246, 248, 252)
             };
             let grid = if th.dark {
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16)
             } else {
-                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 18)
+                egui::Color32::from_rgba_unmultiplied(15, 23, 42, 16)
             };
-            painter.rect_filled(rect, egui::Rounding::same(5.0), bg);
+            painter.rect_filled(rect, egui::Rounding::same(7.0), bg);
+            painter.rect_stroke(
+                rect,
+                egui::Rounding::same(7.0),
+                egui::Stroke::new(1.0_f32, th.border),
+            );
             for frac in [0.25f32, 0.5, 0.75] {
                 let y = rect.top() + rect.height() * frac;
                 painter.line_segment(
-                    [egui::pos2(rect.left() + 4.0, y), egui::pos2(rect.right() - 4.0, y)],
+                    [egui::pos2(rect.left() + 6.0, y), egui::pos2(rect.right() - 6.0, y)],
                     egui::Stroke::new(1.0_f32, grid),
                 );
             }
 
-            let pad_x = 6.0;
-            let pad_y = 6.0;
+            let pad_x = 8.0;
+            let pad_y = 8.0;
             let inner = rect.shrink2(egui::vec2(pad_x, pad_y));
             let n = self.samples.len();
             let step_x = inner.width() / (MAX_SAMPLES.saturating_sub(1).max(1) as f32);
@@ -164,12 +207,12 @@ impl TelemetryHistory {
             let max_vram_total = self
                 .samples
                 .iter()
-                .map(|s| s.vram_total_gb)
+                .map(|s| if s.vram_total_gb.is_finite() { s.vram_total_gb } else { 0.0 })
                 .fold(0.0f32, f32::max);
             let peak_temp = self
                 .samples
                 .iter()
-                .map(|s| s.temp_c)
+                .map(|s| if s.temp_c.is_finite() { s.temp_c } else { 0.0 })
                 .fold(0.0f32, f32::max);
             let vram_max = max_vram_total.max(peak_vram).max(1.0);
             let temp_max = peak_temp.max(100.0);
@@ -181,27 +224,86 @@ impl TelemetryHistory {
                     .enumerate()
                     .map(|(i, s)| {
                         let x = inner.left() + (x_offset + i as f32) * step_x;
-                        let norm = (extractor(s) / max_v).clamp(0.0, 1.0);
+                        let raw = extractor(s);
+                        let norm = if raw.is_finite() && max_v > 0.0 {
+                            (raw / max_v).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
                         let y = inner.bottom() - norm * inner.height();
                         egui::pos2(x, y)
                     })
                     .collect()
             };
 
-            // 显存曲线（仅在有显存数据时绘制，避免纯 CPU 环境下始终在 y=0 画出一条蓝线）
+            // 显存曲线（单 Mesh 逐梯形柔和底色面积，精确支持任意凹折线且仅 1 次绘制调用）
             if max_vram_total > 0.0 || peak_vram > 0.0 {
                 let pts = to_points(|s| s.vram_used_gb, vram_max);
-                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6_f32, col_vram)));
+                if pts.len() >= 2 {
+                    let fill = theme::tint(col_vram, if th.dark { 0.12 } else { 0.09 });
+                    let mut mesh = egui::Mesh::default();
+                    for seg in pts.windows(2) {
+                        let (a, b) = (seg[0], seg[1]);
+                        let base = mesh.vertices.len() as u32;
+                        mesh.colored_vertex(a, fill);
+                        mesh.colored_vertex(b, fill);
+                        mesh.colored_vertex(egui::pos2(b.x, inner.bottom()), fill);
+                        mesh.colored_vertex(egui::pos2(a.x, inner.bottom()), fill);
+                        mesh.add_triangle(base, base + 1, base + 2);
+                        mesh.add_triangle(base, base + 2, base + 3);
+                    }
+                    painter.add(egui::Shape::mesh(mesh));
+                }
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.7_f32, col_vram)));
             }
             // 温度曲线
-            if self.samples.iter().any(|s| s.temp_c > 0.0) {
+            if self.samples.iter().any(|s| s.temp_c.is_finite() && s.temp_c > 0.0) {
                 let pts = to_points(|s| s.temp_c, temp_max);
-                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.3_f32, col_temp)));
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.4_f32, col_temp)));
             }
             // 解码速度曲线
             if peak_tps > 0.0 {
                 let pts = to_points(|s| s.decode_tps, tps_max);
-                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.8_f32, col_tps)));
+                painter.add(egui::Shape::line(pts, egui::Stroke::new(1.9_f32, col_tps)));
+            }
+
+            // 悬停十字准线与精确采样值提示
+            if let Some(pointer) = resp.hover_pos() {
+                if rect.contains(pointer) && step_x > 0.0 {
+                    let slot = ((pointer.x - inner.left()) / step_x).round() - x_offset;
+                    if slot >= 0.0 && (slot as usize) < n {
+                        let idx = slot as usize;
+                        let s = &self.samples[idx];
+                        let cx = inner.left() + (x_offset + idx as f32) * step_x;
+                        painter.line_segment(
+                            [egui::pos2(cx, rect.top() + 3.0), egui::pos2(cx, rect.bottom() - 3.0)],
+                            egui::Stroke::new(1.0_f32, theme::tint(th.text_weak, 0.55)),
+                        );
+                        let mut lines = Vec::new();
+                        if s.vram_total_gb > 0.0 {
+                            lines.push(crate::tf!(
+                                "显存：{}/{} GB",
+                                format!("{:.1}", s.vram_used_gb),
+                                format!("{:.1}", s.vram_total_gb)
+                            ));
+                        }
+                        if s.temp_c > 0.0 {
+                            lines.push(crate::tf!(
+                                "温度：{}°C · GPU：{}%",
+                                format!("{:.0}", s.temp_c),
+                                format!("{:.0}", s.util_pct)
+                            ));
+                        } else if s.util_pct > 0.0 {
+                            lines.push(crate::tf!("GPU：{}%", format!("{:.0}", s.util_pct)));
+                        }
+                        if s.decode_tps > 0.0 {
+                            lines.push(crate::tf!("解码：{} t/s", format!("{:.1}", s.decode_tps)));
+                        }
+                        if !lines.is_empty() {
+                            resp.on_hover_text(lines.join("\n"));
+                        }
+                    }
+                }
             }
         });
     }
@@ -322,5 +424,24 @@ mod tests {
         }
         assert_eq!(h.len(), MAX_SAMPLES);
         assert_eq!(h.latest().unwrap().vram_used_gb, 74.0);
+
+        // 非有限/负值样本应被清理，避免折线图与图例出现 NaN/Inf
+        h.push(TelemetrySample {
+            vram_used_gb: f32::NAN,
+            vram_total_gb: f32::INFINITY,
+            temp_c: f32::NEG_INFINITY,
+            util_pct: 180.0,
+            decode_tps: -12.0,
+            power_w: f32::NAN,
+            cpu_pct: -5.0,
+        });
+        let last = h.latest().unwrap();
+        assert_eq!(last.vram_used_gb, 0.0);
+        assert_eq!(last.vram_total_gb, 0.0);
+        assert_eq!(last.temp_c, 0.0);
+        assert_eq!(last.util_pct, 100.0);
+        assert_eq!(last.decode_tps, 0.0);
+        assert_eq!(last.power_w, 0.0);
+        assert_eq!(last.cpu_pct, 0.0);
     }
 }

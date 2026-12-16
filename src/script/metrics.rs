@@ -810,12 +810,18 @@ pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> R
         let dp = raw.prompt_tokens - entry.prompt_tokens;
         let dps = raw.prompt_seconds - entry.prompt_seconds;
         if dp > 0.0 && dps > 0.0 {
-            entry.last_prompt_tps = dp / dps;
+            let r = dp / dps;
+            if r.is_finite() {
+                entry.last_prompt_tps = r;
+            }
         }
         let de = raw.predicted_tokens - entry.predicted_tokens;
         let des = raw.predicted_seconds - entry.predicted_seconds;
         if de > 0.0 && des > 0.0 {
-            entry.last_eval_tps = de / des;
+            let r = de / des;
+            if r.is_finite() {
+                entry.last_eval_tps = r;
+            }
         }
         entry.prompt_tokens = raw.prompt_tokens;
         entry.prompt_seconds = raw.prompt_seconds;
@@ -824,33 +830,44 @@ pub(super) fn runtime_stats_from_metrics(port: &str, raw: &LlamaMetricsRaw) -> R
         (entry.last_prompt_tps, entry.last_eval_tps)
     };
 
-    if p_tps <= 0.0 {
+    if !p_tps.is_finite() || p_tps <= 0.0 {
         if raw.prompt_tokens > 0.0 && raw.prompt_seconds > 0.0 {
-            p_tps = raw.prompt_tokens / raw.prompt_seconds;
-        } else if raw.prompt_tps > 0.0 {
+            let r = raw.prompt_tokens / raw.prompt_seconds;
+            if r.is_finite() {
+                p_tps = r;
+            }
+        } else if raw.prompt_tps.is_finite() && raw.prompt_tps > 0.0 {
             p_tps = raw.prompt_tps;
         }
     }
-    if e_tps <= 0.0 {
+    if !e_tps.is_finite() || e_tps <= 0.0 {
         if raw.predicted_tokens > 0.0 && raw.predicted_seconds > 0.0 {
-            e_tps = raw.predicted_tokens / raw.predicted_seconds;
-        } else if raw.predicted_tps > 0.0 {
+            let r = raw.predicted_tokens / raw.predicted_seconds;
+            if r.is_finite() {
+                e_tps = r;
+            }
+        } else if raw.predicted_tps.is_finite() && raw.predicted_tps > 0.0 {
             e_tps = raw.predicted_tps;
         }
     }
 
-    let prompt_speed = if p_tps > 0.0 {
+    let prompt_speed = if p_tps.is_finite() && p_tps > 0.0 {
         format!("{:.1} t/s", p_tps)
     } else {
         String::new()
     };
-    let eval_speed = if e_tps > 0.0 {
+    let eval_speed = if e_tps.is_finite() && e_tps > 0.0 {
         format!("{:.1} t/s", e_tps)
     } else {
         String::new()
     };
     let draft_accept = if raw.draft_tokens > 0.0 {
-        format!("{:.1}%", raw.accepted_tokens / raw.draft_tokens * 100.0)
+        let pct = raw.accepted_tokens / raw.draft_tokens * 100.0;
+        if pct.is_finite() && pct >= 0.0 {
+            format!("{:.1}%", pct)
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
@@ -964,6 +981,135 @@ fn http_get_auth(port: &str, path: &str, bearer: Option<&str>) -> Option<String>
     http_get_auth_status(port, path, bearer).ok()
 }
 
+/// 从原始 HTTP 响应字节缓冲区中跳过所有 `1xx` 临时响应头，定位最终响应头的起始/正文起始位置、状态码、是否 chunked 以及可选总字节数。
+pub(super) fn find_final_http_header_block(
+    buf: &[u8],
+) -> Option<(usize, usize, u16, bool, Option<usize>)> {
+    let mut off = 0usize;
+    for _ in 0..8 {
+        let rel = buf.get(off..)?.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let hdr_end = off + rel;
+        let body_start = hdr_end + 4;
+        let header = String::from_utf8_lossy(&buf[off..hdr_end]);
+        let status = header
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        if (100..200).contains(&status) {
+            off = body_start;
+            continue;
+        }
+        let is_chunked = crate::router::headers_have_chunked(&header);
+        let mut expected_total = None;
+        if !is_chunked {
+            for line in header.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        if let Ok(len) = v.trim().parse::<usize>() {
+                            expected_total = Some(body_start.saturating_add(len));
+                        }
+                    }
+                }
+            }
+        }
+        return Some((off, body_start, status, is_chunked, expected_total));
+    }
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HttpHeaderReadErr {
+    Cancelled,
+    TooLarge,
+    Eof,
+    Io(String),
+}
+
+/// 有界读取 HTTP 响应状态行与响应头（单行与总计均不超过 64 KiB），自动跳过最多 8 段 `1xx` 临时响应。
+/// 当 `stop` 为 `Some` 时会在 `WouldBlock`/`TimedOut` 上轮询取消标志。
+pub(super) fn read_http_status_and_headers_capped<R: std::io::BufRead>(
+    reader: &mut R,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(u16, String, String), HttpHeaderReadErr> {
+    use std::io::{BufRead, Read};
+    use std::sync::atomic::Ordering;
+
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+    let read_bounded_line = |r: &mut R,
+                             buf: &mut Vec<u8>,
+                             max_len: usize,
+                             stop: Option<&std::sync::atomic::AtomicBool>|
+     -> Result<usize, HttpHeaderReadErr> {
+        buf.clear();
+        loop {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Err(HttpHeaderReadErr::Cancelled);
+            }
+            let remain = (max_len + 1).saturating_sub(buf.len()) as u64;
+            match r.take(remain).read_until(b'\n', buf) {
+                Ok(0) => return Ok(buf.len()),
+                Ok(_) => {
+                    if buf.len() > max_len {
+                        return Err(HttpHeaderReadErr::TooLarge);
+                    }
+                    return Ok(buf.len());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if stop.is_some()
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    if buf.len() > max_len {
+                        return Err(HttpHeaderReadErr::TooLarge);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(HttpHeaderReadErr::Io(e.to_string())),
+            }
+        }
+    };
+
+    let mut line_buf = Vec::with_capacity(256);
+    for _ in 0..8 {
+        let n = read_bounded_line(reader, &mut line_buf, MAX_HEADER_BYTES, stop)?;
+        if n == 0 {
+            return Err(HttpHeaderReadErr::Eof);
+        }
+        let status_line = String::from_utf8_lossy(&line_buf).into_owned();
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let mut resp_headers = String::new();
+        loop {
+            let hn = read_bounded_line(reader, &mut line_buf, MAX_HEADER_BYTES, stop)?;
+            if hn == 0 {
+                break;
+            }
+            let h = String::from_utf8_lossy(&line_buf);
+            if h.trim().is_empty() {
+                break;
+            }
+            resp_headers.push_str(&h);
+            if resp_headers.len() > MAX_HEADER_BYTES {
+                return Err(HttpHeaderReadErr::TooLarge);
+            }
+        }
+        if (100..200).contains(&status) {
+            continue;
+        }
+        return Ok((status, status_line, resp_headers));
+    }
+    Err(HttpHeaderReadErr::TooLarge)
+}
+
 /// 带可选 `Authorization: Bearer <token>` 头的极简 HTTP GET：200 返回 `Ok(body)`，非 200 返回 HTTP 状态码 `Err(code)`（连接/读取失败返回 `Err(0)`）。
 fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<String, u16> {
     use std::io::{Read, Write};
@@ -1000,9 +1146,7 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
     const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
-    let mut header_end: Option<usize> = None;
-    let mut expected_total: Option<usize> = None;
-    let mut is_chunked = false;
+    let mut parsed_hdr: Option<(usize, usize, u16, bool, Option<usize>)> = None;
     loop {
         match stream.read(&mut tmp) {
             Ok(0) => break,
@@ -1012,49 +1156,30 @@ fn http_get_auth_status(port: &str, path: &str, bearer: Option<&str>) -> Result<
                     break;
                 }
                 buf.extend_from_slice(&tmp[..n.min(remain)]);
-                if header_end.is_none() {
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        let header = String::from_utf8_lossy(&buf[..pos]);
-                        if crate::router::headers_have_chunked(&header) {
-                            is_chunked = true;
-                        } else {
-                            for line in header.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.trim().eq_ignore_ascii_case("content-length") {
-                                        if let Ok(len) = v.trim().parse::<usize>() {
-                                            expected_total = Some((pos + 4).saturating_add(len));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if parsed_hdr.is_none() {
+                    parsed_hdr = find_final_http_header_block(&buf);
                 }
                 if buf.len() >= MAX_RESP_BYTES {
                     break;
                 }
-                if expected_total.is_some_and(|total| buf.len() >= total) {
-                    break;
-                }
-                if is_chunked && header_end.is_some_and(|hend| chunked_body_complete(&buf[hend..])) {
-                    break;
+                if let Some((_, hend, _, is_chunked, expected_total)) = parsed_hdr {
+                    if expected_total.is_some_and(|total| buf.len() >= total) {
+                        break;
+                    }
+                    if is_chunked && chunked_body_complete(&buf[hend..]) {
+                        break;
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    let Some(hend) = header_end.or_else(|| buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)) else {
+    let Some((_, hend, status, is_chunked, expected_total)) =
+        parsed_hdr.or_else(|| find_final_http_header_block(&buf))
+    else {
         return Err(0);
     };
-    let head = String::from_utf8_lossy(&buf[..hend - 4]);
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .unwrap_or(0);
     if status != 200 {
         return Err(status);
     }
@@ -1324,9 +1449,7 @@ pub fn quick_chat_messages_test(
     const MAX_RESP_BYTES: usize = 2 * 1024 * 1024;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
-    let mut header_end: Option<usize> = None;
-    let mut expected_total: Option<usize> = None;
-    let mut is_chunked = false;
+    let mut parsed_hdr: Option<(usize, usize, u16, bool, Option<usize>)> = None;
     loop {
         match stream.read(&mut tmp) {
             Ok(0) => break,
@@ -1336,33 +1459,19 @@ pub fn quick_chat_messages_test(
                     break;
                 }
                 buf.extend_from_slice(&tmp[..n.min(remain)]);
-                if header_end.is_none() {
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        let header = String::from_utf8_lossy(&buf[..pos]);
-                        if crate::router::headers_have_chunked(&header) {
-                            is_chunked = true;
-                        } else {
-                            for line in header.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.trim().eq_ignore_ascii_case("content-length") {
-                                        if let Ok(len) = v.trim().parse::<usize>() {
-                                            expected_total = Some((pos + 4).saturating_add(len));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if parsed_hdr.is_none() {
+                    parsed_hdr = find_final_http_header_block(&buf);
                 }
                 if buf.len() >= MAX_RESP_BYTES {
                     break;
                 }
-                if expected_total.is_some_and(|total| buf.len() >= total) {
-                    break;
-                }
-                if is_chunked && header_end.is_some_and(|hend| chunked_body_complete(&buf[hend..])) {
-                    break;
+                if let Some((_, hend, _, is_chunked, expected_total)) = parsed_hdr {
+                    if expected_total.is_some_and(|total| buf.len() >= total) {
+                        break;
+                    }
+                    if is_chunked && chunked_body_complete(&buf[hend..]) {
+                        break;
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1370,10 +1479,12 @@ pub fn quick_chat_messages_test(
         }
     }
     let elapsed_ms = t0.elapsed().as_millis() as u64;
-    let Some(hend) = header_end.or_else(|| buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)) else {
+    let Some((hstart, hend, status, is_chunked, expected_total)) =
+        parsed_hdr.or_else(|| find_final_http_header_block(&buf))
+    else {
         return Err(crate::i18n::t("服务端未返回有效 HTTP 响应（可能仍在加载或已超时）").to_string());
     };
-    let hdr = String::from_utf8_lossy(&buf[..hend - 4]);
+    let hdr = String::from_utf8_lossy(&buf[hstart..hend - 4]);
     let status_line = hdr.lines().next().unwrap_or("");
     let body_end = expected_total.map_or(buf.len(), |t| t.min(buf.len()).max(hend));
     let raw_body = &buf[hend..body_end];
@@ -1382,7 +1493,7 @@ pub fn quick_chat_messages_test(
     } else {
         String::from_utf8_lossy(raw_body).into_owned()
     };
-    if status_line.split_whitespace().nth(1) != Some("200") {
+    if status != 200 {
         if let Err(e) = parse_quick_chat_json(&body, elapsed_ms) {
             return Err(format!("{} — {}", status_line.trim(), e));
         }
@@ -1490,37 +1601,17 @@ pub fn quick_chat_bench_stream(
         .write_all(req.as_bytes())
         .map_err(|e| crate::tf!("发送请求失败：{}", e))?;
 
-    let read_line_retry = |r: &mut BufReader<TcpStream>, out: &mut String| -> std::io::Result<usize> {
-        loop {
-            match r.read_line(out) {
-                Ok(n) => return Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    };
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n_st = read_line_retry(&mut reader, &mut status_line)
-        .map_err(|e| crate::tf!("读取响应失败：{}", e))?;
-    if n_st == 0 || status_line.split_whitespace().nth(1) != Some("200") {
-        return Err(crate::tf!("请求失败：{}", status_line.trim()));
-    }
-    // 读取响应头并检测是否 chunked 传输
-    let mut resp_headers = String::new();
-    loop {
-        let mut h = String::new();
-        match read_line_retry(&mut reader, &mut h) {
-            Ok(0) => break,
-            Ok(_) if h.trim().is_empty() => break,
-            Ok(_) => {
-                resp_headers.push_str(&h);
-                if resp_headers.len() > 64 * 1024 {
-                    return Err(crate::i18n::t("响应头过大").to_string());
-                }
+    let (status, status_line, resp_headers) =
+        read_http_status_and_headers_capped(&mut reader, None).map_err(|e| match e {
+            HttpHeaderReadErr::TooLarge => crate::i18n::t("响应头过大").to_string(),
+            HttpHeaderReadErr::Eof | HttpHeaderReadErr::Cancelled => {
+                crate::tf!("请求失败：{}", "")
             }
-            Err(e) => return Err(crate::tf!("读取响应头失败：{}", e)),
-        }
+            HttpHeaderReadErr::Io(msg) => crate::tf!("读取响应失败：{}", msg),
+        })?;
+    if status != 200 {
+        return Err(crate::tf!("请求失败：{}", status_line.trim()));
     }
     let mut body_reader: Box<dyn BufRead> = if crate::router::headers_have_chunked(&resp_headers) {
         Box::new(BufReader::new(crate::router::ChunkedReader::new(reader)))
@@ -2554,7 +2645,6 @@ pub fn stream_strata_telemetry(
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    const MAX_HEADER_BYTES: usize = 64 * 1024;
     const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
 
     if stop.load(Ordering::Relaxed) {
@@ -2586,75 +2676,16 @@ pub fn stream_strata_telemetry(
     }
 
     let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return StrataStreamStop::Cancelled;
-        }
-        match reader.read_line(&mut status_line) {
-            Ok(0) => return StrataStreamStop::Disconnected,
-            Ok(_) => break,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                if status_line.len() > MAX_HEADER_BYTES {
-                    return StrataStreamStop::Disconnected;
-                }
-                continue;
-            }
-            Err(_) => return StrataStreamStop::Disconnected,
-        }
-    }
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
+    let (status, _, resp_headers) = match read_http_status_and_headers_capped(&mut reader, Some(stop)) {
+        Ok(v) => v,
+        Err(HttpHeaderReadErr::Cancelled) => return StrataStreamStop::Cancelled,
+        Err(_) => return StrataStreamStop::Disconnected,
+    };
     match status {
         200 => {}
         401 | 403 => return StrataStreamStop::AuthRequired,
         404 | 405 | 501 => return StrataStreamStop::Unsupported,
         _ => return StrataStreamStop::Disconnected,
-    }
-
-    let mut resp_headers = String::new();
-    let mut h = String::new();
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return StrataStreamStop::Cancelled;
-        }
-        match reader.read_line(&mut h) {
-            Ok(0) => return StrataStreamStop::Disconnected,
-            Ok(_) => {
-                if h.trim().is_empty() {
-                    break;
-                }
-                resp_headers.push_str(&h);
-                h.clear();
-                if resp_headers.len() > MAX_HEADER_BYTES {
-                    return StrataStreamStop::Disconnected;
-                }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                if h.len() > MAX_HEADER_BYTES {
-                    return StrataStreamStop::Disconnected;
-                }
-                continue;
-            }
-            Err(_) => return StrataStreamStop::Disconnected,
-        }
     }
 
     let mut body_reader: Box<dyn BufRead> = if crate::router::headers_have_chunked(&resp_headers) {
@@ -2856,8 +2887,11 @@ fn extract_wrap_draft_accept(line: &str) -> Option<String> {
     if let Some(frac) = inner {
         if let Some((a, b)) = frac.split_once('/') {
             if let (Ok(acc), Ok(gen)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-                if gen > 0.0 {
-                    return Some(format!("{:.1}%", acc / gen * 100.0));
+                if acc.is_finite() && gen.is_finite() && acc >= 0.0 && gen > 0.0 {
+                    let pct = acc / gen * 100.0;
+                    if pct.is_finite() {
+                        return Some(format!("{:.1}%", pct));
+                    }
                 }
             }
         }
@@ -2874,7 +2908,9 @@ fn extract_wrap_draft_accept(line: &str) -> Option<String> {
         }
         let num: String = num.chars().rev().collect();
         if let Ok(v) = num.parse::<f64>() {
-            return Some(format!("{:.1}%", v));
+            if v.is_finite() && v >= 0.0 {
+                return Some(format!("{:.1}%", v));
+            }
         }
     }
     None
@@ -2894,7 +2930,9 @@ pub fn extract_stats(log: &str) -> RuntimeStats {
             if let Some(eq) = rest.find('=') {
                 let num = rest[eq + 1..].split_whitespace().next().unwrap_or("");
                 if let Ok(v) = num.parse::<f64>() {
-                    draft_accept = format!("{:.1}%", v * 100.0);
+                    if v.is_finite() && v >= 0.0 {
+                        draft_accept = format!("{:.1}%", v * 100.0);
+                    }
                 }
             }
         } else if let Some(da) = extract_wrap_draft_accept(line) {
@@ -3321,6 +3359,87 @@ llamacpp:tokens_predicted_total -5.0\n";
         assert_eq!(q.port, "8092");
         assert_eq!(q.usage.prompt, 1200);
         assert_eq!(q.usage.accepted, 80);
+    }
+
+    #[test]
+    fn test_find_final_http_header_block_skips_1xx_interim() {
+        let raw = concat!(
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+            "hello"
+        )
+        .as_bytes();
+        let (hstart, hend, status, is_chunked, total) =
+            super::find_final_http_header_block(raw).expect("final header");
+        assert_eq!(status, 200);
+        assert!(!is_chunked);
+        assert_eq!(total, Some(hend + 5));
+        assert!(std::str::from_utf8(&raw[hstart..hend - 4]).unwrap().starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(&raw[hend..], b"hello");
+
+        let chunked = concat!(
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "5\r\nhello\r\n0\r\n\r\n"
+        )
+        .as_bytes();
+        let (_, hend2, status2, is_chunked2, total2) =
+            super::find_final_http_header_block(chunked).expect("chunked final header");
+        assert_eq!(status2, 200);
+        assert!(is_chunked2);
+        assert_eq!(total2, None);
+        assert_eq!(super::decode_chunked_body_bytes(&chunked[hend2..]), "hello");
+    }
+
+    #[test]
+    fn test_read_http_status_and_headers_capped_skips_1xx_and_rejects_oversize() {
+        let raw = concat!(
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "body"
+        )
+        .as_bytes();
+        let mut r = std::io::BufReader::new(raw);
+        let (status, status_line, hdrs) =
+            super::read_http_status_and_headers_capped(&mut r, None).expect("read final headers");
+        assert_eq!(status, 200);
+        assert!(status_line.starts_with("HTTP/1.1 200 OK"));
+        assert!(crate::router::headers_have_chunked(&hdrs));
+
+        let mut overlong = vec![b'A'; 70 * 1024];
+        overlong.push(b'\n');
+        let mut r2 = std::io::BufReader::new(overlong.as_slice());
+        assert_eq!(
+            super::read_http_status_and_headers_capped(&mut r2, None),
+            Err(super::HttpHeaderReadErr::TooLarge)
+        );
+    }
+
+    #[test]
+    fn test_extract_stats_ignores_nan_draft_acceptance_and_subnormal_tps() {
+        let log = concat!(
+            "draft acceptance = 0.75000 ( 30 accepted / 40 generated)\n",
+            "draft acceptance = -nan ( 0 accepted / 0 generated)\n"
+        );
+        let st = super::extract_stats(log);
+        assert_eq!(st.draft_accept, "75.0%");
+
+        let st_nan_only = super::extract_stats("draft acceptance = -nan ( 0 accepted / 0 generated)\n");
+        assert_eq!(st_nan_only.draft_accept, "");
+
+        let subnormal = super::LlamaMetricsRaw {
+            prompt_tokens: 1e308,
+            prompt_seconds: f64::MIN_POSITIVE,
+            predicted_tokens: 1e308,
+            predicted_seconds: f64::MIN_POSITIVE,
+            draft_tokens: f64::MIN_POSITIVE,
+            accepted_tokens: 1e308,
+            ..Default::default()
+        };
+        let rs = super::runtime_stats_from_metrics("59879", &subnormal);
+        assert_eq!(rs.prompt_speed, "");
+        assert_eq!(rs.eval_speed, "");
+        assert_eq!(rs.draft_accept, "");
     }
 }
 

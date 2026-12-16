@@ -413,6 +413,17 @@ pub(crate) fn openai_to_anthropic_response(
         .pointer("/usage/completion_tokens")
         .and_then(|x| x.as_u64())
         .unwrap_or(0);
+    let cache_read = v
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .or_else(|| v.pointer("/usage/cache_read_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let mut usage_obj = serde_json::Map::new();
+    usage_obj.insert("input_tokens".into(), serde_json::json!(in_toks));
+    usage_obj.insert("output_tokens".into(), serde_json::json!(out_toks));
+    if cache_read > 0 {
+        usage_obj.insert("cache_read_input_tokens".into(), serde_json::json!(cache_read));
+    }
     let mut stop_reason = map_finish_reason(finish);
     if has_tool_use && stop_reason == "end_turn" {
         stop_reason = "tool_use";
@@ -426,10 +437,7 @@ pub(crate) fn openai_to_anthropic_response(
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": null,
-        "usage": {
-            "input_tokens": in_toks,
-            "output_tokens": out_toks,
-        }
+        "usage": serde_json::Value::Object(usage_obj)
     });
     serde_json::to_vec(&resp).map_err(|e| format!("Serialize Anthropic response failed: {}", e))
 }
@@ -590,9 +598,470 @@ fn read_line_capped<R: BufRead>(
     }
 }
 
-fn write_sse_event(client: &mut TcpStream, event: &str, data: &serde_json::Value) -> bool {
+fn write_sse_event<W: Write>(client: &mut W, event: &str, data: &serde_json::Value) -> bool {
     let payload = format!("event: {}\ndata: {}\n\n", event, data);
     client.write_all(payload.as_bytes()).is_ok() && client.flush().is_ok()
+}
+
+/// 将已解包 HTTP 响应体（OpenAI SSE 字节流）实时翻译为 Anthropic SSE 事件流并写入 `client`。
+fn translate_openai_sse_stream<R: BufRead, W: Write>(
+    body_reader: &mut R,
+    client: &mut W,
+    req_model: &str,
+) {
+    let msg_id = format!(
+        "msg_{}_{}",
+        std::process::id(),
+        ANTH_MSG_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    if !write_sse_event(
+        client,
+        "message_start",
+        &serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": req_model,
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 0, "output_tokens": 0}
+            }
+        }),
+    ) {
+        return;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActiveBlock {
+        None,
+        Thinking(usize),
+        Text(usize),
+    }
+
+    const MAX_PENDING_TOOL_ARG_BYTES: usize = 1024 * 1024;
+    let mut next_idx: usize = 0;
+    let mut active = ActiveBlock::None;
+    // OpenAI tool_calls[].index -> Anthropic content block index（支持并发多工具与交错分片）
+    let mut tool_blocks: BTreeMap<usize, usize> = BTreeMap::new();
+    // 无 index 后端在同一工具调用的后续分片重复携带相同 id 时，通过 id 映射复用同一 oa_idx
+    let mut tool_id_to_oa_idx: BTreeMap<String, usize> = BTreeMap::new();
+    // 兼容先下发 id / arguments、后续 chunk 才补 function.name 的流式后端，避免丢失上游 call_id 或参数分片
+    let mut pending_tool_ids: BTreeMap<usize, String> = BTreeMap::new();
+    let mut pending_tool_args: BTreeMap<usize, (Vec<String>, usize)> = BTreeMap::new();
+    let mut emitted_tool_use = false;
+    let mut stop_reason: &'static str = "end_turn";
+    let mut in_tokens: Option<u64> = None;
+    let mut out_tokens: u64 = 0;
+    let mut cache_read_tokens: u64 = 0;
+
+    let close_tool_blocks = |client: &mut W,
+                             tool_blocks: &mut BTreeMap<usize, usize>,
+                             tool_id_to_oa_idx: &mut BTreeMap<String, usize>,
+                             pending_tool_ids: &mut BTreeMap<usize, String>,
+                             pending_tool_args: &mut BTreeMap<usize, (Vec<String>, usize)>|
+     -> bool {
+        let mut idxs: Vec<usize> = tool_blocks.values().copied().collect();
+        idxs.sort_unstable();
+        let mut ok = true;
+        for i in idxs {
+            if !write_sse_event(
+                client,
+                "content_block_stop",
+                &serde_json::json!({"type":"content_block_stop","index":i}),
+            ) {
+                ok = false;
+                break;
+            }
+        }
+        tool_blocks.clear();
+        tool_id_to_oa_idx.clear();
+        pending_tool_ids.clear();
+        pending_tool_args.clear();
+        ok
+    };
+
+    let mut client_alive = true;
+    let mut upstream_err: Option<String> = None;
+    let mut raw_line: Vec<u8> = Vec::new();
+    'stream: loop {
+        match read_line_capped(body_reader, &mut raw_line, MAX_ANTH_SSE_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                upstream_err = Some(e.to_string());
+                break;
+            }
+        }
+        let line = String::from_utf8_lossy(&raw_line).into_owned();
+        let trimmed = line.trim();
+        if let Some(data_str) = trimmed.strip_prefix("data:").map(str::trim) {
+            if data_str == "[DONE]" {
+                break;
+            }
+            if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data_str) {
+                if let Some(err_val) = chunk.get("error") {
+                    let msg = err_val
+                        .get("message")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| err_val.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| err_val.to_string());
+                    upstream_err = Some(msg);
+                    break 'stream;
+                }
+                if let Some(u) = chunk.pointer("/usage/prompt_tokens").and_then(|x| x.as_u64()) {
+                    in_tokens = Some(u);
+                }
+                if let Some(u) = chunk.pointer("/usage/completion_tokens").and_then(|x| x.as_u64()) {
+                    out_tokens = u;
+                }
+                if let Some(u) = chunk
+                    .pointer("/usage/prompt_tokens_details/cached_tokens")
+                    .or_else(|| chunk.pointer("/usage/cache_read_input_tokens"))
+                    .and_then(|x| x.as_u64())
+                {
+                    cache_read_tokens = u;
+                }
+                if let Some(fr) = chunk
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    stop_reason = map_finish_reason(Some(fr));
+                }
+                if let Some(delta) = chunk.pointer("/choices/0/delta") {
+                    if let Some(rc) = extract_non_empty_reasoning(delta) {
+                        if !tool_blocks.is_empty()
+                            && !close_tool_blocks(
+                                client,
+                                &mut tool_blocks,
+                                &mut tool_id_to_oa_idx,
+                                &mut pending_tool_ids,
+                                &mut pending_tool_args,
+                            )
+                        {
+                            client_alive = false;
+                            break 'stream;
+                        }
+                        let idx = match active {
+                            ActiveBlock::Thinking(i) => i,
+                            other => {
+                                if let ActiveBlock::Text(i) = other {
+                                    if !write_sse_event(
+                                        client,
+                                        "content_block_stop",
+                                        &serde_json::json!({"type":"content_block_stop","index":i}),
+                                    ) {
+                                        client_alive = false;
+                                        break 'stream;
+                                    }
+                                }
+                                let i = next_idx;
+                                next_idx += 1;
+                                active = ActiveBlock::Thinking(i);
+                                if !write_sse_event(
+                                    client,
+                                    "content_block_start",
+                                    &serde_json::json!({
+                                        "type": "content_block_start",
+                                        "index": i,
+                                        "content_block": {"type": "thinking", "thinking": ""}
+                                    }),
+                                ) {
+                                    client_alive = false;
+                                    break 'stream;
+                                }
+                                i
+                            }
+                        };
+                        if !write_sse_event(
+                            client,
+                            "content_block_delta",
+                            &serde_json::json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": {"type": "thinking_delta", "thinking": rc}
+                            }),
+                        ) {
+                            client_alive = false;
+                            break 'stream;
+                        }
+                    }
+                    if let Some(txt) = delta
+                        .get("content")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !tool_blocks.is_empty()
+                            && !close_tool_blocks(
+                                client,
+                                &mut tool_blocks,
+                                &mut tool_id_to_oa_idx,
+                                &mut pending_tool_ids,
+                                &mut pending_tool_args,
+                            )
+                        {
+                            client_alive = false;
+                            break 'stream;
+                        }
+                        let idx = match active {
+                            ActiveBlock::Text(i) => i,
+                            other => {
+                                if let ActiveBlock::Thinking(i) = other {
+                                    if !write_sse_event(
+                                        client,
+                                        "content_block_stop",
+                                        &serde_json::json!({"type":"content_block_stop","index":i}),
+                                    ) {
+                                        client_alive = false;
+                                        break 'stream;
+                                    }
+                                }
+                                let i = next_idx;
+                                next_idx += 1;
+                                active = ActiveBlock::Text(i);
+                                if !write_sse_event(
+                                    client,
+                                    "content_block_start",
+                                    &serde_json::json!({
+                                        "type": "content_block_start",
+                                        "index": i,
+                                        "content_block": {"type": "text", "text": ""}
+                                    }),
+                                ) {
+                                    client_alive = false;
+                                    break 'stream;
+                                }
+                                i
+                            }
+                        };
+                        if !write_sse_event(
+                            client,
+                            "content_block_delta",
+                            &serde_json::json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": {"type": "text_delta", "text": txt}
+                            }),
+                        ) {
+                            client_alive = false;
+                            break 'stream;
+                        }
+                    }
+                    if let Some(tcs) = delta
+                        .get("tool_calls")
+                        .and_then(|x| x.as_array())
+                        .filter(|a| !a.is_empty())
+                    {
+                        if let ActiveBlock::Thinking(i) | ActiveBlock::Text(i) = active {
+                            if !write_sse_event(
+                                client,
+                                "content_block_stop",
+                                &serde_json::json!({"type":"content_block_stop","index":i}),
+                            ) {
+                                client_alive = false;
+                                break 'stream;
+                            }
+                            active = ActiveBlock::None;
+                        }
+                        for tc in tcs {
+                            let has_name = tc
+                                .pointer("/function/name")
+                                .and_then(|x| x.as_str())
+                                .map(str::trim)
+                                .is_some_and(|s| !s.is_empty());
+                            let id_opt = tc
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty());
+                            let oa_idx = match tc.get("index").and_then(|x| x.as_u64()) {
+                                Some(idx) => idx as usize,
+                                None => {
+                                    if let Some(existing) =
+                                        id_opt.and_then(|id| tool_id_to_oa_idx.get(id).copied())
+                                    {
+                                        existing
+                                    } else {
+                                        let last_any = [
+                                            tool_blocks.keys().next_back().copied(),
+                                            pending_tool_ids.keys().next_back().copied(),
+                                            pending_tool_args.keys().next_back().copied(),
+                                        ]
+                                        .into_iter()
+                                        .flatten()
+                                        .max();
+                                        let starts_new = id_opt.is_some()
+                                            || (has_name
+                                                && pending_tool_ids.is_empty()
+                                                && pending_tool_args.is_empty());
+                                        if starts_new {
+                                            last_any.map(|k| k + 1).unwrap_or(0)
+                                        } else {
+                                            last_any.unwrap_or(0)
+                                        }
+                                    }
+                                }
+                            };
+                            if let Some(id_str) = id_opt {
+                                tool_id_to_oa_idx.insert(id_str.to_string(), oa_idx);
+                                pending_tool_ids.insert(oa_idx, id_str.to_string());
+                            }
+                            if let std::collections::btree_map::Entry::Vacant(e) =
+                                tool_blocks.entry(oa_idx)
+                            {
+                                if let Some(name) = tc
+                                    .pointer("/function/name")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let i = next_idx;
+                                    next_idx += 1;
+                                    e.insert(i);
+                                    emitted_tool_use = true;
+                                    let cid = pending_tool_ids
+                                        .remove(&oa_idx)
+                                        .unwrap_or_else(|| format!("toolu_{}", i));
+                                    if !write_sse_event(
+                                        client,
+                                        "content_block_start",
+                                        &serde_json::json!({
+                                            "type": "content_block_start",
+                                            "index": i,
+                                            "content_block": {
+                                                "type": "tool_use",
+                                                "id": cid,
+                                                "name": name,
+                                                "input": {}
+                                            }
+                                        }),
+                                    ) {
+                                        client_alive = false;
+                                        break 'stream;
+                                    }
+                                    if let Some((buffered, _)) = pending_tool_args.remove(&oa_idx) {
+                                        for prev_args in buffered {
+                                            if !write_sse_event(
+                                                client,
+                                                "content_block_delta",
+                                                &serde_json::json!({
+                                                    "type": "content_block_delta",
+                                                    "index": i,
+                                                    "delta": {"type": "input_json_delta", "partial_json": prev_args}
+                                                }),
+                                            ) {
+                                                client_alive = false;
+                                                break 'stream;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let args_owned: Option<String> = match tc.pointer("/function/arguments") {
+                                Some(serde_json::Value::String(s)) if !s.is_empty() => {
+                                    Some(s.clone())
+                                }
+                                Some(v @ serde_json::Value::Object(_)) => Some(v.to_string()),
+                                _ => None,
+                            };
+                            if let Some(args) = args_owned {
+                                if let Some(&idx) = tool_blocks.get(&oa_idx) {
+                                    if !write_sse_event(
+                                        client,
+                                        "content_block_delta",
+                                        &serde_json::json!({
+                                            "type": "content_block_delta",
+                                            "index": idx,
+                                            "delta": {"type": "input_json_delta", "partial_json": args}
+                                        }),
+                                    ) {
+                                        client_alive = false;
+                                        break 'stream;
+                                    }
+                                } else {
+                                    let entry = pending_tool_args.entry(oa_idx).or_default();
+                                    if entry.1.saturating_add(args.len()) <= MAX_PENDING_TOOL_ARG_BYTES {
+                                        entry.1 += args.len();
+                                        entry.0.push(args);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(err_msg) = upstream_err {
+        if client_alive {
+            let _ = write_sse_event(
+                client,
+                "error",
+                &serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": format!("Upstream stream read error: {}", err_msg)
+                    }
+                }),
+            );
+        }
+        return;
+    }
+
+    if client_alive {
+        if let ActiveBlock::Thinking(i) | ActiveBlock::Text(i) = active {
+            client_alive = write_sse_event(
+                client,
+                "content_block_stop",
+                &serde_json::json!({"type":"content_block_stop","index":i}),
+            );
+        }
+    }
+    if client_alive && !tool_blocks.is_empty() {
+        client_alive = close_tool_blocks(
+            client,
+            &mut tool_blocks,
+            &mut tool_id_to_oa_idx,
+            &mut pending_tool_ids,
+            &mut pending_tool_args,
+        );
+    }
+    if emitted_tool_use && stop_reason == "end_turn" {
+        stop_reason = "tool_use";
+    }
+    let mut usage_map = serde_json::Map::new();
+    if let Some(it) = in_tokens {
+        usage_map.insert("input_tokens".into(), serde_json::json!(it));
+    }
+    usage_map.insert("output_tokens".into(), serde_json::json!(out_tokens));
+    if cache_read_tokens > 0 {
+        usage_map.insert("cache_read_input_tokens".into(), serde_json::json!(cache_read_tokens));
+    }
+    let usage_json = serde_json::Value::Object(usage_map);
+    if client_alive
+        && write_sse_event(
+            client,
+            "message_delta",
+            &serde_json::json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": null},
+                "usage": usage_json
+            }),
+        )
+    {
+        let _ = write_sse_event(
+            client,
+            "message_stop",
+            &serde_json::json!({"type": "message_stop"}),
+        );
+    }
 }
 
 /// 流式 Anthropic `/v1/messages` SSE 代理转发：将后端 OpenAI SSE 实时翻译为 Anthropic SSE 事件流。
@@ -676,367 +1145,7 @@ pub(crate) fn proxy_anthropic_stream(
         return Ok(200);
     }
 
-    let msg_id = format!(
-        "msg_{}_{}",
-        std::process::id(),
-        ANTH_MSG_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    if !write_sse_event(
-        client,
-        "message_start",
-        &serde_json::json!({
-            "type": "message_start",
-            "message": {
-                "id": msg_id,
-                "type": "message",
-                "role": "assistant",
-                "model": req_model,
-                "content": [],
-                "stop_reason": null,
-                "stop_sequence": null,
-                "usage": {"input_tokens": 0, "output_tokens": 0}
-            }
-        }),
-    ) {
-        return Ok(200);
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ActiveBlock {
-        None,
-        Thinking(usize),
-        Text(usize),
-    }
-
-    let mut next_idx: usize = 0;
-    let mut active = ActiveBlock::None;
-    // OpenAI tool_calls[].index -> Anthropic content block index（支持并发多工具与交错分片）
-    let mut tool_blocks: BTreeMap<usize, usize> = BTreeMap::new();
-    // 兼容先下发 id、后续 chunk 才补 function.name 的流式后端，避免丢失上游 call_id
-    let mut pending_tool_ids: BTreeMap<usize, String> = BTreeMap::new();
-    let mut emitted_tool_use = false;
-    let mut stop_reason: &'static str = "end_turn";
-    let mut in_tokens: Option<u64> = None;
-    let mut out_tokens: u64 = 0;
-
-    let close_tool_blocks = |client: &mut TcpStream,
-                             tool_blocks: &mut BTreeMap<usize, usize>,
-                             pending_tool_ids: &mut BTreeMap<usize, String>|
-     -> bool {
-        let mut idxs: Vec<usize> = tool_blocks.values().copied().collect();
-        idxs.sort_unstable();
-        let mut ok = true;
-        for i in idxs {
-            if !write_sse_event(
-                client,
-                "content_block_stop",
-                &serde_json::json!({"type":"content_block_stop","index":i}),
-            ) {
-                ok = false;
-                break;
-            }
-        }
-        tool_blocks.clear();
-        pending_tool_ids.clear();
-        ok
-    };
-
-    let mut client_alive = true;
-    let mut upstream_err: Option<String> = None;
-    let mut raw_line: Vec<u8> = Vec::new();
-    'stream: loop {
-        match read_line_capped(&mut body_reader, &mut raw_line, MAX_ANTH_SSE_LINE_BYTES) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => {
-                upstream_err = Some(e.to_string());
-                break;
-            }
-        }
-        let line = String::from_utf8_lossy(&raw_line).into_owned();
-        let trimmed = line.trim();
-        if let Some(data_str) = trimmed.strip_prefix("data:").map(str::trim) {
-            if data_str == "[DONE]" {
-                break;
-            }
-            if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data_str) {
-                if let Some(u) = chunk.pointer("/usage/prompt_tokens").and_then(|x| x.as_u64()) {
-                    in_tokens = Some(u);
-                }
-                if let Some(u) = chunk.pointer("/usage/completion_tokens").and_then(|x| x.as_u64()) {
-                    out_tokens = u;
-                }
-                if let Some(fr) = chunk
-                    .pointer("/choices/0/finish_reason")
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    stop_reason = map_finish_reason(Some(fr));
-                }
-                if let Some(delta) = chunk.pointer("/choices/0/delta") {
-                    if let Some(rc) = extract_non_empty_reasoning(delta) {
-                        if !tool_blocks.is_empty()
-                            && !close_tool_blocks(client, &mut tool_blocks, &mut pending_tool_ids)
-                        {
-                            client_alive = false;
-                            break 'stream;
-                        }
-                        let idx = match active {
-                            ActiveBlock::Thinking(i) => i,
-                            other => {
-                                if let ActiveBlock::Text(i) = other {
-                                    if !write_sse_event(
-                                        client,
-                                        "content_block_stop",
-                                        &serde_json::json!({"type":"content_block_stop","index":i}),
-                                    ) {
-                                        client_alive = false;
-                                        break 'stream;
-                                    }
-                                }
-                                let i = next_idx;
-                                next_idx += 1;
-                                active = ActiveBlock::Thinking(i);
-                                if !write_sse_event(
-                                    client,
-                                    "content_block_start",
-                                    &serde_json::json!({
-                                        "type": "content_block_start",
-                                        "index": i,
-                                        "content_block": {"type": "thinking", "thinking": ""}
-                                    }),
-                                ) {
-                                    client_alive = false;
-                                    break 'stream;
-                                }
-                                i
-                            }
-                        };
-                        if !write_sse_event(
-                            client,
-                            "content_block_delta",
-                            &serde_json::json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": {"type": "thinking_delta", "thinking": rc}
-                            }),
-                        ) {
-                            client_alive = false;
-                            break 'stream;
-                        }
-                    }
-                    if let Some(txt) = delta
-                        .get("content")
-                        .and_then(|x| x.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !tool_blocks.is_empty()
-                            && !close_tool_blocks(client, &mut tool_blocks, &mut pending_tool_ids)
-                        {
-                            client_alive = false;
-                            break 'stream;
-                        }
-                        let idx = match active {
-                            ActiveBlock::Text(i) => i,
-                            other => {
-                                if let ActiveBlock::Thinking(i) = other {
-                                    if !write_sse_event(
-                                        client,
-                                        "content_block_stop",
-                                        &serde_json::json!({"type":"content_block_stop","index":i}),
-                                    ) {
-                                        client_alive = false;
-                                        break 'stream;
-                                    }
-                                }
-                                let i = next_idx;
-                                next_idx += 1;
-                                active = ActiveBlock::Text(i);
-                                if !write_sse_event(
-                                    client,
-                                    "content_block_start",
-                                    &serde_json::json!({
-                                        "type": "content_block_start",
-                                        "index": i,
-                                        "content_block": {"type": "text", "text": ""}
-                                    }),
-                                ) {
-                                    client_alive = false;
-                                    break 'stream;
-                                }
-                                i
-                            }
-                        };
-                        if !write_sse_event(
-                            client,
-                            "content_block_delta",
-                            &serde_json::json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": {"type": "text_delta", "text": txt}
-                            }),
-                        ) {
-                            client_alive = false;
-                            break 'stream;
-                        }
-                    }
-                    if let Some(tcs) = delta
-                        .get("tool_calls")
-                        .and_then(|x| x.as_array())
-                        .filter(|a| !a.is_empty())
-                    {
-                        if let ActiveBlock::Thinking(i) | ActiveBlock::Text(i) = active {
-                            if !write_sse_event(
-                                client,
-                                "content_block_stop",
-                                &serde_json::json!({"type":"content_block_stop","index":i}),
-                            ) {
-                                client_alive = false;
-                                break 'stream;
-                            }
-                            active = ActiveBlock::None;
-                        }
-                        for tc in tcs {
-                            let has_name = tc
-                                .pointer("/function/name")
-                                .and_then(|x| x.as_str())
-                                .map(str::trim)
-                                .is_some_and(|s| !s.is_empty());
-                            let oa_idx = match tc.get("index").and_then(|x| x.as_u64()) {
-                                Some(idx) => idx as usize,
-                                None => {
-                                    if has_name {
-                                        tool_blocks.keys().next_back().map(|k| k + 1).unwrap_or(0)
-                                    } else {
-                                        tool_blocks.keys().next_back().copied().unwrap_or(0)
-                                    }
-                                }
-                            };
-                            if let Some(id_str) = tc
-                                .get("id")
-                                .and_then(|x| x.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                pending_tool_ids.insert(oa_idx, id_str.to_string());
-                            }
-                            if let std::collections::btree_map::Entry::Vacant(e) =
-                                tool_blocks.entry(oa_idx)
-                            {
-                                if let Some(name) = tc
-                                    .pointer("/function/name")
-                                    .and_then(|x| x.as_str())
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    let i = next_idx;
-                                    next_idx += 1;
-                                    e.insert(i);
-                                    emitted_tool_use = true;
-                                    let cid = pending_tool_ids
-                                        .remove(&oa_idx)
-                                        .unwrap_or_else(|| format!("toolu_{}", i));
-                                    if !write_sse_event(
-                                        client,
-                                        "content_block_start",
-                                        &serde_json::json!({
-                                            "type": "content_block_start",
-                                            "index": i,
-                                            "content_block": {
-                                                "type": "tool_use",
-                                                "id": cid,
-                                                "name": name,
-                                                "input": {}
-                                            }
-                                        }),
-                                    ) {
-                                        client_alive = false;
-                                        break 'stream;
-                                    }
-                                }
-                            }
-                            let args_owned: Option<String> = match tc.pointer("/function/arguments") {
-                                Some(serde_json::Value::String(s)) if !s.is_empty() => {
-                                    Some(s.clone())
-                                }
-                                Some(v @ serde_json::Value::Object(_)) => Some(v.to_string()),
-                                _ => None,
-                            };
-                            if let Some(args) = args_owned {
-                                if let Some(&idx) = tool_blocks.get(&oa_idx) {
-                                    if !write_sse_event(
-                                        client,
-                                        "content_block_delta",
-                                        &serde_json::json!({
-                                            "type": "content_block_delta",
-                                            "index": idx,
-                                            "delta": {"type": "input_json_delta", "partial_json": args}
-                                        }),
-                                    ) {
-                                        client_alive = false;
-                                        break 'stream;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(err_msg) = upstream_err {
-        if client_alive {
-            let _ = write_sse_event(
-                client,
-                "error",
-                &serde_json::json!({
-                    "type": "error",
-                    "error": {
-                        "type": "api_error",
-                        "message": format!("Upstream stream read error: {}", err_msg)
-                    }
-                }),
-            );
-        }
-        return Ok(200);
-    }
-
-    if client_alive {
-        if let ActiveBlock::Thinking(i) | ActiveBlock::Text(i) = active {
-            client_alive = write_sse_event(
-                client,
-                "content_block_stop",
-                &serde_json::json!({"type":"content_block_stop","index":i}),
-            );
-        }
-    }
-    if client_alive && !tool_blocks.is_empty() {
-        client_alive = close_tool_blocks(client, &mut tool_blocks, &mut pending_tool_ids);
-    }
-    if emitted_tool_use && stop_reason == "end_turn" {
-        stop_reason = "tool_use";
-    }
-    let usage_json = match in_tokens {
-        Some(it) => serde_json::json!({"input_tokens": it, "output_tokens": out_tokens}),
-        None => serde_json::json!({"output_tokens": out_tokens}),
-    };
-    if client_alive
-        && write_sse_event(
-            client,
-            "message_delta",
-            &serde_json::json!({
-                "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": null},
-                "usage": usage_json
-            }),
-        )
-    {
-        let _ = write_sse_event(
-            client,
-            "message_stop",
-            &serde_json::json!({"type": "message_stop"}),
-        );
-    }
+    translate_openai_sse_stream(&mut body_reader, client, req_model);
     Ok(200)
 }
 
@@ -1395,5 +1504,105 @@ mod tests {
         assert_eq!(anth["stop_reason"], "end_turn");
         assert_eq!(anth["content"].as_array().unwrap().len(), 1);
         assert_eq!(anth["content"][0]["type"], "text");
+    }
+
+    #[test]
+    fn test_translate_openai_sse_buffers_early_tool_args_and_ids() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_early_1\",\"function\":{\"arguments\":\"{\\\"path\\\":\\\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"src/main.rs\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":6}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut reader = BufReader::new(sse.as_bytes());
+        let mut out = Vec::new();
+        translate_openai_sse_stream(&mut reader, &mut out, "M1");
+        let resp = String::from_utf8(out).unwrap();
+
+        let start_pos = resp.find("\"type\":\"tool_use\"").expect("tool_use start");
+        assert!(resp.contains("\"id\":\"call_early_1\""));
+        assert!(resp.contains("\"name\":\"read_file\""));
+        let part1_pos = resp.find("\\\"path\\\":\\\"").expect("first buffered arg chunk");
+        let part2_pos = resp.find("src/main.rs\\\"}").expect("second buffered arg chunk");
+        assert!(start_pos < part1_pos && part1_pos < part2_pos);
+        assert!(resp.contains("\"stop_reason\":\"tool_use\""));
+        assert!(resp.contains("event: message_stop"));
+    }
+
+    #[test]
+    fn test_translate_openai_sse_indexless_multi_tool_with_early_id() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"function\":{\"name\":\"tool_a\",\"arguments\":\"{\\\"k\\\":1}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"function\":{\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"tool_b\",\"arguments\":\"2}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut reader = BufReader::new(sse.as_bytes());
+        let mut out = Vec::new();
+        translate_openai_sse_stream(&mut reader, &mut out, "M1");
+        let resp = String::from_utf8(out).unwrap();
+        assert_eq!(resp.matches("\"type\":\"tool_use\"").count(), 2);
+        assert!(resp.contains("\"id\":\"call_a\""));
+        assert!(resp.contains("\"id\":\"call_b\""));
+        assert!(resp.contains("\"name\":\"tool_b\""));
+        let b_start = resp.find("\"name\":\"tool_b\"").expect("tool_b start");
+        let b_arg = resp.find("\\\"x\\\":").expect("tool_b buffered arg");
+        assert!(b_start < b_arg, "tool_b 的先发参数不应错拼到 tool_a");
+    }
+
+    #[test]
+    fn test_anthropic_forwards_cache_read_tokens_non_stream_and_stream() {
+        let oa_resp = serde_json::json!({
+            "id": "chatcmpl-cache",
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 30,
+                "prompt_tokens_details": {"cached_tokens": 900}
+            }
+        });
+        let anth_bytes = openai_to_anthropic_response(oa_resp.to_string().as_bytes(), "qwen4").unwrap();
+        let anth: serde_json::Value = serde_json::from_slice(&anth_bytes).unwrap();
+        assert_eq!(anth.pointer("/usage/cache_read_input_tokens").and_then(|v| v.as_u64()), Some(900));
+
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":420}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut reader = BufReader::new(sse.as_bytes());
+        let mut out = Vec::new();
+        translate_openai_sse_stream(&mut reader, &mut out, "qwen4");
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.contains("\"cache_read_input_tokens\":420"));
+    }
+
+    #[test]
+    fn test_translate_openai_sse_repeated_id_without_index_and_midstream_error() {
+        // 无 index 后端在后续分片重复发送相同 call_id 时，应续接到原 tool_use 块而不是丢弃参数
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_dup\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_dup\",\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]}}]}",
+            "\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut reader = BufReader::new(sse.as_bytes());
+        let mut out = Vec::new();
+        translate_openai_sse_stream(&mut reader, &mut out, "M1");
+        let resp = String::from_utf8(out).unwrap();
+        assert_eq!(resp.matches("\"type\":\"tool_use\"").count(), 1);
+        assert!(resp.contains("a.rs"));
+
+        // HTTP 200 SSE 流中途出现 OpenAI error 对象时，应转译为 Anthropic error 事件而非静默 end_turn
+        let err_sse = "data: {\"error\":{\"message\":\"context length exceeded\"}}\n\n";
+        let mut er = BufReader::new(err_sse.as_bytes());
+        let mut eout = Vec::new();
+        translate_openai_sse_stream(&mut er, &mut eout, "M1");
+        let eresp = String::from_utf8(eout).unwrap();
+        assert!(eresp.contains("event: error"));
+        assert!(eresp.contains("context length exceeded"));
+        assert!(!eresp.contains("event: message_stop"));
     }
 }

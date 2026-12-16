@@ -80,6 +80,13 @@ impl App {
                         ui.vertical_centered(|ui| {
                             let settings_active =
                                 self.settings_menu_open || self.tab == Tab::Settings;
+                            let settings_tip = if self.update_ready.is_some() {
+                                i18n::t("新版本已就绪，点击进入「关于」重启更新")
+                            } else if self.app_update.is_some() {
+                                i18n::t("发现新版本可更新（设置 → 关于）")
+                            } else {
+                                i18n::t("语言、主题、路径、局域网共享都在这里")
+                            };
                             let resp = theme::nav_rail_item(
                                 ui,
                                 icons::GEAR_SIX,
@@ -87,7 +94,22 @@ impl App {
                                 settings_active,
                                 true,
                             )
-                            .on_hover_text(i18n::t("语言、主题、路径、局域网共享都在这里"));
+                            .on_hover_text(settings_tip);
+                            if self.update_ready.is_some() || self.app_update.is_some() {
+                                let dark = ui.visuals().dark_mode;
+                                let dot_col = if self.update_ready.is_some() {
+                                    theme::readable_accent(theme::OK, dark)
+                                } else {
+                                    theme::readable_accent(theme::WARN, dark)
+                                };
+                                let dot_pos = egui::pos2(resp.rect.right() - 10.0, resp.rect.top() + 9.0);
+                                ui.painter().circle_filled(dot_pos, 4.0, dot_col);
+                                ui.painter().circle_stroke(
+                                    dot_pos,
+                                    4.0,
+                                    egui::Stroke::new(1.5_f32, th.bg_rail),
+                                );
+                            }
                             self.settings_btn_rect = Some(resp.rect);
                             if resp.clicked() {
                                 self.settings_menu_open = !self.settings_menu_open;
@@ -96,123 +118,129 @@ impl App {
                         });
                     });
 
-                // 顶部 Saya 圆角图标 + 中部竖排主菜单
-                ui.vertical_centered(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    let logo_resp = ui
-                        .add(
-                            egui::Image::new((self.saya_logo.id(), egui::vec2(40.0, 40.0)))
-                                .rounding(egui::Rounding::same(10.0))
-                                .sense(egui::Sense::click()),
-                        )
-                        .on_hover_text(i18n::t("模型启动器"));
-                    if logo_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if logo_resp.clicked() {
-                        self.tab = Tab::Detail;
-                        self.settings_menu_open = false;
-                    }
-                    ui.add_space(4.0);
+                // 顶部 Saya 圆角图标 + 中部竖排主菜单（小屏/高缩放时自动内部滚动，不与底部设置按钮重叠）
+                egui::ScrollArea::vertical()
+                    .id_salt("nav_rail_items_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let logo_resp = ui
+                                .add(
+                                    egui::Image::new((self.saya_logo.id(), egui::vec2(40.0, 40.0)))
+                                        .rounding(egui::Rounding::same(10.0))
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(i18n::t("模型启动器"));
+                            if logo_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if logo_resp.clicked() {
+                                self.tab = Tab::Detail;
+                                self.settings_menu_open = false;
+                            }
+                            ui.add_space(4.0);
 
-                    if theme::nav_rail_item(
-                        ui,
-                        icons::SQUARES_FOUR,
-                        i18n::t("模型"),
-                        self.tab == Tab::Detail,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.tab = Tab::Detail;
-                        self.settings_menu_open = false;
-                    }
+                            if theme::nav_rail_item(
+                                ui,
+                                icons::SQUARES_FOUR,
+                                i18n::t("模型"),
+                                self.tab == Tab::Detail,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.tab = Tab::Detail;
+                                self.settings_menu_open = false;
+                            }
 
-                    if theme::nav_rail_item(
-                        ui,
-                        icons::BOOKS,
-                        i18n::t("模型库"),
-                        self.tab == Tab::Library,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.tab = Tab::Library;
-                        self.settings_menu_open = false;
-                    }
+                            if theme::nav_rail_item(
+                                ui,
+                                icons::BOOKS,
+                                i18n::t("模型库"),
+                                self.tab == Tab::Library,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.tab = Tab::Library;
+                                self.settings_menu_open = false;
+                            }
 
-                    let tune_enabled = has_item && tune_ok;
-                    let mut tune_resp = theme::nav_rail_item(
-                        ui,
-                        icons::SLIDERS_HORIZONTAL,
-                        i18n::t("调参"),
-                        self.tab == Tab::Tune,
-                        tune_enabled,
-                    );
-                    if !tune_enabled {
-                        tune_resp =
-                            tune_resp.on_hover_text(i18n::t("请先在左侧选择可调参的模型或脚本"));
-                    }
-                    if tune_enabled && tune_resp.clicked() {
-                        self.tab = Tab::Tune;
-                        self.settings_menu_open = false;
-                    }
+                            let tune_enabled = has_item && tune_ok;
+                            let mut tune_resp = theme::nav_rail_item(
+                                ui,
+                                icons::SLIDERS_HORIZONTAL,
+                                i18n::t("调参"),
+                                self.tab == Tab::Tune,
+                                tune_enabled,
+                            );
+                            if !tune_enabled {
+                                tune_resp = tune_resp
+                                    .on_hover_text(i18n::t("请先在左侧选择可调参的模型或脚本"));
+                            }
+                            if tune_enabled && tune_resp.clicked() {
+                                self.tab = Tab::Tune;
+                                self.settings_menu_open = false;
+                            }
 
-                    if theme::nav_rail_item(
-                        ui,
-                        icons::GAUGE,
-                        i18n::t("监测"),
-                        self.tab == Tab::Monitor,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.tab = Tab::Monitor;
-                        self.settings_menu_open = false;
-                    }
+                            if theme::nav_rail_item(
+                                ui,
+                                icons::GAUGE,
+                                i18n::t("监测"),
+                                self.tab == Tab::Monitor,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.tab = Tab::Monitor;
+                                self.settings_menu_open = false;
+                            }
 
-                    let mut log_resp = theme::nav_rail_item(
-                        ui,
-                        icons::TERMINAL_WINDOW,
-                        i18n::t("日志"),
-                        self.tab == Tab::Log,
-                        has_item,
-                    );
-                    if !has_item {
-                        log_resp =
-                            log_resp.on_hover_text(i18n::t("请先在左侧选择一个模型或脚本"));
-                    }
-                    if has_item && log_resp.clicked() {
-                        self.tab = Tab::Log;
-                        self.settings_menu_open = false;
-                    }
+                            let mut log_resp = theme::nav_rail_item(
+                                ui,
+                                icons::TERMINAL_WINDOW,
+                                i18n::t("日志"),
+                                self.tab == Tab::Log,
+                                has_item,
+                            );
+                            if !has_item {
+                                log_resp = log_resp
+                                    .on_hover_text(i18n::t("请先在左侧选择一个模型或脚本"));
+                            }
+                            if has_item && log_resp.clicked() {
+                                self.tab = Tab::Log;
+                                self.settings_menu_open = false;
+                            }
 
-                    if theme::nav_rail_item(
-                        ui,
-                        icons::CHART_BAR,
-                        i18n::t("用量"),
-                        self.tab == Tab::Usage,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.tab = Tab::Usage;
-                        self.settings_menu_open = false;
-                    }
+                            if theme::nav_rail_item(
+                                ui,
+                                icons::CHART_BAR,
+                                i18n::t("用量"),
+                                self.tab == Tab::Usage,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.tab = Tab::Usage;
+                                self.settings_menu_open = false;
+                            }
 
-                    if theme::nav_rail_item(
-                        ui,
-                        icons::CPU,
-                        i18n::t("引擎"),
-                        self.tab == Tab::Engines,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.tab = Tab::Engines;
-                        self.settings_menu_open = false;
-                    }
-                });
+                            if theme::nav_rail_item(
+                                ui,
+                                icons::CPU,
+                                i18n::t("引擎"),
+                                self.tab == Tab::Engines,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.tab = Tab::Engines;
+                                self.settings_menu_open = false;
+                            }
+                        });
+                    });
             });
     }
 
@@ -226,7 +254,7 @@ impl App {
         let height_id = egui::Id::new("settings_submenu_popover_h");
         let est_h = ctx
             .data(|d| d.get_temp::<f32>(height_id))
-            .unwrap_or(276.0);
+            .unwrap_or(204.0);
 
         let (x, bottom_y) = if let Some(btn_rect) = self.settings_btn_rect {
             let x = (btn_rect.right() + 8.0).min((screen.right() - 252.0).max(screen.left() + 8.0));
@@ -249,7 +277,8 @@ impl App {
                     .shadow(ctx.style().visuals.popup_shadow)
                     .inner_margin(egui::Margin::same(12.0))
                     .show(ui, |ui| {
-                        ui.set_width(216.0);
+                        let pop_w = (screen.width() - 40.0).clamp(184.0, 224.0);
+                        ui.set_width(pop_w);
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(
                             egui::RichText::new(i18n::t("设置"))
@@ -258,9 +287,36 @@ impl App {
                                 .strong(),
                         );
                         ui.add_space(4.0);
+                        let has_update = self.update_ready.is_some() || self.app_update.is_some();
                         for (sec_idx, icon, title, subtitle) in settings_submenu_items() {
                             let active = self.tab == Tab::Settings && self.settings_section == sec_idx;
-                            if theme::submenu_item(ui, icon, title, subtitle, active).clicked() {
+                            let sub_text = if sec_idx == 3 && self.update_ready.is_some() {
+                                i18n::t("新版本已就绪，点击重启更新")
+                            } else if sec_idx == 3 && has_update {
+                                i18n::t("发现新版本可更新")
+                            } else {
+                                subtitle
+                            };
+                            let item_resp = theme::submenu_item(ui, icon, title, sub_text, active);
+                            if sec_idx == 3 && has_update {
+                                let dark = ui.visuals().dark_mode;
+                                let dot_col = if self.update_ready.is_some() {
+                                    theme::readable_accent(theme::OK, dark)
+                                } else {
+                                    theme::readable_accent(theme::WARN, dark)
+                                };
+                                let dot_pos = egui::pos2(
+                                    item_resp.rect.right() - 10.0,
+                                    item_resp.rect.center().y,
+                                );
+                                ui.painter().circle_filled(dot_pos, 4.0, dot_col);
+                                ui.painter().circle_stroke(
+                                    dot_pos,
+                                    4.0,
+                                    egui::Stroke::new(1.5_f32, th.surface),
+                                );
+                            }
+                            if item_resp.clicked() {
                                 picked = Some(sec_idx);
                             }
                         }

@@ -2,6 +2,7 @@
 
 use super::{param_label, render_vram_estimate_row};
 use crate::*;
+use egui_phosphor::regular as icons;
 
 impl App {
     pub(super) fn model_tune_strata(&mut self, ui: &mut egui::Ui, m: &model_store::LlamaModel) {
@@ -9,12 +10,15 @@ impl App {
             .id_salt("strata_model_tune_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持新版 Strata 全部启动参数与加速开关，修改即时自动保存。",
-                    ))
-                    .weak()
-                    .size(12.0),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(
+                            "Strata 自己分配显存与专家路由，无需调 ngl / fa / 批大小；支持新版 Strata 全部启动参数与加速开关，修改即时自动保存。",
+                        ))
+                        .weak()
+                        .size(12.0),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(8.0);
 
@@ -35,6 +39,14 @@ impl App {
                     self.m_edit = m.params.clone();
                 }
                 let mut dirty = false;
+                let dark = ui.visuals().dark_mode;
+                let mut_busy = self.engine_action_busy()
+                    || self.engine_job.running
+                    || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_running;
 
                 let strata_bin = self.strata_bin_cached();
                 let matched_cfg = matched_strata_cfg_cached(ui.ctx(), &m.path, &strata_bin);
@@ -48,12 +60,15 @@ impl App {
                     let mut reload_json = false;
                     theme::card(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new(crate::tf!(
-                                    "直启将复用已安装的 Strata 运行配置：{}",
-                                    cfg_name
-                                ))
-                                .size(11.5),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(crate::tf!(
+                                        "直启将复用已安装的 Strata 运行配置：{}",
+                                        cfg_name
+                                    ))
+                                    .size(11.5),
+                                )
+                                .wrap(),
                             )
                             .on_hover_text(cfg_path.display().to_string());
                             ui.checkbox(
@@ -64,13 +79,21 @@ impl App {
                                 "开启后修改下方 Strata 参数会自动同步到该 JSON，确保下次直启真正生效",
                             ));
                             if ui
-                                .small_button(i18n::t("立即写入关联 JSON"))
+                                .add_enabled_ui(!mut_busy, |ui| {
+                                    theme::small_soft_accent_button(ui, icons::FLOPPY_DISK, i18n::t("立即写入关联 JSON"))
+                                })
+                                .inner
+                                .on_disabled_hover_text(i18n::t("引擎或后台任务执行中，请稍候"))
                                 .clicked()
                             {
                                 write_json = true;
                             }
                             if ui
-                                .small_button(i18n::t("从关联 JSON 重新读取"))
+                                .add_enabled_ui(!mut_busy, |ui| {
+                                    theme::small_icon_button(ui, icons::ARROWS_CLOCKWISE, i18n::t("从关联 JSON 重新读取"), false)
+                                })
+                                .inner
+                                .on_disabled_hover_text(i18n::t("引擎或后台任务执行中，请稍候"))
                                 .clicked()
                             {
                                 reload_json = true;
@@ -184,14 +207,18 @@ impl App {
                 }
 
                 // 常用场景一键预设
+                ui.add_enabled_ui(!mut_busy, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let (_, total_vram) =
                         crate::ui::panels::telemetry_chart::parse_vram_pair(&self.status.vram);
                     if total_vram > 0.0
-                        && ui
-                            .small_button(crate::tf!("✨ 按本机 {}G 显存配参", format!("{:.0}", total_vram)))
-                            .on_hover_text(i18n::t("根据本机显存与模型权重大小，一键填入最优安全的 Strata ctx / KV / 卸载参数"))
-                            .clicked()
+                        && theme::small_soft_accent_button(
+                            ui,
+                            icons::SPARKLE,
+                            &crate::tf!("按本机 {}G 显存配参", format!("{:.0}", total_vram)),
+                        )
+                        .on_hover_text(i18n::t("根据本机显存与模型权重大小，一键填入最优安全的 Strata ctx / KV / 卸载参数"))
+                        .clicked()
                     {
                         let meta = gguf_meta_cached(ui.ctx(), &m.path);
                         let eff_sz = model_file_status_cached(ui.ctx(), &m.path)
@@ -270,6 +297,7 @@ impl App {
                         dirty = true;
                     }
                 });
+                });
                 if self.custom_presets_bar(ui, "strata") {
                     dirty = true;
                 }
@@ -343,8 +371,9 @@ impl App {
                     }
                 }
 
-                // 上下文
-                ui.horizontal(|ui| {
+                // 上下文与全部参数控件在后台任务执行期统一禁用，防止竞态回写
+                ui.add_enabled_ui(!mut_busy, |ui| {
+                ui.horizontal_wrapped(|ui| {
                     param_label(
                         ui,
                         i18n::t("上下文"),
@@ -376,7 +405,7 @@ impl App {
                 });
 
                 // KV 缓存类型（含 fp8 / k8v8；留空交由引擎按模型自动选优）
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("KV 缓存")).weak());
                     for (val, lbl) in [
                         ("", i18n::t("引擎默认")),
@@ -398,16 +427,19 @@ impl App {
                         }
                     }
                 });
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8）；fp16 精度最高但 KV 占一倍",
-                    ))
-                    .weak()
-                    .size(11.0),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(
+                            "留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8）；fp16 精度最高但 KV 占一倍",
+                        ))
+                        .weak()
+                        .size(11.0),
+                    )
+                    .wrap(),
                 );
 
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("并行槽")).weak());
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.m_edit.parallel)
@@ -427,7 +459,7 @@ impl App {
                 });
 
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("视觉")).weak());
                     for (val, lbl) in [
                         ("", i18n::t("自动（推荐）")),
@@ -495,7 +527,7 @@ impl App {
                             i18n::t("Inkling 草稿 (--draft)"),
                             i18n::t("控制 Inkling-2-Mini 的 DFlash 2 投机草稿开关；关闭可省少量显存"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("on", i18n::t("强制开启")),
@@ -543,7 +575,7 @@ impl App {
                             i18n::t("MTP 层 (--mtp)"),
                             i18n::t("Multi-Token Prediction 多步预测层：开启可加速解码，关闭可释放部分显存"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("on", i18n::t("开启")),
@@ -562,7 +594,7 @@ impl App {
                             i18n::t("多卡切分 (--split-engine)"),
                             i18n::t("多张显卡时自动将模型层切分到不同 GPU 协同推理"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("auto", i18n::t("自动")),
@@ -582,7 +614,7 @@ impl App {
                             i18n::t("GPU 设备 (--gpu)"),
                             i18n::t("指定使用的显卡序号（如 0 或 0,1），留空由引擎自动选择"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.m_edit.gpu)
                                     .desired_width(100.0)
@@ -600,7 +632,7 @@ impl App {
                             i18n::t("KV 卸载 (--set kv-offload)"),
                             i18n::t("显存不足时将部分 KV Cache 卸载到系统内存，防止超长上下文 OOM"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
                                 ("auto", i18n::t("自动")),
@@ -620,7 +652,7 @@ impl App {
                             i18n::t("流式 KV 常驻 (kv-resident)"),
                             i18n::t("超长上下文时固定常驻显存的 KV token 数（如 32768），其余流式放内存"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.m_edit.kv_resident)
                                     .desired_width(100.0)
@@ -638,7 +670,7 @@ impl App {
                             i18n::t("空闲自动卸载 (idle-unload)"),
                             i18n::t("连续空闲达到指定分钟数后自动释放显存，下次请求时自动重载"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.m_edit.idle_unload)
                                     .desired_width(90.0)
@@ -675,7 +707,7 @@ impl App {
                             i18n::t("内存预留 GiB (STRATA_RAM_KEEP_GIB)"),
                             i18n::t("专家权重卸载到系统内存时为操作系统预留的 RAM 容量（GiB，如 4 或 6），留空由引擎自动决定"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.m_edit.ram_keep_gib)
                                     .desired_width(90.0)
@@ -693,7 +725,7 @@ impl App {
                             i18n::t("思考开关 (--thinking)"),
                             i18n::t("控制 Qwen4 等支持原生思考链的模型是否启用思考输出（on / off）"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let cur_th = self.m_edit.reasoning.trim().to_ascii_lowercase();
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
@@ -713,7 +745,7 @@ impl App {
                             i18n::t("推理强度 (--effort)"),
                             i18n::t("strata launch 原生推理强度档位（off / low / high / xhigh）"),
                         );
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let cur_ef = self.m_edit.reasoning_effort.trim().to_ascii_lowercase();
                             for (v, l) in [
                                 ("", i18n::t("引擎默认")),
@@ -738,10 +770,14 @@ impl App {
                         ui.vertical(|ui| {
                             let picking_ple =
                                 self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
-                            ui.horizontal(|ui| {
-                                let r = ui.add(
+                            ui.horizontal_wrapped(|ui| {
+                                let ple_w = (ui.available_width() - 220.0)
+                                    .clamp(80.0, 320.0)
+                                    .min(ui.available_width().max(80.0));
+                                let r = ui.add_enabled(
+                                    !mut_busy,
                                     egui::TextEdit::singleline(&mut self.m_edit.ple_gguf)
-                                        .desired_width((ui.available_width() - 200.0).clamp(150.0, 320.0))
+                                        .desired_width(ple_w)
                                         .hint_text(i18n::t("可选，如 *-PLE-Q8_0.gguf")),
                                 );
                                 if r.lost_focus()
@@ -749,7 +785,14 @@ impl App {
                                 {
                                     dirty = true;
                                 }
-                                if ui.add_enabled(!picking_ple, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                                if ui
+                                    .add_enabled_ui(!picking_ple && !mut_busy, |ui| {
+                                        theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("浏览…"), false)
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(i18n::t("文件选择器或后台任务执行中，请稍候"))
+                                    .clicked()
+                                {
                                     let model_name = m.name.clone();
                                     self.spawn_picker(ui.ctx(), move || BgUiResult::PickedPleForModel {
                                         model_name,
@@ -758,10 +801,18 @@ impl App {
                                 }
                                 let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
                                 if ui
-                                    .add_enabled(!bg_busy, egui::Button::new(i18n::t("自动查找")))
+                                    .add_enabled_ui(!bg_busy && !mut_busy, |ui| {
+                                        theme::small_soft_accent_button(
+                                            ui,
+                                            icons::MAGNIFYING_GLASS,
+                                            i18n::t("自动查找"),
+                                        )
+                                    })
+                                    .inner
                                     .on_hover_text(i18n::t(
                                         "扫描当前目录、兄弟模型目录及已配置模型目录中共享的 *-PLE-*.gguf",
                                     ))
+                                    .on_disabled_hover_text(i18n::t("后台任务执行中，请稍候"))
                                     .clicked()
                                 {
                                     let mname = m.name.clone();
@@ -770,7 +821,7 @@ impl App {
                                     if self.spawn_bg_ui(ui.ctx(), move || {
                                         let ple = script::find_shared_ple_file(&mpath, &mdirs);
                                         BgUiResult::AutoFindSharedPle {
-                                             model_path: mpath.clone(),
+                                            model_path: mpath.clone(),
                                             model_name: mname,
                                             ple,
                                         }
@@ -779,7 +830,13 @@ impl App {
                                     }
                                 }
                                 if !self.m_edit.ple_gguf.trim().is_empty()
-                                    && ui.button(i18n::t("清除")).clicked()
+                                    && ui
+                                        .add_enabled_ui(!mut_busy, |ui| {
+                                            theme::small_icon_button(ui, icons::X, i18n::t("清除"), false)
+                                        })
+                                        .inner
+                                        .on_disabled_hover_text(i18n::t("引擎或后台任务执行中，请稍候"))
+                                        .clicked()
                                 {
                                     self.m_edit.ple_gguf.clear();
                                     dirty = true;
@@ -788,7 +845,7 @@ impl App {
                             let ple_check = self.m_edit.ple_gguf.trim().to_string();
                             if !ple_check.is_empty() && !file_exists_cached(&ple_check) {
                                 ui.colored_label(
-                                    theme::ERR,
+                                    theme::readable_accent(theme::ERR, dark),
                                     i18n::t("⚠ PLE 权重文件不存在（可能已被移动或删除）"),
                                 );
                             }
@@ -797,12 +854,12 @@ impl App {
 
                         ui.label("API Key (--api-key)");
                         ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let r = ui.add_enabled(
-                                    !self.m_edit.no_api_key,
+                                    !self.m_edit.no_api_key && !mut_busy,
                                     egui::TextEdit::singleline(&mut self.m_edit.api_key)
                                         .password(true)
-                                        .desired_width(180.0)
+                                        .desired_width(ui.available_width().clamp(80.0, 160.0))
                                         .hint_text(i18n::t("留空 = strata 自动生成")),
                                 );
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
@@ -813,23 +870,29 @@ impl App {
                                 }
                             });
                             if !self.config.strata_api_key.trim().is_empty() {
-                                ui.label(
-                                    egui::RichText::new(i18n::t(
-                                        "已由设置页全局 Strata API Key 接管（清除全局 Key 后此处才生效）",
-                                    ))
-                                    .color(theme::WARN)
-                                    .size(11.0),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(i18n::t(
+                                            "已由设置页全局 Strata API Key 接管（清除全局 Key 后此处才生效）",
+                                        ))
+                                        .color(theme::readable_accent(theme::WARN, dark))
+                                        .size(11.0),
+                                    )
+                                    .wrap(),
                                 );
                             }
                         });
                         ui.end_row();
                     });
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "提示：PLE 权重可直接在上方浏览或自动查找（启动时自动硬链接至模型目录）；如需手动覆盖 --ngram 或自定义其它伴随参数，请导入 Strata 运行配置 (.json)。",
-                    ))
-                    .weak()
-                    .size(11.0),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(
+                            "提示：PLE 权重可直接在上方浏览或自动查找（启动时自动硬链接至模型目录）；如需手动覆盖 --ngram 或自定义其它伴随参数，请导入 Strata 运行配置 (.json)。",
+                        ))
+                        .weak()
+                        .size(11.0),
+                    )
+                    .wrap(),
                 );
 
                 ui.add_space(8.0);
@@ -837,7 +900,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(i18n::t("新引擎加速与实验开关")).strong());
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("专家剪枝加速")).weak());
                     for (v, l) in [
                         ("", i18n::t("关闭（精确）")),
@@ -903,7 +966,7 @@ impl App {
                 ui.separator();
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(i18n::t("启动时调参")).weak());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let cur = if self.m_edit.tune.trim().is_empty() {
                         "skip".to_string()
                     } else {
@@ -920,13 +983,17 @@ impl App {
                         }
                     }
                 });
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "Strata 没有独立调参命令，它是启动时顺手测的：选 quick 后第一次启动会测一轮并存成 preset，之后启动直接套用。",
-                    ))
-                    .weak()
-                    .size(11.0),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(
+                            "Strata 没有独立调参命令，它是启动时顺手测的：选 quick 后第一次启动会测一轮并存成 preset，之后启动直接套用。",
+                        ))
+                        .weak()
+                        .size(11.0),
+                    )
+                    .wrap(),
                 );
+                });
 
                 ui.add_space(12.0);
                 if let Some(ref cfg_path) = matched_cfg {
@@ -938,10 +1005,13 @@ impl App {
                     );
                     ui.add_space(8.0);
                 }
-                ui.label(
-                    egui::RichText::new(i18n::t("修改即时自动保存，下次启动生效"))
-                        .weak()
-                        .size(11.5),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t("修改即时自动保存，下次启动生效"))
+                            .weak()
+                            .size(11.5),
+                    )
+                    .wrap(),
                 );
                 let mut candidate = self.m_edit.clone();
                 candidate.ctx = candidate.ctx.trim().to_string();
@@ -959,7 +1029,7 @@ impl App {
                             self.m_edit.api_key = m.params.api_key.clone();
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
                         }
-                    } else if self.autosave_ready(ui.ctx()) {
+                    } else if !mut_busy && self.autosave_ready(ui.ctx()) {
                         let synced_params = candidate.clone();
                         if let Some(idx) =
                             self.model_store.models.iter().position(|x| x.name == m.name)

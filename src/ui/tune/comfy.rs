@@ -1,6 +1,7 @@
 //! ComfyUI / SD 脚本调参页与工作流启动项生成。
 
 use crate::*;
+use egui_phosphor::regular as icons;
 
 impl App {
     /// 调参页：win11 式表单（开关 + 输入框），默认加载脚本原值，改动标黄。
@@ -10,6 +11,7 @@ impl App {
     /// 原脚本不动（生成 scripts/.lan 下的副本），所以随时能改回来。
     pub(crate) fn comfy_tab(&mut self, ui: &mut egui::Ui, s: &ModelScript) -> Option<String> {
         egui::ScrollArea::vertical()
+            .id_salt("comfy_tune_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| self.comfy_tab_inner(ui, s))
             .inner
@@ -24,18 +26,30 @@ impl App {
         }
         let p = self.comfy_edit.clone();
 
-        ui.label(
-            egui::RichText::new(i18n::t(
-                "ComfyUI 自己的启动优化参数（切到 --help 里实际存在的那些）。留「默认」= 不加参数；保存后下次启动生效，原脚本不会被改动。",
-            ))
-            .weak(),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(i18n::t(
+                    "ComfyUI 自己的启动优化参数（切到 --help 里实际存在的那些）。留「默认」= 不加参数；保存后下次启动生效，原脚本不会被改动。",
+                ))
+                .weak(),
+            )
+            .wrap(),
         );
         ui.add_space(6.0);
 
+        let comfy_mut_busy = self.engine_action_busy()
+            || self.engine_job.running
+            || self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+            || self.bench_running;
+        ui.add_enabled_ui(!comfy_mut_busy, |ui| {
         egui::Grid::new("comfy_grid")
             .num_columns(2)
             .spacing([12.0, 10.0])
             .show(ui, |ui| {
+                let combo_w = (ui.available_width() - 120.0).clamp(120.0, 220.0);
                 ui.label(i18n::t("显存模式"));
                 egui::ComboBox::from_id_salt("cvram")
                     .selected_text(if p.vram.is_empty() {
@@ -43,7 +57,7 @@ impl App {
                     } else {
                         p.vram.as_str()
                     })
-                    .width(220.0)
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.comfy_edit.vram, String::new(), i18n::t("默认（自动）"));
                         ui.selectable_value(&mut self.comfy_edit.vram, "highvram".into(), i18n::t("--highvram 全进显存"));
@@ -69,7 +83,7 @@ impl App {
                     } else {
                         p.attention.as_str()
                     })
-                    .width(220.0)
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.comfy_edit.attention, String::new(), i18n::t("默认"));
                         ui.selectable_value(&mut self.comfy_edit.attention, "pytorch".into(), "--use-pytorch-cross-attention");
@@ -90,7 +104,7 @@ impl App {
                         "classic" => "--cache-classic",
                         _ => i18n::t("默认"),
                     })
-                    .width(220.0)
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.comfy_edit.cache, String::new(), i18n::t("默认"));
                         ui.selectable_value(&mut self.comfy_edit.cache, "ram".into(), "--cache-ram");
@@ -107,7 +121,7 @@ impl App {
                     } else {
                         p.vae.as_str()
                     })
-                    .width(220.0)
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.comfy_edit.vae, String::new(), i18n::t("默认"));
                         ui.selectable_value(&mut self.comfy_edit.vae, "fp16".into(), i18n::t("--fp16-vae（省显存）"));
@@ -124,7 +138,7 @@ impl App {
                     } else {
                         p.preview.as_str()
                     })
-                    .width(220.0)
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.comfy_edit.preview, String::new(), i18n::t("默认"));
                         ui.selectable_value(&mut self.comfy_edit.preview, "none".into(), "--preview-method none");
@@ -141,7 +155,7 @@ impl App {
                         "off" => "--disable-cuda-malloc",
                         _ => i18n::t("默认"),
                     })
-                    .width(220.0)
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.comfy_edit.cuda_malloc, String::new(), i18n::t("默认"));
                         ui.selectable_value(&mut self.comfy_edit.cuda_malloc, "on".into(), "--cuda-malloc");
@@ -150,7 +164,7 @@ impl App {
                 ui.end_row();
 
                 ui.label(i18n::t("其他开关"));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.comfy_edit.fast, "--fast");
                     ui.checkbox(&mut self.comfy_edit.no_smart_memory, "--disable-smart-memory");
                     ui.checkbox(&mut self.comfy_edit.async_offload, "--async-offload");
@@ -162,27 +176,46 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.comfy_edit.extra)
                         .hint_text(i18n::t("原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend"))
-                        .desired_width(ui.available_width().clamp(180.0, 430.0)),
+                        .desired_width(ui.available_width().clamp(80.0, 430.0)),
                 );
                 ui.end_row();
             });
+        });
 
         let args = self.comfy_edit.to_args();
+        let dark = ui.visuals().dark_mode;
         ui.add_space(8.0);
-        ui.label(egui::RichText::new(i18n::t("将要追加到启动行：")).weak());
-        ui.label(
-            egui::RichText::new(if args.is_empty() {
-                i18n::t("（无参数，按原脚本启动）").to_string()
-            } else {
-                args.clone()
-            })
-            .monospace()
-            .color(egui::Color32::from_rgb(80, 160, 220)),
-        );
+        theme::card(ui, |ui| {
+            ui.label(egui::RichText::new(i18n::t("将要追加到启动行：")).weak().size(11.5));
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(if args.is_empty() {
+                        i18n::t("（无参数，按原脚本启动）").to_string()
+                    } else {
+                        args.clone()
+                    })
+                    .monospace()
+                    .color(if args.is_empty() {
+                        ui.visuals().weak_text_color()
+                    } else {
+                        theme::readable_accent(theme::ACCENT, dark)
+                    }),
+                )
+                .wrap(),
+            );
+        });
         ui.add_space(8.0);
         let mut out: Option<String> = None;
-        ui.horizontal(|ui| {
-            if ui.button(i18n::t("保存参数")).clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled_ui(!comfy_mut_busy, |ui| {
+                    theme::small_icon_button(ui, icons::FLOPPY_DISK, i18n::t("保存参数"), true)
+                })
+                .inner
+                .on_disabled_hover_text(i18n::t("引擎或后台任务执行中，请稍候"))
+                .clicked()
+            {
                 let reserve_trim = self.comfy_edit.reserve.trim();
                 let reserve_ok = reserve_trim.is_empty()
                     || reserve_trim
@@ -192,92 +225,119 @@ impl App {
                 if !reserve_ok {
                     self.set_msg(i18n::t("预留显存需为非负数字（如 1.5），留空为默认"), true);
                 } else {
-                    let clean_args = args.replace(['\r', '\n'], " ");
-                    out = Some(clean_args);
+                    let clean_args: String = args
+                        .chars()
+                        .map(|c| if c.is_control() { ' ' } else { c })
+                        .collect();
+                    out = Some(clean_args.trim().to_string());
                 }
             }
-            if ui.button(i18n::t("清空")).clicked() {
+            if ui
+                .add_enabled_ui(!comfy_mut_busy, |ui| {
+                    theme::small_icon_button(ui, icons::X, i18n::t("清空"), false)
+                })
+                .inner
+                .on_disabled_hover_text(i18n::t("引擎或后台任务执行中，请稍候"))
+                .clicked()
+            {
                 self.comfy_edit = script::ComfyParams::default();
                 out = Some(String::new());
             }
-            ui.label(egui::RichText::new(i18n::t("保存后需要重新启动该脚本才生效")).weak());
+            ui.add(egui::Label::new(egui::RichText::new(i18n::t("保存后需要重新启动该脚本才生效")).weak()).wrap());
         });
 
         // ---- 工作流：选中一个就生成独立启动项 ----
         ui.add_space(10.0);
-        ui.separator();
-        ui.label(egui::RichText::new(i18n::t("工作流")).strong());
-        ui.label(
-            egui::RichText::new(i18n::t(
-                "选一个工作流生成独立条目：启动它就是启动 ComfyUI，并在浏览器里直接打开这个工作流。",
-            ))
-            .weak()
-            .size(11.0),
-        );
-        let root = self.config.comfy_path.clone();
-        if self.comfy_wf_root != root {
-            self.comfy_wf_root = root.clone();
-            self.comfy_wf = script::list_comfy_workflows(&root);
-            self.comfy_wf_sel = 0;
-        }
-        ui.horizontal(|ui| {
-            if ui.button(i18n::t("扫描工作流")).clicked() {
-                self.comfy_wf = script::list_comfy_workflows(&self.config.comfy_path);
-                self.comfy_wf_sel = 0;
-            }
-            let cur = self
-                .comfy_wf
-                .get(self.comfy_wf_sel)
-                .map(|w| w.name.clone())
-                .unwrap_or_else(|| {
-                    if self.config.comfy_path.trim().is_empty() {
-                        i18n::t("（先在设置里填 ComfyUI 目录）").to_string()
-                    } else {
-                        i18n::t("（没扫到工作流）").to_string()
-                    }
-                });
-            egui::ComboBox::from_id_salt("comfy_wf_sel")
-                .selected_text(cur)
-                .width((ui.available_width() - 180.0).clamp(160.0, 380.0))
-                .show_ui(ui, |ui| {
-                    let n = self.comfy_wf.len();
-                    for i in 0..n {
-                        let name = self.comfy_wf[i].name.clone();
-                        ui.selectable_value(&mut self.comfy_wf_sel, i, name);
-                    }
-                });
-            let picked = self.comfy_wf.get(self.comfy_wf_sel).cloned();
-            let can = picked.is_some();
-            if ui
-                .add_enabled(can, egui::Button::new(i18n::t("生成为启动项")))
-                .clicked()
-            {
-                if let Some(w) = picked {
-                    match script::make_workflow_script(s, &w.file, &w.name, &self.scripts) {
-                        Ok(path) => {
-                            let fname = path
-                                .file_name()
-                                .and_then(|x| x.to_str())
-                                .unwrap_or("")
-                                .to_string();
-                            self.set_msg(
-                                crate::tf!("已生成启动项：{}（启动后自动打开该工作流）", fname),
-                                false,
-                            );
-                            self.refresh();
-                        }
-                        Err(e) => self.set_msg(crate::tf!("生成失败：{}", e), true),
-                    }
-                }
-            }
-        });
-        if !self.comfy_wf.is_empty() {
-            ui.label(
-                egui::RichText::new(crate::tf!("共扫到 {} 个工作流", self.comfy_wf.len()))
+        theme::card(ui, |ui| {
+            ui.label(egui::RichText::new(i18n::t("工作流")).strong());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(i18n::t(
+                        "选一个工作流生成独立条目：启动它就是启动 ComfyUI，并在浏览器里直接打开这个工作流。",
+                    ))
                     .weak()
                     .size(11.0),
+                )
+                .wrap(),
             );
-        }
+            ui.add_space(4.0);
+            let root = self.config.comfy_path.clone();
+            if self.comfy_wf_root != root {
+                self.comfy_wf_root = root.clone();
+                self.comfy_wf = script::list_comfy_workflows(&root);
+                self.comfy_wf_sel = 0;
+            }
+            ui.horizontal_wrapped(|ui| {
+                if theme::small_icon_button(ui, icons::ARROWS_CLOCKWISE, i18n::t("扫描工作流"), false).clicked() {
+                    self.comfy_wf = script::list_comfy_workflows(&self.config.comfy_path);
+                    self.comfy_wf_sel = 0;
+                }
+                let cur = self
+                    .comfy_wf
+                    .get(self.comfy_wf_sel)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_else(|| {
+                        if self.config.comfy_path.trim().is_empty() {
+                            i18n::t("（先在设置里填 ComfyUI 目录）").to_string()
+                        } else {
+                            i18n::t("（没扫到工作流）").to_string()
+                        }
+                    });
+                let wf_w = (ui.available_width() - 180.0)
+                    .clamp(80.0, 380.0)
+                    .min(ui.available_width().max(80.0));
+                egui::ComboBox::from_id_salt("comfy_wf_sel")
+                    .selected_text(cur)
+                    .width(wf_w)
+                    .show_ui(ui, |ui| {
+                        let n = self.comfy_wf.len();
+                        for i in 0..n {
+                            let name = self.comfy_wf[i].name.clone();
+                            ui.selectable_value(&mut self.comfy_wf_sel, i, name);
+                        }
+                    });
+                let picked = self.comfy_wf.get(self.comfy_wf_sel).cloned();
+                let can = picked.is_some() && !comfy_mut_busy;
+                if ui
+                    .add_enabled_ui(can, |ui| {
+                        theme::small_soft_accent_button(ui, icons::PLUS_CIRCLE, i18n::t("生成为启动项"))
+                    })
+                    .inner
+                    .on_disabled_hover_text(if comfy_mut_busy {
+                        i18n::t("引擎或后台任务执行中，请稍候")
+                    } else {
+                        i18n::t("请先扫描并选择一个工作流")
+                    })
+                    .clicked()
+                {
+                    if let Some(w) = picked {
+                        match script::make_workflow_script(s, &w.file, &w.name, &self.scripts) {
+                            Ok(path) => {
+                                let fname = path
+                                    .file_name()
+                                    .and_then(|x| x.to_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                self.set_msg(
+                                    crate::tf!("已生成启动项：{}（启动后自动打开该工作流）", fname),
+                                    false,
+                                );
+                                self.refresh();
+                            }
+                            Err(e) => self.set_msg(crate::tf!("生成失败：{}", e), true),
+                        }
+                    }
+                }
+            });
+            if !self.comfy_wf.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(crate::tf!("共扫到 {} 个工作流", self.comfy_wf.len()))
+                        .weak()
+                        .size(11.0),
+                );
+            }
+        });
         out
     }
 

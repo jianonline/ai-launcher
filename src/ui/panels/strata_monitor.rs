@@ -231,17 +231,27 @@ impl StrataStreamHandle {
         self.seq.load(Ordering::Acquire)
     }
 
-    fn is_unsupported(&self, key: &str) -> bool {
+    fn endpoint_key(key: &str, port: &str) -> String {
+        format!("{key}@{port}")
+    }
+
+    fn is_unsupported(&self, ep_key: &str) -> bool {
         self.unsupported_keys
-            .get(key)
+            .get(ep_key)
             .is_some_and(|t| t.elapsed() < SSE_UNSUPPORTED_COOLDOWN)
     }
 
     /// 手动刷新时清除退避与不支持标记，立即重连 SSE。
     pub(crate) fn force_reconnect(&mut self, key: &str) {
         self.stop();
-        self.unsupported_keys.remove(key);
-        if self.retry_after.as_ref().is_some_and(|(k, _)| k == key) {
+        let prefix = format!("{key}@");
+        self.unsupported_keys
+            .retain(|k, _| k != key && !k.starts_with(&prefix));
+        if self
+            .retry_after
+            .as_ref()
+            .is_some_and(|(k, _)| k == key || k.starts_with(&prefix))
+        {
             self.retry_after = None;
         }
     }
@@ -256,16 +266,19 @@ impl StrataStreamHandle {
         fails: &Arc<AtomicU32>,
     ) {
         let key = target.cache_key();
-        let port = script::normalize_port_token(target.port());
+        let port = script::normalize_port_token(&target.port());
         if port.is_empty() {
             self.stop();
             return;
         }
 
+        let ep_key = Self::endpoint_key(&key, &port);
+
         // 先回收已退出的旧线程状态
         if self.active_key.is_some() && self.thread_done.load(Ordering::Acquire) {
             let old_key = self.active_key.take().unwrap_or_default();
-            self.active_port.clear();
+            let old_port = std::mem::take(&mut self.active_port);
+            let old_ep = Self::endpoint_key(&old_key, &old_port);
             self.connected.store(false, Ordering::Relaxed);
             let reason_opt = self.stop_reason.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(reason) = reason_opt {
@@ -275,11 +288,11 @@ impl StrataStreamHandle {
                             self.unsupported_keys
                                 .retain(|_, t| t.elapsed() < SSE_UNSUPPORTED_COOLDOWN);
                         }
-                        self.unsupported_keys.insert(old_key, Instant::now());
+                        self.unsupported_keys.insert(old_ep, Instant::now());
                     }
                     script::StrataStreamStop::AuthRequired => {
-                        self.retry_after = Some((old_key.clone(), Instant::now() + SSE_AUTH_RETRY));
-                        if old_key == key {
+                        self.retry_after = Some((old_ep, Instant::now() + SSE_AUTH_RETRY));
+                        if old_key == key && old_port == port {
                             let mut cg = cache.lock().unwrap_or_else(|e| e.into_inner());
                             *cg = Some((
                                 old_key,
@@ -292,7 +305,7 @@ impl StrataStreamHandle {
                     }
                     script::StrataStreamStop::Disconnected => {
                         self.retry_after =
-                            Some((old_key, Instant::now() + SSE_DISCONNECT_RETRY));
+                            Some((old_ep, Instant::now() + SSE_DISCONNECT_RETRY));
                     }
                     script::StrataStreamStop::Cancelled => {}
                 }
@@ -312,11 +325,11 @@ impl StrataStreamHandle {
             self.stop();
         }
 
-        if self.is_unsupported(&key) {
+        if self.is_unsupported(&ep_key) {
             return;
         }
         if let Some((rk, until)) = &self.retry_after {
-            if rk == &key && Instant::now() < *until {
+            if rk == &ep_key && Instant::now() < *until {
                 return;
             }
         }
@@ -547,6 +560,13 @@ impl StrataMonitorHistory {
         if !snap.activity_events.is_empty() {
             let has_seq = snap.activity_events.iter().any(|e| e.seq > 0);
             if has_seq {
+                // 无 instance_id 的旧版服务端重启时，事件 seq 会从 1 重新计数；
+                // 若本帧最大 seq 小于已记录的 last_event_seq，判定为服务端重启并重置事件游标。
+                let max_frame_seq = snap.activity_events.iter().map(|e| e.seq).max().unwrap_or(0);
+                if snap.instance_id.is_empty() && max_frame_seq > 0 && max_frame_seq < self.last_event_seq {
+                    self.last_event_seq = 0;
+                    self.merged_events.clear();
+                }
                 let mut newer: Vec<&script::StrataActivityEvent> = snap
                     .activity_events
                     .iter()
@@ -607,10 +627,11 @@ impl StrataMonitorTarget {
         }
     }
 
-    pub(crate) fn port(&self) -> &str {
+    pub(crate) fn port(&self) -> String {
         match self {
-            StrataMonitorTarget::Script(s) => s.port.as_str(),
-            StrataMonitorTarget::Model { port, .. } => port.as_str(),
+            StrataMonitorTarget::Script(s) => script::port_override_for(&script::script_key(s))
+                .unwrap_or_else(|| s.port.clone()),
+            StrataMonitorTarget::Model { port, .. } => port.clone(),
         }
     }
 
@@ -967,5 +988,32 @@ mod tests {
         assert_eq!(h.merged_events.len(), MAX_ACTIVITY_EVENTS);
         assert_eq!(h.merged_events.front().unwrap().kind, "ev-9");
         assert_eq!(h.merged_events.back().unwrap().kind, "ev-40");
+    }
+
+    #[test]
+    fn test_strata_monitor_history_resets_event_seq_on_restart_without_instance_id() {
+        let mut h = StrataMonitorHistory::default();
+        let t0 = Instant::now();
+        let mut snap = script::StrataSnapshot {
+            activity_events: vec![script::StrataActivityEvent {
+                seq: 50,
+                kind: "old".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        h.ingest("s:legacy", Some(t0), None, &snap, t0);
+        assert_eq!(h.merged_events.len(), 1);
+        assert_eq!(h.merged_events.back().unwrap().seq, 50);
+
+        // 服务端重启后无 instance_id，事件 seq 回落到 1..2，应自动重置而非永久冻结
+        snap.activity_events = vec![
+            script::StrataActivityEvent { seq: 1, kind: "restarted-1".to_string(), ..Default::default() },
+            script::StrataActivityEvent { seq: 2, kind: "restarted-2".to_string(), ..Default::default() },
+        ];
+        let t1 = t0 + Duration::from_secs(2);
+        h.ingest("s:legacy", Some(t1), None, &snap, t1);
+        let seqs: Vec<u64> = h.merged_events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
     }
 }

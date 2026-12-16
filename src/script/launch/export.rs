@@ -111,7 +111,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
         }
     }
 
-    let requested_port = model.port.trim();
+    let requested_port = normalize_port_token(&model.port);
     let port = match requested_port.parse::<u16>() {
         Ok(value) if value > 0 => value.to_string(),
         _ => model_default_port(model).to_string(),
@@ -632,6 +632,24 @@ mod launch_export_tests {
         assert!(sh.contains("llama-server"), "{sh}");
         assert!(!sh.contains("strata launch"), "{sh}");
         assert!(!sh.contains("int8"), "{sh}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_export_normalizes_leading_colon_port() {
+        let base = std::env::temp_dir().join(format!("ai_launcher_export_colon_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let m = LlamaModel {
+            name: "ColonPort".into(),
+            path: "/models/m.gguf".into(),
+            port: ":8095".into(),
+            ..Default::default()
+        };
+        let sh_path = export_model_to_script_in(&base, false, "/opt/llama", "", &m).unwrap();
+        let sh = std::fs::read_to_string(&sh_path).unwrap();
+        assert!(sh.contains("# @port 8095"), "{sh}");
+        assert!(sh.contains("PORT=\"${PORT:-8095}\""), "{sh}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

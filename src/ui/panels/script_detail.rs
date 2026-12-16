@@ -17,10 +17,13 @@ impl App {
         let th = theme::Theme::from_ctx(ui.ctx());
         let no = format!("{}{}", script::no_prefix(s.kind), s.num);
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(crate::tf!("{} 号 · {}", no, s.name))
-                    .size(20.0)
-                    .strong(),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(crate::tf!("{} 号 · {}", no, s.name))
+                        .size(20.0)
+                        .strong(),
+                )
+                .wrap(),
             );
             let (st_kind, st_lbl) = if s.running {
                 (theme::StatusKind::Running, i18n::t("运行中"))
@@ -34,14 +37,14 @@ impl App {
         });
         let subtitle = if s.kind == ScriptKind::Strata {
             if let Some(ref si) = s.strata_series {
-                crate::tf!("Strata · {} ({}) · 端口 {}", si.series, si.component, s.port)
+                format!("Strata · {} ({})", si.series, si.component)
             } else {
-                crate::tf!("{} · 端口 {}", s.kind.label(), s.port)
+                s.kind.label().to_string()
             }
         } else {
-            crate::tf!("{} · 端口 {}", s.kind.label(), s.port)
+            s.kind.label().to_string()
         };
-        ui.label(egui::RichText::new(subtitle).weak());
+        ui.label(egui::RichText::new(subtitle).weak().size(12.0));
         let linked_model_info: Option<(String, bool, bool, String)> = self
             .find_linked_model_for_script(ctx, &s)
             .cloned()
@@ -51,20 +54,33 @@ impl App {
             });
         if let Some((ref lm_name, lm_r, lm_l, ref lm_p)) = linked_model_info {
             let mut jump_to_model = false;
-            ui.add_space(2.0);
+            ui.add_space(3.0);
             ui.horizontal_wrapped(|ui| {
                 theme::chip(
                     ui,
                     &crate::tf!("关联模型库：{}", lm_name),
-                    egui::Color32::from_rgb(120, 170, 255),
+                    theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), th.dark),
                 );
-                if ui.small_button(i18n::t("跳转模型库")).clicked() {
+                if theme::small_soft_accent_button(
+                    ui,
+                    egui_phosphor::regular::ARROW_SQUARE_OUT,
+                    i18n::t("跳转模型库"),
+                )
+                .clicked()
+                {
                     jump_to_model = true;
                 }
                 if !s.running && !s.loading && (lm_r || lm_l) {
-                    ui.colored_label(
-                        theme::WARN,
-                        crate::tf!("同模型正通过模型库「{}」运行中（:{}）", lm_name, lm_p),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(crate::tf!(
+                                "同模型正通过模型库「{}」运行中（:{}）",
+                                lm_name,
+                                lm_p
+                            ))
+                            .color(theme::readable_accent(theme::WARN, th.dark)),
+                        )
+                        .wrap(),
                     );
                 }
             });
@@ -76,59 +92,17 @@ impl App {
                 return;
             }
         }
-        // 状态栏卡片已收归「监测」页；此处仅保留 Strata 后台探活与「复制 API Token」按钮。
-        if s.kind == ScriptKind::Strata && (s.running || s.loading) {
+        // 状态栏卡片已收归「监测」页；此处保留 Strata 后台探活
+        if s.kind == ScriptKind::Strata && s.running {
             let cur_skey = script::script_key(&s);
-            if s.running && !self.strata_stream.is_connected_for(&cur_skey) {
+            if !self.strata_stream.is_connected_for(&cur_skey) {
                 self.spawn_strata_probe(ui.ctx(), &s);
-            }
-            ui.add_space(6.0);
-            let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
-            if ui
-                .add_enabled_ui(!bg_busy, |ui| {
-                    theme::small_icon_button(
-                        ui,
-                        egui_phosphor::regular::COPY,
-                        i18n::t("复制 API Token"),
-                        false,
-                    )
-                })
-                .inner
-                .clicked()
-            {
-                let global = script::global_strata_api_key();
-                let g_trim = global.trim();
-                let fixed = script::read_meta(&s.path, "@api_key").unwrap_or_default();
-                let f_trim = fixed.trim();
-                if !g_trim.is_empty() && script::valid_api_key(g_trim) {
-                    let k = g_trim.to_string();
-                    ui.ctx().copy_text(k.clone());
-                    self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
-                } else if !f_trim.is_empty() && script::valid_api_key(f_trim) {
-                    let k = f_trim.to_string();
-                    ui.ctx().copy_text(k.clone());
-                    self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
-                } else {
-                    let s_clone = s.clone();
-                    if self.spawn_bg_ui(ui.ctx(), move || match script::resolve_strata_api_key(&s_clone) {
-                        Some(k) => BgUiResult::CopyText {
-                            msg: crate::tf!("已复制 API Token：{}", k),
-                            text: k,
-                        },
-                        None => BgUiResult::Toast {
-                            msg: i18n::t("取不到 API Token：该模型还没启动过（或脚本里没有 --save-preset），先启动模型再复制").to_string(),
-                            err: true,
-                        },
-                    }) {
-                        self.set_msg(i18n::t("正在读取 API Token…"), false);
-                    }
-                }
             }
         }
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // 操作按钮（加大）
+        // 操作按钮栏（主操作 | 分隔线 | 次操作）
         let paths = script::LaunchPaths {
             llama: script::llama_dir_resolved(&self.config.llama_path),
             sd: self.config.sd_path.clone(),
@@ -139,27 +113,29 @@ impl App {
         };
         *switch_paths = Some(paths.clone());
         let action_busy = self.engine_action_busy();
+        let ab_busy = self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst);
         let tune_or_bench_busy = self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
             || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
-            || self.bench_running;
+            || ab_busy
+            || self.bench_running
+            || self.engine_job.running;
         ui.horizontal_wrapped(|ui| {
             use egui_phosphor::regular as icons;
             if s.running || s.loading {
                 if ui
-                    .add_enabled_ui(!action_busy, |ui| {
+                    .add_enabled_ui(!action_busy && !tune_or_bench_busy, |ui| {
                         theme::danger_button_sized(
                             ui,
                             icons::STOP_CIRCLE,
                             i18n::t("停止"),
-                            egui::vec2(116.0, 38.0),
+                            egui::vec2(110.0, 36.0),
                         )
                     })
                     .inner
+                    .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
                     .clicked()
-                    && !self
-                        .ab_bench_busy
-                        .load(std::sync::atomic::Ordering::SeqCst)
+                    && !tune_or_bench_busy
                     && !self
                         .switch_busy
                         .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -183,12 +159,11 @@ impl App {
                         });
                     }
                 if s.running
-                    && theme::icon_button_sized(
+                    && theme::soft_accent_button_sized(
                         ui,
                         icons::ARROW_SQUARE_OUT,
                         i18n::t("打开网页"),
-                        false,
-                        egui::vec2(116.0, 38.0),
+                        egui::vec2(110.0, 36.0),
                     )
                     .clicked()
                 {
@@ -203,7 +178,7 @@ impl App {
                         icons::PLAY,
                         i18n::t("启动"),
                         true,
-                        egui::vec2(116.0, 38.0),
+                        egui::vec2(110.0, 36.0),
                     )
                 })
                 .inner
@@ -282,6 +257,7 @@ impl App {
                     });
                 }
             }
+            theme::btn_divider(ui);
             if ui
                 .add_enabled_ui(!action_busy && !tune_or_bench_busy, |ui| {
                     theme::icon_button_sized(
@@ -289,17 +265,59 @@ impl App {
                         icons::SWAP,
                         i18n::t("切换到此"),
                         false,
-                        egui::vec2(116.0, 38.0),
+                        egui::vec2(110.0, 36.0),
                     )
                 })
                 .inner
+                .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
                 .clicked()
             {
                 // 真正的「先停别的、只留它」在闭包外面做（这里借不到 self.scripts 的写权限）
                 *switch_to = Some(s.path.clone());
             }
-            if action_busy || tune_or_bench_busy {
-                ui.spinner();
+            if s.kind == ScriptKind::Strata && (s.running || s.loading) {
+                let bg_busy = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+                if ui
+                    .add_enabled_ui(!bg_busy, |ui| {
+                        theme::icon_button_sized(
+                            ui,
+                            icons::COPY,
+                            i18n::t("复制 API Token"),
+                            false,
+                            egui::vec2(138.0, 36.0),
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    let global = script::global_strata_api_key();
+                    let g_trim = global.trim();
+                    let fixed = script::read_meta(&s.path, "@api_key").unwrap_or_default();
+                    let f_trim = fixed.trim();
+                    if !g_trim.is_empty() && script::valid_api_key(g_trim) {
+                        let k = g_trim.to_string();
+                        ui.ctx().copy_text(k.clone());
+                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                    } else if !f_trim.is_empty() && script::valid_api_key(f_trim) {
+                        let k = f_trim.to_string();
+                        ui.ctx().copy_text(k.clone());
+                        self.set_msg(crate::tf!("已复制 API Token：{}", k), false);
+                    } else {
+                        let s_clone = s.clone();
+                        if self.spawn_bg_ui(ui.ctx(), move || match script::resolve_strata_api_key(&s_clone) {
+                            Some(k) => BgUiResult::CopyText {
+                                msg: crate::tf!("已复制 API Token：{}", k),
+                                text: k,
+                            },
+                            None => BgUiResult::Toast {
+                                msg: i18n::t("取不到 API Token：该模型还没启动过（或脚本里没有 --save-preset），先启动模型再复制").to_string(),
+                                err: true,
+                            },
+                        }) {
+                            self.set_msg(i18n::t("正在读取 API Token…"), false);
+                        }
+                    }
+                }
             }
             // 出图类脚本：直接开它的出图文件夹
             if matches!(s.kind, script::ScriptKind::Sd | script::ScriptKind::Diffusers) {
@@ -312,7 +330,7 @@ impl App {
                     icons::FOLDER_OPEN,
                     i18n::t("出图文件夹"),
                     false,
-                    egui::vec2(130.0, 38.0),
+                    egui::vec2(126.0, 36.0),
                 )
                     .on_hover_text(if out_dir.is_empty() {
                         i18n::t("先在设置里填 ComfyUI 目录，或指定出图目录").to_string()
@@ -327,6 +345,9 @@ impl App {
                     });
                 }
             }
+            if action_busy || tune_or_bench_busy {
+                ui.spinner();
+            }
         });
 
         if !s.running && !s.loading {
@@ -336,7 +357,9 @@ impl App {
 
         match self.tab {
             Tab::Detail => {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("script_detail_scroll")
+                    .show(ui, |ui| {
                     // 接口与端口配置卡片
                     let api_suffix = if matches!(s.kind, ScriptKind::Sd | ScriptKind::Diffusers) {
                         "/"
@@ -346,10 +369,15 @@ impl App {
                     let api_url = format!("http://127.0.0.1:{}{}", s.port, api_suffix);
                     theme::card(ui, |ui| {
                         use egui_phosphor::regular as icons;
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new(i18n::t("接口地址")).weak());
                             if ui
-                                .selectable_label(false, egui::RichText::new(&api_url).monospace().color(egui::Color32::from_rgb(120, 170, 255)))
+                                .selectable_label(
+                                    false,
+                                    egui::RichText::new(&api_url)
+                                        .monospace()
+                                        .color(theme::readable_accent(theme::ACCENT, th.dark)),
+                                )
                                 .on_hover_text(i18n::t("点击复制"))
                                 .clicked()
                             {
@@ -363,14 +391,14 @@ impl App {
                                     .lan_port_for(s.kind)
                                     .unwrap_or_else(|| s.port.clone());
                                 let lan_url = format!("http://{}:{}{}", ip, lp, api_suffix);
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(egui::RichText::new(i18n::t("局域网")).weak());
                                     if ui
                                         .selectable_label(
                                             false,
                                             egui::RichText::new(&lan_url)
                                                 .monospace()
-                                                .color(egui::Color32::from_rgb(120, 170, 255)),
+                                                .color(theme::readable_accent(theme::ACCENT, th.dark)),
                                         )
                                         .on_hover_text(i18n::t("点击复制"))
                                         .clicked()
@@ -382,8 +410,21 @@ impl App {
                             }
                         }
 
-                        ui.horizontal(|ui| {
-                            if theme::small_icon_button(ui, icons::PENCIL_SIMPLE, i18n::t("改名"), false).clicked() {
+                        let script_key = script::script_key(&s);
+                        let script_locked = s.running
+                            || s.loading
+                            || self.launching.contains(&script_key)
+                            || action_busy
+                            || tune_or_bench_busy;
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled_ui(!script_locked, |ui| {
+                                    theme::small_icon_button(ui, icons::PENCIL_SIMPLE, i18n::t("改名"), false)
+                                })
+                                .inner
+                                .on_disabled_hover_text(i18n::t("运行中或操作进行中，不能改名"))
+                                .clicked()
+                            {
                                 self.editing = Some(SelectedItem::Script(s.path.clone()));
                                 self.editing_buf = s.name.clone();
                                 self.edit_focus = true;
@@ -397,28 +438,37 @@ impl App {
                         });
 
                         // 端口修改（跨帧持久缓冲，避免每帧 clone 覆盖用户输入）
-                        let port_key = script::script_key(&s);
-                        if self.edit_script_port_key.as_deref() != Some(port_key.as_str()) {
-                            self.edit_script_port_key = Some(port_key);
+                        if self.edit_script_port_key.as_deref() != Some(script_key.as_str()) {
+                            self.edit_script_port_key = Some(script_key.clone());
                             self.edit_script_port = script::configured_port(&s);
                         }
                         ui.horizontal_wrapped(|ui| {
+                            let port_locked = script_locked;
                             ui.label(egui::RichText::new(i18n::t("端口")).weak());
-                            let resp = ui.add(
+                            let resp = ui.add_enabled(
+                                !port_locked,
                                 egui::TextEdit::singleline(&mut self.edit_script_port)
                                     .desired_width(80.0),
                             );
                             let mut do_save_port = false;
-                            if theme::small_icon_button(ui, icons::FLOPPY_DISK, i18n::t("保存端口"), false).clicked() {
+                            if ui
+                                .add_enabled_ui(!port_locked, |ui| {
+                                    theme::small_icon_button(ui, icons::FLOPPY_DISK, i18n::t("保存端口"), false)
+                                })
+                                .inner
+                                .on_disabled_hover_text(i18n::t("运行中或操作进行中，不能修改端口"))
+                                .clicked()
+                            {
                                 do_save_port = true;
                             }
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if !port_locked
+                                && resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
                                 do_save_port = true;
                             }
                             if do_save_port {
-                                if let Some(n) = self
-                                    .edit_script_port
-                                    .trim()
+                                if let Some(n) = script::normalize_port_token(&self.edit_script_port)
                                     .parse::<u16>()
                                     .ok()
                                     .filter(|&n| n > 0)
@@ -464,14 +514,22 @@ impl App {
 
                     ui.add_space(6.0);
                     if let Some(reason) = script_health_cached(ctx, &s.path, s.kind) {
-                        theme::card_bordered(ui, theme::ERR, |ui| {
+                        theme::card_bordered(ui, theme::readable_accent(theme::ERR, th.dark), |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.colored_label(
-                                    theme::ERR,
-                                    crate::tf!("⚠ 检测到脚本引用已失效：{}", reason),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(crate::tf!("⚠ 检测到脚本引用已失效：{}", reason))
+                                            .color(theme::readable_accent(theme::ERR, th.dark)),
+                                    )
+                                    .wrap(),
                                 );
                                 if matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata)
-                                    && ui.small_button(i18n::t("去调参修复")).clicked()
+                                    && theme::small_soft_accent_button(
+                                        ui,
+                                        egui_phosphor::regular::WRENCH,
+                                        i18n::t("去调参修复"),
+                                    )
+                                    .clicked()
                                 {
                                     self.tab = Tab::Tune;
                                 }
@@ -484,7 +542,7 @@ impl App {
                         for (k, v) in s.details() {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new(k).weak());
-                            ui.monospace(v);
+                            ui.add(egui::Label::new(egui::RichText::new(v).monospace().size(11.5)).wrap());
                         });
                     }
                     if s.kind == ScriptKind::Strata {
@@ -504,30 +562,45 @@ impl App {
                             let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new(i18n::t("Strata 配置文件")).weak());
-                                ui.monospace(cfg_path.display().to_string());
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(cfg_path.display().to_string())
+                                            .monospace()
+                                            .size(11.5),
+                                    )
+                                    .wrap(),
+                                );
                             });
                             ui.horizontal_wrapped(|ui| {
+                                use egui_phosphor::regular as icons;
                                 if exists {
-                                    if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                                    if theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("打开所在位置"), false).clicked() {
                                         match script::reveal_file(&cfg_path) {
                                             Ok(m) => self.set_msg(m, false),
                                             Err(e) => self.set_msg(e, true),
                                         }
                                     }
-                                    if ui.small_button(i18n::t("用默认编辑器打开")).clicked() {
+                                    if theme::small_icon_button(ui, icons::FILE_CODE, i18n::t("用默认编辑器打开"), false).clicked() {
                                         match script::open_with_default_app(&cfg_path) {
                                             Ok(m) => self.set_msg(m, false),
                                             Err(e) => self.set_msg(e, true),
                                         }
                                     }
                                 } else {
-                                    ui.colored_label(
-                                        theme::ERR,
-                                        i18n::t("⚠ 配置文件不存在（可能已被移动或删除）"),
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(i18n::t("⚠ 配置文件不存在（可能已被移动或删除）"))
+                                                .color(theme::readable_accent(theme::ERR, th.dark)),
+                                        )
+                                        .wrap(),
                                     );
                                 }
                                 if ui
-                                    .add_enabled(!picking, egui::Button::new(i18n::t("重新指定 JSON")).small())
+                                    .add_enabled_ui(!picking && !s.running && !s.loading && !action_busy && !tune_or_bench_busy, |ui| {
+                                        theme::small_icon_button(ui, icons::SWAP, i18n::t("重新指定 JSON"), false)
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(i18n::t("运行中或操作进行中，暂不可重新指定配置"))
                                     .clicked()
                                 {
                                     let sp = s.path.clone();
@@ -547,9 +620,15 @@ impl App {
                                         for (lbl, cpath, ok) in &comps {
                                             let disp_lbl = companion_display_label(lbl);
                                             let (chip_txt, chip_col) = if *ok {
-                                                (format!("{} ✓", disp_lbl), egui::Color32::from_rgb(70, 200, 120))
+                                                (
+                                                    format!("{} ✓", disp_lbl),
+                                                    theme::readable_accent(egui::Color32::from_rgb(70, 200, 120), th.dark),
+                                                )
                                             } else {
-                                                (crate::tf!("⚠ {} 缺失", disp_lbl), theme::ERR)
+                                                (
+                                                    crate::tf!("⚠ {} 缺失", disp_lbl),
+                                                    theme::readable_accent(theme::ERR, th.dark),
+                                                )
                                             };
                                             theme::chip(ui, &chip_txt, chip_col).on_hover_text(cpath);
                                         }
@@ -558,10 +637,18 @@ impl App {
                             }
                         } else {
                             let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(egui::RichText::new(i18n::t("Strata 配置文件")).weak());
                                 if ui
-                                    .add_enabled(!picking, egui::Button::new(i18n::t("关联 Strata 配置 (.json)")).small())
+                                    .add_enabled_ui(!picking && !s.running && !s.loading && !action_busy && !tune_or_bench_busy, |ui| {
+                                        theme::small_icon_button(
+                                            ui,
+                                            egui_phosphor::regular::LINK_SIMPLE,
+                                            i18n::t("关联 Strata 配置 (.json)"),
+                                            false,
+                                        )
+                                    })
+                                    .inner
                                     .clicked()
                                 {
                                     let sp = s.path.clone();
@@ -590,9 +677,11 @@ impl App {
                             script::ScriptKind::Sd,
                             script::ScriptKind::Diffusers,
                         ] {
-                            let mut resp = theme::pill(ui, k.label(), s.kind == k);
+                            let mut resp = ui
+                                .add_enabled_ui(!kind_locked, |ui| theme::pill(ui, k.label(), s.kind == k))
+                                .inner;
                             resp = if kind_locked {
-                                resp.on_hover_text(i18n::t("运行中不能改分类"))
+                                resp.on_disabled_hover_text(i18n::t("运行中或操作进行中，不能改分类"))
                             } else {
                                 resp.on_hover_text(i18n::t(
                                     "点击把脚本归到该分类（写 @kind 并移动文件）",
@@ -697,7 +786,7 @@ impl App {
                         ui.separator();
                         ui.label(egui::RichText::new(i18n::t("模型文件")).weak());
                         for m in &s.model_files {
-                            ui.monospace(m);
+                            ui.add(egui::Label::new(egui::RichText::new(m).monospace().size(11.5)).wrap());
                         }
                     }
 
@@ -708,17 +797,24 @@ impl App {
                         self.edit_key = Some(note_key.clone());
                         self.edit_note = script::read_meta(&s.path, "@note").unwrap_or_default();
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("备注")).weak());
-                        let note_w = ui.available_width().clamp(200.0, 430.0);
+                        let note_w = (ui.available_width() - 4.0).clamp(120.0, 430.0);
                         ui.add(
                             egui::TextEdit::multiline(&mut self.edit_note)
                                 .desired_rows(2)
                                 .desired_width(note_w),
                         );
                     });
-                    ui.horizontal(|ui| {
-                        if theme::small_icon_button(ui, egui_phosphor::regular::FLOPPY_DISK, i18n::t("保存备注"), false).clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(!kind_locked, |ui| {
+                                theme::small_icon_button(ui, egui_phosphor::regular::FLOPPY_DISK, i18n::t("保存备注"), false)
+                            })
+                            .inner
+                            .on_disabled_hover_text(i18n::t("运行中或操作进行中，不能保存备注"))
+                            .clicked()
+                        {
                             match script::set_meta(&s.path, "@note", &self.edit_note) {
                                 Ok(_) => self.set_msg(i18n::t("备注已保存"), false),
                                 Err(e) => self.set_msg(crate::tf!("保存失败：{}", e), true),
@@ -740,16 +836,21 @@ impl App {
                                 self.refresh_selected_log();
                             }
                         } else if matches!(s.kind, ScriptKind::Llama | ScriptKind::Strata)
-                            && theme::small_icon_button(
-                                ui,
-                                egui_phosphor::regular::FOLDER_PLUS,
-                                i18n::t("转入模型库"),
-                                false,
-                            )
-                            .on_hover_text(i18n::t(
-                                "提取脚本中的主模型、视觉、--shard 与调优参数，一键导入为模型库条目",
-                            ))
-                            .clicked()
+                            && ui
+                                .add_enabled_ui(!action_busy && !tune_or_bench_busy, |ui| {
+                                    theme::small_icon_button(
+                                        ui,
+                                        egui_phosphor::regular::FOLDER_PLUS,
+                                        i18n::t("转入模型库"),
+                                        false,
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(i18n::t(
+                                    "提取脚本中的主模型、视觉、--shard 与调优参数，一键导入为模型库条目",
+                                ))
+                                .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
+                                .clicked()
                         {
                             self.import_script_to_model_store(&s);
                         }

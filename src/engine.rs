@@ -140,7 +140,7 @@ pub fn read_job_checked(prev: &Job) -> Job {
         running,
         kind: v["kind"].as_str().unwrap_or("").to_string(),
         phase: v["phase"].as_str().unwrap_or("").to_string(),
-        pct: v["pct"].as_f64().unwrap_or(0.0) as f32,
+        pct: v["pct"].as_f64().filter(|x| x.is_finite()).unwrap_or(0.0).clamp(0.0, 100.0) as f32,
         detail: v["detail"].as_str().unwrap_or("").to_string(),
         done: v["done"].as_bool().unwrap_or(false),
         ok: v["ok"].as_bool().unwrap_or(false),
@@ -215,7 +215,7 @@ fn read_version_txt(dir: &std::path::Path) -> Option<String> {
 }
 
 fn extract_b_tag(name: &str) -> Option<String> {
-    // 抓第一段独立词边界上的 b<数字>（避免把 sub1 / lib2 误判成 b1 / b2）
+    // 抓第一段独立词边界上的 b<数字>（首尾边界均须为非字母数字，避免把 sub1 / lib2 / 十六进制哈希 b4f9a2 误判为版本号）
     let bytes: Vec<char> = name.chars().collect();
     let mut i = 0;
     while i < bytes.len() {
@@ -225,7 +225,12 @@ fn extract_b_tag(name: &str) -> Option<String> {
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            return Some(bytes[i..j].iter().collect());
+            let end_ok = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+            if end_ok {
+                return Some(bytes[i..j].iter().collect());
+            }
+            i = j;
+            continue;
         }
         i += 1;
     }
@@ -910,10 +915,12 @@ try {{
   $pickRel = $null
   foreach ($r in $rels) {{
     if ($r.draft) {{ continue }}
+    $tagStr = [string]$r.tag_name
+    if ([string]::IsNullOrWhiteSpace($tagStr) -or ($tagStr -notmatch '^[A-Za-z0-9._-]+$') -or ($tagStr -eq '.') -or ($tagStr -eq '..')) {{ continue }}
     foreach ($pat in $pats) {{
-      $a = $r.assets | Where-Object {{ $_.name -like $pat }} | Select-Object -First 1
+      $a = $r.assets | Where-Object {{ ($_.name -like $pat) -and ($_.name -notmatch '[/\\]') -and ($_.name -notlike '*..*') }} | Select-Object -First 1
       if ($a) {{
-        $pick = [ordered]@{{ tag = $r.tag_name; name = $a.name; url = $a.browser_download_url; size = [int64]$a.size; digest = [string]$a.digest }}
+        $pick = [ordered]@{{ tag = $tagStr; name = $a.name; url = $a.browser_download_url; size = [int64]$a.size; digest = [string]$a.digest }}
         $pickRel = $r
         break
       }}
@@ -1293,19 +1300,24 @@ else
 fi
 
 pick="$(python3 - "$relf" "$pats_raw" <<'PY'
-import fnmatch, json, sys
+import fnmatch, json, re, sys
 with open(sys.argv[1], 'r', encoding='utf-8') as f:
     rels = json.load(f)
 pats = [p.strip() for p in sys.argv[2].splitlines() if p.strip()]
 for r in rels:
     if not isinstance(r, dict) or r.get('draft'):
         continue
+    tag = str(r.get('tag_name') or '').strip()
+    if not tag or tag in ('.', '..') or not re.fullmatch(r'[A-Za-z0-9._-]+', tag):
+        continue
     assets = r.get('assets') or []
     for pat in pats:
         for a in assets:
             name = a.get('name') or ''
+            if '/' in name or '\\' in name or '..' in name:
+                continue
             if fnmatch.fnmatch(name, pat):
-                print(f"{{r.get('tag_name','')}}\t{{name}}\t{{a.get('browser_download_url','')}}\t{{int(a.get('size') or 0)}}\t{{a.get('digest') or ''}}")
+                print(f"{{tag}}\t{{name}}\t{{a.get('browser_download_url','')}}\t{{int(a.get('size') or 0)}}\t{{a.get('digest') or ''}}")
                 sys.exit(0)
 PY
 )"
@@ -1969,9 +1981,11 @@ mod tests {
             llama_tag_of("/opt/llama-b12833-macos-arm64/build/bin"),
             "b12833"
         );
-        // 目录名中的 sub1 / lib2 不应被误识别为版本号 b1 / b2
+        // 目录名中的 sub1 / lib2 / 十六进制提交哈希 b4f9a2c 不应被误识别为版本号
         assert_eq!(llama_tag_of("/opt/llama/sub1"), "");
         assert_eq!(llama_tag_of("/opt/llama/lib2"), "");
+        assert_eq!(llama_tag_of("/opt/llama/llama-b4f9a2c"), "");
+        assert_eq!(llama_tag_of("/opt/llama/llama-b4f9a2c-b12833"), "b12833");
         let _ = std::fs::remove_dir_all(&td);
     }
 

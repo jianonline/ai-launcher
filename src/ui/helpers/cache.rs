@@ -18,6 +18,19 @@ impl<K: Eq + std::hash::Hash> Drop for InFlightGuard<'_, K> {
     }
 }
 
+/// 缓存超限时先淘汰过期条目；若突发扫描导致全部条目均在 TTL 内仍超限，则清空兜底，防止内存无界增长。
+fn evict_if_over_cap<K, V, F>(map: &mut std::collections::HashMap<K, V>, cap: usize, keep_fresh: F)
+where
+    F: Fn(&V) -> bool,
+{
+    if map.len() >= cap {
+        map.retain(|_, v| keep_fresh(v));
+        if map.len() >= cap {
+            map.clear();
+        }
+    }
+}
+
 /// 带 4 秒 TTL 的文件存在性检查缓存（避免每帧在休眠机械盘/SMB 共享盘上重复 stat mmproj 路径）。
 fn file_exists_cache_cell(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>> {
@@ -46,9 +59,7 @@ pub(crate) fn file_exists_cached(path: &str) -> bool {
     let exists = std::path::Path::new(key).is_file();
     {
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= 512 {
-            g.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(4));
-        }
+        evict_if_over_cap(&mut g, 512, |(at, _)| now.duration_since(*at) < Duration::from_secs(4));
         g.insert(key.to_string(), (now, exists));
     }
     exists
@@ -109,9 +120,7 @@ pub(crate) fn path_exists_cached(path: &str) -> bool {
     let exists = std::path::Path::new(key).exists();
     {
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= 512 {
-            g.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(4));
-        }
+        evict_if_over_cap(&mut g, 512, |(at, _)| now.duration_since(*at) < Duration::from_secs(4));
         g.insert(key.to_string(), (now, exists));
     }
     exists
@@ -182,9 +191,7 @@ pub(crate) fn model_file_status_cached(ctx: &egui::Context, path: &str) -> Optio
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if MODEL_FILE_STATUS_GEN.load(Ordering::Acquire) == gen {
-                        if g.len() > 512 {
-                            g.retain(|_, (t, _, _)| ts.duration_since(*t) < Duration::from_secs(60));
-                        }
+                        evict_if_over_cap(&mut g, 512, |(t, _, _)| ts.duration_since(*t) < Duration::from_secs(60));
                         g.insert(p_owned.clone(), (ts, exists, sz));
                     }
                 }
@@ -262,9 +269,7 @@ pub(crate) fn file_size_cached(path: &str) -> u64 {
     };
     {
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() > 256 {
-            g.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(60));
-        }
+        evict_if_over_cap(&mut g, 256, |(t, _)| now.duration_since(*t) < Duration::from_secs(60));
         g.insert(key.to_string(), (now, sz));
     }
     sz
@@ -319,9 +324,7 @@ pub(crate) fn model_shard_status_cached(ctx: &egui::Context, path: &str) -> Opti
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if MODEL_FILE_STATUS_GEN.load(Ordering::Acquire) == gen {
-                        if g.len() > 256 {
-                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
-                        }
+                        evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                         g.insert(p_owned.clone(), (ts, st));
                     }
                 }
@@ -386,9 +389,7 @@ pub(crate) fn sibling_mmproj_cached(ctx: &egui::Context, model_path: &str) -> Ve
                 {
                     let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
                     if MODEL_FILE_STATUS_GEN.load(Ordering::Acquire) == gen {
-                        if g.len() > 256 {
-                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
-                        }
+                        evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                         g.insert(p_owned.clone(), (ts, list));
                     }
                 }
@@ -467,9 +468,7 @@ pub(crate) fn gguf_meta_cached(ctx: &egui::Context, path: &str) -> Option<script
                 {
                     let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
                     if GGUF_META_GEN.load(Ordering::Acquire) == gen {
-                        if g.len() > 256 {
-                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(120));
-                        }
+                        evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(120));
                         g.insert(p_owned.clone(), (ts, meta));
                     }
                 }
@@ -550,9 +549,7 @@ pub(crate) fn model_companions_cached(ctx: &egui::Context, model_path: &str) -> 
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if MODEL_COMPANIONS_GEN.load(Ordering::Acquire) == gen {
-                        if g.len() > 256 {
-                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
-                        }
+                        evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                         g.insert(p_owned.clone(), (ts, comp));
                     }
                 }
@@ -637,9 +634,7 @@ pub(crate) fn matched_strata_cfg_cached(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if MATCHED_STRATA_CFG_GEN.load(Ordering::Acquire) == gen {
-                        if g.len() > 128 {
-                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
-                        }
+                        evict_if_over_cap(&mut g, 128, |(t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                         g.insert(k_owned.clone(), (ts, res));
                     }
                 }
@@ -721,9 +716,7 @@ pub(crate) fn strata_cfg_companions_cached(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if STRATA_CFG_COMPANIONS_GEN.load(Ordering::Acquire) == gen {
-                        if g.len() > 128 {
-                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
-                        }
+                        evict_if_over_cap(&mut g, 128, |(t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                         g.insert(k_owned.clone(), (ts, list));
                     }
                 }
@@ -838,7 +831,7 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
                     }
                 }
             }
-            if tp.vision != "off" {
+            if !tp.vision.trim().eq_ignore_ascii_case("off") {
                 let mm = tp.mmproj.trim();
                 if !mm.is_empty()
                     && !mm.contains('%')
@@ -931,9 +924,7 @@ pub(crate) fn script_health_cached(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if SCRIPT_HEALTH_GEN.load(Ordering::Acquire) == gen {
-                        if g.len() > 256 {
-                            g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
-                        }
+                        evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                         g.insert(key_bg.clone(), (ts, res));
                     }
                 }
@@ -990,9 +981,7 @@ pub(crate) fn inner_log_tail_cached(ctx: &egui::Context, path: &str, max_lines: 
                 let ts = Instant::now();
                 {
                     let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.len() > 64 {
-                        g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(60));
-                    }
+                    evict_if_over_cap(&mut g, 64, |(t, _)| ts.duration_since(*t) < Duration::from_secs(60));
                     g.insert(key_bg.clone(), (ts, tail));
                 }
                 ctx2.request_repaint();
@@ -1082,5 +1071,24 @@ mod cache_health_tests {
         assert_eq!(check_script_health(&sh_llama, script::ScriptKind::Llama), None);
 
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_evict_if_over_cap_bounds_burst_entries() {
+        let mut map = std::collections::HashMap::new();
+        for i in 0..8 {
+            map.insert(i, true);
+        }
+        // 全部条目都在 TTL 内（keep_fresh 全返回 true）时，仍应触发兜底清空防止无界增长
+        evict_if_over_cap(&mut map, 8, |&fresh| fresh);
+        assert!(map.is_empty());
+
+        // 若过期条目淘汰后低于上限，则保留新鲜条目
+        map.insert(1, true);
+        map.insert(2, false);
+        map.insert(3, false);
+        evict_if_over_cap(&mut map, 3, |&fresh| fresh);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&1));
     }
 }

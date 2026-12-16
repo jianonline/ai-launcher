@@ -33,9 +33,17 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 tray::TrayCmd::StopAll => {
-                    if !self
+                    let stop_blocked = self
                         .ab_bench_busy
                         .load(std::sync::atomic::Ordering::SeqCst)
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self
+                            .strata_tune_busy
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running
+                        || self.engine_job.running;
+                    if !stop_blocked
                         && !self
                             .switch_busy
                             .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -283,25 +291,17 @@ impl eframe::App for App {
 
 impl App {
     fn draw_top_bar(&mut self, ctx: &egui::Context, th: theme::Theme) {
-        egui::TopBottomPanel::top("top")
+        let panel_resp = egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::none()
                     .fill(th.surface)
-                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
+                    .inner_margin(egui::Margin::symmetric(16.0, 9.0)),
             )
             .show(ctx, |ui| {
-                // 底边 1px 分隔线，区分顶栏与下方工作区
-                let bar_rect = ui.max_rect().expand2(egui::vec2(16.0, 10.0));
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(bar_rect.left(), bar_rect.bottom()),
-                        egui::pos2(bar_rect.right(), bar_rect.bottom()),
-                    ],
-                    egui::Stroke::new(1.0_f32, th.border),
-                );
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(i18n::t("模型启动器")).size(16.5).strong());
-                    ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    ui.label(egui::RichText::new(i18n::t("模型启动器")).size(16.0).strong());
+                    ui.add_space(4.0);
                     let mem_chip = if cfg!(target_os = "macos") {
                         crate::tf!("内存 {}", self.status.vram)
                     } else {
@@ -317,25 +317,36 @@ impl App {
                     }
                     let rst = self.router.status();
                     if rst.running {
-                        ui.add_space(4.0);
-                        let (kind, lbl) = if let Some(sw) = &rst.switching_to {
+                        let trunc_name = |s: &str| -> String {
+                            let mut chars = s.chars();
+                            let head: String = chars.by_ref().take(24).collect();
+                            if chars.next().is_some() {
+                                format!("{head}…")
+                            } else {
+                                head
+                            }
+                        };
+                        let (kind, lbl, hover) = if let Some(sw) = &rst.switching_to {
                             (
                                 theme::StatusKind::Loading,
-                                crate::tf!("路由 :{} 切换 {}…", rst.port, sw),
+                                crate::tf!("路由 :{} 切换 {}…", rst.port, trunc_name(sw)),
+                                crate::tf!("内置 OpenAI 统一路由正在切换到 {}，点击复制接口地址", sw),
                             )
                         } else if let Some(act) = &rst.active_model {
                             (
                                 theme::StatusKind::Running,
-                                crate::tf!("路由 :{} · {}", rst.port, act),
+                                crate::tf!("路由 :{} · {}", rst.port, trunc_name(act)),
+                                crate::tf!("内置 OpenAI 统一路由运行中（当前模型：{}），点击复制接口地址", act),
                             )
                         } else {
                             (
                                 theme::StatusKind::Running,
                                 crate::tf!("路由 :{}", rst.port),
+                                i18n::t("内置 OpenAI 统一路由运行中，点击复制接口地址").to_string(),
                             )
                         };
                         if theme::status_badge(ui, kind, &lbl)
-                            .on_hover_text(i18n::t("内置 OpenAI 统一路由运行中，点击复制接口地址"))
+                            .on_hover_text(hover)
                             .clicked()
                         {
                             let url = format!("http://127.0.0.1:{}/v1", rst.port);
@@ -344,38 +355,49 @@ impl App {
                         }
                     }
                     if let Some((_, ver)) = self.update_ready.clone() {
-                        ui.add_space(6.0);
+                        let ok_fg = theme::readable_accent(theme::OK, th.dark);
                         let btn = egui::Button::new(theme::icon_rich_job(
                             egui_phosphor::regular::ARROW_UP,
                             12.5,
                             &crate::tf!("重启更新 v{}", ver),
                             11.5,
-                            egui::Color32::from_rgb(80, 200, 120),
+                            ok_fg,
                         ))
+                        .fill(theme::tint(theme::OK, 0.14))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::tint(theme::OK, 0.45)))
                         .rounding(egui::Rounding::same(12.0));
-                        if ui
+                        let resp = ui
                             .add(btn)
-                            .on_hover_text(i18n::t("新版本已下载，点击前往「设置 → 关于」重启安装"))
-                            .clicked()
-                        {
+                            .on_hover_text(i18n::t("新版本已下载，点击前往「设置 → 关于」重启安装"));
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
                             self.tab = Tab::Settings;
                             self.settings_section = 3;
                         }
                     } else if let Some(upd) = self.app_update.clone() {
-                        ui.add_space(6.0);
+                        let warn_fg = theme::readable_accent(theme::WARN, th.dark);
                         let btn = egui::Button::new(theme::icon_rich_job(
                             egui_phosphor::regular::ARROW_UP,
                             12.5,
                             &crate::tf!("新版本 v{}", upd.latest),
                             11.5,
-                            egui::Color32::from_rgb(240, 185, 70),
+                            warn_fg,
                         ))
+                        .fill(theme::tint(theme::WARN, 0.14))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::tint(theme::WARN, 0.45)))
                         .rounding(egui::Rounding::same(12.0));
-                        if ui
-                            .add(btn)
-                            .on_hover_text(i18n::t("点击前往 GitHub Releases 下载新版本"))
-                            .clicked()
-                        {
+                        let upd_tip = if upd.asset_url.is_some() {
+                            i18n::t("发现新版本，点击前往「设置 → 关于」一键下载更新")
+                        } else {
+                            i18n::t("点击前往 GitHub Releases 下载新版本")
+                        };
+                        let resp = ui.add(btn).on_hover_text(upd_tip);
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
                             if upd.asset_url.is_some() {
                                 self.tab = Tab::Settings;
                                 self.settings_section = 3;
@@ -384,17 +406,51 @@ impl App {
                             }
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !self.message.is_empty() {
-                            ui.label(
-                                egui::RichText::new(&self.message)
-                                    .size(12.0)
-                                    .color(if self.message_err { theme::ERR } else { theme::OK }),
-                            );
+                    if !self.message.is_empty() {
+                        if ui.available_width() < 160.0 {
+                            ui.end_row();
                         }
-                    });
+                        let msg_col = if self.message_err { theme::ERR } else { theme::OK };
+                        let msg_fg = theme::readable_accent(msg_col, th.dark);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Frame::none()
+                                .fill(theme::tint(msg_col, 0.10))
+                                .stroke(egui::Stroke::new(1.0_f32, theme::tint(msg_col, 0.35)))
+                                .rounding(egui::Rounding::same(8.0))
+                                .inner_margin(egui::Margin::symmetric(8.0, 2.5))
+                                .show(ui, |ui| {
+                                    let resp = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&self.message)
+                                                .size(12.0)
+                                                .color(msg_fg),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if resp.on_hover_text(&self.message).clicked() {
+                                        self.message.clear();
+                                        self.message_seen.clear();
+                                        self.message_err = false;
+                                        self.message_since = None;
+                                    }
+                                });
+                        });
+                    }
                 });
             });
+        // 在完整面板底边绘制 1px 分隔线，顶栏换行时也不会穿插到文字中间
+        let bar_rect = panel_resp.response.rect;
+        ctx.layer_painter(panel_resp.response.layer_id).line_segment(
+            [
+                egui::pos2(bar_rect.left(), bar_rect.bottom()),
+                egui::pos2(bar_rect.right(), bar_rect.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, th.border),
+        );
     }
 
     fn draw_central_panel(&mut self, ctx: &egui::Context, th: theme::Theme) {
@@ -432,74 +488,100 @@ impl App {
                 .cloned()
                 .collect();
             if any_script_active || !running_models_now.is_empty() {
-                let action_busy = self.engine_action_busy();
+                let stop_all_busy = self.engine_action_busy()
+                    || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self
+                        .strata_tune_busy
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                    || self.bench_running
+                    || self.engine_job.running;
                 egui::TopBottomPanel::bottom("runbar")
-                    .frame(egui::Frame::none())
+                    .frame(
+                        egui::Frame::none()
+                            .fill(th.surface)
+                            .stroke(egui::Stroke::new(1.0_f32, th.border))
+                            .rounding(egui::Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(12.0, 7.0))
+                            .outer_margin(egui::Margin { top: 8.0, ..Default::default() }),
+                    )
                     .show_inside(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let active_script_info: Option<(&'static str, String)> = {
-                                let sel_path = match &self.selected {
-                                    Some(SelectedItem::Script(p)) => Some(p.as_path()),
-                                    _ => None,
-                                };
-                                self.last_launch
-                                    .as_ref()
-                                    .and_then(|(k, _)| {
-                                        self.scripts
-                                            .iter()
-                                            .find(|s| (s.running || s.loading) && script::script_key(s) == *k)
-                                    })
-                                    .or_else(|| {
-                                        sel_path.and_then(|p| {
-                                            self.scripts
-                                                .iter()
-                                                .find(|s| s.path == p && (s.running || s.loading))
-                                        })
-                                    })
-                                    .or_else(|| self.scripts.iter().find(|s| s.running || s.loading))
-                                    .map(|s| {
-                                        let kind = match s.kind {
-                                            script::ScriptKind::Llama => "llamacpp",
-                                            script::ScriptKind::Strata => "strata",
-                                            script::ScriptKind::Sd => "sd",
-                                            script::ScriptKind::Diffusers => "diffusers",
-                                        };
-                                        (kind, s.name.clone())
-                                    })
+                        let active_total = self
+                            .scripts
+                            .iter()
+                            .filter(|s| s.running || s.loading)
+                            .count()
+                            + running_models_now.len();
+                        let active_label_info: Option<(&'static str, String, bool)> = {
+                            let sel_path = match &self.selected {
+                                Some(SelectedItem::Script(p)) => Some(p.as_path()),
+                                _ => None,
                             };
-                            if let Some((kind, sname)) = active_script_info {
-                                let label = egui::RichText::new(format!("{} | {}", kind, sname))
-                                    .size(15.0)
-                                    .color(th.text);
-                                let resp = ui
-                                    .add(egui::Label::new(label).sense(egui::Sense::click()))
-                                    .on_hover_text(i18n::t("点击复制模型名"));
-                                if resp.clicked() {
-                                    ui.ctx().copy_text(sname);
-                                    self.set_msg(i18n::t("已复制模型名"), false);
-                                }
-                            } else if let Some(m) = running_models_now.first() {
+                            let sel_model = match &self.selected {
+                                Some(SelectedItem::Model(n)) => Some(n.as_str()),
+                                _ => None,
+                            };
+                            let model_info = |m: &LlamaModel| {
                                 let eng = if script::resolve_engine(m) == "strata" {
                                     "strata"
                                 } else {
                                     "llamacpp"
                                 };
-                                let label = egui::RichText::new(format!("{} | {}", eng, m.name))
-                                    .size(15.0)
-                                    .color(th.text);
-                                let resp = ui
-                                    .add(egui::Label::new(label).sense(egui::Sense::click()))
-                                    .on_hover_text(i18n::t("点击复制模型名"));
-                                if resp.clicked() {
-                                    ui.ctx().copy_text(m.name.clone());
-                                    self.set_msg(i18n::t("已复制模型名"), false);
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
+                                let (r, l, _) = self.model_state(m);
+                                (eng, m.name.clone(), l && !r)
+                            };
+                            let script_info = |s: &ModelScript| {
+                                let kind = match s.kind {
+                                    script::ScriptKind::Llama => "llamacpp",
+                                    script::ScriptKind::Strata => "strata",
+                                    script::ScriptKind::Sd => "sd",
+                                    script::ScriptKind::Diffusers => "diffusers",
+                                };
+                                (kind, s.name.clone(), s.loading && !s.running)
+                            };
+                            self.last_launch
+                                .as_ref()
+                                .and_then(|(k, _)| {
+                                    self.scripts
+                                        .iter()
+                                        .find(|s| (s.running || s.loading) && script::script_key(s) == *k)
+                                        .map(script_info)
+                                        .or_else(|| {
+                                            running_models_now
+                                                .iter()
+                                                .find(|m| format!("m:{}", m.name) == *k)
+                                                .map(model_info)
+                                        })
+                                })
+                                .or_else(|| {
+                                    sel_path.and_then(|p| {
+                                        self.scripts
+                                            .iter()
+                                            .find(|s| s.path == p && (s.running || s.loading))
+                                            .map(script_info)
+                                    })
+                                })
+                                .or_else(|| {
+                                    sel_model.and_then(|n| {
+                                        running_models_now
+                                            .iter()
+                                            .find(|m| m.name == n)
+                                            .map(model_info)
+                                    })
+                                })
+                                .or_else(|| {
+                                    self.scripts
+                                        .iter()
+                                        .find(|s| s.running || s.loading)
+                                        .map(script_info)
+                                })
+                                .or_else(|| running_models_now.first().map(model_info))
+                        };
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
                                     if ui
-                                        .add_enabled_ui(!action_busy, |ui| {
+                                        .add_enabled_ui(!stop_all_busy, |ui| {
                                             theme::danger_button(
                                                 ui,
                                                 egui_phosphor::regular::STOP_CIRCLE,
@@ -507,10 +589,9 @@ impl App {
                                             )
                                         })
                                         .inner
+                                        .on_disabled_hover_text(i18n::t("当前有启停、调优、测速或引擎任务进行中，请稍候"))
                                         .clicked()
-                                        && !self
-                                            .ab_bench_busy
-                                            .load(std::sync::atomic::Ordering::SeqCst)
+                                        && !stop_all_busy
                                         && !self
                                             .switch_busy
                                             .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -554,9 +635,44 @@ impl App {
                                                 ctx2.request_repaint();
                                             });
                                         }
-                                },
-                            );
-                        });
+                                if let Some((kind, sname, is_loading)) = active_label_info {
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        let st_kind = if is_loading {
+                                            theme::StatusKind::Loading
+                                        } else {
+                                            theme::StatusKind::Running
+                                        };
+                                        theme::status_badge(ui, st_kind, kind);
+                                        let resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&sname)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(th.text),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text(i18n::t("点击复制模型名"));
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked() {
+                                            ui.ctx().copy_text(sname);
+                                            self.set_msg(i18n::t("已复制模型名"), false);
+                                        }
+                                        if active_total > 1 {
+                                            theme::chip_mono(
+                                                ui,
+                                                &format!("+{}", active_total - 1),
+                                                th.text_weak,
+                                            );
+                                        }
+                                    });
+                                }
+                            },
+                        );
                     });
             }
 
@@ -603,19 +719,54 @@ impl App {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         let t = theme::Theme::from_ctx(ui.ctx());
-                        ui.label(egui::RichText::new("").size(38.0).color(t.text_weak));
-                        ui.add_space(10.0);
+                        let (badge_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(56.0, 56.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            badge_rect,
+                            egui::Rounding::same(16.0),
+                            theme::tint(theme::ACCENT, 0.12),
+                        );
+                        ui.painter().rect_stroke(
+                            badge_rect,
+                            egui::Rounding::same(16.0),
+                            egui::Stroke::new(1.0_f32, theme::tint(theme::ACCENT, 0.28)),
+                        );
+                        ui.painter().text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            egui_phosphor::regular::SQUARES_FOUR,
+                            egui::FontId::proportional(28.0),
+                            theme::readable_accent(theme::ACCENT, t.dark),
+                        );
+                        ui.add_space(12.0);
                         ui.label(
                             egui::RichText::new(i18n::t("从左侧选一个模型或脚本"))
-                                .size(14.0)
-                                .color(t.text_weak),
+                                .size(15.0)
+                                .strong()
+                                .color(t.text),
                         );
                         ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(i18n::t("双击条目可以原地改名"))
-                                .size(12.0)
-                                .color(t.text_weak),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(i18n::t("双击条目可以原地改名，也可直接拖入 .gguf / .strata 文件导入"))
+                                    .size(12.0)
+                                    .color(t.text_weak),
+                            )
+                            .wrap(),
                         );
+                        ui.add_space(12.0);
+                        if theme::soft_accent_button_sized(
+                            ui,
+                            egui_phosphor::regular::BOOKS,
+                            i18n::t("前往模型库"),
+                            egui::vec2(124.0, 32.0),
+                        )
+                        .clicked()
+                        {
+                            self.tab = Tab::Library;
+                        }
                     });
                 });
             }
@@ -632,7 +783,9 @@ impl App {
                         self.set_msg(crate::tf!("启动失败：{}", reason), true);
                     } else if self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
                         || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
                         || self.bench_running
+                        || self.engine_job.running
                     {
                         self.set_msg(i18n::t("正在执行调优或压测，请稍候再切换模型"), true);
                     } else if self
@@ -732,7 +885,7 @@ impl App {
                         .is_some_and(|e| {
                             matches!(
                                 e.to_ascii_lowercase().as_str(),
-                                "png" | "jpg" | "jpeg" | "webp" | "gif"
+                                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
                             )
                         })
                 {
@@ -753,36 +906,51 @@ impl App {
             }
             let has_image = !image_files.is_empty();
             if let Some(img) = image_files.into_iter().next() {
-                let fname = img
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("image")
-                    .to_string();
-                self.quick_chat_image = Some(img);
-                if self.quick_chat_prompt.trim().is_empty()
-                    || self.quick_chat_prompt == i18n::t("你好，请用一句话介绍一下你自己。")
-                {
-                    self.quick_chat_prompt = i18n::t("请简要描述这张图片里的内容。").to_string();
+                if self.quick_chat_busy.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.set_msg(i18n::t("正在执行快速对话测试，请等待回复后再更换图片"), true);
+                } else {
+                    let fname = img
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_string();
+                    self.quick_chat_image = Some(img);
+                    if self.quick_chat_prompt.trim().is_empty()
+                        || self.quick_chat_prompt == i18n::t("你好，请用一句话介绍一下你自己。")
+                    {
+                        self.quick_chat_prompt = i18n::t("请简要描述这张图片里的内容。").to_string();
+                    }
+                    self.set_msg(crate::tf!("已挂载视觉测试图片：{}（请在快速对话测试中点发送）", fname), false);
                 }
-                self.set_msg(crate::tf!("已挂载视觉测试图片：{}（请在快速对话测试中点发送）", fname), false);
             }
+            let mut_busy = self.engine_action_busy()
+                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_running
+                || self.engine_job.running;
             let mut imported_strata: Vec<std::path::PathBuf> = Vec::new();
             let mut imported_scripts: Vec<(std::path::PathBuf, String)> = Vec::new();
             let mut strata_err: Option<String> = None;
-            for jp in strata_jsons {
-                if !self.import_or_jump_strata_json(&jp, Tab::Tune) {
-                    strata_err = Some(self.message.clone());
-                } else if let Some(SelectedItem::Script(p)) = &self.selected {
-                    imported_strata.push(p.clone());
-                }
-            }
-            for sp in script_files {
-                match self.import_script_file(&sp) {
-                    Ok((dst, msg)) => {
-                        imported_scripts.push((dst, msg));
-                        self.refresh();
+            if mut_busy && (!strata_jsons.is_empty() || !script_files.is_empty()) {
+                strata_err = Some(i18n::t("正在执行调优、压测或切换操作，请稍候再导入配置或脚本").to_string());
+            } else {
+                for jp in strata_jsons {
+                    if !self.import_or_jump_strata_json(&jp, Tab::Tune) {
+                        strata_err = Some(self.message.clone());
+                    } else if let Some(SelectedItem::Script(p)) = &self.selected {
+                        imported_strata.push(p.clone());
                     }
-                    Err(e) => strata_err = Some(e),
+                }
+                for sp in script_files {
+                    match self.import_script_file(&sp) {
+                        Ok((dst, msg)) => {
+                            imported_scripts.push((dst, msg));
+                            self.refresh();
+                        }
+                        Err(e) => strata_err = Some(e),
+                    }
                 }
             }
             if let Some(last) = imported_strata.last().cloned() {
@@ -829,19 +997,40 @@ impl App {
             painter.rect_filled(
                 screen,
                 egui::Rounding::ZERO,
-                egui::Color32::from_rgba_unmultiplied(12, 16, 24, 185),
+                egui::Color32::from_rgba_unmultiplied(12, 16, 24, 195),
+            );
+            let inner = screen.shrink(28.0);
+            painter.rect_filled(
+                inner,
+                egui::Rounding::same(16.0),
+                theme::tint(theme::ACCENT, 0.08),
             );
             painter.rect_stroke(
-                screen.shrink(28.0),
-                egui::Rounding::same(14.0),
+                inner,
+                egui::Rounding::same(16.0),
                 egui::Stroke::new(2.0_f32, theme::ACCENT),
             );
+            let center = screen.center();
             painter.text(
-                screen.center(),
+                center - egui::vec2(0.0, 36.0),
                 egui::Align2::CENTER_CENTER,
-                i18n::t("松开即可导入（支持 .gguf / .strata 模型、Strata .json 配置与 .bat/.sh 脚本）"),
-                egui::FontId::proportional(20.0),
+                egui_phosphor::regular::DOWNLOAD_SIMPLE,
+                egui::FontId::proportional(34.0),
+                theme::ACCENT,
+            );
+            painter.text(
+                center + egui::vec2(0.0, 2.0),
+                egui::Align2::CENTER_CENTER,
+                i18n::t("松开即可导入"),
+                egui::FontId::proportional(21.0),
                 egui::Color32::WHITE,
+            );
+            painter.text(
+                center + egui::vec2(0.0, 30.0),
+                egui::Align2::CENTER_CENTER,
+                i18n::t("支持 .gguf / .strata 模型、Strata .json 配置、脚本与视觉图片"),
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_rgb(205, 214, 230),
             );
         }
     }

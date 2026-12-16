@@ -14,37 +14,65 @@ impl App {
             let mut do_hub_start_dl = false;
             let mut do_hub_cancel_dl = false;
             let bg_busy_hub = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
+            let dark = ui.visuals().dark_mode;
             theme::card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("在线下载模型")).strong().size(12.5));
-                    for (src, lbl) in [
-                        (crate::model_hub::HubSource::HuggingFace, "HuggingFace"),
-                        (crate::model_hub::HubSource::ModelScope, "ModelScope"),
-                    ] {
-                        if theme::pill(ui, lbl, self.hub_source == src).clicked() {
-                            self.hub_source = src;
+                    ui.add_enabled_ui(!hub_fetching && !hub_downloading, |ui| {
+                        for (src, lbl) in [
+                            (crate::model_hub::HubSource::HuggingFace, "HuggingFace"),
+                            (crate::model_hub::HubSource::ModelScope, "ModelScope"),
+                        ] {
+                            if theme::pill(ui, lbl, self.hub_source == src).clicked() {
+                                self.hub_source = src;
+                            }
                         }
-                    }
-                    ui.checkbox(&mut self.hub_hf_mirror, "HF-Mirror");
+                        if self.hub_source == crate::model_hub::HubSource::HuggingFace {
+                            ui.checkbox(&mut self.hub_hf_mirror, "HF-Mirror");
+                        }
+                    });
                     if ui
-                        .add_enabled(!hub_downloading && !bg_busy_hub, egui::Button::new(i18n::t("清理残留 (.part / .download)")).small())
+                        .add_enabled_ui(!hub_downloading && !bg_busy_hub, |ui| {
+                            theme::small_icon_button(
+                                ui,
+                                egui_phosphor::regular::BROOM,
+                                i18n::t("清理残留 (.part / .download)"),
+                                false,
+                            )
+                        })
+                        .inner
                         .on_hover_text(i18n::t("后台扫描并清理下载目录与模型目录中残留的 .part 与 Strata .download 临时文件"))
+                        .on_disabled_hover_text(i18n::t("正在下载或执行后台任务，请稍候"))
                         .clicked()
                     {
                         do_clean_parts = true;
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    let in_w = ui.available_width().clamp(200.0, 420.0);
-                    let resp = ui.add(
+                    let in_w = (ui.available_width() - 120.0)
+                        .clamp(140.0, 420.0)
+                        .min(ui.available_width().max(80.0));
+                    let resp = ui.add_enabled(
+                        !hub_fetching && !hub_downloading,
                         egui::TextEdit::singleline(&mut self.hub_input)
                             .desired_width(in_w)
                             .hint_text(i18n::t("输入 owner/repo、HuggingFace / ModelScope 链接或 .gguf 直链…")),
                     );
                     if ui
-                        .add_enabled(!hub_fetching && !hub_downloading, egui::Button::new(i18n::t("解析文件列表")))
+                        .add_enabled_ui(!hub_fetching && !hub_downloading, |ui| {
+                            theme::small_soft_accent_button(
+                                ui,
+                                egui_phosphor::regular::MAGNIFYING_GLASS,
+                                i18n::t("解析文件列表"),
+                            )
+                        })
+                        .inner
+                        .on_disabled_hover_text(i18n::t("正在解析或下载中，请稍候"))
                         .clicked()
-                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !hub_fetching && !hub_downloading)
+                        || ((resp.lost_focus() || resp.has_focus())
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            && !hub_fetching
+                            && !hub_downloading)
                     {
                         do_hub_fetch = true;
                     }
@@ -54,7 +82,9 @@ impl App {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("保存目录")).weak().size(11.5));
-                    let dir_w = ui.available_width().clamp(180.0, 380.0);
+                    let dir_w = (ui.available_width() - 100.0)
+                        .clamp(120.0, 380.0)
+                        .min(ui.available_width().max(80.0));
                     let dir_resp = ui.add_enabled(
                         !hub_downloading,
                         egui::TextEdit::singleline(&mut self.hub_download_dir).desired_width(dir_w),
@@ -62,7 +92,12 @@ impl App {
                     let commit_dir = dir_resp.lost_focus()
                         || (dir_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if commit_dir {
-                        let trimmed = self.hub_download_dir.trim().to_string();
+                        let trimmed: String = self
+                            .hub_download_dir
+                            .trim()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect();
                         if trimmed != self.config.hub_download_dir {
                             let prev = self.config.hub_download_dir.clone();
                             self.config.hub_download_dir = trimmed.clone();
@@ -77,7 +112,16 @@ impl App {
                         }
                     }
                     if ui
-                        .add_enabled(!picking && !hub_downloading, egui::Button::new(i18n::t("浏览…")).small())
+                        .add_enabled_ui(!picking && !hub_downloading, |ui| {
+                            theme::small_icon_button(
+                                ui,
+                                egui_phosphor::regular::FOLDER_OPEN,
+                                i18n::t("浏览…"),
+                                false,
+                            )
+                        })
+                        .inner
+                        .on_disabled_hover_text(i18n::t("下载进行中或文件选择器已打开，请稍候"))
                         .clicked()
                     {
                         do_hub_pick_dir = true;
@@ -87,14 +131,19 @@ impl App {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         if !self.hub_repo_label.is_empty() {
-                            ui.label(egui::RichText::new(&self.hub_repo_label).weak().size(11.5));
+                            ui.add(egui::Label::new(egui::RichText::new(&self.hub_repo_label).weak().size(11.5)).wrap());
                         }
+                        let filter_w = ui.available_width().clamp(90.0, 170.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.hub_file_filter)
-                                .desired_width(170.0)
+                                .desired_width(filter_w)
                                 .hint_text(i18n::t("筛选量化 / 文件名…")),
                         );
-                        if !self.hub_file_filter.is_empty() && ui.small_button("×").clicked() {
+                        if !self.hub_file_filter.is_empty()
+                            && theme::ghost_icon_button(ui, egui_phosphor::regular::X, "")
+                                .on_hover_text(i18n::t("清空筛选"))
+                                .clicked()
+                        {
                             self.hub_file_filter.clear();
                         }
                     });
@@ -125,7 +174,14 @@ impl App {
                                 };
                                 let selected = self.hub_selected_model == mf.path;
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.selectable_label(selected, label).clicked() {
+                                    if ui
+                                        .add_enabled(
+                                            !hub_downloading && !hub_fetching,
+                                            egui::SelectableLabel::new(selected, label),
+                                        )
+                                        .on_hover_text(&mf.path)
+                                        .clicked()
+                                    {
                                         self.hub_selected_model = mf.path.clone();
                                     }
                                     if let Some(total_gb) = hub_vram_gb {
@@ -134,13 +190,16 @@ impl App {
                                             total_gb,
                                             cfg!(target_os = "macos"),
                                         ) {
-                                            theme::chip(ui, fit.label(), fit.color()).on_hover_text(
-                                                crate::tf!(
-                                                    "预计显存占用约 {} GB / 本机 {} GB",
-                                                    format!("{:.1}", est_gb),
-                                                    format!("{:.1}", total_gb)
-                                                ),
-                                            );
+                                            theme::chip(
+                                                ui,
+                                                fit.label(),
+                                                theme::readable_accent(fit.color(), dark),
+                                            )
+                                            .on_hover_text(crate::tf!(
+                                                "预计显存占用约 {} GB / 本机 {} GB",
+                                                format!("{:.1}", est_gb),
+                                                format!("{:.1}", total_gb)
+                                            ));
                                         }
                                     }
                                 });
@@ -153,30 +212,49 @@ impl App {
                     if !vis_files.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new(i18n::t("附带视觉文件")).weak().size(11.5));
-                            if theme::pill(ui, i18n::t("不下载"), self.hub_selected_vision.is_empty()).clicked() {
-                                self.hub_selected_vision.clear();
-                            }
-                            for vf in &vis_files {
-                                let lbl = if vf.size > 0 {
-                                    format!("{} ({})", vf.name, fmt_bytes(vf.size))
-                                } else {
-                                    vf.name.clone()
-                                };
-                                if theme::pill(ui, &lbl, self.hub_selected_vision == vf.path).clicked() {
-                                    self.hub_selected_vision = vf.path.clone();
+                            ui.add_enabled_ui(!hub_downloading && !hub_fetching, |ui| {
+                                if theme::pill(ui, i18n::t("不下载"), self.hub_selected_vision.is_empty()).clicked() {
+                                    self.hub_selected_vision.clear();
                                 }
-                            }
+                                for vf in &vis_files {
+                                    let lbl = if vf.size > 0 {
+                                        format!("{} ({})", vf.name, fmt_bytes(vf.size))
+                                    } else {
+                                        vf.name.clone()
+                                    };
+                                    if theme::pill(ui, &lbl, self.hub_selected_vision == vf.path)
+                                        .on_hover_text(&vf.path)
+                                        .clicked()
+                                    {
+                                        self.hub_selected_vision = vf.path.clone();
+                                    }
+                                }
+                            });
                         });
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(
+                            .add_enabled_ui(
                                 (!self.hub_selected_model.is_empty()
                                     || !self.hub_selected_vision.is_empty())
                                     && !hub_downloading
                                     && !hub_fetching,
-                                egui::Button::new(i18n::t("开始下载并入库")),
+                                |ui| {
+                                    theme::icon_button_sized(
+                                        ui,
+                                        egui_phosphor::regular::DOWNLOAD_SIMPLE,
+                                        i18n::t("开始下载并入库"),
+                                        true,
+                                        egui::vec2(142.0, 32.0),
+                                    )
+                                },
                             )
+                            .inner
+                            .on_disabled_hover_text(if hub_downloading || hub_fetching {
+                                i18n::t("正在获取列表或下载中，请稍候")
+                            } else {
+                                i18n::t("请先选择要下载的模型或视觉文件")
+                            })
                             .clicked()
                         {
                             do_hub_start_dl = true;
@@ -209,26 +287,44 @@ impl App {
                             .eta_secs
                             .map(|sec| format!(" · ETA {}", fmt_eta(sec)))
                             .unwrap_or_default();
-                        ui.label(
-                            egui::RichText::new(crate::tf!(
-                                "正在下载 ({}/{}) {} — {} / {}{}{}",
-                                prog.file_idx.max(1).to_string(),
-                                prog.total_files.max(1).to_string(),
-                                prog.current_name,
-                                done_s,
-                                tot_s,
-                                speed_s,
-                                eta_s
-                            ))
-                            .color(theme::ACCENT)
-                            .size(12.0),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(crate::tf!(
+                                    "正在下载 ({}/{}) {} — {} / {}{}{}",
+                                    prog.file_idx.max(1).to_string(),
+                                    prog.total_files.max(1).to_string(),
+                                    prog.current_name,
+                                    done_s,
+                                    tot_s,
+                                    speed_s,
+                                    eta_s
+                                ))
+                                .color(theme::readable_accent(theme::ACCENT, dark))
+                                .size(12.0),
+                            )
+                            .wrap(),
                         );
-                        if ui.small_button(i18n::t("取消下载")).clicked() {
+                        let canceling = self.hub_dl_cancel.load(std::sync::atomic::Ordering::SeqCst);
+                        if ui
+                            .add_enabled_ui(!canceling, |ui| {
+                                theme::small_danger_button(
+                                    ui,
+                                    egui_phosphor::regular::X_CIRCLE,
+                                    if canceling {
+                                        i18n::t("正在取消…")
+                                    } else {
+                                        i18n::t("取消下载")
+                                    },
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
                             do_hub_cancel_dl = true;
                         }
                     });
                     if prog.current_total > 0 || prog.total_all > 0 {
-                        let pb_w = ui.available_width().clamp(160.0, 360.0);
+                        let pb_w = ui.available_width().clamp(80.0, 360.0);
                         ui.add(
                             egui::ProgressBar::new(frac)
                                 .desired_width(pb_w)
@@ -298,8 +394,14 @@ impl App {
                     &self.hub_selected_model,
                     vis_selected.as_deref(),
                 );
-                let raw_dir = self.hub_download_dir.trim().to_string();
+                let raw_dir: String = self
+                    .hub_download_dir
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 let eff_dir = if !raw_dir.is_empty() {
+                    self.hub_download_dir = raw_dir.clone();
                     raw_dir
                 } else if let Some(first) = self.config.model_dirs.first() {
                     self.hub_download_dir = first.clone();
@@ -319,7 +421,7 @@ impl App {
                             self.config.hub_download_dir = prev;
                         }
                     }
-                    self.hub_dl_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.hub_dl_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
                     let base_root = std::path::PathBuf::from(&eff_dir);
                     let dest_root = if !self.hub_repo_id.trim().is_empty() {
                         base_root.join(crate::model_hub::safe_repo_subdir(&self.hub_repo_id))
@@ -364,7 +466,7 @@ impl App {
                         let mut err_out: Option<String> = None;
                         let mut completed_before: u64 = 0;
                         for (idx, item) in queue.iter().enumerate() {
-                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                                 err_out = Some(i18n::t("已取消下载").to_string());
                                 break;
                             }

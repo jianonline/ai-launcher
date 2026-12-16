@@ -23,7 +23,10 @@ impl App {
             mrunning,
             model_file_exists,
         } = fctx;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let dark = ui.visuals().dark_mode;
+        egui::ScrollArea::vertical()
+            .id_salt("model_detail_scroll")
+            .show(ui, |ui| {
             // key 里带上生效参数与基础字段：调优/保存后变了就重新预填，
             // 用户手动改输入框不会动 m，所以不会被打断；优先读取 model_store 实时快照防止同帧旧拷贝回填。
             let key = format!("m:{}", m.name);
@@ -53,13 +56,14 @@ impl App {
 
             // 接口地址（点击复制）
             let api_url = format!("http://127.0.0.1:{}/v1", mport);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("接口地址")).weak());
                 if ui
                     .selectable_label(
                         false,
                         egui::RichText::new(&api_url)
-                            .color(egui::Color32::from_rgb(120, 170, 255)),
+                            .monospace()
+                            .color(theme::readable_accent(theme::ACCENT, dark)),
                     )
                     .on_hover_text(i18n::t("点击复制"))
                     .clicked()
@@ -112,13 +116,14 @@ impl App {
                         })
                         .unwrap_or_else(|| mport.to_string());
                     let lan_url = format!("http://{}:{}/v1", ip, lp);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("局域网")).weak());
                         if ui
                             .selectable_label(
                                 false,
                                 egui::RichText::new(&lan_url)
-                                    .color(egui::Color32::from_rgb(120, 170, 255)),
+                                    .monospace()
+                                    .color(theme::readable_accent(theme::ACCENT, dark)),
                             )
                             .on_hover_text(i18n::t("点击复制"))
                             .clicked()
@@ -129,14 +134,31 @@ impl App {
                     });
                 }
             }
-            ui.horizontal(|ui| {
-                if ui.button(i18n::t("改名")).clicked() {
+            let (mr, ml, _) = self.model_state(m);
+            let model_active = mrunning || mr || ml || self.launching.contains(&format!("m:{}", m.name));
+            let engine_switch_busy = self.engine_action_busy()
+                || self.engine_job.running
+                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                || self.bench_running;
+            ui.horizontal_wrapped(|ui| {
+                use egui_phosphor::regular as icons;
+                if ui
+                    .add_enabled_ui(!model_active && !engine_switch_busy, |ui| {
+                        theme::small_icon_button(ui, icons::PENCIL_SIMPLE, i18n::t("改名"), false)
+                    })
+                    .inner
+                    .on_disabled_hover_text(i18n::t("运行中或操作进行中，不能改名"))
+                    .clicked()
+                {
                     self.editing = Some(SelectedItem::Model(m.name.clone()));
                     self.editing_buf = m.name.clone();
                     self.edit_focus = true;
                     self.filter = Filter::All;
                 }
-                if ui.button(i18n::t("复制启动命令")).clicked() {
+                if theme::small_icon_button(ui, icons::COPY, i18n::t("复制启动命令"), false).clicked() {
                     let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
                     let strata_bin = self.strata_bin_cached();
                     let eff_strata = is_strata
@@ -156,8 +178,12 @@ impl App {
                     self.set_msg(i18n::t("已复制完整启动命令"), false);
                 }
                 if ui
-                    .button(i18n::t("导出为脚本"))
+                    .add_enabled_ui(!engine_switch_busy, |ui| {
+                        theme::small_icon_button(ui, icons::EXPORT, i18n::t("导出为脚本"), false)
+                    })
+                    .inner
                     .on_hover_text(i18n::t("从模型库生成独立的 .bat/.sh 启动脚本（含完整元数据与参数）"))
+                    .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
                     .clicked()
                 {
                     self.export_model_script_action(m);
@@ -169,13 +195,7 @@ impl App {
             // 引擎选择：自动按 gguf 架构判断，也可以手动钉死（.strata 文件强制走 Strata）
             let mut engine_pick: Option<String> = None;
             let strata_only = script::is_strata_file(&m.path);
-            let (mr, ml, _) = self.model_state(m);
-            let model_active = mrunning || mr || ml;
-            let engine_switch_busy = self.engine_action_busy()
-                || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
-                || self.bench_running;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("引擎")).weak());
                 let cur = if strata_only && m.engine == "llama" {
                     "strata".to_string()
@@ -190,6 +210,13 @@ impl App {
                         .add_enabled(enabled, |ui: &mut egui::Ui| {
                             theme::pill(ui, label, cur == val)
                         })
+                        .on_disabled_hover_text(if strata_only && val == "llama" {
+                            i18n::t(".strata 格式模型仅支持 Strata 引擎")
+                        } else if model_active {
+                            i18n::t("运行中不可切换引擎，请先停止")
+                        } else {
+                            i18n::t("当前有启停、调优或测速任务进行中，请稍候")
+                        })
                         .clicked()
                     {
                         engine_pick = Some(val.to_string());
@@ -198,10 +225,13 @@ impl App {
                 let resolved = script::resolve_engine(m);
                 let shown = if resolved == "strata" { "Strata" } else { "llama.cpp" };
                 if model_active {
-                    ui.label(
-                        egui::RichText::new(i18n::t("运行中不可切换引擎，请先停止"))
-                            .color(theme::WARN)
-                            .size(11.0),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t("运行中不可切换引擎，请先停止"))
+                                .color(theme::readable_accent(theme::WARN, dark))
+                                .size(11.0),
+                        )
+                        .wrap(),
                     );
                 } else {
                     let why = if strata_only {
@@ -215,7 +245,7 @@ impl App {
                     } else {
                         crate::tf!("已手动指定 {}", shown)
                     };
-                    ui.label(egui::RichText::new(why).weak().size(11.0));
+                    ui.add(egui::Label::new(egui::RichText::new(why).weak().size(11.0)).wrap());
                 }
             });
             if let Some(v) = engine_pick {
@@ -291,23 +321,30 @@ impl App {
                     None => {}
                 }
             }
-            ui.horizontal(|ui| {
+            let id_locked = model_active || engine_switch_busy;
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("端口")).weak());
                 ui.add_enabled(
-                    !model_active,
+                    !id_locked,
                     egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0),
                 );
             });
             ui.horizontal_wrapped(|ui| {
+                use egui_phosphor::regular as icons;
                 ui.label(egui::RichText::new(i18n::t("模型路径")).weak());
-                let path_w = (ui.available_width() - 160.0).clamp(160.0, 440.0);
+                let path_w = (ui.available_width() - 180.0)
+                    .clamp(120.0, 440.0)
+                    .min(ui.available_width().max(80.0));
                 ui.add_enabled(
-                    !model_active,
+                    !id_locked,
                     egui::TextEdit::singleline(&mut self.edit_path).desired_width(path_w),
                 );
                 let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
                 if ui
-                    .add_enabled(!picking && !model_active, egui::Button::new(i18n::t("浏览…")))
+                    .add_enabled_ui(!picking && !id_locked, |ui| {
+                        theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("浏览…"), false)
+                    })
+                    .inner
                     .clicked()
                 {
                     let model_key = format!("m:{}", m.name);
@@ -318,7 +355,10 @@ impl App {
                 }
                 let p_trim = self.edit_path.trim().to_string();
                 if ui
-                    .add_enabled(!p_trim.is_empty(), egui::Button::new(i18n::t("打开所在位置")))
+                    .add_enabled_ui(!p_trim.is_empty(), |ui| {
+                        theme::small_icon_button(ui, icons::ARROW_SQUARE_OUT, i18n::t("打开所在位置"), false)
+                    })
+                    .inner
                     .clicked()
                 {
                     match script::reveal_file(std::path::Path::new(&p_trim)) {
@@ -327,10 +367,11 @@ impl App {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("备注")).weak());
-                let note_w = ui.available_width().clamp(200.0, 430.0);
-                ui.add(
+                let note_w = (ui.available_width() - 4.0).clamp(120.0, 430.0);
+                ui.add_enabled(
+                    !engine_switch_busy,
                     egui::TextEdit::multiline(&mut self.edit_note)
                         .desired_rows(2)
                         .desired_width(note_w),
@@ -339,25 +380,42 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("视觉文件 (mmproj)")).weak())
                     .on_hover_text(i18n::t("可指定任意目录下的 .gguf / .strata 视觉投影文件，同目录视觉文件会自动发现"));
-                let mm_w = ui.available_width().clamp(180.0, 450.0);
-                ui.add(
+                let mm_w = (ui.available_width() - 140.0)
+                    .clamp(120.0, 430.0)
+                    .min(ui.available_width().max(80.0));
+                ui.add_enabled(
+                    !engine_switch_busy,
                     egui::TextEdit::singleline(&mut self.edit_mmproj)
                         .desired_width(mm_w)
                         .hint_text(i18n::t("可选，支持浏览任意目录下的 .gguf / .strata 视觉文件")),
                 );
+                use egui_phosphor::regular as icons;
                 let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
-                if ui.add_enabled(!picking, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                if ui
+                    .add_enabled_ui(!picking && !engine_switch_busy, |ui| {
+                        theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("浏览…"), false)
+                    })
+                    .inner
+                    .clicked()
+                {
                     let model_name = m.name.clone();
                     self.spawn_picker(ui.ctx(), move || BgUiResult::PickedMmprojForModel {
                         model_name,
                         path: pick_mmproj_file(),
                     });
                 }
-                if !self.edit_mmproj.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                if !self.edit_mmproj.trim().is_empty()
+                    && ui
+                        .add_enabled_ui(!engine_switch_busy, |ui| {
+                            theme::small_icon_button(ui, icons::X, i18n::t("清除"), false)
+                        })
+                        .inner
+                        .clicked()
+                {
                     self.edit_mmproj.clear();
                 }
                 let sibling_mms = sibling_mmproj_cached(ui.ctx(), &self.edit_path);
-                if !sibling_mms.is_empty() {
+                if !sibling_mms.is_empty() && !engine_switch_busy {
                     let mut pick_sibling_mm: Option<String> = None;
                     ui.menu_button(i18n::t("快速切换视觉"), |ui| {
                         for smp in &sibling_mms {
@@ -405,10 +463,16 @@ impl App {
             if !mm_check.is_empty() && !file_exists_cached(&mm_check) {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
-                        theme::ERR,
+                        theme::readable_accent(theme::ERR, dark),
                         i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
                     );
-                    if ui.small_button(i18n::t("清理失效视觉")).clicked() {
+                    if ui
+                        .add_enabled_ui(!engine_switch_busy, |ui| {
+                            theme::small_danger_button(ui, egui_phosphor::regular::TRASH, i18n::t("清理失效视觉"))
+                        })
+                        .inner
+                        .clicked()
+                    {
                         let prev_models = self.model_store.models.clone();
                         let prev_mmproj = self.edit_mmproj.clone();
                         invalidate_file_exists_cache(&mm_check);
@@ -439,13 +503,23 @@ impl App {
                         .on_hover_text(i18n::t(
                             "Qwen4 等模型的附加分片或 N-gram GGUF 文件路径（如 ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf），可保留原名不必改名成 00002",
                         ));
-                    let sh_w = ui.available_width().clamp(180.0, 430.0);
-                    ui.add(
+                    let sh_w = (ui.available_width() - 180.0)
+                        .clamp(120.0, 430.0)
+                        .min(ui.available_width().max(80.0));
+                    ui.add_enabled(
+                        !engine_switch_busy,
                         egui::TextEdit::singleline(&mut self.m_edit.shard)
                             .desired_width(sh_w)
                             .hint_text(i18n::t("可选，如 ngram/*-ngram-*.gguf")),
                     );
-                    if ui.add_enabled(!picking_sh, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                    use egui_phosphor::regular as icons;
+                    if ui
+                        .add_enabled_ui(!picking_sh && !engine_switch_busy, |ui| {
+                            theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("浏览…"), false)
+                        })
+                        .inner
+                        .clicked()
+                    {
                         let model_name = m.name.clone();
                         self.spawn_picker(ui.ctx(), move || BgUiResult::PickedShardForModel {
                             model_name,
@@ -454,7 +528,10 @@ impl App {
                     }
                     let bg_busy_scan = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
                     if ui
-                        .add_enabled(!bg_busy_scan, egui::Button::new(i18n::t("自动扫描")))
+                        .add_enabled_ui(!bg_busy_scan && !engine_switch_busy, |ui| {
+                            theme::small_icon_button(ui, icons::MAGNIFYING_GLASS, i18n::t("自动扫描"), false)
+                        })
+                        .inner
                         .on_hover_text(i18n::t("扫描模型同目录及 ngram/ 子目录自动填入 --shard 与视觉文件"))
                         .clicked()
                     {
@@ -478,14 +555,21 @@ impl App {
                             self.set_msg(i18n::t("正在后台扫描伴随文件…"), false);
                         }
                     }
-                    if !self.m_edit.shard.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                    if !self.m_edit.shard.trim().is_empty()
+                        && ui
+                            .add_enabled_ui(!engine_switch_busy, |ui| {
+                                theme::small_icon_button(ui, icons::X, i18n::t("清除"), false)
+                            })
+                            .inner
+                            .clicked()
+                    {
                         self.m_edit.shard.clear();
                     }
                 });
                 let sh_check = self.m_edit.shard.trim().to_string();
                 if !sh_check.is_empty() && !file_exists_cached(&sh_check) {
                     ui.colored_label(
-                        theme::ERR,
+                        theme::readable_accent(theme::ERR, dark),
                         i18n::t("⚠ 伴随文件不存在（可能已被移动或删除）"),
                     );
                 }
@@ -497,7 +581,7 @@ impl App {
                                 theme::chip(
                                     ui,
                                     i18n::t("--shard 已挂载 ✓"),
-                                    egui::Color32::from_rgb(70, 200, 120),
+                                    theme::readable_accent(egui::Color32::from_rgb(70, 200, 120), dark),
                                 );
                                 ui.label(
                                     egui::RichText::new(i18n::t(
@@ -510,14 +594,21 @@ impl App {
                         } else if st.missing.len() == 1 {
                             ui.horizontal_wrapped(|ui| {
                                 ui.colored_label(
-                                    theme::WARN,
+                                    theme::readable_accent(theme::WARN, dark),
                                     crate::tf!(
                                         "⚠ 缺少分片 {}：若为 Qwen4 N-gram 等外部伴随分片，可直接指定 --shard，无需硬链接",
                                         format_missing_shards(&st.missing)
                                     ),
                                 );
                                 if ui
-                                    .add_enabled(!picking_sh, egui::Button::new(i18n::t("指定 --shard…")).small())
+                                    .add_enabled_ui(!picking_sh && !engine_switch_busy, |ui| {
+                                        theme::small_soft_accent_button(
+                                            ui,
+                                            egui_phosphor::regular::FOLDER_OPEN,
+                                            i18n::t("指定 --shard…"),
+                                        )
+                                    })
+                                    .inner
                                     .clicked()
                                 {
                                     let model_name = m.name.clone();
@@ -531,7 +622,7 @@ impl App {
                             });
                         } else {
                             ui.colored_label(
-                                theme::ERR,
+                                theme::readable_accent(theme::ERR, dark),
                                 crate::tf!(
                                     "⚠ 缺少分片：{}（{}/{}）",
                                     format_missing_shards(&st.missing),
@@ -550,13 +641,23 @@ impl App {
                         .on_hover_text(i18n::t(
                             "Qwen4 等模型所需的 Per-Layer Embeddings 权重（*-PLE-*.gguf）；若在其他模型目录，启动 Strata 时会自动在当前模型目录创建 0 空间硬链接",
                         ));
-                    let ple_w = ui.available_width().clamp(180.0, 430.0);
-                    ui.add(
+                    let ple_w = (ui.available_width() - 180.0)
+                        .clamp(120.0, 430.0)
+                        .min(ui.available_width().max(80.0));
+                    ui.add_enabled(
+                        !engine_switch_busy,
                         egui::TextEdit::singleline(&mut self.m_edit.ple_gguf)
                             .desired_width(ple_w)
                             .hint_text(i18n::t("可选，如 *-PLE-Q8_0.gguf")),
                     );
-                    if ui.add_enabled(!picking_ple, egui::Button::new(i18n::t("浏览…"))).clicked() {
+                    use egui_phosphor::regular as icons;
+                    if ui
+                        .add_enabled_ui(!picking_ple && !engine_switch_busy, |ui| {
+                            theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("浏览…"), false)
+                        })
+                        .inner
+                        .clicked()
+                    {
                         let model_name = m.name.clone();
                         self.spawn_picker(ui.ctx(), move || BgUiResult::PickedPleForModel {
                             model_name,
@@ -565,13 +666,23 @@ impl App {
                     }
                     let bg_busy_ple = self.bg_ui_busy.load(std::sync::atomic::Ordering::SeqCst);
                     if ui
-                        .add_enabled(!bg_busy_ple, egui::Button::new(i18n::t("自动查找")))
+                        .add_enabled_ui(!bg_busy_ple && !engine_switch_busy, |ui| {
+                            theme::small_icon_button(ui, icons::MAGNIFYING_GLASS, i18n::t("自动查找"), false)
+                        })
+                        .inner
                         .on_hover_text(i18n::t("扫描当前目录、兄弟模型目录及已配置模型目录中共享的 *-PLE-*.gguf"))
                         .clicked()
                     {
                         auto_find_ple = true;
                     }
-                    if !self.m_edit.ple_gguf.trim().is_empty() && ui.button(i18n::t("清除")).clicked() {
+                    if !self.m_edit.ple_gguf.trim().is_empty()
+                        && ui
+                            .add_enabled_ui(!engine_switch_busy, |ui| {
+                                theme::small_icon_button(ui, icons::X, i18n::t("清除"), false)
+                            })
+                            .inner
+                            .clicked()
+                    {
                         self.m_edit.ple_gguf.clear();
                     }
                 });
@@ -593,7 +704,7 @@ impl App {
                 let ple_check = self.m_edit.ple_gguf.trim().to_string();
                 if !ple_check.is_empty() && !file_exists_cached(&ple_check) {
                     ui.colored_label(
-                        theme::ERR,
+                        theme::readable_accent(theme::ERR, dark),
                         i18n::t("⚠ PLE 权重文件不存在（可能已被移动或删除）"),
                     );
                 } else if !ple_check.is_empty() {
@@ -611,10 +722,11 @@ impl App {
                 }
             }
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("自定义标签")).weak());
-                let tags_w = ui.available_width().clamp(200.0, 430.0);
-                ui.add(
+                let tags_w = (ui.available_width() - 4.0).clamp(120.0, 430.0);
+                ui.add_enabled(
+                    !engine_switch_busy,
                     egui::TextEdit::singleline(&mut self.edit_tags)
                         .desired_width(tags_w)
                         .hint_text(i18n::t("如 主力, 翻译, 工作（逗号或空格分隔）")),
@@ -642,11 +754,18 @@ impl App {
                 if !comps.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new(i18n::t("关联组件")).weak().size(11.5));
-                        let ok_col = egui::Color32::from_rgb(70, 200, 120);
+                        let ok_col = theme::readable_accent(egui::Color32::from_rgb(70, 200, 120), dark);
                         if let Some(p) = &comps.ple_gguf {
                             theme::chip(ui, "PLE ✓", ok_col).on_hover_text(p);
-                            if !is_strata && self.m_edit.shard.trim().is_empty()
-                                && ui.small_button(i18n::t("设为 --shard")).clicked()
+                            if !is_strata
+                                && !engine_switch_busy
+                                && self.m_edit.shard.trim().is_empty()
+                                && theme::small_soft_accent_button(
+                                    ui,
+                                    egui_phosphor::regular::LINK_SIMPLE,
+                                    i18n::t("设为 --shard"),
+                                )
+                                .clicked()
                             {
                                 self.m_edit.shard = p.clone();
                                 self.set_msg(i18n::t("已填入 --shard（点「保存修改」生效）"), false);
@@ -663,8 +782,15 @@ impl App {
                         }
                         if let Some(p) = &comps.ngram {
                             theme::chip(ui, "N-gram ✓", ok_col).on_hover_text(p);
-                            if !is_strata && self.m_edit.shard.trim().is_empty()
-                                && ui.small_button(i18n::t("设为 --shard")).clicked()
+                            if !is_strata
+                                && !engine_switch_busy
+                                && self.m_edit.shard.trim().is_empty()
+                                && theme::small_soft_accent_button(
+                                    ui,
+                                    egui_phosphor::regular::LINK_SIMPLE,
+                                    i18n::t("设为 --shard"),
+                                )
+                                .clicked()
                             {
                                 self.m_edit.shard = p.clone();
                                 self.set_msg(i18n::t("已填入 --shard（点「保存修改」生效）"), false);
@@ -706,18 +832,29 @@ impl App {
                                     let (chip_txt, chip_col) = if *ok {
                                         (
                                             format!("{} ✓", disp_lbl),
-                                            egui::Color32::from_rgb(70, 200, 120),
+                                            theme::readable_accent(egui::Color32::from_rgb(70, 200, 120), dark),
                                         )
                                     } else {
-                                        (crate::tf!("⚠ {} 缺失", disp_lbl), theme::ERR)
+                                        (
+                                            crate::tf!("⚠ {} 缺失", disp_lbl),
+                                            theme::readable_accent(theme::ERR, dark),
+                                        )
                                     };
                                     theme::chip(ui, &chip_txt, chip_col).on_hover_text(cpath);
                                 }
                             });
                         }
                         ui.horizontal_wrapped(|ui| {
+                            use egui_phosphor::regular as icons;
                             if ui
-                                .small_button(i18n::t("从 JSON 同步参数"))
+                                .add_enabled_ui(!engine_switch_busy, |ui| {
+                                    theme::small_soft_accent_button(
+                                        ui,
+                                        icons::ARROWS_CLOCKWISE,
+                                        i18n::t("从 JSON 同步参数"),
+                                    )
+                                })
+                                .inner
                                 .on_hover_text(i18n::t(
                                     "重新读取关联 JSON 中的上下文、KV、投机草稿、视觉及 PLE/N-gram 路径",
                                 ))
@@ -739,14 +876,18 @@ impl App {
                                     "导入为脚本后可直接在脚本调参页编辑 JSON 专属加载项（PLE/MTP/Expert/Pack/环境变量）",
                                 )
                             };
-                            if ui
-                                .small_button(script_btn_lbl)
-                                .on_hover_text(script_btn_tip)
-                                .clicked()
+                            if theme::small_icon_button(
+                                ui,
+                                if already_script { icons::ARROW_SQUARE_OUT } else { icons::FILE_PLUS },
+                                script_btn_lbl,
+                                false,
+                            )
+                            .on_hover_text(script_btn_tip)
+                            .clicked()
                             {
                                 import_as_script = true;
                             }
-                            if ui.small_button(i18n::t("打开所在位置")).clicked() {
+                            if theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("打开所在位置"), false).clicked() {
                                 reveal_json = true;
                             }
                         });
@@ -818,17 +959,19 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("启动参数（改完点保存，下次启动生效）")).weak());
                 if !peers.is_empty() {
-                    ui.menu_button(i18n::t("复制参数自…"), |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(240.0)
-                            .show(ui, |ui| {
-                                for (pname, pparams) in &peers {
-                                    if ui.button(pname).clicked() {
-                                        copy_from_peer = Some((pname.clone(), pparams.clone()));
-                                        ui.close_menu();
+                    ui.add_enabled_ui(!engine_switch_busy, |ui| {
+                        ui.menu_button(i18n::t("复制参数自…"), |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    for (pname, pparams) in &peers {
+                                        if ui.button(pname).clicked() {
+                                            copy_from_peer = Some((pname.clone(), pparams.clone()));
+                                            ui.close_menu();
+                                        }
                                     }
-                                }
-                            });
+                                });
+                        });
                     });
                 }
             });
@@ -845,7 +988,12 @@ impl App {
                     false,
                 );
             }
-            if self.custom_presets_bar(ui, if is_strata { "strata" } else { "llama" }) {
+            if ui
+                .add_enabled_ui(!engine_switch_busy, |ui| {
+                    self.custom_presets_bar(ui, if is_strata { "strata" } else { "llama" })
+                })
+                .inner
+            {
                 let prev_models = self.model_store.models.clone();
                 if let Some(entry) =
                     self.model_store.models.iter_mut().find(|x| x.name == m.name)
@@ -863,57 +1011,76 @@ impl App {
                     self.edit_key = None;
                 }
             }
-            egui::Grid::new("model_param_grid")
-                .num_columns(3)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    let t = m.tuned.clone();
-                    if is_strata {
-                        param_row(ui, i18n::t("上下文 ctx"), &mut self.m_edit.ctx, i18n::t("如 128k"), "");
-                        param_row(ui, i18n::t("并发 parallel"), &mut self.m_edit.parallel, i18n::t("留空=自动"), "");
-                    } else {
-                        param_row(ui, i18n::t("上下文 ctx"), &mut self.m_edit.ctx, i18n::t("如 8192"), &t.ctx);
-                        param_row(ui, i18n::t("GPU 层数 ngl"), &mut self.m_edit.ngl, i18n::t("如 99"), &t.ngl);
-                        param_row(ui, i18n::t("FlashAttn fa"), &mut self.m_edit.fa, "auto / on / off", &t.fa);
-                        param_row(ui, i18n::t("线程数 threads"), &mut self.m_edit.threads, i18n::t("如 12"), &t.threads);
-                        param_row(ui, i18n::t("批大小 batch"), &mut self.m_edit.batch, i18n::t("如 2048"), &t.batch);
-                        param_row(ui, i18n::t("并发 parallel"), &mut self.m_edit.parallel, i18n::t("如 1"), &t.parallel);
-                    }
-                });
+            ui.add_enabled_ui(!engine_switch_busy, |ui| {
+                egui::Grid::new("model_param_grid")
+                    .num_columns(3)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        let t = m.tuned.clone();
+                        if is_strata {
+                            param_row(ui, i18n::t("上下文 ctx"), &mut self.m_edit.ctx, i18n::t("如 128k"), "");
+                            param_row(ui, i18n::t("并发 parallel"), &mut self.m_edit.parallel, i18n::t("留空=自动"), "");
+                        } else {
+                            param_row(ui, i18n::t("上下文 ctx"), &mut self.m_edit.ctx, i18n::t("如 8192"), &t.ctx);
+                            param_row(ui, i18n::t("GPU 层数 ngl"), &mut self.m_edit.ngl, i18n::t("如 99"), &t.ngl);
+                            param_row(ui, i18n::t("FlashAttn fa"), &mut self.m_edit.fa, "auto / on / off", &t.fa);
+                            param_row(ui, i18n::t("线程数 threads"), &mut self.m_edit.threads, i18n::t("如 12"), &t.threads);
+                            param_row(ui, i18n::t("批大小 batch"), &mut self.m_edit.batch, i18n::t("如 2048"), &t.batch);
+                            param_row(ui, i18n::t("并发 parallel"), &mut self.m_edit.parallel, i18n::t("如 1"), &t.parallel);
+                        }
+                    });
 
-            // 额外参数用多行框：参数多了能换行，不会被遮住
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(i18n::t("额外参数")).weak());
+                // 额外参数用多行框：参数多了能换行，不会被遮住
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(i18n::t("额外参数")).weak());
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.m_edit.extra)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(if is_strata {
+                            i18n::t("如 --turbo --kv fp8\n可以换行写，更多 Strata 选项请到「调参」页设置")
+                        } else {
+                            i18n::t("如 --jinja --temp 0.7 --no-mmap\n可以换行写，也可以一次填很多个")
+                        }),
+                );
+            });
             ui.add(
-                egui::TextEdit::multiline(&mut self.m_edit.extra)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(if is_strata {
-                        i18n::t("如 --turbo --kv fp8\n可以换行写，更多 Strata 选项请到「调参」页设置")
+                egui::Label::new(
+                    egui::RichText::new(if is_strata {
+                        i18n::t("整段原样追加到 strata launch 命令行最后；换行当空格处理")
                     } else {
-                        i18n::t("如 --jinja --temp 0.7 --no-mmap\n可以换行写，也可以一次填很多个")
-                    }),
-            );
-            ui.label(
-                egui::RichText::new(if is_strata {
-                    i18n::t("整段原样追加到 strata launch 命令行最后；换行当空格处理")
-                } else {
-                    i18n::t(
-                        "整段原样追加到 llama-server 命令行最后；换行当空格处理，后面的参数覆盖前面的",
-                    )
-                })
-                .weak()
-                .size(11.0),
+                        i18n::t(
+                            "整段原样追加到 llama-server 命令行最后；换行当空格处理，后面的参数覆盖前面的",
+                        )
+                    })
+                    .weak()
+                    .size(11.0),
+                )
+                .wrap(),
             );
 
             ui.add_space(8.0);
             let manual_save = ui
-                .horizontal(|ui| {
-                    let clicked = ui.button(i18n::t("保存修改")).clicked();
-                    ui.label(
-                        egui::RichText::new(i18n::t("端口、备注、标签与常用参数修改后自动保存"))
-                            .weak()
-                            .size(11.0),
+                .horizontal_wrapped(|ui| {
+                    let clicked = ui
+                        .add_enabled_ui(!engine_switch_busy, |ui| {
+                            theme::small_icon_button(
+                                ui,
+                                egui_phosphor::regular::FLOPPY_DISK,
+                                i18n::t("保存修改"),
+                                true,
+                            )
+                        })
+                        .inner
+                        .on_disabled_hover_text(i18n::t("当前有启停、调优或测速任务进行中，请稍候"))
+                        .clicked();
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t("端口、备注、标签与常用参数修改后自动保存"))
+                                .weak()
+                                .size(11.0),
+                        )
+                        .wrap(),
                     );
                     clicked
                 })
@@ -921,7 +1088,11 @@ impl App {
             let raw_np = self.edit_port.trim();
             let (np, port_ok) = if raw_np.is_empty() {
                 (String::new(), true)
-            } else if let Some(n) = raw_np.parse::<u16>().ok().filter(|&n| n > 0) {
+            } else if let Some(n) = script::normalize_port_token(raw_np)
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n > 0)
+            {
                 (n.to_string(), true)
             } else {
                 (raw_np.to_string(), false)
@@ -959,6 +1130,7 @@ impl App {
             let auto_save_changed = non_identity_changed || (!model_active && port_changed);
             let do_auto_save = !manual_save
                 && !saved_in_frame
+                && !engine_switch_busy
                 && auto_save_changed
                 && (model_active || port_ok)
                 && self.autosave_ready(ui.ctx());

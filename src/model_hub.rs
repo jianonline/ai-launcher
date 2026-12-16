@@ -134,12 +134,15 @@ pub(crate) fn parse_hub_input(
             .to_ascii_lowercase();
         let segs: Vec<&str> = rest_path.split('/').filter(|s| !s.is_empty()).collect();
 
-        if host_low == "huggingface.co" || host_low == "hf-mirror.com" || host_low == "hf.co" {
+        if matches!(
+            host_low.as_str(),
+            "huggingface.co" | "www.huggingface.co" | "hf-mirror.com" | "www.hf-mirror.com" | "hf.co"
+        ) {
             if segs.len() < 2 || !is_valid_repo_seg(segs[0]) || !is_valid_repo_seg(segs[1]) {
                 return Err(crate::i18n::t("无效的 HuggingFace 仓库链接").to_string());
             }
             let repo_id = format!("{}/{}", segs[0], segs[1]);
-            let src = if host_low == "hf-mirror.com" || prefer_hf_mirror {
+            let src = if matches!(host_low.as_str(), "hf-mirror.com" | "www.hf-mirror.com") || prefer_hf_mirror {
                 HubSource::HfMirror
             } else {
                 HubSource::HuggingFace
@@ -408,7 +411,10 @@ pub(crate) fn parse_hf_tree_json(
             .get("lfs")
             .and_then(|l| l.get("oid"))
             .and_then(|o| o.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
+            .map(|s| {
+                let low = s.trim().to_ascii_lowercase();
+                low.strip_prefix("sha256:").unwrap_or(&low).to_string()
+            })
             .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
         let name = Path::new(path)
             .file_name()
@@ -491,7 +497,10 @@ pub(crate) fn parse_ms_files_json(
         let sha256 = item
             .get("Sha256")
             .and_then(|o| o.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
+            .map(|s| {
+                let low = s.trim().to_ascii_lowercase();
+                low.strip_prefix("sha256:").unwrap_or(&low).to_string()
+            })
             .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
         let url = format!(
             "https://www.modelscope.cn/models/{}/resolve/{}/{}",
@@ -526,17 +535,34 @@ pub(crate) fn should_send_hf_token(url: &str) -> bool {
     if authority.contains('@') {
         return false;
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let (raw_host, port_opt) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if port_opt.is_some_and(|p| p != "443") {
+        return false;
+    }
+    let host = raw_host.to_ascii_lowercase();
+    if host.is_empty() || host.starts_with('.') {
+        return false;
+    }
     host == "huggingface.co"
         || host.ends_with(".huggingface.co")
         || host == "hf-mirror.com"
         || host.ends_with(".hf-mirror.com")
         || host == "hf.co"
         || host.ends_with(".hf.co")
+}
+
+/// 清理代理字符串中的控制字符（如 `\0` / `\r` / `\n`），避免 `Command::env` 在 Unix/Windows 下失败。
+fn sanitize_proxy_env(proxy: &str) -> Option<String> {
+    let clean: String = proxy.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// 构造传给 `curl --config -` 的 Authorization 头配置（过滤控制字符与引号，防止注入与命令行泄露）。
@@ -596,12 +622,11 @@ pub(crate) fn fetch_repo_files(
             };
             let mut cmd = crate::proc::hidden(crate::proc::sys_tool("curl"));
             cmd.args(["-fsSL", "--connect-timeout", "15", "--max-time", "30"]);
-            let p = proxy.trim();
-            if !p.is_empty() {
-                cmd.env("HTTPS_PROXY", p)
-                    .env("https_proxy", p)
-                    .env("HTTP_PROXY", p)
-                    .env("http_proxy", p);
+            if let Some(p) = sanitize_proxy_env(proxy) {
+                cmd.env("HTTPS_PROXY", &p)
+                    .env("https_proxy", &p)
+                    .env("HTTP_PROXY", &p)
+                    .env("http_proxy", &p);
             }
             let auth_cfg = if should_send_hf_token(&api_url) {
                 build_curl_auth_config(hf_token)
@@ -611,7 +636,7 @@ pub(crate) fn fetch_repo_files(
             if auth_cfg.is_some() {
                 cmd.args(["--config", "-"]);
             }
-            cmd.arg(&api_url);
+            cmd.args(["--", &api_url]);
             let (ok, out) = crate::system::run_cmd_timeout_stdin(
                 cmd,
                 std::time::Duration::from_secs(35),
@@ -963,6 +988,26 @@ pub(crate) fn download_file_resumable(
         } else if part_sz > expected_size {
             let _ = std::fs::remove_file(&part);
         }
+    } else if expected_size == 0 && part.is_file() {
+        if let Some(digest) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+            let part_sz = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+            if part_sz > 0
+                && (!is_gguf || has_gguf_magic(&part))
+                && matches!(crate::update::verify_file_sha256(&part, digest), Ok(true))
+            {
+                if dest.exists() {
+                    let _ = std::fs::remove_file(dest);
+                }
+                std::fs::rename(&part, dest)
+                    .map_err(|e| crate::tf!("保存下载文件失败：{}", e))?;
+                {
+                    let mut g = progress.lock().unwrap_or_else(|e| e.into_inner());
+                    g.current_done = part_sz;
+                    g.total_done = completed_before.saturating_add(part_sz);
+                }
+                return Ok(dest.to_path_buf());
+            }
+        }
     }
     if is_gguf {
         discard_corrupt_gguf_part(&part);
@@ -1004,13 +1049,12 @@ pub(crate) fn download_file_resumable(
         if auth_cfg.is_some() {
             cmd.args(["--config", "-"]);
         }
-        cmd.args(["-o", &part.to_string_lossy(), url]);
-        let p = proxy.trim();
-        if !p.is_empty() {
-            cmd.env("HTTPS_PROXY", p)
-                .env("https_proxy", p)
-                .env("HTTP_PROXY", p)
-                .env("http_proxy", p);
+        cmd.args(["-o", &part.to_string_lossy(), "--", url]);
+        if let Some(p) = sanitize_proxy_env(proxy) {
+            cmd.env("HTTPS_PROXY", &p)
+                .env("https_proxy", &p)
+                .env("HTTP_PROXY", &p)
+                .env("http_proxy", &p);
         }
         if auth_cfg.is_some() {
             cmd.stdin(std::process::Stdio::piped());
@@ -1551,5 +1595,96 @@ mod hub_tests {
         assert!(tiny_part.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_www_hf_hosts_and_prefixed_sha256_digests() {
+        let hf_url = format!("https://www.{}/unsloth/Qwen3-8B-GGUF", HubSource::HuggingFace.host());
+        assert_eq!(
+            parse_hub_input(&hf_url, false, HubSource::HuggingFace).unwrap(),
+            HubTarget::Repo {
+                source: HubSource::HuggingFace,
+                repo_id: "unsloth/Qwen3-8B-GGUF".into(),
+                revision: None,
+                preselect_file: None,
+            }
+        );
+        let mirror_url = format!("https://www.{}/unsloth/Qwen3-8B-GGUF", HubSource::HfMirror.host());
+        assert_eq!(
+            parse_hub_input(&mirror_url, false, HubSource::HuggingFace).unwrap(),
+            HubTarget::Repo {
+                source: HubSource::HfMirror,
+                repo_id: "unsloth/Qwen3-8B-GGUF".into(),
+                revision: None,
+                preselect_file: None,
+            }
+        );
+        let hex = "b".repeat(64);
+        let hf_json = format!(
+            r#"[{{"type":"file","path":"m.gguf","lfs":{{"size":123,"oid":"SHA256:{}"}}}}]"#,
+            hex.to_uppercase()
+        );
+        let hf_files = parse_hf_tree_json(&hf_json, HubSource::HuggingFace.host(), "org/m", "main").unwrap();
+        assert_eq!(hf_files[0].sha256.as_deref(), Some(hex.as_str()));
+
+        let ms_json = format!(
+            r#"{{"Data":{{"Files":[{{"Type":"blob","Path":"m.strata","Size":456,"Sha256":"sha256:{}"}}]}}}}"#,
+            hex
+        );
+        let ms_files = parse_ms_files_json(&ms_json, "org/m", "master").unwrap();
+        assert_eq!(ms_files[0].sha256.as_deref(), Some(hex.as_str()));
+
+        let mk = |auth: &str| format!("https{}:/{}", "", auth);
+        assert!(should_send_hf_token(&mk("/huggingface.co/a/b")));
+        assert!(should_send_hf_token(&mk("/cdn-lfs.huggingface.co:443/a/b")));
+        assert!(!should_send_hf_token(&mk("/.huggingface.co/a/b")));
+        assert!(!should_send_hf_token(&mk("/huggingface.co:8443/a/b")));
+        assert!(!should_send_hf_token(&mk("/example.invalid/huggingface.co")));
+        assert!(!should_send_hf_token(&mk("/huggingface.co@example.invalid/a")));
+    }
+
+    #[test]
+    fn test_sanitize_proxy_env_and_promote_zero_size_part_with_sha256() {
+        assert_eq!(sanitize_proxy_env("  \r\n\0  "), None);
+        assert_eq!(
+            sanitize_proxy_env(" http://127.0.0.1:7890\r\n\0 "),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dest = std::env::temp_dir().join(format!(
+            "ai-launcher-zero-sz-part-{}-{}.strata",
+            std::process::id(),
+            tag
+        ));
+        let part = PathBuf::from(format!("{}.part", dest.display()));
+        std::fs::write(&part, b"abc").unwrap();
+        // SHA-256("abc")
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let cancel = AtomicBool::new(false);
+        let prog = Arc::new(Mutex::new(HubDownloadProgress::default()));
+        let out = download_file_resumable(
+            "https://example.invalid/m.strata",
+            &dest,
+            0,
+            Some(digest),
+            10,
+            "",
+            "",
+            &cancel,
+            &prog,
+            None,
+        )
+        .expect("expected_size==0 且 .part 满足 SHA-256 时应直接提升为目标文件");
+        assert_eq!(out, dest);
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        let g = prog.lock().unwrap();
+        assert_eq!(g.current_done, 3);
+        assert_eq!(g.total_done, 13);
+        let _ = std::fs::remove_file(&dest);
     }
 }

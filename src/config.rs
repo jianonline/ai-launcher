@@ -51,7 +51,7 @@ fn de_lan_port<'de, D: serde::Deserializer<'de>>(
         serde_json::Value::Number(n) => n.as_u64().map(|x| x.to_string()).unwrap_or_default(),
         _ => String::new(),
     };
-    if let Ok(port) = cand.parse::<u16>() {
+    if let Ok(port) = cand.trim_start_matches(':').parse::<u16>() {
         if port > 0 {
             return Ok(port.to_string());
         }
@@ -556,11 +556,40 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
     bak.config.strata_path = strip_ctrl(&bak.config.strata_path);
     bak.config.output_path = strip_ctrl(&bak.config.output_path);
     bak.config.hub_download_dir = strip_ctrl(&bak.config.hub_download_dir);
-    bak.config.lang = strip_ctrl(&bak.config.lang);
-    bak.config.theme = strip_ctrl(&bak.config.theme);
-    bak.config.proxy = strip_ctrl(&bak.config.proxy);
+    let cleaned_lang = strip_ctrl(&bak.config.lang);
+    bak.config.lang = if cleaned_lang
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        cleaned_lang
+    } else {
+        String::new()
+    };
+    bak.config.theme = match strip_ctrl(&bak.config.theme).to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        _ => String::new(),
+    };
+    let cleaned_proxy = strip_ctrl(&bak.config.proxy);
+    let proxy_low = cleaned_proxy.to_ascii_lowercase();
+    let proxy_host_ok = proxy_low
+        .split_once("://")
+        .is_some_and(|(scheme, rest)| {
+            matches!(scheme, "http" | "https" | "socks5" | "socks5h")
+                && !rest.is_empty()
+                && !rest.starts_with('/')
+        });
+    bak.config.proxy = if cleaned_proxy.is_empty()
+        || (!cleaned_proxy.chars().any(char::is_whitespace) && proxy_host_ok)
+    {
+        cleaned_proxy
+    } else {
+        String::new()
+    };
     bak.config.github_token = strip_ctrl(&bak.config.github_token);
     bak.config.hf_token = strip_ctrl(&bak.config.hf_token);
+    bak.config.router_idle_unload_min = bak.config.router_idle_unload_min.min(43_200);
+    bak.config.log_retention_days = bak.config.log_retention_days.min(3650);
     let cleaned_key = bak.config.strata_api_key.trim().to_string();
     bak.config.strata_api_key = if crate::script::valid_api_key(&cleaned_key) {
         cleaned_key
@@ -590,10 +619,19 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         true
     });
     let clean_port = |raw: &str| -> String {
-        match raw.trim().parse::<u16>() {
-            Ok(v) if v > 0 => v.to_string(),
-            _ => String::new(),
-        }
+        crate::script::normalize_port_token(raw)
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .map(|p| p.to_string())
+            .unwrap_or_default()
+    };
+    let clean_extra = |raw: &str| -> String {
+        raw.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_string()
     };
     let clean_api_key = |raw: &str| -> String {
         let k = raw.trim();
@@ -621,6 +659,7 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
             m.engine = "strata".to_string();
         }
         m.port = clean_port(&m.port);
+        m.params.extra = clean_extra(&m.params.extra);
         m.params.api_key = clean_api_key(&m.params.api_key);
         m.params.shard = strip_ctrl(&m.params.shard);
         m.params.ple_gguf = strip_ctrl(&m.params.ple_gguf);
@@ -630,6 +669,7 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         m.params.draft_vocab = strip_ctrl(&m.params.draft_vocab);
         for prof in [&mut m.llama_profile, &mut m.strata_profile].into_iter().flatten() {
             prof.port = clean_port(&prof.port);
+            prof.params.extra = clean_extra(&prof.params.extra);
             prof.params.api_key = clean_api_key(&prof.params.api_key);
             prof.params.shard = strip_ctrl(&prof.params.shard);
             prof.params.ple_gguf = strip_ctrl(&prof.params.ple_gguf);
@@ -664,6 +704,7 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         }
         p.name = name;
         p.engine = eng;
+        p.params.extra = clean_extra(&p.params.extra);
         p.params.api_key = clean_api_key(&p.params.api_key);
         p.params.shard = strip_ctrl(&p.params.shard);
         p.params.ple_gguf = strip_ctrl(&p.params.ple_gguf);
@@ -908,26 +949,59 @@ mod tests {
             assert_eq!(mode, 0o755, "atomic_write 覆写脚本时应保留可执行权限");
         }
 
-        // 导入备份时单模型 api_key 与 profile 端口/api_key 也应清洗
+        // 导入备份时单模型 api_key、extra 换行、theme 规范化、lang 路径穿越、非法 proxy 协议与 profile 端口/api_key 也应清洗
         let dirty_key = td.join("dirty_model_key.json");
         std::fs::write(
             &dirty_key,
-            r#"{"version":1,"config":{},"models":{"models":[{"name":"Bad\nKey","path":"/m.gguf\r","params":{"api_key":"bad key with spaces","ple_gguf":"/ple.gguf\n"},"llama_profile":{"port":"99999","params":{"api_key":"bad\nkey","shard":"/sh.gguf\r"}}}],"presets":[{"name":"Ghost","engine":"unknown","params":{}},{"name":"Valid","engine":"strata","params":{"api_key":"bad key","ngram":"/ng.gguf\t"}}]}}"#,
+            r#"{"version":1,"config":{"theme":"DARK","lang":"../../etc/passwd","proxy":"ftp://bad proxy","router_port":":8008"},"models":{"models":[{"name":"Bad\nKey","path":"/m.gguf\r","port":":8092","params":{"api_key":"bad key with spaces","ple_gguf":"/ple.gguf\n","extra":"--verbose\r\n--flash"},"llama_profile":{"port":"99999","params":{"api_key":"bad\nkey","shard":"/sh.gguf\r","extra":"--a\nb"}}}],"presets":[{"name":"Ghost","engine":"unknown","params":{}},{"name":"Valid","engine":"strata","params":{"api_key":"bad key","ngram":"/ng.gguf\t","extra":"--c\td"}}]}}"#,
         )
         .unwrap();
         let san2 = import_backup(&dirty_key).unwrap();
+        assert_eq!(san2.config.theme, "dark");
+        assert_eq!(san2.config.lang, "");
+        assert_eq!(san2.config.proxy, "");
+        assert_eq!(san2.config.router_port, "8008");
         assert_eq!(san2.models.models[0].name, "BadKey");
         assert_eq!(san2.models.models[0].path, "/m.gguf");
+        assert_eq!(san2.models.models[0].port, "8092");
         assert_eq!(san2.models.models[0].params.api_key, "");
         assert_eq!(san2.models.models[0].params.ple_gguf, "/ple.gguf");
+        assert!(!san2.models.models[0].params.extra.chars().any(|c| c.is_control()));
         let lp = san2.models.models[0].llama_profile.as_ref().unwrap();
         assert_eq!(lp.port, "");
         assert_eq!(lp.params.api_key, "");
         assert_eq!(lp.params.shard, "/sh.gguf");
+        assert!(!lp.params.extra.chars().any(|c| c.is_control()));
         assert_eq!(san2.models.presets.len(), 1);
         assert_eq!(san2.models.presets[0].name, "Valid");
         assert_eq!(san2.models.presets[0].params.api_key, "");
         assert_eq!(san2.models.presets[0].params.ngram, "/ng.gguf");
+        assert!(!san2.models.presets[0].params.extra.chars().any(|c| c.is_control()));
+
+        // 超大数值在导入备份时应被裁剪至安全上限
+        let p_limits = td.join("limits.json");
+        let lim_json = serde_json::json!({
+            "config": {
+                "router_idle_unload_min": 9999999,
+                "log_retention_days": 999999
+            }
+        })
+        .to_string();
+        std::fs::write(&p_limits, lim_json).unwrap();
+        let lim = import_backup(&p_limits).unwrap();
+        assert_eq!(lim.config.router_idle_unload_min, 43_200);
+        assert_eq!(lim.config.log_retention_days, 3650);
+
+        // 仅含协议前缀或空主机名的无效代理应在导入备份时被清空，避免破坏全部下载/更新请求
+        for bad_proxy in ["http://", "https://", "socks5://", "http:///bad"] {
+            let p_bad = td.join("bad_proxy.json");
+            std::fs::write(&p_bad, serde_json::json!({ "config": { "proxy": bad_proxy } }).to_string()).unwrap();
+            let bp = import_backup(&p_bad).unwrap();
+            assert_eq!(bp.config.proxy, "", "无效代理 {} 应被清空", bad_proxy);
+        }
+        let p_ok = td.join("ok_proxy.json");
+        std::fs::write(&p_ok, serde_json::json!({ "config": { "proxy": "socks5h://127.0.0.1:1080" } }).to_string()).unwrap();
+        assert_eq!(import_backup(&p_ok).unwrap().config.proxy, "socks5h://127.0.0.1:1080");
 
         let _ = std::fs::remove_dir_all(&td);
     }

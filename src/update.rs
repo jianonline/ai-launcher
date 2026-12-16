@@ -66,9 +66,11 @@ pub(crate) fn has_valid_exe_magic(head: &[u8]) -> bool {
             || head.starts_with(b"\xcf\xfa\xed\xfe")
             || head.starts_with(b"\xce\xfa\xed\xfe")
             || head.starts_with(b"\xbe\xba\xfe\xca")
+            || head.starts_with(b"\xbf\xba\xfe\xca")
             || head.starts_with(b"\xfe\xed\xfa\xce")
             || head.starts_with(b"\xfe\xed\xfa\xcf")
             || head.starts_with(b"\xca\xfe\xba\xbe")
+            || head.starts_with(b"\xca\xfe\xba\xbf")
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     {
@@ -157,6 +159,7 @@ pub(crate) fn build_curl_download_args(part: &Path, url: &str, resume: bool) -> 
     }
     args.push("-o".to_string());
     args.push(part.to_string_lossy().into_owned());
+    args.push("--".to_string());
     args.push(url.to_string());
     args
 }
@@ -213,7 +216,9 @@ pub fn download_asset(
             return false;
         }
         p.metadata().ok().is_some_and(|m| {
-            m.len() > 0 && want_sz.filter(|&n| n > 0).is_none_or(|want| m.len() == want)
+            m.is_file()
+                && m.len() > 0
+                && want_sz.filter(|&n| n > 0).is_none_or(|want| m.len() == want)
         }) && {
             use std::io::Read;
             let mut head = [0u8; 4];
@@ -256,6 +261,10 @@ pub fn download_asset(
                     let _ = std::fs::remove_file(&part);
                 }
             }
+        } else if has_digest && part.is_file() && is_valid_cached(&part, None) {
+            // 未提供预期文件大小但提供了 SHA-256 摘要：若 .part 已完整且通过魔数+哈希校验，直接提升为 dest，
+            // 避免 curl -C - 对已完整分片请求 Range 触发 416 后删片从零重下。
+            let _ = std::fs::rename(&part, dest);
         }
     }
     if !dest.exists() {
@@ -272,7 +281,13 @@ pub fn download_asset(
         let proxy_clean: Option<String> = proxy
             .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.chars().any(char::is_whitespace)
+                    && s.split_once("://").is_none_or(|(_, rest)| {
+                        !rest.is_empty() && !rest.starts_with('/')
+                    })
+            });
         for _attempt in 0..3u32 {
             let _ = discard_corrupt_part_magic(&part);
             let mut cmd = hidden(sys_tool("curl"));
@@ -470,7 +485,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                        echo \"direct replace failed, requesting macOS administrator privileges\"; \
                        bak=\"/tmp/ai-launcher-old-$$.app\"; \
                        uid=\"$(id -u)\"; gid=\"$(id -g)\"; \
-                       if osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'set p_new to quoted form of (item 3 of argv)' -e 'set p_own to quoted form of (item 4 of argv)' -e 'do shell script (\"rm -rf \" & p_bak & \" && mv -f \" & p_app & \" \" & p_bak & \" && if mv -f \" & p_new & \" \" & p_app & \" 2>/dev/null || ditto \" & p_new & \" \" & p_app & \"; then xattr -dr com.apple.quarantine \" & p_app & \" 2>/dev/null || true; chown -R \" & p_own & \" \" & p_bak & \" 2>/dev/null || true; else rm -rf \" & p_app & \" 2>/dev/null || true; mv -f \" & p_bak & \" \" & p_app & \" 2>/dev/null || true; exit 1; fi\") with administrator privileges' -e 'end run' \"$bak\" '{app}' \"$newapp\" \"$uid:$gid\"; then \
+                       if osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'set p_new to quoted form of (item 3 of argv)' -e 'set p_own to quoted form of (item 4 of argv)' -e 'do shell script (\"rm -rf \" & p_bak & \" && mv -f \" & p_app & \" \" & p_bak & \" && if mv -f \" & p_new & \" \" & p_app & \" 2>/dev/null || ditto \" & p_new & \" \" & p_app & \"; then xattr -dr com.apple.quarantine \" & p_app & \" 2>/dev/null || true; chown -R \" & p_own & \" \" & p_bak & \" 2>/dev/null || true; else rm -rf \" & p_app & \" 2>/dev/null || true; (mv -f \" & p_bak & \" \" & p_app & \" 2>/dev/null || ditto \" & p_bak & \" \" & p_app & \" 2>/dev/null || true); exit 1; fi\") with administrator privileges' -e 'end run' \"$bak\" '{app}' \"$newapp\" \"$uid:$gid\"; then \
                          replaced=1; \
                          elevated=1; \
                        fi; \
@@ -774,8 +789,8 @@ mod tests {
         assert!(app_sh.contains("xattr -dr com.apple.quarantine"), "应递归清除隔离属性: {app_sh}");
         assert!(app_sh.contains("osascript"), "无写权限时应支持提权替换: {app_sh}");
         assert!(
-            app_sh.contains(r#"mv -f " & p_bak & " " & p_app & " 2>/dev/null || true; exit 1; fi"#),
-            "提权替换中途失败应在管理员权限内回滚: {app_sh}"
+            app_sh.contains(r#"(mv -f " & p_bak & " " & p_app & " 2>/dev/null || ditto " & p_bak & " " & p_app & " 2>/dev/null || true); exit 1; fi"#),
+            "提权替换中途失败应在管理员权限内支持跨卷 ditto 回滚: {app_sh}"
         );
         assert!(app_sh.contains("'/Applications/AI Launcher.app'"), "应替换整个 .app 包: {app_sh}");
         assert!(app_sh.contains("open -n '/Applications/AI Launcher.app'"), "应使用 open -n 重启 .app: {app_sh}");

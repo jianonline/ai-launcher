@@ -64,6 +64,26 @@ fn zenity_save_file_args(default_name: &str, primary_filter: &str, all_files_lab
     ]
 }
 
+/// KDE kdialog 打开文件参数：除主后缀过滤外追加 `\n*` 全文件兜底，避免 Linux 区分大小写文件系统下无法选择大写后缀（如 `.GGUF`/`.JSON`）。
+#[cfg(any(test, all(not(target_os = "windows"), not(target_os = "macos"))))]
+fn kdialog_open_file_args(primary_patterns: &str) -> Vec<String> {
+    vec![
+        "--getopenfilename".to_string(),
+        ".".to_string(),
+        format!("{}\n*", primary_patterns),
+    ]
+}
+
+/// KDE kdialog 保存文件参数：补上 `\n*` 全文件兜底。
+#[cfg(any(test, all(not(target_os = "windows"), not(target_os = "macos"))))]
+fn kdialog_save_file_args(default_name: &str, primary_patterns: &str) -> Vec<String> {
+    vec![
+        "--getsavefilename".to_string(),
+        default_name.to_string(),
+        format!("{}\n*", primary_patterns),
+    ]
+}
+
 pub(crate) fn pick_sh_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -86,14 +106,7 @@ pub(crate) fn pick_sh_file() -> Option<std::path::PathBuf> {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let (prog, args): (&str, Vec<String>) = if kdialog_available() {
-            (
-                "kdialog",
-                vec![
-                    "--getopenfilename".to_string(),
-                    ".".to_string(),
-                    "*.sh *.bash *.json".to_string(),
-                ],
-            )
+            ("kdialog", kdialog_open_file_args("*.sh *.bash *.json"))
         } else {
             (
                 "zenity",
@@ -191,14 +204,7 @@ pub(crate) fn pick_gguf_file() -> Option<std::path::PathBuf> {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let (prog, args): (&str, Vec<String>) = if kdialog_available() {
-            (
-                "kdialog",
-                vec![
-                    "--getopenfilename".to_string(),
-                    ".".to_string(),
-                    "*.gguf *.strata".to_string(),
-                ],
-            )
+            ("kdialog", kdialog_open_file_args("*.gguf *.strata"))
         } else {
             (
                 "zenity",
@@ -247,14 +253,7 @@ pub(crate) fn pick_mmproj_file() -> Option<std::path::PathBuf> {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let (prog, args): (&str, Vec<String>) = if kdialog_available() {
-            (
-                "kdialog",
-                vec![
-                    "--getopenfilename".to_string(),
-                    ".".to_string(),
-                    "*.gguf *.strata".to_string(),
-                ],
-            )
+            ("kdialog", kdialog_open_file_args("*.gguf *.strata"))
         } else {
             (
                 "zenity",
@@ -303,14 +302,7 @@ pub(crate) fn pick_json_file() -> Option<std::path::PathBuf> {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let (prog, args): (&str, Vec<String>) = if kdialog_available() {
-            (
-                "kdialog",
-                vec![
-                    "--getopenfilename".to_string(),
-                    ".".to_string(),
-                    "*.json".to_string(),
-                ],
-            )
+            ("kdialog", kdialog_open_file_args("*.json"))
         } else {
             (
                 "zenity",
@@ -359,14 +351,7 @@ pub(crate) fn pick_bin_file() -> Option<std::path::PathBuf> {
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let (prog, args): (&str, Vec<String>) = if kdialog_available() {
-            (
-                "kdialog",
-                vec![
-                    "--getopenfilename".to_string(),
-                    ".".to_string(),
-                    "*.bin".to_string(),
-                ],
-            )
+            ("kdialog", kdialog_open_file_args("*.bin"))
         } else {
             (
                 "zenity",
@@ -418,17 +403,13 @@ pub(crate) fn pick_image_file() -> Option<std::path::PathBuf> {
         let (prog, args): (&str, Vec<String>) = if kdialog_available() {
             (
                 "kdialog",
-                vec![
-                    "--getopenfilename".to_string(),
-                    ".".to_string(),
-                    "*.png *.jpg *.jpeg *.webp *.gif".to_string(),
-                ],
+                kdialog_open_file_args("*.png *.jpg *.jpeg *.webp *.bmp *.gif"),
             )
         } else {
             (
                 "zenity",
                 zenity_open_file_args(
-                    i18n::t("图片文件 | *.png *.jpg *.jpeg *.webp *.gif"),
+                    i18n::t("图片文件 | *.png *.jpg *.jpeg *.webp *.bmp *.gif"),
                     i18n::t("所有文件"),
                 ),
             )
@@ -475,11 +456,7 @@ pub(crate) fn pick_save_backup_file() -> Option<std::path::PathBuf> {
         let (prog, args): (&str, Vec<String>) = if kdialog_available() {
             (
                 "kdialog",
-                vec![
-                    "--getsavefilename".to_string(),
-                    "ai-launcher-backup.json".to_string(),
-                    "*.json".to_string(),
-                ],
+                kdialog_save_file_args("ai-launcher-backup.json", "*.json"),
             )
         } else {
             (
@@ -508,7 +485,10 @@ pub(crate) fn pick_save_backup_file() -> Option<std::path::PathBuf> {
 
 #[cfg(test)]
 mod dialog_args_tests {
-    use super::{zenity_open_file_args, zenity_save_file_args};
+    use super::{
+        kdialog_open_file_args, kdialog_save_file_args, zenity_open_file_args,
+        zenity_save_file_args,
+    };
 
     #[test]
     fn test_zenity_args_avoid_zenity4_removed_flag_and_include_all_files_filter() {
@@ -525,6 +505,18 @@ mod dialog_args_tests {
             "Zenity 4 已移除 --confirm-overwrite，传参会导致保存对话框直接失败"
         );
         assert!(save_args.iter().any(|a| a == "--file-filter=所有文件 | *"));
+    }
+
+    #[test]
+    fn test_kdialog_args_include_all_files_fallback_for_case_sensitive_fs() {
+        let open_args = kdialog_open_file_args("*.gguf *.strata");
+        assert_eq!(open_args, vec!["--getopenfilename", ".", "*.gguf *.strata\n*"]);
+
+        let save_args = kdialog_save_file_args("ai-launcher-backup.json", "*.json");
+        assert_eq!(
+            save_args,
+            vec!["--getsavefilename", "ai-launcher-backup.json", "*.json\n*"]
+        );
     }
 }
 

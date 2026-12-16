@@ -23,9 +23,12 @@ pub(super) fn param_label(ui: &mut egui::Ui, label: &str, tip: &str) {
 pub(super) fn mmproj_missing_warn(ui: &mut egui::Ui, path: &str) {
     let p = path.trim();
     if !p.is_empty() && !file_exists_cached(p) {
-        ui.colored_label(
-            theme::ERR,
-            i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(i18n::t("⚠ 视觉文件不存在（可能已被移动或删除）"))
+                    .color(theme::readable_accent(theme::ERR, ui.visuals().dark_mode)),
+            )
+            .wrap(),
         );
     }
 }
@@ -34,9 +37,12 @@ pub(super) fn mmproj_missing_warn(ui: &mut egui::Ui, path: &str) {
 pub(super) fn companion_missing_warn(ui: &mut egui::Ui, path: &str) {
     let p = path.trim();
     if !p.is_empty() && !file_exists_cached(p) {
-        ui.colored_label(
-            theme::ERR,
-            i18n::t("⚠ 伴随文件不存在（可能已被移动或删除）"),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(i18n::t("⚠ 伴随文件不存在（可能已被移动或删除）"))
+                    .color(theme::readable_accent(theme::ERR, ui.visuals().dark_mode)),
+            )
+            .wrap(),
         );
     }
 }
@@ -86,11 +92,11 @@ pub(super) fn render_vram_estimate_row(
     let color = if let Some(vgb) = total_vram_gb {
         let budget = vgb * if cfg!(target_os = "macos") { 0.75 } else { 0.92 };
         if tot_gb <= budget * 0.90 {
-            egui::Color32::from_rgb(70, 200, 120)
+            theme::readable_accent(theme::OK, th.dark)
         } else if tot_gb <= budget * 1.25 {
-            egui::Color32::from_rgb(230, 180, 60)
+            theme::readable_accent(theme::WARN, th.dark)
         } else {
-            theme::ERR
+            theme::readable_accent(theme::ERR, th.dark)
         }
     } else {
         th.text
@@ -148,10 +154,12 @@ impl App {
                     {
                         apply_preset = Some((pname.clone(), pparams.clone()));
                     }
-                    if ui
-                        .small_button("×")
-                        .on_hover_text(i18n::t("删除此预设"))
-                        .clicked()
+                    if theme::ghost_icon_button(
+                        ui,
+                        egui_phosphor::regular::X,
+                        i18n::t("删除此预设"),
+                    )
+                    .clicked()
                     {
                         del_preset = Some(pname.clone());
                     }
@@ -165,8 +173,13 @@ impl App {
                         .hint_text(i18n::t("输入预设名称，如 35B-128K"))
                         .desired_width(180.0),
                 );
-                let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let trimmed = self.preset_name_buf.trim().to_string();
+                let enter = (r.lost_focus() || r.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let trimmed: String = self
+                    .preset_name_buf
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 if ui.add_enabled(!trimmed.is_empty(), egui::Button::new(i18n::t("保存预设"))).clicked()
                     || (enter && !trimmed.is_empty())
                 {
@@ -231,10 +244,13 @@ impl App {
     /// 模型库条目的调参页：按引擎切换可用参数。
     pub(crate) fn model_tune_tab(&mut self, ui: &mut egui::Ui, m: &model_store::LlamaModel) {
         let eng = script::resolve_engine(m);
-        ui.label(
-            egui::RichText::new(crate::tf!("{} · 调参", m.name))
-                .size(17.0)
-                .strong(),
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(crate::tf!("{} · 调参", m.name))
+                    .size(17.0)
+                    .strong(),
+            )
+            .wrap(),
         );
         let eng_label = if eng == "strata" { "Strata" } else { "llama.cpp" };
         ui.label(

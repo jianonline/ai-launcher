@@ -828,11 +828,11 @@ fn parse_meta(content: &str, key: &str) -> Option<String> {
     None
 }
 
-/// 将端口字符串归一化为规范十进制端口（去掉前后空白与前导零，如 `" 08092 "` → `"8092"`）；
+/// 将端口字符串归一化为规范十进制端口（去掉前后空白、前导冒号与前导零，如 `" :08092 "` → `"8092"`）；
 /// 若不是合法的 1..=65535 端口则回退返回 `s.trim()`。
 pub(crate) fn normalize_port_token(s: &str) -> String {
     let t = s.trim();
-    match t.parse::<u16>() {
+    match t.trim_start_matches(':').trim().parse::<u16>() {
         Ok(n) if n > 0 => n.to_string(),
         _ => t.to_string(),
     }
