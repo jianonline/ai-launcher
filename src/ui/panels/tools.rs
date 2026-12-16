@@ -614,12 +614,23 @@ pub(crate) fn query_hardlinks_for_paths(
     for (_, (sz, nlinks, mut local_paths, sample_path)) in by_inode {
         #[cfg(windows)]
         let paths = {
-            let mut merged = enumerate_windows_hardlinks(&sample_path);
-            let mut mseen: HashSet<String> =
-                merged.iter().map(|p| script::norm_path_cmp(p)).collect();
+            let canon_win = |p: &str| -> String {
+                std::fs::canonicalize(p)
+                    .map(|c| strip_win_extended_prefix(&c.display().to_string()))
+                    .unwrap_or_else(|_| strip_win_extended_prefix(p))
+            };
+            let mut merged: Vec<String> = Vec::new();
+            let mut mseen: HashSet<String> = HashSet::new();
+            for mp in enumerate_windows_hardlinks(&sample_path) {
+                let cmp_key = script::norm_path_cmp(&canon_win(&mp));
+                if mseen.insert(cmp_key) {
+                    merged.push(mp);
+                }
+            }
             for lp in local_paths.drain(..) {
-                if mseen.insert(script::norm_path_cmp(&lp)) {
-                    merged.push(lp);
+                let clean = canon_win(&lp);
+                if mseen.insert(script::norm_path_cmp(&clean)) {
+                    merged.push(clean);
                 }
             }
             merged.sort();
