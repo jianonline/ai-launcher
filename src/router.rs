@@ -274,7 +274,10 @@ impl RouterHandle {
             return;
         }
         let port = script::normalize_port_token(raw_port);
-        if port.is_empty() {
+        // normalize_port_token 对 "0"、超范围或非数字输入会原样返回 s.trim()，
+        // 这里必须再校验一次 1-65535，否则 "0" 会让 TcpListener 绑到随机临时端口并误报 running。
+        let port_valid = port.parse::<u16>().map(|p| p > 0).unwrap_or(false);
+        if !port_valid {
             self.stop();
             *self.inner.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(crate::tf!("路由端口无效（须为 1-65535）：{}", raw_port));
