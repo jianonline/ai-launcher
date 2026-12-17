@@ -133,14 +133,25 @@ pub(in crate::script) fn strip_open_flag(content: &str) -> String {
             out.push(line.to_string());
             continue;
         }
-        out.push(
-            re.replace_all(line, |caps: &regex::Captures| {
-                let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                let trail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                format!("{}{}", lead, trail)
-            })
-            .into_owned(),
-        );
+        let mut cur = line.to_string();
+        loop {
+            let next = re
+                .replace_all(&cur, |caps: &regex::Captures| {
+                    let lead = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let trail = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                    if !lead.is_empty() && !trail.is_empty() {
+                        trail.to_string()
+                    } else {
+                        String::new()
+                    }
+                })
+                .into_owned();
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        out.push(cur);
     }
     let mut text = out.join(nl);
     if trailing_nl {
@@ -281,8 +292,9 @@ pub(in crate::script) fn make_port_override_script_in(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        // 反过来：Linux 的 bash 见到 CRLF 会报 bad interpreter，必须原样（LF）写。
-        let bytes = encode_out(&rewritten);
+        // 反过来：Linux/macOS 的 bash 见到 CRLF 会报 bad interpreter，统一规范为 LF 再写。
+        let lf = rewritten.replace("\r\n", "\n");
+        let bytes = encode_out(&lf);
         crate::config::atomic_write(&work, &bytes)?;
         #[cfg(unix)]
         {
@@ -354,14 +366,16 @@ pub fn start_script_keeping(
         return Ok(crate::tf!("{} 号正在启动中，请稍候…", disp_no));
     }
 
-    // 端口合法性前置校验：在停掉同组已运行模型前先拦截无效端口，避免误杀正在正常运行的模型。
-    let want_port = port_override
+    // 端口合法性前置校验与规范化：在停掉同组已运行模型前先拦截无效端口，并去除前导零/冒号，避免与 API Key / 端口表错配。
+    let raw_want_port = port_override
         .map(|p| p.trim())
         .filter(|p| !p.is_empty())
         .unwrap_or(s.port.trim());
-    if !want_port.is_empty() && !want_port.parse::<u16>().is_ok_and(|p| p > 0) {
-        return Err(crate::tf!("端口 \"{}\" 无效，请填写 1~65535 之间的数字", want_port));
+    let want_port_norm = normalize_port_token(raw_want_port);
+    if !raw_want_port.is_empty() && want_port_norm.is_empty() {
+        return Err(crate::tf!("端口 \"{}\" 无效，请填写 1~65535 之间的数字", raw_want_port));
     }
+    let want_port = want_port_norm.as_str();
     #[cfg(target_os = "windows")]
     {
         let is_sh = s
@@ -1046,6 +1060,18 @@ mod script_run_tests {
         assert!(!script_uses_lan_host_var(
             "# ${LAN_HOST:-127.0.0.1}\npython3 server.py --port 8080\n"
         ));
+    }
+
+    #[test]
+    fn strip_open_flag_removes_adjacent_duplicates_without_double_spaces() {
+        assert_eq!(
+            super::strip_open_flag("python server.py --open --open --port 8080\n"),
+            "python server.py --port 8080\n"
+        );
+        assert_eq!(
+            super::strip_open_flag("rem --open\r\npython server.py \"--open\" --port 8080\r\n"),
+            "rem --open\r\npython server.py --port 8080\r\n"
+        );
     }
 }
 

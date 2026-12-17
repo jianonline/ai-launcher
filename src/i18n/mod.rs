@@ -165,24 +165,27 @@ pub fn reload_packs() {
 
 fn reload_packs_from(dir: &Path) {
     let loaded = load_packs_from_dir(dir);
-    let Ok(mut reg) = registry().write() else {
-        return;
-    };
-    let mut options = Vec::with_capacity(loaded.len() + 1);
+    // 先按规范化代码去重（保留最后一条），避免同代码多文件（如 en_US.json 与 en-us.json）重复泄露 LeakMap
+    let mut deduped: Vec<(LangOption, HashMap<String, String>)> = Vec::with_capacity(loaded.len());
+    for (opt, raw_map) in loaded {
+        if let Some(existing) = deduped.iter_mut().find(|(o, _)| o.code == opt.code) {
+            *existing = (opt, raw_map);
+        } else {
+            deduped.push((opt, raw_map));
+        }
+    }
+    let mut reg = registry().write().unwrap_or_else(|e| e.into_inner());
+    let mut options = Vec::with_capacity(deduped.len() + 1);
     options.push(builtin_zh_option());
 
     let mut next_packs: HashMap<String, (HashMap<String, String>, usize)> = HashMap::new();
-    for (opt, raw_map) in loaded {
+    for (opt, raw_map) in deduped {
         let ptr_addr = match reg.packs.get(&opt.code) {
             Some((prev_raw, prev_ptr)) if prev_raw == &raw_map => *prev_ptr,
             _ => build_leak_map_ptr(&raw_map),
         };
         next_packs.insert(opt.code.clone(), (raw_map, ptr_addr));
-        if let Some(existing) = options.iter_mut().find(|o| o.code == opt.code) {
-            *existing = opt;
-        } else {
-            options.push(opt);
-        }
+        options.push(opt);
     }
     reg.options = options;
     reg.packs = next_packs;
@@ -203,39 +206,52 @@ fn reload_packs_from(dir: &Path) {
 pub fn available() -> Vec<LangOption> {
     registry()
         .read()
-        .map(|g| g.options.clone())
-        .unwrap_or_else(|_| vec![builtin_zh_option()])
+        .unwrap_or_else(|e| e.into_inner())
+        .options
+        .clone()
 }
 
 /// 当前生效的语言代码（默认 `"zh"`）。
 pub fn current_code() -> String {
     registry()
         .read()
-        .map(|g| g.active_code.clone())
-        .unwrap_or_else(|_| "zh".to_string())
+        .unwrap_or_else(|e| e.into_inner())
+        .active_code
+        .clone()
+}
+
+fn find_matching_pack_code(
+    options: &[LangOption],
+    packs: &HashMap<String, (HashMap<String, String>, usize)>,
+    norm: &str,
+) -> Option<String> {
+    if packs.contains_key(norm) {
+        return Some(norm.to_string());
+    }
+    let base = norm.split('-').next().unwrap_or("");
+    if base.is_empty() {
+        return None;
+    }
+    if packs.contains_key(base) {
+        return Some(base.to_string());
+    }
+    let prefix = format!("{}-", base);
+    options
+        .iter()
+        .find(|o| o.code.starts_with(&prefix) && packs.contains_key(&o.code))
+        .map(|o| o.code.clone())
 }
 
 /// 按语言代码切换界面语言；未找到对应语言包时自动回落 `"zh"` 并返回 `false`。
 pub fn set_by_code(code: &str) -> bool {
-    let Ok(mut reg) = registry().write() else {
-        return false;
-    };
+    let mut reg = registry().write().unwrap_or_else(|e| e.into_inner());
     let norm = code.trim().to_ascii_lowercase().replace('_', "-");
     if is_builtin_zh_code(&norm) {
         reg.active_code = "zh".to_string();
         ACTIVE_MAP.store(std::ptr::null_mut(), Ordering::Release);
         return true;
     }
-    let matched_key = if reg.packs.contains_key(&norm) {
-        Some(norm.clone())
-    } else {
-        let base = norm.split('-').next().unwrap_or("");
-        if !base.is_empty() && reg.packs.contains_key(base) {
-            Some(base.to_string())
-        } else {
-            None
-        }
-    };
+    let matched_key = find_matching_pack_code(&reg.options, &reg.packs, &norm);
     if let Some(key) = matched_key {
         let ptr_addr = reg.packs.get(&key).map(|(_, p)| *p).unwrap_or(0);
         reg.active_code = key;
@@ -251,15 +267,18 @@ pub fn set_by_code(code: &str) -> bool {
 /// 返回指定语言代码的切换提示文案（未找到时回落 `"已切换到简体中文"`）。
 pub fn switched_msg_for(code: &str) -> String {
     let norm = code.trim().to_ascii_lowercase().replace('_', "-");
-    if let Ok(reg) = registry().read() {
-        if let Some(opt) = reg.options.iter().find(|o| o.code == norm) {
+    let reg = registry().read().unwrap_or_else(|e| e.into_inner());
+    if let Some(opt) = reg.options.iter().find(|o| o.code == norm) {
+        return opt.switched_msg.clone();
+    }
+    let base = norm.split('-').next().unwrap_or("");
+    if !base.is_empty() {
+        if let Some(opt) = reg.options.iter().find(|o| o.code == base) {
             return opt.switched_msg.clone();
         }
-        let base = norm.split('-').next().unwrap_or("");
-        if !base.is_empty() {
-            if let Some(opt) = reg.options.iter().find(|o| o.code == base) {
-                return opt.switched_msg.clone();
-            }
+        let prefix = format!("{}-", base);
+        if let Some(opt) = reg.options.iter().find(|o| o.code.starts_with(&prefix)) {
+            return opt.switched_msg.clone();
         }
     }
     builtin_zh_option().switched_msg
@@ -370,6 +389,11 @@ mod tests {
         reload_packs_from(&td);
         let en_opts: Vec<_> = available().into_iter().filter(|o| o.code == "en-us").collect();
         assert_eq!(en_opts.len(), 1, "同规范化语言代码不应在选项列表中重复出现");
+        // Round 9 回归：基础语言代码 "en" 应能匹配仅有的地区包 "en-us"
+        assert!(set_by_code("en"));
+        assert_eq!(current_code(), "en-us");
+        assert!(switched_msg_for("en").contains("English (US)"));
+        assert!(set_by_code("zh"));
 
         let _ = std::fs::remove_dir_all(&td);
     }

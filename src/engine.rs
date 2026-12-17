@@ -116,7 +116,8 @@ pub fn read_job_checked(prev: &Job) -> Job {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Job::default(),
         Err(_) => return prev.clone(),
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let clean = text.trim_start_matches('\u{FEFF}');
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(clean) else {
         return prev.clone();
     };
     let mut running = v["running"].as_bool().unwrap_or(false);
@@ -124,11 +125,11 @@ pub fn read_job_checked(prev: &Job) -> Job {
     if running {
         if let Ok(meta) = std::fs::metadata(&path) {
             if let Ok(mtime) = meta.modified() {
-                // mtime 位于未来（时钟回拨/复制时间戳）时 elapsed() 返回 Err，
-                // 原写法会跳过看门狗导致 UI 永久卡「下载中」：未来时间戳直接视为已失活
+                // mtime 位于未来（时钟回拨/复制时间戳）时 elapsed() 返回 Err：
+                // 容忍 ≤5 秒的时钟/文件系统微幅抖动，避免刚写入的任务被误判失活；超出则视为失活
                 let stale = match mtime.elapsed() {
                     Ok(age) => age > std::time::Duration::from_secs(180),
-                    Err(_) => true,
+                    Err(e) => e.duration() > std::time::Duration::from_secs(5),
                 };
                 if stale {
                     running = false;
@@ -207,6 +208,7 @@ fn dir_size_bounded(dir: &std::path::Path, depth: u8) -> u64 {
 fn read_version_txt(dir: &std::path::Path) -> Option<String> {
     let raw = std::fs::read_to_string(dir.join(LLAMA_VERSION_FILE)).ok()?;
     let line = raw
+        .trim_start_matches('\u{FEFF}')
         .lines()
         .map(str::trim)
         .find(|s| !s.is_empty())?
@@ -220,14 +222,19 @@ fn extract_b_tag(name: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if boundary_ok && bytes[i] == 'b' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+        if boundary_ok
+            && matches!(bytes[i], 'b' | 'B')
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+        {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
             let end_ok = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
             if end_ok {
-                return Some(bytes[i..j].iter().collect());
+                let digits: String = bytes[i + 1..j].iter().collect();
+                return Some(format!("b{}", digits));
             }
             i = j;
             continue;
@@ -424,7 +431,7 @@ pub fn list_llama_versions_in(root: &std::path::Path) -> Vec<LlamaInstalledVersi
 
     for slot in [LLAMA_LATEST_DIR, LLAMA_PREV_DIRS[0], LLAMA_PREV_DIRS[1]] {
         let p = root.join(slot);
-        if p.is_dir() {
+        if p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
             push_slot(p, slot.to_string(), false, &mut out);
         }
     }
@@ -436,7 +443,7 @@ pub fn list_llama_versions_in(root: &std::path::Path) -> Vec<LlamaInstalledVersi
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            if !p.is_dir() {
+            if !p.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
                 return false;
             }
             let name = p
@@ -685,6 +692,8 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
     $handler.UseProxy = $true
   }
   $client = New-Object System.Net.Http.HttpClient($handler)
+  $req = $null
+  $resp = $null
   $src = $null
   $fs = $null
   try {
@@ -700,8 +709,8 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
     if ($exist -gt 0) { $req.Headers.Range = New-Object System.Net.Http.Headers.RangeHeaderValue($exist, $null) }
     $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
     if ($resp.StatusCode -eq [System.Net.HttpStatusCode]::RequestedRangeNotSatisfiable) {
-      $resp.Dispose()
-      $req.Dispose()
+      $resp.Dispose(); $resp = $null
+      $req.Dispose(); $req = $null
       if ($size -gt 0 -and $exist -eq $size) { return }
       Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
       $exist = 0
@@ -758,6 +767,8 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
   } finally {
     if ($fs) { $fs.Dispose() }
     if ($src) { $src.Dispose() }
+    if ($resp) { $resp.Dispose() }
+    if ($req) { $req.Dispose() }
     if ($client) { $client.Dispose() }
   }
 }
@@ -1339,12 +1350,17 @@ verify_archive_hash() {{
   if [ "${{#want_hash}}" = "64" ]; then
     set_prog true "校验" 100 "正在校验 sha256" false false "$tag" ""
     if command -v shasum >/dev/null 2>&1; then
-      got_hash="$(shasum -a 256 "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
+      got_hash="$(shasum -a 256 -- "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
+      [ -n "$got_hash" ] && [ "$got_hash" = "$want_hash" ] || return 1
     elif command -v sha256sum >/dev/null 2>&1; then
-      got_hash="$(sha256sum "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
-    fi
-    if [ -n "$got_hash" ] && [ "$got_hash" != "$want_hash" ]; then
-      return 1
+      got_hash="$(sha256sum -- "$archive" 2>/dev/null | awk '{{print $1}}' | tr 'A-F' 'a-f')"
+      [ -n "$got_hash" ] && [ "$got_hash" = "$want_hash" ] || return 1
+    else
+      got_hash="$(python3 -c 'import hashlib,sys; h=hashlib.sha256();
+with open(sys.argv[1],"rb") as f:
+ for b in iter(lambda: f.read(1048576), b""): h.update(b)
+print(h.hexdigest())' "$archive" 2>/dev/null | tr 'A-F' 'a-f')"
+      [ -n "$got_hash" ] && [ "$got_hash" = "$want_hash" ] || return 1
     fi
   fi
   return 0
@@ -1387,7 +1403,7 @@ if [ "$need_dl" = "1" ]; then
     done
   ) &
   hb_pid=$!
-  if ! curl -fsSL --connect-timeout 15 --max-time 1800 "$url" -o "$archive" 2>"$errf"; then
+  if ! curl -fsSL --connect-timeout 15 --max-time 1800 -o "$archive" -- "$url" 2>"$errf"; then
     rm -f "$archive"
     msg="$(tail -n 3 "$errf" 2>/dev/null | tr '\r\n' '  ')"
     [ -n "$msg" ] || msg="下载 $name 失败"
@@ -1707,7 +1723,9 @@ fn run_unix_script(script: &PathBuf) -> std::io::Result<()> {
         .process_group(0);
     let proxy = current_proxy();
     if !proxy.is_empty() {
-        cmd.env("HTTPS_PROXY", &proxy)
+        cmd.env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env("HTTPS_PROXY", &proxy)
             .env("https_proxy", &proxy)
             .env("HTTP_PROXY", &proxy)
             .env("http_proxy", &proxy);
@@ -1765,7 +1783,8 @@ try {{
   $j = Invoke-RestMethod -Uri 'https://github.com/Niko1221/Strata/releases/latest/download/latest.json' -TimeoutSec 40 @HT
   $p = $j.platforms.'windows-x86_64'
   if (-not $p) {{ throw 'Strata 没有提供 Windows 安装包' }}
-  $ver = [string]$j.version
+  $ver = ([string]$j.version).Trim()
+  if ([string]::IsNullOrWhiteSpace($ver) -or ($ver -notmatch '^[A-Za-z0-9._-]+$') -or ($ver -eq '.') -or ($ver -eq '..')) {{ throw 'Strata 发布清单版本号异常' }}
   $exe = Join-Path $root ('Strata-' + $ver + '-windows-x64-setup.exe')
   $size = [int64]$p.size
   $wantHash = if ($p.sha256) {{ ([string]$p.sha256).ToLower() }} else {{ '' }}
@@ -1848,6 +1867,8 @@ pub fn has_strata_cmd(dir: &str) -> bool {
         }
         base.join("control").join("bin").join("strata.cmd").is_file()
             || base.join("bin").join("strata.cmd").is_file()
+            || base.join("strata.cmd").is_file()
+            || base.join("strata.exe").is_file()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -2134,6 +2155,17 @@ mod tests {
         std::fs::write(td.join("cublasLt64_13.dll"), b"lt").unwrap();
         assert!(llama_dir_cuda_runtime_ok_in(&td, &[]));
 
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_extract_b_tag_uppercase_and_read_version_txt_bom() {
+        assert_eq!(extract_b_tag("llama-B8500-bin-win-cuda.zip"), Some("b8500".into()));
+        let td = std::env::temp_dir().join(format!("ai_launcher_ver_bom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        std::fs::write(td.join("version.txt"), "\u{FEFF}b8500\r\n").unwrap();
+        assert_eq!(read_version_txt(&td).as_deref(), Some("b8500"));
         let _ = std::fs::remove_dir_all(&td);
     }
 }

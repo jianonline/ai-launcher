@@ -59,9 +59,12 @@ impl App {
         if let Some(items) = &snapshot {
             ui.add_space(6.0);
             theme::card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let val_max_w = (ui.available_width() - 160.0).max(160.0);
                 egui::Grid::new("env_grid")
                     .num_columns(2)
                     .spacing([12.0, 6.0])
+                    .max_col_width(val_max_w)
                     .striped(true)
                     .show(ui, |ui| {
                         for it in items {

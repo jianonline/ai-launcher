@@ -816,6 +816,7 @@ fn strip_comment_prefix(line: &str) -> &str {
 }
 
 fn parse_meta(content: &str, key: &str) -> Option<String> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     for line in content.lines() {
         let trimmed = line.trim();
         let rest = strip_comment_prefix(trimmed);
@@ -925,6 +926,7 @@ fn set_cli_port_in_line(line: &str, new_port: &str) -> Option<String> {
 ///   .sh:  `VAR=value` 或 `VAR="value"`
 ///   .bat: `set "VAR=value"` 或 `set VAR=value`
 fn extract_var(content: &str, var: &str) -> Option<String> {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     for line in content.lines() {
         let line = line.trim();
         let low = line.to_ascii_lowercase();
@@ -1712,6 +1714,9 @@ pub fn is_auxiliary_model_file(path: &Path) -> bool {
         return false;
     };
     let low = name.to_ascii_lowercase();
+    if low.ends_with(".df2p") {
+        return true;
+    }
     let stem = if let Some(s) = low.strip_suffix(".gguf") {
         s
     } else if let Some(s) = low.strip_suffix(".strata") {

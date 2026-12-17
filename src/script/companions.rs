@@ -364,21 +364,57 @@ fn detect_family_in_text(text_low: &str) -> Option<String> {
         ("olmo", "olmo"),
         ("smollm", "smollm"),
     ];
-    for word in normalized.split_whitespace() {
+    let matches_with_boundary = |haystack: &str, pat: &str| -> bool {
+        let Some(rest) = haystack.strip_prefix(pat) else {
+            return false;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let pat_ends_digit = pat.as_bytes().last().is_some_and(|b| b.is_ascii_digit());
+        if pat_ends_digit {
+            let next = rest.as_bytes()[0];
+            // 避免 `qwen35b` / `qwen27b` 误命中 `qwen3` / `qwen2`
+            if next.is_ascii_digit() || next == b'.' {
+                return false;
+            }
+        }
+        true
+    };
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    // 优先合并带连字符/空格的版本写法，如 `qwen-4` / `qwen-3.5` / `gemma-4` / `llama-3.3`
+    for pair in words.windows(2) {
+        let ver = pair[1];
+        if !ver.is_empty()
+            && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && ver.chars().any(|c| c.is_ascii_digit())
+        {
+            let joined = format!("{}{}", pair[0], ver);
+            for &(pat, canon) in FAMILIES {
+                if pat.as_bytes().last().is_some_and(|b| b.is_ascii_digit())
+                    && matches_with_boundary(&joined, pat)
+                {
+                    return Some(canon.to_string());
+                }
+            }
+        }
+    }
+    for &word in &words {
         for &(pat, canon) in FAMILIES {
-            if word == pat || word.starts_with(pat) {
+            if matches_with_boundary(word, pat) {
                 return Some(canon.to_string());
             }
         }
-        // 处理带连字符写法的版本，如 `qwen-4` / `gemma-4` / `llama-3`
     }
     let squashed: String = text_low
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
         .collect();
     for &(pat, canon) in FAMILIES {
-        if squashed.contains(pat) {
-            return Some(canon.to_string());
+        if let Some(pos) = squashed.find(pat) {
+            if matches_with_boundary(&squashed[pos..], pat) {
+                return Some(canon.to_string());
+            }
         }
     }
     None
@@ -891,7 +927,7 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
     if dir_has_tokenizer_vocab(&model_dir.join("tokenizer")) {
         let p = model_dir.join("tokenizer");
         tok_cands.push((0, 99, "tokenizer".to_string(), p.display().to_string()));
-    } else if model_dir.join("tokenizer.json").is_file() {
+    } else if dir_has_tokenizer_vocab(model_dir) {
         tok_cands.push((0, 98, "tokenizer.json".to_string(), model_dir.display().to_string()));
     }
 
@@ -947,7 +983,10 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
                 .and_then(|x| x.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !matches!(ext.as_str(), "gguf" | "strata" | "bin" | "ngram" | "dat") {
+            if !matches!(
+                ext.as_str(),
+                "gguf" | "strata" | "bin" | "ngram" | "dat" | "df2p" | "pack"
+            ) {
                 continue;
             }
             let path_str = p.display().to_string();
@@ -987,19 +1026,31 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
             } else if matches!(ext.as_str(), "strata" | "gguf") && tokens.contains(&"mtp") {
                 let ext_rank: u8 = if strata_model == (ext == "strata") { 0 } else { 1 };
                 mtp_cands.push((ext_rank, tier_b, score, fname_low, path_str));
-            } else if matches!(ext.as_str(), "strata" | "gguf")
-                && (tokens.contains(&"dflash")
+            } else if matches!(ext.as_str(), "df2p" | "pack" | "strata" | "gguf")
+                && (ext == "df2p"
+                    || tokens.contains(&"dflash")
                     || tokens.contains(&"dflash2")
                     || cand_stem.contains("dflash"))
             {
-                let ext_rank: u8 = if strata_model == (ext == "strata") { 0 } else { 1 };
+                let ext_rank: u8 = if ext == "df2p" {
+                    0
+                } else if strata_model == (ext == "strata") {
+                    1
+                } else {
+                    2
+                };
                 dflash_cands.push((ext_rank, tier_b, score, fname_low, path_str));
-            } else if tokens.contains(&"ngram")
+            } else if ext == "ngram"
+                || tokens.contains(&"ngram")
                 || tokens.contains(&"ngrm")
                 || cand_stem.contains("n-gram")
                 || cand_stem.contains("n_gram")
             {
-                let ext_rank: u8 = if strata_model == (ext == "strata") { 0 } else { 1 };
+                let ext_rank: u8 = if ext == "ngram" || strata_model == (ext == "strata") {
+                    0
+                } else {
+                    1
+                };
                 ngram_cands.push((ext_rank, tier_b, score, fname_low, path_str));
             }
         }
@@ -1178,7 +1229,24 @@ fn match_reusable_shard_candidates(
 
         if f.fname_low == expected_low {
             if !has_identity_conflict {
-                cands.push((0, f.tier, 0, precision_rank(&f.fname_low), 999, f.path_str.clone()));
+                let quant_mismatch = match (&model_id.quant_tag, &f.identity.quant_tag) {
+                    (Some(mq), Some(cq)) if mq != cq => {
+                        let is_ram = is_ram_table_companion_path(&f.path_str);
+                        if !allow_cross_quant_shard2 && !is_ram {
+                            continue;
+                        }
+                        1
+                    }
+                    _ => 0,
+                };
+                cands.push((
+                    0,
+                    f.tier,
+                    quant_mismatch,
+                    precision_rank(&f.fname_low),
+                    999,
+                    f.path_str.clone(),
+                ));
             }
             continue;
         }
@@ -1469,6 +1537,59 @@ mod tests {
             &extras,
         )
         .expect("shard summary");
+        assert_eq!(sum.missing, vec![2]);
+        assert_eq!(sum.reused, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_find_companions_discovers_df2p_dflash2_pack() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_launcher_df2p_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("Qwen4-35B-A3B-Q3_K_XL.strata");
+        let df2p = dir.join("qwen4-35b-a3b-dflash2-onpolicy-q4_0.df2p");
+        std::fs::write(&model, b"strata").unwrap();
+        std::fs::write(&df2p, b"df2p").unwrap();
+
+        let comps = find_model_companions(&model.display().to_string());
+        assert_eq!(comps.dflash.as_deref(), Some(df2p.to_string_lossy().as_ref()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detect_family_hyphenated_and_quant_mismatch_exact_shard() {
+        assert_eq!(detect_family_in_text("qwen-4-35b-a3b-q4_k_m"), Some("qwen4".to_string()));
+        assert_eq!(detect_family_in_text("gemma-4-27b-it"), Some("gemma4".to_string()));
+        assert_eq!(detect_family_in_text("qwen-3.5-27b"), Some("qwen3.5".to_string()));
+        assert_eq!(detect_family_in_text("qwen-27b-q4_k_m"), Some("qwen".to_string()));
+
+        let dir = std::env::temp_dir().join(format!(
+            "ailauncher_quant_shard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let d_q4 = dir.join("Qwen3-32B-Q4_K_M");
+        let d_q8 = dir.join("Qwen3-32B-Q8_0");
+        std::fs::create_dir_all(&d_q4).unwrap();
+        std::fs::create_dir_all(&d_q8).unwrap();
+        let m1 = d_q4.join("model-00001-of-00002.gguf");
+        let wrong_q8_s2 = d_q8.join("model-00002-of-00002.gguf");
+        std::fs::write(&m1, b"s1").unwrap();
+        std::fs::write(&wrong_q8_s2, b"s2").unwrap();
+
+        invalidate_companion_dir_snapshot();
+        let extras = vec![dir.display().to_string()];
+        let sum = resolve_model_shards(&m1.display().to_string(), &BTreeMap::new(), "", &extras)
+            .expect("shard summary");
         assert_eq!(sum.missing, vec![2]);
         assert_eq!(sum.reused, 0);
 

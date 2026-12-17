@@ -51,7 +51,7 @@ fn de_lan_port<'de, D: serde::Deserializer<'de>>(
         serde_json::Value::Number(n) => n.as_u64().map(|x| x.to_string()).unwrap_or_default(),
         _ => String::new(),
     };
-    if let Ok(port) = cand.trim_start_matches(':').parse::<u16>() {
+    if let Ok(port) = cand.trim_start_matches(':').trim().parse::<u16>() {
         if port > 0 {
             return Ok(port.to_string());
         }
@@ -408,31 +408,39 @@ fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std:
         }
     }
 
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            // Windows 上目标已存在时 rename 会失败：先备份旧文件再替换，失败时回滚
-            if path.exists() {
-                let bak = path.with_file_name(format!(".{}.{}.{}.bak", name, std::process::id(), seq));
-                let _ = std::fs::remove_file(&bak);
-                if std::fs::rename(path, &bak).is_ok() {
-                    match std::fs::rename(&tmp, path) {
-                        Ok(()) => {
-                            let _ = std::fs::remove_file(&bak);
-                            return Ok(());
-                        }
-                        Err(e2) => {
-                            let _ = std::fs::rename(&bak, path);
-                            let _ = std::fs::remove_file(&tmp);
-                            return Err(e2);
+    let mut last_err = None;
+    for delay_ms in [0u64, 40, 120] {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // Windows 上目标已存在或被杀软短暂占用时 rename 会失败：先备份旧文件再替换，失败时回滚并短暂退避重试
+                if path.exists() {
+                    let bak = path
+                        .with_file_name(format!(".{}.{}.{}.bak", name, std::process::id(), seq));
+                    let _ = std::fs::remove_file(&bak);
+                    if std::fs::rename(path, &bak).is_ok() {
+                        match std::fs::rename(&tmp, path) {
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(&bak);
+                                return Ok(());
+                            }
+                            Err(e2) => {
+                                let _ = std::fs::rename(&bak, path);
+                                last_err = Some(e2);
+                                continue;
+                            }
                         }
                     }
                 }
+                last_err = Some(e);
             }
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
         }
     }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 /// 配置与模型库一键备份快照（包含 `config.json` 与 `models.json`，方便换机迁移）。
@@ -488,16 +496,28 @@ pub fn snapshot_before_import_in(
         }
     }
     export_backup(&dst, cfg, models)?;
-    // 清理过旧的回滚快照，仅保留最新 5 份避免堆积（同秒多份时按文件名倒序且永不误删刚生成的 dst）
+    // 清理过旧的回滚快照，仅保留最新 5 份避免堆积（同秒多份时按 (ts, seq) 数值倒序，避免 ASCII '.' > '-' 误留最旧快照）
     if let Ok(rd) = std::fs::read_dir(dir) {
-        let mut snaps: Vec<(std::time::SystemTime, String, PathBuf)> = rd
+        let parse_snap_key = |name: &str| -> (u64, u32) {
+            let core = name
+                .strip_prefix("backup-before-import.")
+                .and_then(|s| s.strip_suffix(".json"))
+                .unwrap_or("");
+            if let Some((ts_s, seq_s)) = core.split_once('-') {
+                (ts_s.parse::<u64>().unwrap_or(0), seq_s.parse::<u32>().unwrap_or(0))
+            } else {
+                (core.parse::<u64>().unwrap_or(0), 0)
+            }
+        };
+        let mut snaps: Vec<(std::time::SystemTime, (u64, u32), PathBuf)> = rd
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
                 let name = p.file_name()?.to_str()?.to_string();
                 if name.starts_with("backup-before-import.") && name.ends_with(".json") {
                     let mtime = e.metadata().ok()?.modified().ok()?;
-                    Some((mtime, name, p))
+                    let key = parse_snap_key(&name);
+                    Some((mtime, key, p))
                 } else {
                     None
                 }
@@ -535,6 +555,20 @@ pub fn snapshot_before_import(
 
 /// 从备份 JSON 文件读取配置与模型库快照（兼容 UTF-8 BOM）。
 pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "备份路径不是普通文件",
+            ));
+        }
+        if meta.len() > 64 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "备份文件过大（超过 64 MB），请确认选择了正确的 JSON 备份文件",
+            ));
+        }
+    }
     let raw = read_to_string_retry(path)?;
     let clean = raw.trim_start_matches('\u{FEFF}');
     let v: serde_json::Value = serde_json::from_str(clean)
@@ -575,9 +609,21 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
     let proxy_host_ok = proxy_low
         .split_once("://")
         .is_some_and(|(scheme, rest)| {
-            matches!(scheme, "http" | "https" | "socks5" | "socks5h")
-                && !rest.is_empty()
-                && !rest.starts_with('/')
+            let auth_host = rest.split('/').next().unwrap_or("");
+            let host_port = auth_host.rsplit('@').next().unwrap_or("");
+            if !matches!(scheme, "http" | "https" | "socks5" | "socks5h")
+                || host_port.is_empty()
+                || host_port.starts_with(':')
+            {
+                return false;
+            }
+            // 若携带端口，必须为合法 1..=65535，避免空端口或越界端口破坏所有下载/更新请求
+            let port_part = if let Some(after_v6) = host_port.strip_prefix('[') {
+                after_v6.split_once(']').and_then(|(_, tail)| tail.strip_prefix(':'))
+            } else {
+                host_port.rsplit_once(':').map(|(_, p)| p)
+            };
+            port_part.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
         });
     bak.config.proxy = if cleaned_proxy.is_empty()
         || (!cleaned_proxy.chars().any(char::is_whitespace) && proxy_host_ok)
@@ -626,6 +672,18 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
             .map(|p| p.to_string())
             .unwrap_or_default()
     };
+    let clean_port_or = |raw: &str, fallback: &str| -> String {
+        let p = clean_port(raw);
+        if p.is_empty() {
+            fallback.to_string()
+        } else {
+            p
+        }
+    };
+    bak.config.router_port = clean_port_or(&bak.config.router_port, "8000");
+    bak.config.lan_port_chat = clean_port_or(&bak.config.lan_port_chat, "8090");
+    bak.config.lan_port_strata = clean_port_or(&bak.config.lan_port_strata, "8190");
+    bak.config.lan_port_draw = clean_port_or(&bak.config.lan_port_draw, "8091");
     let clean_extra = |raw: &str| -> String {
         raw.chars()
             .map(|c| if c.is_control() { ' ' } else { c })
@@ -1006,6 +1064,48 @@ mod tests {
         let p_ok = td.join("ok_proxy.json");
         std::fs::write(&p_ok, serde_json::json!({ "config": { "proxy": "socks5h://127.0.0.1:1080" } }).to_string()).unwrap();
         assert_eq!(import_backup(&p_ok).unwrap().config.proxy, "socks5h://127.0.0.1:1080");
+
+        // 导入备份时非法端口应回落为安全默认值
+        let p_ports = td.join("bad_ports.json");
+        std::fs::write(
+            &p_ports,
+            serde_json::json!({
+                "config": {
+                    "router_port": "99999",
+                    "lan_port_chat": "abc",
+                    "lan_port_strata": "0",
+                    "lan_port_draw": "8095"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bp_ports = import_backup(&p_ports).unwrap();
+        assert_eq!(bp_ports.config.router_port, "8000");
+        assert_eq!(bp_ports.config.lan_port_chat, "8090");
+        assert_eq!(bp_ports.config.lan_port_strata, "8190");
+        assert_eq!(bp_ports.config.lan_port_draw, "8095");
+
+        // 带空白的 ": 8096" 应正常解析；空主机名代理（含 :port 与 user@）应被拒绝
+        let cfg_ws: Config = serde_json::from_str(r#"{"lan_port_chat":": 8096"}"#).unwrap();
+        assert_eq!(cfg_ws.lan_port_chat, "8096");
+        for empty_host in [
+            format!("{}://:7890", "http"),
+            format!("{}://user@:7890", "http"),
+            format!("{}://user@", "http"),
+            format!("{}://127.0.0.1:", "http"),
+            format!("{}://127.0.0.1:0", "http"),
+            format!("{}://127.0.0.1:99999", "http"),
+            format!("{}://[::1]:99999", "http"),
+        ] {
+            let p_eh = td.join("empty_host_proxy.json");
+            std::fs::write(&p_eh, serde_json::json!({ "config": { "proxy": empty_host } }).to_string()).unwrap();
+            assert_eq!(import_backup(&p_eh).unwrap().config.proxy, "", "应拒绝非法代理 {}", empty_host);
+        }
+        let ok_v6 = format!("{}://[::1]:7890", "http");
+        let p_v6 = td.join("ok_v6_proxy.json");
+        std::fs::write(&p_v6, serde_json::json!({ "config": { "proxy": ok_v6 } }).to_string()).unwrap();
+        assert_eq!(import_backup(&p_v6).unwrap().config.proxy, ok_v6);
 
         let _ = std::fs::remove_dir_all(&td);
     }

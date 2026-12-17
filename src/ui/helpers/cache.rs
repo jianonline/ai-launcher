@@ -97,10 +97,11 @@ pub(crate) fn file_exists_cached(path: &str) -> bool {
         }
     }
     let exists = std::path::Path::new(key).is_file();
+    let ts = Instant::now();
     {
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        evict_if_over_cap(&mut g, 512, |(at, _)| now.duration_since(*at) < Duration::from_secs(4));
-        g.insert(key.to_string(), (now, exists));
+        evict_if_over_cap(&mut g, 512, |(at, _)| ts.duration_since(*at) < Duration::from_secs(4));
+        g.insert(key.to_string(), (ts, exists));
     }
     exists
 }
@@ -248,7 +249,7 @@ pub(crate) fn file_size_async_cached(ctx: &egui::Context, path: &str) -> u64 {
                         .ok()
                         .map(|rd| {
                             rd.flatten()
-                                .filter_map(|e| e.metadata().ok())
+                                .filter_map(|e| std::fs::metadata(e.path()).ok())
                                 .filter(|em| em.is_file())
                                 .map(|em| em.len())
                                 .fold(0u64, u64::saturating_add)
@@ -315,10 +316,11 @@ pub(crate) fn path_exists_cached(path: &str) -> bool {
         }
     }
     let exists = std::path::Path::new(key).exists();
+    let ts = Instant::now();
     {
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        evict_if_over_cap(&mut g, 512, |(at, _)| now.duration_since(*at) < Duration::from_secs(4));
-        g.insert(key.to_string(), (now, exists));
+        evict_if_over_cap(&mut g, 512, |(at, _)| ts.duration_since(*at) < Duration::from_secs(4));
+        g.insert(key.to_string(), (ts, exists));
     }
     exists
 }
@@ -447,7 +449,7 @@ pub(crate) fn file_size_cached(path: &str) -> u64 {
             .ok()
             .map(|rd| {
                 rd.flatten()
-                    .filter_map(|e| e.metadata().ok())
+                    .filter_map(|e| std::fs::metadata(e.path()).ok())
                     .filter(|em| em.is_file())
                     .map(|em| em.len())
                     .fold(0u64, u64::saturating_add)
@@ -455,10 +457,11 @@ pub(crate) fn file_size_cached(path: &str) -> u64 {
             .unwrap_or(0),
         _ => 0,
     };
+    let ts = Instant::now();
     {
         let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-        evict_if_over_cap(&mut g, 256, |(t, _)| now.duration_since(*t) < Duration::from_secs(60));
-        g.insert(key.to_string(), (now, sz));
+        evict_if_over_cap(&mut g, 256, |(t, _)| ts.duration_since(*t) < Duration::from_secs(60));
+        g.insert(key.to_string(), (ts, sz));
     }
     sz
 }
@@ -733,6 +736,8 @@ pub(crate) fn invalidate_all_companion_caches() {
     MODEL_FILE_STATUS_GEN.fetch_add(1, Ordering::AcqRel);
     MODEL_COMPANIONS_GEN.fetch_add(1, Ordering::AcqRel);
     RESOLVED_SHARDS_GEN.fetch_add(1, Ordering::AcqRel);
+    FILE_EXISTS_GEN.fetch_add(1, Ordering::AcqRel);
+    FILE_SIZE_GEN.fetch_add(1, Ordering::AcqRel);
     sibling_mmproj_cache_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -749,6 +754,19 @@ pub(crate) fn invalidate_all_companion_caches() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    file_exists_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    path_exists_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    file_size_cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    invalidate_matched_strata_cfg_cache();
 }
 
 /// 异步后台缓存分片 GGUF 跨目录自动复用与手动覆盖解析结果（60 秒 TTL）。
@@ -1098,9 +1116,14 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
                     .unwrap_or(true);
                 let mtp_off = script::load_strata_extra_from_config(&cfg)
                     .is_some_and(|e| e.qwen4_mtp_mode.eq_ignore_ascii_case("off"));
-                let drafting_mode = script::load_strata_params_from_config(&cfg)
+                let strata_params = script::load_strata_params_from_config(&cfg);
+                let drafting_mode = strata_params
+                    .as_ref()
                     .map(|p| p.drafting.trim().to_ascii_lowercase())
                     .unwrap_or_default();
+                let draft_flag_off = strata_params
+                    .as_ref()
+                    .is_some_and(|p| p.draft.trim().eq_ignore_ascii_case("off"));
                 for (label, cpath, exists) in script::load_strata_config_companions(&cfg) {
                     if exists {
                         continue;
@@ -1108,14 +1131,13 @@ pub(crate) fn check_script_health(path: &std::path::Path, kind: script::ScriptKi
                     if label == "视觉" && !vis_enabled {
                         continue;
                     }
-                    if label == "MTP"
-                        && (mtp_off || drafting_mode == "off" || drafting_mode == "dflash2")
-                    {
+                    let draft_off = draft_flag_off
+                        || matches!(drafting_mode.as_str(), "off" | "none" | "disabled");
+                    let draft_is_dflash = matches!(drafting_mode.as_str(), "dflash2" | "dflash");
+                    if label == "MTP" && (mtp_off || draft_off || draft_is_dflash) {
                         continue;
                     }
-                    if label == "DFlash2"
-                        && (drafting_mode == "off" || drafting_mode == "mtp")
-                    {
+                    if label == "DFlash2" && (draft_off || drafting_mode == "mtp") {
                         continue;
                     }
                     let disp = companion_display_label(&label);

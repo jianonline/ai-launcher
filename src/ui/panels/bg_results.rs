@@ -240,6 +240,7 @@ impl App {
                         }) {
                             invalidate_gguf_meta_cache(&m.path);
                             invalidate_model_file_status_cache(&m.path);
+                            invalidate_resolved_shards_cache(&m.path);
                             let mut changed = false;
                             if fsz > 0 && m.file_size != fsz {
                                 m.file_size = fsz;
@@ -405,11 +406,13 @@ impl App {
                         invalidate_model_file_status_cache(&npath);
                         invalidate_gguf_meta_cache(&entry.path);
                         invalidate_gguf_meta_cache(&npath);
-                        entry.path = npath.clone();
-                        entry.arch = arch;
+                        invalidate_resolved_shards_cache(&entry.path);
+                        invalidate_resolved_shards_cache(&npath);
                         if is_strata_ext && entry.engine.trim().eq_ignore_ascii_case("llama") {
                             let _ = entry.switch_engine("strata");
                         }
+                        entry.path = npath.clone();
+                        entry.arch = arch;
                         if fsz > 0 {
                             entry.file_size = fsz;
                         }
@@ -567,6 +570,7 @@ impl App {
                         let entry = &mut self.model_store.models[idx];
                         invalidate_file_exists_cache(&entry.params.shard);
                         invalidate_file_exists_cache(&ps);
+                        invalidate_resolved_shards_cache(&entry.path);
                         entry.params.shard = ps.clone();
                         if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
                             entry.sync_active_profile();
@@ -648,6 +652,7 @@ impl App {
                         }
                         invalidate_file_exists_cache(&ps);
                         invalidate_model_file_status_cache(&entry.path);
+                        invalidate_resolved_shards_cache(&entry.path);
                         entry.shard_overrides.insert(shard_index, ps);
                         if self.save_models() {
                             self.sync_router();
@@ -1546,11 +1551,13 @@ impl App {
                             rep.dup_groups.len(),
                             rep.hardlink_only_groups.len()
                         );
+                        self.hardlink_tool.confirm_dedupe = None;
                         self.hardlink_tool.dup_scan_error = None;
                         self.hardlink_tool.dup_scan_report = Some(rep);
                         self.set_msg(msg, false);
                     }
                     Err(e) => {
+                        self.hardlink_tool.confirm_dedupe = None;
                         self.hardlink_tool.dup_scan_error = Some(e.clone());
                         self.set_msg(e, true);
                     }
@@ -1563,38 +1570,41 @@ impl App {
                     Ok(()) => {
                         invalidate_file_exists_cache(&keep_src);
                         invalidate_file_exists_cache(&replace_dst);
+                        crate::ui::panels::tools::invalidate_dup_digest_cache_path(&replace_dst);
                         invalidate_all_companion_caches();
+                        self.hardlink_tool.confirm_dedupe = None;
                         self.set_msg(crate::tf!("已将副本转为硬链接：{}", replace_dst), false);
+
+                        let nkeep = script::norm_path_cmp(&keep_src);
+                        let nrep = script::norm_path_cmp(&replace_dst);
+                        if let Some(ref mut rep) = self.hardlink_tool.dup_scan_report {
+                            rep.apply_hardlink_conversion(&keep_src, &replace_dst);
+                        }
+
                         let a_trim = self.hardlink_tool.dup_path_a.trim().to_string();
                         let b_trim = self.hardlink_tool.dup_path_b.trim().to_string();
                         if !a_trim.is_empty() && !b_trim.is_empty() {
                             let na = script::norm_path_cmp(&a_trim);
                             let nb = script::norm_path_cmp(&b_trim);
-                            let nkeep = script::norm_path_cmp(&keep_src);
-                            let nrep = script::norm_path_cmp(&replace_dst);
-                            if na == nrep || nb == nrep || na == nkeep || nb == nkeep {
+                            let direct_pair = (na == nkeep && nb == nrep) || (na == nrep && nb == nkeep);
+                            if direct_pair {
+                                if let Some(ref mut pr) = self.hardlink_tool.dup_pair_report {
+                                    let nl = crate::ui::panels::tools::file_identity_and_links(
+                                        std::path::Path::new(&keep_src),
+                                    )
+                                    .map(|(_, _, n)| n)
+                                    .unwrap_or(2);
+                                    pr.verdict =
+                                        crate::ui::panels::tools::PairCompareVerdict::Hardlink {
+                                            nlinks: nl,
+                                        };
+                                }
+                            } else if na == nrep || nb == nrep || na == nkeep || nb == nkeep {
                                 self.spawn_dup_pair_compare(
                                     ctx,
                                     std::path::PathBuf::from(&a_trim),
                                     std::path::PathBuf::from(&b_trim),
                                 );
-                            }
-                        }
-                        if let Some(ref rep) = self.hardlink_tool.dup_scan_report {
-                            let nkeep = script::norm_path_cmp(&keep_src);
-                            let nrep = script::norm_path_cmp(&replace_dst);
-                            let affects_scan = rep.dup_groups.iter().any(|g| {
-                                g.copies.iter().any(|c| {
-                                    c.paths.iter().any(|p| {
-                                        let np = script::norm_path_cmp(p);
-                                        np == nkeep || np == nrep
-                                    })
-                                })
-                            });
-                            if affects_scan && !rep.targets.is_empty() {
-                                let targets = rep.targets.clone();
-                                let label = rep.target_label.clone();
-                                self.spawn_dup_dir_scan(ctx, targets, label);
                             }
                         }
                     }

@@ -444,9 +444,10 @@ fn replace_flag_non_comment(content: &str, aliases: &[&str], val: &str) -> (Stri
                     let matched_flag = flag_m.as_str();
                     let sep = m.get(3).map(|x| x.as_str()).unwrap_or("");
                     let next_val = m.get(4).map(|x| x.as_str()).unwrap_or("");
+                    let next_unquoted = next_val.trim_matches(|c| c == '"' || c == '\'');
                     let is_next_flag = !sep.contains('=')
-                        && next_val.starts_with('-')
-                        && !next_val
+                        && next_unquoted.starts_with('-')
+                        && !next_unquoted
                             .strip_prefix('-')
                             .and_then(|r| r.chars().next())
                             .is_some_and(|c| c.is_ascii_digit());
@@ -1018,7 +1019,23 @@ fn remove_set_key_non_comment(content: &str, key: &str) -> String {
     out
 }
 
-/// 把片段 `snippet` 插到第一个非注释 `launch`（含引号包裹的 `"launch"`/`'launch'`）关键字后面（兼容行尾与 Tab 分隔）。
+/// 排除注释、变量赋值以及 `echo`/`title`/`printf` 等展示行，避免把参数插到提示文案里或把包装器误判为 `strata launch`。
+fn is_non_exec_launch_line(line: &str) -> bool {
+    if is_script_comment(line) || is_var_assign_line(line) {
+        return true;
+    }
+    let first = line
+        .trim_start()
+        .trim_start_matches('@')
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    first.eq_ignore_ascii_case("echo")
+        || first.eq_ignore_ascii_case("title")
+        || first.eq_ignore_ascii_case("printf")
+}
+
+/// 把片段 `snippet` 插到第一个可执行 `launch`（含引号包裹的 `"launch"`/`'launch'`）关键字后面（兼容行尾与 Tab 分隔）。
 fn insert_after_launch(content: &str, snippet: &str) -> String {
     static LAUNCH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = LAUNCH_RE.get_or_init(|| {
@@ -1031,7 +1048,7 @@ fn insert_after_launch(content: &str, snippet: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for raw in content.lines() {
         let line = raw.trim_end_matches('\r');
-        if !inserted && !is_script_comment(line) {
+        if !inserted && !is_non_exec_launch_line(line) {
             if let Some(m) = re.captures(line) {
                 if let Some(full) = m.get(0) {
                     let pre = m.get(1).map(|x| x.as_str()).unwrap_or("");
@@ -1066,7 +1083,7 @@ pub fn has_launch_line(content: &str) -> bool {
     });
     content
         .lines()
-        .any(|l| !is_script_comment(l) && re.is_match(l))
+        .any(|l| !is_non_exec_launch_line(l) && re.is_match(l))
 }
 
 /// 把 Strata 调参写回脚本：跳过注释行，已有参数就替换值，清空则移除旧参数，新增插在 `launch` 后。
@@ -1088,11 +1105,19 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
             out = remove_kv_flag_non_comment(&out, flag);
             continue;
         }
-        let (next, hit) = replace_flag_non_comment(&out, &[flag], v);
+        let v_fmt = if v.contains(char::is_whitespace)
+            && !(v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
+            && !(v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2)
+        {
+            format!("\"{}\"", v.replace('"', ""))
+        } else {
+            v.to_string()
+        };
+        let (next, hit) = replace_flag_non_comment(&out, &[flag], &v_fmt);
         if hit {
             out = next;
         } else {
-            out = insert_after_launch(&out, &format!("{} {}", flag, v));
+            out = insert_after_launch(&out, &format!("{} {}", flag, v_fmt));
         }
     }
 
@@ -1142,7 +1167,7 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         out = remove_kv_flag_non_comment(&out, cli_flag);
         out = remove_set_key_non_comment(&out, set_key);
         let v = raw.trim();
-        if !v.is_empty() {
+        if !v.is_empty() && !v.chars().any(|c| c.is_whitespace() || c.is_control()) {
             out = insert_after_launch(&out, &format!("--set {}={}", set_key, v));
         }
     }
@@ -2001,6 +2026,19 @@ mod round2_tests {
         assert_eq!(parsed.qwen4_route, "main");
         assert_eq!(parsed.ram_keep_gib, "6");
         assert_eq!(parsed.kv_offload, "auto");
+
+        // replace_flag_non_comment 不应误吞带引号的后续参数
+        let (rep, hit) = replace_flag_non_comment("llama-server -fa \"--ctx-size\" 8192", &["-fa"], "on");
+        assert!(hit);
+        assert!(rep.contains("-fa on \"--ctx-size\" 8192"), "{rep}");
+
+        // apply_strata_tune 含空格路径应自动加引号
+        let sp = StrataTuneParams {
+            draft: "/My Models/draft.gguf".into(),
+            ..Default::default()
+        };
+        let out = apply_strata_tune("strata launch --model m.strata\n", &sp);
+        assert!(out.contains("--draft \"/My Models/draft.gguf\""), "{out}");
     }
 }
 

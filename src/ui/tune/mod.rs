@@ -313,6 +313,9 @@ impl App {
             saved_params.shard.clear();
             saved_params.ple_gguf.clear();
             saved_params.ngram.clear();
+            saved_params.draft.clear();
+            saved_params.draft_vocab.clear();
+            saved_params.mtp.clear();
             saved_params.api_key.clear();
             self.model_store.upsert_preset(model_store::TunePreset {
                 name: name.clone(),
@@ -335,6 +338,15 @@ impl App {
             }
             if pparams.ngram.trim().is_empty() {
                 pparams.ngram = self.m_edit.ngram.clone();
+            }
+            if pparams.draft.trim().is_empty() {
+                pparams.draft = self.m_edit.draft.clone();
+            }
+            if pparams.draft_vocab.trim().is_empty() {
+                pparams.draft_vocab = self.m_edit.draft_vocab.clone();
+            }
+            if pparams.mtp.trim().is_empty() {
+                pparams.mtp = self.m_edit.mtp.clone();
             }
             if pparams.no_api_key {
                 pparams.api_key.clear();

@@ -341,7 +341,16 @@ pub fn comfyui_version(root: &str) -> String {
             for line in s.lines() {
                 let line = line.trim();
                 if let Some(rest) = line.strip_prefix("__version__") {
-                    let Some(rhs) = rest.trim_start().strip_prefix('=') else {
+                    let after_ident = rest.trim_start();
+                    // 兼容 `__version__ = "0.3.20"` 与带类型注解的 `__version__: str = "0.3.20"`
+                    let rhs_opt = if let Some(r) = after_ident.strip_prefix('=') {
+                        Some(r)
+                    } else if let Some(ann) = after_ident.strip_prefix(':') {
+                        ann.split_once('=').map(|(_, r)| r)
+                    } else {
+                        None
+                    };
+                    let Some(rhs) = rhs_opt else {
                         continue;
                     };
                     let rhs = rhs.trim();

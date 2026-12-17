@@ -51,14 +51,14 @@ fn params_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ModelPara
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
-/// f64 字段：兼容浮点数、整数与数字字符串，非有限值或其它类型回落 0.0。
+/// f64 字段：兼容浮点数、整数与数字字符串，非有限值、负数或其它类型回落 0.0。
 fn f64_or_zero<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
     let v = match serde_json::Value::deserialize(d)? {
         serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0),
         serde_json::Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
         _ => 0.0,
     };
-    Ok(if v.is_finite() { v } else { 0.0 })
+    Ok(if v.is_finite() && v >= 0.0 { v } else { 0.0 })
 }
 
 /// bench：对象则逐字段宽松解析，null 或非对象回落 None（防单个字段异常导致整份 models.json 被判损坏）。
@@ -324,9 +324,17 @@ impl LlamaModel {
             .eq_ignore_ascii_case(curr.reasoning_effort.trim())
         {
             let e = curr.reasoning_effort.trim().to_ascii_lowercase();
-            if active_is_strata
-                || matches!(e.as_str(), "" | "off" | "low" | "medium" | "high" | "xhigh")
-            {
+            if active_is_strata {
+                // llama.cpp --reasoning-effort 不接受 "off"，Strata 切 off 时清空 effort 防止启动报错
+                if e == "off" {
+                    other.reasoning_effort.clear();
+                } else if matches!(
+                    e.as_str(),
+                    "" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                ) {
+                    other.reasoning_effort = e;
+                }
+            } else if matches!(e.as_str(), "" | "off" | "low" | "medium" | "high" | "xhigh") {
                 other.reasoning_effort = e;
             }
         }
@@ -343,6 +351,8 @@ impl LlamaModel {
             other.no_api_key = curr.no_api_key;
             if curr.no_api_key {
                 other.api_key.clear();
+            } else if !curr.api_key.trim().is_empty() {
+                other.api_key = curr.api_key.trim().to_string();
             }
         }
         if prev.api_key.trim() != curr.api_key.trim() {
@@ -532,8 +542,11 @@ impl LlamaModel {
                 np.reasoning_format = "deepseek".to_string();
             }
         }
-        if !old.reasoning_effort.trim().is_empty() {
-            np.reasoning_effort = old.reasoning_effort.trim().to_string();
+        let eff = old.reasoning_effort.trim().to_ascii_lowercase();
+        if matches!(eff.as_str(), "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
+            np.reasoning_effort = eff;
+        } else if eff == "off" && np.reasoning.trim().is_empty() {
+            np.reasoning = "off".to_string();
         }
         if old.no_api_key {
             np.no_api_key = true;
@@ -1012,12 +1025,19 @@ impl ModelStore {
         }
     }
 
-    /// 添加或更新一个模型（按 name 忽略 ASCII 大小写去重，避免 Windows/macOS 大小写不敏感路径冲突）。
-    pub fn upsert(&mut self, model: LlamaModel) {
+    /// 添加或更新一个模型（按 name 忽略 ASCII 大小写去重，避免 Windows/macOS 大小写不敏感路径冲突；空白名忽略）。
+    pub fn upsert(&mut self, mut model: LlamaModel) {
+        let trimmed = model.name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.len() != model.name.len() {
+            model.name = trimmed.to_string();
+        }
         if let Some(existing) = self
             .models
             .iter_mut()
-            .find(|m| m.name.eq_ignore_ascii_case(&model.name))
+            .find(|m| m.name.trim().eq_ignore_ascii_case(&model.name))
         {
             *existing = model;
         } else {
@@ -1027,16 +1047,20 @@ impl ModelStore {
 
     /// 重命名模型（name 是主键，重名则不生效；允许仅调整自身大小写）。
     pub fn rename(&mut self, old: &str, new: &str) -> bool {
+        let old = old.trim();
         let new = new.trim();
         if old.is_empty() || new.is_empty() || old == new {
             return false;
         }
         if !old.eq_ignore_ascii_case(new)
-            && self.models.iter().any(|m| m.name.eq_ignore_ascii_case(new))
+            && self
+                .models
+                .iter()
+                .any(|m| m.name.trim().eq_ignore_ascii_case(new))
         {
             return false;
         }
-        if let Some(m) = self.models.iter_mut().find(|m| m.name == old) {
+        if let Some(m) = self.models.iter_mut().find(|m| m.name.trim() == old) {
             m.name = new.to_string();
             true
         } else {
@@ -1640,5 +1664,45 @@ mod tests {
         assert_eq!(dirty.models[0].shard_overrides.len(), 1);
         assert_eq!(dirty.models[0].shard_overrides.get(&3).map(String::as_str), Some("D:/s3.gguf"));
         assert!(dirty.models[1].shard_overrides.is_empty());
+    }
+
+    #[test]
+    fn test_negative_bench_rejected_and_strata_effort_off_sync() {
+        let neg: EngineBench = serde_json::from_str(
+            r#"{"pp_tps":-10.0,"tg_tps":"-5.5","peak_vram_gb":-1.2}"#,
+        )
+        .unwrap();
+        assert_eq!(neg.pp_tps, 0.0);
+        assert_eq!(neg.tg_tps, 0.0);
+        assert_eq!(neg.peak_vram_gb, 0.0);
+
+        let mut m = LlamaModel {
+            name: "Qwen4-EffortOff".into(),
+            path: "E:/models/Qwen4.gguf".into(),
+            arch: "qwen4exp".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                reasoning_effort: "off".into(),
+                api_key: "sk-keep".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Seeded("llama"));
+        assert_eq!(m.params.reasoning_effort, "");
+        assert_eq!(m.params.reasoning, "off");
+
+        m.params.reasoning_effort = "high".into();
+        m.sync_active_profile();
+        assert_eq!(m.switch_engine("strata"), EngineSwitchResult::Restored("strata"));
+        m.params.reasoning_effort = "off".into();
+        m.params.no_api_key = true;
+        m.sync_active_profile();
+        m.params.no_api_key = false;
+        m.sync_active_profile();
+        assert_eq!(m.switch_engine("llama"), EngineSwitchResult::Restored("llama"));
+        assert_eq!(m.params.reasoning_effort, "");
+        assert!(!m.params.no_api_key);
+        assert_eq!(m.params.api_key, "sk-keep");
     }
 }

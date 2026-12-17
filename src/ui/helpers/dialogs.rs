@@ -230,6 +230,57 @@ pub(crate) fn pick_gguf_file() -> Option<std::path::PathBuf> {
     }
 }
 
+/// 选择 DFlash2 投机草稿权重包（支持 Strata 0.2.33 `.df2p` / `.pack` 及 `.strata` / `.gguf`）。
+pub(crate) fn pick_dflash_file() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        rfd::FileDialog::new()
+            .add_filter(i18n::t("DFlash2 权重包"), &["df2p", "pack", "strata", "gguf"])
+            .add_filter(i18n::t("所有文件"), &["*"])
+            .pick_file()
+            .filter(|p| p.is_file())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let prompt = escape_applescript_str(i18n::t("选择 DFlash2 权重文件 (.df2p / .pack / .strata / .gguf)"));
+        let script = format!("POSIX path of (choose file with prompt \"{}\")", prompt);
+        let path = osascript_pick(&script)?;
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let (prog, args): (&str, Vec<String>) = if kdialog_available() {
+            (
+                "kdialog",
+                vec![
+                    "--getopenfilename".into(),
+                    ".".into(),
+                    "*.df2p *.pack *.strata *.gguf|DFlash2".into(),
+                ],
+            )
+        } else {
+            (
+                "zenity",
+                vec![
+                    "--file-selection".into(),
+                    "--title=Select DFlash2 pack".into(),
+                    "--file-filter=DFlash2 | *.df2p *.pack *.strata *.gguf".into(),
+                ],
+            )
+        };
+        let out = std::process::Command::new(prog).args(&args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let p = std::path::PathBuf::from(s);
+        if p.is_file() { Some(p) } else { None }
+    }
+}
+
 /// 选择多模态视觉投影文件（支持 `.gguf` 与 `.strata`，允许从任意目录选取）。
 pub(crate) fn pick_mmproj_file() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]

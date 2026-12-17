@@ -264,6 +264,11 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
             out.insert("tools".into(), serde_json::Value::Array(oa_tools));
         }
     }
+    if let Some(tk) = v.get("top_k").and_then(|x| x.as_u64()) {
+        if tk > 0 {
+            out.insert("top_k".into(), serde_json::json!(tk));
+        }
+    }
     if let Some(tc) = v.get("tool_choice") {
         let mapped = match tc.get("type").and_then(|x| x.as_str()) {
             Some("auto") => Some(serde_json::json!("auto")),
@@ -290,11 +295,48 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
         if let Some(val) = mapped {
             out.insert("tool_choice".into(), val);
         }
+        if tc
+            .get("disable_parallel_tool_use")
+            .and_then(|x| x.as_bool())
+            == Some(true)
+        {
+            out.insert("parallel_tool_calls".into(), serde_json::json!(false));
+        }
+    }
+    if let Some(thinking) = v.get("thinking").and_then(|x| x.as_object()) {
+        match thinking.get("type").and_then(|x| x.as_str()) {
+            Some("disabled") => {
+                out.insert("enable_thinking".into(), serde_json::json!(false));
+                out.insert("reasoning_budget".into(), serde_json::json!(0));
+                out.insert("reasoning_effort".into(), serde_json::json!("none"));
+            }
+            Some("enabled") | Some("adaptive") => {
+                out.insert("enable_thinking".into(), serde_json::json!(true));
+                if let Some(bt) = thinking.get("budget_tokens").and_then(|x| x.as_u64()) {
+                    if bt > 0 {
+                        out.insert("reasoning_budget".into(), serde_json::json!(bt));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     let bytes = serde_json::to_vec(&serde_json::Value::Object(out))
         .map_err(|e| format!("Serialize OpenAI request failed: {}", e))?;
     Ok((bytes, stream, model))
+}
+
+fn anthropic_error_type(status_code: u16) -> &'static str {
+    match status_code {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        503 | 529 => "overloaded_error",
+        _ => "api_error",
+    }
 }
 
 fn map_finish_reason(reason: Option<&str>) -> &'static str {
@@ -455,6 +497,7 @@ fn connect_and_post_openai(
         .map_err(|e| format!("connect {} failed: {}", addr, e))?;
     let _ = upstream.set_nodelay(true);
     let _ = upstream.set_read_timeout(Some(Duration::from_secs(600)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut req = String::with_capacity(256);
     req.push_str("POST /v1/chat/completions HTTP/1.1\r\n");
@@ -529,7 +572,7 @@ pub(crate) fn proxy_anthropic_non_stream(
         let err_json = serde_json::json!({
             "type": "error",
             "error": {
-                "type": "api_error",
+                "type": anthropic_error_type(status_code),
                 "message": String::from_utf8_lossy(body_bytes).trim()
             }
         })
@@ -702,7 +745,7 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
                 break;
             }
             if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data_str) {
-                if let Some(err_val) = chunk.get("error") {
+                if let Some(err_val) = chunk.get("error").filter(|v| !v.is_null()) {
                     let msg = err_val
                         .get("message")
                         .and_then(|x| x.as_str())
@@ -909,7 +952,9 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
                             };
                             if let Some(id_str) = id_opt {
                                 tool_id_to_oa_idx.insert(id_str.to_string(), oa_idx);
-                                pending_tool_ids.insert(oa_idx, id_str.to_string());
+                                if !tool_blocks.contains_key(&oa_idx) {
+                                    pending_tool_ids.insert(oa_idx, id_str.to_string());
+                                }
                             }
                             if let std::collections::btree_map::Entry::Vacant(e) =
                                 tool_blocks.entry(oa_idx)
@@ -1122,7 +1167,7 @@ pub(crate) fn proxy_anthropic_stream(
         let err_body = String::from_utf8_lossy(&err_bytes);
         let err_json = serde_json::json!({
             "type": "error",
-            "error": {"type": "api_error", "message": err_body.trim()}
+            "error": {"type": anthropic_error_type(status_code), "message": err_body.trim()}
         })
         .to_string();
         let resp = format!(
@@ -1604,5 +1649,49 @@ mod tests {
         assert!(eresp.contains("event: error"));
         assert!(eresp.contains("context length exceeded"));
         assert!(!eresp.contains("event: message_stop"));
+    }
+
+    #[test]
+    fn test_anthropic_request_translates_thinking_toggle_and_budget() {
+        let req_off = br#"{"model":"M1","max_tokens":128,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let (out_off, _, _) = anthropic_to_openai_request(req_off).unwrap();
+        let v_off: serde_json::Value = serde_json::from_slice(&out_off).unwrap();
+        assert_eq!(v_off["enable_thinking"], false);
+        assert_eq!(v_off["reasoning_budget"], 0);
+        assert_eq!(v_off["reasoning_effort"], "none");
+
+        let req_on = br#"{"model":"M1","max_tokens":128,"top_k":40,"thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"user","content":"hi"}]}"#;
+        let (out_on, _, _) = anthropic_to_openai_request(req_on).unwrap();
+        let v_on: serde_json::Value = serde_json::from_slice(&out_on).unwrap();
+        assert_eq!(v_on["enable_thinking"], true);
+        assert_eq!(v_on["reasoning_budget"], 2048);
+        assert_eq!(v_on["top_k"], 40);
+
+        assert_eq!(anthropic_error_type(400), "invalid_request_error");
+        assert_eq!(anthropic_error_type(401), "authentication_error");
+        assert_eq!(anthropic_error_type(403), "permission_error");
+        assert_eq!(anthropic_error_type(404), "not_found_error");
+        assert_eq!(anthropic_error_type(429), "rate_limit_error");
+        assert_eq!(anthropic_error_type(503), "overloaded_error");
+        assert_eq!(anthropic_error_type(529), "overloaded_error");
+        assert_eq!(anthropic_error_type(500), "api_error");
+    }
+
+    #[test]
+    fn test_sse_ignores_null_error_and_request_maps_disable_parallel_tool_use() {
+        let sse = "data: {\"id\":\"1\",\"error\":null,\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n\
+                   data: {\"id\":\"1\",\"error\":null,\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                   data: [DONE]\n\n";
+        let mut r = BufReader::new(sse.as_bytes());
+        let mut out = Vec::new();
+        translate_openai_sse_stream(&mut r, &mut out, "M1");
+        let resp = String::from_utf8(out).unwrap();
+        assert!(!resp.contains("event: error"), "error:null 不应中止流：{resp}");
+        assert!(resp.contains("event: message_stop"));
+
+        let req = br#"{"model":"M1","max_tokens":64,"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"messages":[{"role":"user","content":"hi"}]}"#;
+        let (body, _, _) = anthropic_to_openai_request(req).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["parallel_tool_calls"], false);
     }
 }

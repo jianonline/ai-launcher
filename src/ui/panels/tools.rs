@@ -101,6 +101,254 @@ impl DupScanReport {
             .map(DupFileGroup::wasted_bytes)
             .fold(0u64, u64::saturating_add)
     }
+
+    /// 当 `replace_dst` 已成功转为指向 `keep_src` 的硬链接后，原地更新已扫描的报告数据：
+    /// 将 `replace_dst` 从旧物理副本中移除并并入 `keep_src` 所在副本；
+    /// 若该组剩余独立物理副本 ≤ 1，则立刻从 `dup_groups` 中移除（列表中自动消失）并转入 `hardlink_only_groups`。
+    pub(crate) fn apply_hardlink_conversion(&mut self, keep_src: &str, replace_dst: &str) -> bool {
+        let nkeep = script::norm_path_cmp(keep_src);
+        let nrep = script::norm_path_cmp(replace_dst);
+        if nkeep.is_empty() || nrep.is_empty() || nkeep == nrep {
+            return false;
+        }
+        let live_keep_nlinks = file_identity_and_links(Path::new(keep_src)).map(|(_, _, nl)| nl);
+        let mut changed = false;
+        let mut next_dup_groups: Vec<DupFileGroup> = Vec::with_capacity(self.dup_groups.len());
+
+        for mut grp in std::mem::take(&mut self.dup_groups) {
+            let mut removed_rep = false;
+            let mut rep_display: Option<String> = None;
+            for copy in &mut grp.copies {
+                let before = copy.paths.len();
+                copy.paths.retain(|p| {
+                    if script::norm_path_cmp(p) == nrep {
+                        if rep_display.is_none() {
+                            rep_display = Some(p.clone());
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if copy.paths.len() < before {
+                    removed_rep = true;
+                    if let Some(first_rem) = copy.paths.first() {
+                        copy.nlinks = file_identity_and_links(Path::new(first_rem))
+                            .map(|(_, _, nl)| nl)
+                            .unwrap_or_else(|| copy.nlinks.saturating_sub(1).max(1));
+                    }
+                }
+            }
+            if !removed_rep {
+                next_dup_groups.push(grp);
+                continue;
+            }
+            changed = true;
+            grp.copies.retain(|c| !c.paths.is_empty());
+
+            let rep_path = rep_display.unwrap_or_else(|| replace_dst.to_string());
+            if let Some(keep_copy) = grp
+                .copies
+                .iter_mut()
+                .find(|c| c.paths.iter().any(|p| script::norm_path_cmp(p) == nkeep))
+            {
+                if !keep_copy.paths.iter().any(|p| script::norm_path_cmp(p) == nrep) {
+                    keep_copy.paths.push(rep_path);
+                    keep_copy.paths.sort();
+                }
+                keep_copy.nlinks = live_keep_nlinks.unwrap_or_else(|| {
+                    keep_copy
+                        .nlinks
+                        .saturating_add(1)
+                        .max(keep_copy.paths.len() as u64)
+                });
+            }
+
+            if grp.copies.len() >= 2 {
+                grp.copies.sort_by(|a, b| {
+                    b.paths
+                        .len()
+                        .cmp(&a.paths.len())
+                        .then_with(|| a.paths.first().cmp(&b.paths.first()))
+                });
+                let first_sample = grp.copies[0].paths.first().cloned().unwrap_or_default();
+                let first_vol = grp.copies[0].vol_idx.0;
+                for (i, copy) in grp.copies.iter_mut().enumerate() {
+                    copy.same_volume_as_first = if i == 0 {
+                        true
+                    } else if !first_sample.is_empty() {
+                        copy.paths
+                            .first()
+                            .and_then(|p| {
+                                same_filesystem_volume(Path::new(&first_sample), Path::new(p))
+                            })
+                            .unwrap_or(copy.vol_idx.0 == first_vol)
+                    } else {
+                        copy.vol_idx.0 == first_vol
+                    };
+                }
+                next_dup_groups.push(grp);
+            } else if let Some(mut only) = grp.copies.into_iter().next() {
+                if only.paths.len() >= 2 {
+                    only.same_volume_as_first = true;
+                    self.hardlink_only_groups.push(DupFileGroup {
+                        file_size: grp.file_size,
+                        digests: grp.digests,
+                        copies: vec![only],
+                    });
+                }
+            }
+        }
+
+        if changed {
+            next_dup_groups.sort_by(|a, b| {
+                b.wasted_bytes()
+                    .cmp(&a.wasted_bytes())
+                    .then_with(|| b.file_size.cmp(&a.file_size))
+            });
+            self.hardlink_only_groups
+                .sort_by_key(|a| std::cmp::Reverse(a.file_size));
+        }
+        self.dup_groups = next_dup_groups;
+        changed
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CachedFileDigest {
+    size: u64,
+    mtime_ns: u128,
+    vol_idx: Option<(u64, u64)>,
+    md5: String,
+    sha256: String,
+}
+
+fn dup_digest_cache_file_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::config::Config::config_path()
+        .parent()
+        .map(|p| p.join("dup_digest_cache.json"))
+}
+
+fn load_dup_digest_cache_from_disk() -> HashMap<String, CachedFileDigest> {
+    let Some(path) = dup_digest_cache_file_path() else {
+        return HashMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, CachedFileDigest>>(&raw).unwrap_or_default()
+}
+
+fn save_dup_digest_cache_to_disk(map: &HashMap<String, CachedFileDigest>) {
+    let Some(path) = dup_digest_cache_file_path() else {
+        return;
+    };
+    if let Ok(bytes) = serde_json::to_vec(map) {
+        let _ = crate::config::atomic_write(&path, &bytes);
+    }
+}
+
+fn dup_digest_cache() -> &'static Mutex<HashMap<String, CachedFileDigest>> {
+    static CELL: std::sync::OnceLock<Mutex<HashMap<String, CachedFileDigest>>> =
+        std::sync::OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(load_dup_digest_cache_from_disk()))
+}
+
+pub(crate) fn dup_digest_cache_len() -> usize {
+    dup_digest_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+pub(crate) fn clear_dup_digest_cache() {
+    let mut g = dup_digest_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.clear();
+    save_dup_digest_cache_to_disk(&g);
+}
+
+type FileDigestMetaKey = (String, u64, u128, Option<(u64, u64)>);
+
+fn file_digest_meta_key(p: &Path) -> Option<FileDigestMetaKey> {
+    let meta = std::fs::metadata(p).ok()?;
+    let size = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .filter(|&ns| ns > 0)?;
+    let vol_idx = file_identity_and_links(p).map(|(v, i, _)| (v, i));
+    let key = script::norm_path_cmp(&p.to_string_lossy());
+    Some((key, size, mtime_ns, vol_idx))
+}
+
+/// 清理指定路径的已扫描文件哈希缓存（在文件被替换/删除后调用）。
+pub(crate) fn invalidate_dup_digest_cache_path(path: &str) {
+    let key = script::norm_path_cmp(path);
+    if !key.is_empty() {
+        let mut g = dup_digest_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.remove(&key).is_some() {
+            save_dup_digest_cache_to_disk(&g);
+        }
+    }
+}
+
+/// 带元数据校验的已扫描文件哈希缓存：文件大小、修改时间与底层索引均未变化时直接复用已算好的 MD5 / SHA-256。
+pub(crate) fn compute_file_digests_cached<F>(
+    path: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<FileDigests, String>
+where
+    F: FnMut(u64),
+{
+    let meta_key = file_digest_meta_key(path);
+    if let Some((ref key, size, mtime_ns, vol_idx)) = meta_key {
+        let g = dup_digest_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = g.get(key) {
+            if hit.size == size && hit.mtime_ns == mtime_ns && hit.vol_idx == vol_idx {
+                on_progress(size);
+                return Ok(FileDigests {
+                    md5: hit.md5.clone(),
+                    sha256: hit.sha256.clone(),
+                });
+            }
+        }
+    }
+    let digests = compute_file_digests(path, cancel, on_progress)?;
+    let post_meta = file_digest_meta_key(path);
+    if meta_key.is_some() && post_meta == meta_key {
+        if let Some((key, size, mtime_ns, vol_idx)) = meta_key {
+            let mut g = dup_digest_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if g.len() >= 4096 {
+                g.clear();
+            }
+            g.insert(
+                key,
+                CachedFileDigest {
+                    size,
+                    mtime_ns,
+                    vol_idx,
+                    md5: digests.md5.clone(),
+                    sha256: digests.sha256.clone(),
+                },
+            );
+            save_dup_digest_cache_to_disk(&g);
+        }
+    }
+    Ok(digests)
 }
 
 /// 查重与哈希校验实时进度。
@@ -684,8 +932,11 @@ pub(crate) fn create_hardlink_checked(
     let mut comps = Path::new(clean_name).components();
     let single_normal =
         matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
-    if !single_normal || clean_name.contains('/') || clean_name.contains('\\') {
-        return Err(i18n::t("目标文件名只能是单个文件名，不能包含路径分隔符或 ..").to_string());
+    let has_illegal = clean_name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
+    if !single_normal || has_illegal || clean_name.ends_with('.') {
+        return Err(i18n::t("目标文件名只能是单个合法文件名，不能包含路径分隔符、.. 或非法字符").to_string());
     }
     let dst = dst_dir.join(clean_name);
     if dst.symlink_metadata().is_ok() || dst.exists() {
@@ -872,7 +1123,7 @@ pub(crate) fn compare_two_files(
         0,
         2,
     );
-    let digests_a = compute_file_digests(path_a, cancel, |read_b| {
+    let digests_a = compute_file_digests_cached(path_a, cancel, |read_b| {
         update_dup_progress(
             progress,
             i18n::t("计算 MD5 / SHA-256"),
@@ -893,7 +1144,7 @@ pub(crate) fn compare_two_files(
         1,
         2,
     );
-    let digests_b = compute_file_digests(path_b, cancel, |read_b| {
+    let digests_b = compute_file_digests_cached(path_b, cancel, |read_b| {
         update_dup_progress(
             progress,
             i18n::t("计算 MD5 / SHA-256"),
@@ -1146,7 +1397,7 @@ pub(crate) fn scan_duplicate_files(
                 .and_then(|n| n.to_str())
                 .unwrap_or(&sample_s)
                 .to_string();
-            let res = match compute_file_digests(Path::new(&sample_s), cancel, |read_b| {
+            let res = match compute_file_digests_cached(Path::new(&sample_s), cancel, |read_b| {
                 update_dup_progress(
                     progress,
                     i18n::t("计算 MD5 / SHA-256"),
@@ -1186,6 +1437,12 @@ pub(crate) fn scan_duplicate_files(
         }
         for (_, (digests, mut copies)) in by_digest {
             if copies.len() >= 2 {
+                copies.sort_by(|a, b| {
+                    b.paths
+                        .len()
+                        .cmp(&a.paths.len())
+                        .then_with(|| a.paths.first().cmp(&b.paths.first()))
+                });
                 let first_sample = copies[0].paths.first().cloned().unwrap_or_default();
                 for (i, copy) in copies.iter_mut().enumerate() {
                     copy.same_volume_as_first = if i == 0 {
@@ -1266,7 +1523,17 @@ pub(crate) fn replace_duplicate_with_hardlink(keep_src: &Path, replace_dst: &Pat
     if sz_a != sz_b {
         return Err(i18n::t("安全拒绝替换：两文件字节大小不一致").to_string());
     }
+    match (
+        quick_file_fingerprint(keep_src, sz_a),
+        quick_file_fingerprint(replace_dst, sz_b),
+    ) {
+        (Some(fa), Some(fb)) if fa == fb => {}
+        _ => {
+            return Err(i18n::t("安全拒绝替换：文件内容快速指纹不一致或读取失败").to_string());
+        }
+    }
     let cancel = AtomicBool::new(false);
+    // 破坏性替换前强制实时重算双哈希，避免低精度 mtime 或过期磁盘缓存导致误替换
     let da = compute_file_digests(keep_src, &cancel, |_| {})?;
     let db = compute_file_digests(replace_dst, &cancel, |_| {})?;
     if da.md5 != db.md5 || da.sha256 != db.sha256 {
@@ -1275,13 +1542,16 @@ pub(crate) fn replace_duplicate_with_hardlink(keep_src: &Path, replace_dst: &Pat
     let Some(dst_dir) = replace_dst.parent() else {
         return Err(i18n::t("无法解析目标文件所在目录").to_string());
     };
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nonce = format!(
-        "{}_{}",
+        "{}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        seq
     );
     let tmp_link = dst_dir.join(format!(".ai_launcher_hl_{}.tmp", nonce));
     let tmp_bak = dst_dir.join(format!(".ai_launcher_bak_{}.tmp", nonce));
@@ -1486,7 +1756,7 @@ impl App {
             .id_salt("tools_tab_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(i18n::t("实用工具")).size(18.0).strong());
                     ui.add_space(4.0);
                     if theme::pill(ui, i18n::t("硬链接管理"), self.hardlink_tool.subtab == 0).clicked() {
@@ -1540,9 +1810,9 @@ impl App {
                     ui.add_space(6.0);
 
                     let has_model_dirs = !self.config.model_dirs.is_empty();
-                    let col2_avail = (ui.available_width() - 96.0).max(200.0);
-                    let w_single_btn = (col2_avail - 98.0).clamp(140.0, 560.0);
-                    let w_dst_dir = (col2_avail - if has_model_dirs { 208.0 } else { 98.0 }).clamp(140.0, 560.0);
+                    let col2_avail = (ui.available_width() - 96.0).max(120.0);
+                    let w_single_btn = (col2_avail - 98.0).clamp(100.0, 560.0);
+                    let w_dst_dir = (col2_avail - if has_model_dirs { 208.0 } else { 98.0 }).clamp(100.0, 560.0);
                     let w_dst_name = (col2_avail - 88.0).clamp(140.0, 560.0);
                     egui::Grid::new("hardlink_create_grid")
                         .num_columns(2)
@@ -2470,8 +2740,8 @@ impl App {
             );
             ui.add_space(6.0);
 
-            let dir_w = (ui.available_width() - 224.0).clamp(140.0, 620.0);
-            ui.horizontal(|ui| {
+            let dir_w = (ui.available_width() - 256.0).clamp(160.0, 620.0);
+            ui.horizontal_wrapped(|ui| {
                 let te_scan = ui.add_enabled(
                     !scan_busy,
                     egui::TextEdit::singleline(&mut self.hardlink_tool.dup_scan_dir)
@@ -2512,6 +2782,7 @@ impl App {
             });
 
             ui.add_space(4.0);
+            let mut scan_bar_frac: Option<f32> = None;
             ui.horizontal_wrapped(|ui| {
                 if !self.config.model_dirs.is_empty()
                     && ui
@@ -2553,6 +2824,24 @@ impl App {
                         self.hardlink_tool.dup_min_bytes = sz;
                     }
                 }
+                let cached_n = dup_digest_cache_len();
+                if cached_n > 0 {
+                    theme::chip(
+                        ui,
+                        &crate::tf!("已缓存 {} 条指纹", cached_n),
+                        info_col,
+                    );
+                    if ui
+                        .add_enabled_ui(!scan_busy && !pair_busy && !dedupe_busy, |ui| {
+                            theme::small_icon_button(ui, icons::TRASH, i18n::t("清空缓存"), false)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        clear_dup_digest_cache();
+                        self.set_msg(i18n::t("已清空扫描文件指纹缓存"), false);
+                    }
+                }
                 if scan_busy {
                     ui.spinner();
                     let prog = self
@@ -2563,6 +2852,7 @@ impl App {
                         .clone();
                     let ptxt = if prog.bytes_total > 0 {
                         let pct = (prog.bytes_done as f64 * 100.0 / prog.bytes_total as f64).min(100.0);
+                        scan_bar_frac = Some((pct / 100.0) as f32);
                         crate::tf!(
                             "{} {}/{} ({}% · {})",
                             prog.phase,
@@ -2582,6 +2872,14 @@ impl App {
                     }
                 }
             });
+            if let Some(frac) = scan_bar_frac {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_height(6.0)
+                        .animate(true),
+                );
+            }
 
             if let Some(ref err) = self.hardlink_tool.dup_scan_error {
                 ui.add_space(4.0);
@@ -2623,7 +2921,7 @@ impl App {
                     );
                 });
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if !rep.targets.is_empty()
                         && ui
                             .add_enabled_ui(!scan_busy, |ui| {
@@ -2643,11 +2941,17 @@ impl App {
                         &mut self.hardlink_tool.dup_show_hardlink_only,
                         i18n::t("显示已硬链接组"),
                     );
+                    let filter_w = (ui.available_width() - 40.0).clamp(130.0, 240.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.hardlink_tool.dup_filter)
-                            .desired_width(200.0)
+                            .desired_width(filter_w)
                             .hint_text(i18n::t("按文件名或路径筛选…")),
                     );
+                    if !self.hardlink_tool.dup_filter.is_empty()
+                        && theme::small_icon_button(ui, icons::X, i18n::t("清空"), false).clicked()
+                    {
+                        self.hardlink_tool.dup_filter.clear();
+                    }
                 });
 
                 let qf = self.hardlink_tool.dup_filter.trim().to_ascii_lowercase();
@@ -3183,5 +3487,113 @@ mod tests {
             .expect("should keep directory target");
         assert_eq!(dir_next.0, vec![PathBuf::from(r"D:\Models")]);
         assert!(!dir_next.2);
+    }
+
+    #[test]
+    fn test_dup_report_apply_hardlink_conversion_removes_resolved_group_and_updates_multi() {
+        let mut rep = DupScanReport {
+            target_label: "test".to_string(),
+            targets: vec![PathBuf::from("/tmp")],
+            scanned_files: 5,
+            min_bytes: 0,
+            dup_groups: vec![
+                DupFileGroup {
+                    file_size: 1024,
+                    digests: Some(FileDigests {
+                        md5: "m1".to_string(),
+                        sha256: "s1".to_string(),
+                    }),
+                    copies: vec![
+                        DupPhysicalCopy {
+                            vol_idx: (1, 10),
+                            nlinks: 1,
+                            same_volume_as_first: true,
+                            paths: vec!["/a/keep.bin".to_string()],
+                        },
+                        DupPhysicalCopy {
+                            vol_idx: (1, 20),
+                            nlinks: 1,
+                            same_volume_as_first: true,
+                            paths: vec!["/a/dup.bin".to_string()],
+                        },
+                    ],
+                },
+                DupFileGroup {
+                    file_size: 2048,
+                    digests: Some(FileDigests {
+                        md5: "m2".to_string(),
+                        sha256: "s2".to_string(),
+                    }),
+                    copies: vec![
+                        DupPhysicalCopy {
+                            vol_idx: (1, 30),
+                            nlinks: 1,
+                            same_volume_as_first: true,
+                            paths: vec!["/b/keep.bin".to_string()],
+                        },
+                        DupPhysicalCopy {
+                            vol_idx: (1, 40),
+                            nlinks: 1,
+                            same_volume_as_first: true,
+                            paths: vec!["/b/dup1.bin".to_string()],
+                        },
+                        DupPhysicalCopy {
+                            vol_idx: (1, 50),
+                            nlinks: 1,
+                            same_volume_as_first: true,
+                            paths: vec!["/b/dup2.bin".to_string()],
+                        },
+                    ],
+                },
+            ],
+            hardlink_only_groups: Vec::new(),
+        };
+
+        // 2-copy group becomes resolved -> removed from dup_groups and moved to hardlink_only_groups
+        assert!(rep.apply_hardlink_conversion("/a/keep.bin", "/a/dup.bin"));
+        assert_eq!(rep.dup_groups.len(), 1);
+        assert_eq!(rep.dup_groups[0].file_size, 2048);
+        assert_eq!(rep.hardlink_only_groups.len(), 1);
+        assert_eq!(rep.hardlink_only_groups[0].copies[0].paths.len(), 2);
+
+        // 3-copy group loses 1 duplicate copy -> remains in dup_groups with 2 physical copies
+        assert!(rep.apply_hardlink_conversion("/b/keep.bin", "/b/dup1.bin"));
+        assert_eq!(rep.dup_groups.len(), 1);
+        assert_eq!(rep.dup_groups[0].copies.len(), 2);
+        assert_eq!(rep.dup_groups[0].copies[0].paths.len(), 2);
+
+        // Converting the final duplicate copy removes the last group cleanly
+        assert!(rep.apply_hardlink_conversion("/b/keep.bin", "/b/dup2.bin"));
+        assert!(rep.dup_groups.is_empty());
+        assert_eq!(rep.hardlink_only_groups.len(), 2);
+    }
+
+    #[test]
+    fn test_compute_file_digests_cached_reuses_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_launcher_dup_cache_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("sample.bin");
+        std::fs::write(&f, b"hello cached digest").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let d1 = compute_file_digests_cached(&f, &cancel, |_| {}).unwrap();
+        let d2 = compute_file_digests_cached(&f, &cancel, |_| {}).unwrap();
+        assert_eq!(d1.md5, d2.md5);
+        assert_eq!(d1.sha256, d2.sha256);
+
+        // Overwrite with different length -> cache must miss and return new hash
+        std::fs::write(&f, b"hello cached digest UPDATED").unwrap();
+        let d3 = compute_file_digests_cached(&f, &cancel, |_| {}).unwrap();
+        assert_ne!(d1.sha256, d3.sha256);
+
+        invalidate_dup_digest_cache_path(&f.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,7 @@ pub(crate) struct ScannedModel {
     pub shard: String,
     pub ple_gguf: String,
     pub ngram: String,
+    pub mtp: String,
     pub file_size: u64,
     pub display_name: Option<String>,
     pub matched_strata_cfg: Option<std::path::PathBuf>,
@@ -31,32 +32,19 @@ pub(crate) fn is_mmproj_file(p: &std::path::Path) -> bool {
     script::is_auxiliary_model_file(p)
 }
 
-/// 判断路径是否是分片 GGUF 的非首片（如 `model-00002-of-00004.gguf`）。
+/// 判断路径是否是分片 GGUF 的非首片（兼容 `-00002-of-00004.gguf` 与 `_00002_of_00004.gguf`）。
 /// `llama-server` 只需传入首片（`00001`），后续分片会自动加载，拖拽目录时应跳过后续分片。
 pub(crate) fn is_secondary_gguf_shard(p: &std::path::Path) -> bool {
     let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    let low = name.to_ascii_lowercase();
-    let Some(stem) = low.strip_suffix(".gguf") else {
-        return false;
-    };
-    let Some((before_of, total_str)) = stem.rsplit_once("-of-") else {
-        return false;
-    };
-    if total_str.is_empty() || !total_str.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    let Some((_, idx_str)) = before_of.rsplit_once('-') else {
-        return false;
-    };
-    if idx_str.is_empty() || !idx_str.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    let (Ok(idx), Ok(total)) = (idx_str.parse::<u32>(), total_str.parse::<u32>()) else {
-        return false;
-    };
-    total >= 2 && idx > 1 && idx <= total
+    script::parse_gguf_shard_parts(name)
+        .or_else(|| {
+            name.contains('_')
+                .then(|| script::parse_gguf_shard_parts(&name.replace('_', "-")))
+                .flatten()
+        })
+        .is_some_and(|(_, idx, total, _, _)| total >= 2 && idx > 1 && idx <= total)
 }
 
 /// 路径归一化去重键（统一分隔符、去除末尾多余斜杠；Windows / macOS 按不区分大小写比较）。
@@ -112,10 +100,11 @@ fn walk_model_dir(
         let Ok(ft) = ft else {
             continue;
         };
-        if ft.is_symlink() {
+        // 跳过符号链接目录防止循环递归，但允许符号链接模型文件（如 HuggingFace Hub snapshots/ 指向 blobs/ 的软链）
+        if ft.is_symlink() && child.is_dir() {
             continue;
         }
-        if ft.is_dir() {
+        if !ft.is_symlink() && ft.is_dir() {
             let name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with('.')
                 || name.eq_ignore_ascii_case("node_modules")
@@ -188,6 +177,7 @@ pub(crate) fn probe_scanned_model_in_dirs(
     let comps = script::find_model_companions_in_dirs(&path_str, extra_dirs);
     let ple_gguf = comps.ple_gguf.unwrap_or_default();
     let ngram = comps.ngram.unwrap_or_default();
+    let mtp = comps.mtp.unwrap_or_default();
     let shard = if !is_strata_ext {
         if !ngram.is_empty() {
             ngram.clone()
@@ -228,6 +218,7 @@ pub(crate) fn probe_scanned_model_in_dirs(
         shard,
         ple_gguf,
         ngram,
+        mtp,
         file_size,
         display_name: None,
         matched_strata_cfg,
@@ -313,7 +304,7 @@ fn walk_ollama_manifests(
         let Ok(raw) = std::fs::read_to_string(&child) else {
             continue;
         };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw)) else {
             continue;
         };
         let Some(layers) = v.get("layers").and_then(|l| l.as_array()) else {
@@ -338,9 +329,19 @@ fn walk_ollama_manifests(
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let blob_name = format!("sha256-{}", hex.to_ascii_lowercase());
-        let blob_path = blobs_dir.join(&blob_name);
-        if !blob_path.is_file() || !is_gguf_header(&blob_path) {
+        let hex_low = hex.to_ascii_lowercase();
+        let dash_path = blobs_dir.join(format!("sha256-{}", hex_low));
+        let blob_path = if dash_path.is_file() {
+            dash_path
+        } else {
+            let colon_path = blobs_dir.join(format!("sha256:{}", hex_low));
+            if colon_path.is_file() {
+                colon_path
+            } else {
+                continue;
+            }
+        };
+        if !is_gguf_header(&blob_path) {
             continue;
         }
         let key = normalized_path_key(&blob_path.display().to_string());
@@ -390,7 +391,8 @@ fn discover_ollama_dirs() -> Vec<std::path::PathBuf> {
     }
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         let p = std::path::PathBuf::from(home).join(".ollama").join("models");
-        if p.is_dir() && !out.iter().any(|x| x == &p) {
+        let ps = p.display().to_string();
+        if p.is_dir() && !out.iter().any(|x| same_model_path(&x.display().to_string(), &ps)) {
             out.push(p);
         }
     }
@@ -696,6 +698,7 @@ impl App {
                 model_store::ModelParams {
                     ple_gguf: item.ple_gguf,
                     ngram: item.ngram,
+                    mtp: item.mtp,
                     ..Default::default()
                 }
             } else {
@@ -792,17 +795,17 @@ impl App {
 /// 零磁盘 IO 的路径归一化键（供 UI 每帧统计共享伴随文件使用，避免 `canonicalize` 阻塞界面）。
 pub(super) fn fast_path_key(p: &str) -> String {
     let s = p.trim();
-    let cleaned = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+    let mut cleaned = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
         format!("//{}", unc.replace('\\', "/"))
-            .trim_end_matches('/')
-            .to_string()
     } else {
         s.strip_prefix(r"\\?\")
             .unwrap_or(s)
             .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_string()
     };
+    let min_len = if cfg!(windows) { 3 } else { 1 };
+    while cleaned.len() > min_len && cleaned.ends_with('/') {
+        cleaned.pop();
+    }
     if cfg!(any(target_os = "windows", target_os = "macos")) {
         cleaned.to_ascii_lowercase()
     } else {
@@ -1125,6 +1128,22 @@ pub(super) fn rescan_model_companions_in_dirs(
                 cleared += 1;
             }
         }
+        let mtp_cur = entry.params.mtp.trim();
+        let mtp_is_path = !mtp_cur.is_empty()
+            && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "auto" | "on" | "off" | "none");
+        let mtp_missing = mtp_is_path && !std::path::Path::new(mtp_cur).exists();
+        if mtp_cur.is_empty() || mtp_missing {
+            if let Some(v) = comps.mtp {
+                invalidate_file_exists_cache(&entry.params.mtp);
+                invalidate_file_exists_cache(&v);
+                entry.params.mtp = v;
+                comp_linked += 1;
+            } else if mtp_missing {
+                invalidate_file_exists_cache(&entry.params.mtp);
+                entry.params.mtp.clear();
+                cleared += 1;
+            }
+        }
     } else {
         let sh_missing = !entry.params.shard.trim().is_empty()
             && !std::path::Path::new(entry.params.shard.trim()).is_file();
@@ -1155,5 +1174,18 @@ pub(super) fn rescan_model_companions_in_dirs(
         entry.sync_active_profile();
     }
     (linked, cleared, comp_linked)
+}
+
+#[cfg(test)]
+mod scanner_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_is_secondary_gguf_shard_handles_underscores_and_hyphens() {
+        assert!(!is_secondary_gguf_shard(std::path::Path::new("Foo-00001-of-00004.gguf")));
+        assert!(is_secondary_gguf_shard(std::path::Path::new("Foo-00002-of-00004.gguf")));
+        assert!(!is_secondary_gguf_shard(std::path::Path::new("Foo_00001_of_00004.gguf")));
+        assert!(is_secondary_gguf_shard(std::path::Path::new("Foo_00002_of_00004.gguf")));
+    }
 }
 

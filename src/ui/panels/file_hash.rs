@@ -267,6 +267,11 @@ pub(crate) fn compute_file_digests(
     cancel: &AtomicBool,
     mut on_bytes: impl FnMut(u64),
 ) -> Result<FileDigests, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| crate::tf!("读取文件属性失败（{}）：{}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(crate::tf!("目标不是普通文件（{}）", path.display()));
+    }
     let mut f = std::fs::File::open(path)
         .map_err(|e| crate::tf!("打开文件失败（{}）：{}", path.display(), e))?;
     let mut md5 = Md5Hasher::new();
@@ -277,9 +282,11 @@ pub(crate) fn compute_file_digests(
         if cancel.load(Ordering::Relaxed) {
             return Err(crate::i18n::t("已取消文件内容校验").to_string());
         }
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| crate::tf!("读取文件失败（{}）：{}", path.display(), e))?;
+        let n = match f.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(crate::tf!("读取文件失败（{}）：{}", path.display(), e)),
+        };
         if n == 0 {
             break;
         }
@@ -301,6 +308,10 @@ pub(crate) type QuickFileFingerprint = (Vec<u8>, Vec<u8>, Vec<u8>);
 pub(crate) fn quick_file_fingerprint(p: &Path, size: u64) -> Option<QuickFileFingerprint> {
     const CHUNK: usize = 64 * 1024;
     let mut f = std::fs::File::open(p).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() != size {
+        return None;
+    }
     let head_len = size.min(CHUNK as u64) as usize;
     let mut head = vec![0u8; head_len];
     f.read_exact(&mut head).ok()?;
@@ -391,6 +402,10 @@ mod tests {
 
         let cancel_yes = AtomicBool::new(true);
         assert!(compute_file_digests(&p, &cancel_yes, |_| {}).is_err());
+
+        // Round 8 回归：quick_file_fingerprint 在文件实际大小与入参不一致时应返回 None
+        assert!(quick_file_fingerprint(&p, payload.len() as u64).is_some());
+        assert!(quick_file_fingerprint(&p, (payload.len() as u64) - 1).is_none());
 
         let _ = std::fs::remove_file(&p);
     }

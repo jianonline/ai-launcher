@@ -261,12 +261,15 @@ impl App {
                     ui.ctx().copy_text(env_txt);
                     copied_cc = true;
                 }
-                ui.label(
-                    egui::RichText::new(i18n::t(
-                        "支持 Anthropic /v1/messages 转译，以及 model@fast / @longctx / @think / @multi 按后缀切档位",
-                    ))
-                    .weak()
-                    .size(11.0),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(
+                            "支持 Anthropic /v1/messages 转译，以及 model@fast / @longctx / @think / @multi 按后缀切档位",
+                        ))
+                        .weak()
+                        .size(11.0),
+                    )
+                    .wrap(),
                 );
             });
             if copied_cc {
@@ -1076,8 +1079,9 @@ impl App {
                         || v_low.starts_with("https://")
                         || v_low.starts_with("socks5://")
                         || v_low.starts_with("socks5h://"))
-                        && v.split_once("://")
-                            .is_some_and(|(_, rest)| !rest.is_empty() && !rest.starts_with('/'))
+                        && v.split_once("://").is_some_and(|(_, rest)| {
+                            !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with(':')
+                        })
                         && !v.chars().any(|c| c.is_whitespace()));
                 if !proxy_valid {
                     proxy_saved_ok = false;

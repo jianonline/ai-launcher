@@ -62,6 +62,7 @@ pub(crate) fn format_win_cmd_batch_arg<S: AsRef<str>>(batch: &str, args: &[S]) -
         }
     };
     let clean_batch = batch.replace(['\r', '\n', '\0'], "");
+    let clean_batch = clean_batch.trim();
     let mut inner = format!("\"{}\"", clean_batch.replace('"', "\"\""));
     for a in args {
         inner.push(' ');
@@ -104,6 +105,7 @@ pub fn spawn_and_reap(cmd: &mut Command) -> std::io::Result<()> {
 /// Windows 上把系统内置工具裸名解析为 `System32` 下的绝对路径，
 /// 避免 GUI 进程在精简 PATH（缺少 System32）环境下静默找不到 `powershell`/`netstat`/`netsh`/`reg`/`rundll32`。
 pub fn sys_tool(name: &str) -> String {
+    let name = name.trim();
     if cfg!(windows) {
         let root = std::env::var("SystemRoot")
             .ok()

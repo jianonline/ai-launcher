@@ -44,11 +44,11 @@ fn strip_cli_api_key_flags(tokens: Vec<String>) -> Vec<String> {
     let mut i = 0usize;
     while i < tokens.len() {
         let low = tokens[i].to_ascii_lowercase();
-        if low == "--no-api-key" || low.starts_with("--api-key=") {
+        if low == "--no-api-key" || low.starts_with("--api-key=") || low.starts_with("--api-key-file=") {
             i += 1;
             continue;
         }
-        if low == "--api-key" {
+        if low == "--api-key" || low == "--api-key-file" {
             if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
                 i += 2;
             } else {
@@ -183,12 +183,12 @@ pub(in crate::script) fn build_llama_direct_args(
         args.push("--spec-draft-n-max".into());
         args.push(p.spec_draft_n_max.trim().to_string());
     }
-    match p.kv_unified.trim() {
+    match p.kv_unified.trim().to_ascii_lowercase().as_str() {
         "on" => args.push("--kv-unified".into()),
         "off" => args.push("--no-kv-unified".into()),
         _ => {}
     }
-    match p.context_shift.trim() {
+    match p.context_shift.trim().to_ascii_lowercase().as_str() {
         "on" => args.push("--context-shift".into()),
         "off" => args.push("--no-context-shift".into()),
         _ => {}
@@ -908,22 +908,26 @@ pub(in crate::script) fn build_strata_config_server_args(
     args
 }
 
-/// 识别需要显式传 `--family` / `--model` 的 GGUF 版本（如 Qwen4-35B-A3B 社区/Unsloth GGUF 或 Inkling GGUF）：
-/// Strata `gguf_fingerprints.json` 未收录它们时，必须显式传 `--family <fam> --model <build>` 才会走 `strata_cli` 放行分支。
+/// 识别需要显式传 `--family` / `--model` 的版本（如 Qwen4-35B-A3B / Inkling GGUF，或启用 DFlash2 的 Qwen4 `.strata`）：
+/// Strata `gguf_fingerprints.json` 未收录或显式启用 `--drafting dflash2` 时，传递 `--family <fam> --model <build>` 走正确家族分支。
 pub(in crate::script) fn infer_strata_family_model(
     m: &crate::model_store::LlamaModel,
 ) -> Option<(&'static str, &'static str)> {
     let mp = Path::new(m.path.trim());
-    let is_gguf = mp
+    let ext = mp
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-    if !is_gguf {
+        .unwrap_or("");
+    let is_gguf = ext.eq_ignore_ascii_case("gguf");
+    let is_strata_dflash2 = ext.eq_ignore_ascii_case("strata")
+        && m.params.drafting.trim().eq_ignore_ascii_case("dflash2");
+    if !is_gguf && !is_strata_dflash2 {
         return None;
     }
     let si = super::tune::identify_strata_series_from_fields(&m.arch, "", &m.name, &m.path)?;
     match (si.cli_family, si.cli_build) {
-        (Some(fam @ ("qwen4-35b-a3b" | "inkling-2-mini")), Some(build)) => Some((fam, build)),
+        (Some("qwen4-35b-a3b"), Some(build)) => Some(("qwen4-35b-a3b", build)),
+        (Some("inkling-2-mini"), Some(build)) if is_gguf => Some(("inkling-2-mini", build)),
         _ => None,
     }
 }
@@ -1033,10 +1037,10 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         args.push(kv);
     }
     push_opt(&mut args, "--parallel", &m.params.parallel);
-    let vis = m.params.vision.trim();
+    let vis = m.params.vision.trim().to_ascii_lowercase();
     if !vis.is_empty() && vis != "auto" {
         args.push("--vision".into());
-        args.push(vis.to_string());
+        args.push(vis);
     }
     push_opt(&mut args, "--drafting", &m.params.drafting);
     push_opt(&mut args, "--draft", &m.params.draft);
@@ -1096,7 +1100,7 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         }
     }
 
-    match m.params.turbo.trim() {
+    match m.params.turbo.trim().to_ascii_lowercase().as_str() {
         "turbo" => args.push("--turbo".into()),
         "turbo-max" => args.push("--turbo-max".into()),
         _ => {}
@@ -1736,7 +1740,7 @@ fn start_strata_direct_inner(
                         Some(c) => crate::tf!("退出码 {}", c),
                         None => "被中断".to_string(),
                     };
-                    return Err(crate::tf!("启动失败（{}）：{}", code, last));
+                    return Err(format_strata_early_exit_err(&code, &last, &tail));
                 }
                 if started.elapsed() >= std::time::Duration::from_millis(600) {
                     if let Some(addr) = sock {
@@ -1792,6 +1796,22 @@ fn start_strata_direct_inner(
     }
 }
 
+/// 格式化 Strata 早退错误，并在检测到旧版 Strata 拒绝 Qwen4 DFlash2 时附加明确升级/切换提示。
+fn format_strata_early_exit_err(code: &str, last: &str, tail: &str) -> String {
+    let base = crate::tf!("启动失败（{}）：{}", code, last);
+    let low = tail.to_ascii_lowercase();
+    if low.contains("dflash")
+        && (low.contains("3.8") || low.contains("qwen3.8") || low.contains("only"))
+    {
+        format!(
+            "{}（提示：Qwen4 的 DFlash2 需要 Strata v0.2.33 / Control 0.1.82 及以上版本，且仅支持 NVIDIA / Intel Arc GPU；请升级 Strata，或在「预测草稿」切回 MTP / 自动）",
+            base
+        )
+    } else {
+        base
+    }
+}
+
 /// 计算 Strata 直启后应登记到端口鉴权表的有效 API Key，
 /// 与 `build_strata_config_server_args` / `build_strata_direct_args_with_key` 保持一致。
 fn resolve_strata_port_api_key(
@@ -1812,6 +1832,10 @@ fn resolve_strata_port_api_key(
         return mk.to_string();
     }
     if !used_installed_cfg {
+        let extra_tokens = parse_extra_args(&m.params.extra.replace(['\r', '\n'], " "));
+        if extra_tokens.iter().any(|t| t.eq_ignore_ascii_case("--no-api-key")) {
+            return String::new();
+        }
         if let Some(ek) = metrics::extract_inline_api_key(&m.params.extra)
             .filter(|k| valid_api_key(k.trim()))
         {
@@ -1913,6 +1937,41 @@ mod launch_direct_tests {
             resolve_strata_port_api_key(&m, "global-secret", false, Some("cfg-secret")),
             "global-secret"
         );
+    }
+
+    #[test]
+    fn test_qwen4_strata_dflash2_family_inference_and_error_hint() {
+        let mut m = crate::model_store::LlamaModel {
+            name: "Qwen4-35B-A3B-UD-Q3_K_XL".to_string(),
+            path: "/models/Qwen4-35B-A3B-UD-Q3_K_XL.strata".to_string(),
+            ..Default::default()
+        };
+        m.params.drafting = "dflash2".to_string();
+        let fam = super::infer_strata_family_model(&m);
+        assert!(matches!(fam, Some(("qwen4-35b-a3b", _))));
+
+        let msg = super::format_strata_early_exit_err(
+            "退出码 1",
+            "dflash is only supported for Qwen3.8 Flash",
+            "error: dflash is only supported for Qwen3.8 Flash",
+        );
+        assert!(msg.contains("v0.2.33"));
+        assert!(msg.contains("NVIDIA / Intel Arc"));
+    }
+
+    #[test]
+    fn test_llama_direct_args_case_insensitive_kv_unified_and_context_shift() {
+        let mut m = crate::model_store::LlamaModel {
+            name: "test-llama".to_string(),
+            path: "/models/test.gguf".to_string(),
+            engine: "llama".to_string(),
+            ..Default::default()
+        };
+        m.params.kv_unified = "ON".to_string();
+        m.params.context_shift = "OFF".to_string();
+        let args = super::build_llama_direct_args(&m, "8092");
+        assert!(args.iter().any(|a| a == "--kv-unified"));
+        assert!(args.iter().any(|a| a == "--no-context-shift"));
     }
 }
 

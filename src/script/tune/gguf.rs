@@ -207,11 +207,12 @@ impl GgufMeta {
         let head_dim = self.embedding_length / self.head_count;
         let k = if self.key_length > 0 { self.key_length } else { head_dim };
         let v = if self.value_length > 0 { self.value_length } else { head_dim };
-        // 混合注意力：只有 1/full_attention_interval 的层真正存 KV（SSM 层没有）
-        let layers = self
-            .block_count
-            .checked_div(self.full_attention_interval)
-            .unwrap_or(self.block_count);
+        // 混合注意力：每 full_attention_interval 层至少有 1 层全注意力存 KV（向上取整避免低估或归零）
+        let layers = if self.full_attention_interval > 0 {
+            self.block_count.div_ceil(self.full_attention_interval)
+        } else {
+            self.block_count
+        };
         if layers == 0 {
             return 0;
         }
@@ -224,6 +225,7 @@ impl GgufMeta {
 
 struct GgufReader<R: std::io::Read + std::io::Seek> {
     r: R,
+    file_len: u64,
 }
 
 impl<R: std::io::Read + std::io::Seek> GgufReader<R> {
@@ -231,6 +233,11 @@ impl<R: std::io::Read + std::io::Seek> GgufReader<R> {
         self.r.read_exact(buf).ok()
     }
     fn skip_bytes(&mut self, n: u64) -> Option<()> {
+        let pos = self.r.stream_position().ok()?;
+        let end = pos.checked_add(n)?;
+        if end > self.file_len {
+            return None;
+        }
         let off = i64::try_from(n).ok()?;
         self.r.seek_relative(off).ok()
     }
@@ -343,16 +350,24 @@ impl<R: std::io::Read + std::io::Seek> GgufReader<R> {
 /// 注意 key 的前缀跟着 `general.architecture` 走：先收集数值/浮点 KV 再按 `<arch>.<字段>` 匹配，
 /// 即使 `general.architecture` 出现在后方也能正确读取。
 pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
+    let fmeta = std::fs::metadata(path).ok()?;
+    if !fmeta.is_file() {
+        return None;
+    }
     let f = std::fs::File::open(path).ok()?;
     let mut c = GgufReader {
         r: std::io::BufReader::with_capacity(64 * 1024, f),
+        file_len: fmeta.len(),
     };
     let mut magic = [0u8; 4];
     c.take_exact(&mut magic)?;
     if &magic != b"GGUF" {
         return None;
     }
-    let _version = c.u32()?;
+    let version = c.u32()?;
+    if !(2..=3).contains(&version) {
+        return None;
+    }
     let tensor_count = c.u64()?;
     let kv_count = c.u64()?;
     if kv_count > 65_536 {
@@ -377,16 +392,26 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
         let mut flt: Option<f32> = None;
         let mut arr_max: Option<u64> = None;
         match ty {
-            0 => num = c.u8().map(|v| v as u64),
-            1 => num = c.i8().and_then(|v| u64::try_from(v).ok()),
-            2 => num = c.u16().map(|v| v as u64),
-            3 => num = c.i16().and_then(|v| u64::try_from(v).ok()),
-            4 => num = c.u32().map(|v| v as u64),
-            5 => num = c.i32().and_then(|v| u64::try_from(v).ok()),
-            6 => flt = c.f32().filter(|v| v.is_finite() && *v > 0.0),
-            10 => num = c.u64(),
-            11 => num = c.i64().and_then(|v| u64::try_from(v).ok()),
-            12 => flt = c.f64().map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0),
+            0 => num = Some(c.u8()? as u64),
+            1 => num = u64::try_from(c.i8()?).ok(),
+            2 => num = Some(c.u16()? as u64),
+            3 => num = u64::try_from(c.i16()?).ok(),
+            4 => num = Some(c.u32()? as u64),
+            5 => num = u64::try_from(c.i32()?).ok(),
+            6 => {
+                let v = c.f32()?;
+                if v.is_finite() && v > 0.0 {
+                    flt = Some(v);
+                }
+            }
+            10 => num = Some(c.u64()?),
+            11 => num = u64::try_from(c.i64()?).ok(),
+            12 => {
+                let v = c.f64()? as f32;
+                if v.is_finite() && v > 0.0 {
+                    flt = Some(v);
+                }
+            }
             8 => {
                 match key.as_str() {
                     "general.architecture" => arch = c.string()?,
@@ -775,7 +800,7 @@ pub fn estimate_vram_usage(
         "q8_0" | "int8" | "fp8" | "k8v8" => (1, 2),
         "k8v4" => (3, 8),
         "q5_0" | "q5_1" => (11, 32),
-        "q4_0" | "q4_1" | "iq4_nl" => (1, 4),
+        "q4_0" | "q4_1" | "iq4_nl" | "int4" | "k4v4" | "fp4" => (1, 4),
         _ => (1, 1),
     };
     let slots = if kv_unified { 1 } else { parallel.max(1) };
@@ -900,5 +925,65 @@ pub(in crate::script) fn parse_bench_tg(md: &str) -> f64 {
         }
     }
     0.0
+}
+
+#[cfg(test)]
+mod gguf_audit_tests {
+    use super::*;
+
+    #[test]
+    fn test_read_gguf_meta_rejects_truncated_scalar_kv_and_int4_kv_vram() {
+        // 构造 GGUF v3 头：1 条 u32 KV，但在 u32 数值处截断（仅剩 2 字节）
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count
+        let key = b"llama.block_count";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+        buf.extend_from_slice(&[0x20, 0x00]); // 截断的 u32
+        let p = std::env::temp_dir().join(format!(
+            "ai-launcher-trunc-gguf-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&p, &buf).unwrap();
+        assert!(read_gguf_meta(&p.display().to_string()).is_none());
+        let _ = std::fs::remove_file(&p);
+
+        // int4 / k4v4 / fp4 均应与 q4_0 一致按 0.25x 估算 KV 显存
+        let (_, kv_q4, _) = estimate_vram_usage(0, 4096, 1000, "q4_0", 1, false);
+        for alias in ["int4", "k4v4", "fp4"] {
+            let (_, kv_a, _) = estimate_vram_usage(0, 4096, 1000, alias, 1, false);
+            assert_eq!(kv_a, kv_q4, "KV 量化 {alias} 应按 0.25x 估算");
+        }
+
+        // 构造 GGUF v3 头：1 条 string KV，但声明长度超出文件尾（防止 skip_bytes 静默越界 seek）
+        let mut trunc_str = Vec::new();
+        trunc_str.extend_from_slice(b"GGUF");
+        trunc_str.extend_from_slice(&3u32.to_le_bytes());
+        trunc_str.extend_from_slice(&0u64.to_le_bytes());
+        trunc_str.extend_from_slice(&2u64.to_le_bytes());
+        let k1 = b"general.architecture";
+        trunc_str.extend_from_slice(&(k1.len() as u64).to_le_bytes());
+        trunc_str.extend_from_slice(k1);
+        trunc_str.extend_from_slice(&8u32.to_le_bytes()); // string
+        let v1 = b"llama";
+        trunc_str.extend_from_slice(&(v1.len() as u64).to_le_bytes());
+        trunc_str.extend_from_slice(v1);
+        let k2 = b"general.description";
+        trunc_str.extend_from_slice(&(k2.len() as u64).to_le_bytes());
+        trunc_str.extend_from_slice(k2);
+        trunc_str.extend_from_slice(&8u32.to_le_bytes()); // string (skipped)
+        trunc_str.extend_from_slice(&4096u64.to_le_bytes()); // 声称 4096 字节，但实际已到 EOF
+        let p2 = std::env::temp_dir().join(format!(
+            "ai-launcher-trunc-skip-gguf-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&p2, &trunc_str).unwrap();
+        assert!(read_gguf_meta(&p2.display().to_string()).is_none());
+        let _ = std::fs::remove_file(&p2);
+    }
 }
 

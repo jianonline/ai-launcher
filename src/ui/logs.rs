@@ -31,17 +31,32 @@ pub(crate) fn format_accept_rate(accepted: u64, draft: u64) -> String {
 /// 按日志级别与关键词过滤行：`level = 0` 不限级别，`1` 保留 WARN/ERROR，`2` 仅保留 ERROR/FATAL/OOM；
 /// `keyword` 非空时再按不区分大小写的子串匹配。
 pub(crate) fn filter_log_lines(text: &str, level: u8, keyword: &str) -> String {
-    let kw = keyword.trim().to_ascii_lowercase();
+    let kw = keyword.trim().to_lowercase();
     if (level == 0 && kw.is_empty()) || text.is_empty() {
         return text.to_string();
     }
+    let contains_ascii_word = |hay: &str, word: &str| -> bool {
+        let bytes = hay.as_bytes();
+        let wlen = word.len();
+        let mut pos = 0usize;
+        while let Some(rel) = hay[pos..].find(word) {
+            let idx = pos + rel;
+            let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let right_ok = idx + wlen >= bytes.len() || !bytes[idx + wlen].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            pos = idx + wlen;
+        }
+        false
+    };
     let is_err = |low: &str| -> bool {
         low.contains("error")
             || low.contains("err:")
             || low.contains("fatal")
             || low.contains("panic")
             || low.contains("failed")
-            || low.contains("oom")
+            || contains_ascii_word(low, "oom")
             || low.contains("out of memory")
             || low.contains("cuda error")
             || low.contains("exception")
@@ -54,7 +69,11 @@ pub(crate) fn filter_log_lines(text: &str, level: u8, keyword: &str) -> String {
     };
     let mut out = String::new();
     for line in text.lines() {
-        let low = line.to_ascii_lowercase();
+        let low = if kw.is_ascii() {
+            line.to_ascii_lowercase()
+        } else {
+            line.to_lowercase()
+        };
         let level_ok = if level == 0 {
             true
         } else if level >= 2 {
@@ -108,7 +127,10 @@ pub(crate) fn extract_strata_crash_info(log: &str) -> Option<(String, Option<Str
                     }
                 }
             }
-            if !summary_parts.contains(&msg) && summary_parts.len() < 4 {
+            if !summary_parts.contains(&msg) {
+                if summary_parts.len() >= 4 {
+                    summary_parts.remove(0);
+                }
                 summary_parts.push(msg);
             }
         } else if low.contains("exit code 0x")
@@ -116,7 +138,10 @@ pub(crate) fn extract_strata_crash_info(log: &str) -> Option<(String, Option<Str
             || low.contains("is not a strata launch option")
         {
             let s = line.to_string();
-            if !summary_parts.contains(&s) && summary_parts.len() < 4 {
+            if !summary_parts.contains(&s) {
+                if summary_parts.len() >= 4 {
+                    summary_parts.remove(0);
+                }
                 summary_parts.push(s);
             }
         }
@@ -340,15 +365,20 @@ impl App {
                         Err(e) => self.set_msg(e, true),
                     }
                 }
-                ui.label(egui::RichText::new(i18n::t("日志文件")).weak());
+                let log_fname = std::path::Path::new(&self.log_actual_path_cache)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&self.log_actual_path_cache);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(&self.log_actual_path_cache)
+                        egui::RichText::new(log_fname)
                             .monospace()
-                            .size(10.0),
+                            .weak()
+                            .size(10.5),
                     )
-                    .wrap(),
-                );
+                    .truncate(),
+                )
+                .on_hover_text(&self.log_actual_path_cache);
             }
         });
         ui.separator();
@@ -386,16 +416,18 @@ impl App {
                     Some((k, v)) if k == &skey => v.clone(),
                     _ => Default::default(),
                 };
-                (
-                    snap.prefill_tok_s
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .map(|v| format!("{:.1} t/s", v))
-                        .unwrap_or_default(),
-                    snap.answer_tok_s
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .map(|v| format!("{:.1} t/s", v))
-                        .unwrap_or_default(),
-                )
+                let (log_p, log_e) = script::extract_speed(&self.log_cache);
+                let p = snap
+                    .prefill_tok_s
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| format!("{:.1} t/s", v))
+                    .unwrap_or(log_p);
+                let e = snap
+                    .answer_tok_s
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| format!("{:.1} t/s", v))
+                    .unwrap_or(log_e);
+                (p, e)
             } else {
                 script::extract_speed(&self.log_cache)
             };
@@ -1209,5 +1241,20 @@ mod log_filter_tests {
         let repeated = format!("{}{}", crash, crash);
         let (rep_summary, _) = extract_strata_crash_info(&repeated).expect("重复崩溃日志应提取");
         assert_eq!(rep_summary, summary);
+
+        // 超过 4 条崩溃记录时应保留最新的 4 条，而非停留在最早 4 条
+        let many = (1..=6)
+            .map(|i| format!("EngineDied: err {} (see C:\\logs\\c{}.log)", i, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (latest_summary, latest_inner) =
+            extract_strata_crash_info(&many).expect("应提取最新崩溃摘要");
+        assert!(!latest_summary.contains("err 1"));
+        assert!(latest_summary.contains("err 6"));
+        assert_eq!(latest_inner.as_deref(), Some("C:\\logs\\c6.log"));
+
+        // "oom" 仅按词边界匹配，避免把 headroom/bloom 误判成 ERROR
+        let benign = "INFO kv headroom 4096 MB\nINFO bloom filter ready\nCUDA_OOM on gpu 0\n";
+        assert_eq!(filter_log_lines(benign, 2, ""), "CUDA_OOM on gpu 0");
     }
 }

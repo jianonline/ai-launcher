@@ -166,6 +166,15 @@ impl App {
         if self.strata_monitor_pinned_key.as_deref() == Some(mkey.as_str()) {
             self.strata_monitor_pinned_key = None;
         }
+        if self.chat_ui.draft_model_key.as_deref() == Some(mkey.as_str()) {
+            self.chat_ui.draft_model_key = None;
+        }
+        if self.chat_ui.filter_model_key.as_deref() == Some(mkey.as_str()) {
+            self.chat_ui.filter_model_key = None;
+        }
+        if self.chat_ui.last_auto_model_key.as_deref() == Some(mkey.as_str()) {
+            self.chat_ui.last_auto_model_key = None;
+        }
         let strata_is_target = self
             .strata_cache
             .lock()
@@ -960,7 +969,11 @@ impl App {
                 })
         });
 
-        let q = self.library_search.trim().to_ascii_lowercase();
+        let q_tokens: Vec<String> = self
+            .library_search
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .collect();
         let filtered_indices: Vec<usize> = order
             .into_iter()
             .filter(|&idx| {
@@ -988,17 +1001,28 @@ impl App {
                 {
                     return false;
                 }
-                if !q.is_empty() {
-                    let hit = m.name.to_ascii_lowercase().contains(&q)
-                        || m.path.to_ascii_lowercase().contains(&q)
-                        || m.port.to_ascii_lowercase().contains(&q)
-                        || m.note.to_ascii_lowercase().contains(&q)
-                        || m.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
-                        || tags.family.to_ascii_lowercase().contains(&q)
-                        || tags.quant.to_ascii_lowercase().contains(&q)
-                        || tags.size_tag.to_ascii_lowercase().contains(&q)
-                        || tags.engine.to_ascii_lowercase().contains(&q)
-                        || tags.category.label().to_ascii_lowercase().contains(&q);
+                if !q_tokens.is_empty() {
+                    let name_l = m.name.to_lowercase();
+                    let path_l = m.path.to_lowercase();
+                    let port_l = m.port.to_ascii_lowercase();
+                    let note_l = m.note.to_lowercase();
+                    let fam_l = tags.family.to_lowercase();
+                    let quant_l = tags.quant.to_ascii_lowercase();
+                    let size_l = tags.size_tag.to_ascii_lowercase();
+                    let eng_l = tags.engine.to_ascii_lowercase();
+                    let cat_l = tags.category.label().to_lowercase();
+                    let hit = q_tokens.iter().all(|tok| {
+                        name_l.contains(tok)
+                            || path_l.contains(tok)
+                            || port_l.contains(tok)
+                            || note_l.contains(tok)
+                            || m.tags.iter().any(|t| t.to_lowercase().contains(tok))
+                            || fam_l.contains(tok)
+                            || quant_l.contains(tok)
+                            || size_l.contains(tok)
+                            || eng_l.contains(tok)
+                            || cat_l.contains(tok)
+                    });
                     if !hit {
                         return false;
                     }
@@ -1006,6 +1030,32 @@ impl App {
                 true
             })
             .collect();
+
+        let has_active_filter = self.library_filter != 0
+            || !self.library_tag_filter.is_empty()
+            || !self.library_search.trim().is_empty();
+        if has_active_filter {
+            ui.horizontal_wrapped(|ui| {
+                theme::chip(
+                    ui,
+                    &crate::tf!("匹配 {} / {}", filtered_indices.len(), self.model_store.models.len()),
+                    theme::readable_accent(theme::ACCENT, dark),
+                );
+                if theme::small_icon_button(
+                    ui,
+                    egui_phosphor::regular::X,
+                    i18n::t("重置筛选"),
+                    false,
+                )
+                .clicked()
+                {
+                    self.library_filter = 0;
+                    self.library_tag_filter.clear();
+                    self.library_search.clear();
+                }
+            });
+            ui.add_space(2.0);
+        }
 
         if self.render_batch_actions_bar(ui, &filtered_indices) {
             return;

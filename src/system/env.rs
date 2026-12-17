@@ -90,15 +90,30 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
         let gpu = if nv_q_ok { gpu_raw.trim() } else { "" };
         let has_nv = !gpu.is_empty();
         if has_nv {
-            let count = gpu.lines().count();
-            let first = gpu.lines().next().unwrap_or("");
+            let lines: Vec<&str> = gpu.lines().filter(|l| !l.trim().is_empty()).collect();
+            let count = lines.len();
+            let first = lines.first().copied().unwrap_or("");
             let parts: Vec<&str> = first.split(',').map(|x| x.trim()).collect();
             if parts.len() >= 3 {
                 let mb: f64 = parts[1].parse().unwrap_or(0.0);
                 let vram_gb = format!("{:.1}", mb / 1024.0);
                 let mut v = crate::tf!("{} / {} GB 显存 / 驱动 {}", parts[0], vram_gb, parts[2]);
                 if count > 1 {
-                    v.push_str(&crate::tf!("（共 {} 张）", count));
+                    let total_mb: f64 = lines
+                        .iter()
+                        .filter_map(|l| l.split(',').nth(1))
+                        .filter_map(|s| s.trim().parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .sum();
+                    if total_mb > mb + 1.0 {
+                        v.push_str(&crate::tf!(
+                            "（共 {} 张，总显存 {:.1} GB）",
+                            count,
+                            total_mb / 1024.0
+                        ));
+                    } else {
+                        v.push_str(&crate::tf!("（共 {} 张）", count));
+                    }
                 }
                 items.push(EnvItem::good(crate::i18n::t("显卡"), v));
             } else {

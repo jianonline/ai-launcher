@@ -280,8 +280,13 @@ impl App {
                 let commit = resp.lost_focus()
                     || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if commit {
-                    if let Ok(v) = self.log_days_buf.trim().parse::<u32>() {
-                        let clamped = v.min(3650);
+                    let s = self.log_days_buf.trim();
+                    let parsed = if s.is_empty() {
+                        Some(0u32)
+                    } else {
+                        s.parse::<u32>().ok().map(|v| v.min(3650))
+                    };
+                    if let Some(clamped) = parsed {
                         if clamped != self.config.log_retention_days {
                             let prev = self.config.log_retention_days;
                             self.config.log_retention_days = clamped;

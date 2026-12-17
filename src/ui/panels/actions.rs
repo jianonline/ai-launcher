@@ -753,7 +753,12 @@ impl App {
             name = format!("{} ({})", base_name, suffix);
             suffix += 1;
         }
-        let file_size = total_model_file_size(std::path::Path::new(&mpath));
+        let file_size = total_model_file_size_with_shards(
+            std::path::Path::new(&mpath),
+            &std::collections::BTreeMap::new(),
+            &params.shard,
+            &script::global_model_dirs(),
+        );
         let arch = if script::is_strata_file(&mpath) {
             String::new()
         } else {
@@ -762,7 +767,7 @@ impl App {
                 .unwrap_or_default()
         };
         let note = script::read_meta(&s.path, "@note").unwrap_or_default();
-        let model = model_store::LlamaModel {
+        let mut model = model_store::LlamaModel {
             name: name.clone(),
             path: mpath,
             mmproj,
@@ -778,6 +783,7 @@ impl App {
             tags: Vec::new(),
             ..Default::default()
         };
+        model.sync_active_profile();
         self.model_store.upsert(model);
         if self.save_models() {
             self.selected = Some(SelectedItem::Model(name.clone()));

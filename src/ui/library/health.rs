@@ -72,7 +72,8 @@ pub(crate) fn strata_vram_already_mitigated(m: &LlamaModel) -> bool {
     let vis_ok = m.mmproj.trim().is_empty()
         || m.params.vision.trim().eq_ignore_ascii_case("cpu")
         || m.params.vision.trim().eq_ignore_ascii_case("off");
-    let kv_ok = m.params.kv.trim().eq_ignore_ascii_case("q4_0");
+    let kv_low = m.params.kv.trim().to_ascii_lowercase();
+    let kv_ok = matches!(kv_low.as_str(), "q4_0" | "q4_1" | "int4" | "k4v4");
     let offload_ok = !strata_supports_kv_offload(m)
         || (!m.params.kv_offload.trim().is_empty()
             && !m.params.kv_offload.trim().eq_ignore_ascii_case("off"));
@@ -84,7 +85,10 @@ pub(crate) fn strata_vram_already_mitigated(m: &LlamaModel) -> bool {
 }
 
 fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
+    let is_strata = script::resolve_engine(m) == "strata";
     let fsz = {
+        // estimate_gpu_weight_bytes 会基于同目录基础体积再叠加 Manual/AutoReused 外部分片，
+        // 若此处用 total_model_file_size_with_shards 会把外部分片重复计算两次。
         let live = total_model_file_size(Path::new(&m.path));
         if live > 0 {
             live
@@ -95,7 +99,6 @@ fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
     if fsz == 0 {
         return None;
     }
-    let is_strata = script::resolve_engine(m) == "strata";
     let vis_gpu = !m.params.vision.trim().eq_ignore_ascii_case("off")
         && !m.params.vision.trim().eq_ignore_ascii_case("cpu");
     let mm_sz = if vis_gpu {
@@ -204,7 +207,7 @@ pub(super) fn detect_strata_config_drift(
     let norm_strata_kv = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
         "f16" => "fp16".to_string(),
         "q8_0" | "k8v8" => "int8".to_string(),
-        "k4v4" => "q4_0".to_string(),
+        "k4v4" | "int4" => "q4_0".to_string(),
         other => other.to_string(),
     };
     if !m.params.kv.trim().is_empty()
@@ -358,6 +361,14 @@ pub fn audit_models(
         if eng == "strata" && !m.params.ngram.trim().is_empty() && !Path::new(m.params.ngram.trim()).is_file() {
             broken_comps.push("N-gram");
         }
+        if eng == "strata" {
+            let mtp_cur = m.params.mtp.trim();
+            let mtp_is_path = !mtp_cur.is_empty()
+                && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "auto" | "on" | "off" | "none");
+            if mtp_is_path && !Path::new(mtp_cur).exists() {
+                broken_comps.push("MTP");
+            }
+        }
         if !broken_comps.is_empty() {
             issues.push(ModelHealthIssue {
                 model_name: m.name.clone(),
@@ -481,9 +492,30 @@ pub fn auto_fix_model_issue(
     };
     let mut changed = false;
     match issue.kind {
-        ModelHealthKind::MissingModelFile => return false,
+        ModelHealthKind::MissingModelFile => {
+            if !issue.auto_fixable || m.shard_overrides.is_empty() {
+                return false;
+            }
+            let prev_len = m.shard_overrides.len();
+            m.shard_overrides.retain(|idx, path| {
+                let p = path.trim();
+                let ok = *idx >= 2 && !p.is_empty() && Path::new(p).is_file();
+                if !ok && !p.is_empty() {
+                    invalidate_file_exists_cache(p);
+                }
+                ok
+            });
+            if m.shard_overrides.len() < prev_len {
+                invalidate_model_file_status_cache(&m.path);
+                invalidate_resolved_shards_cache(&m.path);
+                changed = true;
+            }
+        }
         ModelHealthKind::StrataEngineMismatch => {
-            if script::is_strata_file(&m.path) && m.engine.trim().eq_ignore_ascii_case("llama") {
+            if !active_names.contains(&m.name)
+                && script::is_strata_file(&m.path)
+                && m.engine.trim().eq_ignore_ascii_case("llama")
+            {
                 m.engine = "strata".to_string();
                 if let Some(saved) = m.strata_profile.clone() {
                     if !saved.port.trim().is_empty() {
@@ -537,7 +569,8 @@ pub fn auto_fix_model_issue(
                 changed = true;
             }
             if is_s {
-                if !m.params.kv.trim().eq_ignore_ascii_case("q4_0") {
+                let kv_low = m.params.kv.trim().to_ascii_lowercase();
+                if !matches!(kv_low.as_str(), "q4_0" | "q4_1" | "int4" | "k4v4") {
                     m.params.kv = "q4_0".to_string();
                     changed = true;
                 }
@@ -703,5 +736,60 @@ mod health_tests {
         assert!(iss.summary.contains("kv"));
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_auto_fix_missing_model_file_clears_broken_manual_shard_overrides() {
+        let mut m = LlamaModel {
+            name: "ShardedModel".into(),
+            path: "/tmp/nonexistent-00001-of-00002.gguf".into(),
+            engine: "llama".into(),
+            ..Default::default()
+        };
+        m.shard_overrides
+            .insert(2, "/tmp/definitely-missing-shard-00002-of-00002.gguf".into());
+        let mut models = vec![m];
+        let active = HashSet::new();
+        let mut used = HashSet::new();
+        let issue = ModelHealthIssue {
+            model_name: "ShardedModel".into(),
+            kind: ModelHealthKind::MissingModelFile,
+            summary: "broken shard".into(),
+            auto_fixable: true,
+        };
+        assert!(auto_fix_model_issue(&mut models, &active, &mut used, &issue, ""));
+        assert!(models[0].shard_overrides.is_empty());
+
+        // int4 / k4v4 应被视为已缓解的 4-bit KV，且与配置 JSON 中的 q4_0 语义等价不误报漂移
+        let mut s_int4 = LlamaModel {
+            name: "StrataInt4".into(),
+            path: "/tmp/nonexistent-qwen4.gguf".into(),
+            engine: "strata".into(),
+            arch: "qwen4".into(),
+            ..Default::default()
+        };
+        s_int4.params.kv = "int4".into();
+        s_int4.params.ctx = "64k".into();
+        assert!(strata_vram_already_mitigated(&s_int4));
+        s_int4.params.kv = "k4v4".into();
+        assert!(strata_vram_already_mitigated(&s_int4));
+
+        // Round 7 回归：Strata 失效 MTP 文件路径应检出 MissingCompanion，关键词 auto 不误报
+        let mut s_mtp = LlamaModel {
+            name: "StrataMtp".into(),
+            path: "/tmp/nonexistent-qwen4.gguf".into(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+        s_mtp.params.mtp = "/tmp/definitely-missing-mtp-rt-blk40".into();
+        let issues_bad = audit_models(std::slice::from_ref(&s_mtp), &[], None, &[], "");
+        assert!(issues_bad
+            .iter()
+            .any(|i| i.kind == ModelHealthKind::MissingCompanion && i.summary.contains("MTP")));
+        s_mtp.params.mtp = "auto".into();
+        let issues_ok = audit_models(std::slice::from_ref(&s_mtp), &[], None, &[], "");
+        assert!(!issues_ok
+            .iter()
+            .any(|i| i.kind == ModelHealthKind::MissingCompanion));
     }
 }

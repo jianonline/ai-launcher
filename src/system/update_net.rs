@@ -12,7 +12,14 @@ pub fn test_proxy(proxy: &str) -> (bool, String) {
             || p_low.starts_with("https://")
             || p_low.starts_with("socks5://")
             || p_low.starts_with("socks5h://");
-        if !valid_scheme || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        let after_scheme = p.split_once("://").map(|(_, rest)| rest).unwrap_or("");
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+        let has_host = !host.is_empty() && !host.starts_with(':');
+        if !valid_scheme
+            || !has_host
+            || p.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
             return (
                 false,
                 crate::i18n::t("代理地址格式无效（示例：http://127.0.0.1:7890）").to_string(),
@@ -90,6 +97,7 @@ try { \
             "8",
         ]);
         if !p.is_empty() {
+            cmd.env_remove("ALL_PROXY").env_remove("all_proxy");
             cmd.args(["-x", p]);
         }
         cmd.arg("https://api.github.com");
@@ -116,7 +124,14 @@ try { \
                 }
             }
         }
-        let err = t.strip_prefix("OK:000").unwrap_or(t).trim();
+        let err_lines: Vec<&str> = t
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && *l != "OK:000")
+            .map(|l| l.strip_suffix("OK:000").unwrap_or(l).trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let err = err_lines.join(" ");
         let msg = if err.is_empty() {
             crate::i18n::t("代理测试超时或无输出").to_string()
         } else if p.is_empty() {
@@ -218,6 +233,7 @@ fn fetch_github_json(url: &str, token: Option<&str>) -> Option<String> {
         let mut c = crate::proc::hidden("curl");
         c.args(["-fsSL", "--max-time", "12", "-H", "User-Agent: ai-launcher"]);
         if !proxy.is_empty() {
+            c.env_remove("ALL_PROXY").env_remove("all_proxy");
             c.args(["-x", &proxy]);
         }
         if !tok.is_empty() {
@@ -335,6 +351,11 @@ pub(super) fn pick_platform_asset(body: &serde_json::Value) -> (Option<String>, 
             .filter(|u| {
                 u.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
                     && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && {
+                        let auth = u[8..].split(['/', '?', '#']).next().unwrap_or("");
+                        let host = auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth);
+                        !host.is_empty() && !host.starts_with(':')
+                    }
             })
             .map(str::to_string);
         let size = asset.get("size").and_then(|s| s.as_u64());
@@ -454,8 +475,12 @@ pub(super) fn parse_ifconfig_ipv4(raw: &str) -> Vec<String> {
             continue;
         };
         if let Ok(ip) = tok.parse::<std::net::Ipv4Addr>() {
-            let oct = ip.octets();
-            if oct[0] == 127 || (oct[0] == 169 && oct[1] == 254) {
+            if ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+            {
                 continue;
             }
             let ip_s = ip.to_string();
@@ -467,7 +492,7 @@ pub(super) fn parse_ifconfig_ipv4(raw: &str) -> Vec<String> {
     out
 }
 
-/// 本机局域网 IPv4 地址（去掉回环和 169.254 自动地址）。
+/// 本机局域网 IPv4 地址（去掉回环、169.254 链路本地与 0.0.0.0/广播/组播地址）。
 pub fn lan_ips() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
@@ -490,8 +515,12 @@ pub fn lan_ips() -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for s in raw.split_whitespace() {
             if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
-                let oct = ip.octets();
-                if oct[0] == 127 || (oct[0] == 169 && oct[1] == 254) {
+                if ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_broadcast()
+                    || ip.is_multicast()
+                {
                     continue;
                 }
                 let ip_s = ip.to_string();

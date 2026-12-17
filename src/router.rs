@@ -273,13 +273,13 @@ impl RouterHandle {
             *self.inner.switching_to.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
-        let Some(port_num) = raw_port.parse::<u16>().ok().filter(|&p| p > 0) else {
+        let port = script::normalize_port_token(raw_port);
+        if port.is_empty() {
             self.stop();
             *self.inner.last_error.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(crate::tf!("路由端口无效（须为 1-65535）：{}", raw_port));
             return;
-        };
-        let port = port_num.to_string();
+        }
         let host = if lan_share { "0.0.0.0" } else { "127.0.0.1" };
         let bind = format!("{}:{}", host, port);
         if self.enabled && self.running_port == port && self.running_bind == bind {
@@ -499,6 +499,7 @@ pub(crate) fn parse_http_request_head(head_str: &str) -> Option<ParsedRequestHea
         || method.is_empty()
         || !method.bytes().all(|b| b.is_ascii_alphabetic())
         || path.is_empty()
+        || (!path.starts_with('/') && !(method == "OPTIONS" && path == "*"))
         || path.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return None;
@@ -542,6 +543,9 @@ pub(crate) fn parse_http_request_head(head_str: &str) -> Option<ParsedRequestHea
         }
         headers.push((key, val));
     }
+    if is_chunked && content_length.is_some() {
+        return None;
+    }
     Some(ParsedRequestHead {
         method,
         path,
@@ -560,6 +564,21 @@ pub(crate) fn extract_requested_model(body: &[u8]) -> Option<String> {
     } else {
         Some(s.to_string())
     }
+}
+
+/// 若 OpenAI 请求 JSON 中包含 `@preset` 路由后缀，转发给后端前将 `model` 字段规范为真实模型名，避免严格后端拒收未知别名。
+pub(crate) fn strip_model_preset_in_json_body(body: &[u8], target_model: &str) -> Option<Vec<u8>> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = v.as_object_mut()?;
+    let raw = obj.get("model")?.as_str()?.trim();
+    if raw.is_empty() || raw == target_model {
+        return None;
+    }
+    obj.insert(
+        "model".to_string(),
+        serde_json::Value::String(target_model.to_string()),
+    );
+    serde_json::to_vec(&v).ok()
 }
 
 /// 构造 OpenAI `/v1/models` 响应体。
@@ -1116,6 +1135,9 @@ pub(crate) fn apply_router_preset(
         if next.ngram.trim().is_empty() {
             next.ngram = m.params.ngram.clone();
         }
+        if next.mtp.trim().is_empty() {
+            next.mtp = m.params.mtp.clone();
+        }
         if next.no_api_key {
             next.api_key.clear();
         } else if next.api_key.trim().is_empty() {
@@ -1173,7 +1195,7 @@ pub(crate) fn apply_router_preset(
             }
             true
         }
-        "dflash2" if is_strata => {
+        "dflash" | "dflash2" | "qwen4-dflash2" if is_strata => {
             script::StrataScenePreset::Qwen4DFlash2.apply_to_model_params(&mut m.params);
             true
         }
@@ -1697,11 +1719,15 @@ fn handle_client(
     };
 
     let status_code = if let Some(oa_body) = anth_openai_body {
+        let rewritten_oa = req_preset_tag
+            .as_deref()
+            .and_then(|_| strip_model_preset_in_json_body(&oa_body, &target.name));
+        let forward_oa = rewritten_oa.as_deref().unwrap_or(&oa_body);
         let model_echo = req_model_raw.as_deref().unwrap_or(&target.name);
         let res = if anth_stream {
             crate::router_anthropic::proxy_anthropic_stream(
                 &mut client,
-                &oa_body,
+                forward_oa,
                 &backend_port,
                 bearer.as_deref(),
                 model_echo,
@@ -1709,7 +1735,7 @@ fn handle_client(
         } else {
             crate::router_anthropic::proxy_anthropic_non_stream(
                 &mut client,
-                &oa_body,
+                forward_oa,
                 &backend_port,
                 bearer.as_deref(),
                 model_echo,
@@ -1728,7 +1754,11 @@ fn handle_client(
             }
         }
     } else {
-        match proxy_to_backend(&mut client, &head, &body, &backend_port, bearer.as_deref()) {
+        let rewritten_body = req_preset_tag
+            .as_deref()
+            .and_then(|_| strip_model_preset_in_json_body(&body, &target.name));
+        let forward_body = rewritten_body.as_deref().unwrap_or(&body);
+        match proxy_to_backend(&mut client, &head, forward_body, &backend_port, bearer.as_deref()) {
             Ok(code) => code,
             Err(e) => {
                 let err_json = serde_json::json!({
@@ -1815,6 +1845,7 @@ pub(crate) fn proxy_to_backend(
         .map_err(|e| format!("connect {} failed: {}", addr, e))?;
     let _ = upstream.set_nodelay(true);
     let _ = upstream.set_read_timeout(Some(Duration::from_secs(600)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut req_buf = String::with_capacity(512);
     req_buf.push_str(&format!("{} {} HTTP/1.1\r\n", head.method, head.path));
@@ -1824,12 +1855,26 @@ pub(crate) fn proxy_to_backend(
     let force_bearer = default_bearer
         .map(|t| t.trim().replace(['\r', '\n'], ""))
         .filter(|t| !t.is_empty());
+    let conn_tokens: Vec<String> = head
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
     for (k, v) in &head.headers {
         if k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("keep-alive")
+            || k.eq_ignore_ascii_case("proxy-connection")
+            || k.eq_ignore_ascii_case("te")
+            || k.eq_ignore_ascii_case("trailer")
+            || k.eq_ignore_ascii_case("upgrade")
             || k.eq_ignore_ascii_case("content-length")
             || k.eq_ignore_ascii_case("transfer-encoding")
             || k.eq_ignore_ascii_case("expect")
+            || conn_tokens.iter().any(|t| k.eq_ignore_ascii_case(t))
         {
             continue;
         }
@@ -2380,6 +2425,9 @@ mod tests {
 
         assert!(apply_router_preset(&mut m, "dflash2", &[]));
         assert_eq!(m.params.drafting, "dflash2");
+        m.params.drafting.clear();
+        assert!(apply_router_preset(&mut m, "dflash", &[]));
+        assert_eq!(m.params.drafting, "dflash2");
 
         // 回落到 llama.cpp 后再应用 @fast，应套用 llama.cpp 预设（kv=q8_0）而不是 Strata 预设（kv=int8）
         let mut fb = m.prepare_llama_fallback_clone();
@@ -2387,5 +2435,14 @@ mod tests {
         assert!(apply_router_preset(&mut fb, "fast", &[]));
         assert_eq!(fb.params.kv, "q8_0");
         assert_eq!(fb.params.ctx, "32768");
+    }
+
+    #[test]
+    fn test_strip_model_preset_in_json_body_normalizes_preset_suffix() {
+        let raw = br#"{"model":"Qwen4-35B@fast","messages":[{"role":"user","content":"hi"}]}"#;
+        let out = strip_model_preset_in_json_body(raw, "Qwen4-35B").expect("rewritten body");
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["model"].as_str(), Some("Qwen4-35B"));
+        assert!(strip_model_preset_in_json_body(raw, "Qwen4-35B@fast").is_none());
     }
 }

@@ -5,6 +5,58 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.5] - 2026-12-17
+
+### 简体中文
+
+#### 新功能与生态升级 (Features)
+- **Strata 0.2.33 适配与 Qwen4 DFlash2 支持 (`src/system/strata.rs`, `src/script/tune/{strata_cfg,strata_series}.rs`, `src/ui/panels/{monitor,strata_monitor}.rs`, `src/ui/tune/{model_strata,strata_config,strata_script}.rs`)**：
+  - 跟进 Strata `v0.2.33` 发布变更，开放 Qwen4 系列模型的 DFlash2 投机采样支持（不再仅限 Qwen3.8 Flash），完善配置写回、系列识别与调参交互。
+  - 修复启动 Strata 引擎时「监测」页面速度显示不可用的问题，打通实时预填/解码速度与遥测展示。
+- **重复文件扫描记录与硬链接转换自动移出 (`src/ui/panels/tools.rs`, `src/ui/panels/file_hash.rs`)**：
+  - 在重复文件扫描中记录并保留已扫描文件数据，点击「转为硬链接」完成后自动从重复列表中移除已处理条目；加固 `quick_file_fingerprint` 对已打开文件句柄元信息与长度的校验。
+- **新 UI 视觉与布局持续打磨 (`src/theme.rs`, `src/ui/*`, `lang/en.json`)**：
+  - 持续优化模型库、监测、对话、工具、详情、调参与设置页的视觉层级、间距、自动换行、对比度与窄窗响应式布局，并同步更新英文语言包 `lang/en.json`。
+
+#### 深度审计与健壮性加固 (Fixed & Hardened)
+- **统一路由与 Anthropic 代理 (`src/router.rs`, `src/router_anthropic.rs`)**：
+  - `RouterHandle::reconcile` 归一化端口比较；按 RFC 7230 §3.3.3 拒绝同时携带 `Transfer-Encoding: chunked` 与 `Content-Length` 的请求并校验 origin-form 请求目标；OpenAI 与 Anthropic 转译请求均正确剥离 `@preset` 档位后缀。
+- **模型中心、应用自更新与引擎更新 (`src/model_hub.rs`, `src/update.rs`, `src/engine.rs`)**：
+  - 严格校验 `owner/repo` 双段格式（拦截 `ftp://`、`file://` 等非法 scheme）、裁剪 Windows 保留设备名主干（如 `CON .gguf`）并校验 HTTPS authority 主机；配置自定义代理时清空 `ALL_PROXY`/`all_proxy`。
+  - 下载原子改名前循环内校验 SHA-256（不匹配自动从 0 重试）；`list_llama_versions_in` 防符号链接穿透；Unix 更新脚本补齐 `python3 hashlib.sha256` 校验回退与 `--` 参数分隔符。
+- **包装器、进程治理与系统探针 (`src/wrap.rs`, `src/proc.rs`, `src/system/*`, `src/script/*`)**：
+  - 正则匹配前剥离 ANSI CSI/OSC 转义序列，扩展 `st_ready` 匹配 `https?://`；裁剪 Windows 批处理路径与 `sys_tool` 名称；加固 `comfyui_version.py` 解析、代理/资源 URL 主机校验，并从局域网 IP 列表过滤 `0.0.0.0`/广播/组播地址。
+- **模型库、体检、显存估算、遥测与 i18n (`src/ui/library/*`, `src/ui/helpers/*`, `src/ui/panels/telemetry_chart.rs`, `src/i18n/mod.rs`)**：
+  - `fast_path_key` 保留根目录，Ollama 查重复用 `same_model_path`，扩展 `*vl`/`4v`/`internvl` 视觉分类；修复 `estimate_vram_for_audit` 外置分片重复计入，在 `audit_models` 新增 Strata 失效 `mtp` 路径体检，并在 `estimate_gpu_weight_bytes*` 中对 Strata 模型忽略 llama 专属 `params.shard`。
+  - `parse_vram_pair` 补齐 `'b'` 字节单位与设备前缀剥离（如 `GPU0: 12.4 / 24.0 GB`）；语言包在泄漏 `LeakMap` 前去重，支持基础语言码回退地区码（`"en"` → `"en-us"`），并全面启用 `RwLock` 锁中毒恢复。
+- **回归测试与静态检查**：`cargo test --offline --locked`（387 passed / 0 failed）与 `cargo clippy --offline --locked --all-targets -- -D warnings`（0 警告）全量通过。
+
+### English
+
+#### Features
+- **Strata 0.2.33 & DFlash2 for Qwen4 (`src/system/strata.rs`, `src/script/tune/{strata_cfg,strata_series}.rs`, `src/ui/panels/{monitor,strata_monitor}.rs`, `src/ui/tune/{model_strata,strata_config,strata_script}.rs`)**:
+  - Updated for Strata `v0.2.33`, enabling DFlash2 speculative decoding for Qwen4 models (no longer restricted to Qwen3.8 Flash) across config sync, series detection, and tuning UI.
+  - Fixed Strata engine speed showing as unavailable on the Monitor page, restoring live prefill/decode speed telemetry.
+- **Duplicate Scanner Persistence & Auto-Removal on Hardlink Conversion (`src/ui/panels/tools.rs`, `src/ui/panels/file_hash.rs`)**:
+  - Preserved scanned file data in the duplicate scanner and automatically removed converted items from the duplicate list after converting to hardlinks; tightened `quick_file_fingerprint` handle metadata/length validation.
+- **UI Visual & Layout Refinements (`src/theme.rs`, `src/ui/*`, `lang/en.json`)**:
+  - Continued refining visual hierarchy, spacing, wrapping, contrast, and responsive layouts across Library, Monitor, Chat, Tools, Detail, Tune, and Settings, with synced `lang/en.json`.
+
+#### Fixed & Hardened
+- **Unified Router & Anthropic Proxy (`src/router.rs`, `src/router_anthropic.rs`)**:
+  - Normalized ports in `RouterHandle::reconcile`, rejected dual `Transfer-Encoding: chunked` + `Content-Length` requests per RFC 7230 §3.3.3, validated origin-form request targets, and stripped `@preset` suffixes for both OpenAI and Anthropic translated requests.
+- **Model Hub, Self-Update & Engine Updater (`src/model_hub.rs`, `src/update.rs`, `src/engine.rs`)**:
+  - Enforced strict 2-segment `owner/repo` validation (rejecting `ftp://`/`file://`), trimmed Windows reserved device stems (`CON .gguf`), validated HTTPS authority hosts, and cleared `ALL_PROXY`/`all_proxy` when a custom proxy is active.
+  - Added in-loop SHA-256 verification before atomic rename with retry-from-0 on mismatch, symlink-safe `list_llama_versions_in`, and `python3 hashlib.sha256` fallback + `--` separators in Unix update scripts.
+- **Wrapper, Process & System Probes (`src/wrap.rs`, `src/proc.rs`, `src/system/*`, `src/script/*`)**:
+  - Stripped ANSI CSI/OSC sequences before regex matching and matched `https?://` in `st_ready`; trimmed Windows batch paths and `sys_tool` names; hardened `comfyui_version.py` parsing, proxy/asset URL host validation, and filtered `0.0.0.0`/broadcast/multicast from LAN IPs.
+- **Model Library, Health, VRAM, Telemetry & i18n (`src/ui/library/*`, `src/ui/helpers/*`, `src/ui/panels/telemetry_chart.rs`, `src/i18n/mod.rs`)**:
+  - Preserved root paths in `fast_path_key`, deduplicated Ollama imports via `same_model_path`, expanded `*vl`/`4v`/`internvl` vision classification, fixed external-shard double-counting in `estimate_vram_for_audit`, added broken Strata `mtp` path checks in `audit_models`, and ignored llama-only `params.shard` on Strata models in `estimate_gpu_weight_bytes*`.
+  - Added `'b'` byte unit and device-prefix stripping (`GPU0: 12.4 / 24.0 GB`) in `parse_vram_pair`; deduplicated i18n packs before leaking `LeakMap`, added base-to-regional language fallback (`"en"` -> `"en-us"`), and added poison-recovering `RwLock` access.
+- **Tests & lint**: `cargo test --offline --locked` (387 passed / 0 failed) and `cargo clippy --offline --locked --all-targets -- -D warnings` (0 warnings) pass cleanly.
+
+---
+
 ## [v1.5.4] - 2026-12-16
 
 ### 简体中文

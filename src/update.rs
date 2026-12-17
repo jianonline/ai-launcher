@@ -115,20 +115,35 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<b
         crate::system::run_cmd_timeout(cmd, timeout, false)
     };
 
-    if !ok {
-        // 系统缺少哈希工具：不再静默放行，由调用方决定是否兜底放行并提示用户
-        return Ok(false);
+    let mut got = if ok {
+        out.lines()
+            .map(|l| l.trim().replace(' ', "").to_ascii_lowercase())
+            .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+            .or_else(|| {
+                out.split_whitespace()
+                    .map(|w| w.trim().trim_start_matches('\\').to_ascii_lowercase())
+                    .find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()))
+            })
+    } else {
+        None
+    };
+    if got.is_none() {
+        // 系统哈希工具不可用、被拦截或输出格式异常时，回退至内置纯 Rust 流式 SHA-256 校验；
+        // 若文件读取本身发生 I/O 错误，必须直接报错，不能伪装成“缺少哈希工具”降级放行。
+        let mut f = std::fs::File::open(path)
+            .map_err(|e| format!("读取待校验文件失败: {e}"))?;
+        let mut hasher = crate::ui::panels::file_hash::Sha256Hasher::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            match std::io::Read::read(&mut f, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("读取待校验文件失败: {e}")),
+            }
+        }
+        got = Some(hasher.finalize_hex());
     }
-
-    let got = out
-        .lines()
-        .map(|l| l.trim().replace(' ', "").to_ascii_lowercase())
-        .find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
-        .or_else(|| {
-            out.split_whitespace()
-                .map(|w| w.trim().trim_start_matches('\\').to_ascii_lowercase())
-                .find(|w| w.len() == 64 && w.chars().all(|c| c.is_ascii_hexdigit()))
-        });
 
     match got {
         Some(actual) if actual == want => Ok(true),
@@ -198,7 +213,10 @@ pub fn download_asset(
     let url = url.trim();
     let https_host_ok = url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
-        && url[8..].split(['/', '?', '#']).next().is_some_and(|h| !h.is_empty());
+        && url[8..]
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|h| !h.is_empty() && !h.starts_with(':') && !h.ends_with('@'));
     if !https_host_ok {
         return Err(format!("非法下载地址（仅允许 HTTPS）: {url}"));
     }
@@ -293,7 +311,9 @@ pub fn download_asset(
             let mut cmd = hidden(sys_tool("curl"));
             cmd.args(build_curl_download_args(&part, url, !disable_resume));
             if let Some(ref p) = proxy_clean {
-                cmd.env("HTTPS_PROXY", p)
+                cmd.env_remove("ALL_PROXY")
+                    .env_remove("all_proxy")
+                    .env("HTTPS_PROXY", p)
                     .env("https_proxy", p)
                     .env("HTTP_PROXY", p)
                     .env("http_proxy", p);
@@ -304,6 +324,45 @@ pub fn download_asset(
                 true,
             );
             if ok {
+                let part_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                let size_bad = part_len == 0
+                    || expected_size
+                        .filter(|&n| n > 0)
+                        .is_some_and(|want| part_len != want);
+                let magic_bad = if part_len > 0 {
+                    use std::io::Read;
+                    let mut h = [0u8; 4];
+                    let nr = std::fs::File::open(&part)
+                        .and_then(|mut f| f.read(&mut h))
+                        .unwrap_or(0);
+                    !has_valid_exe_magic(&h[..nr])
+                } else {
+                    true
+                };
+                if size_bad || magic_bad {
+                    let _ = std::fs::remove_file(&part);
+                    disable_resume = true;
+                    last_err = if part_len == 0 {
+                        "下载的文件为空".to_string()
+                    } else if magic_bad {
+                        "下载文件不是有效的可执行程序（可能被网络网关拦截）".to_string()
+                    } else {
+                        format!(
+                            "文件大小不匹配（预期 {} B，实际 {} B）",
+                            expected_size.unwrap_or(0),
+                            part_len
+                        )
+                    };
+                    continue;
+                }
+                if let Some(digest) = trimmed_digest {
+                    if let Err(e) = verify_file_sha256(&part, digest) {
+                        let _ = std::fs::remove_file(&part);
+                        disable_resume = true;
+                        last_err = e;
+                        continue;
+                    }
+                }
                 if dest.exists() {
                     let _ = std::fs::remove_file(dest);
                 }
@@ -461,7 +520,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                  w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
                  sleep 0.4; \
                  stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
-                 if ditto -x -k '{tmp}' \"$stage\" || unzip -qo '{tmp}' -d \"$stage\"; then \
+                 if [ -n \"$stage\" ] && [ -d \"$stage\" ] && (ditto -x -k '{tmp}' \"$stage\" || unzip -qo '{tmp}' -d \"$stage\"); then \
                    newapp=\"\"; \
                    for c in \"$stage\"/*.app \"$stage\"/*/*.app; do \
                      case \"$c\" in *\"__MACOSX\"*) continue ;; esac; \
@@ -534,7 +593,7 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
             "trap '' HUP; w=0; while kill -0 {pid} 2>/dev/null && [ $w -lt 200 ]; do sleep 0.3; w=$((w+1)); done; \
              stage=\"$(mktemp -d /tmp/ai-launcher-upd.XXXXXX)\"; \
              bak='{exe}.old'; rm -f \"$bak\"; \
-             if ditto -x -k '{tmp}' \"$stage\" 2>/dev/null || unzip -qo '{tmp}' -d \"$stage\" 2>/dev/null; then \
+             if [ -n \"$stage\" ] && [ -d \"$stage\" ] && (ditto -x -k '{tmp}' \"$stage\" 2>/dev/null || unzip -qo '{tmp}' -d \"$stage\" 2>/dev/null); then \
                newbin=\"$(find \"$stage\" -maxdepth 5 -not -path '*/__MACOSX/*' -path '*/Contents/MacOS/ai-launcher' -type f | head -n 1)\"; \
                if [ -n \"$newbin\" ] && cp -f \"$newbin\" '{exe}.new' && chmod +x '{exe}.new'; then \
                  xattr -d com.apple.quarantine '{exe}.new' 2>/dev/null || true; \

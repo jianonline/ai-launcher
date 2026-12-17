@@ -554,7 +554,7 @@ impl StrataMonitorHistory {
         // 计算基于单调服务器计数器的聚合输出吞吐（output_tokens_server_counter）；
         // 若突发 SSE 帧间隔过短（<= 50ms）且计数器未回落，保留旧基线与上一次有效速率，避免持续归零
         let mut agg_tps: Option<f64> = None;
-        if let Some(counter) = snap.output_tokens_server_counter {
+        if let Some(counter) = snap.output_tokens_server_counter.or(snap.totals_output_tokens) {
             if let Some((prev_cnt, prev_at)) = self.last_counter {
                 let dt = now.saturating_duration_since(prev_at).as_secs_f64();
                 if counter < prev_cnt {
@@ -707,8 +707,12 @@ impl App {
                 push_unique(StrataMonitorTarget::Script(Box::new(s)));
             }
         }
+        let strata_bin = self.strata_bin_cached();
+        let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
         if let Some(m) = self.selected_model() {
-            if script::resolve_engine(&m) == "strata" {
+            if script::resolve_engine(&m) == "strata"
+                && !script::can_fallback_strata_to_llama(&m, &strata_bin, &llama_dir)
+            {
                 let (running, loading, port) = self.model_state(&m);
                 push_unique(StrataMonitorTarget::Model {
                     model: Box::new(m),
@@ -724,7 +728,9 @@ impl App {
             }
         }
         for m in &self.model_store.models {
-            if script::resolve_engine(m) == "strata" {
+            if script::resolve_engine(m) == "strata"
+                && !script::can_fallback_strata_to_llama(m, &strata_bin, &llama_dir)
+            {
                 let (running, loading, port) = self.model_state(m);
                 if running || loading {
                     push_unique(StrataMonitorTarget::Model {

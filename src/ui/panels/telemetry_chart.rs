@@ -324,9 +324,25 @@ fn parse_vram_val_and_scale(part: &str) -> (Option<f32>, Option<f32>) {
             buf.push(ch);
             started = true;
             prev_minus = false;
-        } else if ch == '.' && started && !seen_dot {
-            buf.push(ch);
-            seen_dot = true;
+        } else if ch == '.' && !seen_dot {
+            if started {
+                buf.push(ch);
+                seen_dot = true;
+            } else if part[idx + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+            {
+                if prev_minus {
+                    negative = true;
+                }
+                buf.push_str("0.");
+                started = true;
+                seen_dot = true;
+                prev_minus = false;
+            } else {
+                prev_minus = false;
+            }
         } else if started {
             end_idx = idx;
             break;
@@ -345,6 +361,7 @@ fn parse_vram_val_and_scale(part: &str) -> (Option<f32>, Option<f32>) {
         Some('g') => Some(1.0),
         Some('m') => Some(1.0 / 1024.0),
         Some('k') => Some(1.0 / (1024.0 * 1024.0)),
+        Some('b') => Some(1.0 / (1024.0 * 1024.0 * 1024.0)),
         _ => None,
     };
     (val, scale)
@@ -355,7 +372,9 @@ pub(crate) fn parse_vram_pair(s: &str) -> (f32, f32) {
     let Some((lhs, rhs)) = s.split_once('/') else {
         return (0.0, 0.0);
     };
-    let (used_raw, used_scale) = parse_vram_val_and_scale(lhs);
+    // 跳过如 "GPU0: 12.4 / 24.0 GB" 中冒号前的设备编号前缀，避免把 "0" 误解析为已用显存
+    let lhs_clean = lhs.rsplit_once(':').map(|(_, r)| r).unwrap_or(lhs);
+    let (used_raw, used_scale) = parse_vram_val_and_scale(lhs_clean);
     let (total_raw, total_scale) = parse_vram_val_and_scale(rhs);
     let rhs_scale = total_scale.unwrap_or(1.0);
     let lhs_scale = used_scale.unwrap_or(rhs_scale);
@@ -369,7 +388,7 @@ pub(crate) fn parse_first_f32(s: &str) -> Option<f32> {
     let mut started = false;
     let mut seen_dot = false;
     let mut prev_minus = false;
-    for ch in s.chars() {
+    for (idx, ch) in s.char_indices() {
         if ch.is_ascii_digit() {
             if !started && prev_minus {
                 buf.push('-');
@@ -377,9 +396,25 @@ pub(crate) fn parse_first_f32(s: &str) -> Option<f32> {
             buf.push(ch);
             started = true;
             prev_minus = false;
-        } else if ch == '.' && started && !seen_dot {
-            buf.push(ch);
-            seen_dot = true;
+        } else if ch == '.' && !seen_dot {
+            if started {
+                buf.push(ch);
+                seen_dot = true;
+            } else if s[idx + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+            {
+                if prev_minus {
+                    buf.push('-');
+                }
+                buf.push_str("0.");
+                started = true;
+                seen_dot = true;
+                prev_minus = false;
+            } else {
+                prev_minus = false;
+            }
         } else if started {
             break;
         } else {
@@ -443,5 +478,16 @@ mod tests {
         assert_eq!(last.decode_tps, 0.0);
         assert_eq!(last.power_w, 0.0);
         assert_eq!(last.cpu_pct, 0.0);
+
+        // 前导小数点不应放大 10 倍
+        assert_eq!(parse_vram_pair(".5 / 24.0 GB"), (0.5, 24.0));
+        assert_eq!(parse_first_f32(".5 tok/s"), Some(0.5));
+        assert_eq!(parse_first_f32("-.5°C"), Some(-0.5));
+
+        // Round 8 回归：B 字节单位与设备编号前缀（如 "GPU0: 12.4 / 24.0 GB"）应准确解析
+        let (b_used, b_tot) = parse_vram_pair("512 B / 24.0 GB");
+        assert!(b_used > 0.0 && b_used < 1e-6);
+        assert_eq!(b_tot, 24.0);
+        assert_eq!(parse_vram_pair("GPU0: 12.4 / 24.0 GB"), (12.4, 24.0));
     }
 }

@@ -126,7 +126,11 @@ impl App {
             return None;
         }
         if let Some(m) = self.selected_model() {
-            if script::resolve_engine(&m) == "strata" {
+            let strata_bin = self.strata_bin_cached();
+            let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
+            if script::resolve_engine(&m) == "strata"
+                && !script::can_fallback_strata_to_llama(&m, &strata_bin, &llama_dir)
+            {
                 let (running, loading, port) = self.model_state(&m);
                 return Some(StrataMonitorTarget::Model {
                     model: Box::new(m),
@@ -491,7 +495,7 @@ impl App {
 
                 // 2. KPI 卡片网格（概览前 4 张，详细全部 8 张 4×2）
                 let avail_w = ui.available_width();
-                let cols = if avail_w >= 800.0 { 4 } else if avail_w >= 380.0 { 2 } else { 1 };
+                let cols = if avail_w >= 860.0 { 4 } else if avail_w >= 380.0 { 2 } else { 1 };
                 let gap = 10.0;
                 let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(120.0);
                 let card_h = (ui.text_style_height(&egui::TextStyle::Body) * 7.2).max(132.0);
@@ -521,6 +525,9 @@ impl App {
                         stats.prompt_tps,
                         &decode_pts,
                         col_green,
+                        running,
+                        loading,
+                        false,
                     ),
                     1..=6 => draw_hardware_kpi_card(
                         ui,
@@ -540,7 +547,11 @@ impl App {
                     ),
                     _ if is_llama => {
                         let (kv_ok, kv_val, kv_unit, kv_sub, kv_col) =
-                            if let Some(ratio) = stats.kv_cache_usage_ratio {
+                            if let Some(ratio) = stats
+                                .kv_cache_usage_ratio
+                                .filter(|r| r.is_finite())
+                                .map(|r| r.clamp(0.0, 1.0))
+                            {
                                 let col = if ratio >= 0.92 {
                                     col_err
                                 } else if ratio >= 0.80 {
@@ -655,15 +666,18 @@ impl App {
                 ui.add_space(10.0);
 
                 // 4. 双栏主体：左侧「上下文占用」+ 右侧「推理指标与槽位 / 运行概览」
-                let ctx_pct = stats
+                let safe_kv_ratio = stats
                     .kv_cache_usage_ratio
+                    .filter(|r| r.is_finite())
+                    .map(|r| r.clamp(0.0, 1.0));
+                let ctx_pct = safe_kv_ratio
                     .map(|r| r as f32)
                     .or_else(|| match (stats.kv_cache_tokens, stats.n_ctx) {
                         (Some(k), Some(c)) if c > 0 => Some((k as f32 / c as f32).clamp(0.0, 1.0)),
                         _ => None,
                     });
                 let kv_held = stats.kv_cache_tokens.or_else(|| {
-                    match (stats.kv_cache_usage_ratio, stats.n_ctx) {
+                    match (safe_kv_ratio, stats.n_ctx) {
                         (Some(r), Some(c)) => Some((r * c as f64).round().max(0.0) as u64),
                         _ => None,
                     }
@@ -1252,7 +1266,7 @@ impl App {
 
                 // 2. KPI 卡片网格（概览展示前 4 张，详细展示全部 8 张 4×2）
                 let avail_w = ui.available_width();
-                let cols = if avail_w >= 800.0 { 4 } else if avail_w >= 380.0 { 2 } else { 1 };
+                let cols = if avail_w >= 860.0 { 4 } else if avail_w >= 380.0 { 2 } else { 1 };
                 let gap = 10.0;
                 let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(120.0);
                 let card_h = (ui.text_style_height(&egui::TextStyle::Body) * 7.2).max(132.0);
@@ -1275,16 +1289,40 @@ impl App {
                 let col_amber = theme::readable_accent(egui::Color32::from_rgb(245, 158, 11), th.dark);
                 let col_indigo = theme::readable_accent(theme::ACCENT, th.dark);
 
+                let eff_decode_tps = snap
+                    .answer_tok_s
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| {
+                        self.strata_monitor_history
+                            .last_agg_tps
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                    })
+                    .or_else(|| {
+                        snap.recent_requests.first().and_then(|r| {
+                            match (r.generated_tokens, r.duration_s) {
+                                (Some(g), Some(d)) if g > 0 && d.is_finite() && d > 0.05 => {
+                                    Some(g as f64 / d)
+                                }
+                                _ => None,
+                            }
+                        })
+                    })
+                    .or(snap.answer_tok_s);
+                let strata_auth_err = snap.probe_status == script::StrataProbeStatus::AuthRequired;
+
                 let render_card = |ui: &mut egui::Ui, idx: usize| match idx {
                     0 => draw_speed_kpi_card(
                         ui,
                         th,
                         card_w,
                         card_h,
-                        snap.answer_tok_s,
+                        eff_decode_tps,
                         snap.prefill_tok_s,
                         &speed_pts,
                         col_green,
+                        running,
+                        loading,
+                        strata_auth_err,
                     ),
                     1..=6 => draw_hardware_kpi_card(
                         ui,
@@ -2264,6 +2302,9 @@ fn draw_speed_kpi_card(
     prefill_tps: Option<f64>,
     pts: &[f32],
     line_col: egui::Color32,
+    running: bool,
+    loading: bool,
+    auth_err: bool,
 ) {
     let decode_tps = decode_tps.filter(|v| v.is_finite() && *v >= 0.0);
     let prefill_tps = prefill_tps.filter(|v| v.is_finite() && *v >= 0.0);
@@ -2294,17 +2335,26 @@ fn draw_speed_kpi_card(
                                 .color(th.text_weak),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let tag = if available {
-                                i18n::t("实测")
+                            let has_nonzero = decode_tps.is_some_and(|v| v > 0.0)
+                                || prefill_tps.is_some_and(|v| v > 0.0);
+                            let (tag, tag_c) = if has_nonzero {
+                                (i18n::t("实测"), th.text_weak)
+                            } else if loading && !running {
+                                (i18n::t("加载中"), theme::readable_accent(theme::WARN, th.dark))
+                            } else if running && !auth_err {
+                                (i18n::t("待推理"), th.text_weak)
+                            } else if available {
+                                (i18n::t("实测"), th.text_weak)
                             } else {
-                                i18n::t("不可用")
+                                (i18n::t("不可用"), th.text_muted)
                             };
-                            let tag_c = if available { th.text_weak } else { th.text_muted };
                             ui.label(egui::RichText::new(tag).size(11.0).color(tag_c));
                         });
                     });
                     ui.add_space(4.0);
                     let sp_sz = if width < 210.0 { 16.5 } else { 20.0 };
+                    let dec_lbl = if width >= 220.0 { i18n::t("解码 tok/s") } else { i18n::t("解码") };
+                    let pre_lbl = if width >= 220.0 { i18n::t("预填充 tok/s") } else { i18n::t("预填充") };
                     ui.columns(2, |cols| {
                         cols[0].vertical(|ui| {
                             ui.add(
@@ -2323,38 +2373,36 @@ fn draw_speed_kpi_card(
                             );
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(i18n::t("解码"))
+                                    egui::RichText::new(dec_lbl)
                                         .size(11.0)
                                         .color(th.text_muted),
                                 )
                                 .truncate(),
                             );
                         });
-                        cols[1].with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            ui.vertical(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&p_txt)
-                                            .size(sp_sz)
-                                            .monospace()
-                                            .strong()
-                                            .color(if prefill_tps.is_some() {
-                                                th.text
-                                            } else {
-                                                th.text_muted
-                                            }),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(i18n::t("预填充"))
-                                            .size(11.0)
-                                            .color(th.text_muted),
-                                    )
-                                    .truncate(),
-                                );
-                            });
+                        cols[1].with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&p_txt)
+                                        .size(sp_sz)
+                                        .monospace()
+                                        .strong()
+                                        .color(if prefill_tps.is_some() {
+                                            th.text
+                                        } else {
+                                            th.text_muted
+                                        }),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(pre_lbl)
+                                        .size(11.0)
+                                        .color(th.text_muted),
+                                )
+                                .truncate(),
+                            );
                         });
                     });
                     ui.add_space(6.0);

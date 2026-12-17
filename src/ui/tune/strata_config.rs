@@ -473,8 +473,8 @@ impl App {
                             tune_row(
                                 ui,
                                 lw,
-                                i18n::t("DFlash2 权重 (--dflash)"),
-                                i18n::t("Strata 0.2.29+ 可选 DFlash2 投机草稿模型（如 Qwen4-35B-A3B-Dflash2）路径"),
+                                i18n::t("DFlash2 权重 (--dflash / dflash2.pack)"),
+                                i18n::t("Strata 0.2.33+（Control 0.1.82+，NVIDIA / Intel Arc）可选 DFlash2 投机草稿权重包（.df2p / .pack / .strata / .gguf）路径"),
                                 |ui| {
                                     ui.horizontal(|ui| {
                                         let p = self.strata_extra_cfg.dflash.trim();
@@ -482,7 +482,7 @@ impl App {
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.strata_extra_cfg.dflash)
                                                 .desired_width((ui.available_width() - btns_w).clamp(100.0, 340.0))
-                                                .hint_text(i18n::t("可选，*dflash2* 权重路径")),
+                                                .hint_text(i18n::t("可选，*.df2p / *dflash2* 权重路径")),
                                         );
                                         if ui
                                             .add_enabled(!picking_extra && !extra_mut_busy, egui::Button::new(i18n::t("浏览…")))
@@ -513,17 +513,17 @@ impl App {
                                 i18n::t("DFlash2 置信阈值 / 窗口上限"),
                                 i18n::t("--draft-conf 推荐 0.35~0.5；--draft-cap 为单步最大草稿窗口（默认 6 或 8）"),
                                 |ui| {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.strata_extra_cfg.draft_conf)
                                                 .desired_width(80.0)
-                                                .hint_text("0.35"),
+                                                .hint_text("0.45"),
                                         );
                                         ui.label(egui::RichText::new("--draft-cap").weak().size(11.0));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.strata_extra_cfg.draft_cap)
                                                 .desired_width(70.0)
-                                                .hint_text("6"),
+                                                .hint_text("8"),
                                         );
                                     });
                                 },
@@ -745,10 +745,10 @@ impl App {
                 self.spawn_picker(ui.ctx(), move || BgUiResult::PickedStrataExtraFile {
                     cfg_path: cp,
                     field,
-                    path: if field == 4 {
-                        pick_bin_file()
-                    } else {
-                        pick_mmproj_file()
+                    path: match field {
+                        3 => pick_dflash_file(),
+                        4 => pick_bin_file(),
+                        _ => pick_mmproj_file(),
                     },
                 });
             }

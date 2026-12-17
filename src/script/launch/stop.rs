@@ -77,6 +77,9 @@ pub(crate) fn is_killable_engine_proc(
 
 /// 按路径/参数边界匹配命令行中的脚本文件名（避免 `domain.py` 误命中 `main.py` 或 `my_server.py` 误命中 `server.py`）。
 fn cmd_has_script_name(cmd: &str, script_name: &str) -> bool {
+    if script_name.is_empty() {
+        return false;
+    }
     let mut start = 0usize;
     while let Some(rel) = cmd[start..].find(script_name) {
         let idx = start + rel;
@@ -156,7 +159,6 @@ pub(crate) fn script_has_stop_handler(content: &str) -> bool {
 }
 
 /// 校验停止脚本所用的监听端口：仅接受 1..=65535 的合法端口，拒绝空值、0 及正则元字符（防注入 `pkill -f`）。
-#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn valid_stop_port(raw: &str) -> String {
     normalize_port_token(raw)
         .parse::<u16>()
@@ -189,11 +191,11 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
     let mkey = format!("m:{}", model.name);
     let raw_port = port_override_for(&mkey).unwrap_or_else(|| model.port.clone());
     let port = {
-        let norm = normalize_port_token(&raw_port);
-        if norm.is_empty() {
+        let valid = valid_stop_port(&raw_port);
+        if valid.is_empty() {
             model_default_port(model).to_string()
         } else {
-            norm
+            valid
         }
     };
     let model_stem = model_file_stem(&model.path);
@@ -219,7 +221,7 @@ pub fn stop_llama_direct(model: &crate::model_store::LlamaModel) -> String {
                 if port_num > 0 {
                     let p_str = port_num.to_string();
                     let pat = if resolve_engine(model) == "strata" {
-                        format!("(strata|serve/server\\.py|serve\\.server|server\\.py|llama-server).*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
+                        format!("(strata|serve/server\\.py|serve\\.server|([[:space:]/\"']|^)server\\.py|llama-server).*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
                     } else {
                         format!("llama-server([[:space:]]|\"|').*(--port|-p)(=|[[:space:]]+)[\"']?{}[\"']?([[:space:]]|$)", p_str)
                     };
@@ -402,7 +404,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                     pk.args([
                         "-f",
                         &format!(
-                            r#"(strata|serve/server\.py|serve\.server|server\.py).*(--port|-p)(=|[[:space:]]+)["']?{}["']?([[:space:]]|$)"#,
+                            r#"(strata|serve/server\.py|serve\.server|([[:space:]/"']|^)server\.py).*(--port|-p)(=|[[:space:]]+)["']?{}["']?([[:space:]]|$)"#,
                             p_str
                         ),
                     ]);
@@ -411,7 +413,7 @@ $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object
                     let mut pk = crate::proc::hidden("pkill");
                     pk.args([
                         "-f",
-                        &format!(r"main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)", p_str),
+                        &format!(r#"([[:space:]/"']|^)main\.py.*--port(=|[[:space:]]+){}([[:space:]]|$)"#, p_str),
                     ]);
                     let _ = crate::system::run_cmd_timeout(pk, std::time::Duration::from_secs(5), false);
                 } else if s.kind == ScriptKind::Diffusers {

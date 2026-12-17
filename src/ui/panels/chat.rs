@@ -43,7 +43,7 @@ pub(crate) struct ActiveChatStream {
 type ScriptReasoningCacheEntry = (
     Option<(u64, u128)>,
     Option<(PathBuf, Option<(u64, u128)>)>,
-    (String, String),
+    (String, String, bool),
 );
 
 fn file_meta_sig(p: &std::path::Path) -> Option<(u64, u128)> {
@@ -138,9 +138,9 @@ fn chat_key_for_model(m: &LlamaModel) -> String {
 }
 
 impl App {
-    fn script_reasoning_defaults(&mut self, s: &ModelScript) -> (String, String) {
+    fn script_reasoning_defaults(&mut self, s: &ModelScript) -> (String, String, bool) {
         let script_sig = file_meta_sig(&s.path);
-        if let Some((cached_s_sig, cached_cfg, pair)) = self.chat_ui.script_reasoning_cache.get(&s.path)
+        if let Some((cached_s_sig, cached_cfg, triple)) = self.chat_ui.script_reasoning_cache.get(&s.path)
         {
             if *cached_s_sig == script_sig {
                 let cfg_ok = match cached_cfg {
@@ -148,12 +148,12 @@ impl App {
                     Some((cp, c_sig)) => file_meta_sig(cp) == *c_sig,
                 };
                 if cfg_ok {
-                    return pair.clone();
+                    return triple.clone();
                 }
             }
         }
         let mut cfg_entry: Option<(PathBuf, Option<(u64, u128)>)> = None;
-        let pair = if s.kind == ScriptKind::Strata {
+        let triple = if s.kind == ScriptKind::Strata {
             let content = s.read_content();
             if let Some(cp) = s
                 .path
@@ -162,22 +162,26 @@ impl App {
             {
                 let c_sig = file_meta_sig(&cp);
                 cfg_entry = Some((cp.clone(), c_sig));
+                let has_vis = script::load_strata_config_companions(&cp)
+                    .iter()
+                    .any(|(lbl, p, ok)| lbl == "视觉" && !p.trim().is_empty() && *ok);
                 if let Some(ex) = script::load_strata_extra_from_config(&cp) {
-                    (ex.thinking, ex.effort)
+                    (ex.thinking, ex.effort, has_vis)
                 } else {
-                    (String::new(), String::new())
+                    (String::new(), String::new(), has_vis)
                 }
             } else {
-                (String::new(), String::new())
+                (String::new(), String::new(), false)
             }
         } else {
             let tp = TuneParams::from_content_in(&s.read_content(), s.path.parent());
-            (tp.think, tp.reasoning_effort)
+            let has_vis = !tp.mmproj.trim().is_empty();
+            (tp.think, tp.reasoning_effort, has_vis)
         };
         self.chat_ui
             .script_reasoning_cache
-            .insert(s.path.clone(), (script_sig, cfg_entry, pair.clone()));
-        pair
+            .insert(s.path.clone(), (script_sig, cfg_entry, triple.clone()));
+        triple
     }
 
     /// 收集当前所有正在运行或加载中的 LLM 对话目标，并按「最近启动 > 当前选中 > 运行中 > 加载中」排序。
@@ -267,7 +271,7 @@ impl App {
             } else {
                 None
             };
-            let (def_r, def_e) = self.script_reasoning_defaults(&s);
+            let (def_r, def_e, has_vis) = self.script_reasoning_defaults(&s);
             raw.push((
                 prio,
                 ActiveChatTarget {
@@ -278,7 +282,7 @@ impl App {
                     running: is_running,
                     loading: is_loading,
                     strata_target,
-                    is_vision: false,
+                    is_vision: has_vis,
                     default_reasoning: def_r.trim().to_ascii_lowercase(),
                     default_effort: def_e.trim().to_ascii_lowercase(),
                 },
@@ -386,6 +390,7 @@ impl App {
                     }
                 }
                 Err(err) => {
+                    let user_cancelled = st.cancel.load(Ordering::SeqCst);
                     let (partial_c, partial_r) = {
                         let g = st.buf.lock().unwrap_or_else(|e| e.into_inner());
                         (g.content.clone(), g.reasoning.clone())
@@ -403,7 +408,11 @@ impl App {
                         );
                         let _ = self.chat_store.save();
                     }
-                    self.set_msg(err, true);
+                    if user_cancelled {
+                        self.set_msg(i18n::t("已停止生成"), false);
+                    } else {
+                        self.set_msg(err, true);
+                    }
                 }
             }
             ctx.request_repaint();
@@ -527,11 +536,13 @@ impl App {
         let strata_target = target.strata_target.clone();
         let temp = self.chat_ui.temperature;
         let max_tok = self.chat_ui.max_tokens;
-        let eff_effort = if !sess.thinking_effort.trim().is_empty() {
-            sess.thinking_effort.clone()
+        let raw_effort = if !sess.thinking_effort.trim().is_empty() {
+            sess.thinking_effort.as_str()
         } else {
-            self.chat_ui.thinking_effort.clone()
+            self.chat_ui.thinking_effort.as_str()
         };
+        let eff_effort = script::normalize_thinking_effort_for_engine(&engine_owned, raw_effort)
+            .to_string();
         let cancel = Arc::new(AtomicBool::new(false));
         let buf = Arc::new(Mutex::new(ChatStreamBuf::default()));
         let cancel_bg = cancel.clone();
@@ -1069,6 +1080,11 @@ impl App {
                     self.chat_ui.renaming_session = None;
                 }
                 if let Some(sid) = delete_sid {
+                    if let Some(ref st) = self.chat_ui.streaming {
+                        if st.session_id == sid {
+                            st.cancel.store(true, Ordering::SeqCst);
+                        }
+                    }
                     if self.chat_store.delete_session(&sid) {
                         let _ = self.chat_store.save();
                     }
@@ -1546,15 +1562,18 @@ impl App {
                     saw_ime
                 });
                 let ime_active = self.chat_ui.ime_composing || has_ime_evt;
+                let has_payload = !self.chat_ui.input.trim().is_empty()
+                    || self.chat_ui.pending_image.is_some();
                 let can_enter_send = ui.memory(|m| m.has_focus(te_id))
                     && !ime_active
                     && !is_streaming
                     && can_talk_target.is_some()
-                    && !self.chat_ui.input.trim().is_empty();
+                    && has_payload;
                 let enter_send = can_enter_send
                     && ui.input_mut(|i| {
-                        !i.modifiers.shift
-                            && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        (!i.modifiers.shift
+                            && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                            || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
                     });
 
                 let _te_resp = ui.add_sized(
@@ -1644,9 +1663,10 @@ impl App {
                         &llama_opts
                     };
                     let mut picked_effort: Option<String> = None;
+                    let combo_w = (ui.available_width() - 210.0).clamp(96.0, 152.0);
                     let combo_resp = ui.add_enabled_ui(!is_streaming, |ui| {
                         egui::ComboBox::from_id_salt("chat_thinking_effort_combo")
-                            .width(142.0)
+                            .width(combo_w)
                             .selected_text(egui::RichText::new(&effort_btn_lbl).size(12.0))
                             .show_ui(ui, |ui| {
                                 for &(val, lbl) in opts {
@@ -1672,7 +1692,7 @@ impl App {
                         }
                     }
 
-                    if ui.available_width() >= 240.0 {
+                    if ui.available_width() >= 320.0 {
                         ui.label(
                             egui::RichText::new(i18n::t("Enter 发送 · Shift+Enter 换行"))
                                 .size(11.0)
@@ -1694,7 +1714,8 @@ impl App {
                             }
                         } else {
                             let can_send = can_talk_target.is_some()
-                                && !self.chat_ui.input.trim().is_empty();
+                                && (!self.chat_ui.input.trim().is_empty()
+                                    || self.chat_ui.pending_image.is_some());
                             let send_clicked = theme::icon_button_sized_enabled(
                                 ui,
                                 can_send,
@@ -1706,14 +1727,18 @@ impl App {
                             .on_disabled_hover_text(if can_talk_target.is_none() {
                                 i18n::t("当前模型未运行，请先启动或切换至运行中模型")
                             } else {
-                                i18n::t("请输入消息内容")
+                                i18n::t("请输入消息内容或附带图片")
                             })
                             .clicked();
                             if (send_clicked || enter_send) && can_send {
-                                send_prompt = Some((
-                                    self.chat_ui.input.trim().to_string(),
-                                    self.chat_ui.pending_image.take(),
-                                ));
+                                let raw_text = self.chat_ui.input.trim().to_string();
+                                let img = self.chat_ui.pending_image.take();
+                                let prompt_text = if raw_text.is_empty() && img.is_some() {
+                                    i18n::t("请描述这张图片").to_string()
+                                } else {
+                                    raw_text
+                                };
+                                send_prompt = Some((prompt_text, img));
                             }
                         }
                     });
@@ -2001,11 +2026,14 @@ impl App {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.spinner();
-                                        ui.label(
-                                            egui::RichText::new(crate::tf!("{} 正在生成…", disp_name))
-                                                .size(12.0)
-                                                .strong()
-                                                .color(theme::readable_accent(theme::ACCENT, dark)),
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(crate::tf!("{} 正在生成…", disp_name))
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(theme::readable_accent(theme::ACCENT, dark)),
+                                            )
+                                            .truncate(),
                                         );
                                     });
                                     if !live_r.trim().is_empty() {
@@ -2060,10 +2088,10 @@ impl App {
         }
         if regen_req {
             if let (Some(target), Some(ref sid)) = (can_talk_target.clone(), self.chat_ui.active_session_id.clone()) {
-                let can_regen = self
-                    .chat_store
-                    .get(sid)
-                    .is_some_and(|s| s.messages.last().is_some_and(|m| m.role == ChatRole::Assistant));
+                let can_regen = self.chat_store.get(sid).is_some_and(|s| {
+                    s.messages.len() >= 2
+                        && s.messages.last().is_some_and(|m| m.role == ChatRole::Assistant)
+                });
                 if can_regen {
                     if let Some(s) = self.chat_store.get_mut(sid) {
                         s.messages.pop();
@@ -2078,6 +2106,11 @@ impl App {
                 let mut image_ok = true;
                 if let Some(ref img_p) = img_opt {
                     match std::fs::metadata(img_p) {
+                        Ok(m) if !m.is_file() || m.len() == 0 => {
+                            self.chat_ui.pending_image = img_opt.clone();
+                            self.set_msg(i18n::t("所选图片无效或为空文件"), true);
+                            image_ok = false;
+                        }
                         Ok(m) if m.len() > 8 * 1024 * 1024 => {
                             self.chat_ui.pending_image = img_opt.clone();
                             self.set_msg(i18n::t("图片不能超过 8 MB"), true);
@@ -2093,7 +2126,11 @@ impl App {
                 }
                 if image_ok {
                     let sid = if let Some(ref existing) = self.chat_ui.active_session_id {
-                        if let Some(s) = self.chat_store.get_mut(existing) {
+                        if let Some(s) = self
+                            .chat_store
+                            .get_mut(existing)
+                            .filter(|s| s.model_key == target.model_key)
+                        {
                             s.system_prompt = self.chat_ui.system_prompt_draft.clone();
                             s.thinking_effort = self.chat_ui.thinking_effort.clone();
                             existing.clone()

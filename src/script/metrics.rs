@@ -420,9 +420,12 @@ impl TokenUsage {
 pub(super) fn parse_usage_prometheus(body: &str) -> Option<TokenUsage> {
     let mut u_llama = TokenUsage::default();
     let mut u_vllm = TokenUsage::default();
+    let mut strata_draft = 0u64;
+    let mut strata_accepted = 0u64;
     // 至少认出一条指标才算解析成功：空响应/HTML 错误页之类一律当失败
     let mut hit_llama = false;
     let mut hit_vllm = false;
+    let mut hit_strata_spec = false;
     for line in body.lines() {
         let line = line.trim();
         // 注释行（# HELP / # TYPE）和空行跳过
@@ -449,13 +452,21 @@ pub(super) fn parse_usage_prometheus(body: &str) -> Option<TokenUsage> {
                 u_llama.output = u_llama.output.saturating_add(v);
                 hit_llama = true;
             }
-            "llamacpp:spec_decode_num_draft_tokens_total" | "strata:drafts_offered_total" => {
+            "llamacpp:spec_decode_num_draft_tokens_total" => {
                 u_llama.draft = u_llama.draft.saturating_add(v);
                 hit_llama = true;
             }
-            "llamacpp:spec_decode_num_accepted_tokens_total" | "strata:drafts_accepted_total" => {
+            "llamacpp:spec_decode_num_accepted_tokens_total" => {
                 u_llama.accepted = u_llama.accepted.saturating_add(v);
                 hit_llama = true;
+            }
+            "strata:drafts_offered_total" => {
+                strata_draft = strata_draft.saturating_add(v);
+                hit_strata_spec = true;
+            }
+            "strata:drafts_accepted_total" => {
+                strata_accepted = strata_accepted.saturating_add(v);
+                hit_strata_spec = true;
             }
             "vllm:prompt_tokens_total" => {
                 u_vllm.prompt = u_vllm.prompt.saturating_add(v);
@@ -481,16 +492,29 @@ pub(super) fn parse_usage_prometheus(body: &str) -> Option<TokenUsage> {
         }
     }
     if hit_llama {
+        if hit_strata_spec && u_llama.draft == 0 && u_llama.accepted == 0 {
+            u_llama.draft = strata_draft;
+            u_llama.accepted = strata_accepted;
+        }
         Some(u_llama)
     } else if hit_vllm {
+        if hit_strata_spec && u_vllm.draft == 0 && u_vllm.accepted == 0 {
+            u_vllm.draft = strata_draft;
+            u_vllm.accepted = strata_accepted;
+        }
         Some(u_vllm)
+    } else if hit_strata_spec {
+        Some(TokenUsage {
+            draft: strata_draft,
+            accepted: strata_accepted,
+            ..Default::default()
+        })
     } else {
         None
     }
 }
 
-/// 从 Strata 0.2.32 `GET /metrics?format=prometheus` 提取实时解码速率、预填充均值速率及最近请求专家命中率。
-#[cfg_attr(not(test), allow(dead_code))]
+/// 从 Strata 0.2.32+ `GET /metrics?format=prometheus` / `/metrics/prometheus` 提取实时解码速率、预填充均值速率及最近请求专家命中率。
 pub(super) fn parse_strata_prometheus_live(
     body: &str,
 ) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
@@ -1350,12 +1374,33 @@ pub(super) fn chunked_body_complete(body: &[u8]) -> bool {
     )
 }
 
-/// 解析一行 Prometheus 指标，支持 `{label="带空格"}` 标签。
+/// 解析一行 Prometheus 指标，支持 `{label="带空格或}"}` 引号转义标签。
 fn split_prometheus_metric_line(line: &str) -> Option<(&str, &str)> {
     if let Some(brace) = line.find('{') {
         let metric = line[..brace].trim();
-        let close = line[brace..].find('}')?;
-        let rest = line[brace + close + 1..].trim_start();
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut close_rel = None;
+        for (i, b) in line[brace + 1..].bytes().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if in_quotes {
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+            } else if b == b'"' {
+                in_quotes = true;
+            } else if b == b'}' {
+                close_rel = Some(i);
+                break;
+            }
+        }
+        let close = close_rel?;
+        let rest = line[brace + 1 + close + 1..].trim_start();
         let val = rest.split_whitespace().next()?;
         if metric.is_empty() {
             None
@@ -1400,11 +1445,19 @@ pub fn parse_quick_chat_json(body: &str, elapsed_ms: u64) -> Result<QuickChatRep
     };
     let v: serde_json::Value = serde_json::from_str(slice)
         .map_err(|e| crate::tf!("响应 JSON 解析失败：{}", e))?;
-    if let Some(err) = v.get("error") {
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let msg = err
-            .get("message")
-            .and_then(|m| m.as_str())
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
+            .or_else(|| {
+                err.get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| err.to_string());
         return Err(msg);
     }
@@ -1873,7 +1926,7 @@ pub fn parse_sse_chat_chunk(line: &str) -> SseChatChunk {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
         return SseChatChunk::default();
     };
-    if let Some(err) = v.get("error") {
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let err_msg = err
             .as_str()
             .map(str::trim)
@@ -2404,7 +2457,7 @@ pub fn stream_chat_completion(
             && !trimmed.starts_with("retry:")
             && !trimmed.starts_with(':')
         {
-            if !saw_sse_line {
+            if !saw_sse_line && non_sse_buf.len() < MAX_SSE_LINE_BYTES {
                 non_sse_buf.push_str(&line);
             }
             if reached_eof {
@@ -2512,8 +2565,12 @@ pub fn stream_chat_completion(
 fn decode_chunked_body_bytes(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut pos = 0usize;
+    let mut saw_chunk = false;
     while pos < bytes.len() {
         let Some(rel_eol) = bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
+            if !saw_chunk {
+                return String::from_utf8_lossy(bytes).into_owned();
+            }
             break;
         };
         let size_line = std::str::from_utf8(&bytes[pos..pos + rel_eol]).unwrap_or("").trim();
@@ -2527,6 +2584,7 @@ fn decode_chunked_body_bytes(bytes: &[u8]) -> String {
         let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
             return String::from_utf8_lossy(bytes).into_owned();
         };
+        saw_chunk = true;
         pos += rel_eol + 2;
         if chunk_len == 0 {
             break;
@@ -2845,7 +2903,13 @@ pub fn read_tail_lines(path: &std::path::Path, lines: usize) -> String {
     if f.take(cap).read_to_end(&mut buf).is_err() {
         return String::new();
     }
-    let text = String::from_utf8_lossy(&buf);
+    // 从中间截断时跳过开头残缺的 UTF-8 续字节，避免单长行开头出现替换符
+    let utf8_start = if start > 0 {
+        buf.iter().position(|&b| (b & 0xC0) != 0x80).unwrap_or(buf.len())
+    } else {
+        0
+    };
+    let text = String::from_utf8_lossy(&buf[utf8_start..]);
     let all: Vec<&str> = text.lines().collect();
     // 从中间截断时第一行可能是半行，丢掉
     let skip = if start > 0 && all.len() > 1 { 1 } else { 0 };
@@ -2965,21 +3029,47 @@ pub struct StrataTierTelemetry {
 }
 
 impl StrataTierTelemetry {
-    /// 将四级专家调度与投机采样指标合并到 `StrataSnapshot`（不覆盖已有非空速率）。
+    /// 将四级专家调度与投机采样指标合并到 `StrataSnapshot`（当快照速率缺失或为 0 时回填非零实时速率）。
     pub fn apply_to(&self, snap: &mut StrataSnapshot) {
-        snap.last_hit_rate = self.last_hit_rate;
-        snap.last_pcie_share = self.last_pcie_share;
-        snap.last_ram_blobs = self.last_ram_blobs;
-        snap.last_file_blobs = self.last_file_blobs;
-        snap.last_file_mb = self.last_file_mb;
-        snap.last_drafts_offered = self.last_drafts_offered;
-        snap.last_drafts_accepted = self.last_drafts_accepted;
-        snap.totals_drafts_offered = self.totals_drafts_offered;
-        snap.totals_drafts_accepted = self.totals_drafts_accepted;
-        if snap.answer_tok_s.is_none() {
+        if self.last_hit_rate.is_some() {
+            snap.last_hit_rate = self.last_hit_rate;
+        }
+        if self.last_pcie_share.is_some() {
+            snap.last_pcie_share = self.last_pcie_share;
+        }
+        if self.last_ram_blobs.is_some() {
+            snap.last_ram_blobs = self.last_ram_blobs;
+        }
+        if self.last_file_blobs.is_some() {
+            snap.last_file_blobs = self.last_file_blobs;
+        }
+        if self.last_file_mb.is_some() {
+            snap.last_file_mb = self.last_file_mb;
+        }
+        if self.last_drafts_offered.is_some() {
+            snap.last_drafts_offered = self.last_drafts_offered;
+        }
+        if self.last_drafts_accepted.is_some() {
+            snap.last_drafts_accepted = self.last_drafts_accepted;
+        }
+        if self.totals_drafts_offered.is_some() {
+            snap.totals_drafts_offered = self.totals_drafts_offered;
+        }
+        if self.totals_drafts_accepted.is_some() {
+            snap.totals_drafts_accepted = self.totals_drafts_accepted;
+        }
+        if snap.answer_tok_s.is_none()
+            || (snap.answer_tok_s.is_some_and(|v| v <= 0.0)
+                && self.live_tok_s.is_some_and(|v| v.is_finite() && v > 0.0))
+        {
             snap.answer_tok_s = self.live_tok_s;
         }
-        if snap.prefill_tok_s.is_none() {
+        if snap.prefill_tok_s.is_none()
+            || (snap.prefill_tok_s.is_some_and(|v| v <= 0.0)
+                && self
+                    .live_prefill_tok_s_mean
+                    .is_some_and(|v| v.is_finite() && v > 0.0))
+        {
             snap.prefill_tok_s = self.live_prefill_tok_s_mean;
         }
     }
@@ -3280,9 +3370,38 @@ pub(super) fn parse_strata_telemetry_json(body: &str) -> Option<StrataSnapshot> 
         })
         .unwrap_or_default();
 
+    let prefill_tok_s = json_opt_f64(rates.and_then(|r| {
+        r.get("prefill_tok_s")
+            .or_else(|| r.get("prefill_tok_s_mean"))
+            .or_else(|| r.get("live_prefill_tok_s_mean"))
+    }));
+    let mut answer_tok_s = json_opt_f64(rates.and_then(|r| {
+        r.get("answer_tok_s")
+            .or_else(|| r.get("decode_tok_s"))
+            .or_else(|| r.get("tok_s"))
+            .or_else(|| r.get("live_tok_s"))
+    }));
+    if answer_tok_s.is_none_or(|v| v <= 0.0) {
+        let slot_sum: f64 = slot_rows
+            .iter()
+            .filter_map(|s| s.tok_s)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .sum();
+        if slot_sum > 0.0 {
+            answer_tok_s = Some(slot_sum);
+        } else if let Some(recent_tps) = recent_requests.first().and_then(|r| {
+            match (r.generated_tokens, r.duration_s) {
+                (Some(g), Some(d)) if g > 0 && d.is_finite() && d > 0.05 => Some(g as f64 / d),
+                _ => None,
+            }
+        }) {
+            answer_tok_s = Some(recent_tps);
+        }
+    }
+
     Some(StrataSnapshot {
-        prefill_tok_s: json_opt_f64(rates.and_then(|r| r.get("prefill_tok_s"))),
-        answer_tok_s: json_opt_f64(rates.and_then(|r| r.get("answer_tok_s"))),
+        prefill_tok_s,
+        answer_tok_s,
         context: json_opt_u64(model.and_then(|m| m.get("context"))),
         active: json_opt_u64(work.and_then(|w| w.get("active"))),
         slots: json_opt_u64(work.and_then(|w| w.get("slots_effective"))),
@@ -3407,10 +3526,49 @@ pub(super) fn parse_strata_metrics_json(body: &str) -> Option<StrataTierTelemetr
     })
 }
 
-/// 通过 `GET /metrics` 拉取 Strata 四级专家调度与投机采样遥测（失败静默返回 `None`）。
+/// 通过 `GET /metrics`（及 Prometheus 文本端点兜底）拉取 Strata 四级专家调度与投机采样遥测（失败静默返回 `None`）。
 pub fn fetch_strata_tier_telemetry(port: &str, key: Option<&str>) -> Option<StrataTierTelemetry> {
-    let body = http_get_auth_status(port, "/metrics", key).ok()?;
-    parse_strata_metrics_json(&body)
+    let mut out = if let Ok(body) = http_get_auth_status(port, "/metrics", key) {
+        parse_strata_metrics_json(&body).or_else(|| {
+            let (live_tok, live_prefill, hit_rate) = parse_strata_prometheus_live(&body)?;
+            Some(StrataTierTelemetry {
+                last_hit_rate: hit_rate,
+                live_tok_s: live_tok,
+                live_prefill_tok_s_mean: live_prefill,
+                ..Default::default()
+            })
+        })
+    } else {
+        None
+    };
+    let need_live_fallback = out.as_ref().is_none_or(|t| {
+        t.live_tok_s.is_none_or(|v| v <= 0.0)
+            && t.live_prefill_tok_s_mean.is_none_or(|v| v <= 0.0)
+    });
+    if need_live_fallback {
+        for path in ["/metrics?format=prometheus", "/metrics/prometheus"] {
+            if let Ok(prom_body) = http_get_auth_status(port, path, key) {
+                if let Some((live_tok, live_prefill, hit_rate)) =
+                    parse_strata_prometheus_live(&prom_body)
+                {
+                    let target = out.get_or_insert_with(StrataTierTelemetry::default);
+                    if target.live_tok_s.is_none_or(|v| v <= 0.0) && live_tok.is_some() {
+                        target.live_tok_s = live_tok;
+                    }
+                    if target.live_prefill_tok_s_mean.is_none_or(|v| v <= 0.0)
+                        && live_prefill.is_some()
+                    {
+                        target.live_prefill_tok_s_mean = live_prefill;
+                    }
+                    if target.last_hit_rate.is_none() && hit_rate.is_some() {
+                        target.last_hit_rate = hit_rate;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn strata_telemetry_with_fallback(
@@ -4440,6 +4598,78 @@ llamacpp:tokens_predicted_total -5.0\n";
         let err_line = r#"data: {"error":{"message":"context window exceeded"}}"#;
         let c2 = super::parse_sse_chat_chunk(err_line);
         assert_eq!(c2.error.as_deref(), Some("context window exceeded"));
+    }
+
+    #[test]
+    fn test_strata_telemetry_rate_fallbacks_and_tier_zero_overwrite() {
+        let body = r#"{
+            "rates": {"prefill_tok_s_mean": 820.5, "answer_tok_s": 0.0},
+            "work": {"slots": [{"slot": 0, "tok_s": 42.5}]}
+        }"#;
+        let mut snap = super::parse_strata_telemetry_json(body).expect("telemetry snapshot");
+        assert_eq!(snap.prefill_tok_s, Some(820.5));
+        assert_eq!(snap.answer_tok_s, Some(42.5));
+
+        snap.answer_tok_s = Some(0.0);
+        let tier = super::StrataTierTelemetry {
+            live_tok_s: Some(150.2),
+            live_prefill_tok_s_mean: Some(900.0),
+            last_hit_rate: Some(0.92),
+            ..Default::default()
+        };
+        tier.apply_to(&mut snap);
+        assert_eq!(snap.answer_tok_s, Some(150.2));
+        assert_eq!(snap.prefill_tok_s, Some(820.5));
+        assert_eq!(snap.last_hit_rate, Some(0.92));
+    }
+
+    #[test]
+    fn test_parse_usage_prometheus_merges_vllm_tokens_with_strata_drafts() {
+        let body = "\
+vllm:prompt_tokens_total 1200\n\
+vllm:prefix_cache_hits_total 300\n\
+vllm:generation_tokens_total 450\n\
+strata:drafts_offered_total 100\n\
+strata:drafts_accepted_total 75\n";
+        let u = super::parse_usage_prometheus(body).expect("usage snapshot");
+        assert_eq!(u.prompt, 1200);
+        assert_eq!(u.cached, 300);
+        assert_eq!(u.output, 450);
+        assert_eq!(u.draft, 100);
+        assert_eq!(u.accepted, 75);
+    }
+
+    #[test]
+    fn test_quick_chat_and_sse_ignore_null_error_and_unwrap_string_error() {
+        let ok_json = r#"{"error":null,"choices":[{"message":{"content":"hello"}}]}"#;
+        let rep = super::parse_quick_chat_json(ok_json, 50).expect("error:null 应正常解析");
+        assert_eq!(rep.content, "hello");
+
+        let str_err = r#"{"error":"model overloaded"}"#;
+        let err = super::parse_quick_chat_json(str_err, 50).unwrap_err();
+        assert_eq!(err, "model overloaded");
+
+        let sse_ok = r#"data: {"error":null,"choices":[{"delta":{"content":"hi"}}]}"#;
+        let chunk = super::parse_sse_chat_chunk(sse_ok);
+        assert!(chunk.error.is_none(), "SSE error:null 不应报错: {:?}", chunk.error);
+        assert_eq!(chunk.content, "hi");
+    }
+
+    #[test]
+    fn test_prometheus_quoted_brace_chunked_fallback_and_utf8_tail() {
+        let body = "llamacpp:prompt_tokens_total{model=\"qwen{v4}\",tag=\"a\\\"b\"} 321\n";
+        let u = super::parse_usage_prometheus(body).expect("带花括号引号标签应正确解析");
+        assert_eq!(u.prompt, 321);
+
+        assert_eq!(super::decode_chunked_body_bytes(b"{\"ok\":true}"), "{\"ok\":true}");
+
+        let p = std::env::temp_dir().join(format!("ai-launcher-utf8-tail-{}.log", std::process::id()));
+        let mut raw = vec![b'x'; 70 * 1024];
+        raw.extend_from_slice("你好世界".repeat(2000).as_bytes());
+        std::fs::write(&p, &raw).unwrap();
+        let tail = super::read_tail_lines(&p, 5);
+        assert!(!tail.starts_with('\u{FFFD}'));
+        let _ = std::fs::remove_file(&p);
     }
 }
 

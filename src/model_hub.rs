@@ -138,25 +138,30 @@ pub(crate) fn parse_hub_input(
             host_low.as_str(),
             "huggingface.co" | "www.huggingface.co" | "hf-mirror.com" | "www.hf-mirror.com" | "hf.co"
         ) {
-            if segs.len() < 2 || !is_valid_repo_seg(segs[0]) || !is_valid_repo_seg(segs[1]) {
+            let hf_segs: &[&str] = if segs.len() >= 3 && segs[0] == "models" {
+                &segs[1..]
+            } else {
+                &segs[..]
+            };
+            if hf_segs.len() < 2 || !is_valid_repo_seg(hf_segs[0]) || !is_valid_repo_seg(hf_segs[1]) {
                 return Err(crate::i18n::t("无效的 HuggingFace 仓库链接").to_string());
             }
-            let repo_id = format!("{}/{}", segs[0], segs[1]);
+            let repo_id = format!("{}/{}", hf_segs[0], hf_segs[1]);
             let src = if matches!(host_low.as_str(), "hf-mirror.com" | "www.hf-mirror.com") || prefer_hf_mirror {
                 HubSource::HfMirror
             } else {
                 HubSource::HuggingFace
             };
-            let revision = if segs.len() >= 4
-                && matches!(segs[2], "tree" | "blob" | "resolve")
-                && is_valid_repo_seg(segs[3])
+            let revision = if hf_segs.len() >= 4
+                && matches!(hf_segs[2], "tree" | "blob" | "resolve")
+                && is_valid_repo_seg(hf_segs[3])
             {
-                Some(segs[3].to_string())
+                Some(hf_segs[3].to_string())
             } else {
                 None
             };
-            let preselect_file = if segs.len() >= 5 && (segs[2] == "blob" || segs[2] == "resolve") {
-                let fp = percent_decode(&segs[4..].join("/"));
+            let preselect_file = if hf_segs.len() >= 5 && (hf_segs[2] == "blob" || hf_segs[2] == "resolve") {
+                let fp = percent_decode(&hf_segs[4..].join("/"));
                 if is_model_ext(&fp) {
                     Some(fp)
                 } else {
@@ -249,7 +254,7 @@ fn is_valid_repo_seg(seg: &str) -> bool {
         && !seg.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
-                || matches!(c, '?' | '#' | '\\' | '%' | '"' | '\'')
+                || matches!(c, '?' | '#' | '\\' | '%' | '"' | '\'' | ':' | '<' | '>' | '|' | '*')
         })
 }
 
@@ -260,7 +265,7 @@ fn parse_repo_slug(raw: &str, source: HubSource) -> Result<HubTarget, String> {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    if segs.len() < 2 || !is_valid_repo_seg(segs[0]) || !is_valid_repo_seg(segs[1]) {
+    if segs.len() != 2 || !is_valid_repo_seg(segs[0]) || !is_valid_repo_seg(segs[1]) {
         return Err(crate::i18n::t("仓库格式应为 owner/repo（如 Qwen/Qwen2.5-7B-Instruct-GGUF）").to_string());
     }
     Ok(HubTarget::Repo {
@@ -361,7 +366,7 @@ pub(crate) fn safe_hub_file_name(name: &str) -> bool {
     }) {
         return false;
     }
-    let stem = name.split('.').next().unwrap_or("");
+    let stem = name.split('.').next().unwrap_or("").trim_end();
     const RESERVED: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
         "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -623,7 +628,9 @@ pub(crate) fn fetch_repo_files(
             let mut cmd = crate::proc::hidden(crate::proc::sys_tool("curl"));
             cmd.args(["-fsSL", "--connect-timeout", "15", "--max-time", "30"]);
             if let Some(p) = sanitize_proxy_env(proxy) {
-                cmd.env("HTTPS_PROXY", &p)
+                cmd.env_remove("ALL_PROXY")
+                    .env_remove("all_proxy")
+                    .env("HTTPS_PROXY", &p)
                     .env("https_proxy", &p)
                     .env("HTTP_PROXY", &p)
                     .env("http_proxy", &p);
@@ -695,7 +702,12 @@ pub(crate) fn resolve_hub_preselect(
         .first()
         .map(|f| f.path.clone())
         .unwrap_or_default();
-    let Some(entry) = preselect_file.and_then(|pf| files.iter().find(|f| f.path == pf)) else {
+    let Some(entry) = preselect_file.and_then(|pf| {
+        files
+            .iter()
+            .find(|f| f.path == pf)
+            .or_else(|| files.iter().find(|f| f.path.eq_ignore_ascii_case(pf)))
+    }) else {
         return (default_model, default_vision);
     };
     if entry.is_vision {
@@ -860,16 +872,53 @@ fn has_gguf_magic(path: &Path) -> bool {
         && &head == b"GGUF"
 }
 
-/// 续传 GGUF `.part` 前快速检查前 4 字节魔数：若已写入 ≥4 字节却不是 `GGUF`（例如代理/认证返回的 HTML 错误页），立即清理避免续传整包后才报错。
-fn discard_corrupt_gguf_part(part: &Path) -> bool {
+/// 判断文件头部是否明显是代理/认证网关返回的 HTML/XML 错误页（用于拦截 `.strata` 误下错误页）。
+fn looks_like_html_error_page(path: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 64];
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    let s = String::from_utf8_lossy(&buf[..n]);
+    let trimmed = s.trim_start_matches('\u{FEFF}').trim_start().to_ascii_lowercase();
+    trimmed.starts_with("<!doctype html")
+        || trimmed.starts_with("<html")
+        || trimmed.starts_with("<head")
+        || trimmed.starts_with("<body")
+        || trimmed.starts_with("<?xml")
+}
+
+fn has_valid_model_magic(path: &Path, is_gguf: bool, is_strata: bool) -> bool {
+    if is_gguf {
+        has_gguf_magic(path)
+    } else if is_strata {
+        !looks_like_html_error_page(path)
+    } else {
+        true
+    }
+}
+
+/// 续传 GGUF / Strata `.part` 前快速检查前 4 字节魔数：若已写入 ≥4 字节却不是有效魔数（例如代理/认证返回的 HTML 错误页），立即清理避免续传整包后才报错。
+fn discard_corrupt_model_part(part: &Path, is_gguf: bool, is_strata: bool) -> bool {
+    if !is_gguf && !is_strata {
+        return false;
+    }
     let Ok(meta) = std::fs::metadata(part) else {
         return false;
     };
-    if meta.is_file() && meta.len() >= 4 && !has_gguf_magic(part) {
+    if meta.is_file() && meta.len() >= 4 && !has_valid_model_magic(part, is_gguf, is_strata) {
         let _ = std::fs::remove_file(part);
         return true;
     }
     false
+}
+
+#[cfg(test)]
+fn discard_corrupt_gguf_part(part: &Path) -> bool {
+    discard_corrupt_model_part(part, true, false)
 }
 
 /// 判断首次 `curl -C -` 失败是否属于服务端/代理不支持 Range（HTTP 416 / curl 退出码 33），
@@ -903,9 +952,14 @@ pub(crate) fn download_file_resumable(
         return Err(crate::i18n::t("已取消下载（已保留 .part 断点文件）").to_string());
     }
     let url = url.trim();
+    let url_host = url
+        .get(8..)
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or("");
     if !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
-        || url[8..].split(['/', '?', '#']).next().unwrap_or("").is_empty()
+        || url_host.is_empty()
+        || url_host.starts_with(':')
     {
         return Err(crate::i18n::t("仅支持 HTTPS 下载链接").to_string());
     }
@@ -913,6 +967,10 @@ pub(crate) fn download_file_resumable(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    let is_strata = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     if dest.is_file() {
         let cur_sz = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
         let has_digest = expected_sha256.is_some_and(|s| !s.trim().is_empty());
@@ -921,8 +979,8 @@ pub(crate) fn download_file_resumable(
             && ((expected_size > 0 && cur_sz == expected_size)
                 || (expected_size == 0 && has_digest));
         if can_reuse {
-            // 校验已有文件的 GGUF 魔数与上游 SHA256，不匹配则删除坏文件继续重下，避免放过同大小损坏文件
-            let mut reuse_ok = !is_gguf || has_gguf_magic(dest);
+            // 校验已有文件的模型魔数（GGUF / STRA）与上游 SHA256，不匹配则删除坏文件继续重下，避免放过同大小损坏文件
+            let mut reuse_ok = has_valid_model_magic(dest, is_gguf, is_strata);
             if reuse_ok {
                 if let Some(digest) = expected_sha256.filter(|s| !s.trim().is_empty()) {
                     match crate::update::verify_file_sha256(dest, digest) {
@@ -962,7 +1020,7 @@ pub(crate) fn download_file_resumable(
     if expected_size > 0 && part.is_file() {
         let part_sz = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if part_sz == expected_size {
-            let mut part_ok = !is_gguf || has_gguf_magic(&part);
+            let mut part_ok = has_valid_model_magic(&part, is_gguf, is_strata);
             if part_ok {
                 if let Some(digest) = expected_sha256.filter(|s| !s.trim().is_empty()) {
                     if crate::update::verify_file_sha256(&part, digest).is_err() {
@@ -992,7 +1050,7 @@ pub(crate) fn download_file_resumable(
         if let Some(digest) = expected_sha256.filter(|s| !s.trim().is_empty()) {
             let part_sz = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
             if part_sz > 0
-                && (!is_gguf || has_gguf_magic(&part))
+                && has_valid_model_magic(&part, is_gguf, is_strata)
                 && matches!(crate::update::verify_file_sha256(&part, digest), Ok(true))
             {
                 if dest.exists() {
@@ -1009,9 +1067,7 @@ pub(crate) fn download_file_resumable(
             }
         }
     }
-    if is_gguf {
-        discard_corrupt_gguf_part(&part);
-    }
+    discard_corrupt_model_part(&part, is_gguf, is_strata);
     let auth_cfg = if should_send_hf_token(url) {
         build_curl_auth_config(hf_token)
     } else {
@@ -1051,7 +1107,9 @@ pub(crate) fn download_file_resumable(
         }
         cmd.args(["-o", &part.to_string_lossy(), "--", url]);
         if let Some(p) = sanitize_proxy_env(proxy) {
-            cmd.env("HTTPS_PROXY", &p)
+            cmd.env_remove("ALL_PROXY")
+                .env_remove("all_proxy")
+                .env("HTTPS_PROXY", &p)
                 .env("https_proxy", &p)
                 .env("HTTP_PROXY", &p)
                 .env("http_proxy", &p);
@@ -1209,10 +1267,15 @@ pub(crate) fn download_file_resumable(
             got_sz
         ));
     }
-    // 对 .gguf 快速校验前 4 字节魔数，拦截代理/网关返回的 HTML 错误页
-    if is_gguf && !has_gguf_magic(&part) {
+    // 对 .gguf / .strata 快速校验前 4 字节魔数，拦截代理/网关返回的 HTML 错误页
+    if !has_valid_model_magic(&part, is_gguf, is_strata) {
         let _ = std::fs::remove_file(&part);
-        return Err(crate::i18n::t("下载的文件不是有效的 GGUF 格式（可能被代理或认证页拦截）").to_string());
+        let msg = if is_strata {
+            crate::i18n::t("下载的文件不是有效的 Strata 格式（可能被代理或认证页拦截）")
+        } else {
+            crate::i18n::t("下载的文件不是有效的 GGUF 格式（可能被代理或认证页拦截）")
+        };
+        return Err(msg.to_string());
     }
     if let Some(digest) = expected_sha256.filter(|s| !s.trim().is_empty()) {
         // Ok(false)=系统缺哈希工具已跳过校验：模型下载已有大小+GGUF 魔数兜底，维持放行
@@ -1686,5 +1749,45 @@ mod hub_tests {
         assert_eq!(g.current_done, 3);
         assert_eq!(g.total_done, 13);
         let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn test_parse_hub_input_models_prefix_and_reject_empty_host_url() {
+        let hf_url = format!("{}://{}/models/unsloth/Qwen4-GGUF", "https", "huggingface.co");
+        let parsed = parse_hub_input(&hf_url, false, HubSource::HuggingFace).unwrap();
+        assert_eq!(
+            parsed,
+            HubTarget::Repo {
+                source: HubSource::HuggingFace,
+                repo_id: "unsloth/Qwen4-GGUF".into(),
+                revision: None,
+                preselect_file: None,
+            }
+        );
+
+        let cancel = AtomicBool::new(false);
+        let prog = Arc::new(Mutex::new(HubDownloadProgress::default()));
+        let dest = std::env::temp_dir().join(format!("ai_launcher_bad_host_{}.gguf", std::process::id()));
+        let bad_url = format!("{}://:443/foo.gguf", "https");
+        let err = download_file_resumable(
+            &bad_url,
+            &dest,
+            0,
+            None,
+            0,
+            "",
+            "",
+            &cancel,
+            &prog,
+            None,
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+
+        // Round 2 回归：拒绝非 https 协议与多余路径段，拒绝带尾随空格的 Windows 保留设备名
+        assert!(parse_hub_input("ftp://owner/repo", false, HubSource::HuggingFace).is_err());
+        assert!(parse_hub_input("owner/repo/extra", false, HubSource::HuggingFace).is_err());
+        assert!(!safe_hub_file_name("CON .gguf"));
+        assert!(!safe_hub_file_name("NUL  .strata"));
     }
 }

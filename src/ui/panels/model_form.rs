@@ -968,6 +968,7 @@ impl App {
                         }
                     }
                     invalidate_model_file_status_cache(&self.edit_path);
+                    invalidate_resolved_shards_cache(&self.edit_path);
                     if self.save_models() {
                         saved_in_frame = true;
                         self.sync_router();
@@ -1041,6 +1042,19 @@ impl App {
                         }
                         if let Some(p) = &comps.mtp {
                             theme::chip(ui, "MTP ✓", ok_col).on_hover_text(p);
+                            if is_strata
+                                && !engine_switch_busy
+                                && self.m_edit.mtp.trim().is_empty()
+                                && theme::small_soft_accent_button(
+                                    ui,
+                                    egui_phosphor::regular::LINK_SIMPLE,
+                                    i18n::t("填入 --mtp"),
+                                )
+                                .clicked()
+                            {
+                                self.m_edit.mtp = p.clone();
+                                self.set_msg(i18n::t("已填入 --mtp（点「保存修改」生效）"), false);
+                            }
                         }
                         if let Some(p) = &comps.dflash {
                             theme::chip(ui, "DFlash2 ✓", ok_col).on_hover_text(p);

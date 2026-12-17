@@ -92,6 +92,30 @@ pub struct ChatMessage {
     pub tps: Option<f64>,
 }
 
+fn version_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1))
+}
+
+fn messages_default<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<ChatMessage>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let Some(arr) = v.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Ok(msg) = serde_json::from_value::<ChatMessage>(item.clone()) {
+            out.push(msg);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ChatSession {
@@ -113,6 +137,7 @@ pub struct ChatSession {
     pub created_at: u64,
     #[serde(deserialize_with = "u64_default")]
     pub updated_at: u64,
+    #[serde(default, deserialize_with = "messages_default")]
     pub messages: Vec<ChatMessage>,
 }
 
@@ -125,11 +150,37 @@ pub struct ChatModelGroup {
     pub latest_updated_at: u64,
 }
 
+fn sessions_default<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<ChatSession>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let Some(arr) = v.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if !item.is_object() {
+            continue;
+        }
+        if let Ok(sess) = serde_json::from_value::<ChatSession>(item.clone()) {
+            out.push(sess);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_session_id_key(id: &str) -> Option<(u128, u64)> {
+    let rest = id.strip_prefix("chat_")?;
+    let (ms, seq) = rest.split_once('_')?;
+    Some((ms.parse::<u128>().ok()?, seq.parse::<u64>().ok()?))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatStore {
-    #[serde(default = "de_version")]
+    #[serde(default = "de_version", deserialize_with = "version_default")]
     pub version: u32,
+    #[serde(default, deserialize_with = "sessions_default")]
     pub sessions: Vec<ChatSession>,
 }
 
@@ -161,6 +212,38 @@ pub fn auto_title_from_prompt(prompt: &str) -> String {
     }
 }
 
+fn escape_closing_details_tag(s: &str) -> String {
+    let low = s.to_ascii_lowercase();
+    let needle = "</details";
+    if !low.contains(needle) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find(needle) {
+        let idx = pos + rel;
+        out.push_str(&s[pos..idx]);
+        let after_name = idx + needle.len();
+        let rest_bytes = &s.as_bytes()[after_name..];
+        let ws_len = rest_bytes
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+        if rest_bytes.get(ws_len) == Some(&b'>') {
+            out.push_str("&lt;");
+            out.push_str(&s[idx + 1..after_name + ws_len]);
+            out.push_str("&gt;");
+            pos = after_name + ws_len + 1;
+        } else {
+            out.push_str("&lt;");
+            out.push_str(&s[idx + 1..after_name]);
+            pos = after_name;
+        }
+    }
+    out.push_str(&s[pos..]);
+    out
+}
+
 /// 导出单条对话为完整可读 Markdown。
 pub fn format_session_markdown(session: &ChatSession) -> String {
     let mut out = String::new();
@@ -175,8 +258,18 @@ pub fn format_session_markdown(session: &ChatSession) -> String {
         session.model_name,
         if session.engine.is_empty() { "llama" } else { session.engine.as_str() }
     ));
-    if !session.system_prompt.trim().is_empty() {
-        out.push_str(&format!("- System Prompt：{}\n", session.system_prompt.trim()));
+    let sp = session.system_prompt.trim();
+    if !sp.is_empty() {
+        if sp.contains('\n') {
+            out.push_str("\n### System Prompt\n\n");
+            for line in sp.lines() {
+                out.push_str("> ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(&format!("- System Prompt：{}\n", sp));
+        }
     }
     out.push('\n');
     for msg in &session.messages {
@@ -192,8 +285,9 @@ pub fn format_session_markdown(session: &ChatSession) -> String {
             ChatRole::Assistant => {
                 out.push_str(&format!("## {}\n\n", if session.model_name.is_empty() { "Assistant" } else { session.model_name.as_str() }));
                 if !msg.reasoning.trim().is_empty() {
+                    let safe_reasoning = escape_closing_details_tag(msg.reasoning.trim());
                     out.push_str("<details>\n<summary>思考过程</summary>\n\n");
-                    out.push_str(msg.reasoning.trim());
+                    out.push_str(&safe_reasoning);
                     out.push_str("\n\n</details>\n\n");
                 }
                 out.push_str(msg.content.trim());
@@ -315,6 +409,7 @@ impl ChatStore {
             && !sess.messages.iter().any(|m| m.role == ChatRole::User)
             && (sess.title.trim().is_empty()
                 || sess.title == "新对话"
+                || sess.title == "New Chat"
                 || sess.title == crate::i18n::t("新对话"))
         {
             sess.title = auto_title_from_prompt(&msg.content);
@@ -325,14 +420,14 @@ impl ChatStore {
     }
 
     pub fn rename_session(&mut self, id: &str, new_title: &str) -> bool {
-        let t = new_title.trim();
-        if t.is_empty() {
+        let normalized: String = new_title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
             return false;
         }
         let Some(sess) = self.get_mut(id) else {
             return false;
         };
-        sess.title = t.to_string();
+        sess.title = normalized;
         sess.updated_at = now_secs();
         true
     }
@@ -363,7 +458,10 @@ impl ChatStore {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| b.created_at.cmp(&a.created_at))
-                .then_with(|| b.id.cmp(&a.id))
+                .then_with(|| match (parse_session_id_key(&a.id), parse_session_id_key(&b.id)) {
+                    (Some(ka), Some(kb)) => kb.cmp(&ka),
+                    _ => b.id.cmp(&a.id),
+                })
         });
         out
     }
@@ -494,6 +592,96 @@ mod tests {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
         assert!(has_bak);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_session_markdown_multiline_system_and_details_escape() {
+        let sess = ChatSession {
+            id: "s1".to_string(),
+            title: "Markdown Test".to_string(),
+            model_key: "m:qwen".to_string(),
+            model_name: "Qwen4".to_string(),
+            engine: "strata".to_string(),
+            system_prompt: "Line 1\nLine 2".to_string(),
+            thinking_effort: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            messages: vec![ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Answer".to_string(),
+                reasoning: "Think </details> safely".to_string(),
+                image_path: String::new(),
+                created_at: 0,
+                elapsed_ms: 0,
+                completion_tokens: 0,
+                tps: None,
+            }],
+        };
+        let md = format_session_markdown(&sess);
+        assert!(md.contains("### System Prompt\n\n> Line 1\n> Line 2\n"));
+        assert!(md.contains("Think &lt;/details&gt; safely"));
+    }
+
+    #[test]
+    fn test_chat_store_resilient_null_messages_and_mixed_case_details_escape() {
+        let dir = std::env::temp_dir().join(format!("ai-launcher-chat-null-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("chat_history.json");
+        std::fs::write(
+            &path,
+            r#"{"version":null,"sessions":[{"id":"s1","title":"T","messages":null}]}"#,
+        )
+        .unwrap();
+        let loaded = ChatStore::load_from(&path);
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.sessions.len(), 1);
+        assert!(loaded.sessions[0].messages.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let sess = ChatSession {
+            id: "s2".to_string(),
+            title: "Mixed".to_string(),
+            model_name: "Qwen".to_string(),
+            messages: vec![ChatMessage {
+                role: ChatRole::Assistant,
+                content: "Ok".to_string(),
+                reasoning: "A </Details > B </DeTaIlS>".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let md = format_session_markdown(&sess);
+        assert!(md.contains("A &lt;/Details &gt; B &lt;/DeTaIlS&gt;"));
+    }
+
+    #[test]
+    fn test_chat_store_resilient_sessions_numeric_id_order_and_title_normalization() {
+        let dir = std::env::temp_dir().join(format!("ai-launcher-chat-resilient-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("chat_history.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"sessions":[null,"bad",{"id":"chat_1000_9","model_key":"m:q","title":"New Chat","created_at":5,"updated_at":5},{"id":"chat_1000_10","model_key":"m:q","title":"T10","created_at":5,"updated_at":5}]}"#,
+        )
+        .unwrap();
+        let mut loaded = ChatStore::load_from(&path);
+        assert_eq!(loaded.sessions.len(), 2);
+        assert_eq!(
+            loaded.latest_session_id_for_model("m:q").as_deref(),
+            Some("chat_1000_10")
+        );
+        assert!(loaded.append_message(
+            "chat_1000_9",
+            ChatMessage {
+                role: ChatRole::User,
+                content: "First question".into(),
+                ..Default::default()
+            }
+        ));
+        assert_eq!(loaded.get("chat_1000_9").unwrap().title, "First question");
+        assert!(loaded.rename_session("chat_1000_10", " Line1 \r\n Line2 "));
+        assert_eq!(loaded.get("chat_1000_10").unwrap().title, "Line1 Line2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

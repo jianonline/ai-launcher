@@ -69,6 +69,7 @@ pub fn identify_strata_series_from_fields(
             "GSQ-RCO-IQ3_S",
             "GSQ-RCO-IQ2_S",
             "UD-IQ3_XXS",
+            "UD-Q3_K_XL",
             "UD-Q4_K_XL",
             "UD-Q4_K_M",
             "UD-IQ4_XS",

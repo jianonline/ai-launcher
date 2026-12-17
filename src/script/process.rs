@@ -854,9 +854,13 @@ pub(super) fn parse_lsof_pcn(text: &str) -> Vec<(String, u32, String)> {
         } else if let Some(rest) = line.strip_prefix('n') {
             // 形如 `127.0.0.1:8092` / `*:8092` / `[::1]:8092`
             let host_port = rest.split("->").next().unwrap_or(rest).trim();
-            if let Some(p) = host_port.rsplit(':').next() {
-                if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
-                    out.push((p.to_string(), cur_pid, cur_cmd.clone()));
+            if cur_pid > 0 {
+                if let Some((_, p)) = host_port.rsplit_once(':') {
+                    if let Ok(port_num) = p.parse::<u16>() {
+                        if port_num > 0 {
+                            out.push((port_num.to_string(), cur_pid, cur_cmd.clone()));
+                        }
+                    }
                 }
             }
         }
@@ -1045,15 +1049,16 @@ pub fn port_proc(port: &str) -> Option<(u32, String)> {
 /// 可能同时起好几个实例（本机就有 8081 和 8188 两个），只按进程名判
 /// 会把「别人起的那个」算成自己的，于是别的脚本条目一律显示「加载中」。
 fn cmd_port(cmd: &str) -> Option<String> {
-    let t: Vec<&str> = cmd.split_whitespace().collect();
-    for (i, w) in t.iter().enumerate() {
+    let t = tune::split_cmd_tokens(cmd);
+    let mut found: Option<String> = None;
+    for (i, raw_w) in t.iter().enumerate() {
         // 逐参数加引号的写法（Strata 生成的 run-*.bat）：`"--port" "8080"`
-        let w = w.trim_matches('"').trim_matches('\'');
+        let w = raw_w.trim_matches('"').trim_matches('\'');
         if w == "--port" || w == "-p" {
             if let Some(v) = t.get(i + 1).map(|s| s.trim_matches('"').trim_matches('\'')) {
                 if let Ok(n) = v.parse::<u16>() {
                     if n > 0 {
-                        return Some(n.to_string());
+                        found = Some(n.to_string());
                     }
                 }
             }
@@ -1062,12 +1067,12 @@ fn cmd_port(cmd: &str) -> Option<String> {
             let v = rest.trim_matches('"').trim_matches('\'');
             if let Ok(n) = v.parse::<u16>() {
                 if n > 0 {
-                    return Some(n.to_string());
+                    found = Some(n.to_string());
                 }
             }
         }
     }
-    None
+    found
 }
 
 pub(super) fn proc_matches_kind(name: &str, cmd: &str, kind: ScriptKind) -> bool {
@@ -1098,25 +1103,26 @@ pub(super) fn proc_matches_kind(name: &str, cmd: &str, kind: ScriptKind) -> bool
     }
 }
 
-/// 从运行中进程的命令行提取 `--config <path>` / `--config=<path>`（供 Strata 精准归属判定）。
+/// 从运行中进程的命令行提取 `--config <path>` / `--config=<path>`（供 Strata 精准归属判定，后写优先）。
 fn extract_cli_config_arg(cmd: &str) -> Option<String> {
     let toks = tune::split_cmd_tokens(cmd);
+    let mut found: Option<String> = None;
     for (i, tok) in toks.iter().enumerate() {
         if let Some(v) = tok.strip_prefix("--config=") {
             let clean = v.trim().trim_matches('"').trim_matches('\'');
             if !clean.is_empty() {
-                return Some(clean.to_string());
+                found = Some(clean.to_string());
             }
         } else if tok == "--config" {
             if let Some(v) = toks.get(i + 1) {
                 let clean = v.trim().trim_matches('"').trim_matches('\'');
                 if !clean.is_empty() && !clean.starts_with('-') {
-                    return Some(clean.to_string());
+                    found = Some(clean.to_string());
                 }
             }
         }
     }
-    None
+    found
 }
 
 /// 规范化配置路径（统一斜杠、去 `\\?\` 与多余引号），比较两个 `--config` 指向是否为同一配置文件。
@@ -1760,6 +1766,14 @@ pub(super) fn match_model_in_procs_with_cfg(
         };
         let (pname, cmd) = split_proc_line(line);
         if !proc_matches_kind(pname, cmd, ScriptKind::Strata) {
+            // 未锁定引擎的 GGUF 在本机无 Strata 时可自动回落至 llama-server 启动，此处同步允许匹配该回落进程
+            if !is_strata_file(&model.path)
+                && model.engine.trim().is_empty()
+                && proc_matches_kind(pname, cmd, ScriptKind::Llama)
+                && !name.is_empty()
+            {
+                return cmd.to_ascii_lowercase().contains(&name.to_ascii_lowercase());
+            }
             return false;
         }
         if owned_by_launcher || (!name.is_empty() && strata_procs_mention(procs, name)) {
@@ -1902,6 +1916,14 @@ mod process_tests {
         assert_eq!(cmd_port("llama-server --port 0 -m a.gguf"), None);
         assert_eq!(cmd_port("llama-server --port 99999 -m a.gguf"), None);
         assert_eq!(normalize_port_str(" 08092 "), "8092");
+        assert_eq!(
+            cmd_port("llama-server --port 8080 --port 8095 -m a.gguf").as_deref(),
+            Some("8095")
+        );
+        assert_eq!(
+            extract_cli_config_arg("python server.py --config /a.json --config /b.json").as_deref(),
+            Some("/b.json")
+        );
     }
 }
 

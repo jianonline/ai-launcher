@@ -625,7 +625,7 @@ impl App {
                             i18n::t("自适应余量 / 最小上下文"),
                             i18n::t("--fit 模式每卡预留的显存余量（MiB）与允许缩减到的最小上下文"),
                             |ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     let r1 = ui.add(
                                         egui::TextEdit::singleline(&mut self.m_edit.fit_target)
                                             .desired_width(90.0)

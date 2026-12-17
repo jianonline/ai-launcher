@@ -46,8 +46,8 @@ impl App {
                 let avail_w = ui.available_width().max(240.0);
                 let width_bucket = (avail_w / 4.0).round() as i32;
                 let lang_code = i18n::current_code();
-                let height_cache_id = egui::Id::new("library_card_heights_v2");
-                type CardSig = (bool, bool, usize, bool, bool);
+                let height_cache_id = egui::Id::new("library_card_heights_v3");
+                type CardSig = (bool, bool, usize, bool, bool, bool);
                 type CardHeightMap = std::collections::HashMap<String, (CardSig, f32)>;
                 type CardHeightCache = (i32, bool, String, CardHeightMap);
                 let mut cached_heights: CardHeightMap = ui.ctx().data_mut(|d| {
@@ -96,6 +96,7 @@ impl App {
                         m.tags.len(),
                         !m.mmproj.trim().is_empty(),
                         resolved_shards.is_some(),
+                        !m.note.trim().is_empty(),
                     );
                     shown += 1;
                     let y = ui.cursor().top() - origin_y;
@@ -406,6 +407,7 @@ impl App {
                                         ("PLE ✓", comps.ple_gguf.as_deref()),
                                         ("MTP ✓", comps.mtp.as_deref()),
                                         ("DFlash2 ✓", comps.dflash.as_deref()),
+                                        ("Expert ✓", comps.expert_profile.as_deref()),
                                         ("N-gram ✓", comps.ngram.as_deref()),
                                         ("Tokenizer ✓", comps.tokenizer.as_deref()),
                                     ] {

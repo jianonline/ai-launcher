@@ -145,7 +145,7 @@ fn extract_size_tag(text: &str) -> String {
             continue;
         }
         let body = &tok[..tok.len() - 1];
-        let body_clean = body.strip_prefix('A').unwrap_or(body);
+        let body_clean = body.strip_prefix(['A', 'E']).unwrap_or(body);
         let parts: Vec<&str> = body_clean.split('X').collect();
         if (parts.len() == 1 || parts.len() == 2)
             && parts.iter().all(|p| {
@@ -211,11 +211,13 @@ pub(crate) fn classify_model(m: &LlamaModel) -> ModelTags {
     };
 
     let is_vision = !m.mmproj.trim().is_empty()
-        || tokens.contains(&"vl")
+        || tokens.iter().any(|t| *t == "vl" || (*t != "lvl" && t.ends_with("vl")))
         || tokens.contains(&"vision")
+        || tokens.contains(&"4v")
         || low.contains("multimodal")
         || low.contains("llava")
-        || low.contains("minicpm-v");
+        || low.contains("minicpm-v")
+        || low.contains("internvl");
     let is_code = tokens.contains(&"coder")
         || tokens.contains(&"code")
         || low.contains("codestral")
@@ -351,5 +353,17 @@ pub(crate) fn parse_tags_input(raw: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_size_tag_gemma_effective_params() {
+        assert_eq!(extract_size_tag("gemma-4-E4B-it-Q4_K_M"), "E4B");
+        assert_eq!(extract_size_tag("gemma-3n-E2B-it"), "E2B");
+        assert_eq!(extract_size_tag("Qwen3-30B-A3B-Q4_K_M"), "30B");
+    }
 }
 

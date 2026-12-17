@@ -272,7 +272,13 @@ pub(super) fn parse_strata_version(out: &str) -> String {
         let line = line.trim();
         if app.is_empty() {
             if let Some(rest) = line.strip_prefix("strata ") {
-                let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                let v: String = rest
+                    .trim_start_matches(['v', 'V'])
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect::<String>()
+                    .trim_end_matches('.')
+                    .to_string();
                 if !v.is_empty() {
                     app = v;
                 }
@@ -281,7 +287,13 @@ pub(super) fn parse_strata_version(out: &str) -> String {
         if build.is_empty() {
             if let Some(idx) = line.find("build ") {
                 let rest = &line[idx + 6..];
-                let v: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                let v: String = rest
+                    .trim_start_matches(['v', 'V'])
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                    .collect::<String>()
+                    .trim_end_matches('.')
+                    .to_string();
                 if !v.is_empty() {
                     build = v;
                 }
@@ -361,39 +373,29 @@ pub struct StrataLatest {
 }
 
 impl StrataLatest {
-    pub fn engine_outdated(&self) -> bool {
-        let off = self.engine_offered.trim();
-        let ins = self.engine_installed.trim();
+    fn version_outdated(offered: &str, installed: &str) -> bool {
+        let off = offered.trim();
+        let ins = installed.trim();
         if off.is_empty() {
             return false;
         }
         if ins.is_empty() {
             return true;
         }
-        if is_newer_version(off, ins) {
-            return true;
-        }
-        if is_newer_version(ins, off) {
-            return false;
+        let off_key = version_sort_key(off);
+        let ins_key = version_sort_key(ins);
+        if !off_key.is_empty() && !ins_key.is_empty() {
+            return is_newer_version(off, ins);
         }
         off.trim_start_matches(['v', 'V']) != ins.trim_start_matches(['v', 'V'])
     }
+
+    pub fn engine_outdated(&self) -> bool {
+        Self::version_outdated(&self.engine_offered, &self.engine_installed)
+    }
+
     pub fn control_outdated(&self) -> bool {
-        let off = self.control_offered.trim();
-        let ins = self.control_installed.trim();
-        if off.is_empty() {
-            return false;
-        }
-        if ins.is_empty() {
-            return true;
-        }
-        if is_newer_version(off, ins) {
-            return true;
-        }
-        if is_newer_version(ins, off) {
-            return false;
-        }
-        off.trim_start_matches(['v', 'V']) != ins.trim_start_matches(['v', 'V'])
+        Self::version_outdated(&self.control_offered, &self.control_installed)
     }
 }
 
@@ -538,8 +540,16 @@ pub(crate) fn inspect_strata_engine_dir(dir: &std::path::Path, default_shape: &s
 
     let ext_suffix = if cfg!(target_os = "windows") { ".exe" } else { "" };
     let mut candidates: Vec<String> = Vec::new();
-    if !manifest_entry.is_empty() && !manifest_entry.to_ascii_lowercase().starts_with("strata-vision") {
+    if !manifest_entry.is_empty()
+        && !manifest_entry.contains(['/', '\\'])
+        && manifest_entry != "."
+        && manifest_entry != ".."
+        && !manifest_entry.to_ascii_lowercase().starts_with("strata-vision")
+    {
         candidates.push(manifest_entry.clone());
+        if !ext_suffix.is_empty() && !manifest_entry.to_ascii_lowercase().ends_with(ext_suffix) {
+            candidates.push(format!("{}{}", manifest_entry, ext_suffix));
+        }
     }
     if !shape.is_empty() {
         let hyphen = shape.replace('_', "-");
@@ -883,7 +893,7 @@ fn collect_families_from_exe(exe: &std::path::Path, set: &mut Vec<String>) {
             !l.is_empty() && !low.contains("unknown") && !low.contains("strata generate")
         });
     if let Some(line) = line {
-        for tok in line.split_whitespace() {
+        for tok in line.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
             let n = tok.to_ascii_lowercase();
             if !n.is_empty()
                 && !n.starts_with('-')
@@ -970,4 +980,51 @@ fn compute_strata_supported_archs() -> Vec<String> {
     }
     set.sort();
     set
+}
+
+#[cfg(test)]
+mod strata_version_tests {
+    use super::*;
+
+    #[test]
+    fn test_strata_version_outdated_ignores_platform_suffix_when_numeric_equal() {
+        let mut latest = StrataLatest {
+            engine_installed: "0.1.82".into(),
+            engine_offered: "0.1.82-windows-x86_64-cuda-cuda12".into(),
+            control_installed: "v0.2.33".into(),
+            control_offered: "0.2.33".into(),
+            ..Default::default()
+        };
+        assert!(!latest.engine_outdated());
+        assert!(!latest.control_outdated());
+
+        latest.engine_installed = "0.1.81".into();
+        latest.control_installed = "0.2.32".into();
+        assert!(latest.engine_outdated());
+        assert!(latest.control_outdated());
+
+        let parsed = parse_strata_version("strata v0.2.33 (build v0.1.82.)");
+        assert!(parsed.contains("0.2.33") && parsed.contains("0.1.82"));
+        assert!(!parsed.contains("v0.") && !parsed.ends_with('.'));
+    }
+
+    #[test]
+    fn test_inspect_strata_engine_dir_rejects_traversal_entrypoint() {
+        let td = std::env::temp_dir().join(format!(
+            "ai-launcher-strata-ep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&td);
+        let dir = td.join("0.1.82");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = td.join("evil");
+        std::fs::write(&outside, b"x").unwrap();
+        std::fs::write(
+            dir.join("engine-component.json"),
+            r#"{"entrypoint":"../evil","version":"0.1.82"}"#,
+        )
+        .unwrap();
+        assert!(inspect_strata_engine_dir(&dir, "strata").is_none());
+        let _ = std::fs::remove_dir_all(&td);
+    }
 }

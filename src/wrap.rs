@@ -218,7 +218,7 @@ fn rules() -> &'static Rules {
         st_ctx: Regex::new(r"context (\d+) cells.*?, ([\d.]+) GiB of VRAM free").unwrap(),
         st_warm: Regex::new(r"warmed up in ([\d.]+) s").unwrap(),
         st_model: Regex::new(r"\[strata\] the model is now (\S+) \(context (\d+) tokens\)").unwrap(),
-        st_ready: Regex::new(r"^ready: (http://\S+)").unwrap(),
+        st_ready: Regex::new(r"^\s*ready:\s*(https?://\S+)").unwrap(),
         st_req: Regex::new(
             r"\[strata\] request prompt (\d+) cached (\d+) output (\d+) prompt_read ([\d.]+) ms total ([\d.]+) ms prefill (\S+) tok/s decode (\S+) tok/s(?:, drafts accepted (\d+) of (\d+))?",
         )
@@ -529,6 +529,8 @@ fn run_wrapped(cmd: &[String]) -> i32 {
             let target = format!("-{}", pgid);
             let _ = crate::proc::hidden("kill")
                 .args(["-TERM", "--", &target])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .status();
             let mut alive = false;
             for _ in 0..12 {
@@ -536,6 +538,8 @@ fn run_wrapped(cmd: &[String]) -> i32 {
                 let _ = child.try_wait();
                 let st = crate::proc::hidden("kill")
                     .args(["-0", "--", &target])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status();
                 if !st.map(|s| s.success()).unwrap_or(false) {
                     alive = false;
@@ -547,6 +551,8 @@ fn run_wrapped(cmd: &[String]) -> i32 {
             if alive {
                 let _ = crate::proc::hidden("kill")
                     .args(["-KILL", "--", &target])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
                     .status();
             }
         }
@@ -605,11 +611,54 @@ fn pump<R: std::io::Read>(mut reader: BufReader<R>, state: Arc<Mutex<State>>, po
     }
 }
 
+/// 剥离终端 ANSI 转义序列（如颜色码 `\x1b[32m`），避免锚定正则匹配失败或污染日志输出。
+pub(crate) fn strip_ansi_escapes(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.as_bytes().contains(&0x1b) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != 0x07 {
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == 0x07 {
+                    i += 1;
+                }
+            } else if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
 fn process_line(raw: &[u8], state: &Arc<Mutex<State>>, poly: bool) {
     let r = rules();
     // 使用 from_utf8_lossy 防止 Windows GBK 报错或任意非法字节触发 InvalidData 提前断开管道
     let line_cow = String::from_utf8_lossy(raw);
-    let line = line_cow.trim_end_matches(['\r', '\n']);
+    let clean_cow = strip_ansi_escapes(line_cow.trim_end_matches(['\r', '\n']));
+    let line = clean_cow.as_ref();
     if line.is_empty() {
         return;
     }
@@ -921,5 +970,23 @@ mod tests {
         assert_eq!(tps("-inf"), "-inf");
         assert_eq!(tps("-12.3"), "-12.3");
         assert_eq!(tps("n/a"), "n/a");
+    }
+
+    #[test]
+    fn strip_ansi_escapes_and_https_ready_match() {
+        assert_eq!(
+            strip_ansi_escapes("\x1b[32mready:\x1b[0m https://127.0.0.1:8090"),
+            "ready: https://127.0.0.1:8090"
+        );
+        assert_eq!(
+            strip_ansi_escapes("\x1b]0;Strata\x07  ready: http://127.0.0.1:8090"),
+            "  ready: http://127.0.0.1:8090"
+        );
+        let r = rules();
+        let caps = r
+            .st_ready
+            .captures("  ready: https://127.0.0.1:8090")
+            .expect("带前导空格与 https 的 ready 行应命中");
+        assert_eq!(caps.get(1).map(|m| m.as_str()), Some("https://127.0.0.1:8090"));
     }
 }

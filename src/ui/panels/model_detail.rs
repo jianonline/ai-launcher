@@ -4,9 +4,8 @@ use super::model_form::ModelFormCtx;
 use crate::*;
 
 fn parse_tps_str(raw: &str) -> Option<f64> {
-    raw.split_whitespace()
-        .next()
-        .and_then(|s| s.parse::<f64>().ok())
+    super::telemetry_chart::parse_first_f32(raw)
+        .map(f64::from)
         .filter(|x| x.is_finite() && *x > 0.0)
 }
 

@@ -502,7 +502,28 @@ pub fn comfy_pure_args(root: &str) -> String {
         } else {
             let needs_quote = n.chars().any(|c| {
                 c.is_whitespace()
-                    || matches!(c, '&' | '|' | ';' | '(' | ')' | '<' | '>' | '^' | '$' | '`' | '"' | '\'' | '\\')
+                    || matches!(
+                        c,
+                        '&' | '|'
+                            | ';'
+                            | '('
+                            | ')'
+                            | '<'
+                            | '>'
+                            | '^'
+                            | '$'
+                            | '`'
+                            | '"'
+                            | '\''
+                            | '\\'
+                            | '*'
+                            | '?'
+                            | '['
+                            | ']'
+                            | '#'
+                            | '~'
+                            | '!'
+                    )
             });
             if needs_quote {
                 let esc = n

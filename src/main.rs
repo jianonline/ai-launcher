@@ -2039,8 +2039,10 @@ impl App {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, Mutex};
         if self.engine_action_busy()
+            || self.engine_job.running
             || self.tune_busy.load(Ordering::SeqCst)
             || self.strata_tune_busy.load(Ordering::SeqCst)
+            || self.ab_bench_busy.load(Ordering::SeqCst)
         {
             self.bench_msg = i18n::t("正在启动、切换、调优或测速中，请稍候").to_string();
             return;
@@ -2056,7 +2058,7 @@ impl App {
 
         let skey = script::script_key(&s);
         let all = self.scripts.clone();
-        // 先把将被基准测试主动停掉的脚本移出运行态跟踪，避免后台停机后误报「意外退出」
+        // 先把将被基准测试主动停掉的脚本与直启模型移出运行态跟踪，避免后台停机后误报「意外退出」
         for other in &all {
             if other.running || other.loading {
                 let k = script::script_key(other);
@@ -2064,6 +2066,8 @@ impl App {
                 self.launching.remove(&k);
             }
         }
+        self.was_running.retain(|k| !k.starts_with("m:"));
+        self.launching.retain(|k| !k.starts_with("m:"));
         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
         let handle = Arc::new(Mutex::new(None));
         let h2 = handle.clone();
@@ -2507,6 +2511,8 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        self.hub_dl_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(ref st) = self.chat_ui.streaming {
             st.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }

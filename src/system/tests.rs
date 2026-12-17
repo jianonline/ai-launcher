@@ -537,4 +537,42 @@ mod strata_probe_tests {
             assert_eq!(url, None);
         }
     }
+
+    #[test]
+    fn test_linux_hybrid_igpu_nvidia_fallback_and_comma_gpu_name() {
+        let nv_csv = "NVIDIA GeForce RTX 4090, 24GB, 4096, 24576, 61, 88, P0, 2520, 2610, 320.5, 450.0, 55, 4, 16";
+        let (vram, temp, util, ext) =
+            super::proc_gpu::parse_extended_nvidia_csv(nv_csv).expect("extended csv");
+        assert_eq!(ext.gpu_name, "NVIDIA GeForce RTX 4090, 24GB");
+        assert_eq!(vram, "4.0 / 24.0 GB");
+        assert_eq!(temp, Some(61.0));
+        assert_eq!(util, Some(88.0));
+        assert_eq!(ext.pcie_gen, Some(4));
+        assert_eq!(ext.pcie_width, Some(16));
+
+        // 核显 hwmon 仅上报温度（vram="?"）时仍应优先回退到 NVIDIA 独显读数
+        let st = super::proc_gpu::resolve_linux_gpu_status(
+            ("?".to_string(), "42°C".to_string(), "-".to_string()),
+            Some(nv_csv),
+        );
+        assert_eq!(st.vram, "4.0 / 24.0 GB");
+        assert_eq!(st.temp, "61°C");
+        assert_eq!(st.util, "88%");
+        assert_eq!(st.ext.gpu_name, "NVIDIA GeForce RTX 4090, 24GB");
+    }
+
+    #[test]
+    fn test_round10_proxy_empty_host_ifconfig_filter_and_annotated_comfy_version() {
+        assert!(!super::test_proxy("http://user@/").0);
+        assert!(!super::test_proxy("http://user@:7890").0);
+
+        let ifc = "en0: flags=8863\n\tinet 0.0.0.0 netmask 0x0\n\tinet 224.0.0.1 netmask 0xf0000000\n\tinet 192.168.50.10 netmask 0xffffff00\n";
+        assert_eq!(super::parse_ifconfig_ipv4(ifc), vec!["192.168.50.10".to_string()]);
+
+        let td = std::env::temp_dir().join(format!("ai_launcher_comfy_ann_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&td);
+        std::fs::write(td.join("comfyui_version.py"), "__version__: str = \"0.3.20\"\n").unwrap();
+        assert_eq!(super::comfyui_version(&td.to_string_lossy()), "0.3.20");
+        let _ = std::fs::remove_dir_all(&td);
+    }
 }

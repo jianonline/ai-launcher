@@ -56,8 +56,8 @@ impl Theme {
                 border: Color32::from_rgb(42, 48, 62),        // #2A303E 静默细边框
                 border_strong: Color32::from_rgb(58, 65, 84), // #3A4154 悬停/弹层边框
                 text: Color32::from_rgb(241, 245, 249),       // #F1F5F9 主文字
-                text_weak: Color32::from_rgb(148, 163, 184),  // #94A3B8 次要文字
-                text_muted: Color32::from_rgb(100, 116, 139), // #64748B 占位/副标题
+                text_weak: Color32::from_rgb(156, 170, 190),  // #9CAABE 次要文字
+                text_muted: Color32::from_rgb(122, 137, 158), // #7A899E 占位/副标题（≥4.8:1）
                 accent_soft: Color32::from_rgba_unmultiplied(99, 102, 241, 48),
             }
         } else {
@@ -72,8 +72,8 @@ impl Theme {
                 border: Color32::from_rgb(226, 230, 238),     // #E2E6EE 细边框
                 border_strong: Color32::from_rgb(203, 210, 223), // #CBD2DF 强调细边
                 text: Color32::from_rgb(24, 29, 39),          // #181D27 主文字
-                text_weak: Color32::from_rgb(100, 110, 126),  // #646E7E 次要文字
-                text_muted: Color32::from_rgb(139, 149, 167), // #8B95A7 副标题/占位符
+                text_weak: Color32::from_rgb(75, 85, 99),     // #4B5563 次要文字
+                text_muted: Color32::from_rgb(107, 114, 128), // #6B7280 副标题/占位符（≥4.5:1）
                 accent_soft: Color32::from_rgb(233, 235, 255),
             }
         }

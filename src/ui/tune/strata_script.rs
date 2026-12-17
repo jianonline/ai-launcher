@@ -229,7 +229,7 @@ impl App {
                 }
                 if ui
                     .small_button(i18n::t("Qwen4 DFlash2 加速"))
-                    .on_hover_text(i18n::t("Strata 0.2.29+ 可选 DFlash2 投机采样器（RTX 20+ 约占 0.8GB）：64k + int8 KV + dflash2"))
+                    .on_hover_text(i18n::t("Strata 0.2.33+（Control 0.1.82+，NVIDIA / Intel Arc）Qwen4 DFlash2 投机采样器（约占 0.8GB）：64k + int8 KV + dflash2"))
                     .clicked()
                 {
                     script::StrataScenePreset::Qwen4DFlash2.apply_to_strata_params(p);
@@ -371,20 +371,34 @@ impl App {
                     i18n::t("预测草稿"),
                     i18n::t("投机解码策略：用轻量草稿头/MTP 预先猜测后续 token 再并行校验，无损提升解码速度"),
                     |ui| {
-                        egui::ComboBox::from_id_salt("st_draft")
-                            .selected_text(draft_label)
-                            .show_ui(ui, |ui| {
-                                for (v, l) in [
-                                    ("", i18n::t("引擎默认")),
-                                    ("auto", i18n::t("自动（MTP/DFlash2）")),
-                                    ("dflash2", i18n::t("DFlash2")),
-                                    ("mtp", i18n::t("MTP")),
-                                    ("dfly", "Dfly (Hy4)"),
-                                    ("off", i18n::t("关闭")),
-                                ] {
-                                    ui.selectable_value(&mut p.drafting, v.to_string(), l);
-                                }
-                            });
+                        let cur_drafting = p.drafting.trim().to_ascii_lowercase();
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_id_salt("st_draft")
+                                .selected_text(draft_label)
+                                .show_ui(ui, |ui| {
+                                    for (v, l) in [
+                                        ("", i18n::t("引擎默认")),
+                                        ("auto", i18n::t("自动（MTP/DFlash2）")),
+                                        ("dflash2", i18n::t("DFlash2")),
+                                        ("mtp", i18n::t("MTP")),
+                                        ("dfly", "Dfly (Hy4)"),
+                                        ("off", i18n::t("关闭")),
+                                    ] {
+                                        if ui.selectable_label(cur_drafting == v, l).clicked() {
+                                            p.drafting = v.to_string();
+                                        }
+                                    }
+                                });
+                            if cur_drafting == "dflash2" {
+                                ui.label(
+                                    egui::RichText::new(i18n::t(
+                                        "Qwen4 需 Strata v0.2.33+（NVIDIA / Intel Arc）",
+                                    ))
+                                    .size(11.0)
+                                    .weak(),
+                                );
+                            }
+                        });
                     },
                 );
 
@@ -658,7 +672,14 @@ impl App {
             );
         }
         let trim_strata = |mut sp: script::StrataTuneParams| -> script::StrataTuneParams {
+            sp.context = sp.context.trim().to_string();
+            sp.parallel = sp.parallel.trim().to_string();
+            sp.draft = sp.draft.trim().to_string();
+            sp.draft_vocab = sp.draft_vocab.trim().to_string();
+            sp.mtp = sp.mtp.trim().to_string();
+            sp.split_engine = sp.split_engine.trim().to_string();
             sp.gpu = sp.gpu.trim().to_string();
+            sp.kv_offload = sp.kv_offload.trim().to_string();
             sp.kv_resident = sp.kv_resident.trim().to_string();
             sp.idle_unload = sp.idle_unload.trim().to_string();
             sp.ram_keep_gib = sp.ram_keep_gib.trim().to_string();

@@ -73,6 +73,8 @@ pub(crate) fn estimate_gpu_weight_bytes_with_resolved(
     resolved: Option<&script::ResolvedShardSummary>,
     file_size_of: impl Fn(&str) -> u64,
 ) -> (u64, u64) {
+    let is_strata = script::resolve_engine(m) == "strata";
+    let sh = if is_strata { "" } else { params.shard.trim() };
     let mut gpu_w = total_disk_bytes;
     let mut ram_tbl = 0u64;
     let mut main_shards_norm: Vec<String> = Vec::new();
@@ -101,9 +103,9 @@ pub(crate) fn estimate_gpu_weight_bytes_with_resolved(
                         // shard2 是常驻内存表并把它从 GPU 权重里拆出来。不再按「模型族 + 大小」
                         // 或「字节数相等」猜测——那会把正常的第二权重分片误判成 RAM 表，
                         // 导致显存低估（比高估更危险：用户以为跑得下、实际 OOM）。
-                        let sh_is_ram_shard2 = !params.shard.trim().is_empty()
-                            && is_ram_table_companion_path(&params.shard)
-                            && script::norm_path_cmp(&params.shard) == shard2_norm;
+                        let sh_is_ram_shard2 = !sh.is_empty()
+                            && is_ram_table_companion_path(sh)
+                            && script::norm_path_cmp(sh) == shard2_norm;
                         let named_ram = sh_is_ram_shard2
                             || [&params.ple_gguf, &params.ngram]
                                 .iter()
@@ -142,7 +144,6 @@ pub(crate) fn estimate_gpu_weight_bytes_with_resolved(
             }
         }
     }
-    let sh = params.shard.trim();
     if !sh.is_empty() {
         if is_ram_table_companion_path(sh) {
             let np = script::norm_path_cmp(sh);
@@ -222,10 +223,11 @@ pub(crate) fn estimate_gpu_weight_bytes(
     total_disk_bytes: u64,
     file_size_of: impl Fn(&str) -> u64,
 ) -> (u64, u64) {
+    let is_strata = script::resolve_engine(m) == "strata";
     let resolved = script::resolve_model_shards(
         &m.path,
         &m.shard_overrides,
-        &params.shard,
+        if is_strata { "" } else { &params.shard },
         &script::global_model_dirs(),
     );
     estimate_gpu_weight_bytes_with_resolved(m, params, total_disk_bytes, resolved.as_ref(), file_size_of)
@@ -419,6 +421,8 @@ pub(crate) fn recommend_optimal_params_with_strata_caps(
         } else {
             p.turbo.clear();
             p.kv_offload.clear();
+            p.fast_kernels = false;
+            p.kv_prealloc = false;
         }
         if headroom_gb >= 6.0 {
             p.ctx = "128k".to_string();
@@ -713,6 +717,48 @@ mod vram_tests {
         });
         assert_eq!(gpu_w, 20_000, "3 分片中通过 --shard 指定的 RAM 查表分片应从 GPU 权重扣除");
         assert_eq!(ram_tbl, 10_000);
+    }
+
+    #[test]
+    fn test_recommend_optimal_params_clears_inkling_bool_flags_on_non_inkling_strata() {
+        let base = ModelParams {
+            turbo: "turbo".to_string(),
+            kv_offload: "auto".to_string(),
+            fast_kernels: true,
+            kv_prealloc: true,
+            ..Default::default()
+        };
+        let (rec, _) = super::recommend_optimal_params_with_strata_caps(
+            &base,
+            12 * 1024 * 1024 * 1024,
+            false,
+            None,
+            24.0,
+            true,
+            false,
+            true,
+        );
+        assert!(rec.turbo.is_empty());
+        assert!(rec.kv_offload.is_empty());
+        assert!(!rec.fast_kernels);
+        assert!(!rec.kv_prealloc);
+    }
+
+    #[test]
+    fn test_estimate_gpu_weight_bytes_ignores_llama_shard_on_strata() {
+        let m = crate::model_store::LlamaModel {
+            name: "StrataWithStaleShard".into(),
+            path: "/models/qwen4.strata".into(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+        let params = ModelParams {
+            shard: "/models/extra-llama-shard.gguf".into(),
+            ..Default::default()
+        };
+        let (gpu_w, ram_tbl) = super::estimate_gpu_weight_bytes(&m, &params, 12_000, |_| 8_000);
+        assert_eq!(gpu_w, 12_000, "Strata 引擎不应把残留 llama --shard 累加进显存权重");
+        assert_eq!(ram_tbl, 0);
     }
 }
 

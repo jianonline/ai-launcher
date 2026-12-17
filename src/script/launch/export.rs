@@ -156,6 +156,19 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     }
 
     if is_strata {
+        let qwen4_env = match model.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
+            "main" => Some("1"),
+            "q4_lite" | "q4-lite" => Some("0"),
+            _ => None,
+        };
+        let rk_env = {
+            let t = model.params.ram_keep_gib.trim();
+            if t.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
+                Some(t)
+            } else {
+                None
+            }
+        };
         if let Some((cfg_path, work_dir, python, server_py)) = matched_strata {
             let cfg_raw = cfg_path.display().to_string();
             let cfg_clean = cfg_raw
@@ -211,19 +224,6 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 .join(" ");
             let clean_work_dir = work_dir.trim().replace(['\r', '\n'], "");
             let clean_python = python.trim().replace(['\r', '\n'], "");
-            let qwen4_env = match model.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
-                "main" => Some("1"),
-                "q4_lite" | "q4-lite" => Some("0"),
-                _ => None,
-            };
-            let rk_env = {
-                let t = model.params.ram_keep_gib.trim();
-                if t.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
-                    Some(t)
-                } else {
-                    None
-                }
-            };
             if is_win {
                 if let Some(val) = qwen4_env {
                     lines.push(format!("set \"STRATA_QWEN4_ON_MAIN={}\"", val));
@@ -299,6 +299,12 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 strata_bin.trim()
             };
             if is_win {
+                if let Some(val) = qwen4_env {
+                    lines.push(format!("set \"STRATA_QWEN4_ON_MAIN={}\"", val));
+                }
+                if let Some(rk) = rk_env {
+                    lines.push(format!("set \"STRATA_RAM_KEEP_GIB={}\"", bat_set_esc(rk)));
+                }
                 lines.push("set \"STRATA_ACCESS=local\"".to_string());
                 lines.push("if \"%LAN_HOST%\"==\"0.0.0.0\" set \"STRATA_ACCESS=lan\"".to_string());
                 lines.push("if \"%STRATA%\"==\"\" if exist \"%~dp0..\\strata-path.bat\" call \"%~dp0..\\strata-path.bat\"".to_string());
@@ -306,6 +312,12 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 // strata-path.bat 指向 control\bin\strata.cmd；在 cmd 中统一用 call 同时兼容 .cmd/.bat 与 .exe
                 lines.push(format!("call \"%STRATA%\" {}", joined_args));
             } else {
+                if let Some(val) = qwen4_env {
+                    lines.push(format!("export STRATA_QWEN4_ON_MAIN={}", val));
+                }
+                if let Some(rk) = rk_env {
+                    lines.push(format!("export STRATA_RAM_KEEP_GIB={}", sh_quote_arg(rk)));
+                }
                 lines.push("STRATA_ACCESS=local".to_string());
                 lines.push("if [ \"$LAN_HOST\" = \"0.0.0.0\" ]; then STRATA_ACCESS=lan; fi".to_string());
                 lines.push(format!(
@@ -650,6 +662,31 @@ mod launch_export_tests {
         let sh = std::fs::read_to_string(&sh_path).unwrap();
         assert!(sh.contains("# @port 8095"), "{sh}");
         assert!(sh.contains("PORT=\"${PORT:-8095}\""), "{sh}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_export_strata_direct_includes_qwen4_env_vars() {
+        let base = std::env::temp_dir().join(format!("ai_launcher_export_q4env_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut m = LlamaModel {
+            name: "Qwen4Direct".into(),
+            path: "/models/qwen4.strata".into(),
+            engine: "strata".into(),
+            port: "8295".into(),
+            ..Default::default()
+        };
+        m.params.qwen4_route = "main".into();
+        m.params.ram_keep_gib = "8".into();
+        let sh_path = super::export_model_to_script_with_strata_entry(&base, false, "", "strata", &m, None).unwrap();
+        let sh = std::fs::read_to_string(&sh_path).unwrap();
+        assert!(sh.contains("export STRATA_QWEN4_ON_MAIN=1"), "{sh}");
+        assert!(sh.contains("export STRATA_RAM_KEEP_GIB=8"), "{sh}");
+        let bat_path = super::export_model_to_script_with_strata_entry(&base, true, "", "strata", &m, None).unwrap();
+        let bat = std::fs::read_to_string(&bat_path).unwrap();
+        assert!(bat.contains("set \"STRATA_QWEN4_ON_MAIN=1\""), "{bat}");
+        assert!(bat.contains("set \"STRATA_RAM_KEEP_GIB=8\""), "{bat}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

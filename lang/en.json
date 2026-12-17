@@ -1962,5 +1962,12 @@
   "读取图片失败：{}": "Failed to read image: {}",
   "运行中不能删除，请先停止": "Cannot delete while running; stop it first",
   "附带图片": "Attach Image",
-  "需鉴权": "Auth Required"
+  "需鉴权": "Auth Required",
+  "清空缓存": "Clear Cache",
+  "已清空扫描文件指纹缓存": "Cleared scanned file digest cache",
+  "已缓存 {} 条指纹": "{} cached digests",
+  "匹配 {} / {}": "Matched {} / {}",
+  "重置筛选": "Reset Filters",
+  "请描述这张图片": "Please describe this image",
+  "请输入消息内容或附带图片": "Enter a message or attach an image"
 }

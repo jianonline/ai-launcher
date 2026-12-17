@@ -475,7 +475,7 @@ pub fn save_strata_params_to_config(
         set_group(&mut groups, flag, None);
     }
     match ctx_label_tokens(&p.context) {
-        Some(num) => {
+        Some(num) if num != "0" => {
             let flag = STRATA_CTX_FLAGS
                 .iter()
                 .find(|f| flag_present(&eff, f))
@@ -483,10 +483,10 @@ pub fn save_strata_params_to_config(
                 .unwrap_or_else(|| default_ctx_flag(obj, &eff));
             set_group(&mut groups, flag, Some(num));
         }
-        None if !p.context.trim().is_empty() => {
+        _ if !p.context.trim().is_empty() => {
             ignored.push("上下文".to_string());
         }
-        None => {}
+        _ => {}
     }
 
     // 并行槽
@@ -516,6 +516,10 @@ pub fn save_strata_params_to_config(
         match target_kv {
             Some(flag) => set_group(&mut groups, flag, Some(kv.to_string())),
             None => ignored.push("KV 缓存".to_string()),
+        }
+    } else {
+        for flag in STRATA_KV_FLAGS {
+            clear_base(&mut base_groups, &mut base_changed, flag);
         }
     }
 
@@ -769,21 +773,22 @@ pub fn load_strata_port_from_config(path: &Path) -> Option<String> {
     let scan_args = |key: &str| -> Option<String> {
         let arr = v.get(key)?.as_array()?;
         let strs: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
+        let mut found: Option<String> = None;
         for (i, tok) in strs.iter().enumerate() {
             let t = tok.trim();
             if t == "--port" {
                 if let Some(next) = strs.get(i + 1) {
                     if let Some(norm) = super::parse_valid_port(next) {
-                        return Some(norm);
+                        found = Some(norm);
                     }
                 }
             } else if let Some(val) = t.strip_prefix("--port=") {
                 if let Some(norm) = super::parse_valid_port(val) {
-                    return Some(norm);
+                    found = Some(norm);
                 }
             }
         }
-        None
+        found
     };
     if let Some(p) = scan_args("user_args").or_else(|| scan_args("args")) {
         return Some(p);
@@ -820,7 +825,7 @@ pub fn set_strata_config_port(path: &Path, port: &str) -> std::io::Result<()> {
             if let Some(arr) = obj.get_mut(key).and_then(|x| x.as_array_mut()) {
                 let mut i = 0usize;
                 while i < arr.len() {
-                    if let Some(s) = arr[i].as_str() {
+                    if let Some(s) = arr[i].as_str().map(str::trim) {
                         if s == "--port" && i + 1 < arr.len() {
                             arr[i + 1] = serde_json::Value::String(port_str.clone());
                             i += 2;
@@ -1126,6 +1131,20 @@ fn format_env_map(v: Option<&serde_json::Value>) -> String {
         .join("\n")
 }
 
+/// 从 Strata 0.2.33+ 配置 JSON 的顶层 `dflash2` 字段提取权重包路径（支持 `{"pack": "..."}` 对象或字符串）。
+fn extract_dflash2_pack_from_json(v: &serde_json::Value) -> Option<String> {
+    let d = v.get("dflash2")?;
+    if let Some(s) = d.as_str() {
+        let t = s.trim();
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    d.get("pack")
+        .and_then(|p| p.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// 读取 Strata 运行配置中的资源档位、显存预留、Qwen4 加载项与投机/专家缓存参数。
 pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
     let raw = std::fs::read_to_string(path).ok()?;
@@ -1164,7 +1183,9 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
             .to_string(),
         spec: flag_value(&eff, "--spec").unwrap_or_default(),
         spec_min_p: flag_value(&eff, "--spec-min-p").unwrap_or_default(),
-        dflash: flag_value(&eff, "--dflash").unwrap_or_default(),
+        dflash: flag_value(&eff, "--dflash")
+            .or_else(|| extract_dflash2_pack_from_json(&v))
+            .unwrap_or_default(),
         draft_conf: flag_value(&eff, "--draft-conf").unwrap_or_default(),
         draft_cap: flag_value(&eff, "--draft-cap").unwrap_or_default(),
         expert_cache: flag_value(&eff, "--expert-cache").unwrap_or_default(),
@@ -1303,7 +1324,10 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
             .map(str::to_string)
             .or_else(|| flag_value(&eff, "--mtp")),
     );
-    push("DFlash2", flag_value(&eff, "--dflash"));
+    push(
+        "DFlash2",
+        flag_value(&eff, "--dflash").or_else(|| extract_dflash2_pack_from_json(&v)),
+    );
     push(
         "N-gram",
         flag_value(&eff, "--ngram")
@@ -1561,10 +1585,36 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         clear_base(&mut base_groups, &mut base_changed, "--vram-reserve-mib");
     }
 
+    let dflash_trim = extra.dflash.trim();
+    let use_dflash2_obj = obj.contains_key("dflash2")
+        || (strata_cfg_is_qwen4_engine(obj)
+            && dflash_trim.to_ascii_lowercase().ends_with(".df2p"));
+    if use_dflash2_obj {
+        if dflash_trim.is_empty() {
+            obj.remove("dflash2");
+        } else {
+            match obj.get_mut("dflash2") {
+                Some(serde_json::Value::Object(m)) => {
+                    m.insert("pack".into(), serde_json::Value::String(dflash_trim.to_string()));
+                }
+                _ => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("pack".into(), serde_json::Value::String(dflash_trim.to_string()));
+                    if strata_cfg_is_qwen4_engine(obj) {
+                        m.insert("family".into(), serde_json::Value::String("qwen4".into()));
+                        m.insert("tap".into(), serde_json::Value::String("block-input".into()));
+                    }
+                    obj.insert("dflash2".into(), serde_json::Value::Object(m));
+                }
+            }
+        }
+        set_group(&mut groups, "--dflash", None);
+        clear_base(&mut base_groups, &mut base_changed, "--dflash");
+    }
+
     let mut cli_items: Vec<(&str, &str, bool)> = vec![
         ("--spec", extra.spec.as_str(), true),
         ("--spec-min-p", extra.spec_min_p.as_str(), true),
-        ("--dflash", extra.dflash.as_str(), true),
         ("--draft-conf", extra.draft_conf.as_str(), true),
         ("--draft-cap", extra.draft_cap.as_str(), true),
         ("--expert-cache", extra.expert_cache.as_str(), true),
@@ -1578,6 +1628,9 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         ("--native", extra.native_gguf.as_str(), false),
         ("--native-dense-gguf", extra.native_dense_gguf.as_str(), false),
     ];
+    if !use_dflash2_obj {
+        cli_items.push(("--dflash", extra.dflash.as_str(), true));
+    }
     if !ngram_top_only {
         cli_items.push(("--ngram", extra.ngram.as_str(), true));
     } else {
@@ -2779,11 +2832,17 @@ pub fn apply_strata_config_to_model(
     params.kv = sp.kv;
     params.drafting = sp.drafting;
     params.draft = sp.draft;
+    params.draft_vocab = sp.draft_vocab;
+    params.mtp = sp.mtp;
+    params.split_engine = sp.split_engine;
+    params.no_api_key = sp.no_api_key;
     params.turbo = sp.turbo;
     params.fast_kernels = sp.fast_kernels;
+    params.deterministic = sp.deterministic;
     params.kv_prealloc = sp.kv_prealloc;
     params.kv_offload = sp.kv_offload;
     params.kv_resident = sp.kv_resident;
+    params.tune_allow_small = sp.tune_allow_small;
     params.gpu = sp.gpu;
     params.idle_unload = sp.idle_unload;
     params.lazy_load = sp.lazy_load;
@@ -2823,7 +2882,7 @@ pub fn apply_strata_config_to_model(
             *mmproj = vc.mmproj.trim().to_string();
         }
     }
-    if params.api_key.trim().is_empty() {
+    if !params.no_api_key && params.api_key.trim().is_empty() {
         if let Some(k) = read_strata_config_api_key(cfg_path) {
             params.api_key = k;
         }

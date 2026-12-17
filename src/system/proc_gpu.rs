@@ -289,14 +289,14 @@ pub(super) fn read_gpu_util() -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// Linux GPU 状态合并：优先使用 AMD ROCm sysfs 有效读数，若全部缺失则解析 nvidia-smi CSV 回退。
+/// Linux GPU 状态合并：优先使用 AMD ROCm sysfs 有效显存读数；若 sysfs 仅采到核显温度/缺显存（`vram == "?"`），仍允许回退解析 `nvidia-smi` CSV，避免核显+NVIDIA 独显混合平台丢失独显监控。
 #[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
 pub(super) fn resolve_linux_gpu_status(
     sysfs: (String, String, String),
     nv_csv: Option<&str>,
 ) -> SystemStatus {
     let (vram, temp, util) = sysfs;
-    if vram != "?" || temp != "-" || util != "-" {
+    if vram != "?" {
         return SystemStatus {
             vram,
             temp,
@@ -309,10 +309,10 @@ pub(super) fn resolve_linux_gpu_status(
             vram: nv_vram,
             temp: max_temp
                 .map(|t| format!("{:.0}°C", t))
-                .unwrap_or_else(|| "-".to_string()),
+                .unwrap_or_else(|| temp.clone()),
             util: max_util
                 .map(|u| format!("{:.0}%", u))
-                .unwrap_or_else(|| "-".to_string()),
+                .unwrap_or_else(|| util.clone()),
             ext,
         };
     }
@@ -321,10 +321,18 @@ pub(super) fn resolve_linux_gpu_status(
             vram: nv_vram,
             temp: max_temp
                 .map(|t| format!("{:.0}°C", t))
-                .unwrap_or_else(|| "-".to_string()),
+                .unwrap_or_else(|| temp.clone()),
             util: max_util
                 .map(|u| format!("{:.0}%", u))
-                .unwrap_or_else(|| "-".to_string()),
+                .unwrap_or_else(|| util.clone()),
+            ext: HardwareExtra::default(),
+        };
+    }
+    if temp != "-" || util != "-" {
+        return SystemStatus {
+            vram,
+            temp,
+            util,
             ext: HardwareExtra::default(),
         };
     }
@@ -334,7 +342,7 @@ pub(super) fn resolve_linux_gpu_status(
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub(super) fn probe_linux_gpu() -> SystemStatus {
     let sysfs = (read_vram(), read_temp(), read_gpu_util());
-    if sysfs.0 != "?" || sysfs.1 != "-" || sysfs.2 != "-" {
+    if sysfs.0 != "?" {
         return resolve_linux_gpu_status(sysfs, None);
     }
     static NO_NV_UNTIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
@@ -512,7 +520,12 @@ pub(super) fn parse_windows_gpu_csv(out: &str) -> Option<(String, Option<f64>, O
                     cur_s.parse::<f64>(),
                     max_s.parse::<f64>(),
                 ) {
-                    if pl >= 5 && cur_clk > 0.0 && max_clk > cur_clk {
+                    if pl >= 5
+                        && cur_clk.is_finite()
+                        && max_clk.is_finite()
+                        && cur_clk > 0.0
+                        && max_clk > cur_clk
+                    {
                         u = (u * (cur_clk / max_clk)).clamp(0.0, 100.0);
                     }
                 }
@@ -566,59 +579,68 @@ pub(super) fn parse_extended_nvidia_csv(
         if parts.len() < 13 {
             continue;
         }
-        if ext.gpu_name.is_empty() && !parts[0].is_empty() && !parts[0].starts_with('[') {
-            ext.gpu_name = parts[0].to_string();
+        // `name` 列是唯一可能含逗号的字段；尾部 12 列固定为数值/状态字段，从右侧锚定避免列错位。
+        let base = parts.len() - 12;
+        let raw_name = parts[..base].join(", ");
+        if ext.gpu_name.is_empty() && !raw_name.is_empty() && !raw_name.starts_with('[') {
+            ext.gpu_name = raw_name;
         }
-        if let (Ok(used), Ok(total)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) {
+        let cols = &parts[base..];
+        if let (Ok(used), Ok(total)) = (cols[0].parse::<f64>(), cols[1].parse::<f64>()) {
             if used.is_finite() && total.is_finite() && used >= 0.0 && total > 0.0 {
                 sum_used += used / 1024.0;
                 sum_total += total / 1024.0;
                 cards += 1;
             }
         }
-        if let Ok(t) = parts[3].parse::<f64>() {
+        if let Ok(t) = cols[2].parse::<f64>() {
             if t.is_finite() {
                 max_temp = Some(max_temp.map_or(t, |prev| prev.max(t)));
             }
         }
-        if let Ok(raw_u) = parts[4].parse::<f64>() {
+        if let Ok(raw_u) = cols[3].parse::<f64>() {
             if raw_u.is_finite() {
                 let mut u = raw_u.clamp(0.0, 100.0);
-                let plevel = parts[5]
+                let plevel = cols[4]
                     .trim()
                     .strip_prefix(['P', 'p'])
                     .and_then(|d| d.parse::<u32>().ok());
                 if let (Some(pl), Ok(cur_clk), Ok(max_clk)) = (
                     plevel,
-                    parts[6].parse::<f64>(),
-                    parts[7].parse::<f64>(),
+                    cols[5].parse::<f64>(),
+                    cols[6].parse::<f64>(),
                 ) {
-                    if pl >= 5 && cur_clk > 0.0 && max_clk > cur_clk {
+                    if pl >= 5
+                        && cur_clk.is_finite()
+                        && max_clk.is_finite()
+                        && cur_clk > 0.0
+                        && max_clk > cur_clk
+                    {
                         u = (u * (cur_clk / max_clk)).clamp(0.0, 100.0);
                     }
                 }
                 max_util = Some(max_util.map_or(u, |prev| prev.max(u)));
             }
         }
-        if ext.clock_mhz.is_none() {
-            ext.clock_mhz = opt_u32(parts.get(6));
+        if let Some(clk) = opt_u32(cols.get(5)) {
+            ext.clock_mhz = Some(ext.clock_mhz.map_or(clk, |prev| prev.max(clk)));
         }
-        if let Some(pw) = opt_finite_f32(parts.get(8)) {
+        if let Some(pw) = opt_finite_f32(cols.get(7)) {
             sum_power_w += pw;
             any_power = true;
         }
-        if let Some(plim) = opt_finite_f32(parts.get(9)) {
+        if let Some(plim) = opt_finite_f32(cols.get(8)) {
             sum_limit_w += plim;
             any_limit = true;
         }
-        if let Some(fan) = opt_u32(parts.get(10)) {
+        if let Some(fan) = opt_u32(cols.get(9)) {
             ext.fan_pct = Some(ext.fan_pct.map_or(fan.min(100), |p| p.max(fan.min(100))));
         }
         if ext.pcie_gen.is_none() {
-            ext.pcie_gen = opt_u32(parts.get(11));
+            ext.pcie_gen = opt_u32(cols.get(10));
         }
         if ext.pcie_width.is_none() {
-            ext.pcie_width = opt_u32(parts.get(12));
+            ext.pcie_width = opt_u32(cols.get(11));
         }
     }
     if cards == 0 && max_temp.is_none() && max_util.is_none() {
