@@ -1208,24 +1208,25 @@ llamacpp:kv_cache_tokens 3481
             path: "/models/qwen4-35b-a3b-compact-v3.strata".to_string(),
             ..Default::default()
         };
+        // Strata 0.2.34：STRATA_QWEN4_ON_MAIN 已退役（全系固定主引擎），旧 qwen4_route 一律不再注入，只保留 RAM 预留
         m.params.qwen4_route = "main".to_string();
         m.params.ram_keep_gib = "4".to_string();
         let args = launch::build_strata_direct_args(&m, "8192", false);
         let joined = args.join(" ");
-        assert!(joined.contains("--set STRATA_QWEN4_ON_MAIN=1"), "{joined}");
+        assert!(!joined.contains("STRATA_QWEN4_ON_MAIN"), "退役变量不得再注入: {joined}");
         assert!(joined.contains("--set STRATA_RAM_KEEP_GIB=4"), "{joined}");
 
         m.params.qwen4_route = "q4_lite".to_string();
         m.params.ram_keep_gib = "invalid".to_string();
         let args2 = launch::build_strata_direct_args(&m, "8192", false);
         let joined2 = args2.join(" ");
-        assert!(joined2.contains("--set STRATA_QWEN4_ON_MAIN=0"), "{joined2}");
+        assert!(!joined2.contains("STRATA_QWEN4_ON_MAIN"), "退役变量不得再注入: {joined2}");
         assert!(!joined2.contains("STRATA_RAM_KEEP_GIB"), "{joined2}");
 
-        // 2. 启动脚本解析与写回往返
+        // 2. 启动脚本解析与写回往返：旧脚本里残留的 --set STRATA_QWEN4_ON_MAIN 不再读成路由，写回时顺手清掉
         let script = "@echo off\r\n\"%STRATA%\" launch --model qwen4 --context 64k --set STRATA_QWEN4_ON_MAIN=1 --set STRATA_RAM_KEEP_GIB=6\r\n";
         let parsed = StrataTuneParams::from_content(script);
-        assert_eq!(parsed.qwen4_route, "main");
+        assert!(parsed.qwen4_route.is_empty(), "旧路由键不再读回");
         assert_eq!(parsed.ram_keep_gib, "6");
 
         let mut next = parsed.clone();
@@ -1233,7 +1234,8 @@ llamacpp:kv_cache_tokens 3481
         next.ram_keep_gib.clear();
         let updated = apply_strata_tune(script, &next);
         let reparsed = StrataTuneParams::from_content(&updated);
-        assert_eq!(reparsed.qwen4_route, "q4_lite");
+        assert!(reparsed.qwen4_route.is_empty());
+        assert!(!updated.contains("STRATA_QWEN4_ON_MAIN"), "{updated}");
         assert!(reparsed.ram_keep_gib.is_empty(), "{updated}");
 
         // 3. strata-*.json env 读写与 Qwen4 v3 .strata 白名单识别
@@ -1254,7 +1256,8 @@ llamacpp:kv_cache_tokens 3481
             sp.ram_keep_gib = "4".to_string();
             tune::save_strata_params_to_config(&cfg_v3, &sp).unwrap();
             let reloaded = tune::load_strata_params_from_config(&cfg_v3).unwrap();
-            assert_eq!(reloaded.qwen4_route, "main");
+            // Strata 0.2.34：路由已退役，保存/读取都不再保留 qwen4_route；RAM 预留照常往返
+            assert!(reloaded.qwen4_route.is_empty());
             assert_eq!(reloaded.ram_keep_gib, "4");
 
             sp.qwen4_route.clear();
@@ -1288,33 +1291,22 @@ llamacpp:kv_cache_tokens 3481
         ];
         // Strata 0.2.32 非 AMD 包：目录仍在 shapes/q4_lite，但仅含主引擎 strata.exe、无 strata-q4-lite
         let unified_0232 = vec![mk_eng("strata-q4-lite", "q4_lite", "strata.exe")];
-        let r_unified = tune::resolve_qwen4_strata_route("q4_lite", &unified_0232);
-        assert_eq!(r_unified.env_val, Some("1"));
-        assert_eq!(r_unified.resolved_component, "strata-engine");
-        assert!(r_unified.fallback_note.is_some());
-
-        // 指定 main 但仅装 q4_lite -> 自动回落到 q4_lite (0)
-        let r1 = tune::resolve_qwen4_strata_route("main", &only_q4);
-        assert_eq!(r1.env_val, Some("0"));
-        assert_eq!(r1.resolved_component, "strata-q4-lite");
-        assert!(r1.fallback_note.is_some());
-
-        // 指定 q4_lite 但仅装主引擎 -> 自动回落到 main (1)
-        let r2 = tune::resolve_qwen4_strata_route("q4_lite", &only_main);
-        assert_eq!(r2.env_val, Some("1"));
-        assert_eq!(r2.resolved_component, "strata-engine");
-        assert!(r2.fallback_note.is_some());
-
-        // 自动模式但仅装主引擎 -> 路由到 main (1) 并提示回落
-        let r3 = tune::resolve_qwen4_strata_route("", &only_main);
-        assert_eq!(r3.env_val, Some("1"));
-        assert_eq!(r3.resolved_component, "strata-engine");
-        assert!(r3.fallback_note.is_some());
-
-        // 两个组件都装时 -> 自动模式交由 Strata 决定，无回落提示
-        let r4 = tune::resolve_qwen4_strata_route("", &both);
-        assert_eq!(r4.env_val, None);
-        assert!(r4.fallback_note.is_none());
+        // Strata 0.2.34：strata-q4-lite 与 STRATA_QWEN4_ON_MAIN 已彻底移除，无论请求什么路由、装了什么引擎，
+        // 一律固定走主引擎 strata-engine，永不输出环境变量；仅请求旧 q4_lite 路由时附自动改道提示
+        for (req, engines) in [
+            ("q4_lite", &unified_0232),
+            ("main", &only_q4),
+            ("q4_lite", &only_main),
+            ("", &only_main),
+            ("", &both),
+            ("main", &only_main),
+        ] {
+            let r = tune::resolve_qwen4_strata_route(req, engines);
+            assert_eq!(r.env_val, None, "0.2.34 不得再输出 STRATA_QWEN4_ON_MAIN (req={req:?})");
+            assert_eq!(r.resolved_component, "strata-engine", "req={req:?}");
+            let wants_retired_lite = matches!(req, "q4_lite" | "q4-lite");
+            assert_eq!(r.fallback_note.is_some(), wants_retired_lite, "req={req:?}");
+        }
 
         // Strata -> llama.cpp 自动回落判定
         if let Some(tmp) = test_tmp_dir("strata_llama_fb") {

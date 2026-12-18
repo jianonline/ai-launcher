@@ -2423,7 +2423,8 @@ mod tests {
         assert!(apply_router_preset(&mut m, "offload", &[]));
         assert_eq!(m.params.ctx, "64k");
         assert_eq!(m.params.kv, "q4_0");
-        assert_eq!(m.params.qwen4_route, "main");
+        // Strata 0.2.34：Qwen4 固定主引擎，推荐预设不再写已退役的 qwen4_route，只保留 RAM 预留兜底
+        assert!(m.params.qwen4_route.is_empty(), "旧路由不得再被预设写入");
         assert_eq!(m.params.ram_keep_gib, "4");
 
         assert!(apply_router_preset(&mut m, "dflash2", &[]));

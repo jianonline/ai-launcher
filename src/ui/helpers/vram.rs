@@ -411,6 +411,8 @@ pub(crate) fn recommend_optimal_params_with_strata_caps(
 
     let summary = if is_strata {
         p.parallel = "1".to_string();
+        // Strata 0.2.34：Qwen4 全系固定走主引擎 strata，路由字段已退役，推荐配参顺手清掉旧残留
+        p.qwen4_route.clear();
         if p.drafting.trim().is_empty() {
             p.drafting = "auto".to_string();
         }
@@ -429,8 +431,6 @@ pub(crate) fn recommend_optimal_params_with_strata_caps(
             p.kv = "int8".to_string();
             if allow_strata_inkling_flags {
                 p.kv_offload = "auto".to_string();
-            } else {
-                p.qwen4_route.clear();
             }
             p.kv_resident.clear();
             if allow_strata_inkling_flags {
@@ -443,8 +443,6 @@ pub(crate) fn recommend_optimal_params_with_strata_caps(
             p.kv = "q4_0".to_string();
             if allow_strata_inkling_flags {
                 p.kv_offload = "auto".to_string();
-            } else {
-                p.qwen4_route.clear();
             }
             p.kv_resident.clear();
             if allow_strata_inkling_flags {
@@ -466,14 +464,11 @@ pub(crate) fn recommend_optimal_params_with_strata_caps(
             if has_mmproj && !p.vision.trim().eq_ignore_ascii_case("off") {
                 p.vision = "cpu".to_string();
             }
+            // Qwen4（非 Inkling 兼容引擎）本就固定在主引擎 strata：显存吃紧时只需给系统内存预留一个下限，
+            // 不再写已退役的 qwen4_route / STRATA_QWEN4_ON_MAIN
             let use_qwen4_main = !allow_strata_inkling_flags && headroom_gb < 0.0;
-            if use_qwen4_main {
-                p.qwen4_route = "main".to_string();
-                if p.ram_keep_gib.trim().is_empty() {
-                    p.ram_keep_gib = "4".to_string();
-                }
-            } else if !allow_strata_inkling_flags {
-                p.qwen4_route.clear();
+            if use_qwen4_main && p.ram_keep_gib.trim().is_empty() {
+                p.ram_keep_gib = "4".to_string();
             }
             if use_qwen4_main {
                 crate::tf!(
@@ -616,8 +611,10 @@ mod vram_tests {
     fn test_recommend_optimal_params_qwen4_main_offload_and_clear() {
         let base = ModelParams::default();
         // 16G 显存跑 18G Qwen4 模型（headroom < 0）-> 推荐主引擎 RAM 卸载 + 4G 预留
+        let mut stale = base.clone();
+        stale.qwen4_route = "main".to_string();
         let (tight, desc) = super::recommend_optimal_params_with_strata_caps(
-            &base,
+            &stale,
             18 * 1024 * 1024 * 1024,
             false,
             None,
@@ -626,11 +623,12 @@ mod vram_tests {
             false,
             false,
         );
-        assert_eq!(tight.qwen4_route, "main");
+        // Strata 0.2.34 起不再设已退役的路由字段，只保留 RAM 预留兜底；旧残留即使传进来也会被清掉
+        assert!(tight.qwen4_route.is_empty(), "推荐配参不得再写旧 qwen4_route");
         assert_eq!(tight.ram_keep_gib, "4");
         assert!(desc.contains("主引擎") || desc.contains("main-engine"), "{desc}");
 
-        // 显存紧平衡（16G 跑 13.5G 模型，headroom 处于 0..2.5 之间）-> 同样应清除残留主引擎路由
+        // 显存紧平衡（16G 跑 13.5G 模型，headroom 处于 0..2.5 之间）-> 路由残留继续为空
         let (mid, _) = super::recommend_optimal_params_with_strata_caps(
             &tight,
             (13.5 * 1024.0 * 1024.0 * 1024.0) as u64,

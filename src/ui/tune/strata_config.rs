@@ -88,7 +88,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(i18n::t(
-                                "此配置仍指向旧版 strata-q4-lite；Strata 0.2.32+ 非 AMD 已并入主引擎，可运行 strata models move-to-main 零下载迁移",
+                                "此配置仍指向旧版 strata-q4-lite；Strata 0.2.34 起全平台（含 AMD）只保留主引擎 strata，保存、调优或启动时会自动迁移（先备份为 .bak）",
                             ))
                             .size(11.5)
                             .color(theme::readable_accent(theme::WARN, th.dark)),
@@ -924,13 +924,14 @@ impl App {
         let Some(reloaded) = script::load_strata_params_from_config(cfg_path) else {
             return;
         };
+        // Strata 0.2.34：路由字段已退役，只同步仍有效的 RAM 预留与投机模式；旧 qwen4_route 残留一律清空
         if let Some(ref mut sp) = self.strata_params {
-            sp.qwen4_route = reloaded.qwen4_route.clone();
+            sp.qwen4_route.clear();
             sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
             sp.drafting = reloaded.drafting.clone();
         }
         if let Some(ref mut sp) = self.strata_params_saved {
-            sp.qwen4_route = reloaded.qwen4_route.clone();
+            sp.qwen4_route.clear();
             sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
             sp.drafting = reloaded.drafting.clone();
         }
@@ -942,7 +943,7 @@ impl App {
                 .as_deref()
                 .is_some_and(|k| k == mkey || k.starts_with(&prefix))
             {
-                self.m_edit.qwen4_route = reloaded.qwen4_route.clone();
+                self.m_edit.qwen4_route.clear();
                 self.m_edit.ram_keep_gib = reloaded.ram_keep_gib.clone();
                 self.m_edit.drafting = reloaded.drafting.clone();
             }
@@ -955,7 +956,6 @@ impl App {
                 let prev = self.model_store.models[idx].clone();
                 let mut changed = apply_strata_env_to_model_params(
                     &mut self.model_store.models[idx].params,
-                    &reloaded.qwen4_route,
                     &reloaded.ram_keep_gib,
                 );
                 if self.model_store.models[idx].params.drafting != reloaded.drafting {
@@ -1534,12 +1534,12 @@ impl App {
 
 fn apply_strata_env_to_model_params(
     params: &mut model_store::ModelParams,
-    qwen4_route: &str,
     ram_keep_gib: &str,
 ) -> bool {
     let mut changed = false;
-    if params.qwen4_route != qwen4_route {
-        params.qwen4_route = qwen4_route.to_string();
+    // Strata 0.2.34：STRATA_QWEN4_ON_MAIN 已退役，同步时顺手清掉模型库里残留的旧路由值
+    if !params.qwen4_route.is_empty() {
+        params.qwen4_route.clear();
         changed = true;
     }
     if params.ram_keep_gib != ram_keep_gib {
@@ -1556,12 +1556,15 @@ mod strata_config_tests {
     #[test]
     fn test_apply_strata_env_to_model_params_tracks_changes() {
         let mut p = crate::model_store::ModelParams::default();
-        assert!(!apply_strata_env_to_model_params(&mut p, "", ""));
-        assert!(apply_strata_env_to_model_params(&mut p, "main", "6"));
-        assert_eq!(p.qwen4_route, "main");
+        assert!(!apply_strata_env_to_model_params(&mut p, ""));
+        assert!(apply_strata_env_to_model_params(&mut p, "6"));
         assert_eq!(p.ram_keep_gib, "6");
-        assert!(!apply_strata_env_to_model_params(&mut p, "main", "6"));
-        assert!(apply_strata_env_to_model_params(&mut p, "q4_lite", "6"));
-        assert_eq!(p.qwen4_route, "q4_lite");
+        assert_eq!(p.qwen4_route, "");
+        assert!(!apply_strata_env_to_model_params(&mut p, "6"));
+        // 旧模型库残留的路由值在同步时被清掉，且视为有变更
+        p.qwen4_route = "main".into();
+        assert!(apply_strata_env_to_model_params(&mut p, "6"));
+        assert_eq!(p.qwen4_route, "");
+        assert_eq!(p.ram_keep_gib, "6");
     }
 }

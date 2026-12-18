@@ -156,11 +156,7 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     }
 
     if is_strata {
-        let qwen4_env = match model.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
-            "main" => Some("1"),
-            "q4_lite" | "q4-lite" => Some("0"),
-            _ => None,
-        };
+        // Strata 0.2.34 起不再导出 STRATA_QWEN4_ON_MAIN（已退役，全系固定走主引擎 strata）
         let rk_env = {
             let t = model.params.ram_keep_gib.trim();
             if t.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
@@ -225,9 +221,6 @@ pub(crate) fn export_model_to_script_with_strata_entry(
             let clean_work_dir = work_dir.trim().replace(['\r', '\n'], "");
             let clean_python = python.trim().replace(['\r', '\n'], "");
             if is_win {
-                if let Some(val) = qwen4_env {
-                    lines.push(format!("set \"STRATA_QWEN4_ON_MAIN={}\"", val));
-                }
                 if let Some(rk) = rk_env {
                     lines.push(format!("set \"STRATA_RAM_KEEP_GIB={}\"", bat_set_esc(rk)));
                 }
@@ -239,9 +232,6 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 }
                 lines.push(format!("{} {}", bat_quote_arg(&clean_python.replace('%', "%%")), joined_args));
             } else {
-                if let Some(val) = qwen4_env {
-                    lines.push(format!("export STRATA_QWEN4_ON_MAIN={}", val));
-                }
                 if let Some(rk) = rk_env {
                     lines.push(format!("export STRATA_RAM_KEEP_GIB={}", sh_quote_arg(rk)));
                 }
@@ -299,9 +289,6 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 strata_bin.trim()
             };
             if is_win {
-                if let Some(val) = qwen4_env {
-                    lines.push(format!("set \"STRATA_QWEN4_ON_MAIN={}\"", val));
-                }
                 if let Some(rk) = rk_env {
                     lines.push(format!("set \"STRATA_RAM_KEEP_GIB={}\"", bat_set_esc(rk)));
                 }
@@ -312,9 +299,6 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                 // strata-path.bat 指向 control\bin\strata.cmd；在 cmd 中统一用 call 同时兼容 .cmd/.bat 与 .exe
                 lines.push(format!("call \"%STRATA%\" {}", joined_args));
             } else {
-                if let Some(val) = qwen4_env {
-                    lines.push(format!("export STRATA_QWEN4_ON_MAIN={}", val));
-                }
                 if let Some(rk) = rk_env {
                     lines.push(format!("export STRATA_RAM_KEEP_GIB={}", sh_quote_arg(rk)));
                 }
@@ -666,27 +650,32 @@ mod launch_export_tests {
     }
 
     #[test]
-    fn test_export_strata_direct_includes_qwen4_env_vars() {
+    fn test_export_strata_direct_omits_retired_qwen4_route_env_and_keeps_ram_keep() {
         let base = std::env::temp_dir().join(format!("ai_launcher_export_q4env_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let mut m = LlamaModel {
-            name: "Qwen4Direct".into(),
-            path: "/models/qwen4.strata".into(),
-            engine: "strata".into(),
-            port: "8295".into(),
-            ..Default::default()
-        };
-        m.params.qwen4_route = "main".into();
-        m.params.ram_keep_gib = "8".into();
-        let sh_path = super::export_model_to_script_with_strata_entry(&base, false, "", "strata", &m, None).unwrap();
-        let sh = std::fs::read_to_string(&sh_path).unwrap();
-        assert!(sh.contains("export STRATA_QWEN4_ON_MAIN=1"), "{sh}");
-        assert!(sh.contains("export STRATA_RAM_KEEP_GIB=8"), "{sh}");
-        let bat_path = super::export_model_to_script_with_strata_entry(&base, true, "", "strata", &m, None).unwrap();
-        let bat = std::fs::read_to_string(&bat_path).unwrap();
-        assert!(bat.contains("set \"STRATA_QWEN4_ON_MAIN=1\""), "{bat}");
-        assert!(bat.contains("set \"STRATA_RAM_KEEP_GIB=8\""), "{bat}");
+        for route in ["main", "q4_lite"] {
+            let mut m = LlamaModel {
+                name: "Qwen4Direct".into(),
+                path: "/models/qwen4.strata".into(),
+                engine: "strata".into(),
+                port: "8295".into(),
+                ..Default::default()
+            };
+            // 旧模型库记录里可能仍存着 qwen4_route（含 q4_lite 别名）；0.2.34 起导出脚本不得再写 STRATA_QWEN4_ON_MAIN
+            m.params.qwen4_route = route.into();
+            m.params.ram_keep_gib = "8".into();
+            let sh_path = super::export_model_to_script_with_strata_entry(&base, false, "", "strata", &m, None).unwrap();
+            let sh = std::fs::read_to_string(&sh_path).unwrap();
+            assert!(!sh.contains("STRATA_QWEN4_ON_MAIN"), "{sh}");
+            assert!(sh.contains("export STRATA_RAM_KEEP_GIB=8"), "{sh}");
+            let bat_path = super::export_model_to_script_with_strata_entry(&base, true, "", "strata", &m, None).unwrap();
+            let bat = std::fs::read_to_string(&bat_path).unwrap();
+            assert!(!bat.contains("STRATA_QWEN4_ON_MAIN"), "{bat}");
+            assert!(bat.contains("set \"STRATA_RAM_KEEP_GIB=8\""), "{bat}");
+            let _ = std::fs::remove_file(&sh_path);
+            let _ = std::fs::remove_file(&bat_path);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -766,7 +766,7 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct StrataTuneParams {
     pub context: String,        // --context 8k..512k（空=引擎默认）
-    pub parallel: String,       // --parallel 1..64（空=引擎按显卡决定）
+    pub parallel: String,       // --parallel 1..64（空=引擎按显卡决定）；Strata 0.2.34+ Qwen4 运行配置写主引擎 --batch N
     pub kv: String,             // --kv int8/q4_0/k8v4/fp8/k8v8/fp16（空=引擎默认）
     pub drafting: String,       // --drafting auto/mtp/dflash2/dfly/off（空=引擎默认）
     pub draft: String,          // --draft on/off（Inkling-2-Mini DFlash 2 强制开关）
@@ -784,7 +784,7 @@ pub struct StrataTuneParams {
     pub kv_prealloc: bool,      // --set STRATA_INK_KV_PREALLOC=1（启动时预分配全部 KV）
     pub kv_offload: String,     // --set kv-offload=auto|on|off（空=默认）
     pub tune_allow_small: bool, // --tune-allow-small（调参允许轻微改措辞项）
-    pub qwen4_route: String,    // ""(自动) | "main"(STRATA_QWEN4_ON_MAIN=1) | "q4_lite"(STRATA_QWEN4_ON_MAIN=0)
+    pub qwen4_route: String,    // 已退役（Strata 0.2.34 移除 STRATA_QWEN4_ON_MAIN 与 strata-q4-lite）；字段仅为旧脚本/旧 JSON 只读兼容保留，恒不写出
     pub ram_keep_gib: String,   // --set STRATA_RAM_KEEP_GIB=<N>（专家卸载时预留系统内存 GiB）
 }
 
@@ -881,15 +881,9 @@ impl StrataTuneParams {
         let lazy_load = has_flag("--lazy")
             || get_set("lazy-load") == "1"
             || get_set("lazy-load").eq_ignore_ascii_case("true");
-        let qwen4_route = match get_set("STRATA_QWEN4_ON_MAIN")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "1" | "true" | "on" | "yes" => "main".to_string(),
-            "0" | "false" | "off" | "no" => "q4_lite".to_string(),
-            _ => String::new(),
-        };
+        // Strata 0.2.34 起 STRATA_QWEN4_ON_MAIN 已退役：旧脚本里残留的 --set 不再被当成路由读回，
+        // qwen4_route 恒为空；下一次 apply_strata_tune 会把旧键一并清掉。
+        let qwen4_route = String::new();
         let ram_keep_gib = get_set("STRATA_RAM_KEEP_GIB");
 
         StrataTuneParams {
@@ -1172,13 +1166,9 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         }
     }
 
-    // Strata 0.2.30+ Qwen4 引擎路由与系统内存预留
+    // Strata 0.2.34 起 STRATA_QWEN4_ON_MAIN 已彻底退役：只清理旧脚本里残留的 --set，不再写入任何值；
+    // 系统内存预留 STRATA_RAM_KEEP_GIB 仍然有效。
     out = remove_set_key_non_comment(&out, "STRATA_QWEN4_ON_MAIN");
-    match p.qwen4_route.trim().to_ascii_lowercase().as_str() {
-        "main" => out = insert_after_launch(&out, "--set STRATA_QWEN4_ON_MAIN=1"),
-        "q4_lite" | "q4-lite" => out = insert_after_launch(&out, "--set STRATA_QWEN4_ON_MAIN=0"),
-        _ => {}
-    }
     out = remove_set_key_non_comment(&out, "STRATA_RAM_KEEP_GIB");
     let rk = p.ram_keep_gib.trim();
     if !rk.is_empty() && rk.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) {
@@ -1361,7 +1351,7 @@ pub enum StrataScenePreset {
     Qwen4Mtp,
     /// Strata 0.2.29+ DFlash2 投机采样器：64k + int8 KV + dflash2 + 单并发
     Qwen4DFlash2,
-    /// Strata 0.2.30+ Qwen4 主引擎 RAM 卸载：64k + q4_0 KV + mtp + STRATA_QWEN4_ON_MAIN=1 + 预留 4 GiB RAM
+    /// Qwen4 主引擎 RAM 卸载：64k + q4_0 KV + mtp + 预留 4 GiB RAM（Strata 0.2.34 起全系固定走主引擎，不再写路由变量）
     Qwen4MainOffload,
     /// 64k 上下文 + int8 KV + 4 并行槽 + KV 自动卸载
     MultiSlot,
@@ -1400,7 +1390,7 @@ impl StrataScenePreset {
                 p.kv = "q4_0".to_string();
                 p.drafting = "mtp".to_string();
                 p.parallel = "1".to_string();
-                p.qwen4_route = "main".to_string();
+                p.qwen4_route.clear();
                 p.ram_keep_gib = "4".to_string();
             }
             Self::MultiSlot => {
@@ -1444,7 +1434,7 @@ impl StrataScenePreset {
                 p.kv = "q4_0".to_string();
                 p.drafting = "mtp".to_string();
                 p.parallel = "1".to_string();
-                p.qwen4_route = "main".to_string();
+                p.qwen4_route.clear();
                 p.ram_keep_gib = "4".to_string();
             }
             Self::MultiSlot => {
@@ -1643,7 +1633,6 @@ pub fn apply_model_preset_to_strata(
         (&mut params.kv_resident, &p.kv_resident),
         (&mut params.turbo, &p.turbo),
         (&mut params.kv_offload, &p.kv_offload),
-        (&mut params.qwen4_route, &p.qwen4_route),
         (&mut params.ram_keep_gib, &p.ram_keep_gib),
     ] {
         let v = src.trim();
@@ -1651,6 +1640,8 @@ pub fn apply_model_preset_to_strata(
             *dst = v.to_string();
         }
     }
+    // 0.2.34 起路由已退役：旧预设里残留的 qwen4_route 不再带入脚本参数
+    params.qwen4_route.clear();
     params.no_api_key = p.no_api_key;
     params.lazy_load = p.lazy_load;
     params.fast_kernels = p.fast_kernels;
@@ -1716,7 +1707,8 @@ pub fn strata_params_to_model_params(p: &StrataTuneParams) -> crate::model_store
         kv_prealloc: p.kv_prealloc,
         kv_offload: p.kv_offload.trim().to_string(),
         tune_allow_small: p.tune_allow_small,
-        qwen4_route: p.qwen4_route.trim().to_string(),
+        // 路由已退役（Strata 0.2.34）：新预设不再保存 qwen4_route
+        qwen4_route: String::new(),
         ram_keep_gib: p.ram_keep_gib.trim().to_string(),
         ..Default::default()
     }
@@ -1808,7 +1800,6 @@ fn write_strata_params_into(
         (&mut dst_params.kv_resident, &sp.kv_resident),
         (&mut dst_params.turbo, &sp.turbo),
         (&mut dst_params.kv_offload, &sp.kv_offload),
-        (&mut dst_params.qwen4_route, &sp.qwen4_route),
         (&mut dst_params.ram_keep_gib, &sp.ram_keep_gib),
     ] {
         let v = src.trim();
@@ -1816,6 +1807,8 @@ fn write_strata_params_into(
             *dst = v.to_string();
         }
     }
+    // 0.2.34 起路由已退役：同步脚本参数时顺带清掉模型库里残留的旧 qwen4_route
+    dst_params.qwen4_route.clear();
     dst_params.no_api_key = sp.no_api_key;
     if sp.no_api_key {
         dst_params.api_key.clear();
@@ -1970,21 +1963,35 @@ mod round2_tests {
         };
         let out = apply_strata_tune(script, &p);
         assert!(out.contains("\"launch\" "), "应保留原有引号包裹的 launch: {out}");
-        assert!(out.contains("--set STRATA_QWEN4_ON_MAIN=0"), "got: {out}");
+        // Strata 0.2.34：旧路由值（含 q4-lite 别名）不再写出任何 STRATA_QWEN4_ON_MAIN，只保留 RAM 预留
+        assert!(!out.contains("STRATA_QWEN4_ON_MAIN"), "got: {out}");
         assert!(out.contains("--set STRATA_RAM_KEEP_GIB=4"), "got: {out}");
 
-        let mut mp = crate::model_store::ModelParams::default();
+        // 旧脚本里残留的 --set STRATA_QWEN4_ON_MAIN 再套一次调参会/被清掉，且不再从脚本读回路由
+        let legacy = "#!/usr/bin/env bash\nstrata launch --model qwen4 --set STRATA_QWEN4_ON_MAIN=1 --set STRATA_QWEN4_ON_MAIN=0\n";
+        let parsed_legacy = StrataTuneParams::from_content(legacy);
+        assert!(parsed_legacy.qwen4_route.is_empty());
+        let cleaned = apply_strata_tune(legacy, &StrataTuneParams::default());
+        assert!(!cleaned.contains("STRATA_QWEN4_ON_MAIN"), "{cleaned}");
+
+        let mut mp = crate::model_store::ModelParams {
+            qwen4_route: "q4_lite".into(),
+            ..Default::default()
+        };
         StrataScenePreset::Qwen4MainOffload.apply_to_model_params(&mut mp);
         assert_eq!(mp.ctx, "64k");
         assert_eq!(mp.kv, "q4_0");
-        assert_eq!(mp.qwen4_route, "main");
+        assert!(mp.qwen4_route.is_empty(), "预设不得再写旧路由");
         assert_eq!(mp.ram_keep_gib, "4");
 
-        let mut sp = StrataTuneParams::default();
+        let mut sp = StrataTuneParams {
+            qwen4_route: "main".into(),
+            ..Default::default()
+        };
         StrataScenePreset::Qwen4MainOffload.apply_to_strata_params(&mut sp);
         assert_eq!(sp.context, "64k");
         assert_eq!(sp.kv, "q4_0");
-        assert_eq!(sp.qwen4_route, "main");
+        assert!(sp.qwen4_route.is_empty());
         assert_eq!(sp.ram_keep_gib, "4");
     }
 
@@ -2023,7 +2030,7 @@ mod round2_tests {
         let parsed = StrataTuneParams::from_content(
             "strata launch --model qwen4 --set strata_qwen4_on_main=1 --set STRATA_RAM_KEEP_GIB=6 --set KV-OFFLOAD=auto",
         );
-        assert_eq!(parsed.qwen4_route, "main");
+        assert!(parsed.qwen4_route.is_empty(), "0.2.34 起旧 --set STRATA_QWEN4_ON_MAIN 不再被读成路由");
         assert_eq!(parsed.ram_keep_gib, "6");
         assert_eq!(parsed.kv_offload, "auto");
 

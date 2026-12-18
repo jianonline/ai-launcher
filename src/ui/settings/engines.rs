@@ -572,9 +572,9 @@ impl App {
             }
             if has_primary || has_standalone_q4 {
                 let merge_note = if has_standalone_q4 {
-                    i18n::t("检测到独立 strata-q4-lite 分引擎（AMD HIP 平台或 0.2.31 旧版保留）；NVIDIA / Intel / Mac 在 Strata 0.2.32+ 已将 Qwen4 并入主引擎，v0.2.33+（Control 0.1.82+）进一步支持 NVIDIA / Intel Arc 的 Qwen4 DFlash2。")
+                    i18n::t("检测到旧版 strata-q4-lite 独立引擎（旧版 AMD HIP 安装的遗留文件）；Strata 0.2.34 起已全平台移除该二进制与 STRATA_QWEN4_ON_MAIN，Qwen4 统一由主引擎 strata 运行，旧文件可删除，相关配置会自动迁移。")
                 } else {
-                    i18n::t("Strata 0.2.32+（NVIDIA / Intel / Mac）已将 Qwen4 并入统一主引擎，v0.2.33+（Control 0.1.82+）支持 NVIDIA / Intel Arc 的 Qwen4 DFlash2；其余特殊系列引擎仍按需放入 components/shapes/<系列>/engine。")
+                    i18n::t("Strata 0.2.34 起全平台（含 AMD HIP）Qwen4 统一固定走主引擎 strata（不再有 strata-q4-lite 与 STRATA_QWEN4_ON_MAIN）；旧版独立分引擎的路由与并发/显存参数会在保存、调优或启动时自动迁移。其余特殊系列引擎仍按需放入 components/shapes/<系列>/engine。")
                 };
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);

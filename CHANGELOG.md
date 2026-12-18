@@ -5,6 +5,30 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.6] - 2026-12-19
+
+### 简体中文
+
+#### 重大适配 (Breaking Adaptation)
+- **Strata 0.2.34 适配：Qwen4 全平台统一主引擎 (`src/script/tune/{strata_cfg,strata_series,mod}.rs`, `src/script/launch/{direct,export}.rs`, `src/router.rs`, `src/ui/*`)**：
+  - Strata `v0.2.34` 彻底移除 `strata-q4-lite` 二进制与 `STRATA_QWEN4_ON_MAIN` 环境变量（含 AMD HIP 平台），Qwen4 全系固定由主引擎 `strata` 运行；启动、导出脚本与推荐预设不再注入/写出路由变量，旧值一律忽略并在下次写回时清理。
+  - 旧配置自动迁移：读取或保存 `strata-*.json` 时，旧 `strata-q4-lite` exe 改写为主引擎（`component:strata-q4-lite/...` → `component:strata`，裸名 `strata-q4-lite.exe` → `strata.exe`），缺失 `arch` 时补 `qwen4exp_q4_lite`；`env.STRATA_QWEN4_ON_MAIN` 删键（env 删空移除整段）；Qwen4 并发参数 `--parallel N` / 顶层 `parallel` 统一转成主引擎 `--batch N`（非 Qwen4 引擎仍写 `--parallel`）；旧 `--vram-reserve N` 剥离并按需转写为 `--vram-reserve-mib N`（保留 `--vram-reserve-mib` 原值）；首次迁移自动在同目录留 `*.bak` 备份（不覆盖既有备份），修复函数一并应用迁移。
+  - 高级项同步加固：Strata 高级页并发槽保存后同步刷新 `--batch` 快照，防止旧快照把刚写的 `--batch` 当空值清掉；`save_strata_extra_to_config` 跳过退役 env 行并顺手清 `--vram-reserve`；`STRATA_RAM_KEEP_GIB` 注入保留不变。
+  - UI 全面更新：调参页/模型页移除「Qwen4 引擎路由」切换，改为「固定主引擎 strata」标识；并发槽提示更新为「Qwen4 写主引擎 `--batch N`，其他引擎写 `--parallel`」；引擎页文案更新为 0.2.34 全平台统一主引擎（旧独立引擎仅提示可删除遗留文件）；模型详情不再显示路由徽标；推荐配参不再写 `qwen4_route`，低显存时仅保留 `STRATA_RAM_KEEP_GIB` 兜底。
+- **回归测试与静态检查**：新增 Strata 0.2.34 迁移回归测试（值级/文件级/幂等/备份/非 Strata JSON 不动/读取不改盘/extra env 退役行跳过/非 Qwen4 仍写 `--parallel` 等 6 例）；全量 `cargo test`（397 passed / 0 failed）通过。
+
+### English
+
+#### Breaking Adaptation
+- **Strata 0.2.34 adaptation: unified main engine for Qwen4 (`src/script/tune/{strata_cfg,strata_series,mod}.rs`, `src/script/launch/{direct,export}.rs`, `src/router.rs`, `src/ui/*`)**:
+  - Strata `v0.2.34` removes the `strata-q4-lite` binary and the `STRATA_QWEN4_ON_MAIN` env var on every platform (including AMD HIP); Qwen4 always runs on the main `strata` engine. Launch, script export and recommendation presets no longer inject the retired route var, and stale values are ignored and cleaned on the next save.
+  - Automatic legacy-config migration on load/save of `strata-*.json`: old `strata-q4-lite` exe rewritten to the main engine, missing `arch` stamped as `qwen4exp_q4_lite`; `env.STRATA_QWEN4_ON_MAIN` dropped (empty `env` removed); Qwen4 concurrency `--parallel N` / top-level `parallel` converted to main-engine `--batch N` (non-Qwen4 engines keep `--parallel`); legacy `--vram-reserve N` stripped and converted to `--vram-reserve-mib N` when the layer lacks it; the first migration leaves a `*.bak` backup (existing backups untouched), and the args repair applies the same migration.
+  - Hardened advanced-config sync: the concurrency slot save now refreshes the `--batch` snapshot so a stale snapshot cannot wipe it; `save_strata_extra_to_config` skips the retired env line and clears legacy `--vram-reserve`; `STRATA_RAM_KEEP_GIB` injection is unchanged.
+  - UI refresh: tuning/model pages drop the Qwen4 engine-route picker in favor of a fixed-main-engine badge; the concurrency hint explains Qwen4 writes main-engine `--batch N` while other engines use `--parallel`; the engines page documents the 0.2.34 unified main engine; model detail no longer shows route badges; recommendation presets no longer write `qwen4_route`, keeping only the `STRATA_RAM_KEEP_GIB` fallback under low VRAM.
+- **Regression & static checks**: new Strata 0.2.34 migration regression tests (value/file level, idempotence, backup, non-Strata JSON untouched, read-only loads, retired env line skipping, non-Qwen4 keeps `--parallel`, 6 cases); full `cargo test` (397 passed / 0 failed) green.
+
+---
+
 ## [v1.5.5] - 2026-12-17
 
 ### 简体中文

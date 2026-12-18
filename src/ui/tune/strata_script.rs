@@ -333,8 +333,8 @@ impl App {
                 tune_row(
                     ui,
                     lw,
-                    i18n::t("并行槽"),
-                    i18n::t("同时处理的并发请求槽位数；单人使用建议 1 或自动，槽位越多显存占用越高"),
+                    i18n::t("并发槽"),
+                    i18n::t("同时处理的并发请求数；单人使用建议 1 或自动。Qwen4 固定走主引擎，写入主引擎 --batch N；其他引擎写 --parallel"),
                     |ui| {
                         egui::ComboBox::from_id_salt("st_parallel")
                             .selected_text(par_label)
@@ -392,7 +392,7 @@ impl App {
                             if cur_drafting == "dflash2" {
                                 ui.label(
                                     egui::RichText::new(i18n::t(
-                                        "Qwen4 需 Strata v0.2.33+（NVIDIA / Intel Arc）",
+                                        "Qwen4 需 Strata v0.2.33+；v0.2.34+ 全平台（含 AMD）统一主引擎",
                                     ))
                                     .size(11.0)
                                     .weak(),
@@ -550,25 +550,8 @@ impl App {
                     },
                 );
 
-                tune_row(
-                    ui,
-                    lw,
-                    i18n::t("Qwen4 引擎路由 (STRATA_QWEN4_ON_MAIN)"),
-                    i18n::t("Strata 0.2.32+：NVIDIA/Intel/Mac 已并入主引擎（STRATA_QWEN4_ON_MAIN=0 不再生效）；仅 AMD HIP 保留 strata-q4-lite 可切换主引擎/独立引擎"),
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (v, l) in [
-                                ("", i18n::t("自动")),
-                                ("main", i18n::t("主引擎 RAM 卸载")),
-                                ("q4_lite", i18n::t("q4-lite 独立")),
-                            ] {
-                                if theme::pill(ui, l, super::model_strata::qwen4_route_matches(&p.qwen4_route, v)).clicked() {
-                                    p.qwen4_route = v.to_string();
-                                }
-                            }
-                        });
-                    },
-                );
+                // Strata 0.2.34 起移除 strata-q4-lite 与 STRATA_QWEN4_ON_MAIN：Qwen4 全平台固定走主引擎 strata，
+                // 不再提供引擎路由切换（旧配置里的路由值由迁移函数清理）。
 
                 tune_row(
                     ui,
@@ -699,6 +682,9 @@ impl App {
                                 self.strata_extra_saved.env_vars = fresh_extra.env_vars;
                                 self.strata_extra_cfg.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode.clone();
                                 self.strata_extra_saved.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode;
+                                // 并发槽与高级页的 --batch 是同一个底层参数：同步快照，避免高级页下次保存把刚写的 --batch 当空值清掉
+                                self.strata_extra_cfg.batch = fresh_extra.batch.clone();
+                                self.strata_extra_saved.batch = fresh_extra.batch;
                             }
                             invalidate_strata_cfg_companions_cache(&cfg);
                             invalidate_matched_strata_cfg_cache();
@@ -752,6 +738,9 @@ impl App {
                             self.strata_extra_saved.env_vars = fresh_extra.env_vars;
                             self.strata_extra_cfg.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode.clone();
                             self.strata_extra_saved.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode;
+                            // 同上：并发槽写主引擎 --batch 后同步高级页快照，防止被旧的空 batch 覆盖
+                            self.strata_extra_cfg.batch = fresh_extra.batch.clone();
+                            self.strata_extra_saved.batch = fresh_extra.batch;
                         }
                         self.clear_tune_autosave_retry();
                         invalidate_strata_cfg_companions_cache(&cfg);

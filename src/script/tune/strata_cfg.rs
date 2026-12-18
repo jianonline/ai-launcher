@@ -252,7 +252,9 @@ fn gpu_value_to_string(v: &serde_json::Value) -> Option<String> {
 /// 读运行配置里的实际引擎参数（args + user_args + 顶层字段），映射回启动器 UI 的字段。
 pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let v = parse_json_str(&raw).ok()?;
+    let mut v = parse_json_str(&raw).ok()?;
+    // 读入时先做内存级迁移（不落盘）：旧 --parallel / 顶层 parallel 归一到 --batch，旧 exe/env 按 0.2.34 语义看待
+    migrate_legacy_qwen4_config_value(&mut v);
     let args = json_arg_list(v.get("args"));
     let user = json_arg_list(v.get("user_args"));
     let eff = effective_args(&args, &user);
@@ -264,7 +266,15 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
             break;
         }
     }
-    p.parallel = flag_value(&eff, "--parallel").unwrap_or_default();
+    // Strata 0.2.34：Qwen4 固定走主引擎，并发槽存在主引擎 --batch N 里；兼容读旧 --parallel 与顶层 parallel
+    let is_qwen4_main = v.as_object().is_some_and(|o| {
+        strata_cfg_is_qwen4_engine(o) && !strata_cfg_is_inkling_engine(o)
+    });
+    p.parallel = if is_qwen4_main {
+        flag_value(&eff, "--batch").unwrap_or_default()
+    } else {
+        flag_value(&eff, "--parallel").unwrap_or_default()
+    };
     for flag in STRATA_KV_FLAGS {
         if let Some(v) = flag_value(&eff, flag) {
             p.kv = v;
@@ -302,19 +312,7 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
         .unwrap_or_default();
     p.lazy_load = v.get("lazy_load").and_then(|x| x.as_bool()).unwrap_or(false);
     if let Some(env_obj) = v.get("env").and_then(|x| x.as_object()) {
-        if let Some(val) = env_obj.get("STRATA_QWEN4_ON_MAIN") {
-            let s = match val {
-                serde_json::Value::String(s) => s.trim().to_ascii_lowercase(),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                _ => String::new(),
-            };
-            p.qwen4_route = match s.as_str() {
-                "1" | "true" | "on" | "yes" => "main".to_string(),
-                "0" | "false" | "off" | "no" => "q4_lite".to_string(),
-                _ => String::new(),
-            };
-        }
+        // STRATA_QWEN4_ON_MAIN 自 Strata 0.2.34 起彻底退役：不再读回 qwen4_route，p.qwen4_route 恒为空
         if let Some(val) = env_obj.get("STRATA_RAM_KEEP_GIB") {
             let s = match val {
                 serde_json::Value::String(s) => s.trim().to_string(),
@@ -414,6 +412,8 @@ fn strata_cfg_is_inkling_engine(obj: &serde_json::Map<String, serde_json::Value>
 fn incompatible_user_flags_for(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> &'static [&'static str] {
+    // `--vram-reserve` 是旧 strata-q4-lite 专属 flag，主引擎不认识（报 unknown argument），
+    // 显存预留统一走 `--vram-reserve-mib` / 顶层 `vram_reserve_mib`；这里兜底剥离。
     if strata_cfg_is_q4_lite_standalone(obj) {
         &[
             "--kv-offload",
@@ -422,6 +422,7 @@ fn incompatible_user_flags_for(
             "--turbo-max",
             "--fast-kernels",
             "--kv-prealloc",
+            "--vram-reserve",
         ]
     } else if strata_cfg_is_qwen4_engine(obj) && !strata_cfg_is_inkling_engine(obj) {
         &[
@@ -430,10 +431,255 @@ fn incompatible_user_flags_for(
             "--turbo-max",
             "--fast-kernels",
             "--kv-prealloc",
+            "--vram-reserve",
         ]
     } else {
         &[]
     }
+}
+
+/// 归一化 exe 字段后判断是否指向已退役的独立 `strata-q4-lite` 二进制/组件。
+fn exe_is_legacy_q4_lite(exe: &str) -> bool {
+    let norm = exe.trim().replace('\\', "/").to_ascii_lowercase();
+    if norm == "component:strata-q4-lite" || norm.starts_with("component:strata-q4-lite/") {
+        return true;
+    }
+    let base = norm.rsplit('/').next().unwrap_or("");
+    base == "strata-q4-lite" || base == "strata-q4-lite.exe"
+}
+
+/// 旧 `strata-q4-lite` exe → 统一主引擎 `component:strata`（保持分隔符/盘符风格，仅替换文件名或组件名）。
+fn migrated_strata_exe(exe: &str) -> String {
+    let trimmed = exe.trim();
+    let norm = trimmed.replace('\\', "/").to_ascii_lowercase();
+    if norm == "component:strata-q4-lite" || norm.starts_with("component:strata-q4-lite/") {
+        return "component:strata".to_string();
+    }
+    let base = norm.rsplit('/').next().unwrap_or("");
+    if base == "strata-q4-lite" || base == "strata-q4-lite.exe" {
+        let suffix = if base.ends_with(".exe") { "strata.exe" } else { "strata" };
+        if let Some(idx) = trimmed.rfind(['/', '\\']) {
+            return format!("{}{}", &trimmed[..=idx], suffix);
+        }
+        return suffix.to_string();
+    }
+    "component:strata".to_string()
+}
+
+/// Strata 0.2.34 旧配置值的原地迁移（不碰磁盘，供读路径与写路径共用）：
+/// - `exe: "component:strata-q4-lite..."` → `"component:strata"`；
+/// - `env.STRATA_QWEN4_ON_MAIN` 直接删键（env 删空后连 `env` 一起移除）；
+/// - Qwen4 主引擎：旧 `--parallel N` → `--batch N`，顶层 `"parallel": N` → 主引擎 `--batch N`（显式已有 --batch 时不重复写）；
+/// - Qwen4 主引擎：剥离旧 `--vram-reserve`（保留 `--vram-reserve-mib`）；
+/// - `drafting` 与 `qwen4_mtp_mode` 不一致时以 `drafting` 为准同步（与保存语义一致）；
+/// - 仅对含 `args` 数组的 Strata 运行配置生效，其他 JSON 原样不动。返回是否发生改动。
+pub(crate) fn migrate_legacy_qwen4_config_value(v: &mut serde_json::Value) -> bool {
+    let Some(obj) = v.as_object_mut() else {
+        return false;
+    };
+    if !obj.get("args").is_some_and(|a| a.is_array()) {
+        return false;
+    }
+    let mut changed = false;
+    let was_legacy_exe = obj
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .is_some_and(exe_is_legacy_q4_lite);
+    if was_legacy_exe {
+        let new_exe = obj
+            .get("exe")
+            .and_then(|s| s.as_str())
+            .map(migrated_strata_exe)
+            .unwrap_or_else(|| "component:strata".to_string());
+        obj.insert("exe".to_string(), serde_json::Value::String(new_exe));
+        // 旧 strata-q4-lite 只服务 Qwen4；若旧配置只靠 exe 标识型号（arch 为空），迁移后补回 arch，
+        // 否则后续按主引擎规则保存/修复时会把 Qwen4 误判成其他兼容引擎，放回不支持的 --kv-offload/--turbo。
+        let arch_missing = obj
+            .get("arch")
+            .and_then(|a| a.as_str())
+            .is_none_or(|a| a.trim().is_empty());
+        if arch_missing {
+            obj.insert(
+                "arch".to_string(),
+                serde_json::Value::String("qwen4exp_q4_lite".to_string()),
+            );
+        }
+        changed = true;
+    }
+    let is_q4_main = was_legacy_exe
+        || (strata_cfg_is_qwen4_engine(obj) && !strata_cfg_is_inkling_engine(obj));
+
+    // 1) 退役环境变量：STRATA_QWEN4_ON_MAIN（其余 env 键原样保留）
+    let mut env_touched = false;
+    if let Some(env_map) = obj.get_mut("env").and_then(|x| x.as_object_mut()) {
+        if env_map.remove("STRATA_QWEN4_ON_MAIN").is_some() {
+            changed = true;
+            env_touched = true;
+        }
+    }
+    if env_touched
+        && obj
+            .get("env")
+            .and_then(|x| x.as_object())
+            .is_some_and(|m| m.is_empty())
+    {
+        obj.remove("env");
+    }
+
+    let args = json_arg_list(obj.get("args"));
+    let user = json_arg_list(obj.get("user_args"));
+    let mut base_groups = arg_groups(&args);
+    let mut user_groups = arg_groups(&user);
+    let mut base_changed = false;
+    let mut user_changed = false;
+
+    if is_q4_main {
+        // 2) 旧并发 flag --parallel → 主引擎 --batch（同层已有 --batch 时直接丢弃旧 --parallel）
+        let rename_parallel = |groups: &mut Vec<Vec<String>>, present: bool, batch: bool| -> bool {
+            if !present {
+                return false;
+            }
+            if batch {
+                groups.retain(|g| group_flag(g) != Some("--parallel"));
+            } else {
+                for g in groups.iter_mut() {
+                    if group_flag(g) == Some("--parallel") {
+                        g[0] = "--batch".to_string();
+                    }
+                }
+            }
+            true
+        };
+        if rename_parallel(&mut base_groups, flag_present(&args, "--parallel"), flag_present(&args, "--batch")) {
+            base_changed = true;
+        }
+        if rename_parallel(&mut user_groups, flag_present(&user, "--parallel"), flag_present(&user, "--batch")) {
+            user_changed = true;
+        }
+
+        // 3) 顶层 "parallel": N → --batch N（仅当生效参数里还没有 --batch 时补写进基础 args）
+        let top_parallel = obj.get("parallel").and_then(|x| match x {
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            serde_json::Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            _ => None,
+        });
+        if let Some(raw_par) = top_parallel {
+            obj.remove("parallel");
+            changed = true;
+            if let Ok(n) = raw_par.parse::<u32>() {
+                if n >= 1 {
+                    let has_batch = base_groups.iter().any(|g| group_flag(g) == Some("--batch"))
+                        || user_groups.iter().any(|g| group_flag(g) == Some("--batch"));
+                    if !has_batch {
+                        base_groups.push(vec!["--batch".to_string(), n.to_string()]);
+                        base_changed = true;
+                    }
+                }
+            }
+        }
+
+        // 4) 旧 strata-q4-lite 专属 --vram-reserve（GiB）主引擎不认：若该层没有 --vram-reserve-mib，
+        //    把数值原样转成 --vram-reserve-mib 保留用户设定，否则直接剥离（--vram-reserve-mib 不动）。
+        let convert_vram_reserve =
+            |groups: &mut Vec<Vec<String>>, layer_changed: &mut bool| {
+                let has_mib = groups
+                    .iter()
+                    .any(|g| group_flag(g) == Some("--vram-reserve-mib"));
+                let mut replaced = false;
+                if !has_mib {
+                    for g in groups.iter_mut() {
+                        if group_flag(g) == Some("--vram-reserve")
+                            && g.len() >= 2
+                            && !g[1].trim().is_empty()
+                            && g[1].trim().chars().all(|c| c.is_ascii_digit())
+                        {
+                            g[0] = "--vram-reserve-mib".to_string();
+                            replaced = true;
+                        }
+                    }
+                }
+                let before = groups.len();
+                groups.retain(|g| group_flag(g) != Some("--vram-reserve"));
+                *layer_changed |= replaced || groups.len() != before;
+            };
+        convert_vram_reserve(&mut base_groups, &mut base_changed);
+        convert_vram_reserve(&mut user_groups, &mut user_changed);
+    }
+
+    let to_values = |gs: &[Vec<String>]| -> Vec<serde_json::Value> {
+        gs.iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect()
+    };
+    if base_changed {
+        let flat = to_values(&base_groups);
+        obj.insert("args".to_string(), serde_json::Value::Array(flat.clone()));
+        if obj.contains_key("args_written") {
+            obj.insert("args_written".to_string(), serde_json::Value::Array(flat));
+        }
+        changed = true;
+    }
+    if user_changed {
+        let flat = to_values(&user_groups);
+        obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
+        changed = true;
+    }
+
+    // 5) drafting ↔ qwen4_mtp_mode 同步（off→off / mtp→on / auto|dflash2→auto）
+    if let (Some(dr), Some(mode)) = (
+        obj.get("drafting")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_ascii_lowercase()),
+        obj.get("qwen4_mtp_mode")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_ascii_lowercase()),
+    ) {
+        let want = match dr.as_str() {
+            "off" => Some("off"),
+            "mtp" => Some("on"),
+            "auto" | "dflash2" => Some("auto"),
+            _ => None,
+        };
+        if let Some(want) = want {
+            if want != mode {
+                obj.insert(
+                    "qwen4_mtp_mode".to_string(),
+                    serde_json::Value::String(want.to_string()),
+                );
+                changed = true;
+            }
+        }
+    }
+
+    changed
+}
+
+/// 把旧 Strata 0.2.33 及更早的运行配置就地迁移到 0.2.34 语义：先在同目录留一份 `*.bak`（已有 .bak 不覆盖，
+/// 保住最初旧配置），再用原子写（临时文件 + rename）更新 JSON。返回是否落盘成功。
+pub(crate) fn migrate_legacy_qwen4_config(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(mut v) = parse_json_str(&raw) else {
+        return false;
+    };
+    if !migrate_legacy_qwen4_config_value(&mut v) {
+        return false;
+    }
+    let mut bak_os = path.as_os_str().to_os_string();
+    bak_os.push(".bak");
+    let bak = std::path::PathBuf::from(bak_os);
+    if !bak.exists() && std::fs::copy(path, &bak).is_err() {
+        return false;
+    }
+    let Ok(out) = serde_json::to_string_pretty(&v) else {
+        return false;
+    };
+    crate::config::atomic_write(path, format!("{}\n", out).as_bytes()).is_ok()
 }
 
 /// 将用户修改后的通用参数写入 `strata-*.json`（`user_args` 与顶层字段）。
@@ -452,6 +698,8 @@ pub fn save_strata_params_to_config(
             "不是 Strata 运行配置（缺少 args 数组）",
         ));
     }
+    // Strata 0.2.34：先把旧配置值迁到新语义（exe / env / --parallel→--batch / 顶层 parallel / --vram-reserve），再按表单写回
+    migrate_legacy_qwen4_config_value(&mut v);
     let obj = v.as_object_mut().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
     })?;
@@ -469,6 +717,8 @@ pub fn save_strata_params_to_config(
             *changed = true;
         }
     };
+    // Strata 0.2.34 起 Qwen4 全系（含 AMD）固定走主引擎 strata：并发槽写主引擎的 --batch N；其他引擎仍写 --parallel
+    let is_qwen4_main_concurrency = strata_cfg_is_qwen4_engine(obj) && !strata_cfg_is_inkling_engine(obj);
 
     // 上下文：沿用配置里已有的 flag 名（各引擎/注入器写法不同）
     for flag in STRATA_CTX_FLAGS {
@@ -489,17 +739,32 @@ pub fn save_strata_params_to_config(
         _ => {}
     }
 
-    // 并行槽
-    set_group(&mut groups, "--parallel", None);
+    // 并行槽：Qwen4 主引擎写 --batch N（并清掉旧 --parallel）；Inkling 等仍用 --parallel
     let par = p.parallel.trim();
-    if !par.is_empty() {
-        if par.parse::<u32>().is_ok_and(|n| n >= 1) {
-            set_group(&mut groups, "--parallel", Some(par.to_string()));
+    if is_qwen4_main_concurrency {
+        set_group(&mut groups, "--parallel", None);
+        clear_base(&mut base_groups, &mut base_changed, "--parallel");
+        set_group(&mut groups, "--batch", None);
+        if !par.is_empty() {
+            if par.parse::<u32>().is_ok_and(|n| n >= 1) {
+                set_group(&mut groups, "--batch", Some(par.to_string()));
+            } else {
+                ignored.push("并行槽".to_string());
+            }
         } else {
-            ignored.push("并行槽".to_string());
+            clear_base(&mut base_groups, &mut base_changed, "--batch");
         }
     } else {
-        clear_base(&mut base_groups, &mut base_changed, "--parallel");
+        set_group(&mut groups, "--parallel", None);
+        if !par.is_empty() {
+            if par.parse::<u32>().is_ok_and(|n| n >= 1) {
+                set_group(&mut groups, "--parallel", Some(par.to_string()));
+            } else {
+                ignored.push("并行槽".to_string());
+            }
+        } else {
+            clear_base(&mut base_groups, &mut base_changed, "--parallel");
+        }
     }
 
     // KV 格式：配置里已有哪种写法就写哪种，未知架构不瞎猜，已知架构按架构默认 flag
@@ -675,33 +940,15 @@ pub fn save_strata_params_to_config(
         ignored.push("预测草稿 (--drafting)".to_string());
     }
 
-    // Strata 0.2.30+ Qwen4 引擎路由与内存预留（顶层 env 对象，保留其他 env 键）
+    // 系统内存预留（顶层 env 对象，保留其他 env 键）。
+    // Strata 0.2.34 起 STRATA_QWEN4_ON_MAIN 已彻底退役：直接删键、不再写 1/0，也忽略模型库里残留的旧 qwen4_route 字段。
     let mut env_map = obj
         .get("env")
         .and_then(|x| x.as_object())
         .cloned()
         .unwrap_or_default();
     let had_env = obj.contains_key("env");
-    match p.qwen4_route.trim().to_ascii_lowercase().as_str() {
-        "main" => {
-            env_map.insert(
-                "STRATA_QWEN4_ON_MAIN".to_string(),
-                serde_json::Value::String("1".to_string()),
-            );
-        }
-        "q4_lite" | "q4-lite" => {
-            env_map.insert(
-                "STRATA_QWEN4_ON_MAIN".to_string(),
-                serde_json::Value::String("0".to_string()),
-            );
-        }
-        "" => {
-            env_map.remove("STRATA_QWEN4_ON_MAIN");
-        }
-        _ => {
-            ignored.push("Qwen4 引擎路由 (STRATA_QWEN4_ON_MAIN)".to_string());
-        }
-    }
+    env_map.remove("STRATA_QWEN4_ON_MAIN");
     let ram_keep = p.ram_keep_gib.trim();
     if ram_keep.is_empty() {
         env_map.remove("STRATA_RAM_KEEP_GIB");
@@ -1148,10 +1395,12 @@ fn extract_dflash2_pack_from_json(v: &serde_json::Value) -> Option<String> {
 /// 读取 Strata 运行配置中的资源档位、显存预留、Qwen4 加载项与投机/专家缓存参数。
 pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let v = parse_json_str(&raw).ok()?;
+    let mut v = parse_json_str(&raw).ok()?;
     if !v.get("args").is_some_and(|a| a.is_array()) {
         return None;
     }
+    // 内存级迁移（不落盘）：旧 --parallel / 顶层 parallel 先归一到 --batch，旧 --vram-reserve 剥离，读到的才是 0.2.34 生效值
+    migrate_legacy_qwen4_config_value(&mut v);
     let args = json_arg_list(v.get("args"));
     let user = json_arg_list(v.get("user_args"));
     let eff = effective_args(&args, &user);
@@ -1400,6 +1649,7 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
             "不是 Strata 运行配置（缺少 args 数组）",
         ));
     }
+    migrate_legacy_qwen4_config_value(&mut v);
     let obj = v.as_object_mut().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "运行配置不是 JSON 对象")
     })?;
@@ -1552,6 +1802,10 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
             }
             if let Some((k, val)) = line.split_once('=') {
                 let kt = k.trim();
+                // 已退役变量：旧表单里残留的行不再写回配置
+                if kt.eq_ignore_ascii_case("STRATA_QWEN4_ON_MAIN") {
+                    continue;
+                }
                 if !kt.is_empty() {
                     env_map.insert(
                         kt.to_string(),
@@ -1574,6 +1828,9 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
             *changed = true;
         }
     };
+    // 旧 strata-q4-lite 专属的 `--vram-reserve` 主引擎一律不认（会报 unknown argument），编辑高级项时顺手清掉
+    set_group(&mut groups, "--vram-reserve", None);
+    clear_base(&mut base_groups, &mut base_changed, "--vram-reserve");
 
     // 若原配置使用 CLI `--vram-reserve-mib`（如 Strata 0.2.29 GSQ-RCO），同步写入或清除
     if !vr.is_empty()
@@ -2509,25 +2766,28 @@ pub(in crate::script) fn strata_config_args_are_compatible(cfg_path: &Path) -> b
 /// 从 `strata-*.json` 的 `user_args` 中自动剥离目标引擎不认识的命令行参数（如向 `strata-q4-lite` 误写入的
 /// `--kv-offload` / `--kv-resident` / `--turbo` / `--fast-kernels` / `--kv-prealloc`），防止启动报 unknown option。
 pub(in crate::script) fn repair_incompatible_strata_config_args(cfg_path: &Path) -> bool {
+    // 第一步：Strata 0.2.34 旧配置迁移（exe 指向旧 strata-q4-lite、退役 env、--parallel→--batch、顶层 parallel、--vram-reserve 等），
+    // 内部先留 *.bak 再原子写。返回 true 表示文件已按需更新（启动/导入路径据此刷新缓存）。
+    let migrated = migrate_legacy_qwen4_config(cfg_path);
     let Ok(raw) = std::fs::read_to_string(cfg_path) else {
-        return false;
+        return migrated;
     };
     let Ok(mut v) = parse_json_str(&raw) else {
-        return false;
+        return migrated;
     };
     let Some(obj) = v.as_object_mut() else {
-        return false;
+        return migrated;
     };
     let bad_flags = incompatible_user_flags_for(obj);
     if bad_flags.is_empty() {
-        return false;
+        return migrated;
     }
     let user = json_arg_list(obj.get("user_args"));
     let mut groups = arg_groups(&user);
     let before = groups.len();
     groups.retain(|g| group_flag(g).is_none_or(|f| !bad_flags.contains(&f)));
     if groups.len() == before {
-        return false;
+        return migrated;
     }
     let flat: Vec<serde_json::Value> = groups
         .iter()
@@ -2536,9 +2796,10 @@ pub(in crate::script) fn repair_incompatible_strata_config_args(cfg_path: &Path)
         .collect();
     obj.insert("user_args".to_string(), serde_json::Value::Array(flat));
     let Ok(out) = serde_json::to_string_pretty(&v) else {
-        return false;
+        return migrated;
     };
-    crate::config::atomic_write(cfg_path, format!("{}\n", out).as_bytes()).is_ok()
+    let written = crate::config::atomic_write(cfg_path, format!("{}\n", out).as_bytes()).is_ok();
+    migrated || written
 }
 
 /// 检测自定义 Qwen4 `.strata` 配置（`strata-q4-lite` 独立引擎，但 `model_name` 与 `--model` 文件名
@@ -2813,7 +3074,8 @@ pub fn model_params_to_strata_params(p: &crate::model_store::ModelParams) -> Str
         kv_prealloc: p.kv_prealloc,
         kv_offload: p.kv_offload.trim().to_string(),
         tune_allow_small: p.tune_allow_small,
-        qwen4_route: p.qwen4_route.trim().to_string(),
+        // 路由自 Strata 0.2.34 起退役：即使模型库 JSON 里残留旧值也不带进脚本参数
+        qwen4_route: String::new(),
         ram_keep_gib: p.ram_keep_gib.trim().to_string(),
     }
 }
@@ -3046,6 +3308,210 @@ mod strata_cfg_gpu_tests {
         let args = json_arg_list(v.get("args"));
         assert_eq!(flag_value(&args, "--vision").as_deref(), Some("/shared/mmproj.gguf"));
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Strata 0.2.34 迁移回归：旧 strata-q4-lite / STRATA_QWEN4_ON_MAIN / --parallel / --vram-reserve 的一次性升级行为。
+#[cfg(test)]
+mod strata_034_migration_tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ai-launcher-034-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_migrate_value_legacy_qwen4_config() {
+        let mut v: serde_json::Value = serde_json::from_str(
+            r#"{
+              "exe": "component:strata-q4-lite/strata-q4-lite",
+              "model_name": "qwen4-35b-a3b-balanced",
+              "env": {"STRATA_QWEN4_ON_MAIN": "0", "SAYA_KEEP": "yes"},
+              "parallel": 3,
+              "vram_reserve_mib": 2048,
+              "args": ["--native", "m.strata", "--parallel", "2", "--vram-reserve", "512"],
+              "user_args": ["--vram-reserve", "1024", "--vram-reserve-mib", "888", "--turbo"]
+            }"#,
+        )
+        .unwrap();
+        assert!(migrate_legacy_qwen4_config_value(&mut v));
+        assert_eq!(v["exe"].as_str(), Some("component:strata"));
+        assert_eq!(v["arch"].as_str(), Some("qwen4exp_q4_lite"), "只靠旧 exe 识别的 Qwen4 需补回 arch");
+        let env = v["env"].as_object().unwrap();
+        assert!(!env.contains_key("STRATA_QWEN4_ON_MAIN"));
+        assert_eq!(env.get("SAYA_KEEP").and_then(|x| x.as_str()), Some("yes"));
+        assert!(v.get("parallel").is_none(), "顶层 parallel 应迁成 --batch 后删除");
+        assert_eq!(v["vram_reserve_mib"].as_u64(), Some(2048), "顶层显存预留保留");
+
+        let args = json_arg_list(v.get("args"));
+        assert!(!flag_present(&args, "--parallel"), "{args:?}");
+        // base 层已有 --parallel 2 时先转成 --batch 2，顶层 parallel 3 随之丢弃（不重复写）
+        assert_eq!(flag_value(&args, "--batch").as_deref(), Some("2"), "{args:?}");
+        // base 层 --vram-reserve 512 应转写成 --vram-reserve-mib 512 保留用户设定
+        assert!(!flag_present(&args, "--vram-reserve"), "{args:?}");
+        assert_eq!(flag_value(&args, "--vram-reserve-mib").as_deref(), Some("512"));
+        let user = json_arg_list(v.get("user_args"));
+        // user 层已有 --vram-reserve-mib 888，旧的 --vram-reserve 直接剥离、不改写现有预留值
+        assert!(!flag_present(&user, "--vram-reserve"), "{user:?}");
+        assert_eq!(flag_value(&user, "--vram-reserve-mib").as_deref(), Some("888"));
+        assert!(flag_present(&user, "--turbo"));
+
+        // 幂等：再迁移一次不应再有变更
+        assert!(!migrate_legacy_qwen4_config_value(&mut v));
+    }
+
+    #[test]
+    fn test_migrate_file_creates_backup_and_env_only_key_is_removed() {
+        let td = tmp_dir("file");
+        let cfg = td.join("strata-legacy.json");
+        let original = r#"{
+  "exe": "component:strata-q4-lite",
+  "model_name": "qwen4-35b-a3b-balanced-v3",
+  "env": {"STRATA_QWEN4_ON_MAIN": "1"},
+  "args": ["--native", "m.strata"],
+  "user_args": ["--parallel", "1"]
+}"#;
+        std::fs::write(&cfg, original).unwrap();
+
+        assert!(migrate_legacy_qwen4_config(&cfg));
+        let bak = cfg.with_file_name(format!(
+            "{}.bak",
+            cfg.file_name().unwrap().to_string_lossy()
+        ));
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original, "备份应为迁移前原文");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(v["exe"].as_str(), Some("component:strata"));
+        assert!(v.get("env").is_none(), "env 删空后连 env 一起移除");
+        let user = json_arg_list(v.get("user_args"));
+        assert_eq!(flag_value(&user, "--batch").as_deref(), Some("1"));
+        assert!(!flag_present(&user, "--parallel"));
+        // 二次调用幂等，且不覆盖已有备份
+        assert!(!migrate_legacy_qwen4_config(&cfg));
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_non_strata_json_untouched() {
+        let mut v = serde_json::json!({"name": "model.x", "n_ctx": 4096, "parallel": 2});
+        assert!(!migrate_legacy_qwen4_config_value(&mut v));
+        assert_eq!(v["parallel"].as_u64(), Some(2));
+        assert!(v.get("exe").is_none());
+    }
+
+    #[test]
+    fn test_load_and_save_legacy_qwen4_config_uses_main_engine_batch() {
+        let td = tmp_dir("loadsave");
+        let cfg = td.join("strata-qwen4.json");
+        let init = r#"{
+  "exe": "strata-q4-lite.exe",
+  "model_name": "qwen4-35b-a3b-balanced",
+  "args": ["--model", "m.strata", "--max-ctx", "131072", "--parallel", "2"],
+  "user_args": ["--vram-reserve", "1024", "--turbo"]
+}"#;
+        std::fs::write(&cfg, init).unwrap();
+        // 纯读取不落盘迁移，只在内存里按新规则解释
+        let p = load_strata_params_from_config(&cfg).unwrap();
+        assert_eq!(p.parallel, "2", "旧 --parallel 应读成主引擎并发槽");
+        assert_eq!(p.qwen4_route, "");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), init, "读取路径不应改文件");
+
+        let mut sp = p.clone();
+        sp.ram_keep_gib = "6".to_string();
+        sp.kv_offload = "auto".to_string();
+        sp.kv_resident = "8k".to_string();
+        sp.turbo = "turbo".to_string();
+        let ignored = save_strata_params_to_config(&cfg, &sp).unwrap();
+        assert!(ignored.iter().any(|x| x.contains("kv_offload") || x.contains("turbo")), "{ignored:?}");
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["exe"].as_str(), Some("strata.exe"), "裸 exe 名同风格迁移到主引擎");
+        assert_eq!(v["arch"].as_str(), Some("qwen4exp_q4_lite"));
+        assert!(v.get("env").and_then(|e| e.get("STRATA_QWEN4_ON_MAIN")).is_none());
+        let args = json_arg_list(v.get("args"));
+        let user = json_arg_list(v.get("user_args"));
+        let all = [args.clone(), user.clone()].concat();
+        assert!(!flag_present(&all, "--parallel"), "{all:?}");
+        assert!(flag_present(&args, "--batch") || flag_present(&user, "--batch"), "{all:?}");
+        assert!(!flag_present(&all, "--kv-offload"), "Qwen4 主引擎不接受 --kv-offload: {all:?}");
+        assert!(!flag_present(&all, "--turbo"), "Qwen4 主引擎不接受 --turbo: {all:?}");
+        assert_eq!(flag_value(&all, "--kv-resident").as_deref(), Some("8192"), "{all:?}");
+        assert_eq!(flag_value(&all, "--vram-reserve-mib").as_deref(), Some("1024"), "旧 --vram-reserve 转为 --vram-reserve-mib: {all:?}");
+        assert!(!flag_present(&all, "--vram-reserve"));
+        let reloaded = load_strata_params_from_config(&cfg).unwrap();
+        assert_eq!(reloaded.parallel, "2");
+        assert_eq!(reloaded.ram_keep_gib, "6");
+        assert!(reloaded.kv_offload.is_empty());
+        // 显存预留走 extra（--vram-reserve-mib），顺带验证读回
+        let extra = load_strata_extra_from_config(&cfg).unwrap();
+        assert_eq!(extra.vram_reserve_mib, "1024");
+        assert_eq!(extra.batch, "2");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_save_extra_drops_retired_env_and_vram_reserve() {
+        let td = tmp_dir("extra");
+        let cfg = td.join("strata-qwen4-extra.json");
+        let init = r#"{
+  "exe": "component:strata-q4-lite",
+  "model_name": "qwen4-35b-a3b-balanced",
+  "env": {"STRATA_QWEN4_ON_MAIN": "1", "SAYA_KEEP": "yes"},
+  "args": ["--native", "m.strata", "--vram-reserve", "512"]
+}"#;
+        std::fs::write(&cfg, init).unwrap();
+        let mut extra = load_strata_extra_from_config(&cfg).unwrap();
+        let mut lines: Vec<String> = extra.env_vars.lines().map(|s| s.to_string()).collect();
+        lines.push("SAYA_NEW=1".to_string());
+        lines.push("STRATA_QWEN4_ON_MAIN=0".to_string());
+        extra.env_vars = lines.join("\n");
+        extra.vram_reserve_mib = "1024".to_string();
+        save_strata_extra_to_config(&cfg, &extra).unwrap();
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["exe"].as_str(), Some("component:strata"));
+        let env = v["env"].as_object().unwrap();
+        assert!(!env.contains_key("STRATA_QWEN4_ON_MAIN"), "退役 env 行应被跳过: {raw}");
+        assert_eq!(env.get("SAYA_KEEP").and_then(|x| x.as_str()), Some("yes"));
+        assert_eq!(env.get("SAYA_NEW").and_then(|x| x.as_str()), Some("1"));
+        let args = json_arg_list(v.get("args"));
+        assert!(!flag_present(&args, "--vram-reserve"), "旧 --vram-reserve 应清掉: {args:?}");
+        // base 里旧 --vram-reserve 512 被迁移成 --vram-reserve-mib 512；本次保存的 1024 写入 user 覆盖层 + 顶层
+        assert_eq!(flag_value(&args, "--vram-reserve-mib").as_deref(), Some("512"));
+        assert_eq!(v["vram_reserve_mib"].as_u64(), Some(1024));
+        let user = json_arg_list(v.get("user_args"));
+        assert_eq!(flag_value(&user, "--vram-reserve-mib").as_deref(), Some("1024"));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_non_qwen4_engine_keeps_parallel_flag() {
+        let td = tmp_dir("hy4");
+        let cfg = td.join("strata-hy4.json");
+        std::fs::write(
+            &cfg,
+            r#"{"exe":"component:strata","arch":"hy4flash","args":["--model","m.strata"],"user_args":[]}"#,
+        )
+        .unwrap();
+        let mut sp = load_strata_params_from_config(&cfg).unwrap();
+        sp.parallel = "3".to_string();
+        save_strata_params_to_config(&cfg, &sp).unwrap();
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let user = json_arg_list(v.get("user_args"));
+        assert_eq!(flag_value(&user, "--parallel").as_deref(), Some("3"), "{user:?}");
+        assert!(!flag_present(&user, "--batch"), "非 Qwen4 仍写 --parallel: {user:?}");
+        let _ = std::fs::remove_dir_all(&td);
     }
 }
 

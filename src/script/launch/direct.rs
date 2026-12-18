@@ -266,20 +266,8 @@ pub fn format_model_launch_command(
                     eff_model,
                     &gk,
                 );
+                // Strata 0.2.34 起不再注入 STRATA_QWEN4_ON_MAIN（该变量已退役，全系固定走主引擎 strata）
                 let mut parts = Vec::with_capacity(sargs.len() + 3);
-                match eff_model.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
-                    "main" => parts.push(if is_windows() {
-                        "set STRATA_QWEN4_ON_MAIN=1 &&".to_string()
-                    } else {
-                        "STRATA_QWEN4_ON_MAIN=1".to_string()
-                    }),
-                    "q4_lite" | "q4-lite" => parts.push(if is_windows() {
-                        "set STRATA_QWEN4_ON_MAIN=0 &&".to_string()
-                    } else {
-                        "STRATA_QWEN4_ON_MAIN=0".to_string()
-                    }),
-                    _ => {}
-                }
                 let rk = eff_model.params.ram_keep_gib.trim();
                 if !rk.is_empty() && rk.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
                     parts.push(if is_windows() {
@@ -1134,17 +1122,7 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         args.push("--set".into());
         args.push(format!("kv-resident={}", kvr));
     }
-    match m.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
-        "main" => {
-            args.push("--set".into());
-            args.push("STRATA_QWEN4_ON_MAIN=1".into());
-        }
-        "q4_lite" | "q4-lite" => {
-            args.push("--set".into());
-            args.push("STRATA_QWEN4_ON_MAIN=0".into());
-        }
-        _ => {}
-    }
+    // Strata 0.2.34 起不再注入 --set STRATA_QWEN4_ON_MAIN（已退役，仅保留 RAM 预留注入）
     let rk = m.params.ram_keep_gib.trim();
     if !rk.is_empty() && rk.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
         args.push("--set".into());
@@ -1544,20 +1522,7 @@ fn start_strata_direct_inner(
         .ok();
 
     let global_key = global_strata_api_key();
-    let qwen4_route_res = super::tune::identify_strata_model(m)
-        .filter(|si| si.component.eq_ignore_ascii_case("strata-q4-lite"))
-        .map(|_| {
-            let engines = crate::system::list_strata_engines();
-            super::tune::resolve_qwen4_strata_route(&m.params.qwen4_route, &engines)
-        });
-    let qwen4_env_val = qwen4_route_res
-        .as_ref()
-        .and_then(|r| r.env_val)
-        .or_else(|| match m.params.qwen4_route.trim().to_ascii_lowercase().as_str() {
-            "main" => Some("1"),
-            "q4_lite" | "q4-lite" => Some("0"),
-            _ => None,
-        });
+    // Strata 0.2.34：Qwen4 全系固定走主引擎 strata，不再解析/注入 STRATA_QWEN4_ON_MAIN。
     let used_installed_cfg = matched_cfg.is_some();
     let json_api_key: Option<String>;
     let mut cmd = if let Some((cfg_path, (work_dir, python, server_py, jkey))) = matched_cfg {
@@ -1660,15 +1625,7 @@ fn start_strata_direct_inner(
     } else {
         json_api_key = None;
         let _ = stage_strata_ple_into_model_dir(&m.path, &m.params.ple_gguf)?;
-        let mut m_cli = m.clone();
-        if let Some(ev) = qwen4_env_val {
-            m_cli.params.qwen4_route = if ev == "1" {
-                "main".to_string()
-            } else {
-                "q4_lite".to_string()
-            };
-        }
-        let launch_args = build_strata_direct_args_with_key(&m_cli, &port, lan_share(), &global_key);
+        let launch_args = build_strata_direct_args_with_key(m, &port, lan_share(), &global_key);
         #[cfg(target_os = "windows")]
         let c = {
             let low = strata_bin.to_ascii_lowercase();
@@ -1699,9 +1656,6 @@ fn start_strata_direct_inner(
         c
     };
 
-    if let Some(ev) = qwen4_env_val {
-        cmd.env("STRATA_QWEN4_ON_MAIN", ev);
-    }
     let rk = m.params.ram_keep_gib.trim();
     if !rk.is_empty() && rk.parse::<f32>().is_ok_and(|v| v.is_finite() && v > 0.0) {
         cmd.env("STRATA_RAM_KEEP_GIB", rk);
@@ -1778,7 +1732,7 @@ fn start_strata_direct_inner(
             } else {
                 ""
             };
-            let mut msg = crate::tf!(
+            let msg = crate::tf!(
                 "已用 Strata 启动 {}（端口 {}{}，PID {}），接口 {}；Strata 加载要两三分钟",
                 m.name,
                 port,
@@ -1786,10 +1740,6 @@ fn start_strata_direct_inner(
                 pid,
                 url
             );
-            if let Some(note) = qwen4_route_res.as_ref().and_then(|r| r.fallback_note.as_deref()) {
-                msg.push_str(" · ");
-                msg.push_str(note);
-            }
             Ok(msg)
         }
         Err(e) => Err(crate::tf!("启动失败：{}", e)),
@@ -1904,9 +1854,10 @@ mod launch_direct_tests {
             ..Default::default()
         };
         let args = build_strata_direct_args_with_key(&m, "8190", false, "");
+        // Strata 0.2.34：路由与 STRATA_QWEN4_ON_MAIN 已退役，旧 q4-lite 别名残留不得再被翻译成 --set
         assert!(
-            args.windows(2).any(|w| w[0] == "--set" && w[1] == "STRATA_QWEN4_ON_MAIN=0"),
-            "q4-lite 别名应输出 STRATA_QWEN4_ON_MAIN=0: {args:?}"
+            !args.iter().any(|a| a.contains("STRATA_QWEN4_ON_MAIN")),
+            "不得再输出已退役的 STRATA_QWEN4_ON_MAIN: {args:?}"
         );
         assert!(
             args.windows(2).any(|w| w[0] == "--effort" && w[1] == "medium"),

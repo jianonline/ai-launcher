@@ -248,29 +248,10 @@ impl App {
                             resolved.as_ref(),
                             |p| file_size_async_cached(ui.ctx(), p),
                         );
+                        // Strata 0.2.34：Qwen4 全平台固定走主引擎 strata，不再有 q4-lite 独立引擎 / 路由开关；
+                        // 推荐配参时 Qwen4 仍禁用仅 Inkling/兼容引擎支持的 --kv-offload / --turbo，但主引擎的 --kv-resident 可用。
                         let is_qwen4 = script::identify_strata_model(m)
                             .is_some_and(|si| si.component.eq_ignore_ascii_case("strata-q4-lite"));
-                        let route_q4_lite = qwen4_route_matches(&self.m_edit.qwen4_route, "q4_lite");
-                        let only_standalone_q4 = self
-                            .strata_engines
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            .is_some_and(|engines| {
-                                engines.iter().any(script::engine_has_standalone_q4_lite)
-                                    && !engines.iter().any(|e| {
-                                        e.shape.is_empty()
-                                            || e.component_id.eq_ignore_ascii_case("strata-engine")
-                                            || (e.shape == "q4_lite"
-                                                && e.programs.iter().any(|p| {
-                                                    p.eq_ignore_ascii_case("strata")
-                                                        || p.eq_ignore_ascii_case("strata.exe")
-                                                }))
-                                    })
-                            });
-                        let is_q4_standalone = is_qwen4
-                            && script::is_strata_file(&m.path)
-                            && (route_q4_lite || only_standalone_q4);
                         let has_gpu_vision = !self.edit_mmproj.trim().is_empty()
                             && !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
                             && !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu");
@@ -282,7 +263,7 @@ impl App {
                             f64::from(total_vram),
                             true,
                             !is_qwen4,
-                            !is_q4_standalone,
+                            true,
                         );
                         self.m_edit = rec;
                         dirty = true;
@@ -790,26 +771,7 @@ impl App {
                             },
                         );
 
-                        tune_row(
-                            ui,
-                            lw,
-                            i18n::t("Qwen4 引擎路由 (STRATA_QWEN4_ON_MAIN)"),
-                            i18n::t("Strata 0.2.32+：NVIDIA/Intel/Mac 已并入主引擎（STRATA_QWEN4_ON_MAIN=0 不再生效）；仅 AMD HIP 保留 strata-q4-lite 可切换主引擎/独立引擎"),
-                            |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    for (v, l) in [
-                                        ("", i18n::t("自动")),
-                                        ("main", i18n::t("主引擎 RAM 卸载")),
-                                        ("q4_lite", i18n::t("q4-lite 独立")),
-                                    ] {
-                                        if theme::pill(ui, l, qwen4_route_matches(&self.m_edit.qwen4_route, v)).clicked() {
-                                            self.m_edit.qwen4_route = v.to_string();
-                                            dirty = true;
-                                        }
-                                    }
-                                });
-                            },
-                        );
+                        // Strata 0.2.34：STRATA_QWEN4_ON_MAIN / strata-q4-lite 已彻底移除，Qwen4 固定主引擎，无路由可选
 
                         tune_row(
                             ui,
@@ -1217,27 +1179,5 @@ impl App {
                     }
                 }
             });
-    }
-}
-
-pub(super) fn qwen4_route_matches(current: &str, option: &str) -> bool {
-    let cur = current.trim().to_ascii_lowercase();
-    match option {
-        "q4_lite" => matches!(cur.as_str(), "q4_lite" | "q4-lite"),
-        other => cur == other,
-    }
-}
-
-#[cfg(test)]
-mod model_strata_tune_tests {
-    use super::qwen4_route_matches;
-
-    #[test]
-    fn test_qwen4_route_matches_hyphen_alias_and_whitespace() {
-        assert!(qwen4_route_matches("q4-lite", "q4_lite"));
-        assert!(qwen4_route_matches(" Q4_LITE ", "q4_lite"));
-        assert!(qwen4_route_matches(" MAIN ", "main"));
-        assert!(qwen4_route_matches("  ", ""));
-        assert!(!qwen4_route_matches("q4-lite", "main"));
     }
 }

@@ -1814,7 +1814,17 @@ fn test_q4_lite_strips_incompatible_kv_offload_and_resident_flags() {
         .iter()
         .filter_map(|x| x.as_str().map(str::to_string))
         .collect();
-    assert_eq!(uargs, vec!["--max-ctx", "131072", "--parallel", "1", "--kv", "int8"]);
+    // Strata 0.2.34：迁移为主引擎 strata 后，并发槽改写成 --batch；主引擎支持 --kv-resident，予以保留
+    assert_eq!(
+        reloaded["exe"].as_str(),
+        Some("component:strata"),
+        "旧 q4-lite exe 应迁移为主引擎"
+    );
+    assert_eq!(
+        uargs,
+        vec!["--max-ctx", "131072", "--batch", "1", "--kv", "int8", "--kv-resident", "8192"]
+    );
+    assert_eq!(reloaded["env"].get("STRATA_QWEN4_ON_MAIN"), None);
     assert!(
         !tune::repair_incompatible_strata_config_args(&q4_cfg),
         "清理完成后二次调用应幂等返回 false"
@@ -1839,9 +1849,10 @@ fn test_q4_lite_strips_incompatible_kv_offload_and_resident_flags() {
         .filter_map(|x| x.as_str().map(str::to_string))
         .collect();
     assert!(
-        !uargs2.iter().any(|a| matches!(a.as_str(), "--kv-offload" | "--kv-resident" | "--turbo" | "--turbo-max" | "--fast-kernels" | "--kv-prealloc")),
-        "{uargs2:?}"
+        !uargs2.iter().any(|a| matches!(a.as_str(), "--kv-offload" | "--turbo" | "--turbo-max" | "--fast-kernels" | "--kv-prealloc")),
+        "主引擎上的 Qwen4 仍不接受 --kv-offload/--turbo/--fast-kernels/--kv-prealloc: {uargs2:?}"
     );
+    assert!(!uargs2.iter().any(|a| a == "--parallel"), "应为 --batch: {uargs2:?}");
 
     // 对照：Inkling 引擎应正常保留 --kv-offload auto 和 --turbo
     let ink_cfg = td.join("strata-inkling.json");

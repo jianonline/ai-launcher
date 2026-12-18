@@ -1987,5 +1987,12 @@
   "匹配 {} / {}": "Matched {} / {}",
   "重置筛选": "Reset Filters",
   "请描述这张图片": "Please describe this image",
-  "请输入消息内容或附带图片": "Enter a message or attach an image"
+  "请输入消息内容或附带图片": "Enter a message or attach an image",
+  "固定主引擎 strata": "Fixed to main engine strata",
+  "检测到旧版 strata-q4-lite 独立引擎（旧版 AMD HIP 安装的遗留文件）；Strata 0.2.34 起已全平台移除该二进制与 STRATA_QWEN4_ON_MAIN，Qwen4 统一由主引擎 strata 运行，旧文件可删除，相关配置会自动迁移。": "Legacy standalone strata-q4-lite engine detected (leftover from older AMD HIP installs). Since Strata 0.2.34 this binary and STRATA_QWEN4_ON_MAIN are removed on all platforms; Qwen4 runs on the main strata engine. The old files can be deleted and related configs migrate automatically.",
+  "Strata 0.2.34 起全平台（含 AMD HIP）Qwen4 统一固定走主引擎 strata（不再有 strata-q4-lite 与 STRATA_QWEN4_ON_MAIN）；旧版独立分引擎的路由与并发/显存参数会在保存、调优或启动时自动迁移。其余特殊系列引擎仍按需放入 components/shapes/<系列>/engine。": "Since Strata 0.2.34, Qwen4 always runs on the main strata engine on all platforms (including AMD HIP); strata-q4-lite and STRATA_QWEN4_ON_MAIN are gone. Legacy standalone-engine routing, concurrency and VRAM parameters migrate automatically on save, tune or launch. Other specialized shape engines still go under components/shapes/<shape>/engine as needed.",
+  "此配置仍指向旧版 strata-q4-lite；Strata 0.2.34 起全平台（含 AMD）只保留主引擎 strata，保存、调优或启动时会自动迁移（先备份为 .bak）": "This config still targets legacy strata-q4-lite. Since Strata 0.2.34 only the main strata engine remains on all platforms (including AMD); saving, tuning or launching migrates it automatically (a .bak backup is made first).",
+  "并发槽": "Concurrency",
+  "同时处理的并发请求数；单人使用建议 1 或自动。Qwen4 固定走主引擎，写入主引擎 --batch N；其他引擎写 --parallel": "Concurrent requests handled at once; 1 or Auto is recommended for single-user use. Qwen4 is fixed to the main engine and writes --batch N there; other engines use --parallel.",
+  "Qwen4 需 Strata v0.2.33+；v0.2.34+ 全平台（含 AMD）统一主引擎": "Qwen4 requires Strata v0.2.33+; v0.2.34+ uses the unified main engine on all platforms (including AMD)."
 }

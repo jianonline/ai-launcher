@@ -276,21 +276,13 @@ impl App {
                         }
                     }
                 }
+                // Strata 0.2.34 起 Qwen4 固定主引擎，不再显示已退役的 qwen4_route 路由标签
                 if si.component.eq_ignore_ascii_case("strata-q4-lite") {
-                    let route_low = m.params.qwen4_route.trim().to_ascii_lowercase();
-                    if route_low == "main" {
-                        theme::chip(
-                            ui,
-                            i18n::t("主引擎路由"),
-                            theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), th.dark),
-                        );
-                    } else if route_low == "q4_lite" || route_low == "q4-lite" {
-                        theme::chip(
-                            ui,
-                            i18n::t("q4-lite 独立"),
-                            theme::readable_accent(theme::WARN, th.dark),
-                        );
-                    }
+                    theme::chip(
+                        ui,
+                        i18n::t("固定主引擎 strata"),
+                        theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), th.dark),
+                    );
                 }
             });
         } else {

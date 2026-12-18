@@ -868,7 +868,8 @@ pub struct ModelParams {
     /// Strata 专用：Qwen4 N-gram 权重路径 (--ngram)
     #[serde(deserialize_with = "string_or_number")]
     pub ngram: String,
-    /// Strata 0.2.30+ Qwen4 引擎路由：""(自动) / "main"(STRATA_QWEN4_ON_MAIN=1 主引擎 RAM 卸载) / "q4_lite"(STRATA_QWEN4_ON_MAIN=0 独立引擎)
+    /// Strata 0.2.30 引入的 Qwen4 引擎路由。Strata 0.2.34 起 STRATA_QWEN4_ON_MAIN 与 strata-q4-lite 已彻底退役
+    /// （全系固定主引擎 strata）；字段仅为旧模型库 JSON 只读兼容保留，恒为空、不再写出。
     #[serde(deserialize_with = "string_or_number")]
     pub qwen4_route: String,
     /// Strata 0.2.30+ 专家卸载到内存时为操作系统预留的内存 GiB (STRATA_RAM_KEEP_GIB)
