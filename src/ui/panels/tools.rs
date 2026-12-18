@@ -351,6 +351,119 @@ where
     Ok(digests)
 }
 
+/// 指纹反查命中条目（来自已扫描缓存的文件指纹）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReverseDigestMatch {
+    /// 缓存键（规范化路径：Windows 下为小写反斜杠形式）。
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) md5: String,
+    pub(crate) sha256: String,
+    pub(crate) state: ReverseMatchState,
+}
+
+/// 命中文件当前的实际状态（按缓存元数据与当前文件元数据比对）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReverseMatchState {
+    /// 文件仍在且大小/修改时间/底层索引与缓存时一致，指纹可信。
+    Fresh,
+    /// 文件仍在但元数据已变动，指纹可能过期。
+    Changed,
+    /// 文件已不存在（可能被移动/删除/改名）。
+    Missing,
+}
+
+/// 指纹反查报告。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReverseLookupReport {
+    /// "MD5" 或 "SHA-256"。
+    pub(crate) algo: &'static str,
+    /// 规范化后的小写十六进制指纹。
+    pub(crate) query: String,
+    pub(crate) matches: Vec<ReverseDigestMatch>,
+}
+
+/// 解析用户输入的指纹查询：接受 32 位 MD5 / 64 位 SHA-256（大小写不限，
+/// 可带 `md5:` / `sha256:` / `sha-256:` 前缀），返回 `(算法名, 小写十六进制)`。
+fn normalize_digest_query(raw: &str) -> Result<(&'static str, String), String> {
+    // 先整体转小写：指纹只含十六进制字符，前缀（md5: / sha256: / sha-256:）也大小写不敏感。
+    let t = raw.trim().to_ascii_lowercase();
+    let (prefix_algo, body) = if let Some(rest) = t.strip_prefix("md5:") {
+        (Some("MD5"), rest.trim())
+    } else if let Some(rest) = t.strip_prefix("sha256:") {
+        (Some("SHA-256"), rest.trim())
+    } else if let Some(rest) = t.strip_prefix("sha-256:") {
+        (Some("SHA-256"), rest.trim())
+    } else {
+        (None, t.as_str())
+    };
+    let low = body.to_string();
+    let len_algo = match low.len() {
+        32 => "MD5",
+        64 => "SHA-256",
+        _ => {
+            return Err(crate::tf!(
+                "不是有效的指纹：需要 32 位 MD5 或 64 位 SHA-256 十六进制（当前 {} 个字符）",
+                low.len()
+            ));
+        }
+    };
+    if !low.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(i18n::t("不是有效的指纹：仅允许十六进制字符 0-9 / a-f").to_string());
+    }
+    if let Some(declared) = prefix_algo {
+        if declared != len_algo {
+            return Err(crate::tf!("输入前缀（{}）与指纹实际位数不一致", declared));
+        }
+    }
+    Ok((len_algo, low))
+}
+
+/// 在已扫描文件指纹缓存中反查 MD5 / SHA-256 对应的文件。
+/// 缓存来自目录查重与双文件比对（`compute_file_digests_cached`），未扫描过的文件不在其中。
+pub(crate) fn reverse_lookup_digest(raw_query: &str) -> Result<ReverseLookupReport, String> {
+    let (algo, low) = normalize_digest_query(raw_query)?;
+    let g = dup_digest_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut matches: Vec<ReverseDigestMatch> = g
+        .iter()
+        .filter(|(_, hit)| {
+            if algo == "MD5" {
+                hit.md5 == low
+            } else {
+                hit.sha256 == low
+            }
+        })
+        .map(|(key, hit)| {
+            let state = match file_digest_meta_key(Path::new(key)) {
+                None => ReverseMatchState::Missing,
+                Some((_, size, mtime_ns, vol_idx)) => {
+                    if size == hit.size && mtime_ns == hit.mtime_ns && vol_idx == hit.vol_idx {
+                        ReverseMatchState::Fresh
+                    } else {
+                        ReverseMatchState::Changed
+                    }
+                }
+            };
+            ReverseDigestMatch {
+                path: key.clone(),
+                size: hit.size,
+                md5: hit.md5.clone(),
+                sha256: hit.sha256.clone(),
+                state,
+            }
+        })
+        .collect();
+    matches.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    drop(g);
+    Ok(ReverseLookupReport {
+        algo,
+        query: low,
+        matches,
+    })
+}
+
 /// 查重与哈希校验实时进度。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DupCheckProgress {
@@ -394,6 +507,9 @@ pub(crate) struct HardlinkToolState {
     pub(crate) dup_scan_error: Option<String>,
     pub(crate) dup_dedupe_busy: Arc<AtomicBool>,
     pub(crate) confirm_dedupe: Option<(String, String, std::time::Instant)>,
+    pub(crate) rev_query: String,
+    pub(crate) rev_report: Option<ReverseLookupReport>,
+    pub(crate) rev_error: Option<String>,
 }
 
 impl Default for HardlinkToolState {
@@ -429,6 +545,9 @@ impl Default for HardlinkToolState {
             dup_scan_error: None,
             dup_dedupe_busy: Arc::new(AtomicBool::new(false)),
             confirm_dedupe: None,
+            rev_query: String::new(),
+            rev_report: None,
+            rev_error: None,
         }
     }
 }
@@ -1765,14 +1884,17 @@ impl App {
                     if theme::pill(ui, i18n::t("重复文件查询"), self.hardlink_tool.subtab == 1).clicked() {
                         self.hardlink_tool.subtab = 1;
                     }
+                    if theme::pill(ui, i18n::t("指纹反查"), self.hardlink_tool.subtab == 2).clicked() {
+                        self.hardlink_tool.subtab = 2;
+                    }
                 });
                 ui.add_space(2.0);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(if self.hardlink_tool.subtab == 0 {
-                            i18n::t("跨模型文件夹共享 PLE / N-gram / mmproj / 权重分片（0 额外磁盘空间）")
-                        } else {
-                            i18n::t("先检底层索引判硬链接，再算 MD5 / SHA-256 核验是否为相同文件")
+                        egui::RichText::new(match self.hardlink_tool.subtab {
+                            0 => i18n::t("跨模型文件夹共享 PLE / N-gram / mmproj / 权重分片（0 额外磁盘空间）"),
+                            1 => i18n::t("先检底层索引判硬链接，再算 MD5 / SHA-256 核验是否为相同文件"),
+                            _ => i18n::t("按 MD5 / SHA-256 反查已扫描缓存中对应的文件"),
                         })
                         .weak()
                         .size(12.0),
@@ -1783,6 +1905,10 @@ impl App {
 
                 if self.hardlink_tool.subtab == 1 {
                     self.draw_duplicate_checker_subtab(ctx, ui, th);
+                    return;
+                }
+                if self.hardlink_tool.subtab == 2 {
+                    self.draw_reverse_lookup_subtab(ctx, ui, th);
                     return;
                 }
 
@@ -3225,6 +3351,222 @@ impl App {
             self.spawn_dup_dedupe_hardlink(ctx, keep_src, replace_dst);
         }
     }
+
+    /// 子页 3：指纹反查（输入 MD5 / SHA-256，在查重扫描缓存中反查对应文件）。
+    fn draw_reverse_lookup_subtab(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        th: theme::Theme,
+    ) {
+        use egui_phosphor::regular as icons;
+        let dark = ui.visuals().dark_mode;
+        let ok_col = theme::readable_accent(theme::OK, dark);
+        let warn_col = theme::readable_accent(theme::WARN, dark);
+        let err_col = theme::readable_accent(theme::ERR, dark);
+        let info_col = theme::readable_accent(egui::Color32::from_rgb(90, 180, 240), dark);
+
+        theme::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(theme::icon_rich_job(
+                icons::MAGNIFYING_GLASS,
+                14.0,
+                i18n::t("指纹反查（MD5 / SHA-256 → 文件）"),
+                13.5,
+                th.text,
+            ));
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(i18n::t(
+                        "在目录查重与双文件比对时缓存的文件指纹中，反查此哈希对应的文件；未扫描过的文件不在缓存里",
+                    ))
+                    .weak()
+                    .size(11.5),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.0);
+
+            let input_w = (ui.available_width() - 190.0).clamp(160.0, 620.0);
+            let mut enter_hit = false;
+            let mut start_lookup = false;
+            ui.horizontal_wrapped(|ui| {
+                let te = ui.add(
+                    egui::TextEdit::singleline(&mut self.hardlink_tool.rev_query)
+                        .desired_width(input_w)
+                        .hint_text(i18n::t(
+                            "粘贴 32 位 MD5 或 64 位 SHA-256（大小写、md5:/sha256: 前缀均可）",
+                        )),
+                );
+                if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    enter_hit = true;
+                }
+                if ui
+                    .add_enabled_ui(!self.hardlink_tool.rev_query.trim().is_empty(), |ui| {
+                        theme::small_icon_button(ui, icons::MAGNIFYING_GLASS, i18n::t("反查"), true)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    start_lookup = true;
+                }
+                if (!self.hardlink_tool.rev_query.is_empty()
+                    || self.hardlink_tool.rev_report.is_some()
+                    || self.hardlink_tool.rev_error.is_some())
+                    && theme::small_icon_button(ui, icons::X, i18n::t("清空"), false).clicked()
+                {
+                    self.hardlink_tool.rev_query.clear();
+                    self.hardlink_tool.rev_report = None;
+                    self.hardlink_tool.rev_error = None;
+                }
+            });
+            if enter_hit && !self.hardlink_tool.rev_query.trim().is_empty() {
+                start_lookup = true;
+            }
+
+            ui.add_space(4.0);
+            let cached_n = dup_digest_cache_len();
+            ui.horizontal_wrapped(|ui| {
+                theme::chip(
+                    ui,
+                    &crate::tf!("已缓存 {} 条指纹", cached_n),
+                    if cached_n > 0 { info_col } else { th.text_weak },
+                );
+                ui.label(
+                    egui::RichText::new(i18n::t("缓存来自「重复文件查询」中的双文件比对与目录扫描"))
+                        .weak()
+                        .size(11.5),
+                );
+            });
+
+            if start_lookup {
+                let q = self.hardlink_tool.rev_query.trim().to_string();
+                match reverse_lookup_digest(&q) {
+                    Ok(rep) => {
+                        let (algo, n) = (rep.algo, rep.matches.len());
+                        self.hardlink_tool.rev_error = None;
+                        self.hardlink_tool.rev_report = Some(rep);
+                        self.set_msg(
+                            crate::tf!("指纹反查完成（{}）：命中 {} 个文件", algo, n),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        self.hardlink_tool.rev_report = None;
+                        self.hardlink_tool.rev_error = Some(e.clone());
+                        self.set_msg(e, true);
+                    }
+                }
+            }
+
+            if let Some(ref err) = self.hardlink_tool.rev_error {
+                ui.add_space(4.0);
+                ui.colored_label(err_col, err);
+            }
+
+            if let Some(rep) = self.hardlink_tool.rev_report.clone() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    theme::chip(ui, &crate::tf!("算法 {}", rep.algo), info_col);
+                    theme::chip(
+                        ui,
+                        &crate::tf!("命中 {} 个文件", rep.matches.len()),
+                        if rep.matches.is_empty() { warn_col } else { ok_col },
+                    );
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&rep.query).monospace().size(11.0).weak())
+                            .truncate(),
+                    )
+                    .on_hover_text(&rep.query);
+                });
+                if rep.matches.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(i18n::t(
+                            "指纹缓存中没有匹配的文件（缓存仅覆盖查重扫描/比对过的文件）",
+                        ))
+                        .weak(),
+                    );
+                } else {
+                    for m in &rep.matches {
+                        ui.add_space(6.0);
+                        theme::card(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                match m.state {
+                                    ReverseMatchState::Fresh => {
+                                        theme::chip(ui, i18n::t("文件未变动 ✓"), ok_col);
+                                    }
+                                    ReverseMatchState::Changed => {
+                                        theme::chip(ui, i18n::t("文件已变动（指纹可能过期）"), warn_col);
+                                    }
+                                    ReverseMatchState::Missing => {
+                                        theme::chip(
+                                            ui,
+                                            i18n::t("文件已不存在（可能已被移动或删除）"),
+                                            err_col,
+                                        );
+                                    }
+                                }
+                                theme::chip(ui, &crate::tf!("大小 {}", fmt_bytes(m.size)), th.text_weak);
+                            });
+                            draw_digest_copy_row(
+                                ui,
+                                ctx,
+                                None,
+                                &FileDigests {
+                                    md5: m.md5.clone(),
+                                    sha256: m.sha256.clone(),
+                                },
+                                &mut |msg| self.set_msg(msg, false),
+                            );
+                            let row_w = ui.available_width().max(120.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(row_w, 26.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if theme::small_icon_button(ui, icons::COPY, i18n::t("复制"), false).clicked() {
+                                        ctx.copy_text(m.path.clone());
+                                        self.set_msg(i18n::t("已复制路径"), false);
+                                    }
+                                    if theme::small_icon_button(
+                                        ui,
+                                        icons::ARROW_SQUARE_OUT,
+                                        i18n::t("定位"),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        match script::reveal_file(Path::new(&m.path)) {
+                                            Ok(msg) => self.set_msg(msg, false),
+                                            Err(e) => self.set_msg(e, true),
+                                        }
+                                    }
+                                    let left_w = ui.available_width().max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(left_w, 26.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&m.path).monospace().size(11.5),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&m.path);
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn draw_digest_copy_row(
@@ -3595,5 +3937,67 @@ mod tests {
 
         invalidate_dup_digest_cache_path(&f.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reverse_lookup_digest_md5_sha256_and_states() {
+        let root = tool_test_dir("rev_lookup");
+        let f = root.join("cached-model.bin");
+        std::fs::write(&f, b"reverse lookup payload").unwrap();
+        let cancel = AtomicBool::new(false);
+        let d = compute_file_digests_cached(&f, &cancel, |_| {}).unwrap();
+        let want_key = script::norm_path_cmp(&f.to_string_lossy());
+
+        // 1) MD5 反查命中缓存，路径/摘要/大小/状态均正确
+        let rep_md5 = reverse_lookup_digest(&d.md5).unwrap();
+        assert_eq!(rep_md5.algo, "MD5");
+        assert_eq!(rep_md5.query, d.md5);
+        assert_eq!(rep_md5.matches.len(), 1);
+        let m = &rep_md5.matches[0];
+        assert_eq!(m.path, want_key);
+        assert_eq!(m.md5, d.md5);
+        assert_eq!(m.sha256, d.sha256);
+        assert_eq!(m.size, b"reverse lookup payload".len() as u64);
+        assert_eq!(m.state, ReverseMatchState::Fresh);
+
+        // 2) SHA-256 大写 + 前缀同样可查
+        let rep_sha = reverse_lookup_digest(&format!("SHA256:{}", d.sha256.to_uppercase())).unwrap();
+        assert_eq!(rep_sha.algo, "SHA-256");
+        assert_eq!(rep_sha.query, d.sha256);
+        assert_eq!(rep_sha.matches.len(), 1);
+        assert_eq!(rep_sha.matches[0].path, want_key);
+        let rep_dash = reverse_lookup_digest(&format!("sha-256: {}", d.sha256)).unwrap();
+        assert_eq!(rep_dash.matches.len(), 1);
+
+        // 3) 合法但不在缓存中的指纹 -> 空命中
+        let absent = reverse_lookup_digest(&"0".repeat(64)).unwrap();
+        assert!(absent.matches.is_empty());
+
+        // 4) 非法输入：长度不对 / 非十六进制 / 前缀与位数矛盾
+        assert!(reverse_lookup_digest("").is_err());
+        assert!(reverse_lookup_digest("abc123").is_err());
+        assert!(reverse_lookup_digest(&"g".repeat(32)).is_err());
+        assert!(reverse_lookup_digest(&format!("md5:{}", d.sha256)).is_err());
+        assert!(reverse_lookup_digest(&format!("sha256:{}", d.md5)).is_err());
+        // 前缀 md5: + 32 位合法，sha-256: + 32 位不合法
+        assert!(reverse_lookup_digest(&format!("md5:{}", d.md5)).is_ok());
+        assert!(reverse_lookup_digest(&format!("sha256:{}", d.md5)).is_err());
+
+        // 5) 文件内容变动后 -> Changed（指纹可能过期）
+        std::fs::write(&f, b"reverse lookup payload UPDATED").unwrap();
+        let rep_changed = reverse_lookup_digest(&d.md5).unwrap();
+        assert_eq!(rep_changed.matches.len(), 1);
+        assert_eq!(rep_changed.matches[0].state, ReverseMatchState::Changed);
+
+        // 6) 文件被删除后 -> Missing；清掉缓存项后不再命中
+        std::fs::remove_file(&f).unwrap();
+        let rep_missing = reverse_lookup_digest(&d.md5).unwrap();
+        assert_eq!(rep_missing.matches.len(), 1);
+        assert_eq!(rep_missing.matches[0].state, ReverseMatchState::Missing);
+        invalidate_dup_digest_cache_path(&f.to_string_lossy());
+        let rep_after = reverse_lookup_digest(&d.md5).unwrap();
+        assert!(rep_after.matches.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
