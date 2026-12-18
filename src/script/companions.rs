@@ -29,10 +29,15 @@ pub fn invalidate_companion_dir_snapshot() {
 /// 8 秒 TTL 的共享目录条目快照：`(path, is_dir, is_file)`。
 /// 多个模型同时在后台探测同一模型根目录时直接复用缓存，避免上百次重复 `read_dir`。
 fn dir_entries_cached(dir: &Path) -> DirEntriesList {
+    dir_entries_cached_in(dir_snapshot_cell(), dir)
+}
+
+/// 在指定快照表上执行目录条目缓存查询（生产用全局表；单测用独立表，避免并行测试互相失效）。
+fn dir_entries_cached_in(map: &Mutex<DirSnapshotMap>, dir: &Path) -> DirEntriesList {
     let key = norm_path_cmp(&dir.to_string_lossy());
     let now = Instant::now();
     {
-        let g = dir_snapshot_cell().lock().unwrap_or_else(|e| e.into_inner());
+        let g = map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, list)) = g.get(&key) {
             if now.duration_since(*at) < DIR_SNAPSHOT_TTL {
                 return Arc::clone(list);
@@ -60,7 +65,7 @@ fn dir_entries_cached(dir: &Path) -> DirEntriesList {
         }
         Err(_) => Arc::new(Vec::new()),
     };
-    let mut g = dir_snapshot_cell().lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() >= DIR_SNAPSHOT_CAP {
         g.retain(|_, (at, _)| now.duration_since(*at) < DIR_SNAPSHOT_TTL);
         if g.len() >= DIR_SNAPSHOT_CAP {
@@ -1488,8 +1493,9 @@ mod tests {
         let f1 = dir.join("first.gguf");
         std::fs::write(&f1, b"1").unwrap();
 
-        invalidate_companion_dir_snapshot();
-        let snap1 = dir_entries_cached(&dir);
+        // 用独立快照表测试缓存语义：全局表会被并行测试的 invalidate 清掉，导致断言假失败
+        let snap_map: Mutex<DirSnapshotMap> = Mutex::new(HashMap::new());
+        let snap1 = dir_entries_cached_in(&snap_map, &dir);
         assert_eq!(snap1.len(), 1);
         assert_eq!(snap1[0].0, f1);
         assert!(!snap1[0].1);
@@ -1498,12 +1504,12 @@ mod tests {
         // 在 TTL 内新增文件，未显式失效前应命中同一快照
         let f2 = dir.join("second.gguf");
         std::fs::write(&f2, b"2").unwrap();
-        let snap2 = dir_entries_cached(&dir);
+        let snap2 = dir_entries_cached_in(&snap_map, &dir);
         assert_eq!(snap2.len(), 1);
 
         // 显式失效后立即看到新文件
-        invalidate_companion_dir_snapshot();
-        let snap3 = dir_entries_cached(&dir);
+        snap_map.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let snap3 = dir_entries_cached_in(&snap_map, &dir);
         assert_eq!(snap3.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
