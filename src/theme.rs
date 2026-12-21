@@ -350,7 +350,8 @@ fn dim_if_disabled_flag(enabled: bool, color: Color32) -> Color32 {
     if enabled {
         color
     } else {
-        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (color.a() as f32 * 0.48) as u8)
+        // egui::add_enabled(false, ...) 自身还会乘以 disabled_alpha，避免双重压暗导致浅色模式几乎看不见
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), (color.a() as f32 * 0.80) as u8)
     }
 }
 

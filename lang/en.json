@@ -2036,5 +2036,13 @@
   "模型 {} 不存在（可能已被改名或删除），磁盘缓存目录未设置": "Model {} not found (renamed or removed); disk cache directory unchanged",
   "磁盘缓存目录不存在或不是目录：{}（llama.cpp b13559+ 启动会直接报错）": "Disk cache path is missing or not a directory: {} (llama.cpp b13559+ fails to start)",
   "磁盘缓存上限无效：{}（请输入正整数 MiB 或 -1 表示不限）": "Invalid disk cache max size: {} (enter a positive integer MiB or -1 for unlimited)",
-  "磁盘缓存最小 token 数无效：{}（请输入非负整数）": "Invalid disk cache min tokens: {} (enter a non-negative integer)"
+  "磁盘缓存最小 token 数无效：{}（请输入非负整数）": "Invalid disk cache min tokens: {} (enter a non-negative integer)",
+  "准备复核校验…": "Preparing verification…",
+  "复核 MD5 / SHA-256": "Verifying MD5 / SHA-256",
+  "正在切换硬链接…": "Swapping hardlink…",
+  "正在并行复核校验并替换为硬链接…": "Verifying both files in parallel and replacing with a hardlink…",
+  "校验源文件线程异常退出": "Source file verification thread exited unexpectedly",
+  "校验目标副本线程异常退出": "Target duplicate verification thread exited unexpectedly",
+  "{}（{} / {} · {}% · {}）": "{} ({} / {} · {}% · {})",
+  "{}（{}）": "{} ({})"
 }

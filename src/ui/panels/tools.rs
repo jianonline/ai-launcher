@@ -506,6 +506,8 @@ pub(crate) struct HardlinkToolState {
     pub(crate) dup_scan_report: Option<DupScanReport>,
     pub(crate) dup_scan_error: Option<String>,
     pub(crate) dup_dedupe_busy: Arc<AtomicBool>,
+    pub(crate) dup_dedupe_cancel: Arc<AtomicBool>,
+    pub(crate) dup_dedupe_progress: Arc<Mutex<DupCheckProgress>>,
     pub(crate) confirm_dedupe: Option<(String, String, std::time::Instant)>,
     pub(crate) rev_query: String,
     pub(crate) rev_report: Option<ReverseLookupReport>,
@@ -544,6 +546,8 @@ impl Default for HardlinkToolState {
             dup_scan_report: None,
             dup_scan_error: None,
             dup_dedupe_busy: Arc::new(AtomicBool::new(false)),
+            dup_dedupe_cancel: Arc::new(AtomicBool::new(false)),
+            dup_dedupe_progress: Arc::new(Mutex::new(DupCheckProgress::default())),
             confirm_dedupe: None,
             rev_query: String::new(),
             rev_report: None,
@@ -1610,9 +1614,23 @@ pub(crate) fn scan_duplicate_files(
     })
 }
 
-/// 将已确认重复的 `replace_dst` 安全替换为指向 `keep_src` 的硬链接以释放重复磁盘占用：
-/// 重新核验两文件底层物理索引不同且大小与 MD5/SHA-256 完全一致后，采用「先试建临时硬链接 -> 备份原文件 -> 换入硬链接 -> 清理备份」的安全流程。
+/// 将已确认重复的 `replace_dst` 安全替换为指向 `keep_src` 的硬链接以释放重复磁盘占用（供单测及无需进度回调的调用方）。
+#[cfg(test)]
 pub(crate) fn replace_duplicate_with_hardlink(keep_src: &Path, replace_dst: &Path) -> Result<(), String> {
+    let cancel = AtomicBool::new(false);
+    let progress = Arc::new(Mutex::new(DupCheckProgress::default()));
+    replace_duplicate_with_hardlink_with_progress(keep_src, replace_dst, &cancel, &progress)
+}
+
+/// 将已确认重复的 `replace_dst` 安全替换为指向 `keep_src` 的硬链接以释放重复磁盘占用：
+/// 重新核验两文件底层物理索引不同且大小与 MD5/SHA-256 完全一致（双线程并行重算，支持取消与实时进度），
+/// 再采用「先试建临时硬链接 -> 备份原文件 -> 换入硬链接 -> 清理备份」的安全流程。
+pub(crate) fn replace_duplicate_with_hardlink_with_progress(
+    keep_src: &Path,
+    replace_dst: &Path,
+    cancel: &AtomicBool,
+    progress: &Arc<Mutex<DupCheckProgress>>,
+) -> Result<(), String> {
     if is_symlink_path(keep_src) || !keep_src.is_file() {
         return Err(crate::tf!("保留文件不存在或为符号链接：{}", keep_src.display()));
     }
@@ -1651,10 +1669,87 @@ pub(crate) fn replace_duplicate_with_hardlink(keep_src: &Path, replace_dst: &Pat
             return Err(i18n::t("安全拒绝替换：文件内容快速指纹不一致或读取失败").to_string());
         }
     }
-    let cancel = AtomicBool::new(false);
-    // 破坏性替换前强制实时重算双哈希，避免低精度 mtime 或过期磁盘缓存导致误替换
-    let da = compute_file_digests(keep_src, &cancel, |_| {})?;
-    let db = compute_file_digests(replace_dst, &cancel, |_| {})?;
+    // 破坏性替换前强制实时双线程并行重算双哈希：避免低精度 mtime 或过期磁盘缓存导致误替换，同时显著缩短超大文件等待时间
+    let total_bytes = sz_a.saturating_add(sz_b);
+    let done_a = std::sync::atomic::AtomicU64::new(0);
+    let done_b = std::sync::atomic::AtomicU64::new(0);
+    let name_a = keep_src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("A")
+        .to_string();
+    let name_b = replace_dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("B")
+        .to_string();
+    update_dup_progress(
+        progress,
+        i18n::t("复核 MD5 / SHA-256"),
+        &name_b,
+        0,
+        total_bytes,
+        0,
+        2,
+    );
+    let (res_a, res_b) = std::thread::scope(|s| {
+        let ha = s.spawn(|| {
+            let r = compute_file_digests(keep_src, cancel, |b| {
+                done_a.store(b, Ordering::Relaxed);
+                let sum = b.saturating_add(done_b.load(Ordering::Relaxed));
+                update_dup_progress(
+                    progress,
+                    i18n::t("复核 MD5 / SHA-256"),
+                    &name_a,
+                    sum,
+                    total_bytes,
+                    0,
+                    2,
+                );
+            });
+            if r.is_err() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            r
+        });
+        let hb = s.spawn(|| {
+            let r = compute_file_digests(replace_dst, cancel, |b| {
+                done_b.store(b, Ordering::Relaxed);
+                let sum = done_a.load(Ordering::Relaxed).saturating_add(b);
+                update_dup_progress(
+                    progress,
+                    i18n::t("复核 MD5 / SHA-256"),
+                    &name_b,
+                    sum,
+                    total_bytes,
+                    0,
+                    2,
+                );
+            });
+            if r.is_err() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            r
+        });
+        let ra = ha
+            .join()
+            .unwrap_or_else(|_| Err(i18n::t("校验源文件线程异常退出").to_string()));
+        let rb = hb
+            .join()
+            .unwrap_or_else(|_| Err(i18n::t("校验目标副本线程异常退出").to_string()));
+        (ra, rb)
+    });
+    let da = res_a?;
+    let db = res_b?;
+    update_dup_progress(
+        progress,
+        i18n::t("正在切换硬链接…"),
+        &name_b,
+        total_bytes,
+        total_bytes,
+        2,
+        2,
+    );
     if da.md5 != db.md5 || da.sha256 != db.sha256 {
         return Err(i18n::t("安全拒绝替换：文件内容校验不一致（MD5 / SHA-256 不匹配）").to_string());
     }
@@ -1832,15 +1927,39 @@ impl App {
             self.set_msg(i18n::t("正在校验并转为硬链接，请稍候…"), false);
             return;
         }
+        self.hardlink_tool.dup_dedupe_cancel.store(false, Ordering::SeqCst);
+        {
+            let mut g = self
+                .hardlink_tool
+                .dup_dedupe_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *g = DupCheckProgress {
+                phase: i18n::t("准备复核校验…").to_string(),
+                current_file: replace_dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+                ..Default::default()
+            };
+        }
         let busy = self.hardlink_tool.dup_dedupe_busy.clone();
+        let cancel = self.hardlink_tool.dup_dedupe_cancel.clone();
+        let progress = self.hardlink_tool.dup_dedupe_progress.clone();
         let results = self.bg_ui_results.clone();
         let ctx2 = ctx.clone();
         let ks_s = keep_src.display().to_string();
         let rd_s = replace_dst.display().to_string();
-        self.set_msg(i18n::t("正在复核校验并替换为硬链接…"), false);
+        self.set_msg(i18n::t("正在并行复核校验并替换为硬链接…"), false);
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
-            let res = replace_duplicate_with_hardlink(&keep_src, &replace_dst);
+            let res = replace_duplicate_with_hardlink_with_progress(
+                &keep_src,
+                &replace_dst,
+                &cancel,
+                &progress,
+            );
             let already_linked = res.is_ok()
                 || matches!(
                     (file_identity_and_links(&keep_src), file_identity_and_links(&replace_dst)),
@@ -3102,6 +3221,42 @@ impl App {
                     }
                 });
 
+                if dedupe_busy {
+                    ui.add_space(6.0);
+                    let dp = self
+                        .hardlink_tool
+                        .dup_dedupe_progress
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let frac = if dp.bytes_total > 0 {
+                        (dp.bytes_done as f64 / dp.bytes_total as f64).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let dtxt = if dp.bytes_total > 0 {
+                        crate::tf!(
+                            "{}（{} / {} · {}% · {}）",
+                            dp.phase,
+                            fmt_bytes(dp.bytes_done),
+                            fmt_bytes(dp.bytes_total),
+                            format!("{:.0}", frac * 100.0),
+                            dp.current_file
+                        )
+                    } else {
+                        crate::tf!("{}（{}）", dp.phase, dp.current_file)
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new(dtxt).color(info_col).size(11.5));
+                        if theme::small_icon_button(ui, icons::X, i18n::t("取消"), false).clicked() {
+                            self.hardlink_tool.dup_dedupe_cancel.store(true, Ordering::SeqCst);
+                        }
+                    });
+                    if dp.bytes_total > 0 {
+                        ui.add(egui::ProgressBar::new(frac).desired_height(5.0).animate(true));
+                    }
+                }
                 let qf = self.hardlink_tool.dup_filter.trim().to_ascii_lowercase();
                 let group_matches = |g: &DupFileGroup| -> bool {
                     qf.is_empty()

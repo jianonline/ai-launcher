@@ -5,6 +5,30 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.10] - 2026-12-21
+
+### 简体中文
+
+#### 性能与体验优化 (Performance & UX Fixes)
+- **大文件转硬链接并行复核、实时进度与可取消 (`src/ui/panels/tools.rs`, `lang/en.json`)**：
+  - 针对超大模型（如两份 22 GB GGUF，共 44 GB）确认替换为硬链接时因单线程静默重算双哈希导致按钮长时间置灰看似卡死的问题：保留 100% 实时 MD5 + SHA-256 校验，改为 `std::thread::scope` 双线程并行校验两份文件（NVMe 上耗时明显缩短），一方失败时立即通知另一方停止。
+  - 新增 `dup_dedupe_progress` 与 `dup_dedupe_cancel`，在重复文件列表上方实时展示转圈、阶段、已读/总字节数、百分比、当前文件名、动态进度条与「取消」按钮；补齐 `lang/en.json`（2046 键）。
+- **修复浅色模式禁用按钮双重压暗 (`src/theme.rs`)**：
+  - `dim_if_disabled_flag` 不透明度由 `0.48` 调整至 `0.80`，避免与 `egui::add_enabled(false, ...)` 叠加压暗导致禁用态按钮文字几乎不可读。
+- **验证**：`cargo test ui::panels::tools::`（6 passed / 0 failed）、`cargo clippy --all-targets -- -D warnings` 与 `cargo build --release` 通过。
+
+### English
+
+#### Performance & UX Fixes
+- **Parallel verification, live progress & cancel for hardlink deduplication (`src/ui/panels/tools.rs`, `lang/en.json`)**:
+  - Previously, confirming hardlink conversion on huge models (e.g., two 22 GB GGUFs = 44 GB) silently re-hashed both files sequentially with no progress feedback, making disabled buttons look frozen. Both files are now re-hashed concurrently via `std::thread::scope` (preserving full live MD5 + SHA-256 verification and stopping the sibling thread immediately on error/cancel).
+  - Added `dup_dedupe_progress` and `dup_dedupe_cancel` with a live spinner, byte count, percentage, current filename, animated progress bar, and Cancel button; updated `lang/en.json` (2046 keys).
+- **Fixed double-dimmed disabled buttons in light mode (`src/theme.rs`)**:
+  - Raised `dim_if_disabled_flag` alpha multiplier from `0.48` to `0.80` so `egui::add_enabled(false, ...)` no longer washes out disabled button labels on light backgrounds.
+- **Verification**: `cargo test ui::panels::tools::` (6 passed / 0 failed), `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` green.
+
+---
+
 ## [v1.5.9] - 2026-12-21
 
 ### 简体中文
