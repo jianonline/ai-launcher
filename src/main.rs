@@ -234,6 +234,14 @@ pub(crate) enum BgUiResult {
         script_key: String,
         path: Option<std::path::PathBuf>,
     },
+    PickedCacheDiskForModel {
+        model_name: String,
+        dir: Option<std::path::PathBuf>,
+    },
+    PickedCacheDiskForScript {
+        script_key: String,
+        dir: Option<std::path::PathBuf>,
+    },
     PickedStrataExtraFile {
         cfg_path: std::path::PathBuf,
         /// 0 = qwen4_mtp, 1 = ple_gguf, 2 = ngram, 3 = dflash, 4 = expert_profile, 5 = pack

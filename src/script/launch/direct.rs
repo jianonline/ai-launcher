@@ -15,6 +15,7 @@ fn sanitize_llama_kv(raw: &str) -> Option<String> {
         "fp16" => Some("f16".to_string()),
         "fp8" => Some("f8_e4m3".to_string()),
         "int8" => Some("q8_0".to_string()),
+        "k4v4" | "int4" => Some("q4_0".to_string()),
         "k8v4" | "k8v8" => None,
         _ => Some(s),
     }
@@ -34,7 +35,9 @@ fn sanitize_strata_kv(raw: &str) -> Option<String> {
     match s.as_str() {
         "int8" | "q4_0" | "k8v4" | "fp8" | "k8v8" | "fp16" => Some(s),
         "f16" => Some("fp16".to_string()),
+        "f8_e4m3" => Some("fp8".to_string()),
         "q8_0" => Some("int8".to_string()),
+        "k4v4" | "int4" => Some("q4_0".to_string()),
         "bf16" | "q5_0" | "q5_1" | "q4_1" | "iq4_nl" | "f32" => None,
         _ => Some(s),
     }
@@ -405,6 +408,34 @@ fn start_llama_direct_inner(
         && !std::path::Path::new(mm).is_file()
     {
         return Err(crate::tf!("视觉文件不存在：{}（请在详情页清除或重新选择）", mm));
+    }
+    let cd = model.params.cache_disk.trim();
+    if !cd.is_empty() && !std::path::Path::new(cd).is_dir() {
+        return Err(crate::tf!("磁盘缓存目录不存在或不是目录：{}（llama.cpp b13559+ 启动会直接报错）", cd));
+    }
+    let cd_max = model.params.cache_disk_max_size.trim();
+    if !cd_max.is_empty() {
+        match cd_max.parse::<i64>() {
+            Ok(n) if n > 0 || n == -1 => {}
+            _ => {
+                return Err(crate::tf!(
+                    "磁盘缓存上限无效：{}（请输入正整数 MiB 或 -1 表示不限）",
+                    cd_max
+                ));
+            }
+        }
+    }
+    let cd_min = model.params.cache_disk_min_tokens.trim();
+    if !cd_min.is_empty() {
+        match cd_min.parse::<i64>() {
+            Ok(n) if n >= 0 => {}
+            _ => {
+                return Err(crate::tf!(
+                    "磁盘缓存最小 token 数无效：{}（请输入非负整数）",
+                    cd_min
+                ));
+            }
+        }
     }
 
     // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞

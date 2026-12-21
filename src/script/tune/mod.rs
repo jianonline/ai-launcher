@@ -245,7 +245,7 @@ impl TuneParams {
             shard = expand_script_vars(&shard, content, script_dir);
         }
         let spec_type = get_flag(&["--spec-type"]);
-        let spec_draft_n_max = get_num(&["--spec-draft-n-max", "--draft-max"]);
+        let spec_draft_n_max = get_num(&["--spec-draft-n-max", "--draft-max", "--draft-n", "--draft"]);
         let no_mmproj_offload = has_bool(&["--no-mmproj-offload"]);
         let vision = if has_mmproj {
             if no_mmproj_offload {
@@ -594,6 +594,29 @@ fn insert_llama_flag(content: &str, snippet: &str) -> String {
     out
 }
 
+/// 格式化写入脚本命令行的路径参数：去除非根目录尾部斜杠，含空格时安全加双引号，
+/// 避免 Windows `CommandLineToArgvW` 将 `"D:\AI Cache\"` 的尾斜杠解析为转义引号。
+fn quote_script_path(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        return t.to_string();
+    }
+    let is_win_root = t.len() == 3
+        && t.as_bytes()[0].is_ascii_alphabetic()
+        && t.as_bytes()[1] == b':'
+        && matches!(t.as_bytes()[2], b'\\' | b'/');
+    let clean = if is_win_root || t == "/" {
+        t
+    } else {
+        t.trim_end_matches(['\\', '/'])
+    };
+    if clean.contains(char::is_whitespace) {
+        format!("\"{}\"", clean)
+    } else {
+        clean.to_string()
+    }
+}
+
 /// 把调参结果写回脚本（只改 llama.cpp 组，跳过注释行、支持短/长别名，脚本里不存在的参数自动追加到 llama-server 行）。
 /// 返回新的脚本内容。
 pub fn apply_tune(content: &str, p: &TuneParams) -> String {
@@ -616,7 +639,6 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         (&["--fit-ctx", "-fitc"], &p.fit_ctx, false),
         (&["--cache-ram", "-cram"], &p.cache_ram, false),
         (&["--cache-reuse"], &p.cache_reuse, false),
-        (&["--cache-disk", "-cdisk"], &p.cache_disk, true),
         (&["--cache-disk-max-size"], &p.cache_disk_max_size, true),
         (&["--cache-disk-min-tokens"], &p.cache_disk_min_tokens, true),
         (&["--split-mode", "-sm"], &p.split_mode, false),
@@ -677,6 +699,21 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
             "on" => out = insert_llama_flag(&out, on_flags[0]),
             "off" => out = insert_llama_flag(&out, off_flags[0]),
             _ => {}
+        }
+    }
+
+    // 磁盘 Prompt 缓存目录（含空格时自动加双引号，避免 llama-server 将路径拆断报 not a directory）
+    let cd_trimmed = p.cache_disk.trim();
+    if cd_trimmed.is_empty() {
+        out = remove_kv_flag_non_comment(&out, "--cache-disk");
+        out = remove_kv_flag_non_comment(&out, "-cdisk");
+    } else {
+        let cd_formatted = quote_script_path(cd_trimmed);
+        let (next, hit) = replace_flag_non_comment(&out, &["--cache-disk", "-cdisk"], &cd_formatted);
+        if hit {
+            out = next;
+        } else {
+            out = insert_llama_flag(&out, &format!("--cache-disk {}", cd_formatted));
         }
     }
 
@@ -746,10 +783,8 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     let mm_trimmed = p.mmproj.trim();
     let mm_formatted = if mm_trimmed.is_empty() {
         String::new()
-    } else if mm_trimmed.contains(char::is_whitespace) && !mm_trimmed.starts_with('"') {
-        format!("\"{}\"", mm_trimmed)
     } else {
-        mm_trimmed.to_string()
+        quote_script_path(mm_trimmed)
     };
     out = remove_bool_flag_non_comment(&out, "--no-mmproj-offload");
     let vision_low = p.vision.trim().to_ascii_lowercase();
@@ -826,11 +861,7 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     if sh_trimmed.is_empty() {
         out = remove_kv_flag_non_comment(&out, "--shard");
     } else {
-        let sh_formatted = if sh_trimmed.contains(char::is_whitespace) && !sh_trimmed.starts_with('"') {
-            format!("\"{}\"", sh_trimmed)
-        } else {
-            sh_trimmed.to_string()
-        };
+        let sh_formatted = quote_script_path(sh_trimmed);
         let mut handled = false;
         if let Some(raw_sh) = raw_flag_value_non_comment(&out, "--shard") {
             if let Some(vname) = extract_pure_var_ref(&raw_sh) {

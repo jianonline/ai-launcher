@@ -5,6 +5,38 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.8] - 2026-12-21
+
+### 简体中文
+
+#### 界面优化与 bug 修复 (UI Polish & Bug Fixes)
+- **调参页与高级配置布局打磨 (`src/ui/tune/{llama_script,model_llama,strata_config}.rs`, `src/main.rs`, `src/ui/panels/bg_results.rs`, `lang/en.json`)**：
+  - `llama_script.rs` 将 19 行平铺项重构为核心参数 + 可折叠「高级缓存 / 多卡与内存开关」（有非空值时自动展开）；`model_llama.rs` / `llama_script.rs` / `strata_config.rs` 统一划分分组小标题（缓存与 KV 调度、多卡与鉴权、内存与实验开关；资源与调度、投机与加载项、分词与环境）。
+  - 模型库与脚本调参页为 `--cache-disk` 增加「浏览… / 清除」目录选择器；目录存在性检测改走已有异步 `ui::library::dir_exists_cached`，消除每帧同步磁盘 `is_dir()`。
+  - 修正 `--cache-disk-min-tokens` 默认值占位提示（`256` → `1024`，对齐 `llama-server b13559` 实际默认值），并为非法 `--cache-disk-max-size`（`0` / `< -1` / 非整数）与负数 `--cache-disk-min-tokens` 增加实时红字校验提示。
+- **多轮深度审计与 bug 修复 (`src/script/tune/{mod,strata_cfg}.rs`, `src/script/launch/direct.rs`, `src/script/companions.rs`, `src/ui/library/health.rs`, `src/ui/tune/{model_llama,model_strata,llama_script}.rs`, `src/ui/panels/bg_results.rs`)**：
+  - **llama.cpp `b13559`**：`TuneParams::from_content` 补全 `--draft` / `--draft-n` 旧别名解析并自动迁移至 `--spec-draft-n-max`；新增 `quote_script_path()` 修复含空格路径与非根目录尾反斜杠引号转义（如 `"D:\AI Cache\"`）；`start_llama_direct` 新增 `--cache-disk` 目录、`--cache-disk-max-size` 与 `--cache-disk-min-tokens` 启动前校验，避免静默闪退。
+  - **跨引擎 KV 映射与漂移检测**：`sanitize_llama_kv` 补 `k4v4`/`int4` → `q4_0`；`sanitize_strata_kv` 与 `detect_strata_config_drift` 补 `f8_e4m3` → `fp8`（及 `k4v4`/`int4` → `q4_0`）。
+  - **Strata 0.2.36 / NemoChonk 适配加固**：`save_strata_vision_to_config` 同步更新 `ui_vision_device`（`yes` / `cpu` / `no`）；`save_strata_extra_to_config` 清理 `user_args` 中残留旧 `--dmtp5` 且仅在实际变动时写回 `args` / `args_written`；`load_strata_params_from_config` 改为先查 `user_args` 全别名再回落 `args`，防止跨别名遮蔽；`companions.rs` 支持自动识别 `tokenizer-serve` / `tokenizer-*` / `tokenizer_*` 目录；`strata_supports_kv_offload` 与一键显存配参正确排除 NemoChonk 不支持的 `--turbo` / `--kv-offload` / `--kv-resident`。
+  - **交互与持久化一致性**：修复 `PickedCacheDiskForModel` 未匹配 `m:<name>|<profile>`、缺少 `mut_busy` 保护 / `sync_active_profile()` / 失败回滚的问题；`llama_script.rs` 与 `model_llama.rs` 补齐 `cache_disk*` trim；更新 `model_store.rs` `PARAM_KEYS` 注释（`53` → `60`）并补齐 `lang/en.json`（2038 键）。
+- **回归测试与静态检查**：新增 NemoChonk `ui_vision_device` / 残留 `--dmtp5` / `tokenizer-serve` / 跨别名覆盖、llama `--draft`/`--draft-n` 迁移、尾斜杠引号转义、跨引擎 KV 映射及 `--cache-disk*` 启动校验等回归测试；`cargo test`（399 passed / 0 failed）、`cargo clippy --all-targets -- -D warnings` 与 `cargo build --release` 全量通过。
+
+### English
+
+#### UI Polish & Bug Fixes
+- **Tuning & advanced-config layout polish (`src/ui/tune/{llama_script,model_llama,strata_config}.rs`, `src/main.rs`, `src/ui/panels/bg_results.rs`, `lang/en.json`)**:
+  - Reorganized `llama_script.rs` from 19 flat rows into core controls plus a collapsible advanced section (auto-opened when non-empty); added consistent section sub-headers across `model_llama.rs`, `llama_script.rs`, and `strata_config.rs`.
+  - Added Browse / Clear folder pickers for `--cache-disk` in both model and script tuning views, and switched directory checks to the existing async `ui::library::dir_exists_cached`.
+  - Fixed the `--cache-disk-min-tokens` placeholder hint (`256` → `1024`, matching `llama-server b13559`) and added inline validation warnings for invalid `--cache-disk-max-size` / negative `--cache-disk-min-tokens`.
+- **Multi-round audit & bug fixes (`src/script/tune/{mod,strata_cfg}.rs`, `src/script/launch/direct.rs`, `src/script/companions.rs`, `src/ui/library/health.rs`, `src/ui/tune/{model_llama,model_strata,llama_script}.rs`, `src/ui/panels/bg_results.rs`)**:
+  - **llama.cpp `b13559`**: parsed legacy `--draft` / `--draft-n` and migrated them to `--spec-draft-n-max`; added `quote_script_path()` to safely quote spaced paths and strip non-root trailing backslashes; added pre-launch validation for `--cache-disk`, `--cache-disk-max-size`, and `--cache-disk-min-tokens`.
+  - **Cross-engine KV mapping & drift detection**: mapped `k4v4`/`int4` → `q4_0` in `sanitize_llama_kv` and `f8_e4m3` → `fp8` (plus `k4v4`/`int4` → `q4_0`) in `sanitize_strata_kv` and `detect_strata_config_drift`.
+  - **Strata 0.2.36 / NemoChonk hardening**: synced `ui_vision_device` when saving NemoChonk vision; cleared stale `--dmtp5` from `user_args` and avoided spurious `args` / `args_written` rewrites; checked all `user_args` ctx/kv aliases before falling back to `args`; recognized `tokenizer-serve` / `tokenizer-*` / `tokenizer_*` directories in `companions.rs`; excluded unsupported `--turbo` / `--kv-offload` / `--kv-resident` for NemoChonk in `health.rs` and auto-recommendation.
+  - **UI & persistence consistency**: fixed `PickedCacheDiskForModel` profile-key matching, `mut_busy` guard, `sync_active_profile()`, and save rollback; trimmed `cache_disk*` fields in both tune editors; updated the `PARAM_KEYS` comment (`53` → `60`) and `lang/en.json` (2038 keys).
+- **Regression & static checks**: added tests covering NemoChonk `ui_vision_device`, stale `--dmtp5`, `tokenizer-serve`, cross-alias precedence, `--draft`/`--draft-n` migration, trailing-backslash quoting, cross-engine KV mapping, and `--cache-disk*` launch validation; `cargo test` (399 passed / 0 failed), `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` green.
+
+---
+
 ## [v1.5.7] - 2026-12-21
 
 ### 简体中文

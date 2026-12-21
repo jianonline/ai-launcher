@@ -256,6 +256,7 @@ impl App {
         let picking = self.picker_busy.load(std::sync::atomic::Ordering::SeqCst);
         let mut pick_script_mmproj = false;
         let mut pick_script_shard = false;
+        let mut pick_script_cache_disk = false;
         let busy_tip = i18n::t("正在执行引擎、调优或压测任务，请稍候");
         let pick_tip = if picking {
             i18n::t("文件选择窗口已打开")
@@ -273,17 +274,6 @@ impl App {
             (i18n::t("物理批大小 (-ub)"), i18n::t("单次前向计算的物理微批大小（如 512/1024），适当调大可加快预填"), &mut params.ubatch, &origin.ubatch),
             (i18n::t("并行槽 parallel"), i18n::t("同时处理的并发请求槽位数，单人使用建议 1"), &mut params.parallel, &origin.parallel),
             (i18n::t("MoE CPU 卸载 (--n-cpu-moe)"), i18n::t("将大 MoE 模型前 N 层专家权重放内存由 CPU 计算，显著省显存"), &mut params.n_cpu_moe, &origin.n_cpu_moe),
-            (i18n::t("自适应余量 (--fit-target)"), i18n::t("--fit 模式每张显卡预留的显存安全余量（MiB，如 1024）"), &mut params.fit_target, &origin.fit_target),
-            (i18n::t("自适应最小 ctx (--fit-ctx)"), i18n::t("--fit 自动缩减上下文时允许的最小长度（如 4096）"), &mut params.fit_ctx, &origin.fit_ctx),
-            (i18n::t("Prompt 缓存 (--cache-ram)"), i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"), &mut params.cache_ram, &origin.cache_ram),
-            (i18n::t("缓存位移复用 (--cache-reuse)"), i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"), &mut params.cache_reuse, &origin.cache_reuse),
-            (i18n::t("磁盘缓存 (--cache-disk)"), i18n::t("实验性：内存 Prompt 缓存溢出的历史状态持久化到该已存在目录，重启后可复用（需开启 --cache-ram）"), &mut params.cache_disk, &origin.cache_disk),
-            (i18n::t("磁盘缓存上限 (--cache-disk-max-size)"), i18n::t("--cache-disk-max-size：磁盘缓存最大 MiB（-1 不限）"), &mut params.cache_disk_max_size, &origin.cache_disk_max_size),
-            (i18n::t("磁盘缓存阈值 (--cache-disk-min-tokens)"), i18n::t("--cache-disk-min-tokens：最小写入/读取 token 数"), &mut params.cache_disk_min_tokens, &origin.cache_disk_min_tokens),
-            (i18n::t("思考预算 (--reasoning-budget)"), i18n::t("深度思考 token 上限：-1 不限，0 立即停止思考，正数为上限"), &mut params.reasoning_budget, &origin.reasoning_budget),
-            (i18n::t("多卡切分 (--split-mode)"), i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"), &mut params.split_mode, &origin.split_mode),
-            (i18n::t("主卡 (--main-gpu)"), i18n::t("指定主显卡序号（从 0 开始）"), &mut params.main_gpu, &origin.main_gpu),
-            ("API Key (--api-key)", i18n::t("为 OpenAI 兼容接口设置 Bearer 访问密钥，留空不鉴权"), &mut params.api_key, &origin.api_key),
         ];
 
         let normal_text = ui.visuals().text_color();
@@ -342,72 +332,6 @@ impl App {
                     ] {
                         if theme::pill(ui, l, params.kv_unified.trim().eq_ignore_ascii_case(v)).clicked() {
                             params.kv_unified = v.to_string();
-                        }
-                    }
-                });
-            },
-        );
-
-        // 上下文滚动
-        tune_row_origin(
-            ui,
-            lw,
-            i18n::t("上下文滚动 (--context-shift)"),
-            i18n::t("对话超过上下文上限时自动滑动窗口丢弃最早内容，避免报错中断"),
-            &crate::tf!("原值: {}", if origin.context_shift.is_empty() { none_lbl } else { &origin.context_shift }),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (v, l) in [
-                        ("", i18n::t("引擎默认")),
-                        ("on", i18n::t("开启")),
-                        ("off", i18n::t("关闭")),
-                    ] {
-                        if theme::pill(ui, l, params.context_shift.trim().eq_ignore_ascii_case(v)).clicked() {
-                            params.context_shift = v.to_string();
-                        }
-                    }
-                });
-            },
-        );
-
-        // KV 抢占开关（b13559+）
-        tune_row_origin(
-            ui,
-            lw,
-            i18n::t("KV 抢占 (--kv-unified-preempt)"),
-            i18n::t("统一 KV 池满时暂停最新请求并稍后重算，避免直接报错（llama.cpp b13559+，需开启统一 KV）"),
-            &crate::tf!("原值: {}", if origin.kv_unified_preempt.is_empty() { none_lbl } else { &origin.kv_unified_preempt }),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (v, l) in [
-                        ("", i18n::t("引擎默认")),
-                        ("on", i18n::t("开启")),
-                        ("off", i18n::t("关闭")),
-                    ] {
-                        if theme::pill(ui, l, params.kv_unified_preempt.trim().eq_ignore_ascii_case(v)).clicked() {
-                            params.kv_unified_preempt = v.to_string();
-                        }
-                    }
-                });
-            },
-        );
-
-        // 空闲槽缓存开关（b13559+）
-        tune_row_origin(
-            ui,
-            lw,
-            i18n::t("空闲槽缓存 (--cache-idle-slots)"),
-            i18n::t("新任务到来时将空闲槽保存到 Prompt 缓存（统一 KV 时清空）（需开启 --cache-ram）"),
-            &crate::tf!("原值: {}", if origin.cache_idle_slots.is_empty() { none_lbl } else { &origin.cache_idle_slots }),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (v, l) in [
-                        ("", i18n::t("引擎默认")),
-                        ("on", i18n::t("开启")),
-                        ("off", i18n::t("关闭")),
-                    ] {
-                        if theme::pill(ui, l, params.cache_idle_slots.trim().eq_ignore_ascii_case(v)).clicked() {
-                            params.cache_idle_slots = v.to_string();
                         }
                     }
                 });
@@ -699,17 +623,243 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut params.jinja, "--jinja")
                 .on_hover_text(i18n::t("启用 GGUF 内置 Jinja 聊天模板（工具调用与深度思考模型建议开启）"));
-            ui.checkbox(&mut params.no_mmap, "--load-mode none")
-                .on_hover_text(i18n::t("禁用内存映射（llama.cpp b13559+ 替代原 --no-mmap）；机械硬盘或部分系统下可减少加载卡顿"));
-            ui.checkbox(&mut params.mlock, "mlock (--load-mode)")
-                .on_hover_text(i18n::t("将模型权重锁定在物理内存防换出（llama.cpp b13559+ 自动写出 --load-mode mmap+mlock 或 mlock）"));
-            ui.checkbox(&mut params.no_warmup, "--no-warmup")
-                .on_hover_text(i18n::t("跳过启动时的空跑预热，加快冷启动速度"));
-            ui.checkbox(&mut params.moe_cache_fit, "--moe-cache-fit")
-                .on_hover_text(i18n::t("llama.cpp b13559+：按空闲内存和 CPU 自动选择 MoE 缓存参数（--load-mode / threads / batch 等）"));
-            ui.checkbox(&mut params.no_chat_input_special, "--no-chat-input-special")
-                .on_hover_text(i18n::t("实验性：在 chat completions 用户消息中不解析特殊 token（非安全边界，勿依赖防注入）"));
         });
+        ui.add_space(4.0);
+        let has_adv_script = !params.fit_target.trim().is_empty()
+            || !params.fit_ctx.trim().is_empty()
+            || !params.cache_ram.trim().is_empty()
+            || !params.cache_reuse.trim().is_empty()
+            || !params.cache_disk.trim().is_empty()
+            || !params.cache_disk_max_size.trim().is_empty()
+            || !params.cache_disk_min_tokens.trim().is_empty()
+            || !params.kv_unified_preempt.trim().is_empty()
+            || !params.cache_idle_slots.trim().is_empty()
+            || !params.context_shift.trim().is_empty()
+            || !params.reasoning_budget.trim().is_empty()
+            || !params.split_mode.trim().is_empty()
+            || !params.main_gpu.trim().is_empty()
+            || !params.api_key.trim().is_empty()
+            || params.no_mmap
+            || params.mlock
+            || params.no_warmup
+            || params.moe_cache_fit
+            || params.no_chat_input_special;
+        egui::CollapsingHeader::new(i18n::t("高级缓存 / 多卡与内存开关"))
+            .id_salt(format!("llama_script_adv_{}", key))
+            .default_open(has_adv_script)
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(i18n::t("缓存与 KV 调度")).weak().size(11.0));
+                ui.add_space(2.0);
+                let adv_cache_fields: Vec<(&str, &str, &mut String, &str)> = vec![
+                    (i18n::t("自适应余量 (--fit-target)"), i18n::t("--fit 模式每张显卡预留的显存安全余量（MiB，如 1024）"), &mut params.fit_target, &origin.fit_target),
+                    (i18n::t("自适应最小 ctx (--fit-ctx)"), i18n::t("--fit 自动缩减上下文时允许的最小长度（如 4096）"), &mut params.fit_ctx, &origin.fit_ctx),
+                    (i18n::t("Prompt 缓存 (--cache-ram)"), i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"), &mut params.cache_ram, &origin.cache_ram),
+                    (i18n::t("缓存位移复用 (--cache-reuse)"), i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"), &mut params.cache_reuse, &origin.cache_reuse),
+                    (i18n::t("思考预算 (--reasoning-budget)"), i18n::t("深度思考 token 上限：-1 不限，0 立即停止思考，正数为上限"), &mut params.reasoning_budget, &origin.reasoning_budget),
+                ];
+                for (label, tip, val, origin_val) in adv_cache_fields {
+                    let orig_txt = crate::tf!("原值: {}", if origin_val.is_empty() { none_lbl } else { origin_val });
+                    let changed = !val.is_empty() && val != origin_val;
+                    let text_color = if changed { changed_col } else { normal_text };
+                    tune_row_origin(ui, lw, label, tip, &orig_txt, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(val)
+                                .hint_text(i18n::t("留空=原值"))
+                                .text_color(text_color)
+                                .desired_width(140.0),
+                        );
+                    });
+                }
+                // --cache-disk 带实时目录存在性检查（b13559 不存在直接报错退出）
+                let cd_orig = crate::tf!("原值: {}", if origin.cache_disk.is_empty() { none_lbl } else { &origin.cache_disk });
+                let cd_changed = !params.cache_disk.is_empty() && params.cache_disk != origin.cache_disk;
+                tune_row_origin(
+                    ui,
+                    lw,
+                    i18n::t("磁盘缓存 (--cache-disk)"),
+                    i18n::t("实验性：内存 Prompt 缓存溢出的历史状态持久化到该已存在目录，重启后可复用（需开启 --cache-ram）"),
+                    &cd_orig,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let btns_w = if params.cache_disk.trim().is_empty() { 92.0 } else { 154.0 };
+                            ui.add(
+                                egui::TextEdit::singleline(&mut params.cache_disk)
+                                    .hint_text(i18n::t("已存在的目录路径"))
+                                    .text_color(if cd_changed { changed_col } else { normal_text })
+                                    .desired_width((ui.available_width() - btns_w).clamp(110.0, 280.0)),
+                            );
+                            if ui
+                                .add_enabled_ui(!picking && !script_mut_busy, |ui| {
+                                    theme::small_icon_button(
+                                        ui,
+                                        egui_phosphor::regular::FOLDER_OPEN,
+                                        i18n::t("浏览…"),
+                                        false,
+                                    )
+                                })
+                                .inner
+                                .on_disabled_hover_text(pick_tip)
+                                .clicked()
+                            {
+                                pick_script_cache_disk = true;
+                            }
+                            if !params.cache_disk.trim().is_empty()
+                                && ui
+                                    .add_enabled_ui(!script_mut_busy, |ui| {
+                                        theme::small_icon_button(
+                                            ui,
+                                            egui_phosphor::regular::X,
+                                            i18n::t("清除"),
+                                            false,
+                                        )
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(busy_tip)
+                                    .clicked()
+                            {
+                                params.cache_disk.clear();
+                            }
+                            let cd = params.cache_disk.trim();
+                            if !cd.is_empty() && !ui::library::dir_exists_cached(ui.ctx(), cd) {
+                                ui.colored_label(
+                                    theme::readable_accent(theme::ERR, th.dark),
+                                    i18n::t("⚠ 目录不存在"),
+                                );
+                            }
+                        });
+                    },
+                );
+                let cd_lim_orig = crate::tf!(
+                    "原值: {} / {}",
+                    if origin.cache_disk_max_size.is_empty() { none_lbl } else { &origin.cache_disk_max_size },
+                    if origin.cache_disk_min_tokens.is_empty() { none_lbl } else { &origin.cache_disk_min_tokens }
+                );
+                tune_row_origin(
+                    ui,
+                    lw,
+                    i18n::t("磁盘缓存上限 / 阈值"),
+                    i18n::t("--cache-disk-max-size：磁盘缓存最大 MiB（-1 不限）；--cache-disk-min-tokens：最小写入/读取 token 数"),
+                    &cd_lim_orig,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(i18n::t("上限")).weak().size(11.0));
+                            let c1 = !params.cache_disk_max_size.is_empty() && params.cache_disk_max_size != origin.cache_disk_max_size;
+                            ui.add(
+                                egui::TextEdit::singleline(&mut params.cache_disk_max_size)
+                                    .hint_text(i18n::t("MiB/-1"))
+                                    .text_color(if c1 { changed_col } else { normal_text })
+                                    .desired_width(82.0),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new(i18n::t("最小")).weak().size(11.0));
+                            let c2 = !params.cache_disk_min_tokens.is_empty() && params.cache_disk_min_tokens != origin.cache_disk_min_tokens;
+                            ui.add(
+                                egui::TextEdit::singleline(&mut params.cache_disk_min_tokens)
+                                    .hint_text("1024")
+                                    .text_color(if c2 { changed_col } else { normal_text })
+                                    .desired_width(82.0),
+                            );
+                            ui.label(egui::RichText::new("tok").weak().size(11.0));
+                            let cd_max_bad = {
+                                let s = params.cache_disk_max_size.trim();
+                                !s.is_empty() && !matches!(s.parse::<i64>(), Ok(n) if n > 0 || n == -1)
+                            };
+                            let cd_min_bad = {
+                                let s = params.cache_disk_min_tokens.trim();
+                                !s.is_empty() && !matches!(s.parse::<i64>(), Ok(n) if n >= 0)
+                            };
+                            if cd_max_bad || cd_min_bad {
+                                let msg = if cd_max_bad {
+                                    i18n::t("⚠ 上限需为正整数或 -1")
+                                } else {
+                                    i18n::t("⚠ 最小 token 需为非负整数")
+                                };
+                                ui.colored_label(theme::readable_accent(theme::ERR, th.dark), msg);
+                            }
+                        });
+                    },
+                );
+                for (label, tip, val, orig_v) in [
+                    (
+                        i18n::t("KV 抢占 (--kv-unified-preempt)"),
+                        i18n::t("统一 KV 池满时暂停最新请求并稍后重算，避免直接报错（llama.cpp b13559+，需开启统一 KV）"),
+                        &mut params.kv_unified_preempt,
+                        origin.kv_unified_preempt.as_str(),
+                    ),
+                    (
+                        i18n::t("空闲槽缓存 (--cache-idle-slots)"),
+                        i18n::t("新任务到来时将空闲槽保存到 Prompt 缓存（统一 KV 时清空）（需开启 --cache-ram）"),
+                        &mut params.cache_idle_slots,
+                        origin.cache_idle_slots.as_str(),
+                    ),
+                    (
+                        i18n::t("上下文滚动 (--context-shift)"),
+                        i18n::t("对话超过上下文上限时自动滑动窗口丢弃最早内容，避免报错中断"),
+                        &mut params.context_shift,
+                        origin.context_shift.as_str(),
+                    ),
+                ] {
+                    tune_row_origin(
+                        ui,
+                        lw,
+                        label,
+                        tip,
+                        &crate::tf!("原值: {}", if orig_v.is_empty() { none_lbl } else { orig_v }),
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (v, l) in [
+                                    ("", i18n::t("引擎默认")),
+                                    ("on", i18n::t("开启")),
+                                    ("off", i18n::t("关闭")),
+                                ] {
+                                    if theme::pill(ui, l, val.trim().eq_ignore_ascii_case(v)).clicked() {
+                                        *val = v.to_string();
+                                    }
+                                }
+                            });
+                        },
+                    );
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(i18n::t("多卡与鉴权")).weak().size(11.0));
+                ui.add_space(2.0);
+                let adv_gpu_fields: Vec<(&str, &str, &mut String, &str)> = vec![
+                    (i18n::t("多卡切分 (--split-mode)"), i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"), &mut params.split_mode, &origin.split_mode),
+                    (i18n::t("主卡 (--main-gpu)"), i18n::t("指定主显卡序号（从 0 开始）"), &mut params.main_gpu, &origin.main_gpu),
+                    ("API Key (--api-key)", i18n::t("为 OpenAI 兼容接口设置 Bearer 访问密钥，留空不鉴权"), &mut params.api_key, &origin.api_key),
+                ];
+                for (label, tip, val, origin_val) in adv_gpu_fields {
+                    let orig_txt = crate::tf!("原值: {}", if origin_val.is_empty() { none_lbl } else { origin_val });
+                    let changed = !val.is_empty() && val != origin_val;
+                    let text_color = if changed { changed_col } else { normal_text };
+                    tune_row_origin(ui, lw, label, tip, &orig_txt, |ui| {
+                        let mut te = egui::TextEdit::singleline(val)
+                            .hint_text(i18n::t("留空=原值"))
+                            .text_color(text_color)
+                            .desired_width(160.0);
+                        if label.starts_with("API Key") {
+                            te = te.password(true);
+                        }
+                        ui.add(te);
+                    });
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(i18n::t("内存与实验开关")).weak().size(11.0));
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut params.no_mmap, "--load-mode none")
+                        .on_hover_text(i18n::t("禁用内存映射（llama.cpp b13559+ 替代原 --no-mmap）；机械硬盘或部分系统下可减少加载卡顿"));
+                    ui.checkbox(&mut params.mlock, "mlock (--load-mode)")
+                        .on_hover_text(i18n::t("将模型权重锁定在物理内存防换出（llama.cpp b13559+ 自动写出 --load-mode mmap+mlock 或 mlock）"));
+                    ui.checkbox(&mut params.no_warmup, "--no-warmup")
+                        .on_hover_text(i18n::t("跳过启动时的空跑预热，加快冷启动速度"));
+                    ui.checkbox(&mut params.moe_cache_fit, "--moe-cache-fit")
+                        .on_hover_text(i18n::t("llama.cpp b13559+：按空闲内存和 CPU 自动选择 MoE 缓存参数（--load-mode / threads / batch 等）"));
+                    ui.checkbox(&mut params.no_chat_input_special, "--no-chat-input-special")
+                        .on_hover_text(i18n::t("实验性：在 chat completions 用户消息中不解析特殊 token（非安全边界，勿依赖防注入）"));
+                });
+            });
         });
 
         ui.add_space(10.0);
@@ -873,6 +1023,9 @@ impl App {
             tp.fit_ctx = tp.fit_ctx.trim().to_string();
             tp.cache_ram = tp.cache_ram.trim().to_string();
             tp.cache_reuse = tp.cache_reuse.trim().to_string();
+            tp.cache_disk = tp.cache_disk.trim().to_string();
+            tp.cache_disk_max_size = tp.cache_disk_max_size.trim().to_string();
+            tp.cache_disk_min_tokens = tp.cache_disk_min_tokens.trim().to_string();
             tp.reasoning_budget = tp.reasoning_budget.trim().to_string();
             tp.spec_draft_n_max = tp.spec_draft_n_max.trim().to_string();
             tp.split_mode = tp.split_mode.trim().to_string();
@@ -895,6 +1048,13 @@ impl App {
             self.spawn_picker(ui.ctx(), move || BgUiResult::PickedShardForScript {
                 script_key: sk,
                 path: pick_mmproj_file(),
+            });
+        }
+        if pick_script_cache_disk {
+            let sk = key.clone();
+            self.spawn_picker(ui.ctx(), move || BgUiResult::PickedCacheDiskForScript {
+                script_key: sk,
+                dir: pick_directory(),
             });
         }
         if !script_mut_busy

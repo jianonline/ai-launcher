@@ -2019,5 +2019,22 @@
   "空闲槽缓存 (--cache-idle-slots)": "Cache idle slots (--cache-idle-slots)",
   "新任务到来时将空闲槽保存到 Prompt 缓存（统一 KV 时清空）（需开启 --cache-ram）": "Save idle slots to prompt cache on new task (or clear under unified KV; requires --cache-ram).",
   "llama.cpp b13559+：按空闲内存和 CPU 自动选择 MoE 缓存参数（--load-mode / threads / batch 等）": "llama.cpp b13559+: auto-pick MoE cache args (--load-mode, threads, batch, etc.) from free memory and CPUs.",
-  "实验性：在 chat completions 用户消息中不解析特殊 token（非安全边界，勿依赖防注入）": "Experimental: do not parse special tokens from user messages in chat completions (not a security boundary)."
+  "实验性：在 chat completions 用户消息中不解析特殊 token（非安全边界，勿依赖防注入）": "Experimental: do not parse special tokens from user messages in chat completions (not a security boundary).",
+  "缓存与 KV 调度": "Cache & KV scheduling",
+  "多卡与鉴权": "Multi-GPU & auth",
+  "内存与实验开关": "Memory & experimental flags",
+  "上限": "Max",
+  "最小": "Min",
+  "资源与调度": "Resources & scheduling",
+  "投机与加载项": "Speculative & loaders",
+  "分词与环境": "Tokenizer & environment",
+  "原值: {} / {}": "Current: {} / {}",
+  "⚠ 上限需为正整数或 -1": "⚠ Max size must be positive or -1",
+  "⚠ 最小 token 需为非负整数": "⚠ Min tokens must be non-negative",
+  "正在启动、切换、测速或调优中，已取消磁盘缓存目录修改": "Busy launching, switching, benchmarking, or tuning; disk cache directory change cancelled",
+  "已为 {} 设置磁盘缓存目录": "Set disk cache directory for {}",
+  "模型 {} 不存在（可能已被改名或删除），磁盘缓存目录未设置": "Model {} not found (renamed or removed); disk cache directory unchanged",
+  "磁盘缓存目录不存在或不是目录：{}（llama.cpp b13559+ 启动会直接报错）": "Disk cache path is missing or not a directory: {} (llama.cpp b13559+ fails to start)",
+  "磁盘缓存上限无效：{}（请输入正整数 MiB 或 -1 表示不限）": "Invalid disk cache max size: {} (enter a positive integer MiB or -1 for unlimited)",
+  "磁盘缓存最小 token 数无效：{}（请输入非负整数）": "Invalid disk cache min tokens: {} (enter a non-negative integer)"
 }

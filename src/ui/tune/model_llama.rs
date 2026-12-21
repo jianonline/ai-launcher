@@ -216,6 +216,7 @@ impl App {
 
                 let mut pick_model_shard = false;
                 let mut pick_model_mmproj = false;
+                let mut pick_model_cache_disk = false;
                 let lw = tune_label_width(ui);
                 ui.add_enabled_ui(!mut_busy, |ui| {
                         tune_row(
@@ -808,6 +809,13 @@ impl App {
                         path: pick_mmproj_file(),
                     });
                 }
+                if pick_model_cache_disk {
+                    let model_name = m.name.clone();
+                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedCacheDiskForModel {
+                        model_name,
+                        dir: pick_directory(),
+                    });
+                }
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -841,6 +849,9 @@ impl App {
                     .default_open(has_adv_llama)
                     .show(ui, |ui| {
                         let adv_lw = tune_label_width(ui);
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new(i18n::t("缓存与 KV 调度")).weak().size(11.0));
+                        ui.add_space(2.0);
                         tune_row(
                             ui,
                             adv_lw,
@@ -897,17 +908,48 @@ impl App {
                             i18n::t("磁盘缓存 (--cache-disk)"),
                             i18n::t("实验性：内存 Prompt 缓存溢出的历史状态持久化到该已存在目录，重启后可复用（需开启 --cache-ram）"),
                             |ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let btns_w = if self.m_edit.cache_disk.trim().is_empty() { 92.0 } else { 154.0 };
                                     let r = ui.add(
                                         egui::TextEdit::singleline(&mut self.m_edit.cache_disk)
-                                            .desired_width(220.0_f32.min((ui.available_width() - 8.0).max(100.0)))
+                                            .desired_width((ui.available_width() - btns_w).clamp(110.0, 280.0))
                                             .hint_text(i18n::t("已存在的目录路径")),
                                     );
                                     if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         dirty = true;
                                     }
+                                    if ui
+                                        .add_enabled_ui(!picking && !mut_busy, |ui| {
+                                            theme::small_icon_button(
+                                                ui,
+                                                egui_phosphor::regular::FOLDER_OPEN,
+                                                i18n::t("浏览…"),
+                                                false,
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        pick_model_cache_disk = true;
+                                    }
+                                    if !self.m_edit.cache_disk.trim().is_empty()
+                                        && ui
+                                            .add_enabled_ui(!mut_busy, |ui| {
+                                                theme::small_icon_button(
+                                                    ui,
+                                                    egui_phosphor::regular::X,
+                                                    i18n::t("清除"),
+                                                    false,
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                    {
+                                        self.m_edit.cache_disk.clear();
+                                        dirty = true;
+                                    }
                                     let cd = self.m_edit.cache_disk.trim();
-                                    if !cd.is_empty() && !std::path::Path::new(cd).is_dir() {
+                                    if !cd.is_empty() && !ui::library::dir_exists_cached(ui.ctx(), cd) {
                                         let dark = theme::Theme::from_ctx(ui.ctx()).dark;
                                         ui.colored_label(
                                             theme::readable_accent(theme::ERR, dark),
@@ -925,22 +967,42 @@ impl App {
                             i18n::t("--cache-disk-max-size：磁盘缓存最大 MiB（-1 不限）；--cache-disk-min-tokens：最小写入/读取 token 数"),
                             |ui| {
                                 ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new(i18n::t("上限")).weak().size(11.0));
                                     let r1 = ui.add(
                                         egui::TextEdit::singleline(&mut self.m_edit.cache_disk_max_size)
-                                            .desired_width(90.0)
+                                            .desired_width(82.0)
                                             .hint_text(i18n::t("MiB/-1")),
                                     );
                                     if r1.lost_focus() || (r1.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         dirty = true;
                                     }
-                                    ui.label(egui::RichText::new("MiB  /  min tok").weak().size(11.0));
+                                    ui.add_space(6.0);
+                                    ui.label(egui::RichText::new(i18n::t("最小")).weak().size(11.0));
                                     let r2 = ui.add(
                                         egui::TextEdit::singleline(&mut self.m_edit.cache_disk_min_tokens)
-                                            .desired_width(90.0)
-                                            .hint_text("256"),
+                                            .desired_width(82.0)
+                                            .hint_text("1024"),
                                     );
                                     if r2.lost_focus() || (r2.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         dirty = true;
+                                    }
+                                    ui.label(egui::RichText::new("tok").weak().size(11.0));
+                                    let cd_max_bad = {
+                                        let s = self.m_edit.cache_disk_max_size.trim();
+                                        !s.is_empty() && !matches!(s.parse::<i64>(), Ok(n) if n > 0 || n == -1)
+                                    };
+                                    let cd_min_bad = {
+                                        let s = self.m_edit.cache_disk_min_tokens.trim();
+                                        !s.is_empty() && !matches!(s.parse::<i64>(), Ok(n) if n >= 0)
+                                    };
+                                    if cd_max_bad || cd_min_bad {
+                                        let dark = theme::Theme::from_ctx(ui.ctx()).dark;
+                                        let msg = if cd_max_bad {
+                                            i18n::t("⚠ 上限需为正整数或 -1")
+                                        } else {
+                                            i18n::t("⚠ 最小 token 需为非负整数")
+                                        };
+                                        ui.colored_label(theme::readable_accent(theme::ERR, dark), msg);
                                     }
                                 });
                             },
@@ -1009,6 +1071,9 @@ impl App {
                             },
                         );
 
+                        ui.separator();
+                        ui.label(egui::RichText::new(i18n::t("多卡与鉴权")).weak().size(11.0));
+                        ui.add_space(2.0);
                         tune_row(
                             ui,
                             adv_lw,
@@ -1066,7 +1131,9 @@ impl App {
                                 }
                             },
                         );
-                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.label(egui::RichText::new(i18n::t("内存与实验开关")).weak().size(11.0));
+                        ui.add_space(2.0);
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .checkbox(&mut self.m_edit.no_mmap, "--load-mode none")
@@ -1170,6 +1237,9 @@ impl App {
                 candidate.fit_ctx = candidate.fit_ctx.trim().to_string();
                 candidate.cache_ram = candidate.cache_ram.trim().to_string();
                 candidate.cache_reuse = candidate.cache_reuse.trim().to_string();
+                candidate.cache_disk = candidate.cache_disk.trim().to_string();
+                candidate.cache_disk_max_size = candidate.cache_disk_max_size.trim().to_string();
+                candidate.cache_disk_min_tokens = candidate.cache_disk_min_tokens.trim().to_string();
                 candidate.reasoning_budget = candidate.reasoning_budget.trim().to_string();
                 candidate.spec_draft_n_max = candidate.spec_draft_n_max.trim().to_string();
                 candidate.main_gpu = candidate.main_gpu.trim().to_string();

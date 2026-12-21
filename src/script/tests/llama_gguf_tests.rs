@@ -794,6 +794,66 @@ fn test_llama_b13559_load_mode_fp8_and_removed_draft_max() {
     assert!(out4.contains("--kv-unified-preempt"), "{out4}");
     assert!(out4.contains("--no-cache-idle-slots"), "{out4}");
     assert!(out4.contains("--no-chat-input-special"), "{out4}");
+
+    // 6) --cache-disk 含空格路径与尾部反斜杠安全加引号（防止 Windows CRT 转义引号或拆断路径）
+    let mut sp_tp = tp4.clone();
+    sp_tp.cache_disk = r"D:\AI Cache\disk\".into();
+    let sp_out = apply_tune("llama-server -m m.gguf --port 8092\n", &sp_tp);
+    assert!(sp_out.contains("--cache-disk \"D:\\AI Cache\\disk\""), "{sp_out}");
+    assert_eq!(TuneParams::from_content(&sp_out).cache_disk, r"D:\AI Cache\disk");
+
+    // 7) 旧 --draft / --draft-n 也能被识别并迁移到 --spec-draft-n-max
+    for old_cmd in [
+        "llama-server -m m.gguf --draft 6 --port 8092\n",
+        "llama-server -m m.gguf --draft-n 6 --port 8092\n",
+    ] {
+        let p_old = TuneParams::from_content(old_cmd);
+        assert_eq!(p_old.spec_draft_n_max, "6", "{old_cmd}");
+        let mig_old = apply_tune(old_cmd, &p_old);
+        assert!(mig_old.contains("--spec-draft-n-max 6"), "{mig_old}");
+        assert!(!mig_old.contains("--draft "), "{mig_old}");
+        assert!(!mig_old.contains("--draft-n "), "{mig_old}");
+    }
+
+    // 8) 跨引擎 KV 映射：k4v4/int4 → q4_0（llama），f8_e4m3 → fp8（strata）
+    let mut kv_m = m.clone();
+    kv_m.params.kv = "k4v4".into();
+    let kv_a = launch::build_llama_direct_args(&kv_m, "8092");
+    assert!(kv_a.windows(2).any(|w| w == ["-ctk", "q4_0"]), "{kv_a:?}");
+    let mut st_m = m.clone();
+    st_m.engine = "strata".into();
+    st_m.params.kv = "f8_e4m3".into();
+    let st_a = launch::build_strata_direct_args_with_key(&st_m, "8192", false, "");
+    assert!(st_a.windows(2).any(|w| w == ["--kv", "fp8"]), "{st_a:?}");
+
+    // 9) 启动前校验 --cache-disk*（拦截不存在目录、max_size=0、min_tokens=-1）
+    let td = std::env::temp_dir().join(format!(
+        "ai_launcher_cd_val_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&td).unwrap();
+    let exe_name = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+    std::fs::write(td.join(exe_name), b"stub").unwrap();
+    let gguf = td.join("m.gguf");
+    std::fs::write(&gguf, b"stub").unwrap();
+    let mut vm = m.clone();
+    vm.path = gguf.display().to_string();
+    vm.params.cache_disk = td.join("does_not_exist").display().to_string();
+    let err_dir = launch::start_llama_direct(&td.display().to_string(), &vm, Some("8092")).unwrap_err();
+    assert!(err_dir.contains("磁盘缓存目录"), "{err_dir}");
+    vm.params.cache_disk = td.display().to_string();
+    vm.params.cache_disk_max_size = "0".into();
+    let err_max = launch::start_llama_direct(&td.display().to_string(), &vm, Some("8092")).unwrap_err();
+    assert!(err_max.contains("磁盘缓存上限无效"), "{err_max}");
+    vm.params.cache_disk_max_size = "-1".into();
+    vm.params.cache_disk_min_tokens = "-5".into();
+    let err_min = launch::start_llama_direct(&td.display().to_string(), &vm, Some("8092")).unwrap_err();
+    assert!(err_min.contains("磁盘缓存最小 token 数无效"), "{err_min}");
+    let _ = std::fs::remove_dir_all(&td);
 }
 
 #[test]

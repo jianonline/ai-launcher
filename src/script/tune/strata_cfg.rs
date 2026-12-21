@@ -260,11 +260,12 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
     let eff = effective_args(&args, &user);
 
     let mut p = StrataTuneParams::default();
-    for flag in STRATA_CTX_FLAGS {
-        if let Some(v) = flag_value(&eff, flag) {
-            p.context = ctx_tokens_label(&v);
-            break;
-        }
+    if let Some(v) = STRATA_CTX_FLAGS
+        .iter()
+        .find_map(|flag| flag_value(&user, flag))
+        .or_else(|| STRATA_CTX_FLAGS.iter().find_map(|flag| flag_value(&args, flag)))
+    {
+        p.context = ctx_tokens_label(&v);
     }
     // Strata 0.2.34：Qwen4 固定走主引擎，并发槽存在主引擎 --batch N 里；兼容读旧 --parallel 与顶层 parallel
     let is_qwen4_main = v.as_object().is_some_and(|o| {
@@ -275,11 +276,12 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
     } else {
         flag_value(&eff, "--parallel").unwrap_or_default()
     };
-    for flag in STRATA_KV_FLAGS {
-        if let Some(v) = flag_value(&eff, flag) {
-            p.kv = v;
-            break;
-        }
+    if let Some(v) = STRATA_KV_FLAGS
+        .iter()
+        .find_map(|flag| flag_value(&user, flag))
+        .or_else(|| STRATA_KV_FLAGS.iter().find_map(|flag| flag_value(&args, flag)))
+    {
+        p.kv = v;
     }
     p.drafting = flag_value(&eff, "--drafting")
         .or_else(|| v.get("drafting").and_then(|s| s.as_str()).map(str::to_string))
@@ -1241,13 +1243,26 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
                 "nemochonk_vision_device".to_string(),
                 serde_json::Value::String(dev.to_string()),
             );
-            set_group(&mut args_groups, "--vision", Some(mm));
+            set_group(&mut args_groups, "--vision", Some(mm.clone()));
             set_group(&mut args_groups, "--vision-mode", Some(dev.to_string()));
         } else {
             obj.remove("nemochonk_vision");
             obj.remove("nemochonk_vision_device");
             set_group(&mut args_groups, "--vision", None);
             set_group(&mut args_groups, "--vision-mode", None);
+        }
+        if obj.contains_key("ui_vision_device") {
+            let ui_dev = if !cfg.enabled || mm.is_empty() {
+                "no"
+            } else if cfg.gpu {
+                "yes"
+            } else {
+                "cpu"
+            };
+            obj.insert(
+                "ui_vision_device".to_string(),
+                serde_json::Value::String(ui_dev.to_string()),
+            );
         }
         let flat_args: Vec<serde_json::Value> = args_groups
             .iter()
@@ -1907,15 +1922,20 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         obj.remove("qwen4_mtp");
         if mtp_trim.is_empty() {
             obj.remove("nemochonk_dmtp5");
-            set_group(&mut base_groups, "--dmtp5", None);
             set_group(&mut groups, "--dmtp5", None);
-            base_changed = true;
+            if flag_present(&args_list, "--dmtp5") {
+                set_group(&mut base_groups, "--dmtp5", None);
+                base_changed = true;
+            }
         } else {
             obj.insert(
                 "nemochonk_dmtp5".to_string(),
                 serde_json::Value::String(mtp_trim.to_string()),
             );
-            if flag_present(&args_list, "--dmtp5") {
+            set_group(&mut groups, "--dmtp5", None);
+            if flag_present(&args_list, "--dmtp5")
+                && flag_value(&args_list, "--dmtp5").as_deref() != Some(mtp_trim)
+            {
                 set_group(&mut base_groups, "--dmtp5", Some(mtp_trim.to_string()));
                 base_changed = true;
             }

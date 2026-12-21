@@ -99,6 +99,9 @@ impl App {
                 }
                 let lw = tune_label_width(ui);
                 ui.add_enabled_ui(!extra_mut_busy, |ui| {
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new(i18n::t("资源与调度")).weak().size(11.0));
+                            ui.add_space(2.0);
                             tune_row(
                                 ui,
                                 lw,
@@ -233,6 +236,9 @@ impl App {
                                 },
                             );
 
+                            ui.separator();
+                            ui.label(egui::RichText::new(i18n::t("投机与加载项")).weak().size(11.0));
+                            ui.add_space(2.0);
                             tune_row(
                                 ui,
                                 lw,
@@ -649,6 +655,9 @@ impl App {
                                 },
                             );
 
+                            ui.separator();
+                            ui.label(egui::RichText::new(i18n::t("分词与环境")).weak().size(11.0));
+                            ui.add_space(2.0);
                             tune_row(
                                 ui,
                                 lw,

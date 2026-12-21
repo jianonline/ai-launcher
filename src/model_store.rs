@@ -1123,7 +1123,7 @@ impl ModelStore {
 mod tests {
     use super::*;
 
-    /// ModelParams 全部 53 个 JSON key（含 shard / ple_gguf / ngram / qwen4_route / ram_keep_gib）。
+    /// ModelParams 全部 60 个 JSON key（含 b13559 新增的 moe_cache_fit / cache_disk* / kv_unified_preempt / cache_idle_slots / no_chat_input_special）。
     const PARAM_KEYS: [&str; 60] = [
         "ctx",
         "ngl",

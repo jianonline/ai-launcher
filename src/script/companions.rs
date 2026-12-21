@@ -518,9 +518,9 @@ fn extract_dir_identity(dir: &Path) -> ModelIdentity {
         .to_ascii_lowercase();
     let generic = matches!(
         dir_low.as_str(),
-        "tokenizer" | "tok" | "vocab" | "ple" | "ngram" | "ngrm" | "mtp" | "dflash" | "dflash2"
-            | "companions" | "draft"
-    );
+        "tokenizer" | "tok" | "vocab" | "ple" | "ngram" | "ngrm" | "mtp" | "dmtp" | "dmtp5"
+            | "dflash" | "dflash2" | "companions" | "draft"
+    ) || dir_low.starts_with("tokenizer-") || dir_low.starts_with("tokenizer_");
     let mut id = extract_identity_fields(&dir_low);
     if generic || id.tokens.is_empty() {
         if let Some(parent) = dir.parent() {
@@ -950,7 +950,10 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
         // Tokenizer 目录识别（本地直接命中；跨子目录需模型家族/规格兼容）
         if tier >= 1 && dir_has_tokenizer_vocab(&dir) {
             let dir_id = extract_dir_identity(&dir);
-            let is_direct_tok = tier == 1 && dir.parent() == Some(model_dir) && dir_name_low == "tokenizer";
+            let is_tok_name = dir_name_low == "tokenizer"
+                || dir_name_low.starts_with("tokenizer-")
+                || dir_name_low.starts_with("tokenizer_");
+            let is_direct_tok = tier == 1 && dir.parent() == Some(model_dir) && is_tok_name;
             if is_direct_tok {
                 tok_cands.push((0, 99, dir_name_low.clone(), dir.display().to_string()));
             } else if let Some(score) = cross_folder_match_score(&model_id, &dir_id) {

@@ -732,6 +732,55 @@ impl App {
                     }
                 }
                 BgUiResult::PickedShardForScript { path: None, .. } => {}
+                BgUiResult::PickedCacheDiskForModel { model_name, dir: Some(d) } => {
+                    let mut_busy = self.engine_job.running
+                        || self.engine_action_busy()
+                        || self.tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.strata_tune_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.ab_bench_busy.load(std::sync::atomic::Ordering::SeqCst)
+                        || self.bench_running;
+                    if mut_busy {
+                        self.set_msg(i18n::t("正在启动、切换、测速或调优中，已取消磁盘缓存目录修改"), true);
+                        continue;
+                    }
+                    let ds = d.display().to_string();
+                    if let Some(idx) = self.model_store.models.iter().position(|x| x.name == model_name) {
+                        let prev = self.model_store.models[idx].clone();
+                        let entry = &mut self.model_store.models[idx];
+                        entry.params.cache_disk = ds.clone();
+                        if entry.llama_profile.is_some() || entry.strata_profile.is_some() {
+                            entry.sync_active_profile();
+                        }
+                        if self.save_models() {
+                            let mkey = format!("m:{}", model_name);
+                            let prefix = format!("{}|", mkey);
+                            if self
+                                .edit_key
+                                .as_deref()
+                                .is_some_and(|k| k == mkey || k.starts_with(&prefix))
+                            {
+                                self.m_edit.cache_disk = ds;
+                            }
+                            self.set_msg(crate::tf!("已为 {} 设置磁盘缓存目录", model_name), false);
+                        } else {
+                            self.model_store.models[idx] = prev;
+                        }
+                    } else {
+                        self.set_msg(
+                            crate::tf!("模型 {} 不存在（可能已被改名或删除），磁盘缓存目录未设置", model_name),
+                            true,
+                        );
+                    }
+                }
+                BgUiResult::PickedCacheDiskForModel { dir: None, .. } => {}
+                BgUiResult::PickedCacheDiskForScript { script_key, dir: Some(d) } => {
+                    if self.tune_num.as_deref() == Some(script_key.as_str()) {
+                        let tp = self.tune_params.get_or_insert_with(TuneParams::default);
+                        tp.cache_disk = d.display().to_string();
+                    }
+                }
+                BgUiResult::PickedCacheDiskForScript { dir: None, .. } => {}
 
                 BgUiResult::PickedStrataExtraFile { cfg_path, field, path: Some(p) } => {
                     if self.strata_cfg_path.as_ref() == Some(&cfg_path) {

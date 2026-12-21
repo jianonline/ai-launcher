@@ -250,8 +250,13 @@ impl App {
                         );
                         // Strata 0.2.34：Qwen4 全平台固定走主引擎 strata，不再有 q4-lite 独立引擎 / 路由开关；
                         // 推荐配参时 Qwen4 仍禁用仅 Inkling/兼容引擎支持的 --kv-offload / --turbo，但主引擎的 --kv-resident 可用。
-                        let is_qwen4 = script::identify_strata_model(m)
-                            .is_some_and(|si| si.component.eq_ignore_ascii_case("strata-q4-lite"));
+                        let si = script::identify_strata_model(m);
+                        let is_qwen4 = si
+                            .as_ref()
+                            .is_some_and(|s| s.component.eq_ignore_ascii_case("strata-q4-lite"));
+                        let is_nemochonk = si
+                            .as_ref()
+                            .is_some_and(|s| s.component.eq_ignore_ascii_case("strata-nemochonk"));
                         let has_gpu_vision = !self.edit_mmproj.trim().is_empty()
                             && !self.m_edit.vision.trim().eq_ignore_ascii_case("off")
                             && !self.m_edit.vision.trim().eq_ignore_ascii_case("cpu");
@@ -262,8 +267,8 @@ impl App {
                             meta.as_ref(),
                             f64::from(total_vram),
                             true,
-                            !is_qwen4,
-                            true,
+                            !is_qwen4 && !is_nemochonk,
+                            !is_nemochonk,
                         );
                         self.m_edit = rec;
                         dirty = true;

@@ -65,7 +65,12 @@ fn strata_supports_kv_offload(m: &LlamaModel) -> bool {
     let arch = m.arch.trim().to_ascii_lowercase();
     let name = m.name.trim().to_ascii_lowercase();
     let path = m.path.trim().to_ascii_lowercase();
-    !(arch.contains("qwen4") || name.contains("qwen4") || path.contains("qwen4"))
+    !(arch.contains("qwen4")
+        || name.contains("qwen4")
+        || path.contains("qwen4")
+        || arch.contains("nemochonk")
+        || name.contains("nemochonk")
+        || path.contains("nemochonk"))
 }
 
 pub(crate) fn strata_vram_already_mitigated(m: &LlamaModel) -> bool {
@@ -206,6 +211,7 @@ pub(super) fn detect_strata_config_drift(
     }
     let norm_strata_kv = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
         "f16" => "fp16".to_string(),
+        "f8_e4m3" => "fp8".to_string(),
         "q8_0" | "k8v8" => "int8".to_string(),
         "k4v4" | "int4" => "q4_0".to_string(),
         other => other.to_string(),

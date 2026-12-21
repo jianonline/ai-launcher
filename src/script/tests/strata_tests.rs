@@ -1025,6 +1025,9 @@ fn test_nemochonk_auxiliary_companions_and_config_roundtrip() {
     let compact = td.join("NemoChonk-Nano-95B-A7B-Compact.strata");
     let dmtp5 = td.join("NemoChonk-Nano-95B-A7B-DMTP5.strata");
     let vision = td.join("NemoChonk-Nano-95B-A7B-Vision.strata");
+    let tok_serve = td.join("tokenizer-serve");
+    std::fs::create_dir_all(&tok_serve).unwrap();
+    std::fs::write(tok_serve.join("tokenizer.json"), b"{}").unwrap();
     for f in [&ultra, &compact, &dmtp5, &vision] {
         std::fs::write(f, b"x").unwrap();
     }
@@ -1035,9 +1038,21 @@ fn test_nemochonk_auxiliary_companions_and_config_roundtrip() {
     assert!(is_auxiliary_model_file(&dmtp5));
     assert!(is_auxiliary_model_file(&vision));
 
-    // 自动关联伴随权重
+    // 自动关联伴随权重（含 tokenizer-serve 目录）
     let comps = find_model_companions(&ultra.display().to_string());
     assert_eq!(comps.mtp.as_deref(), Some(dmtp5.to_string_lossy().as_ref()));
+    assert_eq!(comps.tokenizer.as_deref(), Some(tok_serve.to_string_lossy().as_ref()));
+
+    // user_args 中的 --ctx 应优先于 args 中的旧别名 --max-context
+    let alias_cfg = td.join("strata-alias-shadow.json");
+    std::fs::write(
+        &alias_cfg,
+        r#"{"args":["--model","m.strata","--max-context","32768","--kv-dtype","fp16"],"user_args":["--ctx","65536","--kv","q8_0"]}"#,
+    )
+    .unwrap();
+    let alias_p = load_strata_params_from_config(&alias_cfg).unwrap();
+    assert_eq!(alias_p.context, "64k");
+    assert_eq!(alias_p.kv, "q8_0");
 
     // 运行配置参数：使用 --ctx / --kv，剥离不兼容的 Inkling/Qwen4 flag，且不改成 --batch
     let cfg = td.join("strata-nemochonk-ultra.json");
@@ -1114,10 +1129,36 @@ fn test_nemochonk_auxiliary_companions_and_config_roundtrip() {
         vis_args_written.windows(2).any(|w| w == ["--vision-mode", "gpu"]),
         "args_written 必须同步 --vision-mode gpu: {vis_args_written:?}"
     );
+    assert_eq!(saved_vis["ui_vision_device"].as_str(), Some("yes"));
 
-    // 伴随项与 extra（nemochonk_dmtp5 不污染 qwen4_mtp）
-    let extra = load_strata_extra_from_config(&cfg).unwrap();
-    assert_eq!(extra.qwen4_mtp, dmtp5.display().to_string());
+    // 切回 CPU 与关闭视觉时，ui_vision_device 必须同步更新，不能残留 "yes"
+    let mut vis_cpu = vis_gpu.clone();
+    vis_cpu.gpu = false;
+    save_strata_vision_to_config(&cfg, &vis_cpu).unwrap();
+    let saved_cpu: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(saved_cpu["nemochonk_vision_device"].as_str(), Some("cpu"));
+    assert_eq!(saved_cpu["ui_vision_device"].as_str(), Some("cpu"));
+
+    let mut vis_off = vis_cpu.clone();
+    vis_off.enabled = false;
+    save_strata_vision_to_config(&cfg, &vis_off).unwrap();
+    let saved_off: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert!(saved_off.get("nemochonk_vision").is_none());
+    assert_eq!(saved_off["ui_vision_device"].as_str(), Some("no"));
+
+    // 恢复视觉以便下面检查 companion
+    save_strata_vision_to_config(&cfg, &vis_cpu).unwrap();
+
+    // 伴随项与 extra（nemochonk_dmtp5 不污染 qwen4_mtp，且清理 user_args 中残留旧 --dmtp5）
+    let mut raw_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    raw_v["user_args"] = serde_json::json!(["--dmtp5", "stale_old_dmtp5.strata"]);
+    std::fs::write(&cfg, serde_json::to_string_pretty(&raw_v).unwrap()).unwrap();
+
+    let mut extra = load_strata_extra_from_config(&cfg).unwrap();
+    extra.qwen4_mtp = dmtp5.display().to_string();
     save_strata_extra_to_config(&cfg, &extra).unwrap();
     let saved_extra: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
@@ -1126,6 +1167,16 @@ fn test_nemochonk_auxiliary_companions_and_config_roundtrip() {
         Some(dmtp5.display().to_string().as_str())
     );
     assert!(saved_extra.get("qwen4_mtp").is_none(), "不应写入 qwen4_mtp");
+    let extra_uargs: Vec<&str> = saved_extra["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(
+        !extra_uargs.contains(&"--dmtp5"),
+        "user_args 残留的旧 --dmtp5 应被清理: {extra_uargs:?}"
+    );
 
     let cfg_comps = load_strata_config_companions(&cfg);
     assert!(cfg_comps.iter().any(|(l, _, ok)| l == "DMTP5" && *ok));
