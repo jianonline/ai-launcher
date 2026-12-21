@@ -1614,15 +1614,24 @@ impl App {
                 BgUiResult::DupDedupeDone {
                     keep_src,
                     replace_dst,
+                    already_linked,
                     res,
-                } => match res {
-                    Ok(()) => {
+                } => {
+                    let is_ok = res.is_ok();
+                    match res {
+                        Ok(()) => {
+                            self.set_msg(crate::tf!("已将副本转为硬链接：{}", replace_dst), false);
+                        }
+                        Err(e) => {
+                            self.set_msg(e, true);
+                        }
+                    }
+                    if is_ok || already_linked {
                         invalidate_file_exists_cache(&keep_src);
                         invalidate_file_exists_cache(&replace_dst);
                         crate::ui::panels::tools::invalidate_dup_digest_cache_path(&replace_dst);
                         invalidate_all_companion_caches();
                         self.hardlink_tool.confirm_dedupe = None;
-                        self.set_msg(crate::tf!("已将副本转为硬链接：{}", replace_dst), false);
 
                         let nkeep = script::norm_path_cmp(&keep_src);
                         let nrep = script::norm_path_cmp(&replace_dst);
@@ -1657,10 +1666,7 @@ impl App {
                             }
                         }
                     }
-                    Err(e) => {
-                        self.set_msg(e, true);
-                    }
-                },
+                }
             }
         }
 

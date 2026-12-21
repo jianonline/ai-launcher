@@ -5,6 +5,26 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.9] - 2026-12-21
+
+### 简体中文
+
+#### Bug 修复 (Bug Fixes)
+- **查重工具转为硬链接后自动清理过期记录加固 (`src/main.rs`, `src/ui/panels/{tools,bg_results}.rs`)**：
+  - `replace_duplicate_with_hardlink` 删除临时备份 `.ai_launcher_bak_*.tmp` 增加最多 4 次重试（80ms 间隔），避免 Windows 杀毒/索引服务短暂占用导致误报失败。
+  - `BgUiResult::DupDedupeDone` 新增语言无关的 `already_linked` 底层 `(volume, inode)` 实测字段：即便临时备份清理失败或两路径原本已是硬链接返回提示错误，界面也会立即调用 `apply_hardlink_conversion` 并刷新双文件比对状态，不再遗留过期重复记录。
+  - `cargo test ui::panels::tools::`（6 passed / 0 failed）、`cargo clippy --all-targets -- -D warnings` 与 `cargo build --release` 通过。
+
+### English
+
+#### Bug Fixes
+- **Hardened duplicate-checker auto-removal after hardlink conversion (`src/main.rs`, `src/ui/panels/{tools,bg_results}.rs`)**:
+  - Added up to 4 short retries (80ms) when removing `.ai_launcher_bak_*.tmp` in `replace_duplicate_with_hardlink` to tolerate transient Windows AV/indexer locks.
+  - Added a language-independent `already_linked` `(volume, inode)` check to `BgUiResult::DupDedupeDone` so stale entries are always cleared via `apply_hardlink_conversion` (and pair compare state refreshed) whenever the two paths actually share the same inode on disk, even if temp-backup cleanup warns or they were already linked.
+  - `cargo test ui::panels::tools::` (6 passed / 0 failed), `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` green.
+
+---
+
 ## [v1.5.8] - 2026-12-21
 
 ### 简体中文

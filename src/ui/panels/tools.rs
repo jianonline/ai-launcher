@@ -1698,7 +1698,23 @@ pub(crate) fn replace_duplicate_with_hardlink(keep_src: &Path, replace_dst: &Pat
         let _ = std::fs::remove_file(&tmp_link);
         return Err(crate::tf!("切换硬链接目标失败（已自动回滚原文件）：{}", e));
     }
-    if let Err(e) = std::fs::remove_file(&tmp_bak) {
+    // Windows 下杀毒软件/索引服务可能短暂占用刚重命名的备份文件，稍作重试减少误报
+    let mut rm_err = None;
+    for attempt in 0..4 {
+        match std::fs::remove_file(&tmp_bak) {
+            Ok(()) => {
+                rm_err = None;
+                break;
+            }
+            Err(e) => {
+                rm_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    if let Some(e) = rm_err {
         return Err(crate::tf!(
             "已转为硬链接，但清理临时备份 {} 失败：{}",
             tmp_bak.display(),
@@ -1825,12 +1841,18 @@ impl App {
         std::thread::spawn(move || {
             let _guard = proc::BusyGuard::new(busy);
             let res = replace_duplicate_with_hardlink(&keep_src, &replace_dst);
+            let already_linked = res.is_ok()
+                || matches!(
+                    (file_identity_and_links(&keep_src), file_identity_and_links(&replace_dst)),
+                    (Some((va, ia, _)), Some((vb, ib, _))) if (va, ia) == (vb, ib)
+                );
             results
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(BgUiResult::DupDedupeDone {
                     keep_src: ks_s,
                     replace_dst: rd_s,
+                    already_linked,
                     res,
                 });
             ctx2.request_repaint();

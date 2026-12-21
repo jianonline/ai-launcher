@@ -296,6 +296,8 @@ pub(crate) enum BgUiResult {
     DupDedupeDone {
         keep_src: String,
         replace_dst: String,
+        /// 结束后两路径在磁盘上是否已共享同一底层 inode（即使清理临时备份失败或原本已硬链接，也应清理列表中的过期重复记录）
+        already_linked: bool,
         res: Result<(), String>,
     },
 }
