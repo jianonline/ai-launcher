@@ -5,11 +5,11 @@ use std::path::Path;
 /// Strata 模型的具体系列与底层子引擎识别结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StrataSeriesInfo {
-    /// 模型系列展示名（如 `Qwen4-35B-A3B`、`Inkling-2-Mini`、`Hy4-Flash`、`Ling-3.2-Air`、`DeepSeek-V4.1`、`Qwen3.8-Flash-Next`）
+    /// 模型系列展示名（如 `Qwen4-35B-A3B`、`Inkling-2-Mini`、`Hy4-Flash`、`Ling-3.2-Air`、`DeepSeek-V4.1`、`NemoChonk-Nano-95B-A7B`、`Qwen3.8-Flash-Next`）
     pub series: String,
-    /// 所属 Strata 引擎组件 ID（如 `strata-engine`、`strata-q4-lite`、`strata-inkling`、`strata-hy4`、`strata-ling32`、`strata-dsv41`）
+    /// 所属 Strata 引擎组件 ID（如 `strata-engine`、`strata-q4-lite`、`strata-inkling`、`strata-hy4`、`strata-ling32`、`strata-dsv41`、`strata-nemochonk`）
     pub component: String,
-    /// 形状/架构目录代号（主引擎为空 `""`，分引擎如 `"q4_lite"`、`"inkling2"`、`"hy4"`、`"ling32"`、`"dsv41"`）
+    /// 形状/架构目录代号（主引擎为空 `""`，分引擎如 `"q4_lite"`、`"inkling2"`、`"hy4"`、`"ling32"`、`"dsv41"`、`"nemochonk"`）
     pub shape: String,
     /// 列表与卡片上的紧凑引擎标签（如 `"主引擎"`、`"q4_lite 专用"`、`"inkling2 专用"`）
     pub engine_tag: String,
@@ -187,6 +187,24 @@ pub fn identify_strata_series_from_fields(
         });
     }
 
+    let is_nemochonk = exe_low.contains("nemochonk")
+        || arch_low == "nemochonk"
+        || low.contains("nemochonk")
+        || low.contains("nemo-chonk");
+    if is_nemochonk {
+        let cli_build = ["Ultra", "Compact", "UD-Q4_K_XL", "Q4_K_M", "BF16-MXFP4"]
+            .into_iter()
+            .find(|b| contains_ci(&combined, b));
+        return Some(StrataSeriesInfo {
+            series: "NemoChonk-Nano-95B-A7B".to_string(),
+            component: "strata-nemochonk".to_string(),
+            shape: "nemochonk".to_string(),
+            engine_tag: "nemochonk 专用".to_string(),
+            cli_family: Some("nemochonk"),
+            cli_build,
+        });
+    }
+
     let is_qwen36 = arch_low == "qwen35moe"
         || low.contains("qwen3.6")
         || low.contains("qwen3-6")
@@ -311,12 +329,21 @@ pub fn identify_strata_config(cfg_path: &Path) -> Option<StrataSeriesInfo> {
             || obj.contains_key("qwen4_loop")
             || obj.contains_key("qwen4_ngram")
     }) || arg_ple.to_ascii_lowercase().contains("qwen4");
+    let has_nemochonk_hint = v.as_object().is_some_and(|obj| {
+        obj.contains_key("nemochonk_dmtp5")
+            || obj.contains_key("nemochonk_vision")
+            || obj.contains_key("nemochonk_vision_device")
+            || obj.contains_key("nemochonk_tier")
+    });
     let mut display = format!(
         "{} {} {} {} {} {} {} {}",
         family, model, model_name, shape_title, display_name, base_family, base_model, fname_fallback
     );
     if has_qwen4_hint && !display.to_ascii_lowercase().contains("qwen4-35b-a3b") {
         display.push_str(" qwen4-35b-a3b");
+    }
+    if has_nemochonk_hint && !display.to_ascii_lowercase().contains("nemochonk") {
+        display.push_str(" nemochonk");
     }
     let path_hint = [arg_model, arg_native, shard1, dir, arg_ple]
         .into_iter()

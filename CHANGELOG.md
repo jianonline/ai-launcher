@@ -5,6 +5,38 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.7] - 2026-12-21
+
+### 简体中文
+
+#### 新功能与生态适配 (Features & Adaptations)
+- **Strata 0.2.35 / 0.2.36（含 0.2.36.1 热修 `strata-nemochonk 0.1.88`）适配 (`src/system/strata.rs`, `src/script/tune/{strata_cfg,strata_series}.rs`, `src/script/{mod,companions}.rs`, `src/ui/library/classify.rs`, `src/ui/*`)**：
+  - 新增 `NemoChonk-Nano-95B-A7B` 家族与专用分引擎 `strata-nemochonk`（`shape = nemochonk`）的展示名、架构标识、系列识别与 `Mistral` 家族归类，覆盖 `Ultra` / `Compact` / `UD-Q4_K_XL` / `Q4_K_M` / `BF16-MXFP4` 及 `nemochonk_*` 配置提示键。
+  - 辅助分片过滤与自动关联：`is_auxiliary_model_file` 与 `companions.rs` 支持识别并过滤 `DMTP5.strata`（`dmtp` / `dmtp5`），避免目录扫描误将草稿分片导入为主模型；`Vision.strata` 继续自动识别关联；`FAMILIES` 加入 `nemochonk`。
+  - 运行配置读写与真实配置同步修复：`default_ctx_flag` → `--ctx`、`default_kv_flag` → `--kv`，剥离不兼容的 `--turbo` / `--turbo-max` / `--fast-kernels` / `--kv-prealloc` / `--kv-offload` / `--kv-resident` / `--vram-reserve`，且不将并发改为 `--batch`；读写 `nemochonk_vision` / `nemochonk_vision_device` / `--vision-mode` / `--mmproj` 与 `nemochonk_dmtp5` / `--dmtp5` / `--spec-pack`（不污染 `qwen4_mtp` 或旧版 `vision` 对象）。对照本机真实 `strata-nemochonk-compact.json` 发现并修复保存时 `args` / `args_written` 与顶层键不同步的问题，并明确 `nemochonk_vision_device` 优先级高于残留 `ui_vision_device`。
+  - 核实 Strata v0.2.35/v0.2.36 的 AMD/Mac `q4_lite` 包内仍为统一主引擎 `strata`，保留 v1.5.6 Qwen4 统一主引擎逻辑；更新引擎页、KV 提示、环境变量提示（`NCXV_THREADS=4` / `NCX_PEER_POOL=1`）及 `lang/en.json`。
+- **llama.cpp Pre-release `b13559` 适配与真机参数实测 (`src/model_store.rs`, `src/script/launch/direct.rs`, `src/script/tune/{mod,gguf}.rs`, `src/ui/tune/{model_llama,llama_script}.rs`, `lang/en.json`)**：
+  - 破坏性参数迁移（已在真机 `llama-server.exe b13559` 验证）：已移除 `--no-mmap` / `--mlock` 统一改为 `--load-mode none|mmap+mlock|mlock`（解析兼容 `-lm`/`--load-mode` 与旧 flag，并保留用户显式 `--load-mode dio/mmap/auto`）；已移除 `--draft` / `--draft-n` / `--draft-max` 自动迁移为 `--spec-draft-n-max`。
+  - 原生 FP8 KV Cache：支持 `f8_e4m3`（`fp8` 映射到原生 `f8_e4m3`，显存估算按 `(1, 2)` 计算）；`--spec-type` 选项补充 `draft-dflash` / `draft-dflash2` / `draft-eagle3`。
+  - 新增 `b13559` 开关与持久化（`PARAM_KEYS` 增至 60 键）：`--moe-cache-fit`、`--cache-disk`（带实时 `⚠ 目录不存在` 提醒）、`--cache-disk-max-size`、`--cache-disk-min-tokens`、`--kv-unified-preempt`、`--cache-idle-slots`、`--no-chat-input-special`，同步补齐模型页、脚本调参页及英文翻译。
+- **回归测试与静态检查**：新增 NemoChonk 辅助分片/伴随关联/真实配置同步测试与 `llama.cpp b13559` 全参数迁移/开关回归测试；`cargo test`（399 passed / 0 failed）、`cargo clippy --all-targets -- -D warnings` 与 `cargo build --release` 全量通过。
+
+### English
+
+#### Features & Adaptations
+- **Strata 0.2.35 / 0.2.36 (incl. 0.2.36.1 `strata-nemochonk 0.1.88` hotfix) adaptation (`src/system/strata.rs`, `src/script/tune/{strata_cfg,strata_series}.rs`, `src/script/{mod,companions}.rs`, `src/ui/library/classify.rs`, `src/ui/*`)**:
+  - Added `NemoChonk-Nano-95B-A7B` / `strata-nemochonk` (`shape = nemochonk`) display name, known arch, series detection (`Ultra`, `Compact`, `UD-Q4_K_XL`, `Q4_K_M`, `BF16-MXFP4`, `nemochonk_*` config hints), and `Mistral` family classification.
+  - Companion filtering & discovery: recognized `dmtp` / `dmtp5` in `is_auxiliary_model_file` and `companions.rs` so `DMTP5.strata` draft shards are skipped during model scans and auto-linked as companions; added `nemochonk` to `FAMILIES`.
+  - Run-config read/write & real-config sync fix: `--ctx` and `--kv` defaults for NemoChonk, stripping incompatible Qwen4/Inkling flags without rewriting concurrency to `--batch`; read/write `nemochonk_vision` / `nemochonk_vision_device` / `--vision-mode` / `--mmproj` and `nemochonk_dmtp5` / `--dmtp5` / `--spec-pack` without polluting `qwen4_mtp` or legacy `vision` objects. Fixed `args` / `args_written` sync against real local `strata-nemochonk-compact.json`, and ensured `nemochonk_vision_device` takes precedence over stale `ui_vision_device`.
+  - Confirmed upstream AMD/Mac `q4_lite` packages in v0.2.35/v0.2.36 still ship the unified main `strata` binary; updated engine hints, KV/env tooltips (`NCXV_THREADS=4` / `NCX_PEER_POOL=1`), and `lang/en.json`.
+- **llama.cpp Pre-release `b13559` adaptation & real-binary verification (`src/model_store.rs`, `src/script/launch/direct.rs`, `src/script/tune/{mod,gguf}.rs`, `src/ui/tune/{model_llama,llama_script}.rs`, `lang/en.json`)**:
+  - Breaking flag migration (verified against live `llama-server.exe b13559`): replaced removed `--no-mmap` / `--mlock` with `--load-mode none|mmap+mlock|mlock` (parsing `-lm` / `--load-mode` and legacy flags while preserving explicit `dio`/`mmap`/`auto`); auto-migrated removed `--draft` / `--draft-n` / `--draft-max` to `--spec-draft-n-max`.
+  - Native FP8 KV cache: added `f8_e4m3` (mapping `fp8` → `f8_e4m3`, `(1, 2)` VRAM ratio); expanded `--spec-type` choices with `draft-dflash`, `draft-dflash2`, and `draft-eagle3`.
+  - Added UI toggles & persistence (`PARAM_KEYS` → 60 keys) for `--moe-cache-fit`, `--cache-disk` (with live missing-dir warning), `--cache-disk-max-size`, `--cache-disk-min-tokens`, `--kv-unified-preempt`, `--cache-idle-slots`, and `--no-chat-input-special`, plus `lang/en.json` translations.
+- **Regression & static checks**: added NemoChonk companion/config-sync tests and `llama.cpp b13559` migration/toggle tests; `cargo test` (399 passed / 0 failed), `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` green.
+
+---
+
 ## [v1.5.6] - 2026-12-19
 
 ### 简体中文

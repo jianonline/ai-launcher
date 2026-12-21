@@ -266,7 +266,7 @@ impl App {
         let lw = tune_label_width(ui);
         let fields: Vec<(&str, &str, &mut String, &str)> = vec![
             (i18n::t("上下文 ctx"), i18n::t("单次对话最大上下文长度（token 数），越大越占显存"), &mut params.ctx, &origin.ctx),
-            (i18n::t("KV 缓存 kv"), i18n::t("KV Cache 量化精度（f16/bf16/q8_0/q5_0/q4_0），q8_0 几乎无损且省一半 KV 显存"), &mut params.kv, &origin.kv),
+            (i18n::t("KV 缓存 kv"), i18n::t("KV Cache 量化精度（f16/bf16/f8_e4m3/q8_0/q5_0/q4_0），q8_0 / f8_e4m3 省一半 KV 显存"), &mut params.kv, &origin.kv),
             (i18n::t("GPU 层数 ngl"), i18n::t("卸载到 GPU 显存的模型层数；99 表示全放 GPU，0 表示纯 CPU"), &mut params.ngl, &origin.ngl),
             (i18n::t("线程 threads"), i18n::t("CPU 推理线程数，建议设为 CPU 物理核心数"), &mut params.threads, &origin.threads),
             (i18n::t("批大小 batch"), i18n::t("逻辑批处理大小，影响长提示词预填吞吐，常用 2048"), &mut params.batch, &origin.batch),
@@ -277,6 +277,9 @@ impl App {
             (i18n::t("自适应最小 ctx (--fit-ctx)"), i18n::t("--fit 自动缩减上下文时允许的最小长度（如 4096）"), &mut params.fit_ctx, &origin.fit_ctx),
             (i18n::t("Prompt 缓存 (--cache-ram)"), i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"), &mut params.cache_ram, &origin.cache_ram),
             (i18n::t("缓存位移复用 (--cache-reuse)"), i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"), &mut params.cache_reuse, &origin.cache_reuse),
+            (i18n::t("磁盘缓存 (--cache-disk)"), i18n::t("实验性：内存 Prompt 缓存溢出的历史状态持久化到该已存在目录，重启后可复用（需开启 --cache-ram）"), &mut params.cache_disk, &origin.cache_disk),
+            (i18n::t("磁盘缓存上限 (--cache-disk-max-size)"), i18n::t("--cache-disk-max-size：磁盘缓存最大 MiB（-1 不限）"), &mut params.cache_disk_max_size, &origin.cache_disk_max_size),
+            (i18n::t("磁盘缓存阈值 (--cache-disk-min-tokens)"), i18n::t("--cache-disk-min-tokens：最小写入/读取 token 数"), &mut params.cache_disk_min_tokens, &origin.cache_disk_min_tokens),
             (i18n::t("思考预算 (--reasoning-budget)"), i18n::t("深度思考 token 上限：-1 不限，0 立即停止思考，正数为上限"), &mut params.reasoning_budget, &origin.reasoning_budget),
             (i18n::t("多卡切分 (--split-mode)"), i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"), &mut params.split_mode, &origin.split_mode),
             (i18n::t("主卡 (--main-gpu)"), i18n::t("指定主显卡序号（从 0 开始）"), &mut params.main_gpu, &origin.main_gpu),
@@ -361,6 +364,50 @@ impl App {
                     ] {
                         if theme::pill(ui, l, params.context_shift.trim().eq_ignore_ascii_case(v)).clicked() {
                             params.context_shift = v.to_string();
+                        }
+                    }
+                });
+            },
+        );
+
+        // KV 抢占开关（b13559+）
+        tune_row_origin(
+            ui,
+            lw,
+            i18n::t("KV 抢占 (--kv-unified-preempt)"),
+            i18n::t("统一 KV 池满时暂停最新请求并稍后重算，避免直接报错（llama.cpp b13559+，需开启统一 KV）"),
+            &crate::tf!("原值: {}", if origin.kv_unified_preempt.is_empty() { none_lbl } else { &origin.kv_unified_preempt }),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭")),
+                    ] {
+                        if theme::pill(ui, l, params.kv_unified_preempt.trim().eq_ignore_ascii_case(v)).clicked() {
+                            params.kv_unified_preempt = v.to_string();
+                        }
+                    }
+                });
+            },
+        );
+
+        // 空闲槽缓存开关（b13559+）
+        tune_row_origin(
+            ui,
+            lw,
+            i18n::t("空闲槽缓存 (--cache-idle-slots)"),
+            i18n::t("新任务到来时将空闲槽保存到 Prompt 缓存（统一 KV 时清空）（需开启 --cache-ram）"),
+            &crate::tf!("原值: {}", if origin.cache_idle_slots.is_empty() { none_lbl } else { &origin.cache_idle_slots }),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("on", i18n::t("开启")),
+                        ("off", i18n::t("关闭")),
+                    ] {
+                        if theme::pill(ui, l, params.cache_idle_slots.trim().eq_ignore_ascii_case(v)).clicked() {
+                            params.cache_idle_slots = v.to_string();
                         }
                     }
                 });
@@ -474,6 +521,9 @@ impl App {
                     for (v, l) in [
                         ("", i18n::t("引擎默认")),
                         ("draft-mtp", "draft-mtp"),
+                        ("draft-dflash", "draft-dflash"),
+                        ("draft-dflash2", "draft-dflash2"),
+                        ("draft-eagle3", "draft-eagle3"),
                         ("ngram-simple", "ngram-simple"),
                         ("ngram-map-k", "ngram-map-k"),
                         ("ngram-mod", "ngram-mod"),
@@ -649,12 +699,16 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut params.jinja, "--jinja")
                 .on_hover_text(i18n::t("启用 GGUF 内置 Jinja 聊天模板（工具调用与深度思考模型建议开启）"));
-            ui.checkbox(&mut params.no_mmap, "--no-mmap")
-                .on_hover_text(i18n::t("禁用内存映射，一次性读入内存；机械硬盘或部分系统下可减少加载卡顿"));
-            ui.checkbox(&mut params.mlock, "--mlock")
-                .on_hover_text(i18n::t("将模型权重锁定在物理内存中，防止系统将其换出到磁盘"));
+            ui.checkbox(&mut params.no_mmap, "--load-mode none")
+                .on_hover_text(i18n::t("禁用内存映射（llama.cpp b13559+ 替代原 --no-mmap）；机械硬盘或部分系统下可减少加载卡顿"));
+            ui.checkbox(&mut params.mlock, "mlock (--load-mode)")
+                .on_hover_text(i18n::t("将模型权重锁定在物理内存防换出（llama.cpp b13559+ 自动写出 --load-mode mmap+mlock 或 mlock）"));
             ui.checkbox(&mut params.no_warmup, "--no-warmup")
                 .on_hover_text(i18n::t("跳过启动时的空跑预热，加快冷启动速度"));
+            ui.checkbox(&mut params.moe_cache_fit, "--moe-cache-fit")
+                .on_hover_text(i18n::t("llama.cpp b13559+：按空闲内存和 CPU 自动选择 MoE 缓存参数（--load-mode / threads / batch 等）"));
+            ui.checkbox(&mut params.no_chat_input_special, "--no-chat-input-special")
+                .on_hover_text(i18n::t("实验性：在 chat completions 用户消息中不解析特殊 token（非安全边界，勿依赖防注入）"));
         });
         });
 

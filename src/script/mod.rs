@@ -1736,7 +1736,7 @@ pub fn is_auxiliary_model_file(path: &Path) -> bool {
         }
     }
     stem.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|t| matches!(t, "ple" | "mtp" | "ngram" | "ngrm" | "dflash" | "dflash2"))
+        .any(|t| matches!(t, "ple" | "mtp" | "dmtp" | "dmtp5" | "ngram" | "ngrm" | "dflash" | "dflash2"))
 }
 
 /// 从 strata 脚本内容里解析 `--model XXX`（`strata tune auto` 的 target）。

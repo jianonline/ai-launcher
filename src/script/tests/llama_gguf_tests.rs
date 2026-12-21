@@ -710,6 +710,93 @@ fn test_direct_args_shard_mtp_and_strata_companions() {
 }
 
 #[test]
+fn test_llama_b13559_load_mode_fp8_and_removed_draft_max() {
+    // 1) build_llama_direct_args: --load-mode 替代已移除的 --no-mmap / --mlock，fp8 映射为原生 f8_e4m3
+    let mut m = crate::model_store::LlamaModel {
+        name: "B13559".into(),
+        path: "E:/models/test.gguf".into(),
+        ..Default::default()
+    };
+    m.params.kv = "fp8".into();
+    m.params.no_mmap = true;
+    m.params.mlock = false;
+    let a1 = launch::build_llama_direct_args(&m, "8092");
+    assert!(a1.windows(2).any(|w| w == ["-ctk", "f8_e4m3"]), "{a1:?}");
+    assert!(a1.windows(2).any(|w| w == ["-ctv", "f8_e4m3"]), "{a1:?}");
+    assert!(a1.windows(2).any(|w| w == ["-fa", "on"]), "{a1:?}");
+    assert!(a1.windows(2).any(|w| w == ["--load-mode", "none"]), "{a1:?}");
+    assert!(!a1.iter().any(|x| x == "--no-mmap" || x == "--mlock"), "{a1:?}");
+
+    m.params.no_mmap = false;
+    m.params.mlock = true;
+    let a2 = launch::build_llama_direct_args(&m, "8092");
+    assert!(a2.windows(2).any(|w| w == ["--load-mode", "mmap+mlock"]), "{a2:?}");
+
+    m.params.no_mmap = true;
+    m.params.mlock = true;
+    let a3 = launch::build_llama_direct_args(&m, "8092");
+    assert!(a3.windows(2).any(|w| w == ["--load-mode", "mlock"]), "{a3:?}");
+
+    // 2) apply_tune: 自动将旧脚本 --no-mmap / --mlock / --draft-max 迁移到 --load-mode / --spec-draft-n-max
+    let legacy = "llama-server -m m.gguf --no-mmap --mlock --draft-max 4 --port 8092\n";
+    let parsed = TuneParams::from_content(legacy);
+    assert!(parsed.no_mmap && parsed.mlock);
+    assert_eq!(parsed.spec_draft_n_max, "4");
+    let migrated = apply_tune(legacy, &parsed);
+    assert!(migrated.contains("--load-mode mlock"), "{migrated}");
+    assert!(!migrated.contains("--no-mmap"), "{migrated}");
+    assert!(!migrated.contains("--mlock "), "{migrated}");
+    assert!(migrated.contains("--spec-draft-n-max 4"), "{migrated}");
+    assert!(!migrated.contains("--draft-max"), "{migrated}");
+
+    // 3) 解析 -lm / --load-mode 并保留显式 dio
+    let dio_cmd = "llama-server -m m.gguf -lm dio --port 8092\n";
+    let dio_tp = TuneParams::from_content(dio_cmd);
+    assert!(!dio_tp.no_mmap && !dio_tp.mlock);
+    let dio_out = apply_tune(dio_cmd, &dio_tp);
+    assert!(dio_out.contains("-lm dio"), "未改动时应保留显式 -lm dio: {dio_out}");
+
+    // 4) 显存估算：f8_e4m3 按 1 byte/elem (f16 的 1/2)
+    let (_, kv_f16, _) = estimate_vram_usage(0, 1024, 1000, "f16", 1, false);
+    let (_, kv_fp8, _) = estimate_vram_usage(0, 1024, 1000, "f8_e4m3", 1, false);
+    assert_eq!(kv_fp8 * 2, kv_f16);
+
+    // 5) 新增 b13559 开关：moe_cache_fit / cache_disk / kv_unified_preempt / cache_idle_slots / no_chat_input_special
+    m.params.moe_cache_fit = true;
+    m.params.cache_disk = "D:/cache".into();
+    m.params.cache_disk_max_size = "8192".into();
+    m.params.cache_disk_min_tokens = "256".into();
+    m.params.kv_unified_preempt = "on".into();
+    m.params.cache_idle_slots = "off".into();
+    m.params.no_chat_input_special = true;
+    let a4 = launch::build_llama_direct_args(&m, "8092");
+    assert!(a4.iter().any(|x| x == "--moe-cache-fit"), "{a4:?}");
+    assert!(a4.windows(2).any(|w| w == ["--cache-disk", "D:/cache"]), "{a4:?}");
+    assert!(a4.windows(2).any(|w| w == ["--cache-disk-max-size", "8192"]), "{a4:?}");
+    assert!(a4.windows(2).any(|w| w == ["--cache-disk-min-tokens", "256"]), "{a4:?}");
+    assert!(a4.iter().any(|x| x == "--kv-unified-preempt"), "{a4:?}");
+    assert!(a4.iter().any(|x| x == "--no-cache-idle-slots"), "{a4:?}");
+    assert!(a4.iter().any(|x| x == "--no-chat-input-special"), "{a4:?}");
+
+    let cmd4 = "llama-server -m m.gguf --moe-cache-fit -cdisk D:/c --cache-disk-max-size 4096 --cache-disk-min-tokens 128 --kv-unified-preempt --no-cache-idle-slots --no-chat-input-special\n";
+    let tp4 = TuneParams::from_content(cmd4);
+    assert!(tp4.moe_cache_fit);
+    assert_eq!(tp4.cache_disk, "D:/c");
+    assert_eq!(tp4.cache_disk_max_size, "4096");
+    assert_eq!(tp4.cache_disk_min_tokens, "128");
+    assert_eq!(tp4.kv_unified_preempt, "on");
+    assert_eq!(tp4.cache_idle_slots, "off");
+    assert!(tp4.no_chat_input_special);
+    let out4 = apply_tune(cmd4, &tp4);
+    assert!(out4.contains("--moe-cache-fit"), "{out4}");
+    assert!(out4.contains("--cache-disk-max-size 4096"), "{out4}");
+    assert!(out4.contains("--cache-disk-min-tokens 128"), "{out4}");
+    assert!(out4.contains("--kv-unified-preempt"), "{out4}");
+    assert!(out4.contains("--no-cache-idle-slots"), "{out4}");
+    assert!(out4.contains("--no-chat-input-special"), "{out4}");
+}
+
+#[test]
 fn test_find_companions_in_ngram_subdir() {
     let td = std::env::temp_dir().join(format!(
         "ai_launcher_ngram_sub_{}_{}",

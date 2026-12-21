@@ -797,7 +797,7 @@ pub fn estimate_vram_usage(
 ) -> (u64, u64, u64) {
     let weight_overhead = weight_bytes.saturating_add(weight_bytes / 10);
     let (num, den): (u64, u64) = match kv_quant.trim().to_ascii_lowercase().as_str() {
-        "q8_0" | "int8" | "fp8" | "k8v8" => (1, 2),
+        "q8_0" | "int8" | "fp8" | "f8_e4m3" | "k8v8" => (1, 2),
         "k8v4" => (3, 8),
         "q5_0" | "q5_1" => (11, 32),
         "q4_0" | "q4_1" | "iq4_nl" | "int4" | "k4v4" | "fp4" => (1, 4),

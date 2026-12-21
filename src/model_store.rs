@@ -875,6 +875,27 @@ pub struct ModelParams {
     /// Strata 0.2.30+ 专家卸载到内存时为操作系统预留的内存 GiB (STRATA_RAM_KEEP_GIB)
     #[serde(deserialize_with = "string_or_number")]
     pub ram_keep_gib: String,
+    /// llama.cpp b13559+ 专用：自动从空闲内存和 CPU 选择 MoE 缓存参数 (--moe-cache-fit)
+    #[serde(deserialize_with = "bool_or_false")]
+    pub moe_cache_fit: bool,
+    /// llama.cpp b13559+ 专用：磁盘 Prompt 缓存目录 (-cdisk / --cache-disk)
+    #[serde(deserialize_with = "string_or_number")]
+    pub cache_disk: String,
+    /// llama.cpp b13559+ 专用：磁盘 Prompt 缓存上限 MiB，-1 不限 (--cache-disk-max-size)
+    #[serde(deserialize_with = "string_or_number")]
+    pub cache_disk_max_size: String,
+    /// llama.cpp b13559+ 专用：写入/读取磁盘 Prompt 缓存的最小 token 数 (--cache-disk-min-tokens)
+    #[serde(deserialize_with = "string_or_number")]
+    pub cache_disk_min_tokens: String,
+    /// llama.cpp b13559+ 专用：统一 KV 满时暂停并稍后重算 ""(默认) / on (--kv-unified-preempt) / off (--no-kv-unified-preempt)
+    #[serde(deserialize_with = "string_or_number")]
+    pub kv_unified_preempt: String,
+    /// llama.cpp b13559+ 专用：空闲槽保存到 Prompt 缓存 ""(默认) / on (--cache-idle-slots) / off (--no-cache-idle-slots)
+    #[serde(deserialize_with = "string_or_number")]
+    pub cache_idle_slots: String,
+    /// llama.cpp b13559+ 专用：实验性禁止在 chat completions 用户消息中解析特殊 token (--no-chat-input-special)
+    #[serde(deserialize_with = "bool_or_false")]
+    pub no_chat_input_special: bool,
 }
 
 /// 用户自定义调参预设（持久化在 models.json，可跨模型一键套用）。
@@ -1103,7 +1124,7 @@ mod tests {
     use super::*;
 
     /// ModelParams 全部 53 个 JSON key（含 shard / ple_gguf / ngram / qwen4_route / ram_keep_gib）。
-    const PARAM_KEYS: [&str; 53] = [
+    const PARAM_KEYS: [&str; 60] = [
         "ctx",
         "ngl",
         "fa",
@@ -1157,6 +1178,13 @@ mod tests {
         "ngram",
         "qwen4_route",
         "ram_keep_gib",
+        "moe_cache_fit",
+        "cache_disk",
+        "cache_disk_max_size",
+        "cache_disk_min_tokens",
+        "kv_unified_preempt",
+        "cache_idle_slots",
+        "no_chat_input_special",
     ];
 
     #[test]

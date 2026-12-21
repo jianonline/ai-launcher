@@ -347,6 +347,8 @@ mod strata_probe_tests {
         assert_eq!(super::strata_shape_display_name("hy4"), "Hy4-Flash (hy4)");
         assert_eq!(super::strata_shape_display_name("ling32"), "Ling-3.2-Air (ling32)");
         assert_eq!(super::strata_shape_display_name("dsv41"), "DeepSeek-V4.1 (dsv41)");
+        assert_eq!(super::strata_shape_display_name("nemochonk"), "NemoChonk-Nano-95B-A7B (nemochonk)");
+        assert!(super::is_known_strata_arch("nemochonk"));
 
         let td = std::env::temp_dir().join(format!("ai_launcher_steng_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&td);

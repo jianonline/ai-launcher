@@ -205,7 +205,7 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
                 "--max-ctx"
             }
         }
-        "ling32" => "--ctx",
+        "ling32" | "nemochonk" => "--ctx",
         "hy4flash" | "hy_v4_flash" | "hy4-flash" => "--context",
         _ => "--max-context",
     }
@@ -222,7 +222,7 @@ fn default_kv_flag(cfg: &serde_json::Map<String, serde_json::Value>) -> Option<&
     match arch.as_str() {
         "inkling2" | "inkling2_loop" => Some("--kv-dtype"),
         "qwen4exp_q4_lite" | "qwen4exp" | "qwen35moe" | "hy4flash" | "hy_v4_flash" | "hy4-flash"
-        | "ling32" | "dsv41" => Some("--kv"),
+        | "ling32" | "dsv41" | "nemochonk" => Some("--kv"),
         _ => None,
     }
 }
@@ -395,6 +395,30 @@ pub fn strata_cfg_uses_legacy_q4_lite(path: &Path) -> bool {
         .is_some_and(strata_cfg_is_q4_lite_standalone)
 }
 
+fn strata_cfg_is_nemochonk_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let arch = obj
+        .get("arch")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let exe = obj
+        .get("exe")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if arch == "nemochonk" || exe.contains("nemochonk") {
+        return true;
+    }
+    [
+        "nemochonk_dmtp5",
+        "nemochonk_vision",
+        "nemochonk_vision_device",
+        "nemochonk_tier",
+    ]
+    .iter()
+    .any(|k| obj.contains_key(*k))
+}
+
 fn strata_cfg_is_inkling_engine(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     let arch = obj
         .get("arch")
@@ -414,7 +438,7 @@ fn incompatible_user_flags_for(
 ) -> &'static [&'static str] {
     // `--vram-reserve` 是旧 strata-q4-lite 专属 flag，主引擎不认识（报 unknown argument），
     // 显存预留统一走 `--vram-reserve-mib` / 顶层 `vram_reserve_mib`；这里兜底剥离。
-    if strata_cfg_is_q4_lite_standalone(obj) {
+    if strata_cfg_is_q4_lite_standalone(obj) || strata_cfg_is_nemochonk_engine(obj) {
         &[
             "--kv-offload",
             "--kv-resident",
@@ -800,9 +824,10 @@ pub fn save_strata_params_to_config(
 
     let is_q4_standalone = strata_cfg_is_q4_lite_standalone(obj);
     let is_qwen4 = strata_cfg_is_qwen4_engine(obj);
+    let is_nemochonk = strata_cfg_is_nemochonk_engine(obj);
     let allow_inkling_flags =
-        strata_cfg_is_inkling_engine(obj) || (!is_q4_standalone && !is_qwen4);
-    let allow_kv_resident = !is_q4_standalone;
+        strata_cfg_is_inkling_engine(obj) || (!is_q4_standalone && !is_qwen4 && !is_nemochonk);
+    let allow_kv_resident = !is_q4_standalone && !is_nemochonk;
 
     // 加速模式：--turbo / --turbo-max 互斥（仅 Inkling / 兼容引擎支持，q4-lite 会报 unknown option）
     set_group(&mut groups, "--turbo", None);
@@ -1117,19 +1142,34 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
         .and_then(|s| s.as_str())
         .map(str::to_string)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            v.get("nemochonk_vision")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| flag_value(&eff, "--vision").filter(|s| !is_vision_mode_keyword(s)))
+        .or_else(|| flag_value(&eff, "--mmproj"))
         .unwrap_or_default();
     let gpu = vis
         .and_then(|o| o.get("gpu"))
         .and_then(|b| b.as_bool())
         .unwrap_or_else(|| {
-            v.get("ui_vision_device")
+            let dev = v
+                .get("nemochonk_vision_device")
+                .or_else(|| v.get("vision_device"))
                 .and_then(|s| s.as_str())
-                .is_some_and(|s| {
-                    s.eq_ignore_ascii_case("yes")
-                        || s.eq_ignore_ascii_case("gpu")
-                        || s.eq_ignore_ascii_case("true")
+                .map(str::to_string)
+                .or_else(|| flag_value(&eff, "--vision-mode"))
+                .or_else(|| {
+                    v.get("ui_vision_device")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string)
                 })
+                .unwrap_or_default();
+            dev.eq_ignore_ascii_case("gpu")
+                || dev.eq_ignore_ascii_case("yes")
+                || dev.eq_ignore_ascii_case("true")
         });
     let max_tokens = vis
         .and_then(|o| o.get("max_tokens"))
@@ -1173,7 +1213,9 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
     let args = json_arg_list(obj.get("args"));
     let user = json_arg_list(obj.get("user_args"));
     let eff = effective_args(&args, &user);
+    let is_nemochonk_vision = !obj.contains_key("vision") && strata_cfg_is_nemochonk_engine(obj);
     let is_qwen4_vision = !obj.contains_key("vision")
+        && !is_nemochonk_vision
         && (obj
             .get("arch")
             .and_then(|a| a.as_str())
@@ -1182,7 +1224,49 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
             || flag_value(&eff, "--vision")
                 .is_some_and(|s| !is_vision_mode_keyword(&s)));
 
-    if is_qwen4_vision {
+    if is_nemochonk_vision {
+        // Strata 0.2.35/0.2.36 NemoChonk .strata pack: 同步顶层键 nemochonk_vision / nemochonk_vision_device
+        // 与 args / args_written 中的 --vision / --vision-mode（实测 Strata 0.2.36 落盘 JSON 同时含两处）。
+        let mut args_groups = arg_groups(&args);
+        let mut user_groups = arg_groups(&user);
+        set_group(&mut user_groups, "--vision", None);
+        set_group(&mut user_groups, "--vision-mode", None);
+        if cfg.enabled && !mm.is_empty() {
+            let dev = if cfg.gpu { "gpu" } else { "cpu" };
+            obj.insert(
+                "nemochonk_vision".to_string(),
+                serde_json::Value::String(mm.clone()),
+            );
+            obj.insert(
+                "nemochonk_vision_device".to_string(),
+                serde_json::Value::String(dev.to_string()),
+            );
+            set_group(&mut args_groups, "--vision", Some(mm));
+            set_group(&mut args_groups, "--vision-mode", Some(dev.to_string()));
+        } else {
+            obj.remove("nemochonk_vision");
+            obj.remove("nemochonk_vision_device");
+            set_group(&mut args_groups, "--vision", None);
+            set_group(&mut args_groups, "--vision-mode", None);
+        }
+        let flat_args: Vec<serde_json::Value> = args_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        obj.insert("args".to_string(), serde_json::Value::Array(flat_args.clone()));
+        if obj.contains_key("args_written") {
+            obj.insert("args_written".to_string(), serde_json::Value::Array(flat_args));
+        }
+        let flat_user: Vec<serde_json::Value> = user_groups
+            .iter()
+            .flatten()
+            .map(|s| serde_json::Value::String(s.clone()))
+            .collect();
+        if !flat_user.is_empty() || obj.contains_key("user_args") {
+            obj.insert("user_args".to_string(), serde_json::Value::Array(flat_user));
+        }
+    } else if is_qwen4_vision {
         let dev = if !cfg.enabled {
             "no"
         } else if cfg.gpu {
@@ -1404,13 +1488,31 @@ pub fn load_strata_extra_from_config(path: &Path) -> Option<StrataConfigExtra> {
     let args = json_arg_list(v.get("args"));
     let user = json_arg_list(v.get("user_args"));
     let eff = effective_args(&args, &user);
-    let top_mtp = v
-        .get("qwen4_mtp")
-        .and_then(|s| s.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let cli_mtp = flag_value(&eff, "--mtp");
+    let is_nemochonk = v.as_object().is_some_and(strata_cfg_is_nemochonk_engine);
+    let top_mtp = if is_nemochonk {
+        v.get("nemochonk_dmtp5")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                flag_value(&eff, "--dmtp5")
+                    .or_else(|| flag_value(&eff, "--spec-pack"))
+                    .or_else(|| flag_value(&eff, "--mtp-dir"))
+                    .or_else(|| flag_value(&eff, "--mtp-gguf"))
+            })
+    } else {
+        v.get("qwen4_mtp")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let cli_mtp = if is_nemochonk {
+        None
+    } else {
+        flag_value(&eff, "--mtp")
+    };
     let (qwen4_mtp, mtp_uses_cli_flag) = match (top_mtp, cli_mtp) {
         (Some(t), _) => (t, false),
         (None, Some(c)) => (c, true),
@@ -1574,6 +1676,18 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
             .or_else(|| flag_value(&eff, "--mtp")),
     );
     push(
+        "DMTP5",
+        v.get("nemochonk_dmtp5")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| flag_value(&eff, "--dmtp5"))
+            .or_else(|| flag_value(&eff, "--spec-pack"))
+            .or_else(|| flag_value(&eff, "--mtp-dir"))
+            .or_else(|| flag_value(&eff, "--mtp-gguf")),
+    );
+    push(
         "DFlash2",
         flag_value(&eff, "--dflash").or_else(|| extract_dflash2_pack_from_json(&v)),
     );
@@ -1589,7 +1703,14 @@ pub fn load_strata_config_companions(path: &Path) -> Vec<(String, String, bool)>
         .and_then(|s| s.as_str())
         .map(str::to_string)
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| flag_value(&eff, "--vision").filter(|s| !is_vision_mode_keyword(s)));
+        .or_else(|| {
+            v.get("nemochonk_vision")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| flag_value(&eff, "--vision").filter(|s| !is_vision_mode_keyword(s)))
+        .or_else(|| flag_value(&eff, "--mmproj"));
     push("视觉", vis_path);
     push(
         "Tokenizer",
@@ -1780,8 +1901,26 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
                     .get("exe")
                     .and_then(|s| s.as_str())
                     .is_some_and(|s| s.to_ascii_lowercase().contains("strata-engine"))));
+    let is_nemochonk = strata_cfg_is_nemochonk_engine(obj);
     let mtp_trim = extra.qwen4_mtp.trim();
-    if mtp_cli_mode || mtp_trim.is_empty() {
+    if is_nemochonk {
+        obj.remove("qwen4_mtp");
+        if mtp_trim.is_empty() {
+            obj.remove("nemochonk_dmtp5");
+            set_group(&mut base_groups, "--dmtp5", None);
+            set_group(&mut groups, "--dmtp5", None);
+            base_changed = true;
+        } else {
+            obj.insert(
+                "nemochonk_dmtp5".to_string(),
+                serde_json::Value::String(mtp_trim.to_string()),
+            );
+            if flag_present(&args_list, "--dmtp5") {
+                set_group(&mut base_groups, "--dmtp5", Some(mtp_trim.to_string()));
+                base_changed = true;
+            }
+        }
+    } else if mtp_cli_mode || mtp_trim.is_empty() {
         obj.remove("qwen4_mtp");
     } else {
         obj.insert(
@@ -1894,11 +2033,13 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         set_group(&mut groups, "--ngram", None);
         clear_base(&mut base_groups, &mut base_changed, "--ngram");
     }
-    if mtp_cli_mode {
-        cli_items.push(("--mtp", extra.qwen4_mtp.as_str(), true));
-    } else {
-        set_group(&mut groups, "--mtp", None);
-        clear_base(&mut base_groups, &mut base_changed, "--mtp");
+    if !is_nemochonk {
+        if mtp_cli_mode {
+            cli_items.push(("--mtp", extra.qwen4_mtp.as_str(), true));
+        } else {
+            set_group(&mut groups, "--mtp", None);
+            clear_base(&mut base_groups, &mut base_changed, "--mtp");
+        }
     }
     for (flag, val, clear_from_base) in cli_items {
         let trimmed = val.trim();

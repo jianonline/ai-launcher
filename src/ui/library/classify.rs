@@ -190,6 +190,7 @@ pub(crate) fn classify_model(m: &LlamaModel) -> ModelTags {
         || low.contains("mixtral")
         || low.contains("codestral")
         || low.contains("devstral")
+        || low.contains("nemochonk")
     {
         "Mistral".to_string()
     } else if low.contains("hunyuan") || low.contains("hy_v3") || low.contains("hy4") {

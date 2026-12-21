@@ -293,6 +293,8 @@ fn is_noise_token(tok: &str) -> bool {
             | "ngram"
             | "ngrm"
             | "mtp"
+            | "dmtp"
+            | "dmtp5"
             | "dflash"
             | "dflash2"
             | "tokenizer"
@@ -358,6 +360,7 @@ fn detect_family_in_text(text_low: &str) -> Option<String> {
         ("minimax", "minimax"),
         ("mixtral", "mixtral"),
         ("mistral", "mistral"),
+        ("nemochonk", "nemochonk"),
         ("phi4", "phi4"),
         ("phi3", "phi3"),
         ("internvl", "internvl"),
@@ -1028,7 +1031,11 @@ pub fn find_model_companions_in_dirs(model_path: &str, extra_dirs: &[String]) ->
                 expert_cands.push((tier_b, score, fname_low, path_str));
             } else if ext == "gguf" && tokens.contains(&"ple") {
                 ple_cands.push((tier_b, score, precision_rank(&fname_low), fname_low, path_str));
-            } else if matches!(ext.as_str(), "strata" | "gguf") && tokens.contains(&"mtp") {
+            } else if matches!(ext.as_str(), "strata" | "gguf")
+                && (tokens.contains(&"mtp")
+                    || tokens.contains(&"dmtp")
+                    || tokens.contains(&"dmtp5"))
+            {
                 let ext_rank: u8 = if strata_model == (ext == "strata") { 0 } else { 1 };
                 mtp_cands.push((ext_rank, tier_b, score, fname_low, path_str));
             } else if matches!(ext.as_str(), "df2p" | "pack" | "strata" | "gguf")

@@ -408,6 +408,7 @@ pub fn strata_shape_display_name(shape: &str) -> String {
         "hy4" => "Hy4-Flash (hy4)".to_string(),
         "ling32" => "Ling-3.2-Air (ling32)".to_string(),
         "dsv41" => "DeepSeek-V4.1 (dsv41)".to_string(),
+        "nemochonk" => "NemoChonk-Nano-95B-A7B (nemochonk)".to_string(),
         other => format!("{} 专用引擎", other),
     }
 }
@@ -426,6 +427,7 @@ pub fn is_known_strata_arch(arch: &str) -> bool {
             | "hy_v4_flash"
             | "ling32"
             | "dsv41"
+            | "nemochonk"
     )
 }
 
@@ -433,7 +435,7 @@ pub fn is_known_strata_arch(arch: &str) -> bool {
 ///
 /// Strata 按模型系列/架构分引擎：
 /// - 主引擎：`components/engine/<variant>`（Qwen3.8 / Swift / Coder / Qwen3.6）
-/// - 分系列/几何引擎：`components/shapes/<shape>/engine/<variant>`（q4_lite / inkling2 / hy4 / ling32）
+/// - 分系列/几何引擎：`components/shapes/<shape>/engine/<variant>`（q4_lite / inkling2 / hy4 / ling32 / nemochonk）
 /// - DeepSeek 引擎：`engine-dsv41/<variant>`
 #[derive(Clone, Debug)]
 pub struct StrataEngine {

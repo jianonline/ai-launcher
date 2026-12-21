@@ -476,7 +476,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(i18n::t(
-                                "留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8）；fp16 精度最高但 KV 占一倍",
+                                "留空=引擎默认（Qwen 默认 int8，Inkling N 卡默认 fp8，NemoChonk 默认 bf16）；fp16/bf16 精度更高但 KV 占更多显存",
                             ))
                             .weak()
                             .size(11.0),

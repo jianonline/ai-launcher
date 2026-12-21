@@ -11,9 +11,10 @@ fn sanitize_llama_kv(raw: &str) -> Option<String> {
         return None;
     }
     match s.as_str() {
-        "f32" | "f16" | "bf16" | "q8_0" | "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1" => Some(s),
+        "f32" | "f16" | "bf16" | "f8_e4m3" | "q8_0" | "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1" => Some(s),
         "fp16" => Some("f16".to_string()),
-        "int8" | "fp8" => Some("q8_0".to_string()),
+        "fp8" => Some("f8_e4m3".to_string()),
+        "int8" => Some("q8_0".to_string()),
         "k8v4" | "k8v8" => None,
         _ => Some(s),
     }
@@ -175,6 +176,34 @@ pub(in crate::script) fn build_llama_direct_args(
         args.push("--cache-reuse".into());
         args.push(p.cache_reuse.trim().to_string());
     }
+    if !p.cache_disk.trim().is_empty() {
+        args.push("--cache-disk".into());
+        args.push(p.cache_disk.trim().to_string());
+    }
+    if !p.cache_disk_max_size.trim().is_empty() {
+        args.push("--cache-disk-max-size".into());
+        args.push(p.cache_disk_max_size.trim().to_string());
+    }
+    if !p.cache_disk_min_tokens.trim().is_empty() {
+        args.push("--cache-disk-min-tokens".into());
+        args.push(p.cache_disk_min_tokens.trim().to_string());
+    }
+    match p.kv_unified_preempt.trim().to_ascii_lowercase().as_str() {
+        "on" => args.push("--kv-unified-preempt".into()),
+        "off" => args.push("--no-kv-unified-preempt".into()),
+        _ => {}
+    }
+    match p.cache_idle_slots.trim().to_ascii_lowercase().as_str() {
+        "on" => args.push("--cache-idle-slots".into()),
+        "off" => args.push("--no-cache-idle-slots".into()),
+        _ => {}
+    }
+    if p.moe_cache_fit {
+        args.push("--moe-cache-fit".into());
+    }
+    if p.no_chat_input_special {
+        args.push("--no-chat-input-special".into());
+    }
     if !p.spec_type.trim().is_empty() {
         args.push("--spec-type".into());
         args.push(p.spec_type.trim().to_string());
@@ -215,11 +244,21 @@ pub(in crate::script) fn build_llama_direct_args(
     if p.jinja {
         args.push("--jinja".into());
     }
-    if p.no_mmap {
-        args.push("--no-mmap".into());
-    }
-    if p.mlock {
-        args.push("--mlock".into());
+    // llama.cpp b13559+ 已移除独立 --no-mmap / --mlock，统一合并为 --load-mode
+    match (p.no_mmap, p.mlock) {
+        (true, true) => {
+            args.push("--load-mode".into());
+            args.push("mlock".into());
+        }
+        (true, false) => {
+            args.push("--load-mode".into());
+            args.push("none".into());
+        }
+        (false, true) => {
+            args.push("--load-mode".into());
+            args.push("mmap+mlock".into());
+        }
+        (false, false) => {}
     }
     if p.no_warmup {
         args.push("--no-warmup".into());

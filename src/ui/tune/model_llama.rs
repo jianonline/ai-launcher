@@ -505,13 +505,14 @@ impl App {
                             ui,
                             lw,
                             i18n::t("KV 量化 (-ctk/-ctv)"),
-                            i18n::t("KV Cache 量化精度：q8_0 几乎无损且省一半 KV 显存，q4_0 更省显存，f16/bf16 精度最高"),
+                            i18n::t("KV Cache 量化精度：q8_0 / f8_e4m3 省一半 KV 显存，q4_0 更省显存，f16/bf16 精度最高"),
                             |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     for (v, l) in [
                                         ("", i18n::t("引擎默认")),
                                         ("f16", "f16"),
                                         ("bf16", "bf16"),
+                                        ("f8_e4m3", "f8_e4m3"),
                                         ("q8_0", "q8_0"),
                                         ("q5_0", "q5_0"),
                                         ("q4_0", "q4_0"),
@@ -752,6 +753,9 @@ impl App {
                                     for (v, l) in [
                                         ("", i18n::t("引擎默认")),
                                         ("draft-mtp", "draft-mtp"),
+                                        ("draft-dflash", "draft-dflash"),
+                                        ("draft-dflash2", "draft-dflash2"),
+                                        ("draft-eagle3", "draft-eagle3"),
                                         ("ngram-simple", "ngram-simple"),
                                         ("ngram-map-k", "ngram-map-k"),
                                         ("ngram-mod", "ngram-mod"),
@@ -818,13 +822,20 @@ impl App {
                 ui.add_space(4.0);
                 let has_adv_llama = !self.m_edit.cache_ram.trim().is_empty()
                     || !self.m_edit.cache_reuse.trim().is_empty()
+                    || !self.m_edit.cache_disk.trim().is_empty()
+                    || !self.m_edit.cache_disk_max_size.trim().is_empty()
+                    || !self.m_edit.cache_disk_min_tokens.trim().is_empty()
                     || !self.m_edit.context_shift.trim().is_empty()
+                    || !self.m_edit.kv_unified_preempt.trim().is_empty()
+                    || !self.m_edit.cache_idle_slots.trim().is_empty()
                     || !self.m_edit.split_mode.trim().is_empty()
                     || !self.m_edit.main_gpu.trim().is_empty()
                     || !self.m_edit.api_key.trim().is_empty()
                     || self.m_edit.no_mmap
                     || self.m_edit.mlock
-                    || self.m_edit.no_warmup;
+                    || self.m_edit.no_warmup
+                    || self.m_edit.moe_cache_fit
+                    || self.m_edit.no_chat_input_special;
                 egui::CollapsingHeader::new(i18n::t("高级缓存 / 多卡与内存开关"))
                     .id_salt(format!("llama_model_adv_{}", m.name))
                     .default_open(has_adv_llama)
@@ -877,6 +888,103 @@ impl App {
                                     )
                                     .wrap(),
                                 );
+                            },
+                        );
+
+                        tune_row(
+                            ui,
+                            adv_lw,
+                            i18n::t("磁盘缓存 (--cache-disk)"),
+                            i18n::t("实验性：内存 Prompt 缓存溢出的历史状态持久化到该已存在目录，重启后可复用（需开启 --cache-ram）"),
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.cache_disk)
+                                            .desired_width(220.0_f32.min((ui.available_width() - 8.0).max(100.0)))
+                                            .hint_text(i18n::t("已存在的目录路径")),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    let cd = self.m_edit.cache_disk.trim();
+                                    if !cd.is_empty() && !std::path::Path::new(cd).is_dir() {
+                                        let dark = theme::Theme::from_ctx(ui.ctx()).dark;
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, dark),
+                                            i18n::t("⚠ 目录不存在"),
+                                        );
+                                    }
+                                });
+                            },
+                        );
+
+                        tune_row(
+                            ui,
+                            adv_lw,
+                            i18n::t("磁盘缓存上限 / 阈值"),
+                            i18n::t("--cache-disk-max-size：磁盘缓存最大 MiB（-1 不限）；--cache-disk-min-tokens：最小写入/读取 token 数"),
+                            |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let r1 = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.cache_disk_max_size)
+                                            .desired_width(90.0)
+                                            .hint_text(i18n::t("MiB/-1")),
+                                    );
+                                    if r1.lost_focus() || (r1.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    ui.label(egui::RichText::new("MiB  /  min tok").weak().size(11.0));
+                                    let r2 = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.cache_disk_min_tokens)
+                                            .desired_width(90.0)
+                                            .hint_text("256"),
+                                    );
+                                    if r2.lost_focus() || (r2.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                });
+                            },
+                        );
+
+                        tune_row(
+                            ui,
+                            adv_lw,
+                            i18n::t("KV 抢占 (--kv-unified-preempt)"),
+                            i18n::t("统一 KV 池满时暂停最新请求并稍后重算，避免直接报错（llama.cpp b13559+，需开启统一 KV）"),
+                            |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (v, l) in [
+                                        ("", i18n::t("引擎默认")),
+                                        ("on", i18n::t("开启")),
+                                        ("off", i18n::t("关闭")),
+                                    ] {
+                                        if theme::pill(ui, l, self.m_edit.kv_unified_preempt.trim().eq_ignore_ascii_case(v)).clicked() {
+                                            self.m_edit.kv_unified_preempt = v.to_string();
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                            },
+                        );
+
+                        tune_row(
+                            ui,
+                            adv_lw,
+                            i18n::t("空闲槽缓存 (--cache-idle-slots)"),
+                            i18n::t("新任务到来时将空闲槽保存到 Prompt 缓存（统一 KV 时清空）（需开启 --cache-ram）"),
+                            |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (v, l) in [
+                                        ("", i18n::t("引擎默认")),
+                                        ("on", i18n::t("开启")),
+                                        ("off", i18n::t("关闭")),
+                                    ] {
+                                        if theme::pill(ui, l, self.m_edit.cache_idle_slots.trim().eq_ignore_ascii_case(v)).clicked() {
+                                            self.m_edit.cache_idle_slots = v.to_string();
+                                            dirty = true;
+                                        }
+                                    }
+                                });
                             },
                         );
 
@@ -961,15 +1069,15 @@ impl App {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             if ui
-                                .checkbox(&mut self.m_edit.no_mmap, "--no-mmap")
-                                .on_hover_text(i18n::t("禁用内存映射，一次性读入内存；机械硬盘或部分系统下可减少加载卡顿"))
+                                .checkbox(&mut self.m_edit.no_mmap, "--load-mode none")
+                                .on_hover_text(i18n::t("禁用内存映射（llama.cpp b13559+ 替代原 --no-mmap）；机械硬盘或部分系统下可减少加载卡顿"))
                                 .changed()
                             {
                                 dirty = true;
                             }
                             if ui
-                                .checkbox(&mut self.m_edit.mlock, "--mlock")
-                                .on_hover_text(i18n::t("将模型权重锁定在物理内存中，防止系统将其换出到磁盘"))
+                                .checkbox(&mut self.m_edit.mlock, "mlock (--load-mode)")
+                                .on_hover_text(i18n::t("将模型权重锁定在物理内存防换出（llama.cpp b13559+ 自动写出 --load-mode mmap+mlock 或 mlock）"))
                                 .changed()
                             {
                                 dirty = true;
@@ -977,6 +1085,20 @@ impl App {
                             if ui
                                 .checkbox(&mut self.m_edit.no_warmup, "--no-warmup")
                                 .on_hover_text(i18n::t("跳过启动时的空跑预热，加快冷启动速度"))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            if ui
+                                .checkbox(&mut self.m_edit.moe_cache_fit, "--moe-cache-fit")
+                                .on_hover_text(i18n::t("llama.cpp b13559+：按空闲内存和 CPU 自动选择 MoE 缓存参数（--load-mode / threads / batch 等）"))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            if ui
+                                .checkbox(&mut self.m_edit.no_chat_input_special, "--no-chat-input-special")
+                                .on_hover_text(i18n::t("实验性：在 chat completions 用户消息中不解析特殊 token（非安全边界，勿依赖防注入）"))
                                 .changed()
                             {
                                 dirty = true;

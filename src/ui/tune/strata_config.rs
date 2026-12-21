@@ -690,7 +690,7 @@ impl App {
                                 ui,
                                 lw,
                                 i18n::t("环境变量 (env)"),
-                                i18n::t("写入运行配置 env 对象的引擎环境变量，每行一条 KEY=VALUE（如 STRATA_PCIE_FAST_LINK=1 / STRATA_HIP_MMVQ_IL=1 / STRATA_SOURCE=modelscope）"),
+                                i18n::t("写入运行配置 env 对象的引擎环境变量，每行一条 KEY=VALUE（如 STRATA_PCIE_FAST_LINK=1 / STRATA_HIP_MMVQ_IL=1 / STRATA_SOURCE=modelscope / NCXV_THREADS=4 / NCX_PEER_POOL=1）"),
                                 |ui| {
                                     ui.add(
                                         egui::TextEdit::multiline(&mut self.strata_extra_cfg.env_vars)

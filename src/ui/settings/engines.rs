@@ -574,7 +574,7 @@ impl App {
                 let merge_note = if has_standalone_q4 {
                     i18n::t("检测到旧版 strata-q4-lite 独立引擎（旧版 AMD HIP 安装的遗留文件）；Strata 0.2.34 起已全平台移除该二进制与 STRATA_QWEN4_ON_MAIN，Qwen4 统一由主引擎 strata 运行，旧文件可删除，相关配置会自动迁移。")
                 } else {
-                    i18n::t("Strata 0.2.34 起全平台（含 AMD HIP）Qwen4 统一固定走主引擎 strata（不再有 strata-q4-lite 与 STRATA_QWEN4_ON_MAIN）；旧版独立分引擎的路由与并发/显存参数会在保存、调优或启动时自动迁移。其余特殊系列引擎仍按需放入 components/shapes/<系列>/engine。")
+                    i18n::t("Strata 0.2.34+ 全平台（含 AMD HIP）Qwen4 统一固定走主引擎 strata（0.2.35/0.2.36 仍使用 q4_lite 几何包名分发 AMD/Mac 新版 strata，旧独立 strata-q4-lite 二进制与 STRATA_QWEN4_ON_MAIN 已移除）；NemoChonk-Nano-95B-A7B 使用专用分引擎 strata-nemochonk。")
                 };
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
@@ -587,7 +587,7 @@ impl App {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(i18n::t(
-                            "新引擎装进 components/engine、components/shapes/<系列>/engine 或 engine-dsv41 后，点 ↻ 即可识别",
+                            "新引擎装进 components/engine、components/shapes/<系列>/engine（如 nemochonk / inkling2 / hy4 / ling32）或 engine-dsv41 后，点 ↻ 即可识别",
                         ))
                         .weak()
                         .size(FONT_HINT),

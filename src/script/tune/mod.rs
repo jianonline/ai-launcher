@@ -52,9 +52,16 @@ pub struct TuneParams {
     pub spec_type: String,        // --spec-type (draft-mtp / ngram-simple / ...)
     pub spec_draft_n_max: String, // --spec-draft-n-max
     pub jinja: bool,              // --jinja
-    pub no_mmap: bool,            // --no-mmap
-    pub mlock: bool,              // --mlock
+    pub no_mmap: bool,            // --load-mode none / mlock（旧版 --no-mmap）
+    pub mlock: bool,              // --load-mode mlock / mmap+mlock（旧版 --mlock）
     pub no_warmup: bool,          // --no-warmup
+    pub moe_cache_fit: bool,      // --moe-cache-fit (b13559+)
+    pub cache_disk: String,       // -cdisk / --cache-disk (b13559+)
+    pub cache_disk_max_size: String,   // --cache-disk-max-size (b13559+)
+    pub cache_disk_min_tokens: String, // --cache-disk-min-tokens (b13559+)
+    pub kv_unified_preempt: String,    // "" | "on" | "off" (b13559+)
+    pub cache_idle_slots: String,      // "" | "on" | "off" (b13559+)
+    pub no_chat_input_special: bool,   // --no-chat-input-special (b13559+)
 }
 
 impl TuneParams {
@@ -152,6 +159,25 @@ impl TuneParams {
         let fit_ctx = get_num(&["--fit-ctx", "-fitc"]);
         let cache_ram = get_num(&["--cache-ram", "-cram"]);
         let cache_reuse = get_num(&["--cache-reuse"]);
+        let cache_disk = get_flag(&["--cache-disk", "-cdisk"]);
+        let cache_disk_max_size = get_num(&["--cache-disk-max-size"]);
+        let cache_disk_min_tokens = get_num(&["--cache-disk-min-tokens"]);
+        let kv_unified_preempt = if has_bool(&["--no-kv-unified-preempt"]) {
+            "off".to_string()
+        } else if has_bool(&["--kv-unified-preempt"]) {
+            "on".to_string()
+        } else {
+            String::new()
+        };
+        let cache_idle_slots = if has_bool(&["--no-cache-idle-slots"]) {
+            "off".to_string()
+        } else if has_bool(&["--cache-idle-slots"]) {
+            "on".to_string()
+        } else {
+            String::new()
+        };
+        let moe_cache_fit = has_bool(&["--moe-cache-fit"]);
+        let no_chat_input_special = has_bool(&["--no-chat-input-special"]);
         let kv_unified = if has_bool(&["--no-kv-unified", "-no-kvu"]) {
             "off".to_string()
         } else if has_bool(&["--kv-unified", "-kvu"]) {
@@ -231,8 +257,13 @@ impl TuneParams {
             "off".to_string()
         };
         let jinja = has_bool(&["--jinja"]);
-        let no_mmap = has_bool(&["--no-mmap"]);
-        let mlock = has_bool(&["--mlock"]);
+        let load_mode = get_flag(&["--load-mode", "-lm"]).to_ascii_lowercase();
+        let (no_mmap, mlock) = match load_mode.as_str() {
+            "none" => (true, false),
+            "mlock" => (true, true),
+            "mmap+mlock" => (false, true),
+            _ => (has_bool(&["--no-mmap"]), has_bool(&["--mlock"])),
+        };
         let no_warmup = has_bool(&["--no-warmup"]);
 
         TuneParams {
@@ -268,6 +299,13 @@ impl TuneParams {
             no_mmap,
             mlock,
             no_warmup,
+            moe_cache_fit,
+            cache_disk,
+            cache_disk_max_size,
+            cache_disk_min_tokens,
+            kv_unified_preempt,
+            cache_idle_slots,
+            no_chat_input_special,
         }
     }
 }
@@ -578,6 +616,9 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         (&["--fit-ctx", "-fitc"], &p.fit_ctx, false),
         (&["--cache-ram", "-cram"], &p.cache_ram, false),
         (&["--cache-reuse"], &p.cache_reuse, false),
+        (&["--cache-disk", "-cdisk"], &p.cache_disk, true),
+        (&["--cache-disk-max-size"], &p.cache_disk_max_size, true),
+        (&["--cache-disk-min-tokens"], &p.cache_disk_min_tokens, true),
         (&["--split-mode", "-sm"], &p.split_mode, false),
         (&["--main-gpu", "-mg"], &p.main_gpu, false),
         (&["--api-key"], &p.api_key, true),
@@ -586,7 +627,6 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         (&["--reasoning-budget"], &p.reasoning_budget, false),
         (&["--reasoning-effort"], &p.reasoning_effort, true),
         (&["--spec-type"], &p.spec_type, true),
-        (&["--spec-draft-n-max", "--draft-max"], &p.spec_draft_n_max, false),
     ];
 
     for (aliases, val, remove_when_empty) in specs {
@@ -619,6 +659,16 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
             &["--no-context-shift"][..],
             p.context_shift.trim(),
         ),
+        (
+            &["--kv-unified-preempt"][..],
+            &["--no-kv-unified-preempt"][..],
+            p.kv_unified_preempt.trim(),
+        ),
+        (
+            &["--cache-idle-slots"][..],
+            &["--no-cache-idle-slots"][..],
+            p.cache_idle_slots.trim(),
+        ),
     ] {
         for f in on_flags.iter().chain(off_flags.iter()) {
             out = remove_bool_flag_non_comment(&out, f);
@@ -630,16 +680,62 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         }
     }
 
+    // 投机步数：llama.cpp b13559+ 已彻底移除 --draft / --draft-n / --draft-max，统一迁移为 --spec-draft-n-max
+    let spec_n_max = p.spec_draft_n_max.trim();
+    if !spec_n_max.is_empty() {
+        for old_flag in ["--draft-max", "--draft-n", "--draft"] {
+            out = remove_kv_flag_non_comment(&out, old_flag);
+        }
+        let (next, hit) = replace_flag_non_comment(&out, &["--spec-draft-n-max"], spec_n_max);
+        if hit {
+            out = next;
+        } else {
+            out = insert_llama_flag(&out, &format!("--spec-draft-n-max {}", spec_n_max));
+        }
+    }
+
     // 独立布尔开关：先清旧再按需追加，避免重复堆积
     for (flag, enabled) in [
         ("--jinja", p.jinja),
-        ("--no-mmap", p.no_mmap),
-        ("--mlock", p.mlock),
         ("--no-warmup", p.no_warmup),
+        ("--moe-cache-fit", p.moe_cache_fit),
+        ("--no-chat-input-special", p.no_chat_input_special),
     ] {
         out = remove_bool_flag_non_comment(&out, flag);
         if enabled {
             out = insert_llama_flag(&out, flag);
+        }
+    }
+
+    // 模型加载模式：llama.cpp b13559+ 移除独立 --no-mmap / --mlock，统一写入 --load-mode
+    let stripped_no_mmap = remove_bool_flag_non_comment(&out, "--no-mmap");
+    let stripped_mlock = remove_bool_flag_non_comment(&stripped_no_mmap, "--mlock");
+    let had_legacy_mmap = stripped_mlock != out;
+    out = stripped_mlock;
+    let want_load_mode = match (p.no_mmap, p.mlock) {
+        (true, true) => Some("mlock"),
+        (true, false) => Some("none"),
+        (false, true) => Some("mmap+mlock"),
+        (false, false) => None,
+    };
+    if let Some(mode) = want_load_mode {
+        let mut lm_out = remove_kv_flag_non_comment(&out, "-lm");
+        let (next, hit) = replace_flag_non_comment(&lm_out, &["--load-mode"], mode);
+        if hit {
+            lm_out = next;
+        } else {
+            lm_out = insert_llama_flag(&lm_out, &format!("--load-mode {}", mode));
+        }
+        out = lm_out;
+    } else if had_legacy_mmap {
+        out = remove_kv_flag_non_comment(&out, "--load-mode");
+        out = remove_kv_flag_non_comment(&out, "-lm");
+    } else {
+        // 保留用户显式写入的 --load-mode dio/mmap/auto，仅当其为 none/mlock/mmap+mlock 且用户已取消勾选时移除
+        let cur_lm = TuneParams::from_content(&out);
+        if cur_lm.no_mmap || cur_lm.mlock {
+            out = remove_kv_flag_non_comment(&out, "--load-mode");
+            out = remove_kv_flag_non_comment(&out, "-lm");
         }
     }
 
@@ -1591,8 +1687,13 @@ pub fn apply_model_preset_to_tune(params: &mut TuneParams, p: &crate::model_stor
         (&mut params.fit_ctx, &p.fit_ctx),
         (&mut params.cache_ram, &p.cache_ram),
         (&mut params.cache_reuse, &p.cache_reuse),
+        (&mut params.cache_disk, &p.cache_disk),
+        (&mut params.cache_disk_max_size, &p.cache_disk_max_size),
+        (&mut params.cache_disk_min_tokens, &p.cache_disk_min_tokens),
         (&mut params.kv_unified, &p.kv_unified),
         (&mut params.context_shift, &p.context_shift),
+        (&mut params.kv_unified_preempt, &p.kv_unified_preempt),
+        (&mut params.cache_idle_slots, &p.cache_idle_slots),
         (&mut params.split_mode, &p.split_mode),
         (&mut params.main_gpu, &p.main_gpu),
         (&mut params.api_key, &p.api_key),
@@ -1612,6 +1713,8 @@ pub fn apply_model_preset_to_tune(params: &mut TuneParams, p: &crate::model_stor
     params.no_mmap = p.no_mmap;
     params.mlock = p.mlock;
     params.no_warmup = p.no_warmup;
+    params.moe_cache_fit = p.moe_cache_fit;
+    params.no_chat_input_special = p.no_chat_input_special;
 }
 
 /// 将模型库自定义 Strata 预设套用到脚本启动参数表单（仅覆盖非空文本项与布尔开关）。
@@ -1667,8 +1770,15 @@ pub fn tune_params_to_model_params(p: &TuneParams) -> crate::model_store::ModelP
         fit_ctx: p.fit_ctx.trim().to_string(),
         cache_ram: p.cache_ram.trim().to_string(),
         cache_reuse: p.cache_reuse.trim().to_string(),
+        cache_disk: p.cache_disk.trim().to_string(),
+        cache_disk_max_size: p.cache_disk_max_size.trim().to_string(),
+        cache_disk_min_tokens: p.cache_disk_min_tokens.trim().to_string(),
         kv_unified: p.kv_unified.trim().to_string(),
         context_shift: p.context_shift.trim().to_string(),
+        kv_unified_preempt: p.kv_unified_preempt.trim().to_string(),
+        cache_idle_slots: p.cache_idle_slots.trim().to_string(),
+        moe_cache_fit: p.moe_cache_fit,
+        no_chat_input_special: p.no_chat_input_special,
         split_mode: p.split_mode.trim().to_string(),
         main_gpu: p.main_gpu.trim().to_string(),
         reasoning: p.think.trim().to_string(),
@@ -1730,8 +1840,13 @@ fn write_tune_params_into(dst_params: &mut crate::model_store::ModelParams, tp: 
         (&mut dst_params.fit_ctx, &tp.fit_ctx),
         (&mut dst_params.cache_ram, &tp.cache_ram),
         (&mut dst_params.cache_reuse, &tp.cache_reuse),
+        (&mut dst_params.cache_disk, &tp.cache_disk),
+        (&mut dst_params.cache_disk_max_size, &tp.cache_disk_max_size),
+        (&mut dst_params.cache_disk_min_tokens, &tp.cache_disk_min_tokens),
         (&mut dst_params.kv_unified, &tp.kv_unified),
         (&mut dst_params.context_shift, &tp.context_shift),
+        (&mut dst_params.kv_unified_preempt, &tp.kv_unified_preempt),
+        (&mut dst_params.cache_idle_slots, &tp.cache_idle_slots),
         (&mut dst_params.split_mode, &tp.split_mode),
         (&mut dst_params.main_gpu, &tp.main_gpu),
         (&mut dst_params.api_key, &tp.api_key),
@@ -1761,6 +1876,8 @@ fn write_tune_params_into(dst_params: &mut crate::model_store::ModelParams, tp: 
     dst_params.no_mmap = tp.no_mmap;
     dst_params.mlock = tp.mlock;
     dst_params.no_warmup = tp.no_warmup;
+    dst_params.moe_cache_fit = tp.moe_cache_fit;
+    dst_params.no_chat_input_special = tp.no_chat_input_special;
 }
 
 /// 将 llama.cpp 脚本调参表单回写到模型库中的同名/同路径模型条目。

@@ -963,6 +963,20 @@ fn test_identify_strata_series_all_engines() {
     assert_eq!(ds.series, "DeepSeek-V4.1");
     assert_eq!(ds.component, "strata-dsv41");
 
+    let nc = identify_strata_series_from_fields(
+        "nemochonk",
+        "component:strata-nemochonk",
+        "NemoChonk-Nano-95B-A7B-Ultra",
+        r"D:\models\NemoChonk-Nano-95B-A7B-Ultra.strata",
+    )
+    .unwrap();
+    assert_eq!(nc.series, "NemoChonk-Nano-95B-A7B");
+    assert_eq!(nc.component, "strata-nemochonk");
+    assert_eq!(nc.shape, "nemochonk");
+    assert_eq!(nc.engine_tag, "nemochonk 专用");
+    assert_eq!(nc.cli_family, Some("nemochonk"));
+    assert_eq!(nc.cli_build, Some("Ultra"));
+
     let q36 = identify_strata_series_from_fields("qwen35moe", "", "Qwen3.6-35B-A3B", "").unwrap();
     assert_eq!(q36.series, "Qwen3.6-35B-A3B");
     assert_eq!(q36.component, "strata-engine");
@@ -985,6 +999,138 @@ fn test_identify_strata_series_all_engines() {
     assert_eq!(from_cfg.series, "Qwen4-35B-A3B");
     assert_eq!(from_cfg.component, "strata-q4-lite");
     assert_eq!(from_cfg.cli_build, Some("Compact"));
+
+    let nc_cfg = td.join("strata-nemochonk-compact.json");
+    std::fs::write(
+        &nc_cfg,
+        r#"{"exe":"component:strata-nemochonk","model_name":"nemochonk-compact","nemochonk_dmtp5":"DMTP5.strata"}"#,
+    )
+    .unwrap();
+    let nc_from_cfg = identify_strata_config(&nc_cfg).expect("应能从 JSON 识别 nemochonk 系列");
+    assert_eq!(nc_from_cfg.series, "NemoChonk-Nano-95B-A7B");
+    assert_eq!(nc_from_cfg.component, "strata-nemochonk");
+    assert_eq!(nc_from_cfg.cli_build, Some("Compact"));
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_nemochonk_auxiliary_companions_and_config_roundtrip() {
+    let Some(td) = test_tmp_dir("nemochonk_0236") else {
+        return;
+    };
+    let _ = std::fs::remove_dir_all(&td);
+    std::fs::create_dir_all(&td).unwrap();
+
+    let ultra = td.join("NemoChonk-Nano-95B-A7B-Ultra.strata");
+    let compact = td.join("NemoChonk-Nano-95B-A7B-Compact.strata");
+    let dmtp5 = td.join("NemoChonk-Nano-95B-A7B-DMTP5.strata");
+    let vision = td.join("NemoChonk-Nano-95B-A7B-Vision.strata");
+    for f in [&ultra, &compact, &dmtp5, &vision] {
+        std::fs::write(f, b"x").unwrap();
+    }
+
+    // 扫描辅助文件识别：DMTP5 与 Vision 不能被误当成独立主模型
+    assert!(!is_auxiliary_model_file(&ultra));
+    assert!(!is_auxiliary_model_file(&compact));
+    assert!(is_auxiliary_model_file(&dmtp5));
+    assert!(is_auxiliary_model_file(&vision));
+
+    // 自动关联伴随权重
+    let comps = find_model_companions(&ultra.display().to_string());
+    assert_eq!(comps.mtp.as_deref(), Some(dmtp5.to_string_lossy().as_ref()));
+
+    // 运行配置参数：使用 --ctx / --kv，剥离不兼容的 Inkling/Qwen4 flag，且不改成 --batch
+    let cfg = td.join("strata-nemochonk-ultra.json");
+    std::fs::write(
+        &cfg,
+        serde_json::json!({
+            "arch": "nemochonk",
+            "exe": "component:strata-nemochonk",
+            "args": ["--model", ultra.display().to_string()],
+            "user_args": [],
+            "nemochonk_dmtp5": dmtp5.display().to_string(),
+            "nemochonk_vision": vision.display().to_string(),
+            "nemochonk_vision_device": "cpu",
+            "ui_vision_device": "yes",
+            "args_written": ["--model", ultra.display().to_string(), "--vision", vision.display().to_string(), "--vision-mode", "cpu", "--dmtp5", dmtp5.display().to_string()]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut p = load_strata_params_from_config(&cfg).unwrap();
+    p.context = "128k".to_string();
+    p.kv = "q8_0".to_string();
+    p.turbo = "turbo".to_string();
+    p.kv_offload = "auto".to_string();
+    p.kv_resident = "8k".to_string();
+    let ignored = save_strata_params_to_config(&cfg, &p).unwrap();
+    assert!(!ignored.is_empty(), "不兼容的 Inkling/Qwen4 flag 应被明确忽略");
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    let uargs: Vec<&str> = saved["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(uargs.windows(2).any(|w| w == ["--ctx", "131072"]), "{uargs:?}");
+    assert!(uargs.windows(2).any(|w| w == ["--kv", "q8_0"]), "{uargs:?}");
+    assert!(!uargs.contains(&"--turbo"), "{uargs:?}");
+    assert!(!uargs.contains(&"--kv-offload"), "{uargs:?}");
+    assert!(!uargs.contains(&"--kv-resident"), "{uargs:?}");
+    assert!(!uargs.contains(&"--batch"), "{uargs:?}");
+
+    // 视觉读写（nemochonk_vision / nemochonk_vision_device）
+    let vis = load_strata_vision_from_config(&cfg).unwrap();
+    assert!(vis.enabled);
+    assert!(!vis.gpu);
+    assert_eq!(vis.mmproj, vision.display().to_string());
+    let mut vis_gpu = vis.clone();
+    vis_gpu.gpu = true;
+    save_strata_vision_to_config(&cfg, &vis_gpu).unwrap();
+    let saved_vis: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(saved_vis["nemochonk_vision_device"].as_str(), Some("gpu"));
+    assert!(saved_vis.get("vision").is_none(), "不应写入旧版 vision 对象");
+    let vis_args: Vec<&str> = saved_vis["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(
+        vis_args.windows(2).any(|w| w == ["--vision-mode", "gpu"]),
+        "args 必须同步 --vision-mode gpu: {vis_args:?}"
+    );
+    let vis_args_written: Vec<&str> = saved_vis["args_written"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(
+        vis_args_written.windows(2).any(|w| w == ["--vision-mode", "gpu"]),
+        "args_written 必须同步 --vision-mode gpu: {vis_args_written:?}"
+    );
+
+    // 伴随项与 extra（nemochonk_dmtp5 不污染 qwen4_mtp）
+    let extra = load_strata_extra_from_config(&cfg).unwrap();
+    assert_eq!(extra.qwen4_mtp, dmtp5.display().to_string());
+    save_strata_extra_to_config(&cfg, &extra).unwrap();
+    let saved_extra: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(
+        saved_extra["nemochonk_dmtp5"].as_str(),
+        Some(dmtp5.display().to_string().as_str())
+    );
+    assert!(saved_extra.get("qwen4_mtp").is_none(), "不应写入 qwen4_mtp");
+
+    let cfg_comps = load_strata_config_companions(&cfg);
+    assert!(cfg_comps.iter().any(|(l, _, ok)| l == "DMTP5" && *ok));
+    assert!(cfg_comps.iter().any(|(l, _, ok)| l == "视觉" && *ok));
+
     let _ = std::fs::remove_dir_all(&td);
 }
 
