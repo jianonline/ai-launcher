@@ -21,7 +21,7 @@ Copy the whole folder to a USB stick or another machine and it just works:
 - **`scripts/` next to the executable is the data directory** — nothing is written into system folders
 - `models.json` (model library) and `config.json` (engine paths) also sit next to the executable
 - On first run on Windows, if `scripts/` is missing it is created and any legacy `%LOCALAPPDATA%\ai-launcher` data is **copied** over (nothing is deleted; a `.migrated-from-appdata` marker prevents repeats)
-- Only when the executable's directory is not writable (e.g. installed under `Program Files` or `/Applications`) does it fall back to the user's app-data directory (`%LOCALAPPDATA%\ai-launcher\scripts` on Windows, `~/.local/share/ai-launcher/scripts` on Linux/macOS)
+- Only when the executable's directory is not writable (e.g. installed under `Program Files` or `/Applications`) does it fall back to the user's app-data directory (`%LOCALAPPDATA%\ai-launcher\scripts` on Windows, `~/.local/share/ai-launcher/scripts` on Linux, `~/Library/Application Support/ai-launcher/scripts` on macOS)
 - Set `AI_SCRIPTS_DIR` to force a custom location
 
 ## Layout
@@ -39,19 +39,25 @@ ai-launcher/
 │   ├── comfyui/           ← ComfyUI scripts
 │   ├── sd/                ← sd.cpp / Diffusers scripts
 │   └── .lan/              ← temporary copies generated for LAN sharing / extra args — do not edit
+├── lang/                  ← external language packs (Simplified Chinese built-in; ships en.json, extensible)
 ├── models.json            ← model library (generated at runtime, not committed)
-├── config.json            ← engine paths, language, theme & update settings (runtime, not committed)
+├── config.json            ← engine paths, language, theme, router & update settings (runtime, not committed)
 ├── src/
 │   ├── main.rs            entry point, App state, and background probes
 │   ├── ui/                UI submodules (panels / tune / logs / settings / library / helpers)
-│   ├── script/            script & engine logic (mod / launch / process / metrics / comfy / tune / tests)
-│   ├── i18n/              5-language localization (mod / en / zh_tw / ja / ko) & locale detection
-│   ├── model_store.rs     model library & GGUF/Strata metadata
+│   ├── script/            script & engine logic (mod / launch / process / metrics / comfy / companions / tune / tests)
+│   ├── router.rs          OpenAI-compatible multi-model router (on-demand switching, presets & idle unload)
+│   ├── router_anthropic.rs Anthropic Messages API adapter & streaming SSE translator
+│   ├── chat_store.rs      built-in multi-session chat history & Markdown export
+│   ├── model_hub.rs       HuggingFace / ModelScope model search, shard expansion & resumable downloads
+│   ├── i18n/              external language pack loader (built-in zh + lang/*.json) & locale detection
+│   ├── model_store.rs     model library, per-engine param isolation & GGUF/Strata metadata
 │   ├── engine.rs          engine update and installer
 │   ├── update.rs          in-app self-updater (GitHub Releases + SHA-256 verification + rollback)
 │   ├── wrap.rs            built-in --wrap log speed wrapper
-│   ├── system.rs          cross-platform system status, GPU/Metal/unified RAM & process probing
-│   ├── config.rs          engine path & UI config
+│   ├── system/            cross-platform system status, GPU/Metal/unified RAM, Strata & process probing
+│   ├── tray.rs            system tray integration
+│   ├── config.rs          engine path, network & UI config
 │   ├── theme.rs           colors, rounding, galley cache & custom-drawn widgets
 │   └── proc.rs            hidden child-process consoles & System32 tool lookup
 ├── Cargo.toml
@@ -68,22 +74,24 @@ Put `ai-launcher` (`ai-launcher.exe` on Windows) and your scripts in the same fo
 - **Detail page**: live status cards (status / port / VRAM or Unified RAM / temperature / GPU) plus metric tiles (prefill, decode speed, draft acceptance, KV cache — shows `-/-` when idle)
 - **Group exclusivity**: `llama` and `strata` never run together; `ComfyUI` and `SD` never run together. The two groups are independent, and a global bottom runbar offers one-click **Stop all**
 - **Direct model launch & global drag-and-drop**: drop `.gguf` or `.strata` files (or a whole folder — `mmproj` projectors and secondary split-GGUF shards are filtered automatically) anywhere onto the window → auto-tune parameters → one-click start, **no script needed**
-- **Modern `llama.cpp` (`llama-server`) parameter support**: full interactive tuning for both Model Library and scripts — `ctx`, `ngl`, `fa` (`auto`/`on`/`off`), `threads`, `batch`, `ubatch`, `parallel`, KV quantization (`f16`/`bf16`/`q8_0`/`q5_0`/`q4_0`), `--n-cpu-moe`, `--fit` / `--fit-target` / `--fit-ctx`, `--kv-unified`, `--cache-ram`, `--cache-reuse`, `--context-shift`, reasoning controls (`--reasoning`, `--reasoning-format`, `--reasoning-budget`, `--reasoning-effort`), `--split-mode`, `--main-gpu`, `--api-key`, boolean flags (`--jinja`, `--no-mmap`, `--mlock`, `--no-warmup`), plus an "Extra args" box
-- **Modern `Strata` (`strata launch` / `strata-*.json`) parameter support**: context, KV precision (`int8`/`fp8`/`k8v8`), parallel slots (up to 64), `--vision` (`auto`/`on`/`off`/`gpu`/`cpu`), `--gpu` multi-GPU device list, `--set kv-resident`, `--set idle-unload`, `--set lazy-load=1`, `--set kv-offload`, `--set STRATA_INK_KV_PREALLOC=1`, `--turbo` / `--turbo-max`, `--fast-kernels`, `--deterministic`, `--draft` / `--drafting` / `--draft-vocab` / `--mtp` / `--split-engine`, `--api-key` / `--no-api-key`, live `strata monitor` metrics, and a **Copy API token** button
+- **Multi-model unified router (OpenAI & Anthropic compatible)**: listens on port `8000` by default, supporting `/v1/chat/completions`, `/v1/models`, and `/v1/messages` (streaming & non-streaming Anthropic Messages translation). Automatically switches and starts the requested local model, with `@preset` suffixes, optional Bearer auth, and idle auto-unload
+- **Built-in Chat & Model Hub**: multi-session chat UI (thinking toggle/effort controls, multimodal image input, and Markdown export) plus integrated HuggingFace / ModelScope model search, multi-shard GGUF/Strata resolution, and resumable downloads
+- **Modern `llama.cpp` (`llama-server`) parameter support**: full interactive tuning for both Model Library and scripts — `ctx`, `ngl`, `fa` (`auto`/`on`/`off`), `threads`, `batch`, `ubatch`, `parallel`, KV quantization (`f16`/`bf16`/`q8_0`/`q5_0`/`q4_0`), `--n-cpu-moe`, `--fit` / `--fit-target` / `--fit-ctx`, `--kv-unified`, `--cache-ram`, `--cache-reuse`, `--cache-disk`, `--cache-idle-slots`, `--context-shift`, speculative decoding (`--draft-max`), reasoning controls (`--reasoning`, `--reasoning-format`, `--reasoning-budget`, `--reasoning-effort`), `--split-mode`, `--main-gpu`, `--api-key`, boolean flags (`--jinja`, `--no-mmap`, `--mlock`, `--no-warmup`), plus an "Extra args" box
+- **Modern `Strata` (`strata launch` / `strata-*.json`) parameter support**: up to date with Strata 0.2.34+ (Qwen4 runs uniformly on the main `strata` engine; retired `strata-q4-lite` / `STRATA_QWEN4_ON_MAIN` / `--vram-reserve` flags are cleaned automatically), covering context, KV precision (`int8`/`fp8`/`k8v8`), parallel slots (up to 64), `--vision` (`auto`/`on`/`off`/`gpu`/`cpu`), `--gpu` multi-GPU device list, `--kv-resident`, `--idle-unload`, `lazy_load`, `--kv-offload`, `--kv-prealloc`, `STRATA_RAM_KEEP_GIB`, `--turbo` / `--turbo-max`, `--fast-kernels`, `--deterministic`, `--draft` / `--drafting` / `--spec` / `--spec-min-p` / `--mtp` / `dflash2` (`.df2p`), thinking controls (`--thinking` / `--effort`), `--api-key` / `--no-api-key`, live `strata monitor` metrics, and a **Copy API token** button
 - **Logs & Usage tabs**: tail-only log reading (last 64 KB) keeps huge logs fast; **Usage tab** reads `/metrics` (or `/metrics/prometheus` for Strata with Bearer auth) to track prompt / output / cache-hit tokens and draft acceptance
 - **In-app self-update**: silent startup check against GitHub Releases (respects configured proxy & optional GitHub token), SHA-256 + executable header verification, and one-click download & restart with automatic rollback on Windows, Linux, and macOS
 - **Log retention**: logs older than N days (default 3) are pruned at startup; Settings has a "Clear logs" button
-- **Settings**: engine directories for `llama.cpp`, `sd.cpp`, `ComfyUI`, `Strata` with automatic version detection, native file/folder dialogs on Windows, Linux (`zenity` / `kdialog`), and macOS (`osascript`), plus **5-language UI** and **light / dark / follow-system** themes
+- **Settings**: engine directories for `llama.cpp`, `sd.cpp`, `ComfyUI`, `Strata` with automatic version detection, unified router & LAN port validation, native file/folder dialogs on Windows, Linux (`zenity` / `kdialog`), and macOS (`osascript`), plus **external language packs** and **light / dark / follow-system** themes
 
 ## Languages and theme
 
-- **5 languages built in**: **简体中文**, **繁體中文**, **English**, **日本語**, and **한국어**
+- **Built-in Simplified Chinese + extensible external language packs**: Simplified Chinese is built in, and additional languages load on demand from `lang/<code>.json` (ships with `lang/en.json` for English; drop in additional JSON packs to add languages, with missing keys falling back to Simplified Chinese)
 - **Host locale auto-detection** at startup:
-  - Windows: `GetUserDefaultUILanguage` (distinguishes Simplified vs. Traditional Chinese, Japanese, Korean, and English)
+  - Windows: `GetUserDefaultUILanguage`
   - macOS: `LC_ALL` / `LC_MESSAGES` / `LANG` with `defaults read -g AppleLanguages` fallback
   - Linux: `LC_ALL` / `LC_MESSAGES` / `LANG`
-- **CJK / JP / KR font fallback**: automatically loads platform CJK, Japanese, and Korean fonts so Traditional Chinese, Japanese, and Korean glyphs render cleanly without tofu boxes
-- Switch language or theme (**System / Light / Dark**) manually in Settings → Interface; choices are stored in `config.json` as `lang` (`zh`, `zh-TW`, `en`, `ja`, `ko`) and `theme`
+- **CJK / JP / KR font fallback**: automatically loads platform CJK, Japanese, and Korean fonts so non-ASCII language packs render cleanly without tofu boxes
+- Switch language or theme (**System / Light / Dark**) manually in Settings → Interface; choices are stored in `config.json` as `lang` (e.g. `zh`, `en`) and `theme`
 
 ## macOS support
 
@@ -151,7 +159,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 - **Where**: `scripts/` root or the `scripts/llama/`, `scripts/strata/`, `scripts/comfyui/`, `scripts/sd/` subdirectories. `@kind` takes precedence over subdirectory name
 - **Number**: the **first two digits** of the filename (`41-chat-xxx.bat` → `41`), 0 if there are none; `@num` overrides it
 - **Name**: `@name`, else the filename minus the numeric prefix
-- **Port**: `@port`, else `set "PORT=..."` or `--port` from the script; with LAN sharing on it is **always overridden** (chat 8090, image 8091)
+- **Port**: `@port`, else `set "PORT=..."` or `--port` from the script; with LAN sharing on it is **always overridden** (default: llama `8090`, Strata `8190`, image `8091` — all configurable in Settings)
 - **Model files**: any line containing a `.gguf` or `.strata` path is collected into the detail page's "Model files" list
 
 ### Metadata headers
@@ -213,7 +221,7 @@ call "%~dp0..\llama-path.bat"
 
 Tick "LAN sharing" in Settings and services bind `0.0.0.0` instead of `127.0.0.1`, so other devices on your network can connect directly.
 
-- **Separate ports**: while sharing, chat engines use 8090 and image engines use 8091 (configurable), keeping local 8092 / 8192 / 8292 free
+- **Separate ports**: while sharing, default ports are llama `8090`, Strata `8190` (isolated from llama to prevent browser Service Worker cache collisions), and image `8091` (all configurable with live conflict checks), keeping local 8092 / 8192 / 8292 free
 - **Firewall**: on Windows, click "Allow through firewall" once to add an inbound rule for 8090-8299 (private/domain profiles); on macOS, allow incoming connections in System Settings → Network → Firewall
 - **Ready-to-copy addresses**: Settings and Detail views display `http://<local IP>:<port>`; click to copy
 - **Port conflicts**: every start checks the target port live first and refuses with the owning process name and PID
@@ -240,7 +248,7 @@ Plugins that take over the web UI (FreeVideo and friends) install an aiohttp mid
 
 ## ComfyUI parameters
 
-ComfyUI / SD have a dedicated tuning tab matching `main.py --help`: VRAM mode, `--reserve-vram`, Attention backend, RAM cache, VAE precision, `--preview-method`, `--cuda-malloc`, toggles (`--fast`, `--disable-smart-memory`, `--async-offload`, `--disable-auto-launch`), and verbatim extra args. The bottom **Workflow** section scans `ComfyUI/user/default/workflows/*.json` and can clone the script into a dedicated `@workflow` launcher entry.
+ComfyUI / SD have a dedicated tuning tab matching `main.py --help`: VRAM mode, `--reserve-vram`, Attention backend, RAM cache & `--cache-lru`, UNet / VAE / Text Encoder precision, `--preview-method`, `--cuda-malloc`, toggles (`--fast`, `--disable-smart-memory`, `--async-offload`, `--disable-auto-launch`, `--disable-metadata`, `--supports-fp8-compute`, `--mmap-torch-files`), and verbatim extra args. The bottom **Workflow** section scans `ComfyUI/user/default/workflows/*.json` and can clone the script into a dedicated `@workflow` launcher entry.
 
 ## Local environment check
 
@@ -273,6 +281,7 @@ The **Engine** row on the detail page lets you pin `llama.cpp` or `Strata` manua
 |---|---|
 | `AI_SCRIPTS_DIR` | Force the data directory |
 | `AI_LAUNCHER_DEBUG=1` | Enable slow-frame logging; UI work over 8 ms is appended to `slow.log` |
+| `AI_LAUNCHER_TRACE=1` | Enable launch-pipeline diagnostic trace logging when troubleshooting startup issues |
 | `AI_LAUNCHER_VSYNC=0` | Disable vertical sync (on by default) |
 
 ## Credits

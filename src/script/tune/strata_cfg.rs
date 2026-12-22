@@ -1946,7 +1946,31 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         let n = mtp_spec_trim
             .parse::<u64>()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "qwen4_mtp_spec must be positive",
+            ));
+        }
         obj.insert("qwen4_mtp_spec".to_string(), serde_json::Value::from(n));
+    }
+    let spec_trim = extra.spec.trim();
+    if !spec_trim.is_empty() && !spec_trim.parse::<u64>().is_ok_and(|n| n > 0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--spec must be a positive integer",
+        ));
+    }
+    let spec_min_p_trim = extra.spec_min_p.trim();
+    if !spec_min_p_trim.is_empty()
+        && !spec_min_p_trim
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--spec-min-p must be a finite number in 0..=1",
+        ));
     }
     let had_top_ngram = obj.contains_key("ngram") || obj.contains_key("qwen4_ngram");
     let ng_trim = extra.ngram.trim();
@@ -3976,6 +4000,50 @@ mod strata_034_migration_tests {
         assert!(params.reasoning.is_empty(), "清空 thinking 后应同步清掉模型库旧值");
         assert!(params.reasoning_effort.is_empty(), "清空 effort 后应同步清掉模型库旧值");
         assert!(params.qwen4_route.is_empty());
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_save_strata_extra_rejects_invalid_spec_and_mtp_spec() {
+        let td = tmp_dir("strata_extra_val");
+        let cfg = td.join("strata-val.json");
+        let orig = r#"{"args":["--model","m.strata"],"user_args":[]}"#;
+        std::fs::write(&cfg, orig).unwrap();
+
+        for (spec, spec_min_p, mtp_spec) in [
+            ("0", "", ""),
+            ("abc", "", ""),
+            ("", "1.5", ""),
+            ("", "NaN", ""),
+            ("", "-0.1", ""),
+            ("", "", "0"),
+            ("", "", "bad"),
+        ] {
+            let extra = StrataConfigExtra {
+                spec: spec.into(),
+                spec_min_p: spec_min_p.into(),
+                qwen4_mtp_spec: mtp_spec.into(),
+                ..Default::default()
+            };
+            let err = save_strata_extra_to_config(&cfg, &extra).expect_err("应拒绝非法值");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        // 合法值与 effort 归一化应正常写入
+        let ok_extra = StrataConfigExtra {
+            spec: "4".into(),
+            spec_min_p: "0.05".into(),
+            qwen4_mtp_spec: "3".into(),
+            effort: "none".into(),
+            ..Default::default()
+        };
+        save_strata_extra_to_config(&cfg, &ok_extra).expect("合法值应写入成功");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved.get("qwen4_mtp_spec").and_then(|v| v.as_u64()), Some(3));
+        assert_eq!(saved.get("effort").and_then(|v| v.as_str()), Some("off"));
+        let user = json_arg_list(saved.get("user_args"));
+        assert_eq!(flag_value(&user, "--spec").as_deref(), Some("4"));
+        assert_eq!(flag_value(&user, "--spec-min-p").as_deref(), Some("0.05"));
         let _ = std::fs::remove_dir_all(&td);
     }
 }

@@ -328,6 +328,19 @@ impl App {
                     !id_locked,
                     egui::TextEdit::singleline(&mut self.edit_port).desired_width(80.0),
                 );
+                let raw_p = self.edit_port.trim();
+                if !raw_p.is_empty()
+                    && script::normalize_port_token(raw_p)
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .is_none()
+                {
+                    ui.colored_label(
+                        theme::readable_accent(theme::ERR, dark),
+                        i18n::t("端口号必须是 1~65535 的整数"),
+                    );
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 use egui_phosphor::regular as icons;

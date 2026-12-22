@@ -149,8 +149,8 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<b
         Some(actual) if actual == want => Ok(true),
         Some(actual) => Err(format!(
             "SHA-256 校验失败（预期 {}…，实际 {}…）",
-            &want[..12],
-            &actual[..12]
+            want.chars().take(12).collect::<String>(),
+            actual.chars().take(12).collect::<String>()
         )),
         None => Err("无法解析系统 SHA-256 校验输出".to_string()),
     }

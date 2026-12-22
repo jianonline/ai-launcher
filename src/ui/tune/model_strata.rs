@@ -126,6 +126,19 @@ impl App {
                             String::new()
                         };
                         trimmed.qwen4_route.clear();
+                        let ctx_ok = trimmed.ctx.is_empty()
+                            || script::ctx_label_tokens(&trimmed.ctx).is_some()
+                            || trimmed.ctx.parse::<u64>().is_ok_and(|n| n > 0);
+                        let par_ok = trimmed.parallel.is_empty()
+                            || trimmed
+                                .parallel
+                                .parse::<u32>()
+                                .is_ok_and(|n| (1..=64).contains(&n));
+                        let kvr_ok = trimmed.kv_resident.is_empty()
+                            || script::ctx_label_tokens(&trimmed.kv_resident).is_some()
+                            || trimmed.kv_resident.parse::<u64>().is_ok_and(|n| n > 0);
+                        let idle_ok = trimmed.idle_unload.is_empty()
+                            || trimmed.idle_unload.parse::<u64>().is_ok();
                         let rk_ok = trimmed.ram_keep_gib.is_empty()
                             || trimmed
                                 .ram_keep_gib
@@ -133,6 +146,14 @@ impl App {
                                 .is_ok_and(|n| n.is_finite() && n > 0.0);
                         if !trimmed.no_api_key && !script::valid_api_key(&trimmed.api_key) {
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                        } else if !ctx_ok {
+                            self.set_msg(i18n::t("上下文需为正整数或如 128k"), true);
+                        } else if !par_ok {
+                            self.set_msg(i18n::t("并行槽需为 1~64 整数"), true);
+                        } else if !kvr_ok {
+                            self.set_msg(i18n::t("流式 KV 常驻需为正整数或如 32k，留空为关闭"), true);
+                        } else if !idle_ok {
+                            self.set_msg(i18n::t("空闲自动卸载需为非负整数（分钟），留空为常驻"), true);
                         } else if !rk_ok {
                             self.set_msg(i18n::t("内存预留需为正数（如 16 或 24），留空为默认"), true);
                         } else {
@@ -460,6 +481,16 @@ impl App {
                             if resp.lost_focus() || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                 dirty = true;
                             }
+                            let ctx_s = self.m_edit.ctx.trim();
+                            if !ctx_s.is_empty()
+                                && script::ctx_label_tokens(ctx_s).is_none()
+                                && !ctx_s.parse::<u64>().is_ok_and(|n| n > 0)
+                            {
+                                ui.colored_label(
+                                    theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                    i18n::t("需为正整数或如 128k"),
+                                );
+                            }
                         });
                         ui.add(
                             egui::Label::new(
@@ -516,6 +547,15 @@ impl App {
                         );
                         if resp.lost_focus() || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                             dirty = true;
+                        }
+                        let par_s = self.m_edit.parallel.trim();
+                        if !par_s.is_empty()
+                            && !par_s.parse::<u32>().is_ok_and(|n| (1..=64).contains(&n))
+                        {
+                            ui.colored_label(
+                                theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                i18n::t("需为 1~64 整数"),
+                            );
                         }
                         for v in ["", "1", "2", "4", "8", "16", "32", "64"] {
                             let lbl = if v.is_empty() { i18n::t("自动") } else { v };
@@ -764,6 +804,16 @@ impl App {
                                 );
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
+                                }
+                                let kvr_s = self.m_edit.kv_resident.trim();
+                                if !kvr_s.is_empty()
+                                    && script::ctx_label_tokens(kvr_s).is_none()
+                                    && !kvr_s.parse::<u64>().is_ok_and(|n| n > 0)
+                                {
+                                    ui.colored_label(
+                                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                        i18n::t("需为正整数或如 32k"),
+                                    );
                                 }
                                 ui.add(
                                     egui::Label::new(

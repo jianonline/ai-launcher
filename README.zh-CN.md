@@ -21,7 +21,7 @@
 - **程序旁边的 `scripts/` 就是数据目录** —— 放哪都是绿色版，不往系统目录里塞东西
 - `models.json`（模型库）、`config.json`（引擎路径、语言、主题等设置）也在程序旁边
 - Windows 首次运行旁边没有 `scripts/` 时会自动创建，并把旧版 `%LOCALAPPDATA%\ai-launcher` 里的数据**复制**过来（只复制不删原件，留 `.migrated-from-appdata` 标记防重复）
-- 只有程序所在目录不可写（例如安装在 `Program Files` 或 `/Applications`）时才退回系统用户数据目录（Windows 为 `%LOCALAPPDATA%\ai-launcher\scripts`，Linux/macOS 为 `~/.local/share/ai-launcher/scripts`）
+- 只有程序所在目录不可写（例如安装在 `Program Files` 或 `/Applications`）时才退回系统用户数据目录（Windows 为 `%LOCALAPPDATA%\ai-launcher\scripts`，Linux 为 `~/.local/share/ai-launcher/scripts`，macOS 为 `~/Library/Application Support/ai-launcher/scripts`）
 - 想强制指定位置，设环境变量 `AI_SCRIPTS_DIR` 即可
 
 ## 目录结构
@@ -39,19 +39,25 @@ ai-launcher/
 │   ├── comfyui/           ← ComfyUI 脚本
 │   ├── sd/                ← sd.cpp / Diffusers 脚本
 │   └── .lan/              ← 局域网共享或附加参数时自动生成的运行副本，别手改
+├── lang/                  ← 外部语言包目录（内置简体中文，自带 en.json，可扩展其他语言）
 ├── models.json            ← 模型库（运行时生成，不入库）
-├── config.json            ← 引擎路径、语言、主题与更新配置（运行时生成，不入库）
+├── config.json            ← 引擎路径、语言、主题、路由与更新配置（运行时生成，不入库）
 ├── src/
 │   ├── main.rs            入口、App 状态与后台探活
 │   ├── ui/                界面子模块（panels / tune / logs / settings / library / helpers）
-│   ├── script/            脚本与引擎业务（mod / launch / process / metrics / comfy / tune / tests）
-│   ├── i18n/              5 语言国际化模块（mod / en / zh_tw / ja / ko）与宿主机语言探测
-│   ├── model_store.rs     模型库与 GGUF / Strata 元数据
+│   ├── script/            脚本与引擎业务（mod / launch / process / metrics / comfy / companions / tune / tests）
+│   ├── router.rs          OpenAI 兼容多模型统一路由（按模型名自动切换、预设后缀与空闲卸载）
+│   ├── router_anthropic.rs Anthropic Messages 协议适配与流式 SSE 翻译
+│   ├── chat_store.rs      内置多会话对话记录与 Markdown 导出
+│   ├── model_hub.rs       HuggingFace / ModelScope 模型搜索、分片解析与断点续传下载
+│   ├── i18n/              外部语言包加载（默认内置简体中文 + lang/*.json）与宿主机语言探测
+│   ├── model_store.rs     模型库、多引擎参数隔离与 GGUF / Strata 元数据
 │   ├── engine.rs          引擎在线更新与安装
 │   ├── update.rs          启动器内置自动更新（GitHub Releases + SHA-256 校验 + 异常回滚）
 │   ├── wrap.rs            内置 --wrap 日志速度包装器
-│   ├── system.rs          跨平台系统状态、GPU / Metal / 统一内存与进程探测
-│   ├── config.rs          引擎路径与界面配置
+│   ├── system/            跨平台系统状态、GPU / Metal / 统一内存、Strata 与进程探测
+│   ├── tray.rs            系统托盘支持
+│   ├── config.rs          引擎路径、网络与界面配置
 │   ├── theme.rs           配色、圆角、排版缓存与自绘控件
 │   └── proc.rs            隐藏子进程黑框与 System32 工具路径解析
 ├── Cargo.toml
@@ -68,22 +74,24 @@ ai-launcher/
 - **详情页**：实时状态卡（状态 / 端口 / 显存或统一内存 / 温度 / GPU）+ 指标方块（预填 / 解码速度、草稿接受率、KV 缓存，空闲显示 `-/-`）
 - **组互斥与全局停机**：`llama` 和 `strata` 同时只开一个；`ComfyUI` 和 `SD` 同时只开一个，两组互不影响；底部全局运行栏支持「■ 一键停止」
 - **模型库直启与全局拖拽导入**：在任意页面拖入 `.gguf` / `.strata` 文件或文件夹（自动过滤 `mmproj` 视觉投影与分片 GGUF 后续分片）→ 自动调优参数 → 一键启动，**不需要写脚本**
-- **完善新版 `llama.cpp` (`llama-server`) 参数支持**：模型库直启与脚本调参页同步支持 `ctx`、`ngl`、`fa`（`auto`/`on`/`off`）、`threads`、`batch`、`ubatch`、`parallel`、KV 量化（`f16`/`bf16`/`q8_0`/`q5_0`/`q4_0`）、`--n-cpu-moe`、`--fit` / `--fit-target` / `--fit-ctx`、`--kv-unified`、`--cache-ram`、`--cache-reuse`、`--context-shift`、思考与推理控制（`--reasoning`、`--reasoning-format`、`--reasoning-budget`、`--reasoning-effort`）、`--split-mode`、`--main-gpu`、`--api-key`、布尔开关（`--jinja`、`--no-mmap`、`--mlock`、`--no-warmup`）以及「额外参数」框
-- **完善新版 `Strata` (`strata launch` / `strata-*.json`) 参数支持**：上下文、KV 精度（`int8`/`fp8`/`k8v8`）、并发槽数（最高 64）、视觉开关（`auto`/`on`/`off`/`gpu`/`cpu`）、`--gpu` 多卡选择、`--set kv-resident`、`--set idle-unload`、`--set lazy-load=1`、`--set kv-offload`、`--set STRATA_INK_KV_PREALLOC=1`、`--turbo` / `--turbo-max`、`--fast-kernels`、`--deterministic`、`--draft` / `--drafting` / `--draft-vocab` / `--mtp` / `--split-engine`、`--api-key` / `--no-api-key`、`strata monitor` 实时指标与「复制 API Token」
+- **多模型统一路由（OpenAI & Anthropic 兼容）**：默认监听 `8000` 端口，支持 `/v1/chat/completions`、`/v1/models` 与 `/v1/messages`（Anthropic Messages 流式/非流式自动转译），按请求 `model` 名自动切换并拉起对应本地模型，支持 `@预设名` 后缀、Bearer 鉴权与空闲自动卸载
+- **内置对话与模型下载中心**：内置多会话聊天面板（支持思考开关/强度控制、多模态图片输入与 Markdown 导出），以及 HuggingFace / ModelScope 模型搜索、多片 GGUF/Strata 自动展开与断点续传下载
+- **完善新版 `llama.cpp` (`llama-server`) 参数支持**：模型库直启与脚本调参页同步支持 `ctx`、`ngl`、`fa`（`auto`/`on`/`off`）、`threads`、`batch`、`ubatch`、`parallel`、KV 量化（`f16`/`bf16`/`q8_0`/`q5_0`/`q4_0`）、`--n-cpu-moe`、`--fit` / `--fit-target` / `--fit-ctx`、`--kv-unified`、`--cache-ram`、`--cache-reuse`、`--cache-disk`、`--cache-idle-slots`、`--context-shift`、投机解码（`--draft-max`）、思考与推理控制（`--reasoning`、`--reasoning-format`、`--reasoning-budget`、`--reasoning-effort`）、`--split-mode`、`--main-gpu`、`--api-key`、布尔开关（`--jinja`、`--no-mmap`、`--mlock`、`--no-warmup`）以及「额外参数」框
+- **完善新版 `Strata` (`strata launch` / `strata-*.json`) 参数支持**：同步适配 Strata 0.2.34+（Qwen4 统一走主引擎 `strata`，自动清理已退役的 `strata-q4-lite` / `STRATA_QWEN4_ON_MAIN` / `--vram-reserve`），支持上下文、KV 精度（`int8`/`fp8`/`k8v8`）、并发槽数（最高 64）、视觉开关（`auto`/`on`/`off`/`gpu`/`cpu`）、`--gpu` 多卡选择、`--kv-resident`、`--idle-unload`、`lazy_load`、`--kv-offload`、`--kv-prealloc`、`STRATA_RAM_KEEP_GIB`、`--turbo` / `--turbo-max`、`--fast-kernels`、`--deterministic`、`--draft` / `--drafting` / `--spec` / `--spec-min-p` / `--mtp` / `dflash2`（`.df2p`）、思考开关与强度（`--thinking` / `--effort`）、`--api-key` / `--no-api-key`、`strata monitor` 实时指标与「复制 API Token」
 - **日志与用量统计页**：日志只读尾部 64KB，大日志也不卡；**用量统计页**读取 `/metrics`（Strata 自动携带 Bearer Token 读取 `/metrics/prometheus`），统计总输入 / 输出 / 缓存命中 Token 与草稿接受率
 - **内置自动更新**：启动时后台静默检查 GitHub Releases（支持代理与可选 GitHub Token），下载后执行文件大小、可执行魔数与 SHA-256 校验，Windows / Linux / macOS 均支持一键重启替换与异常自动回滚
 - **日志保留**：启动时清理超过 N 天（默认 3 天）的日志；设置页有「清空日志」按钮
-- **设置页**：`llama.cpp`、`sd.cpp`、`ComfyUI`、`Strata` 四个目录 + 自动版本检测，Windows / Linux（`zenity` / `kdialog`）/ macOS（`osascript`）原生文件与文件夹对话框，以及 **5 种界面语言**与**浅色 / 深色 / 跟随系统**三种主题
+- **设置页**：`llama.cpp`、`sd.cpp`、`ComfyUI`、`Strata` 四个目录 + 自动版本检测，统一路由与局域网共享端口实时校验，Windows / Linux（`zenity` / `kdialog`）/ macOS（`osascript`）原生文件与文件夹对话框，以及**外部语言包切换**与**浅色 / 深色 / 跟随系统**三种主题
 
 ## 多语言与主题
 
-- **内置 5 种语言**：**简体中文**、**繁體中文**、**English**、**日本語**、**한국어**
+- **内置简体中文 + 可扩展外部语言包**：程序默认内置**简体中文**，其他语言通过 `lang/<代码>.json` 按需加载（仓库自带 `lang/en.json` 英文语言包，放置自定义语言包即可自动识别；缺失词条自动回落简体中文）
 - **宿主机语言自动探测**：
-  - Windows：读取 `GetUserDefaultUILanguage`（自动区分简体中文 / 繁體中文 / 日语 / 韩语 / 英语）
+  - Windows：读取 `GetUserDefaultUILanguage`
   - macOS：读取 `LC_ALL` / `LC_MESSAGES` / `LANG`，未设置时回退读取 `defaults read -g AppleLanguages`
   - Linux：读取 `LC_ALL` / `LC_MESSAGES` / `LANG`
-- **多语种字体回退**：自动加载系统 CJK、日文与韩文字体作为回退链，切换繁體中文 / 日本語 / 한국어 时无缺字方框
-- 在设置页「界面」区块可随时手动切换语言和主题（跟随系统 / 浅色 / 深色），选择保存至 `config.json` 的 `lang`（`zh` / `zh-TW` / `en` / `ja` / `ko`）与 `theme`
+- **多语种字体回退**：自动加载系统 CJK、日文与韩文字体作为回退链，切换或扩展多语种语言包时无缺字方框
+- 在设置页「界面」区块可随时手动切换语言和主题（跟随系统 / 浅色 / 深色），选择保存至 `config.json` 的 `lang`（如 `zh` / `en`）与 `theme`
 
 ## macOS 支持
 
@@ -154,7 +162,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 - **放哪里**：`scripts/` 根目录，或 `scripts/llama/`、`scripts/strata/`、`scripts/comfyui/`、`scripts/sd/` 四个子目录。`@kind` 优先于子目录名
 - **编号**：取文件名**前两位数字**（`41-对话-xxx.bat` → `41`），没有数字则按 0 处理；`@num` 能覆盖文件名
 - **名字**：取 `@name`，否则用文件名去掉前缀编号
-- **端口**：取 `@port`，否则解析脚本里的 `set "PORT=..."` 或 `--port`；勾了局域网共享后**一律被覆盖**（对话类 8090、绘图类 8091）
+- **端口**：取 `@port`，否则解析脚本里的 `set "PORT=..."` 或 `--port`；勾了局域网共享后**一律被覆盖**（默认 llama `8090`、Strata `8190`、绘图 `8091`，均可在设置页修改）
 - **模型文件**：脚本里出现 `.gguf` 或 `.strata` 路径的行会被收集到详情页的「模型文件」
 
 ### 元数据头
@@ -216,7 +224,7 @@ call "%~dp0..\llama-path.bat"
 
 设置页勾选「局域网共享」后，服务改监听 `0.0.0.0`，局域网内其他设备可直接连接：
 
-- **端口另行分配**：共享时对话类默认 8090、绘图类默认 8091（可在设置页修改），不和本机的 8092 / 8192 / 8292 冲突
+- **端口另行分配**：共享时默认 llama `8090`、Strata `8190`（与 llama 隔离以防浏览器 Service Worker 缓存串页）、绘图 `8091`（均可在设置页修改并实时检测冲突），不和本机的 8092 / 8192 / 8292 冲突
 - **防火墙放行**：Windows 点一次「放行防火墙」自动为 8090-8299 添加入站规则（仅专用/域网络）；macOS 在「系统设置 → 网络 → 防火墙」允许入站连接即可
 - **一键复制地址**：设置页与详情页显示 `http://<本机IP>:<端口>`，点击即复制
 - **实时端口冲突检测**：启动前实时检查目标端口，被占用时直接提示占用进程名与 PID 并拒绝启动
@@ -243,7 +251,7 @@ call "%~dp0..\llama-path.bat"
 
 ## ComfyUI 调参
 
-ComfyUI / SD 拥有独立调参页，仅列 `main.py --help` 中真实存在的参数：显存模式、`--reserve-vram`、Attention 后端、内存缓存、VAE 精度、采样预览、CUDA malloc、常用开关及额外参数。页面底部「工作流」区块可扫描 `ComfyUI/user/default/workflows/*.json` 并一键生成带 `@workflow` 的独立启动项。
+ComfyUI / SD 拥有独立调参页，仅列 `main.py --help` 中真实存在的参数：显存模式、`--reserve-vram`、Attention 后端、内存缓存与 `--cache-lru`、UNet / VAE / Text Encoder 精度、采样预览、CUDA malloc、常用开关（`--fast`、`--disable-smart-memory`、`--async-offload`、`--disable-auto-launch`、`--disable-metadata`、`--supports-fp8-compute`、`--mmap-torch-files`）及额外参数。页面底部「工作流」区块可扫描 `ComfyUI/user/default/workflows/*.json` 并一键生成带 `@workflow` 的独立启动项。
 
 ## 本机环境检测
 
@@ -276,6 +284,7 @@ ComfyUI / SD 拥有独立调参页，仅列 `main.py --help` 中真实存在的�
 |---|---|
 | `AI_SCRIPTS_DIR` | 强制指定数据目录 |
 | `AI_LAUNCHER_DEBUG=1` | 打开慢帧日志，>8ms 的界面操作追加到 `slow.log` |
+| `AI_LAUNCHER_TRACE=1` | 开启启动链路诊断追踪日志（排查启动异常时临时启用） |
 | `AI_LAUNCHER_VSYNC=0` | 关闭垂直同步（默认开） |
 
 ## 致谢

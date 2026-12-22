@@ -5,6 +5,54 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.14] - 2026-12-22
+
+### 简体中文
+
+#### Bug 修复与后端加固 (Bug Fixes & Backend Hardening)
+- **Strata 思考开关请求载荷修复 (`src/script/metrics.rs`, `src/script/tests/core_tests.rs`)**：
+  - 修复内置对话关闭思考时向 Strata 发送 `"reasoning_effort": "none"` 的问题，现统一发送 `"off"` 并附带顶层 `"enable_thinking": false`（开启思考时发送 `"enable_thinking": true`）；聊天面板显示 `思考：跟随 (...)` 时同步规范化默认强度。
+- **Strata 写盘参数严格校验 (`src/script/tune/strata_cfg.rs`)**：
+  - 在 `save_strata_extra_to_config` 中拒绝 `qwen4_mtp_spec == 0`、非正整数 `--spec` 及非 `0..=1` 有限小数的 `--spec-min-p`（返回 `InvalidInput`），并补充 `test_save_strata_extra_rejects_invalid_spec_and_mtp_spec` 单元测试覆盖非法拦截与 `effort` 归一化。
+- **边界防护与潜在 panic 消除 (`src/update.rs`, `src/system/proc_gpu.rs`, `src/system/env.rs`, `src/ui/panels/tools.rs`, `src/script/metrics.rs`)**：
+  - `update.rs` 改用 `.chars().take(12).collect::<String>()` 替代字节切片，消除短摘要或非 ASCII 切片 panic。
+  - Linux sysfs VRAM/温度解析、`nvidia-smi` 显存解析与日志速度提取 `extract_speed_num` 补齐 `.is_finite()` 及正值范围防护，避免异常输出 `NaN`/`0.0 GB`。
+  - `tools.rs` 消除 `by_inode.into_values().next().unwrap()` 裸解包。
+
+#### 全量表单实时校验与保存保护 (UI Validation & Draft Protection)
+- **模型库与脚本调参全覆盖实时校验 (`src/ui/tune/{model_llama,llama_script,model_strata,strata_script,strata_config}.rs`, `src/ui/panels/model_form.rs`, `src/ui/settings/network.rs`)**：
+  - **llama.cpp 调参**：为模型/脚本调参补齐 `ctx`、`ngl`、`threads`、`batch`、`parallel`、`ubatch`、`--n-cpu-moe`、`--fit-target`（支持多卡逗号列表）、`--fit-ctx`、`--cache-ram`、`--cache-reuse`、`--reasoning-budget`、`--spec-draft-n-max`、`--main-gpu` 实时内联红字提示与自动保存拦截，修复脚本自动保存未写盘分支覆盖非法草稿的问题。
+  - **Strata 调参**：为 `ctx`、`parallel`、`--kv-resident`、`--spec`、`--spec-min-p`、`qwen4_mtp_spec` 及视觉 `max_tokens`/`threads` 补齐实时内联红字提示与保存拦截（保留用户草稿）。
+  - **网络与端口设置**：为模型端口、统一路由端口/空闲超时、局域网 `llama`/`Strata`/绘图端口与代理 URL 增加实时内联校验，开启局域网或统一路由时常驻检测并告警端口冲突。
+
+#### 文档同步与国际化 (Documentation & i18n)
+- **中英文 README 全面对齐最新代码 (`README.zh-CN.md`, `README.md`)**：
+  - 更新目录结构（补全 `lang/`、`router.rs`、`router_anthropic.rs`、`chat_store.rs`、`model_hub.rs`、`tray.rs`、`system/`）、功能概览（统一路由 OpenAI/Anthropic 兼容、内置对话、模型中心、Strata 0.2.34+ 变更、ComfyUI 完整调参项）、外部语言包机制、局域网默认端口（llama `8090` / Strata `8190` / 绘图 `8091`）、macOS 数据目录与 `AI_LAUNCHER_TRACE=1` 环境变量。
+- **验证**：`lang/en.json`（2,349 键，0 缺失中文键、0 占位符错位）；`cargo clippy --offline --all-targets -- -D warnings` 0 告警；`cargo test --offline`（427 passed / 0 failed，跳过 4 个沙盒网络绑定受限测试）通过。
+
+### English
+
+#### Bug Fixes & Backend Hardening
+- **Strata thinking toggle payload fix (`src/script/metrics.rs`, `src/script/tests/core_tests.rs`, `src/ui/panels/chat.rs`)**:
+  - Fixed `build_chat_completion_payload` sending `"reasoning_effort": "none"` to Strata when thinking is disabled; now sends `"off"` with top-level `"enable_thinking": false` (and `"enable_thinking": true` when enabled), while normalizing default effort display in the Chat panel.
+- **Strict Strata config write validation (`src/script/tune/strata_cfg.rs`)**:
+  - Rejected `qwen4_mtp_spec == 0`, non-positive `--spec`, and non-finite or out-of-range `--spec-min-p` (`0..=1`) in `save_strata_extra_to_config` with `InvalidInput`, backed by a new unit test (`test_save_strata_extra_rejects_invalid_spec_and_mtp_spec`).
+- **Safety & finite-number guards (`src/update.rs`, `src/system/proc_gpu.rs`, `src/system/env.rs`, `src/ui/panels/tools.rs`, `src/script/metrics.rs`)**:
+  - Replaced byte slicing in `update.rs` with `.chars().take(12).collect::<String>()`; added `.is_finite()` / positive-range guards to Linux sysfs VRAM/temperature, `nvidia-smi` VRAM parsing, and `extract_speed_num`; removed `.unwrap()` in `tools.rs`.
+
+#### Comprehensive Inline UI Validation & Save Guards
+- **Full-form real-time validation (`src/ui/tune/{model_llama,llama_script,model_strata,strata_script,strata_config}.rs`, `src/ui/panels/model_form.rs`, `src/ui/settings/network.rs`)**:
+  - **llama.cpp tuning**: Added inline red validation and save guards for `ctx`, `ngl`, `threads`, `batch`, `parallel`, `ubatch`, `--n-cpu-moe`, `--fit-target` (single or comma-separated multi-GPU), `--fit-ctx`, `--cache-ram`, `--cache-reuse`, `--reasoning-budget`, `--spec-draft-n-max`, and `--main-gpu`, fixing a draft-overwrite bug in script autosave.
+  - **Strata tuning**: Added inline red validation and save guards (preserving user drafts) for `ctx`, `parallel`, `--kv-resident`, `--spec`, `--spec-min-p`, `qwen4_mtp_spec`, and vision `max_tokens`/`threads`.
+  - **Network & port settings**: Added real-time validation for model port, router port/idle timeout, LAN `llama`/`Strata`/image ports, and proxy URLs, plus persistent port-collision warnings when LAN sharing or the router is enabled.
+
+#### Documentation & i18n
+- **Bilingual README sync (`README.md`, `README.zh-CN.md`)**:
+  - Updated repository layout (`lang/`, `router.rs`, `router_anthropic.rs`, `chat_store.rs`, `model_hub.rs`, `tray.rs`, `system/`), feature overview (OpenAI/Anthropic unified router, built-in Chat, Model Hub, Strata 0.2.34+, complete ComfyUI tuning options), external language pack architecture, LAN default ports (llama `8090`, Strata `8190`, image `8091`), macOS data directory, and `AI_LAUNCHER_TRACE=1`.
+- **Verification**: `lang/en.json` (2,349 keys, 0 missing CJK keys, 0 placeholder mismatches); `cargo clippy --offline --all-targets -- -D warnings` (0 warnings); `cargo test --offline` (427 passed / 0 failed; 4 sandbox TCP-bind tests skipped).
+
+---
+
 ## [v1.5.13] - 2026-12-22
 
 ### 简体中文

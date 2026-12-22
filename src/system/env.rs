@@ -95,8 +95,17 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
             let first = lines.first().copied().unwrap_or("");
             let parts: Vec<&str> = first.split(',').map(|x| x.trim()).collect();
             if parts.len() >= 3 {
-                let mb: f64 = parts[1].parse().unwrap_or(0.0);
-                let vram_gb = format!("{:.1}", mb / 1024.0);
+                let mb: f64 = parts[1]
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.0);
+                let vram_gb = if mb > 0.0 {
+                    format!("{:.1}", mb / 1024.0)
+                } else {
+                    "?".to_string()
+                };
                 let mut v = crate::tf!("{} / {} GB 显存 / 驱动 {}", parts[0], vram_gb, parts[2]);
                 if count > 1 {
                     let total_mb: f64 = lines

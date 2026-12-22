@@ -394,6 +394,16 @@ impl App {
                                     if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         dirty = true;
                                     }
+                                    let ctx_s = self.m_edit.ctx.trim();
+                                    if !ctx_s.is_empty()
+                                        && script::ctx_label_tokens(ctx_s).is_none()
+                                        && !ctx_s.parse::<u64>().is_ok_and(|n| n > 0)
+                                    {
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                            i18n::t("需为正整数或如 128k"),
+                                        );
+                                    }
                                 });
                             },
                         );
@@ -419,6 +429,13 @@ impl App {
                                     if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         dirty = true;
                                     }
+                                    let ngl_s = self.m_edit.ngl.trim();
+                                    if !ngl_s.is_empty() && ngl_s.parse::<u32>().is_err() {
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                            i18n::t("需为非负整数"),
+                                        );
+                                    }
                                 });
                             },
                         );
@@ -429,14 +446,23 @@ impl App {
                             i18n::t("线程 threads"),
                             i18n::t("CPU 推理线程数，建议设为 CPU 物理核心数"),
                             |ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.m_edit.threads)
-                                        .desired_width(90.0)
-                                        .hint_text(i18n::t("留空=自动")),
-                                );
-                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    dirty = true;
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.threads)
+                                            .desired_width(90.0)
+                                            .hint_text(i18n::t("留空=自动")),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    let th_s = self.m_edit.threads.trim();
+                                    if !th_s.is_empty() && !th_s.parse::<u32>().is_ok_and(|n| n > 0) {
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                            i18n::t("需为正整数"),
+                                        );
+                                    }
+                                });
                             },
                         );
 
@@ -460,6 +486,13 @@ impl App {
                                     );
                                     if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         dirty = true;
+                                    }
+                                    let b_s = self.m_edit.batch.trim();
+                                    if !b_s.is_empty() && !b_s.parse::<u32>().is_ok_and(|n| n > 0) {
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                            i18n::t("需为正整数"),
+                                        );
                                     }
                                 });
                             },
@@ -485,6 +518,13 @@ impl App {
                                     );
                                     if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         dirty = true;
+                                    }
+                                    let p_s = self.m_edit.parallel.trim();
+                                    if !p_s.is_empty() && !p_s.parse::<u32>().is_ok_and(|n| n > 0) {
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                            i18n::t("需为正整数"),
+                                        );
                                     }
                                 });
                             },
@@ -574,14 +614,23 @@ impl App {
                             i18n::t("物理批大小 (-ub)"),
                             i18n::t("单次前向计算的物理微批大小（如 512/1024），适当调大可加快预填"),
                             |ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.m_edit.ubatch)
-                                        .desired_width(110.0)
-                                        .hint_text(i18n::t("如 512 / 1024")),
-                                );
-                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    dirty = true;
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.ubatch)
+                                            .desired_width(110.0)
+                                            .hint_text(i18n::t("如 512 / 1024")),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    let ub_s = self.m_edit.ubatch.trim();
+                                    if !ub_s.is_empty() && !ub_s.parse::<u32>().is_ok_and(|n| n > 0) {
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                            i18n::t("需为正整数"),
+                                        );
+                                    }
+                                });
                             },
                         );
 
@@ -598,6 +647,13 @@ impl App {
                                 );
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
+                                }
+                                let moe_s = self.m_edit.n_cpu_moe.trim();
+                                if !moe_s.is_empty() && moe_s.parse::<u32>().is_err() {
+                                    ui.colored_label(
+                                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                        i18n::t("需为非负整数"),
+                                    );
                                 }
                                 ui.add(
                                     egui::Label::new(
@@ -654,6 +710,17 @@ impl App {
                                     );
                                     if r2.lost_focus() || (r2.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         dirty = true;
+                                    }
+                                    let ft_s = self.m_edit.fit_target.trim();
+                                    let ft_bad = !ft_s.is_empty()
+                                        && !ft_s.split(',').all(|part| part.trim().parse::<u64>().is_ok());
+                                    let fc_s = self.m_edit.fit_ctx.trim();
+                                    let fc_bad = !fc_s.is_empty() && !fc_s.parse::<u64>().is_ok_and(|n| n > 0);
+                                    if ft_bad || fc_bad {
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                            i18n::t("余量需为非负整数，最小 ctx 需为正整数"),
+                                        );
                                     }
                                 });
                             },
@@ -717,6 +784,19 @@ impl App {
                                 );
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
+                                }
+                                let rb = self.m_edit.reasoning_budget.trim();
+                                if !rb.is_empty() && !rb.parse::<i64>().is_ok_and(|n| n >= -1) {
+                                    let err_col = if ui.visuals().dark_mode {
+                                        egui::Color32::from_rgb(248, 113, 113)
+                                    } else {
+                                        egui::Color32::from_rgb(190, 38, 38)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(i18n::t("需为 -1、0 或正整数"))
+                                            .size(11.0)
+                                            .color(err_col),
+                                    );
                                 }
                                 ui.add(
                                     egui::Label::new(
@@ -808,6 +888,19 @@ impl App {
                                     if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         dirty = true;
                                     }
+                                    let sn = self.m_edit.spec_draft_n_max.trim();
+                                    if !sn.is_empty() && !sn.parse::<u32>().is_ok_and(|n| n > 0) {
+                                        let err_col = if ui.visuals().dark_mode {
+                                            egui::Color32::from_rgb(248, 113, 113)
+                                        } else {
+                                            egui::Color32::from_rgb(190, 38, 38)
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(i18n::t("需为正整数"))
+                                                .size(11.0)
+                                                .color(err_col),
+                                        );
+                                    }
                                 });
                             },
                         );
@@ -877,6 +970,13 @@ impl App {
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
                                 }
+                                let cr_s = self.m_edit.cache_ram.trim();
+                                if !cr_s.is_empty() && !cr_s.parse::<i64>().is_ok_and(|n| n >= -1) {
+                                    ui.colored_label(
+                                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                        i18n::t("需为 -1、0 或正整数"),
+                                    );
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(i18n::t("MiB；0=关闭，-1=不限"))
@@ -901,6 +1001,13 @@ impl App {
                                 );
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
+                                }
+                                let cru_s = self.m_edit.cache_reuse.trim();
+                                if !cru_s.is_empty() && cru_s.parse::<u32>().is_err() {
+                                    ui.colored_label(
+                                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                        i18n::t("需为非负整数"),
+                                    );
                                 }
                                 ui.add(
                                     egui::Label::new(
@@ -1114,14 +1221,23 @@ impl App {
                             i18n::t("主卡 (--main-gpu)"),
                             i18n::t("指定主显卡序号（从 0 开始）"),
                             |ui| {
-                                let r = ui.add(
-                                    egui::TextEdit::singleline(&mut self.m_edit.main_gpu)
-                                        .desired_width(90.0)
-                                        .hint_text("0"),
-                                );
-                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    dirty = true;
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.m_edit.main_gpu)
+                                            .desired_width(90.0)
+                                            .hint_text("0"),
+                                    );
+                                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        dirty = true;
+                                    }
+                                    let mg_s = self.m_edit.main_gpu.trim();
+                                    if !mg_s.is_empty() && mg_s.parse::<u32>().is_err() {
+                                        ui.colored_label(
+                                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                            i18n::t("需为非负整数"),
+                                        );
+                                    }
+                                });
                             },
                         );
 

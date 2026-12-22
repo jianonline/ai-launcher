@@ -1620,10 +1620,11 @@ impl App {
                         .as_ref()
                         .map(|t| t.default_reasoning.as_str())
                         .unwrap_or("");
-                    let def_e = matched_running
+                    let raw_def_e = matched_running
                         .as_ref()
                         .map(|t| t.default_effort.as_str())
                         .unwrap_or("");
+                    let def_e = script::normalize_thinking_effort_for_engine(&disp_engine, raw_def_e);
                     let cur_effort_norm = script::normalize_thinking_effort_for_engine(
                         &disp_engine,
                         &self.chat_ui.thinking_effort,

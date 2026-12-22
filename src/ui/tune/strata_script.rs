@@ -528,11 +528,23 @@ impl App {
                     i18n::t("流式 KV 常驻 (kv-resident)"),
                     i18n::t("超长上下文时固定常驻显存的 KV token 数（如 32768），其余流式放内存"),
                     |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut p.kv_resident)
-                                .desired_width(ui.available_width().clamp(80.0, 120.0))
-                                .hint_text(i18n::t("如 32768")),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut p.kv_resident)
+                                    .desired_width(ui.available_width().clamp(80.0, 120.0))
+                                    .hint_text(i18n::t("如 32768")),
+                            );
+                            let kvr = p.kv_resident.trim();
+                            if !kvr.is_empty()
+                                && script::ctx_label_tokens(kvr).is_none()
+                                && !kvr.parse::<u64>().is_ok_and(|n| n > 0)
+                            {
+                                ui.colored_label(
+                                    theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                    i18n::t("需为正整数或如 32k"),
+                                );
+                            }
+                        });
                     },
                 );
 
@@ -807,21 +819,38 @@ impl App {
             && self.autosave_ready(ui.ctx())
             && self.tune_autosave_retry_ready(ui.ctx())
         {
+            let kvr_s = p_snapshot.kv_resident.trim();
+            let kvr_ok = kvr_s.is_empty()
+                || script::ctx_label_tokens(kvr_s).is_some()
+                || kvr_s.parse::<u64>().is_ok_and(|n| n > 0);
             let idle_s = p_snapshot.idle_unload.trim();
             let idle_ok = idle_s.is_empty() || idle_s.parse::<u64>().is_ok();
             let rk_s = p_snapshot.ram_keep_gib.trim();
             let rk_ok = rk_s.is_empty() || rk_s.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0);
             let mut to_save = p_snapshot.clone();
+            if !kvr_ok {
+                to_save.kv_resident = self
+                    .strata_params_saved
+                    .as_ref()
+                    .map(|p| p.kv_resident.clone())
+                    .unwrap_or_default();
+                strata_pending_msg = Some((
+                    i18n::t("流式 KV 常驻需为正整数或如 32k，留空为关闭").to_string(),
+                    true,
+                ));
+            }
             if !idle_ok {
                 to_save.idle_unload = self
                     .strata_params_saved
                     .as_ref()
                     .map(|p| p.idle_unload.clone())
                     .unwrap_or_default();
-                strata_pending_msg = Some((
-                    i18n::t("空闲自动卸载需为非负整数（分钟），留空为常驻").to_string(),
-                    true,
-                ));
+                if strata_pending_msg.is_none() {
+                    strata_pending_msg = Some((
+                        i18n::t("空闲自动卸载需为非负整数（分钟），留空为常驻").to_string(),
+                        true,
+                    ));
+                }
             }
             if !rk_ok {
                 to_save.ram_keep_gib = self
@@ -840,7 +869,7 @@ impl App {
                 if let Some(cfg) = self.strata_cfg_path.clone() {
                     match script::save_strata_params_to_config(&cfg, &to_save) {
                         Ok(_) => {
-                            if idle_ok && rk_ok {
+                            if kvr_ok && idle_ok && rk_ok {
                                 self.strata_params = Some(p_snapshot.clone());
                             }
                             self.strata_params_saved = Some(to_save);

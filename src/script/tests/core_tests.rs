@@ -666,16 +666,18 @@ llamacpp:kv_cache_tokens 3481
         assert_eq!(p_llama_off["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(p_llama_off["reasoning_budget"], 0);
 
-        // 3. "off" 对 Strata：不带 llama 专属 reasoning_budget
+        // 3. "off" 对 Strata：reasoning_effort="off"、enable_thinking=false，且不带 llama 专属 reasoning_budget
         let p_strata_off =
             super::build_chat_completion_payload("strata", msg.clone(), 0.7, 1024, "off");
-        assert_eq!(p_strata_off["reasoning_effort"], "none");
+        assert_eq!(p_strata_off["reasoning_effort"], "off");
+        assert_eq!(p_strata_off["enable_thinking"], false);
         assert_eq!(p_strata_off["chat_template_kwargs"]["enable_thinking"], false);
         assert!(p_strata_off.get("reasoning_budget").is_none());
 
         // 4. "high" 对 Strata / llama：写入对应档位与 enable_thinking=true
         let p_high = super::build_chat_completion_payload("strata", msg, 0.7, 1024, "high");
         assert_eq!(p_high["reasoning_effort"], "high");
+        assert_eq!(p_high["enable_thinking"], true);
         assert_eq!(p_high["chat_template_kwargs"]["enable_thinking"], true);
     }
 

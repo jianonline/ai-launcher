@@ -1501,14 +1501,15 @@ pub(crate) fn scan_duplicate_files(
         }
 
         if by_inode.len() == 1 {
-            let mut only = by_inode.into_values().next().unwrap();
-            only.same_volume_as_first = true;
-            if only.paths.len() >= 2 {
-                hardlink_only_groups.push(DupFileGroup {
-                    file_size: sz,
-                    digests: None,
-                    copies: vec![only],
-                });
+            if let Some(mut only) = by_inode.into_values().next() {
+                only.same_volume_as_first = true;
+                if only.paths.len() >= 2 {
+                    hardlink_only_groups.push(DupFileGroup {
+                        file_size: sz,
+                        digests: None,
+                        copies: vec![only],
+                    });
+                }
             }
             continue;
         }

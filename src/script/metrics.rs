@@ -2110,15 +2110,21 @@ pub fn build_chat_completion_payload(
         serde_json::json!({"include_usage": true}),
     );
 
+    let is_strata = engine.trim().eq_ignore_ascii_case("strata");
     match normalize_thinking_effort_for_engine(engine, thinking_effort) {
         "" => {}
         "off" => {
-            obj.insert("reasoning_effort".into(), serde_json::json!("none"));
+            obj.insert(
+                "reasoning_effort".into(),
+                serde_json::json!(if is_strata { "off" } else { "none" }),
+            );
             obj.insert(
                 "chat_template_kwargs".into(),
                 serde_json::json!({"enable_thinking": false}),
             );
-            if !engine.trim().eq_ignore_ascii_case("strata") {
+            if is_strata {
+                obj.insert("enable_thinking".into(), serde_json::json!(false));
+            } else {
                 obj.insert("reasoning_budget".into(), serde_json::json!(0));
             }
         }
@@ -2128,6 +2134,9 @@ pub fn build_chat_completion_payload(
                 "chat_template_kwargs".into(),
                 serde_json::json!({"enable_thinking": true}),
             );
+            if is_strata {
+                obj.insert("enable_thinking".into(), serde_json::json!(true));
+            }
         }
     }
     serde_json::Value::Object(obj)
@@ -3832,7 +3841,7 @@ fn extract_speed_num(text: &str) -> Option<String> {
                 }
             }
             let num: String = num.chars().rev().collect();
-            if !num.is_empty() && num.parse::<f64>().is_ok() {
+            if !num.is_empty() && num.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0) {
                 return Some(format!("{} t/s", num));
             }
         }

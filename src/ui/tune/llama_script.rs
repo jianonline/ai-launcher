@@ -547,6 +547,19 @@ impl App {
                         te = te.text_color(changed_col);
                     }
                     ui.add(te);
+                    let sn = params.spec_draft_n_max.trim();
+                    if !sn.is_empty() && !sn.parse::<u32>().is_ok_and(|n| n > 0) {
+                        let err_col = if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(248, 113, 113)
+                        } else {
+                            egui::Color32::from_rgb(190, 38, 38)
+                        };
+                        ui.label(
+                            egui::RichText::new(i18n::t("需为正整数"))
+                                .size(11.0)
+                                .color(err_col),
+                        );
+                    }
                 });
             },
         );
@@ -716,25 +729,93 @@ impl App {
                 ui.add_space(2.0);
                 ui.label(egui::RichText::new(i18n::t("缓存与 KV 调度")).weak().size(11.0));
                 ui.add_space(2.0);
-                let adv_cache_fields: Vec<(&str, &str, &mut String, &str)> = vec![
-                    (i18n::t("自适应余量 (--fit-target)"), i18n::t("--fit 模式每张显卡预留的显存安全余量（MiB，如 1024）"), &mut params.fit_target, &origin.fit_target),
-                    (i18n::t("自适应最小 ctx (--fit-ctx)"), i18n::t("--fit 自动缩减上下文时允许的最小长度（如 4096）"), &mut params.fit_ctx, &origin.fit_ctx),
-                    (i18n::t("Prompt 缓存 (--cache-ram)"), i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"), &mut params.cache_ram, &origin.cache_ram),
-                    (i18n::t("缓存位移复用 (--cache-reuse)"), i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"), &mut params.cache_reuse, &origin.cache_reuse),
-                    (i18n::t("思考预算 (--reasoning-budget)"), i18n::t("深度思考 token 上限：-1 不限，0 立即停止思考，正数为上限"), &mut params.reasoning_budget, &origin.reasoning_budget),
+                let adv_cache_fields: Vec<(&str, &str, &mut String, &str, u8)> = vec![
+                    (i18n::t("自适应余量 (--fit-target)"), i18n::t("--fit 模式每张显卡预留的显存安全余量（MiB，如 1024）"), &mut params.fit_target, &origin.fit_target, 0),
+                    (i18n::t("自适应最小 ctx (--fit-ctx)"), i18n::t("--fit 自动缩减上下文时允许的最小长度（如 4096）"), &mut params.fit_ctx, &origin.fit_ctx, 1),
+                    (i18n::t("Prompt 缓存 (--cache-ram)"), i18n::t("内存中缓存历史 Prompt KV 的上限（MiB）；0 关闭，-1 不限"), &mut params.cache_ram, &origin.cache_ram, 2),
+                    (i18n::t("缓存位移复用 (--cache-reuse)"), i18n::t("切换系统提示词或截断历史时按最小块复用已有 KV 缓存"), &mut params.cache_reuse, &origin.cache_reuse, 3),
                 ];
-                for (label, tip, val, origin_val) in adv_cache_fields {
+                for (label, tip, val, origin_val, kind) in adv_cache_fields {
                     let orig_txt = crate::tf!("原值: {}", if origin_val.is_empty() { none_lbl } else { origin_val });
                     let changed = !val.is_empty() && val != origin_val;
                     let text_color = if changed { changed_col } else { normal_text };
                     tune_row_origin(ui, lw, label, tip, &orig_txt, |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(val)
-                                .hint_text(i18n::t("留空=原值"))
-                                .text_color(text_color)
-                                .desired_width(140.0),
-                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(val)
+                                    .hint_text(i18n::t("留空=原值"))
+                                    .text_color(text_color)
+                                    .desired_width(140.0),
+                            );
+                            let s = val.trim();
+                            let err_msg = if s.is_empty() {
+                                None
+                            } else {
+                                match kind {
+                                    0 if !s.split(',').all(|part| part.trim().parse::<u64>().is_ok()) => {
+                                        Some(i18n::t("需为非负整数"))
+                                    }
+                                    1 if !s.parse::<u64>().is_ok_and(|n| n > 0) => {
+                                        Some(i18n::t("需为正整数"))
+                                    }
+                                    2 if !s.parse::<i64>().is_ok_and(|n| n >= -1) => {
+                                        Some(i18n::t("需为 -1、0 或正整数"))
+                                    }
+                                    3 if s.parse::<u32>().is_err() => Some(i18n::t("需为非负整数")),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(msg) = err_msg {
+                                ui.colored_label(
+                                    theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                    msg,
+                                );
+                            }
+                        });
                     });
+                }
+                {
+                    let orig_txt = crate::tf!(
+                        "原值: {}",
+                        if origin.reasoning_budget.is_empty() {
+                            none_lbl
+                        } else {
+                            &origin.reasoning_budget
+                        }
+                    );
+                    let changed = !params.reasoning_budget.is_empty()
+                        && params.reasoning_budget != origin.reasoning_budget;
+                    let text_color = if changed { changed_col } else { normal_text };
+                    tune_row_origin(
+                        ui,
+                        lw,
+                        i18n::t("思考预算 (--reasoning-budget)"),
+                        i18n::t("深度思考 token 上限：-1 不限，0 立即停止思考，正数为上限"),
+                        &orig_txt,
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut params.reasoning_budget)
+                                        .hint_text(i18n::t("留空=原值"))
+                                        .text_color(text_color)
+                                        .desired_width(140.0),
+                                );
+                                let rb = params.reasoning_budget.trim();
+                                if !rb.is_empty() && !rb.parse::<i64>().is_ok_and(|n| n >= -1) {
+                                    let err_col = if ui.visuals().dark_mode {
+                                        egui::Color32::from_rgb(248, 113, 113)
+                                    } else {
+                                        egui::Color32::from_rgb(190, 38, 38)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(i18n::t("需为 -1、0 或正整数"))
+                                            .size(11.0)
+                                            .color(err_col),
+                                    );
+                                }
+                            });
+                        },
+                    );
                 }
                 // --cache-disk 带实时目录存在性检查（b13559 不存在直接报错退出）
                 let cd_orig = crate::tf!("原值: {}", if origin.cache_disk.is_empty() { none_lbl } else { &origin.cache_disk });
@@ -919,15 +1000,27 @@ impl App {
                     let orig_txt = crate::tf!("原值: {}", if origin_val.is_empty() { none_lbl } else { origin_val });
                     let changed = !val.is_empty() && val != origin_val;
                     let text_color = if changed { changed_col } else { normal_text };
+                    let is_api_key = label.starts_with("API Key");
                     tune_row_origin(ui, lw, label, tip, &orig_txt, |ui| {
-                        let mut te = egui::TextEdit::singleline(val)
-                            .hint_text(i18n::t("留空=原值"))
-                            .text_color(text_color)
-                            .desired_width(160.0);
-                        if label.starts_with("API Key") {
-                            te = te.password(true);
-                        }
-                        ui.add(te);
+                        ui.horizontal_wrapped(|ui| {
+                            let mut te = egui::TextEdit::singleline(val)
+                                .hint_text(i18n::t("留空=原值"))
+                                .text_color(text_color)
+                                .desired_width(160.0);
+                            if is_api_key {
+                                te = te.password(true);
+                            }
+                            ui.add(te);
+                            if !is_api_key {
+                                let mg = val.trim();
+                                if !mg.is_empty() && mg.parse::<u32>().is_err() {
+                                    ui.colored_label(
+                                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                        i18n::t("需为非负整数"),
+                                    );
+                                }
+                            }
+                        });
                     });
                 }
                 ui.separator();
@@ -1152,6 +1245,17 @@ impl App {
             && self.autosave_ready(ui.ctx())
             && self.tune_autosave_retry_ready(ui.ctx())
         {
+            let ft_s = params_snapshot.fit_target.trim();
+            let ft_ok = ft_s.is_empty()
+                || ft_s.split(',').all(|part| part.trim().parse::<u64>().is_ok());
+            let fc_s = params_snapshot.fit_ctx.trim();
+            let fc_ok = fc_s.is_empty() || fc_s.parse::<u64>().is_ok_and(|n| n > 0);
+            let cr_s = params_snapshot.cache_ram.trim();
+            let cr_ok = cr_s.is_empty() || cr_s.parse::<i64>().is_ok_and(|n| n >= -1);
+            let cru_s = params_snapshot.cache_reuse.trim();
+            let cru_ok = cru_s.is_empty() || cru_s.parse::<u32>().is_ok();
+            let mg_s = params_snapshot.main_gpu.trim();
+            let mg_ok = mg_s.is_empty() || mg_s.parse::<u32>().is_ok();
             let cd_max_s = params_snapshot.cache_disk_max_size.trim();
             let cd_max_ok = cd_max_s.is_empty()
                 || cd_max_s.parse::<i64>().is_ok_and(|n| n == -1 || n > 0);
@@ -1164,6 +1268,54 @@ impl App {
             let key_ok = script::valid_api_key(&params_snapshot.api_key);
             // 校验失败时保留用户输入草稿（不覆写回旧值），仅拦截非法字段落盘
             let mut to_save = params_snapshot.clone();
+            if !ft_ok {
+                to_save.fit_target = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.fit_target.clone())
+                    .unwrap_or_default();
+                tune_pending_msg = Some((i18n::t("自适应余量需为非负整数（MiB）").to_string(), true));
+            }
+            if !fc_ok {
+                to_save.fit_ctx = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.fit_ctx.clone())
+                    .unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("自适应最小 ctx 需为正整数").to_string(), true));
+                }
+            }
+            if !cr_ok {
+                to_save.cache_ram = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.cache_ram.clone())
+                    .unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("Prompt 缓存需为 -1、0 或正整数").to_string(), true));
+                }
+            }
+            if !cru_ok {
+                to_save.cache_reuse = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.cache_reuse.clone())
+                    .unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("缓存位移复用需为非负整数").to_string(), true));
+                }
+            }
+            if !mg_ok {
+                to_save.main_gpu = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.main_gpu.clone())
+                    .unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("主卡序号需为非负整数").to_string(), true));
+                }
+            }
             if !key_ok {
                 to_save.api_key = self
                     .tune_saved
@@ -1248,7 +1400,17 @@ impl App {
                                     invalidate_file_exists_cache(&to_save.cache_disk);
                                 }
                             }
-                            if key_ok && cd_max_ok && cd_min_ok && rb_ok && spec_n_ok {
+                            let all_ok = key_ok
+                                && cd_max_ok
+                                && cd_min_ok
+                                && rb_ok
+                                && spec_n_ok
+                                && ft_ok
+                                && fc_ok
+                                && cr_ok
+                                && cru_ok
+                                && mg_ok;
+                            if all_ok {
                                 self.tune_params = Some(params_snapshot.clone());
                             }
                             self.tune_saved = Some(to_save);
@@ -1262,7 +1424,17 @@ impl App {
                         }
                     }
                 } else {
-                    if key_ok && cd_max_ok && cd_min_ok {
+                    let all_ok = key_ok
+                        && cd_max_ok
+                        && cd_min_ok
+                        && rb_ok
+                        && spec_n_ok
+                        && ft_ok
+                        && fc_ok
+                        && cr_ok
+                        && cru_ok
+                        && mg_ok;
+                    if all_ok {
                         self.tune_params = Some(params_snapshot.clone());
                     }
                     self.tune_saved = Some(to_save);

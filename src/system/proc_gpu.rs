@@ -229,12 +229,16 @@ pub(super) fn read_vram() -> String {
         let total_path = format!("/sys/class/drm/card{}/device/mem_info_vram_total", card);
         if let Ok(used) = std::fs::read_to_string(&used_path) {
             if let Ok(used) = used.trim().parse::<f64>() {
-                cards += 1;
-                sum_used += used / 1073741824.0;
-                if let Ok(total) = std::fs::read_to_string(&total_path) {
-                    if let Ok(total) = total.trim().parse::<f64>() {
-                        sum_total += total / 1073741824.0;
-                        total_cards += 1;
+                if used.is_finite() && used >= 0.0 {
+                    cards += 1;
+                    sum_used += used / 1073741824.0;
+                    if let Ok(total) = std::fs::read_to_string(&total_path) {
+                        if let Ok(total) = total.trim().parse::<f64>() {
+                            if total.is_finite() && total > 0.0 {
+                                sum_total += total / 1073741824.0;
+                                total_cards += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -267,9 +271,11 @@ pub(super) fn read_temp() -> String {
             let p = entry.path().join("temp1_input");
             if let Ok(v) = std::fs::read_to_string(&p) {
                 if let Ok(t) = v.trim().parse::<f64>() {
-                    let c = t / 1000.0;
-                    max_t = Some(max_t.map_or(c, |prev| prev.max(c)));
-                    break;
+                    if t.is_finite() {
+                        let c = t / 1000.0;
+                        max_t = Some(max_t.map_or(c, |prev| prev.max(c)));
+                        break;
+                    }
                 }
             }
         }

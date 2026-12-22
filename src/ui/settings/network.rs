@@ -140,6 +140,16 @@ impl App {
                         self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                     }
                 }
+                let rp_s = self.router_port_buf.trim();
+                if !rp_s.is_empty() && rp_s.parse::<u16>().ok().filter(|&n| n > 0).is_none() {
+                    ui.colored_label(err_col, i18n::t("需为 1~65535"));
+                } else if self.config.router_enabled
+                    && (eff_router_port == norm_lan_chat
+                        || eff_router_port == norm_lan_strata
+                        || eff_router_port == norm_lan_draw)
+                {
+                    ui.colored_label(warn_col, i18n::t("与局域网端口冲突"));
+                }
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new(i18n::t("空闲自动卸载（分钟）")).weak());
                 let ri = ui.add(
@@ -173,6 +183,10 @@ impl App {
                         self.router_idle_buf = self.config.router_idle_unload_min.to_string();
                         self.set_msg(i18n::t("请输入非负整数（0 表示不自动卸载）"), true);
                     }
+                }
+                let ri_s = self.router_idle_buf.trim();
+                if !ri_s.is_empty() && ri_s.parse::<u32>().is_err() {
+                    ui.colored_label(err_col, i18n::t("需为非负整数"));
                 }
                 ui.label(
                     egui::RichText::new(i18n::t("（0 = 不卸载）"))
@@ -706,6 +720,10 @@ impl App {
                         self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                     }
                 }
+                let lc_s = self.lan_port_chat_buf.trim();
+                if !lc_s.is_empty() && lc_s.parse::<u16>().ok().filter(|&n| n > 0).is_none() {
+                    ui.colored_label(err_col, i18n::t("需为 1~65535"));
+                }
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new(i18n::t("Strata 端口")).weak());
                 let r_strata = ui.add(
@@ -765,6 +783,10 @@ impl App {
                         self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
                     }
                 }
+                let ls_s = self.lan_port_strata_buf.trim();
+                if !ls_s.is_empty() && ls_s.parse::<u16>().ok().filter(|&n| n > 0).is_none() {
+                    ui.colored_label(err_col, i18n::t("需为 1~65535"));
+                }
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new(i18n::t("绘图端口")).weak());
                 let r_draw = ui.add(
@@ -815,6 +837,20 @@ impl App {
                     } else {
                         self.lan_port_draw_buf = self.config.lan_port_draw.clone();
                         self.set_msg(i18n::t("端口号必须是 1~65535 的整数"), true);
+                    }
+                }
+                let ld_s = self.lan_port_draw_buf.trim();
+                if !ld_s.is_empty() && ld_s.parse::<u16>().ok().filter(|&n| n > 0).is_none() {
+                    ui.colored_label(err_col, i18n::t("需为 1~65535"));
+                }
+                if self.config.lan_share {
+                    let cur_c = script::normalize_port_token(&self.config.lan_port_chat);
+                    let cur_s = script::normalize_port_token(&self.config.lan_port_strata);
+                    let cur_d = script::normalize_port_token(&self.config.lan_port_draw);
+                    if !cur_d.is_empty() && (cur_d == cur_c || cur_d == cur_s) {
+                        ui.colored_label(err_col, i18n::t("绘图端口与模型端口冲突"));
+                    } else if !cur_c.is_empty() && cur_c == cur_s {
+                        ui.colored_label(warn_col, i18n::t("llama 与 Strata 端口相同"));
                     }
                 }
                 ui.add_space(12.0);
@@ -1207,6 +1243,10 @@ impl App {
                 }
                 if bg_busy {
                     ui.spinner();
+                }
+                let px_s = self.proxy_buf.trim();
+                if !px_s.is_empty() && !config::is_valid_proxy_url(px_s) {
+                    ui.colored_label(err_col, i18n::t("代理地址格式无效"));
                 }
             });
             let mut proxy_saved_ok = true;

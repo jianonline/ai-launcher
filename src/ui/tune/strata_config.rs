@@ -143,11 +143,17 @@ impl App {
                                 i18n::t("投机步数 (--spec)"),
                                 i18n::t("每次投机解码向前猜测的 token 步数（如 4），越大潜在加速越高但校验开销增加"),
                                 |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec)
-                                            .desired_width(120.0)
-                                            .hint_text(i18n::t("如 4")),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec)
+                                                .desired_width(120.0)
+                                                .hint_text(i18n::t("如 4")),
+                                        );
+                                        let s = self.strata_extra_cfg.spec.trim();
+                                        if !s.is_empty() && !s.parse::<u32>().is_ok_and(|n| n > 0) {
+                                            ui.colored_label(err_col, i18n::t("需为正整数"));
+                                        }
+                                    });
                                 },
                             );
 
@@ -157,11 +163,19 @@ impl App {
                                 i18n::t("投机概率阈值 (--spec-min-p)"),
                                 i18n::t("草稿 token 的最小置信概率阈值（如 0.5），越高越保守、接受率越稳"),
                                 |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec_min_p)
-                                            .desired_width(120.0)
-                                            .hint_text(i18n::t("如 0.5")),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.strata_extra_cfg.spec_min_p)
+                                                .desired_width(120.0)
+                                                .hint_text(i18n::t("如 0.5")),
+                                        );
+                                        let s = self.strata_extra_cfg.spec_min_p.trim();
+                                        if !s.is_empty()
+                                            && !s.parse::<f64>().is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+                                        {
+                                            ui.colored_label(err_col, i18n::t("需为 0~1 小数"));
+                                        }
+                                    });
                                 },
                             );
 
@@ -262,6 +276,10 @@ impl App {
                                                 .desired_width(48.0)
                                                 .hint_text("3"),
                                         );
+                                        let ms = self.strata_extra_cfg.qwen4_mtp_spec.trim();
+                                        if !ms.is_empty() && !ms.parse::<u32>().is_ok_and(|n| n > 0) {
+                                            ui.colored_label(err_col, i18n::t("需为正整数"));
+                                        }
                                     });
                                 },
                             );
@@ -915,20 +933,41 @@ impl App {
                 && self.strata_extra_cfg != self.strata_extra_saved
                 && self.autosave_ready(ui.ctx())
             {
-                match script::save_strata_extra_to_config(&cfg_path, &self.strata_extra_cfg) {
-                    Ok(_) => {
-                        invalidate_extra_paths(&self.strata_extra_saved, &self.strata_extra_cfg);
-                        self.strata_extra_saved = self.strata_extra_cfg.clone();
-                        self.sync_strata_env_params_from_config(&cfg_path, salt_key);
-                        invalidate_strata_cfg_companions_cache(&cfg_path);
-                        invalidate_matched_strata_cfg_cache();
-                        if let Some(sp) = script_path_for_health {
-                            invalidate_script_health_cache(sp);
+                let spec_s = self.strata_extra_cfg.spec.trim();
+                let spec_ok = spec_s.is_empty() || spec_s.parse::<u32>().is_ok_and(|n| n > 0);
+                let minp_s = self.strata_extra_cfg.spec_min_p.trim();
+                let minp_ok = minp_s.is_empty()
+                    || minp_s
+                        .parse::<f64>()
+                        .is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v));
+                let mtp_s = self.strata_extra_cfg.qwen4_mtp_spec.trim();
+                let mtp_ok = mtp_s.is_empty() || mtp_s.parse::<u32>().is_ok_and(|n| n > 0);
+                let mut to_save = self.strata_extra_cfg.clone();
+                if !spec_ok {
+                    to_save.spec = self.strata_extra_saved.spec.clone();
+                }
+                if !minp_ok {
+                    to_save.spec_min_p = self.strata_extra_saved.spec_min_p.clone();
+                }
+                if !mtp_ok {
+                    to_save.qwen4_mtp_spec = self.strata_extra_saved.qwen4_mtp_spec.clone();
+                }
+                if to_save != self.strata_extra_saved {
+                    match script::save_strata_extra_to_config(&cfg_path, &to_save) {
+                        Ok(_) => {
+                            invalidate_extra_paths(&self.strata_extra_saved, &to_save);
+                            self.strata_extra_saved = to_save;
+                            self.sync_strata_env_params_from_config(&cfg_path, salt_key);
+                            invalidate_strata_cfg_companions_cache(&cfg_path);
+                            invalidate_matched_strata_cfg_cache();
+                            if let Some(sp) = script_path_for_health {
+                                invalidate_script_health_cache(sp);
+                            }
                         }
-                    }
-                    Err(e) => {
-                        self.strata_extra_cfg = self.strata_extra_saved.clone();
-                        self.set_msg(crate::tf!("保存失败：{}", e), true);
+                        Err(e) => {
+                            self.strata_extra_cfg = self.strata_extra_saved.clone();
+                            self.set_msg(crate::tf!("保存失败：{}", e), true);
+                        }
                     }
                 }
             }
@@ -1097,6 +1136,13 @@ impl App {
                                         .desired_width(56.0)
                                         .hint_text("300"),
                                 );
+                                let vmt = self.strata_vision_cfg.max_tokens.trim();
+                                if !vmt.is_empty() && !vmt.parse::<u32>().is_ok_and(|n| n > 0) {
+                                    ui.colored_label(
+                                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                        i18n::t("需为正整数"),
+                                    );
+                                }
                                 ui.label(egui::RichText::new("threads").weak())
                                     .on_hover_text(i18n::t("视觉编码器 CPU 推理线程数（如 12）"));
                                 ui.add(
@@ -1104,6 +1150,13 @@ impl App {
                                         .desired_width(48.0)
                                         .hint_text("12"),
                                 );
+                                let vth = self.strata_vision_cfg.threads.trim();
+                                if !vth.is_empty() && !vth.parse::<u32>().is_ok_and(|n| n > 0) {
+                                    ui.colored_label(
+                                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                        i18n::t("需为正整数"),
+                                    );
+                                }
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
@@ -1147,22 +1200,35 @@ impl App {
                         && self.strata_vision_cfg != self.strata_vision_saved
                         && self.autosave_ready(ui.ctx())
                     {
-                        let old_mm = self.strata_vision_saved.mmproj.clone();
-                        let new_mm = self.strata_vision_cfg.mmproj.clone();
-                        match script::save_strata_vision_to_config(&cfg_path, &self.strata_vision_cfg) {
-                            Ok(_) => {
-                                self.strata_vision_saved = self.strata_vision_cfg.clone();
-                                if old_mm != new_mm {
-                                    invalidate_file_exists_cache(&old_mm);
-                                    invalidate_file_exists_cache(&new_mm);
+                        let vmt_s = self.strata_vision_cfg.max_tokens.trim();
+                        let vmt_ok = vmt_s.is_empty() || vmt_s.parse::<u32>().is_ok_and(|n| n > 0);
+                        let vth_s = self.strata_vision_cfg.threads.trim();
+                        let vth_ok = vth_s.is_empty() || vth_s.parse::<u32>().is_ok_and(|n| n > 0);
+                        let mut vis_save = self.strata_vision_cfg.clone();
+                        if !vmt_ok {
+                            vis_save.max_tokens = self.strata_vision_saved.max_tokens.clone();
+                        }
+                        if !vth_ok {
+                            vis_save.threads = self.strata_vision_saved.threads.clone();
+                        }
+                        if vis_save != self.strata_vision_saved {
+                            let old_mm = self.strata_vision_saved.mmproj.clone();
+                            let new_mm = vis_save.mmproj.clone();
+                            match script::save_strata_vision_to_config(&cfg_path, &vis_save) {
+                                Ok(_) => {
+                                    self.strata_vision_saved = vis_save;
+                                    if old_mm != new_mm {
+                                        invalidate_file_exists_cache(&old_mm);
+                                        invalidate_file_exists_cache(&new_mm);
+                                    }
+                                    invalidate_strata_cfg_companions_cache(&cfg_path);
+                                    invalidate_matched_strata_cfg_cache();
+                                    invalidate_script_health_cache(&s.path);
                                 }
-                                invalidate_strata_cfg_companions_cache(&cfg_path);
-                                invalidate_matched_strata_cfg_cache();
-                                invalidate_script_health_cache(&s.path);
-                            }
-                            Err(e) => {
-                                self.strata_vision_cfg = self.strata_vision_saved.clone();
-                                self.set_msg(crate::tf!("保存失败：{}", e), true);
+                                Err(e) => {
+                                    self.strata_vision_cfg = self.strata_vision_saved.clone();
+                                    self.set_msg(crate::tf!("保存失败：{}", e), true);
+                                }
                             }
                         }
                     }
