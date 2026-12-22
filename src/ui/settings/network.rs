@@ -296,6 +296,10 @@ impl App {
                     self.router_api_key_buf.clear();
                     save_rk = true;
                 }
+                let rk_s = self.router_api_key_buf.trim();
+                if !rk_s.is_empty() && !script::valid_api_key(rk_s) {
+                    ui.colored_label(err_col, i18n::t("路由 API Key 格式无效"));
+                }
                 if save_rk {
                     let cleaned: String = self
                         .router_api_key_buf
@@ -304,7 +308,6 @@ impl App {
                         .filter(|c| !c.is_control())
                         .collect();
                     if !cleaned.is_empty() && !script::valid_api_key(&cleaned) {
-                        self.router_api_key_buf = self.config.router_api_key.clone();
                         self.set_msg(
                             i18n::t("路由 API Key 格式无效（仅允许可见 ASCII 且不含空格）"),
                             true,
@@ -1045,29 +1048,41 @@ impl App {
                     self.github_token_buf.clear();
                     save_gh = true;
                 }
+                let gh_s = self.github_token_buf.trim();
+                if !gh_s.is_empty() && !script::valid_api_key(gh_s) {
+                    ui.colored_label(err_col, i18n::t("Token 格式无效"));
+                }
                 if save_gh {
-                    let prev = self.config.github_token.clone();
-                    self.github_token_buf = self
+                    let cleaned: String = self
                         .github_token_buf
                         .trim()
                         .chars()
                         .filter(|c| !c.is_control())
                         .collect();
-                    self.config.github_token = self.github_token_buf.clone();
-                    engine::set_github_token(&self.config.github_token);
-                    if self.save_config() {
+                    if !cleaned.is_empty() && !script::valid_api_key(&cleaned) {
                         self.set_msg(
-                            if self.config.github_token.is_empty() {
-                                i18n::t("已清除 GitHub token")
-                            } else {
-                                i18n::t("GitHub token 已保存")
-                            },
-                            false,
+                            i18n::t("GitHub token 格式无效（仅允许可见 ASCII 且不含空格）"),
+                            true,
                         );
                     } else {
-                        self.config.github_token = prev.clone();
-                        self.github_token_buf = prev;
+                        let prev = self.config.github_token.clone();
+                        self.github_token_buf = cleaned.clone();
+                        self.config.github_token = cleaned;
                         engine::set_github_token(&self.config.github_token);
+                        if self.save_config() {
+                            self.set_msg(
+                                if self.config.github_token.is_empty() {
+                                    i18n::t("已清除 GitHub token")
+                                } else {
+                                    i18n::t("GitHub token 已保存")
+                                },
+                                false,
+                            );
+                        } else {
+                            self.config.github_token = prev.clone();
+                            self.github_token_buf = prev;
+                            engine::set_github_token(&self.config.github_token);
+                        }
                     }
                 }
                 if ui
@@ -1121,27 +1136,39 @@ impl App {
                     self.hf_token_buf.clear();
                     save_hf = true;
                 }
+                let hf_s = self.hf_token_buf.trim();
+                if !hf_s.is_empty() && !script::valid_api_key(hf_s) {
+                    ui.colored_label(err_col, i18n::t("Token 格式无效"));
+                }
                 if save_hf {
-                    let prev = self.config.hf_token.clone();
-                    self.hf_token_buf = self
+                    let cleaned: String = self
                         .hf_token_buf
                         .trim()
                         .chars()
                         .filter(|c| !c.is_control())
                         .collect();
-                    self.config.hf_token = self.hf_token_buf.clone();
-                    if self.save_config() {
+                    if !cleaned.is_empty() && !script::valid_api_key(&cleaned) {
                         self.set_msg(
-                            if self.config.hf_token.is_empty() {
-                                i18n::t("已清除 HuggingFace Token")
-                            } else {
-                                i18n::t("HuggingFace Token 已保存")
-                            },
-                            false,
+                            i18n::t("HuggingFace Token 格式无效（仅允许可见 ASCII 且不含空格）"),
+                            true,
                         );
                     } else {
-                        self.config.hf_token = prev.clone();
-                        self.hf_token_buf = prev;
+                        let prev = self.config.hf_token.clone();
+                        self.hf_token_buf = cleaned.clone();
+                        self.config.hf_token = cleaned;
+                        if self.save_config() {
+                            self.set_msg(
+                                if self.config.hf_token.is_empty() {
+                                    i18n::t("已清除 HuggingFace Token")
+                                } else {
+                                    i18n::t("HuggingFace Token 已保存")
+                                },
+                                false,
+                            );
+                        } else {
+                            self.config.hf_token = prev.clone();
+                            self.hf_token_buf = prev;
+                        }
                     }
                 }
                 if ui

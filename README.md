@@ -12,7 +12,7 @@
 
 A GUI launcher for local LLMs and image models, written in Rust + egui and compiled to a **single self-contained binary** — no Python runtime required.
 
-**Cross-platform**: one codebase runs on **Windows** (NVIDIA CUDA / AMD HIP / Vulkan / CPU, `.bat` scripts), **Linux** (AMD ROCm / NVIDIA CUDA / CPU, `.sh` scripts), and **macOS** (Apple Silicon Metal & Intel, `.sh` scripts).
+**Cross-platform**: one codebase runs on **Windows** (NVIDIA CUDA / AMD HIP / Vulkan / CPU, `.bat` scripts), **Linux** (AMD ROCm / NVIDIA CUDA / CPU, `.sh` scripts), and **macOS** (Apple Silicon arm64 / Metal, `.sh` scripts).
 
 ## Portable by design: data lives next to the binary
 
@@ -80,8 +80,8 @@ Put `ai-launcher` (`ai-launcher.exe` on Windows) and your scripts in the same fo
 - **Modern `Strata` (`strata launch` / `strata-*.json`) parameter support**: up to date with Strata 0.2.34+ (Qwen4 runs uniformly on the main `strata` engine; retired `strata-q4-lite` / `STRATA_QWEN4_ON_MAIN` / `--vram-reserve` flags are cleaned automatically), covering context, KV precision (`int8`/`fp8`/`k8v8`), parallel slots (up to 64), `--vision` (`auto`/`on`/`off`/`gpu`/`cpu`), `--gpu` multi-GPU device list, `--kv-resident`, `--idle-unload`, `lazy_load`, `--kv-offload`, `--kv-prealloc`, `STRATA_RAM_KEEP_GIB`, `--turbo` / `--turbo-max`, `--fast-kernels`, `--deterministic`, `--draft` / `--drafting` / `--spec` / `--spec-min-p` / `--mtp` / `dflash2` (`.df2p`), thinking controls (`--thinking` / `--effort`), `--api-key` / `--no-api-key`, live `strata monitor` metrics, and a **Copy API token** button
 - **Logs & Usage tabs**: tail-only log reading (last 64 KB) keeps huge logs fast; **Usage tab** reads `/metrics` (or `/metrics/prometheus` for Strata with Bearer auth) to track prompt / output / cache-hit tokens and draft acceptance
 - **In-app self-update**: silent startup check against GitHub Releases (respects configured proxy & optional GitHub token), SHA-256 + executable header verification, and one-click download & restart with automatic rollback on Windows, Linux, and macOS
-- **Log retention**: logs older than N days (default 3) are pruned at startup; Settings has a "Clear logs" button
-- **Settings**: engine directories for `llama.cpp`, `sd.cpp`, `ComfyUI`, `Strata` with automatic version detection, unified router & LAN port validation, native file/folder dialogs on Windows, Linux (`zenity` / `kdialog`), and macOS (`osascript`), plus **external language packs** and **light / dark / follow-system** themes
+- **Log retention**: logs older than N days (default 3) are pruned at startup; **Settings → General** provides inline retention-day validation and a one-click "Clear logs" button
+- **Dedicated Engines page & structured Settings**: top-level **Engines** tab manages `llama.cpp`, `sd.cpp`, `ComfyUI`, and `Strata` directories, auto version detection/updates, and ComfyUI clean mode; **Settings** is split into **Network** (unified router, LAN sharing, inline API Key / Token & proxy validation), **General** (startup, log retention, external language packs, and light / dark / follow-system themes), and **About** (environment check & self-update), with native file/folder dialogs on Windows, Linux (`zenity` / `kdialog`), and macOS (`osascript`)
 
 ## Languages and theme
 
@@ -91,11 +91,11 @@ Put `ai-launcher` (`ai-launcher.exe` on Windows) and your scripts in the same fo
   - macOS: `LC_ALL` / `LC_MESSAGES` / `LANG` with `defaults read -g AppleLanguages` fallback
   - Linux: `LC_ALL` / `LC_MESSAGES` / `LANG`
 - **CJK / JP / KR font fallback**: automatically loads platform CJK, Japanese, and Korean fonts so non-ASCII language packs render cleanly without tofu boxes
-- Switch language or theme (**System / Light / Dark**) manually in Settings → Interface; choices are stored in `config.json` as `lang` (e.g. `zh`, `en`) and `theme`
+- Switch language or theme (**System / Light / Dark**) manually in **Settings → General** (Interface section); choices are stored in `config.json` as `lang` (e.g. `zh`, `en`) and `theme`
 
 ## macOS support
 
-- Prebuilt `.app` bundles for **Apple Silicon (`ai-launcher-macos-arm64.zip`)** and **Intel (`ai-launcher-macos-x64.zip`)** are published on GitHub Releases — unzip to get **`AI Launcher.app`** (with icon, `Info.plist`, and ad-hoc signature), drag to `/Applications` if desired, and double-click to launch; data/scripts are stored in `~/Library/Application Support/ai-launcher/` (or a sibling `scripts/` folder if placed next to `AI Launcher.app`)
+- A prebuilt `.app` bundle for **Apple Silicon (`ai-launcher-macos-arm64.zip`)** is published on GitHub Releases (macOS supports Apple Silicon arm64 only) — unzip to get **`AI Launcher.app`** (with icon, `Info.plist`, and ad-hoc signature), drag to `/Applications` if desired, and double-click to launch; data/scripts are stored in `~/Library/Application Support/ai-launcher/` (or a sibling `scripts/` folder if placed next to `AI Launcher.app`)
 - Native macOS integrations:
   - **System status**: probes Unified Memory usage via `vm_stat` + `sysctl hw.memsize`, physical CPU cores via `sysctl hw.physicalcpu`, and Metal GPU info via `system_profiler SPDisplaysDataType`
   - **Auto-tune**: uses 75% of Unified Memory as the Metal VRAM budget and exact physical core count for `threads`
@@ -123,16 +123,12 @@ cargo build --release
 # output: target/release/ai-launcher
 ```
 
-### macOS (Apple Silicon & Intel)
+### macOS (Apple Silicon / arm64)
 
 ```bash
-# Native build (arm64 on Apple Silicon, x86_64 on Intel)
+# Native Apple Silicon (arm64) build
 cargo build --release
 # output: target/release/ai-launcher
-
-# Cross-compile Intel x86_64 binary on Apple Silicon
-rustup target add x86_64-apple-darwin
-cargo build --release --target x86_64-apple-darwin
 ```
 
 ### Cross-compiling the Windows build on Linux
@@ -151,7 +147,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 - Metadata headers: `@num` / `@name` / `@kind` / `@port` / `@note` / `@workflow` / `@comfy_args` / `@vision` / `@api_key`
 - `@kind` values: `llama`, `strata`, `comfyui` (alias `sd`), `diffusers`; anything else falls back to content detection / subdirectory / `llama`
 - Windows `.bat` files **must use CRLF** line endings; LF makes cmd split lines mid-token
-- Logs live in `$HOME/.cache/ai-launcher/<name>.log` (`%LOCALAPPDATA%` on Windows); models launched from the library log to `$HOME/ai-launcher/saya-launcher/`
+- Logs live in `$HOME/ai-launcher/<name>.log` (`%LOCALAPPDATA%\ai-launcher\<name>.log` on Windows); Saya image-group logs live under the `saya-launcher/` subdirectory
 
 ### What can be imported
 
@@ -242,7 +238,7 @@ Auto-tune reads the GGUF header (`general.architecture` determines the key prefi
 
 ## Clean ComfyUI mode
 
-Plugins that take over the web UI (FreeVideo and friends) install an aiohttp middleware plus a frontend extension. Settings → "ComfyUI UI → Clean mode" (on by default) excludes only UI-hijacking plugins via `--disable-all-custom-nodes --whitelist-custom-nodes ...` while keeping ComfyUI-Manager, kjnodes, WanVideo, and other nodes active.
+Plugins that take over the web UI (FreeVideo and friends) install an aiohttp middleware plus a frontend extension. **Engines** → "ComfyUI UI → Clean mode" (on by default) excludes only UI-hijacking plugins via `--disable-all-custom-nodes --whitelist-custom-nodes ...` while keeping ComfyUI-Manager, kjnodes, WanVideo, and other nodes active.
 
 > If an old browser tab still shows the hijacked page, press `Ctrl+Shift+R` (`Cmd+Shift+R` on macOS) once to clear its Service Worker cache.
 
@@ -252,7 +248,7 @@ ComfyUI / SD have a dedicated tuning tab matching `main.py --help`: VRAM mode, `
 
 ## Local environment check
 
-"Check environment" at the top of Settings runs on a background thread and reports what matters for local inference:
+"Check environment" in **Settings → About** runs on a background thread and reports what matters for local inference:
 
 | Platform | Items checked |
 |---|---|

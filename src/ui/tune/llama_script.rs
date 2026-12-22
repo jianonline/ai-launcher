@@ -281,28 +281,51 @@ impl App {
         };
         ui.add_enabled_ui(!script_mut_busy, |ui| {
         let lw = tune_label_width(ui);
-        let fields: Vec<(&str, &str, &mut String, &str)> = vec![
-            (i18n::t("上下文 ctx"), i18n::t("单次对话最大上下文长度（token 数），越大越占显存"), &mut params.ctx, &origin.ctx),
-            (i18n::t("GPU 层数 ngl"), i18n::t("卸载到 GPU 显存的模型层数；99 表示全放 GPU，0 表示纯 CPU"), &mut params.ngl, &origin.ngl),
-            (i18n::t("线程 threads"), i18n::t("CPU 推理线程数，建议设为 CPU 物理核心数"), &mut params.threads, &origin.threads),
-            (i18n::t("批大小 batch"), i18n::t("逻辑批处理大小，影响长提示词预填吞吐，常用 2048"), &mut params.batch, &origin.batch),
-            (i18n::t("物理批大小 (-ub)"), i18n::t("单次前向计算的物理微批大小（如 512/1024），适当调大可加快预填"), &mut params.ubatch, &origin.ubatch),
-            (i18n::t("并行槽 parallel"), i18n::t("同时处理的并发请求槽位数，单人使用建议 1"), &mut params.parallel, &origin.parallel),
-            (i18n::t("MoE CPU 卸载 (--n-cpu-moe)"), i18n::t("将大 MoE 模型前 N 层专家权重放内存由 CPU 计算，显著省显存"), &mut params.n_cpu_moe, &origin.n_cpu_moe),
+        let fields: Vec<(&str, &str, &mut String, &str, u8)> = vec![
+            (i18n::t("上下文 ctx"), i18n::t("单次对话最大上下文长度（token 数），越大越占显存"), &mut params.ctx, &origin.ctx, 0),
+            (i18n::t("GPU 层数 ngl"), i18n::t("卸载到 GPU 显存的模型层数；99 表示全放 GPU，0 表示纯 CPU"), &mut params.ngl, &origin.ngl, 1),
+            (i18n::t("线程 threads"), i18n::t("CPU 推理线程数，建议设为 CPU 物理核心数"), &mut params.threads, &origin.threads, 2),
+            (i18n::t("批大小 batch"), i18n::t("逻辑批处理大小，影响长提示词预填吞吐，常用 2048"), &mut params.batch, &origin.batch, 2),
+            (i18n::t("物理批大小 (-ub)"), i18n::t("单次前向计算的物理微批大小（如 512/1024），适当调大可加快预填"), &mut params.ubatch, &origin.ubatch, 2),
+            (i18n::t("并行槽 parallel"), i18n::t("同时处理的并发请求槽位数，单人使用建议 1"), &mut params.parallel, &origin.parallel, 2),
+            (i18n::t("MoE CPU 卸载 (--n-cpu-moe)"), i18n::t("将大 MoE 模型前 N 层专家权重放内存由 CPU 计算，显著省显存"), &mut params.n_cpu_moe, &origin.n_cpu_moe, 1),
         ];
 
         let normal_text = ui.visuals().text_color();
-        for (label, tip, val, origin_val) in fields {
+        for (label, tip, val, origin_val, kind) in fields {
             let orig_txt = crate::tf!("原值: {}", if origin_val.is_empty() { none_lbl } else { origin_val });
             let changed = !val.is_empty() && val != origin_val;
             let text_color = if changed { changed_col } else { normal_text };
             tune_row_origin(ui, lw, label, tip, &orig_txt, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(val)
-                        .hint_text(i18n::t("留空=原值"))
-                        .text_color(text_color)
-                        .desired_width(160.0),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(val)
+                            .hint_text(i18n::t("留空=原值"))
+                            .text_color(text_color)
+                            .desired_width(160.0),
+                    );
+                    let s = val.trim();
+                    let err_msg = if s.is_empty() {
+                        None
+                    } else {
+                        match kind {
+                            0 if script::ctx_label_tokens(s).is_none()
+                                && !s.parse::<u64>().is_ok_and(|n| n > 0) =>
+                            {
+                                Some(i18n::t("需为正整数或如 128k"))
+                            }
+                            1 if s.parse::<u32>().is_err() => Some(i18n::t("需为非负整数")),
+                            2 if !s.parse::<u32>().is_ok_and(|n| n > 0) => Some(i18n::t("需为正整数")),
+                            _ => None,
+                        }
+                    };
+                    if let Some(msg) = err_msg {
+                        ui.colored_label(
+                            theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                            msg,
+                        );
+                    }
+                });
             });
         }
 
@@ -1245,6 +1268,21 @@ impl App {
             && self.autosave_ready(ui.ctx())
             && self.tune_autosave_retry_ready(ui.ctx())
         {
+            let ctx_s = params_snapshot.ctx.trim();
+            let ctx_ok = ctx_s.is_empty()
+                || script::ctx_label_tokens(ctx_s).is_some()
+                || ctx_s.parse::<u64>().is_ok_and(|n| n > 0);
+            let ngl_ok = params_snapshot.ngl.is_empty() || params_snapshot.ngl.parse::<u32>().is_ok();
+            let threads_ok = params_snapshot.threads.is_empty()
+                || params_snapshot.threads.parse::<u32>().is_ok_and(|n| n > 0);
+            let batch_ok = params_snapshot.batch.is_empty()
+                || params_snapshot.batch.parse::<u32>().is_ok_and(|n| n > 0);
+            let ubatch_ok = params_snapshot.ubatch.is_empty()
+                || params_snapshot.ubatch.parse::<u32>().is_ok_and(|n| n > 0);
+            let parallel_ok = params_snapshot.parallel.is_empty()
+                || params_snapshot.parallel.parse::<u32>().is_ok_and(|n| n > 0);
+            let moe_ok = params_snapshot.n_cpu_moe.is_empty()
+                || params_snapshot.n_cpu_moe.parse::<u32>().is_ok();
             let ft_s = params_snapshot.fit_target.trim();
             let ft_ok = ft_s.is_empty()
                 || ft_s.split(',').all(|part| part.trim().parse::<u64>().is_ok());
@@ -1268,6 +1306,46 @@ impl App {
             let key_ok = script::valid_api_key(&params_snapshot.api_key);
             // 校验失败时保留用户输入草稿（不覆写回旧值），仅拦截非法字段落盘
             let mut to_save = params_snapshot.clone();
+            if !ctx_ok {
+                to_save.ctx = self.tune_saved.as_ref().map(|p| p.ctx.clone()).unwrap_or_default();
+                tune_pending_msg = Some((i18n::t("上下文需为正整数或如 128k").to_string(), true));
+            }
+            if !ngl_ok {
+                to_save.ngl = self.tune_saved.as_ref().map(|p| p.ngl.clone()).unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("GPU 层数需为非负整数").to_string(), true));
+                }
+            }
+            if !threads_ok {
+                to_save.threads = self.tune_saved.as_ref().map(|p| p.threads.clone()).unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("线程数需为正整数").to_string(), true));
+                }
+            }
+            if !batch_ok {
+                to_save.batch = self.tune_saved.as_ref().map(|p| p.batch.clone()).unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("批大小需为正整数").to_string(), true));
+                }
+            }
+            if !ubatch_ok {
+                to_save.ubatch = self.tune_saved.as_ref().map(|p| p.ubatch.clone()).unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("物理批大小需为正整数").to_string(), true));
+                }
+            }
+            if !parallel_ok {
+                to_save.parallel = self.tune_saved.as_ref().map(|p| p.parallel.clone()).unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("并行槽需为正整数").to_string(), true));
+                }
+            }
+            if !moe_ok {
+                to_save.n_cpu_moe = self.tune_saved.as_ref().map(|p| p.n_cpu_moe.clone()).unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((i18n::t("MoE CPU 卸载层数需为非负整数").to_string(), true));
+                }
+            }
             if !ft_ok {
                 to_save.fit_target = self
                     .tune_saved
@@ -1400,7 +1478,14 @@ impl App {
                                     invalidate_file_exists_cache(&to_save.cache_disk);
                                 }
                             }
-                            let all_ok = key_ok
+                            let all_ok = ctx_ok
+                                && ngl_ok
+                                && threads_ok
+                                && batch_ok
+                                && ubatch_ok
+                                && parallel_ok
+                                && moe_ok
+                                && key_ok
                                 && cd_max_ok
                                 && cd_min_ok
                                 && rb_ok
@@ -1424,7 +1509,14 @@ impl App {
                         }
                     }
                 } else {
-                    let all_ok = key_ok
+                    let all_ok = ctx_ok
+                        && ngl_ok
+                        && threads_ok
+                        && batch_ok
+                        && ubatch_ok
+                        && parallel_ok
+                        && moe_ok
+                        && key_ok
                         && cd_max_ok
                         && cd_min_ok
                         && rb_ok

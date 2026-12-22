@@ -777,7 +777,7 @@ function Get-File([string]$url, [string]$out, [int64]$size, [string]$phase, [str
 
 /// 启动 llama.cpp 更新：
 /// - Windows：自动检测 CUDA 13/12 / AMD HIP / Vulkan / CPU 并下载最新二进制包；
-/// - macOS：自动匹配 Apple Silicon (Metal) / Intel 预编译包并清除隔离属性；
+/// - macOS：自动匹配 Apple Silicon (arm64 / Metal) 预编译包并清除隔离属性；
 /// - Linux：自动检测 CUDA / ROCm / Vulkan / CPU 与 x64/ARM64 架构下载最新发行版。
 pub fn spawn_llama_update() -> std::io::Result<()> {
     if ENGINE_JOB_STARTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1100,10 +1100,10 @@ fn spawn_llama_update_worker() -> std::io::Result<()> {
                 "macOS Apple Silicon (Metal)".to_string(),
             )
         } else {
-            (
-                vec!["llama-b*-bin-macos-x64.tar.gz", "llama-b*-bin-macos-x64.zip"],
-                "macOS x64".to_string(),
-            )
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "macOS only supports Apple Silicon (arm64)",
+            ));
         }
     } else if cfg!(target_arch = "aarch64") {
         (

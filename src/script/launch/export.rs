@@ -72,8 +72,9 @@ pub(crate) fn export_model_to_script_with_strata_entry(
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             if let Some(fname) = e.file_name().to_str() {
-                if fname.len() >= 3 && fname.as_bytes()[2] == b'-' {
-                    if let Ok(n) = fname[..2].parse::<u32>() {
+                if let Some(b) = fname.as_bytes().get(..3) {
+                    if b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b'-' {
+                        let n = u32::from(b[0] - b'0') * 10 + u32::from(b[1] - b'0');
                         used.insert(n);
                     }
                 }

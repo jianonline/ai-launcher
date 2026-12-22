@@ -333,8 +333,16 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
             .and_then(|x| x.as_str())
         {
             let norm = eff.trim().to_ascii_lowercase();
-            if matches!(norm.as_str(), "low" | "medium" | "high" | "max") {
-                out.insert("reasoning_effort".into(), serde_json::json!(norm));
+            match norm.as_str() {
+                "none" | "off" => {
+                    out.insert("enable_thinking".into(), serde_json::json!(false));
+                    out.insert("reasoning_budget".into(), serde_json::json!(0));
+                    out.insert("reasoning_effort".into(), serde_json::json!("none"));
+                }
+                "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
+                    out.insert("reasoning_effort".into(), serde_json::json!(norm));
+                }
+                _ => {}
             }
         }
     }
@@ -1897,5 +1905,30 @@ mod tests {
         let (oa_bytes, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req).unwrap()).unwrap();
         let oa: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
         assert!(oa.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn test_anthropic_output_config_effort_extended_values() {
+        let req_off = serde_json::json!({
+            "model": "qwen",
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"effort": "OFF"}
+        });
+        let (oa_bytes, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req_off).unwrap()).unwrap();
+        let oa: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
+        assert_eq!(oa["enable_thinking"], false);
+        assert_eq!(oa["reasoning_budget"], 0);
+        assert_eq!(oa["reasoning_effort"], "none");
+
+        for eff in ["minimal", "xhigh"] {
+            let req = serde_json::json!({
+                "model": "qwen",
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": eff}
+            });
+            let (oa_bytes, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req).unwrap()).unwrap();
+            let oa: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
+            assert_eq!(oa["reasoning_effort"], eff);
+        }
     }
 }

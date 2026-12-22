@@ -127,8 +127,7 @@ mod core_tests {
         let json = r#"{"tag_name":"v1.2.3","html_url":"https://x","assets":[
             {"name":"ai-launcher","browser_download_url":"https://x/ai-launcher","size":13404760,"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
             {"name":"ai-launcher.exe","browser_download_url":"https://x/ai-launcher.exe","size":8020480,"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
-            {"name":"ai-launcher-macos-arm64.zip","browser_download_url":"https://x/ai-launcher-macos-arm64.zip","size":9123456,"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
-            {"name":"ai-launcher-macos-x64.zip","browser_download_url":"https://x/ai-launcher-macos-x64.zip","size":9234567,"digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+            {"name":"ai-launcher-macos-arm64.zip","browser_download_url":"https://x/ai-launcher-macos-arm64.zip","size":9123456,"digest":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
         ]}"#;
         let root = serde_json::from_str(json).unwrap();
         let (name, url, size, digest) = pick_platform_asset(&root);

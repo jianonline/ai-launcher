@@ -380,6 +380,18 @@ impl App {
                     }
                 }
             });
+            let path_check = self.edit_path.trim().to_string();
+            if path_check.is_empty() {
+                ui.colored_label(
+                    theme::readable_accent(theme::ERR, dark),
+                    i18n::t("模型路径不能为空"),
+                );
+            } else if !file_exists_cached(&path_check) {
+                ui.colored_label(
+                    theme::readable_accent(theme::ERR, dark),
+                    i18n::t("⚠ 模型文件不存在（可能已被移动或删除）"),
+                );
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("备注")).weak());
                 let note_w = (ui.available_width() - 4.0).clamp(120.0, 430.0);
@@ -1511,6 +1523,8 @@ impl App {
                                     entry.shard_overrides.clear();
                                 }
                             }
+                            invalidate_file_exists_cache(&old_path);
+                            invalidate_file_exists_cache(&npath);
                             invalidate_model_file_status_cache(&old_path);
                             invalidate_model_file_status_cache(&npath);
                             invalidate_gguf_meta_cache(&old_path);

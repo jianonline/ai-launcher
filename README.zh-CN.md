@@ -12,7 +12,7 @@
 
 本地大模型的图形化启动器，用 Rust + egui 编写，编译成**单个自包含二进制**，不依赖 Python 环境。
 
-**全平台支持**：同一套代码支持 **Windows**（NVIDIA CUDA / AMD HIP / Vulkan / CPU，`.bat` 脚本）、**Linux**（AMD ROCm / NVIDIA CUDA / CPU，`.sh` 脚本）与 **macOS**（Apple Silicon Metal 与 Intel，`.sh` 脚本）。
+**全平台支持**：同一套代码支持 **Windows**（NVIDIA CUDA / AMD HIP / Vulkan / CPU，`.bat` 脚本）、**Linux**（AMD ROCm / NVIDIA CUDA / CPU，`.sh` 脚本）与 **macOS**（Apple Silicon arm64 / Metal，`.sh` 脚本）。
 
 ## 绿色软件：数据跟着程序走
 
@@ -80,8 +80,8 @@ ai-launcher/
 - **完善新版 `Strata` (`strata launch` / `strata-*.json`) 参数支持**：同步适配 Strata 0.2.34+（Qwen4 统一走主引擎 `strata`，自动清理已退役的 `strata-q4-lite` / `STRATA_QWEN4_ON_MAIN` / `--vram-reserve`），支持上下文、KV 精度（`int8`/`fp8`/`k8v8`）、并发槽数（最高 64）、视觉开关（`auto`/`on`/`off`/`gpu`/`cpu`）、`--gpu` 多卡选择、`--kv-resident`、`--idle-unload`、`lazy_load`、`--kv-offload`、`--kv-prealloc`、`STRATA_RAM_KEEP_GIB`、`--turbo` / `--turbo-max`、`--fast-kernels`、`--deterministic`、`--draft` / `--drafting` / `--spec` / `--spec-min-p` / `--mtp` / `dflash2`（`.df2p`）、思考开关与强度（`--thinking` / `--effort`）、`--api-key` / `--no-api-key`、`strata monitor` 实时指标与「复制 API Token」
 - **日志与用量统计页**：日志只读尾部 64KB，大日志也不卡；**用量统计页**读取 `/metrics`（Strata 自动携带 Bearer Token 读取 `/metrics/prometheus`），统计总输入 / 输出 / 缓存命中 Token 与草稿接受率
 - **内置自动更新**：启动时后台静默检查 GitHub Releases（支持代理与可选 GitHub Token），下载后执行文件大小、可执行魔数与 SHA-256 校验，Windows / Linux / macOS 均支持一键重启替换与异常自动回滚
-- **日志保留**：启动时清理超过 N 天（默认 3 天）的日志；设置页有「清空日志」按钮
-- **设置页**：`llama.cpp`、`sd.cpp`、`ComfyUI`、`Strata` 四个目录 + 自动版本检测，统一路由与局域网共享端口实时校验，Windows / Linux（`zenity` / `kdialog`）/ macOS（`osascript`）原生文件与文件夹对话框，以及**外部语言包切换**与**浅色 / 深色 / 跟随系统**三种主题
+- **日志保留**：启动时清理超过 N 天（默认 3 天）的日志；「设置 → 通用」支持保留天数实时校验与一键「清空日志」
+- **独立引擎页与分组设置**：左侧一级导航独立提供**引擎**页（`llama.cpp`、`sd.cpp`、`ComfyUI`、`Strata` 目录管理、自动版本检测与更新、ComfyUI 纯净模式）；**设置**分为**网络**（统一路由、局域网共享、API Key / Token 与代理实时校验）、**通用**（启动项、日志保留、外部语言包与浅色 / 深色 / 跟随系统主题）与**关于**（本机环境检测与自动更新），原生文件/文件夹对话框覆盖 Windows / Linux（`zenity` / `kdialog`）/ macOS（`osascript`）
 
 ## 多语言与主题
 
@@ -91,11 +91,11 @@ ai-launcher/
   - macOS：读取 `LC_ALL` / `LC_MESSAGES` / `LANG`，未设置时回退读取 `defaults read -g AppleLanguages`
   - Linux：读取 `LC_ALL` / `LC_MESSAGES` / `LANG`
 - **多语种字体回退**：自动加载系统 CJK、日文与韩文字体作为回退链，切换或扩展多语种语言包时无缺字方框
-- 在设置页「界面」区块可随时手动切换语言和主题（跟随系统 / 浅色 / 深色），选择保存至 `config.json` 的 `lang`（如 `zh` / `en`）与 `theme`
+- 在「设置 → 通用」的「界面」区块可随时手动切换语言和主题（跟随系统 / 浅色 / 深色），选择保存至 `config.json` 的 `lang`（如 `zh` / `en`）与 `theme`
 
 ## macOS 支持
 
-- GitHub Releases 直接提供 **Apple Silicon (`ai-launcher-macos-arm64.zip`)** 与 **Intel (`ai-launcher-macos-x64.zip`)** 双架构 `.app` 安装包——解压即得带图标的 **`AI Launcher.app`**（含 `AppIcon.icns`、`Info.plist` 与 ad-hoc 签名），可直接拖入 `/Applications` 双击运行；配置与脚本默认保存在 `~/Library/Application Support/ai-launcher/`（若在 `.app` 同级手动放置了 `scripts/` 则自动走便携模式）
+- GitHub Releases 提供 **Apple Silicon (`ai-launcher-macos-arm64.zip`)** `.app` 安装包（macOS 仅支持 Apple Silicon arm64）——解压即得带图标的 **`AI Launcher.app`**（含 `AppIcon.icns`、`Info.plist` 与 ad-hoc 签名），可直接拖入 `/Applications` 双击运行；配置与脚本默认保存在 `~/Library/Application Support/ai-launcher/`（若在 `.app` 同级手动放置了 `scripts/` 则自动走便携模式）
 - 完整的原生 macOS 适配：
   - **系统状态与环境检测**：通过 `vm_stat` + `sysctl hw.memsize` 探测统一内存占用、`sysctl hw.physicalcpu` 获取真实物理核心数、`system_profiler SPDisplaysDataType` 获取 Metal GPU 型号与核心数
   - **自动调优**：按统一内存的 75% 作为 Metal 显存预算，并按真实物理核心数设置 `threads`
@@ -126,16 +126,12 @@ cargo build --release
 # 产物：target/release/ai-launcher
 ```
 
-### macOS（Apple Silicon & Intel）
+### macOS（Apple Silicon / arm64）
 
 ```bash
-# 本机原生架构编译（Apple Silicon 为 arm64，Intel Mac 为 x86_64）
+# Apple Silicon 原生 arm64 编译
 cargo build --release
 # 产物：target/release/ai-launcher
-
-# 在 Apple Silicon 上交叉编译 Intel x86_64 版
-rustup target add x86_64-apple-darwin
-cargo build --release --target x86_64-apple-darwin
 ```
 
 ### 交叉编译 Windows 版（在 Linux 上）
@@ -154,7 +150,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 - 元数据头：`@num` / `@name` / `@kind` / `@port` / `@note` / `@workflow` / `@comfy_args` / `@vision` / `@api_key`，`.sh` 用 `# @...`，`.bat` 用 `rem @...`（也认 `REM ` / `::`）
 - `@kind` 取值：`llama`、`strata`、`comfyui`（别名 `sd`）、`diffusers`，缺省时按脚本内容特征 → 所在子目录 → `llama` 判定
 - Windows 的 `.bat` **必须 CRLF 换行**，LF 会被 cmd 按块撕行
-- 日志在 `$HOME/.cache/ai-launcher/<名字>.log`（Windows 为 `%LOCALAPPDATA%`），模型库直启的日志在 `$HOME/ai-launcher/saya-launcher/`
+- 日志在 `$HOME/ai-launcher/<名字>.log`（Windows 为 `%LOCALAPPDATA%\ai-launcher\<名字>.log`），Saya 绘图组日志在 `saya-launcher/` 子目录
 
 ### 能导入什么
 
@@ -245,7 +241,7 @@ call "%~dp0..\llama-path.bat"
 
 ## ComfyUI 纯净模式
 
-装过 FreeVideo 等会接管首页的插件后，设置页「ComfyUI 界面 → 纯净模式」（默认开）会在启动时自动注入 `--disable-all-custom-nodes --whitelist-custom-nodes ...`，只排除接管类插件，ComfyUI-Manager / kjnodes / WanVideo 等照常加载。
+装过 FreeVideo 等会接管首页的插件后，**引擎**页「ComfyUI 界面 → 纯净模式」（默认开）会在启动时自动注入 `--disable-all-custom-nodes --whitelist-custom-nodes ...`，只排除接管类插件，ComfyUI-Manager / kjnodes / WanVideo 等照常加载。
 
 > 切换后浏览器旧标签若仍显示旧页面，按 `Ctrl+Shift+R`（macOS 为 `Cmd+Shift+R`）强刷清除 Service Worker 缓存即可。
 
@@ -255,7 +251,7 @@ ComfyUI / SD 拥有独立调参页，仅列 `main.py --help` 中真实存在的�
 
 ## 本机环境检测
 
-设置页顶部「检测本机环境」在后台线程运行，只检查跑本地模型真正关心的环境：
+「设置 → 关于」里的「检测本机环境」在后台线程运行，只检查跑本地模型真正关心的环境：
 
 | 平台 | 检测项 |
 |---|---|

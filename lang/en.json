@@ -2347,5 +2347,17 @@
   "余量需为非负整数，最小 ctx 需为正整数": "Margin must be a non-negative integer, min ctx must be positive",
   "缓存位移复用需为非负整数": "Cache reuse must be a non-negative integer",
   "自适应余量需为非负整数（MiB）": "Fit target margin must be a non-negative integer (MiB)",
-  "自适应最小 ctx 需为正整数": "Fit minimum ctx must be a positive integer"
+  "自适应最小 ctx 需为正整数": "Fit minimum ctx must be a positive integer",
+  "API Key 格式无效": "Invalid API key format",
+  "GPU 层数需为非负整数": "GPU layers must be a non-negative integer",
+  "MoE CPU 卸载层数需为非负整数": "MoE CPU offload layers must be a non-negative integer",
+  "并行槽需为正整数": "Parallel slots must be a positive integer",
+  "批大小需为正整数": "Batch size must be a positive integer",
+  "物理批大小需为正整数": "Micro-batch size must be a positive integer",
+  "线程数需为正整数": "Thread count must be a positive integer",
+  "GitHub token 格式无效（仅允许可见 ASCII 且不含空格）": "Invalid GitHub token format (visible ASCII without spaces only)",
+  "HuggingFace Token 格式无效（仅允许可见 ASCII 且不含空格）": "Invalid HuggingFace token format (visible ASCII without spaces only)",
+  "Token 格式无效": "Invalid token format",
+  "⚠ 模型文件不存在（可能已被移动或删除）": "⚠ Model file not found (may have been moved or deleted)",
+  "路由 API Key 格式无效": "Invalid router API key format"
 }

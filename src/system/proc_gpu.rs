@@ -64,7 +64,7 @@ pub(crate) fn macos_memory_mb() -> Option<(u64, u64)> {
 }
 
 /// 从 macOS `ioreg -r -d 1 -w 0 -c IOAccelerator` 输出中解析 GPU 利用率(%)、温度(°C) 与 Metal 占用字节数。
-/// 无需 root 权限，兼容 Apple Silicon (M1~M4) 与 Intel/AMD Mac。
+/// 无需 root 权限，适用于 Apple Silicon (M1~M4 / arm64) Mac。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn parse_macos_gpu_stats(raw: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
     let extract_num = |line: &str, key: &str| -> Option<u64> {

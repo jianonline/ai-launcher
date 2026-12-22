@@ -5,6 +5,64 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.15] - 2026-12-22
+
+### 简体中文
+
+#### 平台支持变更 (Platform Support)
+- **macOS 仅支持 Apple Silicon (`arm64`) (`.github/workflows/build.yml`, `src/system/update_net.rs`, `src/engine.rs`, `src/system/proc_gpu.rs`, `README.zh-CN.md`, `README.md`)**：
+  - 取消对 `macos-x64`（Intel Mac）的构建、发布资产打包、内置自更新资产匹配与 `llama.cpp` 自动更新支持；macOS 非 `aarch64` 环境明确返回不支持提示。
+
+#### Bug 修复与后端加固 (Bug Fixes & Backend Hardening)
+- **统一路由 Strata 思考参数规范化 (`src/router.rs`)**：
+  - 修复 `normalize_strata_request_body` 在收到大写或带首尾空白的合法强度值（如 `"HIGH"`、`" low "`、`" XHigh "`）时未规范化直接透传给 Strata 的问题。
+  - 补齐仅传顶层 `enable_thinking: false` 或 `chat_template_kwargs.enable_thinking: false` 时的处理：自动注入 `"reasoning_effort": "off"`，与内置对话页保持一致并补充单元测试。
+- **Anthropic `output_config.effort` 扩展映射 (`src/router_anthropic.rs`)**：
+  - 支持 `none` / `off` / `minimal` / `xhigh`（`none` / `off` 同步写入 `enable_thinking: false`、`reasoning_budget: 0`、`reasoning_effort: "none"`），并新增单元测试验证。
+- **导出脚本编号前缀严格解析 (`src/script/launch/export.rs`)**：
+  - 将脚本编号槽位扫描改为严格校验前两位 ASCII 数字与第三位 `-`，避免 `+1-foo.bat` 等带符号前缀被误判占槽。
+
+#### UI 实时校验与草稿保护 (UI Validation & Draft Protection)
+- **llama.cpp 调参全量自动保存拦截 (`src/ui/tune/model_llama.rs`, `src/ui/tune/llama_script.rs`)**：
+  - 为模型调参页 12 项数值参数（`ctx`、`ngl`、`threads`、`batch`、`ubatch`、`parallel`、`n_cpu_moe`、`fit_target`、`fit_ctx`、`cache_ram`、`cache_reuse`、`main_gpu`）及脚本调参页 7 项基础数值参数补齐实时红字校验、自动保存拦截与非法草稿保留。
+- **设置页与模型表单实时校验 (`src/ui/settings/{basic,engines,network}.rs`, `src/ui/panels/model_form.rs`)**：
+  - 为日志保留天数（`log_days_buf`）、Strata 默认 API Key（`strata_api_key_cfg_buf`）、路由 API Key（`router_api_key_buf`）、GitHub / HuggingFace Token（`github_token_buf` / `hf_token_buf`）补充实时红字校验与保存拦截，校验失败时保留草稿不误清空。
+  - 为模型详情表单的主模型路径（`edit_path`）补充空路径/文件不存在实时红色告警，并在修改路径保存时同步清理 `file_exists_cache`。
+
+#### 文档同步与国际化 (Documentation & i18n)
+- **双语 README 与日志注释同步 (`README.zh-CN.md`, `README.md`, `src/script/mod.rs`)**：
+  - 修正日志目录说明为实际路径（`$HOME/ai-launcher/<name>.log` / `%LOCALAPPDATA%\ai-launcher\<name>.log`），并同步独立一级导航「引擎 / Engines」页与「设置 → 网络 / 通用 / 关于」分组入口描述。
+- **验证**：`lang/en.json`（2,361 键，0 缺失中文键、0 占位符错位）；`cargo clippy --offline --all-targets -- -D warnings` 0 告警；`cargo test --offline`（428 passed / 0 failed，跳过 4 个沙盒网络绑定受限测试）通过。
+
+### English
+
+#### Platform Support
+- **Apple Silicon (`arm64`) only on macOS (`.github/workflows/build.yml`, `src/system/update_net.rs`, `src/engine.rs`, `src/system/proc_gpu.rs`, `README.zh-CN.md`, `README.md`)**:
+  - Dropped `macos-x64` (Intel Mac) CI builds, release archive uploads, in-app self-update asset matching, and `llama.cpp` auto-update support; non-`aarch64` macOS now explicitly returns an unsupported error.
+
+#### Bug Fixes & Backend Hardening
+- **Unified router Strata thinking normalization (`src/router.rs`)**:
+  - Fixed `normalize_strata_request_body` forwarding uppercase or padded valid effort values (e.g. `"HIGH"`, `" low "`, `" XHigh "`) verbatim instead of normalizing to lowercase.
+  - Automatically injects `"reasoning_effort": "off"` when `reasoning_effort` is omitted but top-level `enable_thinking: false` or `chat_template_kwargs.enable_thinking: false` is set, matching the built-in chat panel, with expanded unit tests.
+- **Extended Anthropic `output_config.effort` mapping (`src/router_anthropic.rs`)**:
+  - Added support for `none`, `off`, `minimal`, and `xhigh` (`none`/`off` also set `enable_thinking: false`, `reasoning_budget: 0`, and `reasoning_effort: "none"`), with new unit tests.
+- **Strict ASCII script slot prefix parsing (`src/script/launch/export.rs`)**:
+  - Tightened exported script slot scanning to require two ASCII digits followed by `-`, preventing signed prefixes like `+1-foo.bat` from being misparsed as occupied slots.
+
+#### UI Validation & Draft Protection
+- **Complete llama.cpp autosave validation (`src/ui/tune/model_llama.rs`, `src/ui/tune/llama_script.rs`)**:
+  - Added inline validation, autosave guards, and invalid-draft preservation across all 12 numeric fields in model tuning (`ctx`, `ngl`, `threads`, `batch`, `ubatch`, `parallel`, `n_cpu_moe`, `fit_target`, `fit_ctx`, `cache_ram`, `cache_reuse`, `main_gpu`) and all 7 basic numeric fields in script tuning.
+- **Settings & model form inline validation (`src/ui/settings/{basic,engines,network}.rs`, `src/ui/panels/model_form.rs`)**:
+  - Added real-time inline validation and save guards (preserving user drafts on error) for log retention days (`log_days_buf`), Strata default API key (`strata_api_key_cfg_buf`), router API key (`router_api_key_buf`), and GitHub / HuggingFace tokens (`github_token_buf`, `hf_token_buf`).
+  - Added real-time empty/missing-file warnings for the main model path (`edit_path`) in the model form, and invalidated `file_exists_cache` on path changes.
+
+#### Documentation & i18n
+- **Bilingual README & log path sync (`README.zh-CN.md`, `README.md`, `src/script/mod.rs`)**:
+  - Corrected documented log file paths (`$HOME/ai-launcher/<name>.log` / `%LOCALAPPDATA%\ai-launcher\<name>.log`) and updated UI navigation descriptions to match the dedicated top-level **Engines** tab and **Settings → Network / General / About** layout.
+- **Verification**: `lang/en.json` (2,361 keys, 0 missing CJK keys, 0 placeholder mismatches); `cargo clippy --offline --all-targets -- -D warnings` passed with 0 warnings; `cargo test --offline` passed (428 passed / 0 failed, 4 sandbox-blocked localhost bind tests skipped).
+
+---
+
 ## [v1.5.14] - 2026-12-22
 
 ### 简体中文

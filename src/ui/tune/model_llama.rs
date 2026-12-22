@@ -1395,6 +1395,33 @@ impl App {
                 candidate.shard = candidate.shard.trim().to_string();
                 let nmmproj = self.edit_mmproj.trim().to_string();
                 if !mut_busy && (candidate != m.params || nmmproj != m.mmproj) {
+                    let ctx_ok = candidate.ctx.is_empty()
+                        || script::ctx_label_tokens(&candidate.ctx).is_some()
+                        || candidate.ctx.parse::<u64>().is_ok_and(|n| n > 0);
+                    let ngl_ok = candidate.ngl.is_empty() || candidate.ngl.parse::<u32>().is_ok();
+                    let threads_ok = candidate.threads.is_empty()
+                        || candidate.threads.parse::<u32>().is_ok_and(|n| n > 0);
+                    let batch_ok = candidate.batch.is_empty()
+                        || candidate.batch.parse::<u32>().is_ok_and(|n| n > 0);
+                    let ubatch_ok = candidate.ubatch.is_empty()
+                        || candidate.ubatch.parse::<u32>().is_ok_and(|n| n > 0);
+                    let parallel_ok = candidate.parallel.is_empty()
+                        || candidate.parallel.parse::<u32>().is_ok_and(|n| n > 0);
+                    let moe_ok = candidate.n_cpu_moe.is_empty()
+                        || candidate.n_cpu_moe.parse::<u32>().is_ok();
+                    let ft_ok = candidate.fit_target.is_empty()
+                        || candidate
+                            .fit_target
+                            .split(',')
+                            .all(|part| part.trim().parse::<u64>().is_ok());
+                    let fc_ok = candidate.fit_ctx.is_empty()
+                        || candidate.fit_ctx.parse::<u64>().is_ok_and(|n| n > 0);
+                    let cr_ok = candidate.cache_ram.is_empty()
+                        || candidate.cache_ram.parse::<i64>().is_ok_and(|n| n >= -1);
+                    let cru_ok = candidate.cache_reuse.is_empty()
+                        || candidate.cache_reuse.parse::<u32>().is_ok();
+                    let mg_ok = candidate.main_gpu.is_empty()
+                        || candidate.main_gpu.parse::<u32>().is_ok();
                     let cd_max_s = candidate.cache_disk_max_size.trim();
                     let cd_max_ok = cd_max_s.is_empty()
                         || cd_max_s.parse::<i64>().is_ok_and(|n| n == -1 || n > 0);
@@ -1406,6 +1433,78 @@ impl App {
                     let spec_n_ok = spec_n_s.is_empty()
                         || spec_n_s.parse::<u32>().is_ok_and(|n| n > 0);
                     let key_ok = script::valid_api_key(&candidate.api_key);
+                    if !ctx_ok {
+                        candidate.ctx = m.params.ctx.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("上下文需为正整数或如 128k"), true);
+                        }
+                    }
+                    if !ngl_ok {
+                        candidate.ngl = m.params.ngl.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("GPU 层数需为非负整数"), true);
+                        }
+                    }
+                    if !threads_ok {
+                        candidate.threads = m.params.threads.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("线程数需为正整数"), true);
+                        }
+                    }
+                    if !batch_ok {
+                        candidate.batch = m.params.batch.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("批大小需为正整数"), true);
+                        }
+                    }
+                    if !ubatch_ok {
+                        candidate.ubatch = m.params.ubatch.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("物理批大小需为正整数"), true);
+                        }
+                    }
+                    if !parallel_ok {
+                        candidate.parallel = m.params.parallel.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("并行槽需为正整数"), true);
+                        }
+                    }
+                    if !moe_ok {
+                        candidate.n_cpu_moe = m.params.n_cpu_moe.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("MoE CPU 卸载层数需为非负整数"), true);
+                        }
+                    }
+                    if !ft_ok {
+                        candidate.fit_target = m.params.fit_target.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("自适应余量需为非负整数（MiB）"), true);
+                        }
+                    }
+                    if !fc_ok {
+                        candidate.fit_ctx = m.params.fit_ctx.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("自适应最小 ctx 需为正整数"), true);
+                        }
+                    }
+                    if !cr_ok {
+                        candidate.cache_ram = m.params.cache_ram.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("Prompt 缓存需为 -1、0 或正整数"), true);
+                        }
+                    }
+                    if !cru_ok {
+                        candidate.cache_reuse = m.params.cache_reuse.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("缓存位移复用需为非负整数"), true);
+                        }
+                    }
+                    if !mg_ok {
+                        candidate.main_gpu = m.params.main_gpu.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("主卡序号需为非负整数"), true);
+                        }
+                    }
                     if !key_ok {
                         candidate.api_key = m.params.api_key.clone();
                         if dirty {
@@ -1436,6 +1535,23 @@ impl App {
                             self.set_msg(i18n::t("投机最大步数需为正整数（如 4 或 8），留空为默认"), true);
                         }
                     }
+                    let all_ok = ctx_ok
+                        && ngl_ok
+                        && threads_ok
+                        && batch_ok
+                        && ubatch_ok
+                        && parallel_ok
+                        && moe_ok
+                        && ft_ok
+                        && fc_ok
+                        && cr_ok
+                        && cru_ok
+                        && mg_ok
+                        && key_ok
+                        && cd_max_ok
+                        && cd_min_ok
+                        && rb_ok
+                        && spec_n_ok;
                     if (candidate != m.params || nmmproj != m.mmproj) && self.autosave_ready(ui.ctx()) {
                         if let Some(idx) =
                             self.model_store.models.iter().position(|x| x.name == m.name)
@@ -1456,7 +1572,7 @@ impl App {
                             let saved_params = entry.params.clone();
                             let saved_mmproj = entry.mmproj.clone();
                             if self.save_models() {
-                                if key_ok && cd_max_ok && cd_min_ok && rb_ok && spec_n_ok {
+                                if all_ok {
                                     self.m_edit = saved_params;
                                 }
                                 self.edit_mmproj = saved_mmproj;

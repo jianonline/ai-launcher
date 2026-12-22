@@ -264,7 +264,7 @@ impl ModelScript {
         ensure_utf8_script(&self.path)?;
         crate::config::atomic_write(&self.path, content.as_bytes())
     }
-    /// 日志文件路径（llama/sd 组写入 ~/.cache/ai-launcher/，saya 组在 saya-launcher）。
+    /// 日志文件路径（Linux/macOS 写入 `$HOME/ai-launcher/`，Windows 写入 `%LOCALAPPDATA%\ai-launcher\`；Saya 组写入 `saya-launcher/` 子目录）。
     pub fn log_path(&self) -> PathBuf {
         #[cfg(target_os = "windows")]
         let home = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());

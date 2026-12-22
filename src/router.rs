@@ -593,25 +593,49 @@ pub(crate) fn strip_model_preset_in_json_body(body: &[u8], target_model: &str) -
     serde_json::to_vec(&v).ok()
 }
 
-/// 规范化转发给 Strata 后端的 JSON 请求体中的 `reasoning_effort` 字段：
-/// Strata 仅支持 `off` / `low` / `high` / `xhigh`，自动映射 OpenAI/Anthropic 风格值
-/// （`none`→`off`、`minimal`→`low`、`medium`→`high`、`max`→`xhigh`）。
+/// 规范化转发给 Strata 后端的 JSON 请求体中的思考控制字段：
+/// 1) Strata 仅支持小写 `off` / `low` / `high` / `xhigh`，自动映射 OpenAI/Anthropic 风格值
+///    （`none`→`off`、`minimal`→`low`、`medium`→`high`、`max`→`xhigh`）并规范化大小写与首尾空白；
+/// 2) 若请求未提供 `reasoning_effort`，但顶层或 `chat_template_kwargs` 里显式传入 `enable_thinking: false`，
+///    自动补写 `reasoning_effort: "off"`，确保 Strata 实际关闭思考。
 fn normalize_strata_request_body(body: &[u8]) -> Option<Vec<u8>> {
     let mut val: serde_json::Value = serde_json::from_slice(body).ok()?;
     let obj = val.as_object_mut()?;
-    let eff = obj.get("reasoning_effort")?.as_str()?;
-    let mapped = match eff.trim().to_ascii_lowercase().as_str() {
-        "none" => "off",
-        "minimal" => "low",
-        "medium" => "high",
-        "max" => "xhigh",
-        _ => return None,
-    };
-    obj.insert(
-        "reasoning_effort".to_string(),
-        serde_json::Value::String(mapped.to_string()),
-    );
-    serde_json::to_vec(&val).ok()
+    if let Some(eff) = obj.get("reasoning_effort").and_then(|v| v.as_str()) {
+        let mapped = match eff.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => "off",
+            "minimal" | "low" => "low",
+            "medium" | "high" => "high",
+            "max" | "xhigh" => "xhigh",
+            _ => return None,
+        };
+        if eff == mapped {
+            return None;
+        }
+        obj.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String(mapped.to_string()),
+        );
+        return serde_json::to_vec(&val).ok();
+    }
+    let disable_top = obj
+        .get("enable_thinking")
+        .and_then(|v| v.as_bool())
+        == Some(false);
+    let disable_kwargs = obj
+        .get("chat_template_kwargs")
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+        == Some(false);
+    if disable_top || disable_kwargs {
+        obj.insert(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String("off".to_string()),
+        );
+        return serde_json::to_vec(&val).ok();
+    }
+    None
 }
 
 /// 构造 OpenAI `/v1/models` 响应体。
@@ -2863,6 +2887,10 @@ mod tests {
             ("medium", "high"),
             ("max", "xhigh"),
             ("MEDIUM", "high"),
+            ("HIGH", "high"),
+            (" low ", "low"),
+            ("OFF", "off"),
+            (" XHigh ", "xhigh"),
         ] {
             let body = serde_json::json!({"model": "q4", "reasoning_effort": raw}).to_string();
             let out = normalize_strata_request_body(body.as_bytes()).expect("should normalize");
@@ -2873,6 +2901,19 @@ mod tests {
             let body = serde_json::json!({"model": "q4", "reasoning_effort": keep}).to_string();
             assert!(normalize_strata_request_body(body.as_bytes()).is_none());
         }
+        let out_top = normalize_strata_request_body(br#"{"model":"q4","enable_thinking":false}"#)
+            .expect("enable_thinking=false should inject reasoning_effort=off");
+        let v_top: serde_json::Value = serde_json::from_slice(&out_top).unwrap();
+        assert_eq!(v_top["reasoning_effort"], "off");
+
+        let out_kw = normalize_strata_request_body(
+            br#"{"model":"q4","chat_template_kwargs":{"enable_thinking":false}}"#,
+        )
+        .expect("chat_template_kwargs.enable_thinking=false should inject reasoning_effort=off");
+        let v_kw: serde_json::Value = serde_json::from_slice(&out_kw).unwrap();
+        assert_eq!(v_kw["reasoning_effort"], "off");
+
+        assert!(normalize_strata_request_body(br#"{"model":"q4","enable_thinking":true}"#).is_none());
         assert!(normalize_strata_request_body(br#"{"model":"q4"}"#).is_none());
     }
 }

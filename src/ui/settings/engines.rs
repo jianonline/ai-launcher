@@ -915,6 +915,13 @@ impl App {
                     .password(!self.show_strata_api_key)
                     .hint_text(i18n::t("留空 = 按各模型/脚本默认；填了后所有 Strata 启动统一用此 Key")),
             );
+            let sk_s = self.strata_api_key_cfg_buf.trim();
+            if !sk_s.is_empty() && !script::valid_api_key(sk_s) {
+                ui.colored_label(
+                    theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                    i18n::t("API Key 格式无效"),
+                );
+            }
             let enter = (resp.lost_focus() || resp.has_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if theme::small_icon_button(

@@ -378,8 +378,6 @@ pub fn platform_asset_name() -> Option<&'static str> {
         Some("ai-launcher")
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some("ai-launcher-macos-arm64.zip")
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Some("ai-launcher-macos-x64.zip")
     } else {
         None
     }

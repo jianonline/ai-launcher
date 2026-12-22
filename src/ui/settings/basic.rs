@@ -277,6 +277,13 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(i18n::t("日志保留（天）"));
                 let resp = ui.add(egui::TextEdit::singleline(&mut self.log_days_buf).desired_width(60.0));
+                let ld_s = self.log_days_buf.trim();
+                if !ld_s.is_empty() && ld_s.parse::<u32>().is_err() {
+                    ui.colored_label(
+                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                        i18n::t("需为非负整数"),
+                    );
+                }
                 let commit = resp.lost_focus()
                     || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if commit {
