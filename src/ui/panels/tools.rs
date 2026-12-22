@@ -182,9 +182,9 @@ impl DupScanReport {
                             .and_then(|p| {
                                 same_filesystem_volume(Path::new(&first_sample), Path::new(p))
                             })
-                            .unwrap_or(copy.vol_idx.0 == first_vol)
+                            .unwrap_or(false)
                     } else {
-                        copy.vol_idx.0 == first_vol
+                        first_vol != u64::MAX && copy.vol_idx.0 == first_vol
                     };
                 }
                 next_dup_groups.push(grp);
@@ -232,6 +232,12 @@ fn dup_digest_cache_file_path() -> Option<PathBuf> {
         .map(|p| p.join("dup_digest_cache.json"))
 }
 
+static DUP_DIGEST_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn is_valid_hex_digest(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn load_dup_digest_cache_from_disk() -> HashMap<String, CachedFileDigest> {
     let Some(path) = dup_digest_cache_file_path() else {
         return HashMap::new();
@@ -239,7 +245,10 @@ fn load_dup_digest_cache_from_disk() -> HashMap<String, CachedFileDigest> {
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return HashMap::new();
     };
-    serde_json::from_str::<HashMap<String, CachedFileDigest>>(&raw).unwrap_or_default()
+    let mut map =
+        serde_json::from_str::<HashMap<String, CachedFileDigest>>(&raw).unwrap_or_default();
+    map.retain(|_, v| is_valid_hex_digest(&v.md5, 32) && is_valid_hex_digest(&v.sha256, 64));
+    map
 }
 
 fn save_dup_digest_cache_to_disk(map: &HashMap<String, CachedFileDigest>) {
@@ -249,6 +258,18 @@ fn save_dup_digest_cache_to_disk(map: &HashMap<String, CachedFileDigest>) {
     if let Ok(bytes) = serde_json::to_vec(map) {
         let _ = crate::config::atomic_write(&path, &bytes);
     }
+}
+
+/// 批量将内存中变更过的重复文件哈希缓存原子落盘（避免在每条 cache miss 的互斥锁内同步写盘）。
+pub(crate) fn flush_dup_digest_cache() {
+    if !DUP_DIGEST_CACHE_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let snap = dup_digest_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    save_dup_digest_cache_to_disk(&snap);
 }
 
 fn dup_digest_cache() -> &'static Mutex<HashMap<String, CachedFileDigest>> {
@@ -345,7 +366,7 @@ where
                     sha256: digests.sha256.clone(),
                 },
             );
-            save_dup_digest_cache_to_disk(&g);
+            DUP_DIGEST_CACHE_DIRTY.store(true, Ordering::Release);
         }
     }
     Ok(digests)
@@ -1278,6 +1299,7 @@ pub(crate) fn compare_two_files(
             2,
         );
     })?;
+    flush_dup_digest_cache();
     update_dup_progress(
         progress,
         i18n::t("比对完成"),
@@ -1596,6 +1618,7 @@ pub(crate) fn scan_duplicate_files(
             }
         }
     }
+    flush_dup_digest_cache();
 
     dup_groups.sort_by(|a, b| {
         b.wasted_bytes()
@@ -2529,7 +2552,11 @@ impl App {
                                                 } else {
                                                     i18n::t("删除硬链接")
                                                 };
-                                                let del_btn = ui.add_enabled_ui(can_delete_any, |ui| {
+                                                let dedupe_active = self
+                                                    .hardlink_tool
+                                                    .dup_dedupe_busy
+                                                    .load(std::sync::atomic::Ordering::SeqCst);
+                                                let del_btn = ui.add_enabled_ui(can_delete_any && !dedupe_active, |ui| {
                                                     theme::small_icon_button(
                                                         ui,
                                                         icons::TRASH,
@@ -2544,7 +2571,7 @@ impl App {
                                                 } else {
                                                     del_btn.inner
                                                 };
-                                                if can_delete_any && del_resp.clicked() {
+                                                if can_delete_any && !dedupe_active && del_resp.clicked() {
                                                     if confirming {
                                                         self.hardlink_tool.confirm_delete_path = None;
                                                         delete_target = Some(p_str.clone());
@@ -2777,12 +2804,16 @@ impl App {
             ui.add_space(6.0);
             let a_trim = self.hardlink_tool.dup_path_a.trim().to_string();
             let b_trim = self.hardlink_tool.dup_path_b.trim().to_string();
-            if enter_pair && !pair_busy && !a_trim.is_empty() && !b_trim.is_empty() {
+            let dedupe_busy_pair = self
+                .hardlink_tool
+                .dup_dedupe_busy
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if enter_pair && !pair_busy && !dedupe_busy_pair && !a_trim.is_empty() && !b_trim.is_empty() {
                 start_pair = Some((PathBuf::from(&a_trim), PathBuf::from(&b_trim)));
             }
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled_ui(!pair_busy && !a_trim.is_empty() && !b_trim.is_empty(), |ui| {
+                    .add_enabled_ui(!pair_busy && !dedupe_busy_pair && !a_trim.is_empty() && !b_trim.is_empty(), |ui| {
                         theme::small_icon_button(
                             ui,
                             icons::MAGNIFYING_GLASS,
@@ -3032,8 +3063,12 @@ impl App {
                 {
                     self.spawn_picker(ctx, || BgUiResult::PickedDupScanDir(pick_directory()));
                 }
+                let dedupe_busy_scan = self
+                    .hardlink_tool
+                    .dup_dedupe_busy
+                    .load(std::sync::atomic::Ordering::SeqCst);
                 if ui
-                    .add_enabled_ui(!scan_busy && !d_trim.is_empty(), |ui| {
+                    .add_enabled_ui(!scan_busy && !dedupe_busy_scan && !d_trim.is_empty(), |ui| {
                         theme::small_icon_button(
                             ui,
                             icons::MAGNIFYING_GLASS,
@@ -3765,7 +3800,7 @@ fn draw_digest_copy_row(
             notify(i18n::t("已复制 MD5").to_string());
         }
         ui.label(egui::RichText::new("SHA-256:").weak().size(11.0));
-        let short_sha = if digests.sha256.len() > 24 {
+        let short_sha = if digests.sha256.chars().count() > 24 && digests.sha256.is_ascii() {
             format!("{}…{}", &digests.sha256[..12], &digests.sha256[digests.sha256.len() - 8..])
         } else {
             digests.sha256.clone()
@@ -4176,5 +4211,15 @@ mod tests {
         assert!(rep_after.matches.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_is_valid_hex_digest() {
+        assert!(is_valid_hex_digest("0123456789abcdefABCDEF0123456789", 32));
+        assert!(is_valid_hex_digest(&"a".repeat(64), 64));
+        assert!(!is_valid_hex_digest(&"a".repeat(31), 32));
+        assert!(!is_valid_hex_digest(&"a".repeat(63), 64));
+        assert!(!is_valid_hex_digest(&format!("{}g", "a".repeat(31)), 32));
+        assert!(!is_valid_hex_digest("", 32));
     }
 }

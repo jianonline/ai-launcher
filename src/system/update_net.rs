@@ -152,6 +152,89 @@ pub fn check_strata_latest(token: Option<&str>, hint: Option<&str>) -> Option<St
     check_strata_latest_feed(hint).or_else(|| check_strata_latest_github(token))
 }
 
+/// 解析 `strata update --check --output json` 的输出（含 `shape_engines[]`）。
+pub(super) fn parse_strata_feed_check(out: &str) -> Option<StrataLatest> {
+    if !out.contains("\"schema_version\"") || !out.contains("\"offered\"") {
+        return None;
+    }
+    let val = parse_json_value(out.trim_start_matches('\u{FEFF}'));
+    let (engine_installed, engine_offered, control_installed, control_offered, app_offered, feed_sequence, shape_engines) =
+        if let Some(ref v) = val {
+            let s_opt = |x: Option<&serde_json::Value>| -> String {
+                x.and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("version").and_then(|w| w.as_str()))
+                })
+                .unwrap_or("")
+                .trim()
+                .to_string()
+            };
+            let eng_ins = s_opt(v.pointer("/engine/installed/version"));
+            let eng_off = s_opt(v.pointer("/engine/offered/version"));
+            let ctl_ins = s_opt(v.pointer("/control/installed"));
+            let ctl_off = s_opt(v.pointer("/control/offered"));
+            let app_off = s_opt(v.pointer("/app/offered"));
+            let seq = v
+                .pointer("/feed/sequence")
+                .or_else(|| v.get("sequence"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let shapes = v
+                .get("shape_engines")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let shape = s_opt(item.get("shape"));
+                            let component = s_opt(item.get("component"));
+                            let offered = s_opt(item.get("offered"));
+                            if (shape.is_empty() && component.is_empty()) || offered.is_empty() {
+                                return None;
+                            }
+                            let title = s_opt(item.get("title"));
+                            let installed = s_opt(item.get("installed"));
+                            Some(StrataShapeUpdate {
+                                shape,
+                                title,
+                                component,
+                                installed,
+                                offered,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (eng_ins, eng_off, ctl_ins, ctl_off, app_off, seq, shapes)
+        } else {
+            (
+                json_path_str(out, &["\"engine\"", "\"installed\"", "\"version\""])
+                    .unwrap_or_default(),
+                json_path_str(out, &["\"engine\"", "\"offered\"", "\"version\""])
+                    .unwrap_or_default(),
+                json_path_str(out, &["\"control\"", "\"installed\""]).unwrap_or_default(),
+                json_path_str(out, &["\"control\"", "\"offered\""]).unwrap_or_default(),
+                json_path_str(out, &["\"app\"", "\"offered\""]).unwrap_or_default(),
+                json_path_num(out, "\"sequence\"").unwrap_or(0),
+                Vec::new(),
+            )
+        };
+
+    if engine_offered.is_empty() && app_offered.is_empty() && shape_engines.is_empty() {
+        return None;
+    }
+
+    Some(StrataLatest {
+        engine_installed,
+        engine_offered,
+        shape_engines,
+        control_installed,
+        control_offered,
+        app_offered,
+        feed_sequence,
+        via: "strata feed".to_string(),
+    })
+}
+
 /// 走 strata 自带的签名 feed。返回 None 表示 strata 不可用或输出不是预期 JSON。
 fn check_strata_latest_feed(hint: Option<&str>) -> Option<StrataLatest> {
     let info = StrataInfo::probe_with_hint(hint);
@@ -159,33 +242,7 @@ fn check_strata_latest_feed(hint: Option<&str>) -> Option<StrataLatest> {
         return None;
     }
     let out = run_strata_cmd(&info.bin, &["update", "--check", "--output", "json"]);
-    if !out.contains("\"schema_version\"") || !out.contains("\"offered\"") {
-        return None;
-    }
-
-    let engine_installed = json_path_str(&out, &["\"engine\"", "\"installed\"", "\"version\""])
-        .unwrap_or_default();
-    let engine_offered =
-        json_path_str(&out, &["\"engine\"", "\"offered\"", "\"version\""]).unwrap_or_default();
-    let control_installed =
-        json_path_str(&out, &["\"control\"", "\"installed\""]).unwrap_or_default();
-    let control_offered = json_path_str(&out, &["\"control\"", "\"offered\""]).unwrap_or_default();
-    let app_offered = json_path_str(&out, &["\"app\"", "\"offered\""]).unwrap_or_default();
-    let feed_sequence = json_path_num(&out, "\"sequence\"").unwrap_or(0);
-
-    if engine_offered.is_empty() && app_offered.is_empty() {
-        return None;
-    }
-
-    Some(StrataLatest {
-        engine_installed,
-        engine_offered,
-        control_installed,
-        control_offered,
-        app_offered,
-        feed_sequence,
-        via: "strata feed".to_string(),
-    })
+    parse_strata_feed_check(&out)
 }
 
 /// 通用 GitHub JSON GET 请求（自动带上可选 Token 与下载代理）。

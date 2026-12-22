@@ -606,6 +606,7 @@ struct App {
     router: router::RouterHandle,
     router_port_buf: String,
     router_idle_buf: String,
+    router_api_key_buf: String,
     router_strata_synced: bool,
     /// 脚本详情页「端口」独立输入缓冲（跨帧持久，解决每帧重置无法输入）
     edit_script_port_key: Option<String>,
@@ -750,6 +751,7 @@ impl App {
         let lan_port_draw_buf = cfg0.lan_port_draw.clone();
         let router_port_buf = cfg0.router_port.clone();
         let router_idle_buf = cfg0.router_idle_unload_min.to_string();
+        let router_api_key_buf = cfg0.router_api_key.clone();
         let strata_api_key_cfg_buf = cfg0.strata_api_key.clone();
         let strata_api_key_cfg_synced = cfg0.strata_api_key.clone();
         let github_token_buf = cfg0.github_token.clone();
@@ -959,6 +961,7 @@ impl App {
             router: router::RouterHandle::new(),
             router_port_buf,
             router_idle_buf,
+            router_api_key_buf,
             router_strata_synced: false,
             edit_script_port_key: None,
             edit_script_port: String::new(),
@@ -1037,6 +1040,15 @@ impl App {
     /// 放后台并带退避冷却，避免加载期或未就绪时频繁重试。
     /// 同步模型库快照与配置到内置 OpenAI 统一路由代理，并按开关启动/停止监听。
     pub(crate) fn sync_router(&mut self) {
+        if self.config.router_enabled
+            && self.config.lan_share
+            && self.config.router_api_key.trim().is_empty()
+        {
+            let key = config::generate_router_api_key();
+            self.config.router_api_key = key.clone();
+            self.router_api_key_buf = key;
+            let _ = self.config.save();
+        }
         let llama_dir = script::llama_dir_resolved(&self.config.llama_path);
         let strata_bin = self.strata_bin_cached();
         self.router.sync_snapshot(
@@ -1046,6 +1058,8 @@ impl App {
             strata_bin,
             self.config.router_idle_unload_min,
             self.config.router_resident_models.clone(),
+            self.config.router_api_key.clone(),
+            self.config.lan_share,
         );
         self.router.reconcile(
             self.config.router_enabled,

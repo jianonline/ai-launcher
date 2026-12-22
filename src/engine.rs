@@ -863,7 +863,6 @@ pub(crate) fn build_win_llama_update_script(
 $prog = {prog}
 $root = {root}
 $dlDir = Join-Path $root 'downloads'
-New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
 $HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
 {progress}{download}
 function Test-FileSha256([string]$path, [string]$digest, [string]$phase, [string]$tag) {{
@@ -878,6 +877,7 @@ function Test-FileSha256([string]$path, [string]$digest, [string]$phase, [string
   return $true
 }}
 try {{
+  New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
   $dst = Join-Path $root 'latest'
   $prev1 = Join-Path $root 'prev-1'
   $prev2 = Join-Path $root 'prev-2'
@@ -1729,6 +1729,13 @@ fn run_unix_script(script: &PathBuf) -> std::io::Result<()> {
             .env("https_proxy", &proxy)
             .env("HTTP_PROXY", &proxy)
             .env("http_proxy", &proxy);
+    } else {
+        cmd.env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy");
     }
     let gh_token = current_github_token();
     if gh_token.is_empty() {
@@ -1771,10 +1778,10 @@ pub fn spawn_strata_install() -> std::io::Result<()> {
             r#"$ErrorActionPreference = 'Stop'
 $prog = {prog}
 $root = {root}
-New-Item -ItemType Directory -Force -Path $root | Out-Null
 $HT = @{{}}; if ($env:AI_LAUNCHER_PROXY) {{ $HT['Proxy'] = $env:AI_LAUNCHER_PROXY }}
 {progress}{download}
 try {{
+  New-Item -ItemType Directory -Force -Path $root | Out-Null
   [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
   if ($env:AI_LAUNCHER_PROXY -and ($env:AI_LAUNCHER_PROXY -match '^socks5h?://')) {{
     throw 'Windows 暂不支持 SOCKS5 下载代理，请改用 http:// 或 https://'

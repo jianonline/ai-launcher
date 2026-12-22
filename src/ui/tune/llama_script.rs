@@ -20,6 +20,8 @@ impl App {
         let key = script::script_key(s);
         if self.tune_num.as_deref() != Some(key.as_str()) {
             self.tune_num = Some(key.clone());
+            self.tune_autosave_at = None;
+            self.clear_tune_autosave_retry();
             let content = s.read_content();
             let parsed = TuneParams::from_content_in(&content, s.path.parent());
             self.tune_origin = Some(parsed.clone());
@@ -1096,7 +1098,13 @@ impl App {
                     self.clear_tune_autosave_retry();
                 }
             } else {
-                self.schedule_tune_autosave_retry(ui.ctx());
+                // 校验失败不安排无限 2s 自动重试，以免每 2s 重复弹错并持续唤醒 UI
+                self.clear_tune_autosave_retry();
+                if let Some(prev) = self.tune_saved.clone() {
+                    if let Some(ref mut tp) = self.tune_params {
+                        tp.api_key = prev.api_key;
+                    }
+                }
                 tune_pending_msg = Some((
                     i18n::t("API Key 不能包含空格、引号或特殊符号").to_string(),
                     true,

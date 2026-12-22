@@ -5,6 +5,40 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.11] - 2026-12-22
+
+### 简体中文
+
+#### Strata 0.2.37 适配 (Strata 0.2.37 Adaptation)
+- **保留 `component:strata-q4-lite` 引用以防降级 (`src/script/tune/strata_cfg.rs`, `src/ui/settings/engines.rs`)**：仅将显式旧独立二进制路径 `strata-q4-lite(.exe)` 迁移到 `strata(.exe)` 或 `component:strata-q4-lite`，避免 Qwen4 从形状包 `0.1.89` 被误降级到 `components/engine` `0.1.84`。
+- **形状引擎更新检查与展示 (`src/system/strata.rs`, `src/system/update_net.rs`, `src/ui/settings/engines.rs`)**：新增 `StrataShapeUpdate` 与 `StrataLatest.shape_engines`，`parse_strata_feed_check` 支持字符串与对象版本号；界面区分未安装/可安装状态并隐藏空引擎行。
+- **参数与模型目录同步 (`src/script/tune/{strata_cfg,strata_series}.rs`, `src/script/launch/direct.rs`, `src/ui/tune/{strata_config,model_strata,strata_script}.rs`)**：移除 Strata 0.2.37 不再接受的 `medium` 推理档位（旧值 `medium` 自动映射为 `high`）；补充 `GSQ-RCO-Q4_K_S-abliterated` 与 8 档 `AD-Uncensored-*` 构建；修复 `canonical_q4_lite_model_name_for_custom_cfg`、`default_ctx_flag`、`save_strata_vision_to_config`（`vision: null` 安全检查）与 NemoChonk 草稿参数同步；更新 DFlash2 / Vision / PLE 提示说明。
+
+#### 安全与稳定性修复（三轮深度审计）(Security, Concurrency & Reliability Fixes)
+- **统一路由局域网入站鉴权 (`src/config.rs`, `src/router.rs`, `src/main.rs`, `src/ui/settings/network.rs`, `lang/en.json`)**：新增 `router_api_key` 配置与随机生成（`sk-` + 48 位 hex，Windows `RtlGenRandom` / Unix `/dev/urandom`）；`lan_share = true` 时自动生成并强制校验 `Authorization: Bearer <Key>` 或 `x-api-key`（常量时间比较，fail-closed），仅放行 `OPTIONS`、`/health`、`/`，设置页补充密钥管理与 Claude Code `ANTHROPIC_AUTH_TOKEN` 透传。
+- **路由与流式代理加固 (`src/router.rs`, `src/router_anthropic.rs`)**：`maybe_idle_unload` 改用 `try_lock()` 防阻塞；跳过 `1xx` 临时状态行；请求写入按 64 KiB 分界合并/分段写入；`translate_openai_sse_stream` 增加 `MAX_SSE_TOOL_CALLS = 128` 上限；提取共享 `read_http_body_framed` 精确按 `Content-Length` / `chunked` 读取 `proxy_anthropic_stream` 非 2xx 错误体，避免 Keep-Alive 挂等。
+- **进程启动、停止与死锁修复 (`src/script/process.rs`, `src/script/launch/{mod,export,script_run,stop}.rs`)**：修复 `model_loading()` 自死锁及锁内调用；收紧 `bat_quote_arg` 尾反斜杠与 `%` 四倍转义；`@comfy_args` 安全引用及 Windows `.bat`/`.cmd` 通过 `raw_arg("/c")` 保留环境与工作目录；收紧 Windows 停止匹配正则。
+- **存储原子性与数据保护 (`src/config.rs`, `src/model_store.rs`, `src/ui/panels/tools.rs`)**：Windows `atomic_write_impl` 优先使用 `MoveFileExW`（`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`）原子替换；`ModelStore::load()` 用线程局部标记追踪被丢弃的损坏单条并自动留存 `.corrupt.<ts>` 备份；查重摘要缓存改为批量标脏落盘并校验十六进制长度。
+- **下载、更新与 UI 细节修复 (`src/update.rs`, `src/model_hub.rs`, `src/engine.rs`, `src/script/metrics.rs`, `src/ui/...`)**：curl 下载强制 `--proto =https --proto-redir =https` 并在未设代理时清除继承代理环境变量；macOS 提权更新备份改用 `mktemp -d`；Windows `New-Item` 移入 `try/catch`；`.part` 路径改用 `OsString::push`；移除 3 处隐式 `port_api_key` 回退并校验 `no_api_key`；修复 `llama_script.rs` 切脚本清定时器与非法 Key 无限重试、查重跨卷检查与忙态按钮禁用、分片索引 `1` 优先及运行中模型跳过配置漂移自动修复。
+- **i18n 与验证**：补齐 `lang/en.json`（2073 键）；新增多项回归测试，`cargo test --locked --bin ai-launcher`（409 passed / 0 failed / 1 ignored）、`cargo clippy --locked --all-targets -- -D warnings` 与 `cargo build --release` 通过。
+
+### English
+
+#### Strata 0.2.37 Adaptation
+- **Preserve `component:strata-q4-lite` reference (`src/script/tune/strata_cfg.rs`, `src/ui/settings/engines.rs`)**: migrate only explicit legacy `strata-q4-lite(.exe)` binary paths to `strata(.exe)` or `component:strata-q4-lite`, preventing Qwen4 from downgrading from `0.1.89` to `components/engine` `0.1.84`.
+- **Shape engine update checks & UI (`src/system/strata.rs`, `src/system/update_net.rs`, `src/ui/settings/engines.rs`)**: added `StrataShapeUpdate` and `StrataLatest.shape_engines`, accepted string or object versions in `parse_strata_feed_check`, distinguished uninstalled/available states, and hid empty engine rows.
+- **Flags & model catalog sync (`src/script/tune/{strata_cfg,strata_series}.rs`, `src/script/launch/direct.rs`, `src/ui/tune/{strata_config,model_strata,strata_script}.rs`)**: removed the `medium` effort pill (legacy `medium` maps to `high`); added `GSQ-RCO-Q4_K_S-abliterated` and 8 `AD-Uncensored-*` builds; fixed `canonical_q4_lite_model_name_for_custom_cfg`, `default_ctx_flag`, `save_strata_vision_to_config` (`vision: null` guard), NemoChonk draft flag sync, and DFlash2 / Vision / PLE tooltips.
+
+#### Security, Concurrency & Reliability Fixes (3 Audit Rounds)
+- **Unified Router LAN inbound auth (`src/config.rs`, `src/router.rs`, `src/main.rs`, `src/ui/settings/network.rs`, `lang/en.json`)**: added `router_api_key` and CSPRNG key generation (`sk-` + 48 hex via `RtlGenRandom` / `/dev/urandom`); when `lan_share = true`, auto-generates a key and enforces constant-time Bearer / `x-api-key` verification (fail-closed) on all endpoints except `OPTIONS`, `/health`, and `/`. Added key management UI and wired the key into client connect cards and `ANTHROPIC_AUTH_TOKEN`.
+- **Router & streaming hardening (`src/router.rs`, `src/router_anthropic.rs`)**: used `try_lock()` in `maybe_idle_unload`; skipped `1xx` provisional status lines; added a 64 KiB combined/split write threshold; capped SSE tool calls at `MAX_SSE_TOOL_CALLS = 128`; extracted `read_http_body_framed` to read `proxy_anthropic_stream` non-2xx error bodies accurately by `Content-Length` / `chunked` without waiting for EOF.
+- **Process launch, stop & deadlock fixes (`src/script/process.rs`, `src/script/launch/{mod,export,script_run,stop}.rs`)**: fixed `model_loading()` self-deadlock and lock-held helper calls; fixed trailing backslash and 4x `%` escaping in batch quoting; quoted `@comfy_args` and launched Windows `.bat`/`.cmd` via `raw_arg("/c")`; tightened Windows stop regexes.
+- **Atomic storage & data protection (`src/config.rs`, `src/model_store.rs`, `src/ui/panels/tools.rs`)**: used `MoveFileExW` (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`) for atomic config replacement on Windows; switched `ModelStore::load()` to thread-local dropped-entry tracking with automatic `.corrupt.<ts>` backup when invalid entries are skipped; batched duplicate digest cache writes with hex validation.
+- **Download, update & UI fixes (`src/update.rs`, `src/model_hub.rs`, `src/engine.rs`, `src/script/metrics.rs`, `src/ui/...`)**: enforced `--proto =https --proto-redir =https` and cleared inherited proxy env vars when proxy is empty; used `mktemp -d` for macOS elevated update backups; moved Windows `New-Item` inside `try/catch`; used `OsString::push(".part")`; removed 3 implicit `port_api_key` fallbacks and honored `no_api_key`; fixed `llama_script.rs` autosave timers and invalid-key retry loop, cross-volume hardlink checks, shard index `1` preference, and active-model drift auto-fix skips.
+- **i18n & verification**: updated `lang/en.json` (2073 keys); added regression tests; `cargo test --locked --bin ai-launcher` (409 passed / 0 failed / 1 ignored), `cargo clippy --locked --all-targets -- -D warnings`, and `cargo build --release` green.
+
+---
+
 ## [v1.5.10] - 2026-12-21
 
 ### 简体中文

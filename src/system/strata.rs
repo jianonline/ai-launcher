@@ -355,12 +355,30 @@ pub(super) fn infer_strata_root(bin: &str) -> String {
     fallback.unwrap_or_default()
 }
 
+/// 单个分系列/几何引擎（`shape_engines[]`）的最新版本状态。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StrataShapeUpdate {
+    pub shape: String,
+    pub title: String,
+    pub component: String,
+    pub installed: String,
+    pub offered: String,
+}
+
+impl StrataShapeUpdate {
+    pub fn outdated(&self) -> bool {
+        StrataLatest::version_outdated(&self.offered, &self.installed)
+    }
+}
+
 /// Strata 最新版本查询结果。
 #[derive(Clone, Debug, Default)]
 pub struct StrataLatest {
-    /// feed 里给这台机器选的引擎版本（Qwen 及其他模型那套）
+    /// feed 里给这台机器选的引擎版本（Qwen3.8 / Qwen3.6 主引擎）
     pub engine_installed: String,
     pub engine_offered: String,
+    /// 分系列/几何引擎（如 `q4_lite` / `nemochonk` / `inkling2`）
+    pub shape_engines: Vec<StrataShapeUpdate>,
     /// Control 组件
     pub control_installed: String,
     pub control_offered: String,

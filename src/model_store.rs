@@ -911,26 +911,44 @@ pub struct TunePreset {
     pub params: ModelParams,
 }
 
+thread_local! {
+    static MODELS_LOAD_DROPPED_ENTRIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn mark_dropped_entry() {
+    MODELS_LOAD_DROPPED_ENTRIES.with(|c| c.set(true));
+}
+
 fn presets_or_default<'de, D>(deserializer: D) -> Result<Vec<TunePreset>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     let Some(items) = value.as_array() else {
+        if !value.is_null() {
+            mark_dropped_entry();
+        }
         return Ok(Vec::new());
     };
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for item in items.iter().filter(|item| item.is_object()) {
+    for item in items {
+        if !item.is_object() {
+            mark_dropped_entry();
+            continue;
+        }
         if let Ok(mut preset) = serde_json::from_value::<TunePreset>(item.clone()) {
             preset.name = preset.name.trim().to_string();
             preset.engine = preset.engine.trim().to_ascii_lowercase();
             if preset.name.is_empty() {
+                mark_dropped_entry();
                 continue;
             }
             if seen.insert((preset.engine.clone(), preset.name.to_ascii_lowercase())) {
                 out.push(preset);
             }
+        } else {
+            mark_dropped_entry();
         }
     }
     Ok(out)
@@ -942,13 +960,25 @@ where
 {
     let value = serde_json::Value::deserialize(deserializer)?;
     let Some(items) = value.as_array() else {
+        if !value.is_null() {
+            mark_dropped_entry();
+        }
         return Ok(Vec::new());
     };
-    Ok(items
-        .iter()
-        .filter(|item| item.is_object())
-        .filter_map(|item| serde_json::from_value::<LlamaModel>(item.clone()).ok())
-        .collect())
+    let mut out = Vec::new();
+    for item in items {
+        if !item.is_object() {
+            mark_dropped_entry();
+            continue;
+        }
+        match serde_json::from_value::<LlamaModel>(item.clone()) {
+            Ok(m) => out.push(m),
+            Err(_) => {
+                mark_dropped_entry();
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 模型库（多个 llama / Strata 模型及自定义调参预设）。
@@ -971,6 +1001,13 @@ impl ModelStore {
             .unwrap_or_else(|| PathBuf::from("models.json"))
     }
 
+    fn parse_with_drop_flag(clean: &str) -> Result<(Self, bool), serde_json::Error> {
+        MODELS_LOAD_DROPPED_ENTRIES.with(|c| c.set(false));
+        let res = serde_json::from_str::<ModelStore>(clean);
+        let dropped = MODELS_LOAD_DROPPED_ENTRIES.with(|c| c.replace(false));
+        res.map(|s| (s, dropped))
+    }
+
     pub fn load() -> Self {
         let path = Self::store_path();
         match crate::config::read_to_string_retry(&path) {
@@ -983,7 +1020,10 @@ impl ModelStore {
                     .map(|v| v.get("models").and_then(|x| x.as_array()).is_some())
                     .unwrap_or(false);
                 if has_models_array {
-                    if let Ok(mut store) = serde_json::from_str::<ModelStore>(clean) {
+                    if let Ok((mut store, dropped)) = Self::parse_with_drop_flag(clean) {
+                        if dropped {
+                            crate::config::backup_corrupt_file(&path);
+                        }
                         for m in &mut store.models {
                             // 自愈历史异常：.strata 文件不可指定为 llama 引擎
                             if crate::script::is_strata_file(&m.path)
@@ -1733,5 +1773,25 @@ mod tests {
         assert_eq!(m.params.reasoning_effort, "");
         assert!(!m.params.no_api_key);
         assert_eq!(m.params.api_key, "sk-keep");
+    }
+
+    #[test]
+    fn test_parse_with_drop_flag_detects_corrupt_entries() {
+        let clean = r#"{"models":[{"name":"Good","path":"a.gguf"}],"presets":[{"name":"Fast","engine":"llama"}]}"#;
+        let (st, dropped) = ModelStore::parse_with_drop_flag(clean).unwrap();
+        assert!(!dropped);
+        assert_eq!(st.models.len(), 1);
+        assert_eq!(st.presets.len(), 1);
+
+        let dirty_model = r#"{"models":[{"name":"Good","path":"a.gguf"},"broken",123],"presets":[{"name":"","engine":"llama"}]}"#;
+        let (st2, dropped2) = ModelStore::parse_with_drop_flag(dirty_model).unwrap();
+        assert!(dropped2);
+        assert_eq!(st2.models.len(), 1);
+        assert_eq!(st2.models[0].name, "Good");
+        assert!(st2.presets.is_empty());
+
+        let dirty_presets_shape = r#"{"models":[{"name":"Good","path":"a.gguf"}],"presets":"oops"}"#;
+        let (_, dropped3) = ModelStore::parse_with_drop_flag(dirty_presets_shape).unwrap();
+        assert!(dropped3);
     }
 }

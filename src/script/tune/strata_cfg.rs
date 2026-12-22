@@ -183,7 +183,11 @@ fn default_ctx_flag(cfg: &serde_json::Map<String, serde_json::Value>, args: &[St
         .to_ascii_lowercase();
     match arch.as_str() {
         "qwen4exp_q4_lite" => {
-            let gguf = args.iter().any(|a| a.to_ascii_lowercase().ends_with(".gguf"));
+            let model_arg = flag_value(args, "--model")
+                .or_else(|| flag_value(args, "--native"))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let gguf = model_arg.ends_with(".gguf");
             let exe = cfg
                 .get("exe")
                 .and_then(|s| s.as_str())
@@ -464,22 +468,29 @@ fn incompatible_user_flags_for(
     }
 }
 
-/// 归一化 exe 字段后判断是否指向已退役的独立 `strata-q4-lite` 二进制/组件。
+/// 归一化 exe 字段后判断是否指向已退役的独立 `strata-q4-lite` 二进制文件。
+/// 注意：Strata 0.2.34–0.2.37 退役的是独立二进制 `strata-q4-lite(.exe)`（含
+/// `component:strata-q4-lite/strata-q4-lite` 显式程序引用），而 **不是** 组件引用
+/// `component:strata-q4-lite` 本身——后者在 0.2.37 中仍指向 `components/shapes/q4_lite/engine/0.1.89/strata.exe`
+/// （主 `components/engine/` 在 Windows/Linux 仍停留在 `0.1.84`，若误改成 `component:strata` 会悄悄降级）。
 fn exe_is_legacy_q4_lite(exe: &str) -> bool {
     let norm = exe.trim().replace('\\', "/").to_ascii_lowercase();
-    if norm == "component:strata-q4-lite" || norm.starts_with("component:strata-q4-lite/") {
-        return true;
+    if norm == "component:strata-q4-lite" {
+        return false;
     }
     let base = norm.rsplit('/').next().unwrap_or("");
     base == "strata-q4-lite" || base == "strata-q4-lite.exe"
 }
 
-/// 旧 `strata-q4-lite` exe → 统一主引擎 `component:strata`（保持分隔符/盘符风格，仅替换文件名或组件名）。
+/// 旧独立 `strata-q4-lite` 二进制 → 新版对应的 `strata` 入口：
+/// - `component:strata-q4-lite/strata-q4-lite(.exe)` → `component:strata-q4-lite`
+///   （保留 `q4_lite` 形状组件引用，避免在 0.2.37 下把 Qwen4 `0.1.89` 误降级到主目录 `0.1.84`）；
+/// - 裸文件名或绝对路径 `.../strata-q4-lite(.exe)` → `.../strata(.exe)`。
 fn migrated_strata_exe(exe: &str) -> String {
     let trimmed = exe.trim();
     let norm = trimmed.replace('\\', "/").to_ascii_lowercase();
-    if norm == "component:strata-q4-lite" || norm.starts_with("component:strata-q4-lite/") {
-        return "component:strata".to_string();
+    if norm.starts_with("component:strata-q4-lite/") {
+        return "component:strata-q4-lite".to_string();
     }
     let base = norm.rsplit('/').next().unwrap_or("");
     if base == "strata-q4-lite" || base == "strata-q4-lite.exe" {
@@ -489,11 +500,12 @@ fn migrated_strata_exe(exe: &str) -> String {
         }
         return suffix.to_string();
     }
-    "component:strata".to_string()
+    "component:strata-q4-lite".to_string()
 }
 
-/// Strata 0.2.34 旧配置值的原地迁移（不碰磁盘，供读路径与写路径共用）：
-/// - `exe: "component:strata-q4-lite..."` → `"component:strata"`；
+/// Strata 0.2.34+ 旧配置值的原地迁移（不碰磁盘，供读路径与写路径共用）：
+/// - `exe: "component:strata-q4-lite/strata-q4-lite(.exe)"` → `"component:strata-q4-lite"`（保留 0.2.37 的 q4_lite 组件版本，避免降级到旧 `0.1.84`）；
+/// - `exe: ".../strata-q4-lite(.exe)"` → `".../strata(.exe)"`；
 /// - `env.STRATA_QWEN4_ON_MAIN` 直接删键（env 删空后连 `env` 一起移除）；
 /// - Qwen4 主引擎：旧 `--parallel N` → `--batch N`，顶层 `"parallel": N` → 主引擎 `--batch N`（显式已有 --batch 时不重复写）；
 /// - Qwen4 主引擎：剥离旧 `--vram-reserve`（保留 `--vram-reserve-mib`）；
@@ -516,7 +528,7 @@ pub(crate) fn migrate_legacy_qwen4_config_value(v: &mut serde_json::Value) -> bo
             .get("exe")
             .and_then(|s| s.as_str())
             .map(migrated_strata_exe)
-            .unwrap_or_else(|| "component:strata".to_string());
+            .unwrap_or_else(|| "component:strata-q4-lite".to_string());
         obj.insert("exe".to_string(), serde_json::Value::String(new_exe));
         // 旧 strata-q4-lite 只服务 Qwen4；若旧配置只靠 exe 标识型号（arch 为空），迁移后补回 arch，
         // 否则后续按主引擎规则保存/修复时会把 Qwen4 误判成其他兼容引擎，放回不支持的 --kv-offload/--turbo。
@@ -1215,13 +1227,11 @@ pub fn save_strata_vision_to_config(path: &Path, cfg: &StrataVisionConfig) -> st
     let args = json_arg_list(obj.get("args"));
     let user = json_arg_list(obj.get("user_args"));
     let eff = effective_args(&args, &user);
-    let is_nemochonk_vision = !obj.contains_key("vision") && strata_cfg_is_nemochonk_engine(obj);
-    let is_qwen4_vision = !obj.contains_key("vision")
+    let has_vision_obj = obj.get("vision").is_some_and(|v| v.is_object());
+    let is_nemochonk_vision = !has_vision_obj && strata_cfg_is_nemochonk_engine(obj);
+    let is_qwen4_vision = !has_vision_obj
         && !is_nemochonk_vision
-        && (obj
-            .get("arch")
-            .and_then(|a| a.as_str())
-            .is_some_and(|a| a.eq_ignore_ascii_case("qwen4exp_q4_lite"))
+        && (strata_cfg_is_qwen4_engine(obj)
             || obj.contains_key("ui_vision_device")
             || flag_value(&eff, "--vision")
                 .is_some_and(|s| !is_vision_mode_keyword(&s)));
@@ -1920,24 +1930,29 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
     let mtp_trim = extra.qwen4_mtp.trim();
     if is_nemochonk {
         obj.remove("qwen4_mtp");
+        const NEMO_DRAFT_FLAGS: &[&str] = &["--dmtp5", "--spec-pack", "--mtp-dir", "--mtp-gguf"];
         if mtp_trim.is_empty() {
             obj.remove("nemochonk_dmtp5");
-            set_group(&mut groups, "--dmtp5", None);
-            if flag_present(&args_list, "--dmtp5") {
-                set_group(&mut base_groups, "--dmtp5", None);
-                base_changed = true;
+            for f in NEMO_DRAFT_FLAGS {
+                set_group(&mut groups, f, None);
+                if flag_present(&args_list, f) {
+                    set_group(&mut base_groups, f, None);
+                    base_changed = true;
+                }
             }
         } else {
             obj.insert(
                 "nemochonk_dmtp5".to_string(),
                 serde_json::Value::String(mtp_trim.to_string()),
             );
-            set_group(&mut groups, "--dmtp5", None);
-            if flag_present(&args_list, "--dmtp5")
-                && flag_value(&args_list, "--dmtp5").as_deref() != Some(mtp_trim)
-            {
-                set_group(&mut base_groups, "--dmtp5", Some(mtp_trim.to_string()));
-                base_changed = true;
+            for f in NEMO_DRAFT_FLAGS {
+                set_group(&mut groups, f, None);
+                if flag_present(&args_list, f)
+                    && flag_value(&args_list, f).as_deref() != Some(mtp_trim)
+                {
+                    set_group(&mut base_groups, f, Some(mtp_trim.to_string()));
+                    base_changed = true;
+                }
             }
         }
     } else if mtp_cli_mode || mtp_trim.is_empty() {
@@ -2973,7 +2988,7 @@ pub(in crate::script) fn canonical_q4_lite_model_name_for_custom_cfg(
     let raw = std::fs::read_to_string(cfg_path).ok()?;
     let v = parse_json_str(&raw).ok()?;
     let obj = v.as_object()?;
-    if !strata_cfg_is_q4_lite_standalone(obj) {
+    if !strata_cfg_is_qwen4_engine(obj) || strata_cfg_is_inkling_engine(obj) {
         return None;
     }
     let mname = obj
@@ -3000,6 +3015,9 @@ pub(in crate::script) fn canonical_q4_lite_model_name_for_custom_cfg(
                 .map(|s| s.to_ascii_lowercase())
         })
         .unwrap_or_default();
+    if !model_fname.ends_with(".strata") {
+        return None;
+    }
     if matches!(
         model_fname.as_str(),
         "qwen4-35b-a3b-compact.strata"
@@ -3506,7 +3524,7 @@ mod strata_034_migration_tests {
         )
         .unwrap();
         assert!(migrate_legacy_qwen4_config_value(&mut v));
-        assert_eq!(v["exe"].as_str(), Some("component:strata"));
+        assert_eq!(v["exe"].as_str(), Some("component:strata-q4-lite"));
         assert_eq!(v["arch"].as_str(), Some("qwen4exp_q4_lite"), "只靠旧 exe 识别的 Qwen4 需补回 arch");
         let env = v["env"].as_object().unwrap();
         assert!(!env.contains_key("STRATA_QWEN4_ON_MAIN"));
@@ -3551,7 +3569,7 @@ mod strata_034_migration_tests {
         ));
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), original, "备份应为迁移前原文");
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(v["exe"].as_str(), Some("component:strata"));
+        assert_eq!(v["exe"].as_str(), Some("component:strata-q4-lite"));
         assert!(v.get("env").is_none(), "env 删空后连 env 一起移除");
         let user = json_arg_list(v.get("user_args"));
         assert_eq!(flag_value(&user, "--batch").as_deref(), Some("1"));
@@ -3640,7 +3658,7 @@ mod strata_034_migration_tests {
         save_strata_extra_to_config(&cfg, &extra).unwrap();
         let raw = std::fs::read_to_string(&cfg).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(v["exe"].as_str(), Some("component:strata"));
+        assert_eq!(v["exe"].as_str(), Some("component:strata-q4-lite"));
         let env = v["env"].as_object().unwrap();
         assert!(!env.contains_key("STRATA_QWEN4_ON_MAIN"), "退役 env 行应被跳过: {raw}");
         assert_eq!(env.get("SAYA_KEEP").and_then(|x| x.as_str()), Some("yes"));

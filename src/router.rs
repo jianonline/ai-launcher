@@ -53,6 +53,8 @@ struct RouterSnapshot {
     strata_bin: String,
     idle_unload_min: u32,
     resident_models: Vec<String>,
+    api_key: String,
+    lan_share: bool,
 }
 
 #[derive(Clone)]
@@ -198,7 +200,8 @@ impl RouterHandle {
         }
     }
 
-    /// 同步最新模型库、预设、引擎路径、空闲卸载阈值与常驻小模型列表。
+    /// 同步最新模型库、预设、引擎路径、空闲卸载阈值、常驻小模型列表与入站鉴权配置。
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_snapshot(
         &self,
         models: Vec<LlamaModel>,
@@ -207,6 +210,8 @@ impl RouterHandle {
         strata_bin: String,
         idle_unload_min: u32,
         resident_models: Vec<String>,
+        api_key: String,
+        lan_share: bool,
     ) {
         let mut g = self.inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
         g.models = models;
@@ -215,6 +220,8 @@ impl RouterHandle {
         g.strata_bin = strata_bin;
         g.idle_unload_min = idle_unload_min;
         g.resident_models = resident_models;
+        g.api_key = api_key;
+        g.lan_share = lan_share;
     }
 
     /// 主动清空活动模型记录（保留仍在运行的常驻小模型档位记录，避免启停普通模型误清常驻状态）。
@@ -443,7 +450,9 @@ fn maybe_idle_unload(inner: &RouterInner) {
     if !should_unload {
         return;
     }
-    let _guard = inner.launch_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_guard) = inner.launch_lock.try_lock() else {
+        return;
+    };
     if inner.in_flight.load(Ordering::SeqCst) > 0 {
         return;
     }
@@ -860,6 +869,7 @@ pub(crate) fn decode_chunked_bytes(raw: &[u8], max_bytes: usize) -> ChunkDecode 
     }
 }
 
+#[cfg(test)]
 pub(crate) fn try_decode_chunked_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     match decode_chunked_bytes(raw, MAX_BODY_BYTES) {
         ChunkDecode::Complete(v) => Some(v),
@@ -1519,6 +1529,59 @@ fn backend_http_ready(port: &str) -> bool {
     http_status_ready(&String::from_utf8_lossy(&buf[..n]))
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_request_api_key(headers: &[(String, String)]) -> Option<&str> {
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("authorization") {
+            let trimmed = v.trim();
+            if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                let tok = trimmed[7..].trim();
+                if !tok.is_empty() {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("x-api-key") {
+            let tok = v.trim();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
+fn check_inbound_auth(
+    headers: &[(String, String)],
+    expected_key: &str,
+    lan_share: bool,
+) -> Result<(), &'static str> {
+    let expected = expected_key.trim();
+    if expected.is_empty() {
+        return if lan_share {
+            Err("Router API key is required when LAN sharing is enabled")
+        } else {
+            Ok(())
+        };
+    }
+    match extract_request_api_key(headers) {
+        Some(got) if constant_time_eq(got.as_bytes(), expected.as_bytes()) => Ok(()),
+        _ => Err("Invalid or missing API key"),
+    }
+}
+
 fn handle_client(
     mut client: TcpStream,
     inner: Arc<RouterInner>,
@@ -1556,6 +1619,31 @@ fn handle_client(
         return;
     }
 
+    let is_anthropic = head.method == "POST"
+        && (path_only == "/v1/messages" || path_only == "/messages");
+
+    {
+        let snap_auth = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(msg) = check_inbound_auth(&head.headers, &snap_auth.api_key, snap_auth.lan_share) {
+            drop(snap_auth);
+            let err_json = if is_anthropic {
+                serde_json::json!({
+                    "type": "error",
+                    "error": {"type": "authentication_error", "message": msg}
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "error": {"message": msg, "type": "authentication_error", "code": "invalid_api_key"}
+                })
+                .to_string()
+            };
+            send_json_response(&mut client, "401 Unauthorized", &err_json);
+            push_router_log(&inner, path_only, "-", "-", false, false, 401, 0);
+            return;
+        }
+    }
+
     if head.method == "GET" && (path_only == "/v1/models" || path_only == "/models") {
         let models = inner
             .snapshot
@@ -1574,8 +1662,6 @@ fn handle_client(
     let _guard = InFlightGuard(&inner.in_flight);
 
     let snap = inner.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let is_anthropic = head.method == "POST"
-        && (path_only == "/v1/messages" || path_only == "/messages");
 
     let (anth_openai_body, anth_stream, req_model_raw) = if is_anthropic {
         match crate::router_anthropic::anthropic_to_openai_request(&body) {
@@ -1895,38 +1981,83 @@ pub(crate) fn proxy_to_backend(
     }
     req_buf.push_str("\r\n");
 
-    let mut full = Vec::with_capacity(req_buf.len() + body.len());
-    full.extend_from_slice(req_buf.as_bytes());
-    full.extend_from_slice(body);
-    upstream
-        .write_all(&full)
-        .and_then(|_| upstream.flush())
-        .map_err(|e| format!("write upstream failed: {}", e))?;
+    const COMBINED_WRITE_THRESHOLD: usize = 64 * 1024;
+    if body.is_empty() {
+        upstream.write_all(req_buf.as_bytes())
+    } else if req_buf.len() + body.len() <= COMBINED_WRITE_THRESHOLD {
+        let mut full = Vec::with_capacity(req_buf.len() + body.len());
+        full.extend_from_slice(req_buf.as_bytes());
+        full.extend_from_slice(body);
+        upstream.write_all(&full)
+    } else {
+        upstream
+            .write_all(req_buf.as_bytes())
+            .and_then(|_| upstream.write_all(body))
+    }
+    .and_then(|_| upstream.flush())
+    .map_err(|e| format!("write upstream failed: {}", e))?;
 
     let mut chunk = [0u8; 4096];
     let mut status_code: u16 = 200;
     let mut first_chunk = true;
     let mut status_buf: Vec<u8> = Vec::with_capacity(64);
     let mut status_parsed = false;
+    let mut skipping_1xx_body = false;
     loop {
         match upstream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 first_chunk = false;
                 if !status_parsed {
-                    let take = (64 - status_buf.len()).min(n);
-                    status_buf.extend_from_slice(&chunk[..take]);
-                    if status_buf.len() >= 64 || status_buf.contains(&b'\n') {
-                        let head_preview = String::from_utf8_lossy(&status_buf);
-                        if let Some(code) = head_preview
-                            .lines()
-                            .next()
-                            .and_then(|l| l.split_whitespace().nth(1))
-                            .and_then(|s| s.parse::<u16>().ok())
-                        {
-                            status_code = code;
+                    let mut slice = &chunk[..n];
+                    while !slice.is_empty() && !status_parsed {
+                        if skipping_1xx_body {
+                            if let Some(pos) = slice.windows(4).position(|w| w == b"\r\n\r\n") {
+                                skipping_1xx_body = false;
+                                status_buf.clear();
+                                slice = &slice[pos + 4..];
+                                continue;
+                            } else if slice.ends_with(b"\r\n") && status_buf.ends_with(b"\r\n") {
+                                skipping_1xx_body = false;
+                                status_buf.clear();
+                                break;
+                            } else {
+                                let tail_len = slice.len().min(4);
+                                status_buf.clear();
+                                status_buf.extend_from_slice(&slice[slice.len() - tail_len..]);
+                                break;
+                            }
                         }
-                        status_parsed = true;
+                        let take = (64 - status_buf.len()).min(slice.len());
+                        status_buf.extend_from_slice(&slice[..take]);
+                        if status_buf.len() >= 64 || status_buf.contains(&b'\n') {
+                            let head_preview = String::from_utf8_lossy(&status_buf);
+                            if let Some(code) = head_preview
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .and_then(|s| s.parse::<u16>().ok())
+                            {
+                                if (100..200).contains(&code) {
+                                    // 跳过 100 Continue / 103 Early Hints 等临时响应头，等待真实状态码
+                                    skipping_1xx_body = true;
+                                    status_buf.clear();
+                                    if let Some(pos) = slice.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        skipping_1xx_body = false;
+                                        slice = &slice[pos + 4..];
+                                    } else {
+                                        let tail_len = slice.len().min(4);
+                                        status_buf.extend_from_slice(&slice[slice.len() - tail_len..]);
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                status_code = code;
+                            }
+                            status_parsed = true;
+                        } else {
+                            break;
+                        }
                     }
                 }
                 if client.write_all(&chunk[..n]).is_err() || client.flush().is_err() {
@@ -2448,5 +2579,80 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(parsed["model"].as_str(), Some("Qwen4-35B"));
         assert!(strip_model_preset_in_json_body(raw, "Qwen4-35B@fast").is_none());
+    }
+
+    #[test]
+    fn test_check_inbound_auth_rules() {
+        let none: Vec<(String, String)> = vec![];
+        let bearer_ok = vec![("Authorization".into(), "Bearer sk-test-123".into())];
+        let bearer_bad = vec![("Authorization".into(), "Bearer sk-wrong".into())];
+        let bearer_lower = vec![("authorization".into(), "bearer sk-test-123".into())];
+        let x_ok = vec![("X-Api-Key".into(), "sk-test-123".into())];
+        let x_bad = vec![("x-api-key".into(), "sk-nope".into())];
+
+        // 本机模式未设置 Key -> 放行
+        assert!(check_inbound_auth(&none, "", false).is_ok());
+        // LAN 模式未设置 Key -> 拒绝（fail-closed）
+        assert!(check_inbound_auth(&none, "", true).is_err());
+        // 配置了 Key -> 必须匹配 Bearer 或 x-api-key
+        assert!(check_inbound_auth(&none, "sk-test-123", false).is_err());
+        assert!(check_inbound_auth(&bearer_bad, "sk-test-123", true).is_err());
+        assert!(check_inbound_auth(&x_bad, "sk-test-123", true).is_err());
+        assert!(check_inbound_auth(&bearer_ok, "sk-test-123", true).is_ok());
+        assert!(check_inbound_auth(&bearer_lower, "sk-test-123", true).is_ok());
+        assert!(check_inbound_auth(&x_ok, "sk-test-123", true).is_ok());
+    }
+
+    #[test]
+    fn test_handle_client_inbound_auth_http_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(RouterInner::new());
+        {
+            let mut g = inner.snapshot.lock().unwrap();
+            g.api_key = "sk-lan-secret".into();
+            g.lan_share = true;
+            g.models.push(mk_model("DemoModel", "demo.gguf", "llama"));
+        }
+        let handle = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            let inner = Arc::clone(&inner);
+            let port = port.clone();
+            move || {
+                for _ in 0..4 {
+                    let (sock, _) = listener.accept().unwrap();
+                    handle_client(sock, Arc::clone(&inner), Arc::clone(&stop), &port);
+                }
+            }
+        });
+        let send_req = |raw: &str| -> String {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            c.write_all(raw.as_bytes()).unwrap();
+            let mut buf = String::new();
+            c.read_to_string(&mut buf).unwrap();
+            buf
+        };
+        // 1) /health 免鉴权
+        let r_health = send_req("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(r_health.starts_with("HTTP/1.1 200 OK"), "{r_health}");
+        // 2) /v1/models 无 Key -> 401
+        let r_unauth = send_req("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(r_unauth.starts_with("HTTP/1.1 401 Unauthorized"), "{r_unauth}");
+        // 3) /v1/models 正确 Bearer -> 200
+        let r_ok = send_req(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer sk-lan-secret\r\n\r\n",
+        );
+        assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "{r_ok}");
+        assert!(r_ok.contains("DemoModel"), "{r_ok}");
+        // 4) /v1/messages 无 Key -> Anthropic 格式 401
+        let r_anth = send_req(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_anth.starts_with("HTTP/1.1 401 Unauthorized"), "{r_anth}");
+        assert!(r_anth.contains("authentication_error"), "{r_anth}");
+        handle.join().unwrap();
     }
 }

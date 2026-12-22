@@ -311,15 +311,19 @@ $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; \
 if ($p) { \
   $portPids = (Get-NetTCPConnection -LocalPort ([int]$p) -State Listen -ErrorAction SilentlyContinue).OwningProcess; \
   if ($portPids) { \
-    $ids += ($procs | Where-Object { $portPids -contains $_.ProcessId -and $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(llama-server|llama_server|strata|sd-server|sd\\.exe$)') -or ($_.Name -match '^ai-launcher' -and $_.CommandLine -and $_.CommandLine -match '--wrap') -or ($_.CommandLine -and $_.CommandLine -match '(llama-server|strata|server\\.py|comfyui|main\\.py|sd-server|serve_saya\\.py|diffusers|\\.gguf|\\.strata|--wrap)')) }).ProcessId \
+    $ids += ($procs | Where-Object { $portPids -contains $_.ProcessId -and $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(llama-server|llama_server|strata(-[a-z0-9_]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)') -or ($_.CommandLine -and $_.CommandLine -match '([/\\\\\"](llama-server|llama_server|strata|sd-server|serve_saya\\.py|server\\.py|main\\.py)(\\.exe)?([\\s\"]|$)|[\\s\"].*\\.(gguf|strata)([\\s\"]|$)|(^|\\s)--wrap(\\s|$))')) }).ProcessId \
   } \
 }; \
-if ($sp -or $lan) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(cmd|conhost|bash|sh|pythonw?|llama-server|strata|sd-server|sd)') -or ($_.Name -match '^ai-launcher' -and $_.CommandLine -match '--wrap')) -and $_.CommandLine -and (($sp -and $_.CommandLine.IndexOf($sp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($lan -and $_.CommandLine.IndexOf($lan, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }).ProcessId }; \
-if ($p) { $pr = '(^|\\s)--port(\\s+|=)' + [regex]::Escape($p) + '(\\s|$)'; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine -match '[/\\\\]main\\.py(\\s|\"|$)' -and $_.CommandLine -match $pr }).ProcessId }; \
+if ($sp -or $lan) { $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and (($_.Name -match '^(cmd|conhost|bash|sh|pythonw?|llama-server|llama_server|strata(-[a-z0-9_]+)?|sd-server|sd)(\\.exe)?$') -or ($_.Name -match '^ai-launcher(\\.exe)?$' -and $_.CommandLine -match '(^|\\s)--wrap(\\s|$)')) -and $_.CommandLine -and (($sp -and $_.CommandLine.IndexOf($sp, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or ($lan -and $_.CommandLine.IndexOf($lan, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) }).ProcessId }; \
+if ($p -and $env:AI_STOP_KIND -eq 'sd') { $pr = '(^|\\s)--port(\\s+|=)' + [regex]::Escape($p) + '(\\s|$)'; $ids += ($procs | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $selfPid -and $_.Name -like 'python*' -and $_.CommandLine -and $_.CommandLine -match '[/\\\\]main\\.py(\\s|\"|$)' -and $_.CommandLine -match $pr }).ProcessId }; \
 $ids | Where-Object { $_ -and $_ -ne $PID -and $_ -ne $selfPid } | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }";
             let mut cmd = crate::proc::hidden(sys_tool("powershell"));
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
             cmd.env("AI_SELF_PID", std::process::id().to_string());
+            cmd.env(
+                "AI_STOP_KIND",
+                if s.kind == ScriptKind::Sd { "sd" } else { "" },
+            );
             if port.is_empty() {
                 cmd.env_remove("AI_STOP_PORT");
             } else {

@@ -7,7 +7,13 @@ use egui_phosphor::regular as icons;
 pub(super) fn resolve_chat_bearer(strata_target: Option<&UsageStrata>, port: &str) -> Option<String> {
     match strata_target {
         Some(UsageStrata::Script(sc)) => {
-            script::resolve_strata_api_key(sc).or_else(|| script::port_api_key_for(port))
+            script::resolve_strata_api_key(sc).or_else(|| {
+                if script::script_has_no_api_key(&sc.read_content()) {
+                    None
+                } else {
+                    script::port_api_key_for(port)
+                }
+            })
         }
         Some(UsageStrata::ModelPreset {
             cache_id,

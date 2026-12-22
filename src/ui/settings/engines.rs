@@ -517,9 +517,9 @@ impl App {
                     }
                     if e.shape == "q4_lite" {
                         if script::engine_has_standalone_q4_lite(e) {
-                            theme::chip(ui, i18n::t("独立分引擎（仅 AMD HIP / 旧版）"), warn_col);
+                            theme::chip(ui, i18n::t("旧版独立二进制"), warn_col);
                         } else {
-                            theme::chip(ui, i18n::t("已并入主引擎"), ok_col);
+                            theme::chip(ui, i18n::t("q4_lite 包 · strata"), ok_col);
                         }
                     }
                     if !e.component_id.is_empty() {
@@ -572,9 +572,9 @@ impl App {
             }
             if has_primary || has_standalone_q4 {
                 let merge_note = if has_standalone_q4 {
-                    i18n::t("检测到旧版 strata-q4-lite 独立引擎（旧版 AMD HIP 安装的遗留文件）；Strata 0.2.34 起已全平台移除该二进制与 STRATA_QWEN4_ON_MAIN，Qwen4 统一由主引擎 strata 运行，旧文件可删除，相关配置会自动迁移。")
+                    i18n::t("检测到旧版 strata-q4-lite 独立二进制（遗留安装文件）；Strata 0.2.34+ 已移除该二进制与 STRATA_QWEN4_ON_MAIN，Qwen4 改用新版 strata（仍通过 component:strata-q4-lite 形状包分发），相关配置会自动迁移。")
                 } else {
-                    i18n::t("Strata 0.2.34+ 全平台（含 AMD HIP）Qwen4 统一固定走主引擎 strata（0.2.35/0.2.36 仍使用 q4_lite 几何包名分发 AMD/Mac 新版 strata，旧独立 strata-q4-lite 二进制与 STRATA_QWEN4_ON_MAIN 已移除）；NemoChonk-Nano-95B-A7B 使用专用分引擎 strata-nemochonk。")
+                    i18n::t("Strata 0.2.34–0.2.37 已移除旧独立 strata-q4-lite 二进制与 STRATA_QWEN4_ON_MAIN，但 Qwen4 仍通过 component:strata-q4-lite 形状包分发新版 strata.exe（如 0.1.89）；配置中会保留 component:strata-q4-lite，避免误降级到旧版 components/engine。NemoChonk-Nano-95B-A7B 使用专用分引擎 strata-nemochonk。")
                 };
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
@@ -671,6 +671,7 @@ impl App {
             let blue = theme::readable_accent(egui::Color32::from_rgb(120, 170, 255), dark);
             let amber = warn_col;
             let green = ok_col;
+            if !latest.engine_installed.is_empty() || !latest.engine_offered.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.add_sized(
                     [86.0, 18.0],
@@ -708,6 +709,65 @@ impl App {
                     );
                 }
             });
+            }
+            for se in &latest.shape_engines {
+                let label = if !se.title.trim().is_empty() {
+                    se.title.clone()
+                } else {
+                    system::strata_shape_display_name(&se.shape)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_sized(
+                        [130.0, 18.0],
+                        egui::Label::new(egui::RichText::new(label).weak().size(11.5)).wrap(),
+                    );
+                    let ins_empty = se.installed.trim().is_empty();
+                    let ins = if ins_empty {
+                        i18n::t("未安装")
+                    } else {
+                        se.installed.as_str()
+                    };
+                    ui.label(egui::RichText::new(ins).strong().size(FONT_BODY));
+                    ui.label(egui::RichText::new("→").weak().size(FONT_BODY));
+                    if ins_empty {
+                        ui.label(
+                            egui::RichText::new(&se.offered)
+                                .color(blue)
+                                .strong()
+                                .size(FONT_BODY),
+                        );
+                        ui.label(
+                            egui::RichText::new(i18n::t("（可安装）"))
+                                .color(blue)
+                                .size(FONT_HINT),
+                        );
+                    } else if se.outdated() {
+                        ui.label(
+                            egui::RichText::new(&se.offered)
+                                .color(amber)
+                                .strong()
+                                .size(FONT_BODY),
+                        );
+                        ui.label(
+                            egui::RichText::new(i18n::t("（有更新）"))
+                                .color(amber)
+                                .size(FONT_HINT),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(&se.offered)
+                                .color(green)
+                                .strong()
+                                .size(FONT_BODY),
+                        );
+                        ui.label(
+                            egui::RichText::new(i18n::t("（已是最新）"))
+                                .color(green)
+                                .size(FONT_HINT),
+                        );
+                    }
+                });
+            }
             if !latest.control_installed.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.add_sized(

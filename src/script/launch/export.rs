@@ -247,10 +247,10 @@ pub(crate) fn export_model_to_script_with_strata_entry(
                     *a = a.replace(['\r', '\n'], "");
                 }
             }
-            // Windows batch：字面 % 转义（占位符替换在后，不受影响）
+            // Windows batch：`call "%STRATA%" ...` 会做两轮 % 展开，字面 % 须四倍转义（占位符替换在后，不受影响）
             if is_win {
                 for a in &mut args {
-                    *a = a.replace('%', "%%");
+                    *a = a.replace('%', "%%%%");
                 }
             }
             let mut replace_next_access = false;

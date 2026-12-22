@@ -2011,11 +2011,12 @@ fn test_q4_lite_strips_incompatible_kv_offload_and_resident_flags() {
         .iter()
         .filter_map(|x| x.as_str().map(str::to_string))
         .collect();
-    // Strata 0.2.34：迁移为主引擎 strata 后，并发槽改写成 --batch；主引擎支持 --kv-resident，予以保留
+    // Strata 0.2.34–0.2.37：旧独立程序引用迁移为保留 q4_lite 形状组件的 `component:strata-q4-lite`
+    // （避免在 0.2.37 下把 Qwen4 0.1.89 误降级到旧版 components/engine 0.1.84）；并发槽改写成 --batch；主引擎支持 --kv-resident，予以保留
     assert_eq!(
         reloaded["exe"].as_str(),
-        Some("component:strata"),
-        "旧 q4-lite exe 应迁移为主引擎"
+        Some("component:strata-q4-lite"),
+        "旧 strata-q4-lite 独立程序引用应迁为 component:strata-q4-lite"
     );
     assert_eq!(
         uargs,
@@ -2025,6 +2026,27 @@ fn test_q4_lite_strips_incompatible_kv_offload_and_resident_flags() {
     assert!(
         !tune::repair_incompatible_strata_config_args(&q4_cfg),
         "清理完成后二次调用应幂等返回 false"
+    );
+
+    // Strata 0.2.37：已使用 `component:strata-q4-lite`（q4_lite 0.1.89 形状包）的配置绝不能被改写为 `component:strata`
+    let q4_0237_cfg = td.join("strata-qwen4-35b-a3b-gsq-rco-q4_k_s.json");
+    let q4_0237_json = serde_json::json!({
+        "exe": "component:strata-q4-lite",
+        "arch": "qwen4exp_q4_lite",
+        "args": ["--pack", "E:/p", "--native", "E:/m/t.gguf", "--kv", "int8", "--max-context", "262144"],
+        "user_args": ["--vram-reserve-mib", "512"],
+        "port": 8080,
+        "state_epoch": 2
+    });
+    std::fs::write(&q4_0237_cfg, serde_json::to_string_pretty(&q4_0237_json).unwrap()).unwrap();
+    assert!(!tune::strata_cfg_uses_legacy_q4_lite(&q4_0237_cfg));
+    assert!(!tune::repair_incompatible_strata_config_args(&q4_0237_cfg));
+    let q4_0237_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&q4_0237_cfg).unwrap()).unwrap();
+    assert_eq!(
+        q4_0237_after["exe"].as_str(),
+        Some("component:strata-q4-lite"),
+        "component:strata-q4-lite 必须保留以指向 0.2.37 q4_lite 0.1.89"
     );
 
     // 后续调用 save_strata_params_to_config 即使带 Inkling 参数也绝不能写回 q4-lite user_args
@@ -2149,6 +2171,141 @@ fn test_canonical_q4_lite_model_name_for_custom_cfg() {
     std::fs::write(&ink_cfg, serde_json::to_string_pretty(&ink_json).unwrap()).unwrap();
     assert_eq!(tune::canonical_q4_lite_model_name_for_custom_cfg(&ink_cfg), None);
 
+    let _ = std::fs::remove_dir_all(&td);
+}
+
+#[test]
+fn test_strata_0237_qwen4_catalog_builds_detection() {
+    use tune::identify_strata_series_from_fields;
+
+    let abl_q4 = identify_strata_series_from_fields(
+        "qwen4exp_q4_lite",
+        "component:strata-q4-lite",
+        "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-abliterated",
+        "E:/models/Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-abliterated-00001-of-00002.gguf",
+    )
+    .expect("应识别 GSQ-RCO-Q4_K_S-abliterated");
+    assert_eq!(abl_q4.cli_build, Some("GSQ-RCO-Q4_K_S-abliterated"));
+
+    for build in [
+        "AD-Uncensored-IQ2_XXS",
+        "AD-Uncensored-IQ2_XS",
+        "AD-Uncensored-IQ3_S",
+        "AD-Uncensored-IQ4_XS",
+        "AD-Uncensored-Q4_K_M",
+        "AD-Uncensored-Q5_K_M",
+        "AD-Uncensored-Q6_K",
+        "AD-Uncensored-Q8_0",
+    ] {
+        let si = identify_strata_series_from_fields(
+            "qwen4exp_q4_lite",
+            "component:strata-q4-lite",
+            &format!("Qwen4-35B-A3B-{build}"),
+            "",
+        )
+        .expect("应识别 AtomicChat Uncensored v6 构建");
+        assert_eq!(si.cli_build, Some(build), "构建档位识别不匹配: {build}");
+    }
+}
+
+#[test]
+fn test_audit_strata_fixes_canonical_ctx_vision_null_and_nemochonk_sync() {
+    let Some(td) = test_tmp_dir("audit_strata_fixes") else {
+        return;
+    };
+
+    // 1. canonical_q4_lite_model_name_for_custom_cfg 在迁移后的 component:strata-q4-lite 上仍须生效，且不误伤 GGUF
+    let custom_strata = td.join("custom-q4.json");
+    std::fs::write(
+        &custom_strata,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "exe": "component:strata-q4-lite",
+            "arch": "qwen4exp_q4_lite",
+            "model_name": "qwen4-35b-a3b-custom-balanced",
+            "args": ["--model", "E:/m/custom-abliterated.strata", "--ple-gguf", "E:/m/ple.gguf"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        tune::canonical_q4_lite_model_name_for_custom_cfg(&custom_strata).as_deref(),
+        Some("qwen4-35b-a3b-balanced")
+    );
+
+    // 2. default_ctx_flag 对带 --ple-gguf 的 .strata 配置应选择 --max-ctx 而非 --max-context
+    let mut sp = load_strata_params_from_config(&custom_strata).unwrap();
+    sp.context = "64k".into();
+    save_strata_params_to_config(&custom_strata, &sp).unwrap();
+    let saved_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&custom_strata).unwrap()).unwrap();
+    let uargs: Vec<&str> = saved_v["user_args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(
+        uargs.windows(2).any(|w| w[0] == "--max-ctx" && w[1] == "65536"),
+        "带 --ple-gguf 的 .strata 配置应写 --max-ctx: {uargs:?}"
+    );
+
+    // 3. save_strata_vision_to_config 遇到 "vision": null 不应误落旧版 vision 对象分支
+    let vis_null = td.join("q4-vis-null.json");
+    std::fs::write(
+        &vis_null,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "exe": "component:strata-q4-lite",
+            "vision": null,
+            "args": ["--model", "E:/m/balanced.strata"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    save_strata_vision_to_config(
+        &vis_null,
+        &StrataVisionConfig {
+            enabled: true,
+            mmproj: "E:/m/vis.strata".into(),
+            gpu: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let vis_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&vis_null).unwrap()).unwrap();
+    assert!(!vis_v["vision"].is_object(), "不应将 vision: null 改写为旧版 vision 对象");
+    assert_eq!(vis_v["ui_vision_device"].as_str(), Some("cpu"));
+
+    // 4. NemoChonk save_strata_extra_to_config 同步 --spec-pack
+    let nemo = td.join("nemo-spec-pack.json");
+    std::fs::write(
+        &nemo,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "exe": "component:strata-nemochonk",
+            "arch": "nemochonk",
+            "args": ["--model", "E:/m/nemo.strata", "--spec-pack", "E:/m/old-dmtp5.strata"],
+            "args_written": ["--model", "E:/m/nemo.strata", "--spec-pack", "E:/m/old-dmtp5.strata"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut ex = load_strata_extra_from_config(&nemo).unwrap();
+    assert_eq!(ex.qwen4_mtp, "E:/m/old-dmtp5.strata");
+    ex.qwen4_mtp = "E:/m/new-dmtp5.strata".into();
+    save_strata_extra_to_config(&nemo, &ex).unwrap();
+    let nemo_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&nemo).unwrap()).unwrap();
+    assert_eq!(nemo_v["nemochonk_dmtp5"].as_str(), Some("E:/m/new-dmtp5.strata"));
+    let nargs: Vec<&str> = nemo_v["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(
+        nargs.windows(2).any(|w| w[0] == "--spec-pack" && w[1] == "E:/m/new-dmtp5.strata"),
+        "args 中 --spec-pack 应同步更新: {nargs:?}"
+    );
     let _ = std::fs::remove_dir_all(&td);
 }
 

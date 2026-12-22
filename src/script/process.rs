@@ -437,16 +437,19 @@ fn collect_protected_ports(remaining_keys: &[String]) -> std::collections::HashS
 /// 停止由本启动器拉起的对话类脚本（scripts/llama 与 scripts/strata），避免统一路由冷启模型库模型时发生显存 OOM 或端口冲突。
 pub fn kill_owned_dialog_script_pids() -> bool {
     let (pids, remaining_keys, snap) = {
-        let mut g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<String> = g
-            .keys()
-            .filter(|k| {
-                !k.starts_with("m:")
-                    && !k.starts_with("tune:")
-                    && is_dialog_script_path(Path::new(k))
-            })
-            .cloned()
+        let candidates: Vec<String> = {
+            let g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
+            g.keys()
+                .filter(|k| !k.starts_with("m:") && !k.starts_with("tune:"))
+                .cloned()
+                .collect()
+        };
+        // 在锁外执行脚本文件内容探测，避免慢盘阻塞 launch_pid_alive()
+        let keys: Vec<String> = candidates
+            .into_iter()
+            .filter(|k| is_dialog_script_path(Path::new(k)))
             .collect();
+        let mut g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for k in keys {
             if let Some(p) = g.remove(&k) {
@@ -1846,11 +1849,10 @@ pub fn model_loading(model: &crate::model_store::LlamaModel, procs: &str) -> boo
     // 自愈：有记录的启动 PID 但已死、且已过 4 秒「在途」窗口、端口也未监听（上面
     // model_running==false 已保证）——说明引擎在 400ms 早退检测之后悄悄退出，mark 没有任何
     // 路径清理。立即清掉 mark/override 并结束「加载中」，别让 UI 卡满 90 秒。
-    let has_dead_pid = launch_pids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&key)
-        && !launch_pid_alive(&key)
+    let has_dead_pid = {
+        let g = launch_pids().lock().unwrap_or_else(|e| e.into_inner());
+        g.contains_key(&key)
+    } && !launch_pid_alive(&key)
         && !launch_in_flight(&key);
     if has_dead_pid {
         clear_launch_pid(&key);

@@ -616,12 +616,16 @@ pub fn auto_fix_model_issue(
             }
         }
         ModelHealthKind::StrataConfigDrift => {
-            if let Some(cfg_path) = script::find_installed_strata_config_for_model(&m.path, strata_bin) {
-                let sp = script::model_params_to_strata_params(&m.params);
-                if script::save_strata_params_to_config(&cfg_path, &sp).is_ok() {
-                    invalidate_strata_cfg_companions_cache(&cfg_path);
-                    invalidate_matched_strata_cfg_cache();
-                    changed = true;
+            if !active_names.contains(&m.name) {
+                if let Some(cfg_path) =
+                    script::find_installed_strata_config_for_model(&m.path, strata_bin)
+                {
+                    let sp = script::model_params_to_strata_params(&m.params);
+                    if script::save_strata_params_to_config(&cfg_path, &sp).is_ok() {
+                        invalidate_strata_cfg_companions_cache(&cfg_path);
+                        invalidate_matched_strata_cfg_cache();
+                        changed = true;
+                    }
                 }
             }
         }

@@ -3,7 +3,7 @@
 use super::*;
 use super::proc_gpu::{parse_macos_gpu_stats, parse_macos_ps, parse_macos_vm_stat, parse_windows_fallback_gpu, parse_windows_gpu_csv, resolve_linux_gpu_status, smooth_windows_gpu_util};
 use super::strata::{infer_strata_root, parse_strata_version, version_from_dir};
-use super::update_net::{extract_json_string, is_valid_firewall_port_range, json_path_num, json_path_str, parse_ifconfig_ipv4, pick_platform_asset};
+use super::update_net::{extract_json_string, is_valid_firewall_port_range, json_path_num, json_path_str, parse_ifconfig_ipv4, parse_strata_feed_check, pick_platform_asset};
 
 #[cfg(test)]
 mod core_tests {
@@ -55,6 +55,52 @@ mod core_tests {
             Some("0.2.23")
         );
         assert_eq!(json_path_num(json, "\"sequence\""), Some(139));
+    }
+
+    #[test]
+    fn test_parse_strata_feed_check_shape_engines() {
+        let json = r#"{
+            "schema_version": 1,
+            "ok": true,
+            "feed": {"sequence": 163, "channel": "stable"},
+            "engine": {"installed": {"version": "0.1.84"}, "offered": {"version": "0.1.84"}},
+            "shape_engines": [
+                {"shape": "inkling2", "component": "strata-inkling", "title": "inkling2", "installed": "0.1.83", "offered": "0.1.83"},
+                {"shape": "nemochonk", "component": "strata-nemochonk", "title": "NemoChonk-Nano-95B-A7B", "installed": "0.1.88", "offered": "0.1.88"},
+                {"shape": "q4_lite", "component": "strata-q4-lite", "title": "Qwen4-35B-A3B", "installed": "0.1.84", "offered": "0.1.89"}
+            ],
+            "control": {"installed": "0.1.89", "offered": "0.1.89"},
+            "app": {"installed": null, "offered": "0.2.37"}
+        }"#;
+        let parsed = parse_strata_feed_check(json).expect("应成功解析 shape_engines");
+        assert_eq!(parsed.feed_sequence, 163);
+        assert_eq!(parsed.engine_installed, "0.1.84");
+        assert_eq!(parsed.engine_offered, "0.1.84");
+        assert!(!parsed.engine_outdated());
+        assert_eq!(parsed.shape_engines.len(), 3);
+        let q4 = parsed
+            .shape_engines
+            .iter()
+            .find(|s| s.shape == "q4_lite")
+            .expect("应包含 q4_lite");
+        assert_eq!(q4.title, "Qwen4-35B-A3B");
+        assert_eq!(q4.installed, "0.1.84");
+        assert_eq!(q4.offered, "0.1.89");
+        assert!(q4.outdated());
+
+        // 带前导告警文本 + 对象形式版本号时仍须完整解析 shape_engines
+        let noisy = format!(
+            "warning: feed mirror slow, retrying\n{}\n",
+            json.replace("\"offered\": \"0.1.89\"", "\"offered\": {\"version\": \"0.1.90\"}")
+        );
+        let parsed2 = parse_strata_feed_check(&noisy).expect("应容忍前导非 JSON 行");
+        assert_eq!(parsed2.shape_engines.len(), 3);
+        let q4_2 = parsed2
+            .shape_engines
+            .iter()
+            .find(|s| s.shape == "q4_lite")
+            .unwrap();
+        assert_eq!(q4_2.offered, "0.1.90");
     }
 
     #[test]

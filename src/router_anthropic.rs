@@ -512,14 +512,96 @@ fn connect_and_post_openai(
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", openai_body.len()));
 
-    let mut full = Vec::with_capacity(req.len() + openai_body.len());
-    full.extend_from_slice(req.as_bytes());
-    full.extend_from_slice(openai_body);
-    upstream
-        .write_all(&full)
-        .and_then(|_| upstream.flush())
-        .map_err(|e| format!("write upstream failed: {}", e))?;
+    const COMBINED_WRITE_THRESHOLD: usize = 64 * 1024;
+    if openai_body.is_empty() {
+        upstream.write_all(req.as_bytes())
+    } else if req.len() + openai_body.len() <= COMBINED_WRITE_THRESHOLD {
+        let mut full = Vec::with_capacity(req.len() + openai_body.len());
+        full.extend_from_slice(req.as_bytes());
+        full.extend_from_slice(openai_body);
+        upstream.write_all(&full)
+    } else {
+        upstream
+            .write_all(req.as_bytes())
+            .and_then(|_| upstream.write_all(openai_body))
+    }
+    .and_then(|_| upstream.flush())
+    .map_err(|e| format!("write upstream failed: {}", e))?;
     Ok(upstream)
+}
+
+/// 按 HTTP/1.1 `Transfer-Encoding: chunked` / `Content-Length` 精确读取响应体（Keep-Alive 友好，避免读到 EOF 挂死 600s）。
+fn read_http_body_framed<R: Read>(
+    mut reader: R,
+    mut left_over: Vec<u8>,
+    hdr_str: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let is_chunked = crate::router::headers_have_chunked(hdr_str);
+    let content_length = hdr_str.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            v.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    let mut body_buf: Vec<u8> = Vec::new();
+    if is_chunked {
+        let chained = std::io::Cursor::new(left_over).chain(&mut reader);
+        let mut chunk_reader = crate::router::ChunkedReader::new(chained);
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = chunk_reader
+                .read(&mut chunk)
+                .map_err(|e| format!("read upstream chunked failed: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            if body_buf.len() + n > max_bytes {
+                return Err("Upstream response too large".into());
+            }
+            body_buf.extend_from_slice(&chunk[..n]);
+            if chunk_reader.is_complete() {
+                break;
+            }
+        }
+        if !chunk_reader.is_complete() {
+            return Err("Upstream returned invalid chunked HTTP body".into());
+        }
+        Ok(body_buf)
+    } else if let Some(cl) = content_length {
+        if cl > max_bytes {
+            return Err("Upstream response too large".into());
+        }
+        if left_over.len() >= cl {
+            left_over.truncate(cl);
+            Ok(left_over)
+        } else {
+            let need = cl - left_over.len();
+            body_buf = left_over;
+            body_buf.reserve(need);
+            reader
+                .take(need as u64)
+                .read_to_end(&mut body_buf)
+                .map_err(|e| format!("read upstream failed: {}", e))?;
+            Ok(body_buf)
+        }
+    } else {
+        if left_over.len() > max_bytes {
+            return Err("Upstream response too large".into());
+        }
+        body_buf = left_over;
+        let remain = (max_bytes - body_buf.len()) as u64 + 1;
+        reader
+            .take(remain)
+            .read_to_end(&mut body_buf)
+            .map_err(|e| format!("read upstream failed: {}", e))?;
+        if body_buf.len() > max_bytes {
+            return Err("Upstream response too large".into());
+        }
+        Ok(body_buf)
+    }
 }
 
 /// 非流式 Anthropic `/v1/messages` 代理转发。
@@ -530,43 +612,52 @@ pub(crate) fn proxy_anthropic_non_stream(
     bearer: Option<&str>,
     req_model: &str,
 ) -> Result<u16, String> {
-    let upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
-    let mut raw = Vec::new();
-    upstream
-        .take((MAX_ANTH_NON_STREAM_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read upstream failed: {}", e))?;
-    if raw.len() > MAX_ANTH_NON_STREAM_BYTES {
-        return Err("Upstream response too large".into());
-    }
-    let mut rest = raw.as_slice();
-    let (hdr_str, status_code, body_slice) = loop {
-        let Some(hdr_end) = rest.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err("Upstream returned invalid HTTP response".into());
-        };
-        let hdr_cow = String::from_utf8_lossy(&rest[..hdr_end]);
-        let code = hdr_cow
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(502);
-        let after = &rest[hdr_end + 4..];
-        if (100..200).contains(&code) {
-            rest = after;
-            continue;
+    let mut upstream = connect_and_post_openai(backend_port, openai_body, bearer)?;
+    let mut raw_hdr = Vec::with_capacity(512);
+    let mut left_over: Vec<u8> = Vec::new();
+    let (hdr_str, status_code) = {
+        let mut tmp = [0u8; 4096];
+        let mut off = 0usize;
+        loop {
+            if let Some(pos) = raw_hdr[off..].windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr_end = off + pos;
+                let hdr_cow = String::from_utf8_lossy(&raw_hdr[..hdr_end]);
+                let code = hdr_cow
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(502);
+                let after_start = hdr_end + 4;
+                if (100..200).contains(&code) {
+                    let rem = raw_hdr.split_off(after_start);
+                    raw_hdr = rem;
+                    off = 0;
+                    continue;
+                }
+                left_over.extend_from_slice(&raw_hdr[after_start..]);
+                break (hdr_cow.into_owned(), code);
+            }
+            if raw_hdr.len() >= MAX_ANTH_NON_STREAM_BYTES {
+                return Err("Upstream response headers too large".into());
+            }
+            let n = upstream
+                .read(&mut tmp)
+                .map_err(|e| format!("read upstream failed: {}", e))?;
+            if n == 0 {
+                return Err("Upstream returned invalid HTTP response".into());
+            }
+            off = raw_hdr.len().saturating_sub(3);
+            raw_hdr.extend_from_slice(&tmp[..n]);
         }
-        break (hdr_cow.into_owned(), code, after);
     };
-    let is_chunked = crate::router::headers_have_chunked(&hdr_str);
-    let decoded_body;
-    let body_bytes = if is_chunked {
-        decoded_body = crate::router::try_decode_chunked_bytes(body_slice)
-            .ok_or_else(|| "Upstream returned invalid chunked HTTP body".to_string())?;
-        decoded_body.as_slice()
-    } else {
-        body_slice
-    };
+    let body_buf = read_http_body_framed(
+        &mut upstream,
+        left_over,
+        &hdr_str,
+        MAX_ANTH_NON_STREAM_BYTES,
+    )?;
+    let body_bytes = body_buf.as_slice();
 
     if !(200..300).contains(&status_code) {
         let err_json = serde_json::json!({
@@ -943,13 +1034,22 @@ fn translate_openai_sse_stream<R: BufRead, W: Write>(
                                                 && pending_tool_ids.is_empty()
                                                 && pending_tool_args.is_empty());
                                         if starts_new {
-                                            last_any.map(|k| k + 1).unwrap_or(0)
+                                            last_any.map(|k| k.saturating_add(1)).unwrap_or(0)
                                         } else {
                                             last_any.unwrap_or(0)
                                         }
                                     }
                                 }
                             };
+                            const MAX_SSE_TOOL_CALLS: usize = 128;
+                            if tool_blocks.len() + pending_tool_ids.len() + pending_tool_args.len()
+                                >= MAX_SSE_TOOL_CALLS * 3
+                                && !tool_blocks.contains_key(&oa_idx)
+                                && !pending_tool_ids.contains_key(&oa_idx)
+                                && !pending_tool_args.contains_key(&oa_idx)
+                            {
+                                continue;
+                            }
                             if let Some(id_str) = id_opt {
                                 tool_id_to_oa_idx.insert(id_str.to_string(), oa_idx);
                                 if !tool_blocks.contains_key(&oa_idx) {
@@ -1155,15 +1255,9 @@ pub(crate) fn proxy_anthropic_stream(
         }
         break (code, hdrs);
     };
-    let is_chunked = crate::router::headers_have_chunked(&resp_headers);
-    let mut body_reader: Box<dyn BufRead> = if is_chunked {
-        Box::new(BufReader::new(crate::router::ChunkedReader::new(reader)))
-    } else {
-        Box::new(reader)
-    };
     if !(200..300).contains(&status_code) {
-        let mut err_bytes = Vec::new();
-        let _ = body_reader.take(64 * 1024).read_to_end(&mut err_bytes);
+        let err_bytes = read_http_body_framed(reader, Vec::new(), &resp_headers, 64 * 1024)
+            .unwrap_or_default();
         let err_body = String::from_utf8_lossy(&err_bytes);
         let err_json = serde_json::json!({
             "type": "error",
@@ -1180,6 +1274,12 @@ pub(crate) fn proxy_anthropic_stream(
         let _ = client.flush();
         return Ok(status_code);
     }
+    let is_chunked = crate::router::headers_have_chunked(&resp_headers);
+    let mut body_reader: Box<dyn BufRead> = if is_chunked {
+        Box::new(BufReader::new(crate::router::ChunkedReader::new(reader)))
+    } else {
+        Box::new(reader)
+    };
 
     let sse_hdr = "HTTP/1.1 200 OK\r\n\
                    Content-Type: text/event-stream; charset=utf-8\r\n\
@@ -1693,5 +1793,41 @@ mod tests {
         let (body, _, _) = anthropic_to_openai_request(req).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["parallel_tool_calls"], false);
+    }
+
+    #[test]
+    fn test_read_http_body_framed_content_length_and_chunked_without_eof() {
+        // 用永不 EOF 的流（模拟 Keep-Alive 后端），确认精确按 Content-Length 和 chunked 停止读取
+        struct HangAfter<'a>(&'a [u8]);
+        impl Read for HangAfter<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.0.is_empty() {
+                    let n = buf.len().min(self.0.len());
+                    buf[..n].copy_from_slice(&self.0[..n]);
+                    self.0 = &self.0[n..];
+                    Ok(n)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "must not read past framed body",
+                    ))
+                }
+            }
+        }
+
+        let hdr_cl = "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\n";
+        let got_cl = read_http_body_framed(HangAfter(b"rld"), b"hello wo".to_vec(), hdr_cl, 1024)
+            .unwrap();
+        assert_eq!(got_cl, b"hello world");
+
+        let hdr_ck = "HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n";
+        let got_ck = read_http_body_framed(
+            HangAfter(b"world\r\n0\r\n\r\n"),
+            b"6\r\nhello \r\n5\r\n".to_vec(),
+            hdr_ck,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(got_ck, b"hello world");
     }
 }

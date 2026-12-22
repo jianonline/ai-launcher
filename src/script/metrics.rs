@@ -1626,11 +1626,7 @@ pub fn quick_chat_messages_test(
         "stream": false
     })
     .to_string();
-    let fallback_key = port_api_key(p);
-    let eff_bearer = bearer
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .or(fallback_key.as_deref());
+    let eff_bearer = bearer.map(str::trim).filter(|k| !k.is_empty());
     let auth_hdr = match eff_bearer
         .map(|k| k.trim().replace(['\r', '\n'], ""))
         .filter(|k| !k.is_empty())
@@ -1781,11 +1777,7 @@ pub fn quick_chat_bench_stream(
         "stream_options": {"include_usage": true}
     })
     .to_string();
-    let fallback_key = port_api_key(p);
-    let eff_bearer = bearer
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .or(fallback_key.as_deref());
+    let eff_bearer = bearer.map(str::trim).filter(|k| !k.is_empty());
     let auth_hdr = match eff_bearer
         .map(|k| k.trim().replace(['\r', '\n'], ""))
         .filter(|k| !k.is_empty())
@@ -2255,11 +2247,7 @@ pub fn stream_chat_completion(
     )
     .to_string();
 
-    let fallback_key = port_api_key(p);
-    let eff_bearer = bearer
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .or(fallback_key.as_deref());
+    let eff_bearer = bearer.map(str::trim).filter(|k| !k.is_empty());
     let auth_hdr = match eff_bearer
         .map(|k| k.trim().replace(['\r', '\n'], ""))
         .filter(|k| !k.is_empty())

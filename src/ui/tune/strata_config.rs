@@ -88,7 +88,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(i18n::t(
-                                "此配置仍指向旧版 strata-q4-lite；Strata 0.2.34 起全平台（含 AMD）只保留主引擎 strata，保存、调优或启动时会自动迁移（先备份为 .bak）",
+                                "此配置仍指向旧版独立 strata-q4-lite 二进制；Strata 0.2.34+ 已改为同包内 strata.exe（保留 component:strata-q4-lite 引用以防降级），保存、调优或启动时会自动迁移（先备份为 .bak）",
                             ))
                             .size(11.5)
                             .color(theme::readable_accent(theme::WARN, th.dark)),
@@ -217,14 +217,13 @@ impl App {
                                 ui,
                                 lw,
                                 i18n::t("推理强度 (effort)"),
-                                i18n::t("思考推理强度档位（off / low / medium / high / xhigh）"),
+                                i18n::t("思考推理强度档位（off / low / high / xhigh；Strata 0.2.37 不接受 medium）"),
                                 |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         for (v, l) in [
                                             ("", i18n::t("引擎默认")),
                                             ("off", "off"),
                                             ("low", "low"),
-                                            ("medium", "medium"),
                                             ("high", "high"),
                                             ("xhigh", "xhigh"),
                                         ] {
@@ -356,7 +355,7 @@ impl App {
                                 ui,
                                 lw,
                                 i18n::t("Qwen4 词表精度 (qwen4_ple)"),
-                                i18n::t("Strata 0.2.32+ GSQ-RCO 可选词表精度：default 为标准 8-bit，bf16 为全精度 BF16 词表（约 41 GB）"),
+                                i18n::t("GGUF 构建可选词表精度：default 为标准词表，bf16 为全精度 BF16 词表（约 41 GB）；.strata 档位（Compact/Balanced/Ultra）请使用 strata launch --ple q4|q8"),
                                 |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         for (v, l) in [
@@ -480,7 +479,7 @@ impl App {
                                 ui,
                                 lw,
                                 i18n::t("DFlash2 权重 (--dflash / dflash2.pack)"),
-                                i18n::t("Strata 0.2.33+（Control 0.1.82+，NVIDIA / Intel Arc）可选 DFlash2 投机草稿权重包（.df2p / .pack / .strata / .gguf）路径"),
+                                i18n::t("Strata 0.2.37+ 默认启用（CUDA / HIP / SYCL / Metal 4）的可选 DFlash2 投机草稿权重包（.df2p / .pack / .strata / .gguf）路径"),
                                 |ui| {
                                     ui.horizontal(|ui| {
                                         let p = self.strata_extra_cfg.dflash.trim();

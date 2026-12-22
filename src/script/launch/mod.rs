@@ -156,7 +156,13 @@ pub(super) fn bat_quote_arg(arg: &str) -> String {
                 || matches!(c, '&' | '|' | '<' | '>' | '^' | '(' | ')' | '"' | ';' | ',' | '=' | '!')
         })
     {
-        format!("\"{}\"", arg.replace('"', "\"\""))
+        // cmd.exe 不会把 \" 当转义；末尾反斜杠成对转义以防吃掉闭合引号
+        let mut body = arg.replace('"', "\"\"");
+        let trailing_bs = body.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_bs > 0 {
+            body.extend(std::iter::repeat_n('\\', trailing_bs));
+        }
+        format!("\"{}\"", body)
     } else {
         arg.to_string()
     }

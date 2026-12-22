@@ -184,6 +184,9 @@ pub struct Config {
     /// 统一路由常驻小模型名称列表（如 Embedding / Rerank，不与主大模型互斥切换）
     #[serde(deserialize_with = "de_string_vec")]
     pub router_resident_models: Vec<String>,
+    /// 统一路由入站鉴权 API Key（空 = 仅本机监听时不校验；开启局域网共享时自动生成并强制校验）
+    #[serde(deserialize_with = "de_string")]
+    pub router_api_key: String,
     /// 关闭主窗口时最小化到系统托盘（仅 Windows 生效，后台保持模型与路由运行）
     #[serde(deserialize_with = "de_bool_false")]
     pub close_to_tray: bool,
@@ -224,6 +227,7 @@ impl Default for Config {
             router_port: "8000".to_string(),
             router_idle_unload_min: 0,
             router_resident_models: Vec::new(),
+            router_api_key: String::new(),
             close_to_tray: false,
             strata_monitor_open: true,
         }
@@ -413,10 +417,14 @@ fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std:
         if delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
-        match std::fs::rename(&tmp, path) {
+        #[cfg(target_os = "windows")]
+        let rename_res = win_replace_file(&tmp, path);
+        #[cfg(not(target_os = "windows"))]
+        let rename_res = std::fs::rename(&tmp, path);
+        match rename_res {
             Ok(()) => return Ok(()),
             Err(e) => {
-                // Windows 上目标已存在或被杀软短暂占用时 rename 会失败：先备份旧文件再替换，失败时回滚并短暂退避重试
+                // Windows 上目标被杀软短暂占用时 MoveFileExW 仍可能失败：退避重试，并在必要时回退备份替换
                 if path.exists() {
                     let bak = path
                         .with_file_name(format!(".{}.{}.{}.bak", name, std::process::id(), seq));
@@ -441,6 +449,81 @@ fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std:
     }
     let _ = std::fs::remove_file(&tmp);
     Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
+}
+
+/// Windows 原子替换目标文件（`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`），
+/// 避免先删再重命名造成的窗口期数据丢失。
+#[cfg(target_os = "windows")]
+fn win_replace_file(tmp: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let mut tmp_w: Vec<u16> = tmp.as_os_str().encode_wide().collect();
+    tmp_w.push(0);
+    let mut dst_w: Vec<u16> = dst.as_os_str().encode_wide().collect();
+    dst_w.push(0);
+    // SAFETY: tmp_w and dst_w are valid null-terminated UTF-16 slices outliving the call.
+    let ok = unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// 生成统一路由入站鉴权用的随机 API Key（`sk-` + 48 位小写十六进制，192-bit 熵）。
+pub fn generate_router_api_key() -> String {
+    let mut bytes = [0u8; 24];
+    let filled = {
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "advapi32")]
+            extern "system" {
+                fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+            }
+            // SAFETY: bytes is a valid writable 24-byte buffer.
+            unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) != 0 }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut bytes))
+                .is_ok()
+        }
+    };
+    if !filled {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut s0 = ns ^ pid.rotate_left(17) ^ seq.wrapping_mul(0x9e3779b97f4a7c15);
+        for chunk in bytes.chunks_mut(8) {
+            s0 ^= s0 >> 12;
+            s0 ^= s0 << 25;
+            s0 ^= s0 >> 27;
+            let val = s0.wrapping_mul(0x2545f4914f6cdd1d).to_le_bytes();
+            chunk.copy_from_slice(&val[..chunk.len()]);
+        }
+    }
+    let mut out = String::with_capacity(3 + bytes.len() * 2);
+    out.push_str("sk-");
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
 }
 
 /// 配置与模型库一键备份快照（包含 `config.json` 与 `models.json`，方便换机迁移）。
@@ -699,6 +782,7 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
             String::new()
         }
     };
+    bak.config.router_api_key = clean_api_key(&bak.config.router_api_key);
     let mut seen_models = std::collections::HashSet::new();
     bak.models.models.retain_mut(|m| {
         let trimmed = strip_ctrl(&m.name);
@@ -784,7 +868,7 @@ mod tests {
     use super::*;
 
     /// Config 全部 30 个 JSON key。
-    const SAVE_KEYS: [&str; 30] = [
+    const SAVE_KEYS: [&str; 31] = [
         "llama_path",
         "sd_path",
         "comfy_path",
@@ -813,6 +897,7 @@ mod tests {
         "router_port",
         "router_idle_unload_min",
         "router_resident_models",
+        "router_api_key",
         "close_to_tray",
         "strata_monitor_open",
     ];
@@ -1107,6 +1192,30 @@ mod tests {
         std::fs::write(&p_v6, serde_json::json!({ "config": { "proxy": ok_v6 } }).to_string()).unwrap();
         assert_eq!(import_backup(&p_v6).unwrap().config.proxy, ok_v6);
 
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_generate_router_api_key_format_and_uniqueness() {
+        let k1 = generate_router_api_key();
+        let k2 = generate_router_api_key();
+        assert!(k1.starts_with("sk-"));
+        assert_eq!(k1.len(), 3 + 48);
+        assert!(k1[3..].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(k1, k2);
+        assert!(crate::script::valid_api_key(&k1));
+    }
+
+    #[test]
+    fn test_atomic_write_replaces_existing_file() {
+        let td = std::env::temp_dir().join(format!("ai_cfg_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let target = td.join("cfg.json");
+        atomic_write_private(&target, br#"{"v":1}"#).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"v":1}"#);
+        atomic_write_private(&target, br#"{"v":2}"#).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{"v":2}"#);
         let _ = std::fs::remove_dir_all(&td);
     }
 }

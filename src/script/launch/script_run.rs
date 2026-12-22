@@ -450,7 +450,20 @@ pub fn start_script_keeping(
 
     // 局域网共享 / ComfyUI 调参都是「不碰原脚本，生成一份副本再跑」：
     // 共享时改端口，调参时把 @comfy_args 追加到启动行。
-    let mut extra_args = read_meta(&s.path, "@comfy_args").unwrap_or_default();
+    let mut extra_args = {
+        let raw = read_meta(&s.path, "@comfy_args").unwrap_or_default();
+        let toks = parse_extra_args(&raw);
+        toks.iter()
+            .map(|t| {
+                if cfg!(target_os = "windows") {
+                    bat_quote_arg(t)
+                } else {
+                    sh_quote_arg(t)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let mut strata_cfg_based = false;
     let mut strata_has_open = false;
     let mut strata_effective_key: Option<String> = None;
@@ -642,10 +655,15 @@ pub fn start_script_keeping(
                 }
             }
         } else {
-            // 别给 cmd 传带引号的复合命令串：Rust 会把内层引号转义成 \"，cmd 不认。
-            // 中文乱码的真正原因是 bat 行尾全角标点（UTF-8 尾字节撞 GBK 前导字节吞 CR），
-            // 已在 scripts/llama/*.bat 里把 echo 行尾统一成半角。
-            cmd.args(["/c"]).arg(&launch_path);
+            // Windows .bat/.cmd 统一走 format_win_cmd_batch_arg（双层引号包裹，保留已设置的 cwd / env / stdio）。
+            use std::os::windows::process::CommandExt;
+            let lp_str = launch_path.to_string_lossy().to_string();
+            if !crate::proc::has_win_cmd_meta(&lp_str) && !lp_str.ends_with('\\') {
+                cmd.raw_arg("/c")
+                    .raw_arg(crate::proc::format_win_cmd_batch_arg::<&str>(&lp_str, &[]));
+            } else {
+                cmd.args(["/c"]).arg(&launch_path);
+            }
             if s.kind == ScriptKind::Llama && !paths.llama.is_empty() {
                 cmd.env("LLAMA_DIR", &paths.llama);
             }

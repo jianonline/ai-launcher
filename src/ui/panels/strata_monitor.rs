@@ -392,7 +392,10 @@ impl StrataStreamHandle {
                     ref preset,
                     no_api_key,
                 } => {
-                    if no_api_key && script::global_strata_api_key().trim().is_empty() {
+                    let gk = script::global_strata_api_key();
+                    let gkt = gk.trim();
+                    let has_valid_global = !gkt.is_empty() && script::valid_api_key(gkt);
+                    if no_api_key && !has_valid_global {
                         None
                     } else {
                         script::resolve_strata_telemetry_key_for_preset(&port, cache_id, preset, false)
@@ -426,6 +429,9 @@ impl StrataStreamHandle {
                     if let Some(ref tier) = *cached_tier {
                         tier.apply_to(&mut snap);
                     }
+                    if stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
                     connected.store(true, Ordering::Relaxed);
                     fails_clone.store(0, Ordering::Relaxed);
                     *cache_clone.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -453,7 +459,10 @@ impl StrataStreamHandle {
                         ref preset,
                         no_api_key,
                     } => {
-                        if no_api_key && script::global_strata_api_key().trim().is_empty() {
+                        let gk = script::global_strata_api_key();
+                        let gkt = gk.trim();
+                        let has_valid_global = !gkt.is_empty() && script::valid_api_key(gkt);
+                        if no_api_key && !has_valid_global {
                             None
                         } else {
                             script::resolve_strata_telemetry_key_for_preset(

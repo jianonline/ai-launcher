@@ -160,6 +160,10 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<b
 pub(crate) fn build_curl_download_args(part: &Path, url: &str, resume: bool) -> Vec<String> {
     let mut args = vec![
         "-sSL".to_string(),
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--proto-redir".to_string(),
+        "=https".to_string(),
         "--fail".to_string(),
         "--connect-timeout".to_string(),
         "15".to_string(),
@@ -225,7 +229,9 @@ pub fn download_asset(
     }
     // 断点续传：先写 .part，curl -C - 从断点继续；只有校验失败（数据损坏）才清理。
     // 网络中断/超时保留 .part，下一次重试或用户重试都从断点继续，不再从零开始。
-    let part = PathBuf::from(format!("{}.part", dest.display()));
+    let mut part_os = dest.as_os_str().to_os_string();
+    part_os.push(".part");
+    let part = PathBuf::from(part_os);
     let trimmed_digest = expected_digest.map(str::trim).filter(|s| !s.is_empty());
     let has_digest = trimmed_digest.is_some();
     let is_valid_cached = |p: &Path, want_sz: Option<u64>| -> bool {
@@ -317,6 +323,13 @@ pub fn download_asset(
                     .env("https_proxy", p)
                     .env("HTTP_PROXY", p)
                     .env("http_proxy", p);
+            } else {
+                cmd.env_remove("ALL_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("http_proxy");
             }
             let (ok, out) = crate::system::run_cmd_timeout(
                 cmd,
@@ -542,7 +555,8 @@ pub(crate) fn build_unix_update_script(pid: u32, tmp_s: &str, exe_s: &str) -> St
                        fi; \
                      else \
                        echo \"direct replace failed, requesting macOS administrator privileges\"; \
-                       bak=\"/tmp/ai-launcher-old-$$.app\"; \
+                       bak_dir=\"$(mktemp -d /tmp/ai-launcher-old.XXXXXX)\"; \
+                       bak=\"$bak_dir/old.app\"; \
                        uid=\"$(id -u)\"; gid=\"$(id -g)\"; \
                        if osascript -e 'on run argv' -e 'set p_bak to quoted form of (item 1 of argv)' -e 'set p_app to quoted form of (item 2 of argv)' -e 'set p_new to quoted form of (item 3 of argv)' -e 'set p_own to quoted form of (item 4 of argv)' -e 'do shell script (\"rm -rf \" & p_bak & \" && mv -f \" & p_app & \" \" & p_bak & \" && if mv -f \" & p_new & \" \" & p_app & \" 2>/dev/null || ditto \" & p_new & \" \" & p_app & \"; then xattr -dr com.apple.quarantine \" & p_app & \" 2>/dev/null || true; chown -R \" & p_own & \" \" & p_bak & \" 2>/dev/null || true; else rm -rf \" & p_app & \" 2>/dev/null || true; (mv -f \" & p_bak & \" \" & p_app & \" 2>/dev/null || ditto \" & p_bak & \" \" & p_app & \" 2>/dev/null || true); exit 1; fi\") with administrator privileges' -e 'end run' \"$bak\" '{app}' \"$newapp\" \"$uid:$gid\"; then \
                          replaced=1; \
@@ -747,7 +761,9 @@ mod tests {
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
         let dest = std::env::temp_dir().join(format!("ai-launcher-upd-test-{}-{}.bin", std::process::id(), tag));
-        let part = PathBuf::from(format!("{}.part", dest.display()));
+        let mut part_os = dest.as_os_str().to_os_string();
+        part_os.push(".part");
+        let part = PathBuf::from(part_os);
         #[cfg(target_os = "windows")]
         let valid_bytes: &[u8] = b"MZ\x90\x00valid";
         #[cfg(target_os = "linux")]

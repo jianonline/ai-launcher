@@ -626,7 +626,17 @@ pub(crate) fn fetch_repo_files(
                 ),
             };
             let mut cmd = crate::proc::hidden(crate::proc::sys_tool("curl"));
-            cmd.args(["-fsSL", "--connect-timeout", "15", "--max-time", "30"]);
+            cmd.args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "30",
+            ]);
             if let Some(p) = sanitize_proxy_env(proxy) {
                 cmd.env_remove("ALL_PROXY")
                     .env_remove("all_proxy")
@@ -634,6 +644,13 @@ pub(crate) fn fetch_repo_files(
                     .env("https_proxy", &p)
                     .env("HTTP_PROXY", &p)
                     .env("http_proxy", &p);
+            } else {
+                cmd.env_remove("ALL_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("http_proxy");
             }
             let auth_cfg = if should_send_hf_token(&api_url) {
                 build_curl_auth_config(hf_token)
@@ -1082,6 +1099,10 @@ pub(crate) fn download_file_resumable(
         if attempt == 0 {
             cmd.args([
                 "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
                 "-C",
                 "-",
                 "--connect-timeout",
@@ -1094,6 +1115,10 @@ pub(crate) fn download_file_resumable(
         } else {
             cmd.args([
                 "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
                 "--connect-timeout",
                 "15",
                 "--retry",
@@ -1113,6 +1138,13 @@ pub(crate) fn download_file_resumable(
                 .env("https_proxy", &p)
                 .env("HTTP_PROXY", &p)
                 .env("http_proxy", &p);
+        } else {
+            cmd.env_remove("ALL_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("http_proxy");
         }
         if auth_cfg.is_some() {
             cmd.stdin(std::process::Stdio::piped());

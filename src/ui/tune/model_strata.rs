@@ -301,7 +301,7 @@ impl App {
                     }
                     if ui
                         .small_button(i18n::t("Qwen4 DFlash2 加速"))
-                        .on_hover_text(i18n::t("Strata 0.2.33+（Control 0.1.82+，NVIDIA / Intel Arc）Qwen4 DFlash2 投机采样器（约占 0.8GB）：64k + int8 KV + dflash2"))
+                        .on_hover_text(i18n::t("Strata 0.2.37+（CUDA / HIP / SYCL / Metal 4）Qwen4 DFlash2 投机采样器（约占 0.8GB）：64k + int8 KV + dflash2"))
                         .clicked()
                     {
                         script::StrataScenePreset::Qwen4DFlash2.apply_to_model_params(&mut self.m_edit);
@@ -531,6 +531,16 @@ impl App {
                             }
                         }
                     });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(i18n::t(
+                                "Strata 0.2.37+ 默认：显存 < 23 GB 的独显（如 8~16 GB）Qwen4 Vision 走 CPU 省约 1.5 GiB 显存；>= 23 GB 或统一内存走 GPU",
+                            ))
+                            .weak()
+                            .size(11.0),
+                        )
+                        .wrap(),
+                    );
                 });
 
                 ui.add_space(4.0);
@@ -574,7 +584,7 @@ impl App {
                                     if cur_drafting == "dflash2" {
                                         ui.label(
                                             egui::RichText::new(i18n::t(
-                                                "Qwen4 需 Strata v0.2.33+（NVIDIA / Intel Arc）",
+                                                "Qwen4 需 Strata v0.2.33+（0.2.37+ 已默认支持 CUDA / HIP / SYCL / Metal 4）",
                                             ))
                                             .size(11.0)
                                             .weak(),

@@ -1111,9 +1111,15 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
         args.push(thinking);
     }
     let effort = m.params.reasoning_effort.trim().to_ascii_lowercase();
-    if matches!(effort.as_str(), "off" | "low" | "medium" | "high" | "xhigh") {
+    let effort_arg = match effort.as_str() {
+        "off" | "low" | "high" | "xhigh" => Some(effort.as_str()),
+        // Strata 0.2.37 `strata launch --effort` 不接受 medium，旧配置残留按 high 处理避免启动即报错
+        "medium" => Some("high"),
+        _ => None,
+    };
+    if let Some(ev) = effort_arg {
         args.push("--effort".into());
-        args.push(effort);
+        args.push(ev.to_string());
     }
     // 注意：`strata launch` CLI 不支持 --ple-gguf / --expert-profile / --ngram（它们是底层引擎 strata-*.json 参数），
     // 传给 strata launch 会直接报错退出；当用户绑定了外部 PLE 权重文件且 extra 未显式指定 --ple 时，
@@ -1823,8 +1829,8 @@ fn format_strata_early_exit_err(code: &str, last: &str, tail: &str) -> String {
     if low.contains("dflash")
         && (low.contains("3.8") || low.contains("qwen3.8") || low.contains("only"))
     {
-        format!(
-            "{}（提示：Qwen4 的 DFlash2 需要 Strata v0.2.33 / Control 0.1.82 及以上版本，且仅支持 NVIDIA / Intel Arc GPU；请升级 Strata，或在「预测草稿」切回 MTP / 自动）",
+        crate::tf!(
+            "{}（提示：Qwen4 的 DFlash2 需要 Strata v0.2.33 / Control 0.1.82 及以上版本；0.2.37+ 已默认支持 CUDA / HIP / SYCL / Metal 4；请升级 Strata，或在「预测草稿」切回 MTP / 自动）",
             base
         )
     } else {
@@ -1930,8 +1936,8 @@ mod launch_direct_tests {
             "不得再输出已退役的 STRATA_QWEN4_ON_MAIN: {args:?}"
         );
         assert!(
-            args.windows(2).any(|w| w[0] == "--effort" && w[1] == "medium"),
-            "medium 推理强度应透传 --effort medium: {args:?}"
+            args.windows(2).any(|w| w[0] == "--effort" && w[1] == "high"),
+            "旧版 medium 推理强度应归一为 --effort high（Strata 0.2.37 不接受 medium）: {args:?}"
         );
     }
 
@@ -1977,7 +1983,7 @@ mod launch_direct_tests {
             "error: dflash is only supported for Qwen3.8 Flash",
         );
         assert!(msg.contains("v0.2.33"));
-        assert!(msg.contains("NVIDIA / Intel Arc"));
+        assert!(msg.contains("CUDA / HIP / SYCL / Metal 4"));
     }
 
     #[test]

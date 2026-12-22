@@ -1496,9 +1496,11 @@ impl App {
                     }
                 }
                 BgUiResult::PickedHardlinkQueryPath(Some(p)) => {
-                    let s = p.display().to_string();
-                    self.hardlink_tool.query_path = s.clone();
-                    self.spawn_hardlink_query(ctx, vec![p], s);
+                    if !self.hardlink_tool.busy.load(std::sync::atomic::Ordering::SeqCst) {
+                        let s = p.display().to_string();
+                        self.hardlink_tool.query_path = s.clone();
+                        self.spawn_hardlink_query(ctx, vec![p], s);
+                    }
                 }
                 BgUiResult::PickedHardlinkQueryPath(None) => {}
                 BgUiResult::PickedHardlinkSrcFile(Some(p)) => {
@@ -1542,27 +1544,40 @@ impl App {
                     }
                 }
                 BgUiResult::PickedDupFileA(Some(p)) => {
-                    self.hardlink_tool.dup_path_a = p.display().to_string();
-                    self.hardlink_tool.dup_pair_report = None;
-                    self.hardlink_tool.dup_pair_error = None;
-                    self.hardlink_tool.confirm_dedupe = None;
+                    if !self.hardlink_tool.dup_pair_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                        self.hardlink_tool.dup_path_a = p.display().to_string();
+                        self.hardlink_tool.dup_pair_report = None;
+                        self.hardlink_tool.dup_pair_error = None;
+                        self.hardlink_tool.confirm_dedupe = None;
+                    }
                 }
                 BgUiResult::PickedDupFileA(None) => {}
                 BgUiResult::PickedDupFileB(Some(p)) => {
-                    self.hardlink_tool.dup_path_b = p.display().to_string();
-                    self.hardlink_tool.dup_pair_report = None;
-                    self.hardlink_tool.dup_pair_error = None;
-                    self.hardlink_tool.confirm_dedupe = None;
+                    if !self.hardlink_tool.dup_pair_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                        self.hardlink_tool.dup_path_b = p.display().to_string();
+                        self.hardlink_tool.dup_pair_report = None;
+                        self.hardlink_tool.dup_pair_error = None;
+                        self.hardlink_tool.confirm_dedupe = None;
+                    }
                 }
                 BgUiResult::PickedDupFileB(None) => {}
                 BgUiResult::PickedDupScanDir(Some(p)) => {
-                    let s = p.display().to_string();
-                    self.hardlink_tool.dup_scan_dir = s.clone();
-                    self.spawn_dup_dir_scan(ctx, vec![p], s);
+                    if !self.hardlink_tool.dup_scan_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                        let s = p.display().to_string();
+                        self.hardlink_tool.dup_scan_dir = s.clone();
+                        self.spawn_dup_dir_scan(ctx, vec![p], s);
+                    }
                 }
                 BgUiResult::PickedDupScanDir(None) => {}
                 BgUiResult::DupPairCompareDone(res) => match res {
                     Ok(rep) => {
+                        let cur_a = script::norm_path_cmp(self.hardlink_tool.dup_path_a.trim());
+                        let cur_b = script::norm_path_cmp(self.hardlink_tool.dup_path_b.trim());
+                        let rep_a = script::norm_path_cmp(rep.path_a.trim());
+                        let rep_b = script::norm_path_cmp(rep.path_b.trim());
+                        if !cur_a.is_empty() && !cur_b.is_empty() && (cur_a != rep_a || cur_b != rep_b) {
+                            continue;
+                        }
                         let msg = match &rep.verdict {
                             crate::ui::panels::tools::PairCompareVerdict::SamePath => {
                                 i18n::t("比对完成：两路径指向同一文件").to_string()

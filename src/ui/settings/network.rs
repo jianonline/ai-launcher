@@ -201,6 +201,119 @@ impl App {
                 }
             });
 
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(i18n::t("路由 API Key")).weak());
+                let kw = (ui.available_width() - 250.0).clamp(130.0, 280.0);
+                let rk = ui.add(
+                    egui::TextEdit::singleline(&mut self.router_api_key_buf)
+                        .desired_width(kw)
+                        .password(true)
+                        .hint_text(if self.config.lan_share {
+                            i18n::t("局域网共享已开启，保存或启用时会自动生成")
+                        } else {
+                            i18n::t("留空 = 本机监听免鉴权；填写后所有请求须带 Key")
+                        }),
+                );
+                let enter_rk = (rk.lost_focus() || rk.has_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let mut save_rk = theme::small_soft_accent_button(
+                    ui,
+                    egui_phosphor::regular::FLOPPY_DISK,
+                    i18n::t("保存"),
+                )
+                .clicked()
+                    || enter_rk;
+                if theme::small_icon_button(
+                    ui,
+                    egui_phosphor::regular::KEY,
+                    i18n::t("生成"),
+                    false,
+                )
+                .on_hover_text(i18n::t("随机生成一个新的路由 API Key"))
+                .clicked()
+                {
+                    let key = config::generate_router_api_key();
+                    self.router_api_key_buf = key;
+                    save_rk = true;
+                }
+                if !self.config.router_api_key.trim().is_empty()
+                    && theme::small_icon_button(
+                        ui,
+                        egui_phosphor::regular::COPY,
+                        i18n::t("复制"),
+                        false,
+                    )
+                    .clicked()
+                {
+                    let k = self.config.router_api_key.trim().to_string();
+                    ui.ctx().copy_text(k);
+                    self.set_msg(i18n::t("已复制路由 API Key"), false);
+                }
+                if (!self.router_api_key_buf.trim().is_empty()
+                    || !self.config.router_api_key.is_empty())
+                    && theme::small_icon_button(
+                        ui,
+                        egui_phosphor::regular::X,
+                        i18n::t("清除"),
+                        false,
+                    )
+                    .clicked()
+                {
+                    self.router_api_key_buf.clear();
+                    save_rk = true;
+                }
+                if save_rk {
+                    let cleaned: String = self
+                        .router_api_key_buf
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    if !cleaned.is_empty() && !script::valid_api_key(&cleaned) {
+                        self.router_api_key_buf = self.config.router_api_key.clone();
+                        self.set_msg(
+                            i18n::t("路由 API Key 格式无效（仅允许可见 ASCII 且不含空格）"),
+                            true,
+                        );
+                    } else {
+                        let prev = self.config.router_api_key.clone();
+                        self.config.router_api_key = cleaned.clone();
+                        self.router_api_key_buf = cleaned.clone();
+                        if self.save_config() {
+                            if cleaned.is_empty()
+                                && self.config.router_enabled
+                                && self.config.lan_share
+                            {
+                                self.set_msg(
+                                    i18n::t("局域网共享开启时须保留路由 API Key，已自动重新生成"),
+                                    false,
+                                );
+                            } else if cleaned.is_empty() {
+                                self.set_msg(i18n::t("已清除路由 API Key"), false);
+                            } else {
+                                self.set_msg(i18n::t("路由 API Key 已保存"), false);
+                            }
+                        } else {
+                            self.config.router_api_key = prev.clone();
+                            self.router_api_key_buf = prev;
+                        }
+                    }
+                }
+            });
+            if self.config.lan_share {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(i18n::t(
+                            "局域网共享已开启：除 /health 外，所有路由请求须携带 Authorization: Bearer <Key> 或 x-api-key",
+                        ))
+                        .color(warn_col)
+                        .size(11.0),
+                    )
+                    .wrap(),
+                );
+            }
+
             let eff_port_now = {
                 let p = script::normalize_port_token(&self.config.router_port);
                 if p.is_empty() {
@@ -216,12 +329,14 @@ impl App {
                 .first()
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| "auto".to_string());
+            let router_key_owned = self.config.router_api_key.trim().to_string();
+            let router_key_opt = (!router_key_owned.is_empty()).then_some(router_key_owned.as_str());
             if let Some((txt, msg)) = draw_client_connect_card(
                 ui,
                 "connect_unified_router",
                 &router_url,
                 &sample_model,
-                None,
+                router_key_opt,
             ) {
                 ui.ctx().copy_text(txt);
                 self.set_msg(msg, false);
@@ -243,18 +358,21 @@ impl App {
                 .clicked()
                 {
                     let safe_model = sample_model.replace(['\r', '\n'], "");
+                    let anth_token = router_key_opt.unwrap_or("local");
                     let env_txt = if cfg!(target_os = "windows") {
                         let esc = |s: &str| s.replace('\'', "''");
                         format!(
-                            "$env:ANTHROPIC_BASE_URL='{}'\n$env:ANTHROPIC_AUTH_TOKEN='local'\n$env:ANTHROPIC_MODEL='{}'",
+                            "$env:ANTHROPIC_BASE_URL='{}'\n$env:ANTHROPIC_AUTH_TOKEN='{}'\n$env:ANTHROPIC_MODEL='{}'",
                             esc(&anth_base),
+                            esc(anth_token),
                             esc(&safe_model)
                         )
                     } else {
                         let esc = |s: &str| s.replace('\'', "'\\''");
                         format!(
-                            "export ANTHROPIC_BASE_URL='{}'\nexport ANTHROPIC_AUTH_TOKEN='local'\nexport ANTHROPIC_MODEL='{}'",
+                            "export ANTHROPIC_BASE_URL='{}'\nexport ANTHROPIC_AUTH_TOKEN='{}'\nexport ANTHROPIC_MODEL='{}'",
                             esc(&anth_base),
+                            esc(anth_token),
                             esc(&safe_model)
                         )
                     };
@@ -481,7 +599,13 @@ impl App {
                 if self.save_config() {
                     self.set_msg(
                         if lan {
-                            i18n::t("已开启局域网共享：启动后局域网设备可用下面的地址访问")
+                            if self.config.router_enabled {
+                                i18n::t(
+                                    "已开启局域网共享：统一路由已要求携带 API Key（/health 除外）",
+                                )
+                            } else {
+                                i18n::t("已开启局域网共享：启动后局域网设备可用下面的地址访问")
+                            }
                         } else {
                             i18n::t("已关闭局域网共享：服务只监听 127.0.0.1")
                         },

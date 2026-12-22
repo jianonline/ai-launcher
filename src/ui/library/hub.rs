@@ -535,7 +535,21 @@ impl App {
                             g.active = false;
                         }
                         let scanned_models = if err_out.is_none() {
-                            if let Some(primary) = model_paths.first().cloned() {
+                            let primary_opt = model_paths
+                                .iter()
+                                .find(|p| {
+                                    p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .and_then(script::parse_gguf_shard_parts)
+                                        .is_some_and(|(_, idx, _, _, _)| idx == 1)
+                                })
+                                .cloned()
+                                .or_else(|| {
+                                    let mut sorted = model_paths.clone();
+                                    sorted.sort();
+                                    sorted.into_iter().next()
+                                });
+                            if let Some(primary) = primary_opt {
                                 let mut sm = probe_scanned_model(primary);
                                 if let Some(ref vp) = mmproj_path {
                                     sm.mmproj = vp.display().to_string();
