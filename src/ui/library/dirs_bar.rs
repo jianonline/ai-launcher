@@ -99,12 +99,15 @@ impl App {
                 let removed = self.config.model_dirs.remove(i);
                 if self.save_config() {
                     invalidate_common_model_dirs_cache();
+                    invalidate_all_companion_caches();
                 } else {
                     self.config.model_dirs.insert(i, removed);
                 }
             }
             if let Some(s) = add_suggested {
-                self.register_model_dir(std::path::Path::new(&s));
+                if self.register_model_dir(std::path::Path::new(&s)) {
+                    invalidate_all_companion_caches();
+                }
                 invalidate_common_model_dirs_cache();
             }
         do_add_root_dir

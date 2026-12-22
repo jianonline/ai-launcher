@@ -107,9 +107,9 @@ pub fn env_report(_cfg: &crate::config::Config) -> Vec<EnvItem> {
                         .sum();
                     if total_mb > mb + 1.0 {
                         v.push_str(&crate::tf!(
-                            "（共 {} 张，总显存 {:.1} GB）",
+                            "（共 {} 张，总显存 {} GB）",
                             count,
-                            total_mb / 1024.0
+                            format!("{:.1}", total_mb / 1024.0)
                         ));
                     } else {
                         v.push_str(&crate::tf!("（共 {} 张）", count));

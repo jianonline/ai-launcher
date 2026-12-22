@@ -1855,7 +1855,7 @@ pub fn quick_chat_bench_stream(
         if let Some(c) = comp {
             comp_tokens = c;
         }
-        if line.trim() == "data: [DONE]" {
+        if is_sse_done_line(&line) {
             break;
         }
     }
@@ -2055,7 +2055,7 @@ impl ThinkTagSplitter {
 /// 按目标引擎归一化对话页选择的思考强度：
 /// - `""`：留空（不覆盖，完全沿用引擎启动默认配置）；
 /// - `"off" | "none"` -> `"off"`；
-/// - `engine == "strata"` 支持 `"low" | "medium" | "high" | "xhigh"`（`minimal -> low`，`max -> xhigh`）；
+/// - `engine == "strata"` 支持 `"low" | "high" | "xhigh"`（`minimal -> low`，`medium -> high`，`max -> xhigh`）；
 /// - `llama.cpp` 支持 `"minimal" | "low" | "medium" | "high" | "xhigh" | "max"`。
 pub fn normalize_thinking_effort_for_engine(engine: &str, effort: &str) -> &'static str {
     let e = effort.trim().to_ascii_lowercase();
@@ -2068,8 +2068,7 @@ pub fn normalize_thinking_effort_for_engine(engine: &str, effort: &str) -> &'sta
     if engine.trim().eq_ignore_ascii_case("strata") {
         match e.as_str() {
             "minimal" | "low" => "low",
-            "medium" => "medium",
-            "high" => "high",
+            "medium" | "high" => "high",
             "xhigh" | "max" => "xhigh",
             _ => "",
         }
@@ -2514,16 +2513,16 @@ pub fn stream_chat_completion(
         return Ok(rep);
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(crate::i18n::t("已停止生成").to_string());
+    }
+    if timed_out {
+        return Err(crate::i18n::t("流式生成超时（超过 300 秒）").to_string());
+    }
+    if let Some(err) = stream_io_err {
+        return Err(crate::tf!("流式连接中断：{}", err));
+    }
     if content_acc.is_empty() && reasoning_acc.is_empty() {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(crate::i18n::t("已停止生成").to_string());
-        }
-        if timed_out {
-            return Err(crate::i18n::t("流式生成超时（超过 300 秒）").to_string());
-        }
-        if let Some(err) = stream_io_err {
-            return Err(crate::tf!("流式连接中断：{}", err));
-        }
         return Err(crate::i18n::t("模型返回了空内容").to_string());
     }
 
@@ -2780,33 +2779,26 @@ pub fn load_ops_log(days: u32) -> Vec<String> {
 ///
 /// ComfyUI 启动失败（端口被占、缺节点、显存不够）往往要几十秒后才退出，
 /// 350ms 的早退检查抓不到；等状态从「运行中」掉回「已停止」时用它把原因带出来。
-pub fn log_tail_reason(s: &ModelScript) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let path = s.log_actual_path();
-    let mut f = std::fs::File::open(&path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let start = len.saturating_sub(8 * 1024);
-    f.seek(SeekFrom::Start(start)).ok()?;
-    let mut bytes = Vec::new();
-    f.take(16 * 1024).read_to_end(&mut bytes).ok()?;
-    let raw = String::from_utf8_lossy(&bytes);
-    // 去掉 ANSI 颜色码，否则返回的字符串在界面里是一堆 [32m
-    let mut clean = String::with_capacity(raw.len());
-    let mut it = raw.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\x1b' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                for ch in it.by_ref() {
-                    if ch.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-        } else {
-            clean.push(c);
-        }
-    }
+/// 判断 SSE 单行是否为 `[DONE]` 终止标记（兼容 `data: [DONE]` 与无空格 `data:[DONE]`）。
+pub(super) fn is_sse_done_line(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("data:")
+        .map(str::trim)
+        == Some("[DONE]")
+}
+
+/// 从日志尾部原始字节中提取最后一条非空崩溃原因（跳过截断 UTF-8 续字节并完整清洗 CSI/OSC ANSI 转义序列）。
+pub(super) fn extract_log_tail_reason(bytes: &[u8], truncated: bool) -> Option<String> {
+    let utf8_start = if truncated {
+        bytes
+            .iter()
+            .position(|&b| (b & 0xC0) != 0x80)
+            .unwrap_or(bytes.len())
+    } else {
+        0
+    };
+    let raw = String::from_utf8_lossy(&bytes[utf8_start..]);
+    let clean = crate::wrap::strip_ansi_escapes(&raw);
     // 只看「最后一个非空行」：正常退出时那里是 To see the GUI…，
     // 崩溃时才是 OSError/ImportError/Traceback 这类行。比在末尾几行里
     // 找关键词更准——ComfyUI 日志里常有被忽略的旧 ImportError，不能拿来定罪。
@@ -2827,6 +2819,18 @@ pub fn log_tail_reason(s: &ModelScript) -> Option<String> {
         return None;
     }
     Some(last.chars().take(160).collect())
+}
+
+pub fn log_tail_reason(s: &ModelScript) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = s.log_actual_path();
+    let mut f = std::fs::File::open(&path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(8 * 1024);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    f.take(16 * 1024).read_to_end(&mut bytes).ok()?;
+    extract_log_tail_reason(&bytes, start > 0)
 }
 
 /// 调试追踪：启动流程的每个决策点落到 %TEMP%\ai-launcher-launch.log，
@@ -4658,6 +4662,21 @@ strata:drafts_accepted_total 75\n";
         let tail = super::read_tail_lines(&p, 5);
         assert!(!tail.starts_with('\u{FFFD}'));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn test_is_sse_done_line_and_log_tail_reason_osc_utf8() {
+        assert!(super::is_sse_done_line("data: [DONE]\n"));
+        assert!(super::is_sse_done_line("data:[DONE]\r\n"));
+        assert!(super::is_sse_done_line("  data:   [DONE]  "));
+        assert!(!super::is_sse_done_line("data: {\"done\":true}"));
+
+        // 开头含半截 UTF-8 续字节 + OSC 标题转义 + CSI 颜色码
+        let mut raw = vec![0x80u8, 0xBF];
+        raw.extend_from_slice(b"\x1b]0;ComfyUI\x07\x1b[31mRuntimeError: CUDA out of memory\x1b[0m\n");
+        let reason = super::extract_log_tail_reason(&raw, true).expect("should extract error");
+        assert_eq!(reason, "RuntimeError: CUDA out of memory");
+        assert!(!reason.contains('\u{FFFD}'));
     }
 }
 

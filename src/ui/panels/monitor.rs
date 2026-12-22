@@ -1930,10 +1930,10 @@ fn draw_hardware_kpi_card(
             } else {
                 ("—".to_string(), String::new(), false)
             };
-            let mem_title = if cfg!(target_os = "macos") {
-                i18n::t("统一内存")
+            let (mem_title, mem_sub) = if cfg!(target_os = "macos") {
+                (i18n::t("统一内存"), i18n::t("统一内存"))
             } else {
-                i18n::t("显存")
+                (i18n::t("显存"), i18n::t("GPU 显存"))
             };
             draw_kpi_card(
                 ui,
@@ -1945,7 +1945,7 @@ fn draw_hardware_kpi_card(
                 v_ok,
                 &v_val,
                 &v_unit,
-                i18n::t("GPU 显存"),
+                mem_sub,
                 vram_pts,
                 if vram_tot > 0.0 { Some(vram_tot) } else { None },
                 col_green,
@@ -2066,7 +2066,7 @@ fn draw_hardware_summary_strip(
 ) {
     theme::card(ui, |ui| {
         ui.set_width(ui.available_width());
-        let energy_txt = if energy_wh.is_finite() {
+        let energy_txt = if energy_wh.is_finite() && (energy_wh > 0.0 || ext.power_w.is_some()) {
             format!("{:.1} Wh", energy_wh)
         } else {
             "—".to_string()

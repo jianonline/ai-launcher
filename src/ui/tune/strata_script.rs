@@ -542,11 +542,20 @@ impl App {
                     i18n::t("空闲自动卸载 (idle-unload)"),
                     i18n::t("连续空闲达到指定分钟数后自动释放显存，下次请求时自动重载"),
                     |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut p.idle_unload)
-                                .desired_width(ui.available_width().clamp(80.0, 120.0))
-                                .hint_text(i18n::t("分钟，如 60")),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut p.idle_unload)
+                                    .desired_width(ui.available_width().clamp(80.0, 120.0))
+                                    .hint_text(i18n::t("分钟，如 60")),
+                            );
+                            let idle = p.idle_unload.trim();
+                            if !idle.is_empty() && idle.parse::<u64>().is_err() {
+                                ui.colored_label(
+                                    theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                    i18n::t("需为非负整数"),
+                                );
+                            }
+                        });
                     },
                 );
 
@@ -559,11 +568,66 @@ impl App {
                     i18n::t("内存预留 GiB (STRATA_RAM_KEEP_GIB)"),
                     i18n::t("专家权重卸载到系统内存时为操作系统预留的 RAM 容量（GiB，如 4 或 6），留空由引擎自动决定"),
                     |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut p.ram_keep_gib)
-                                .desired_width(ui.available_width().clamp(80.0, 120.0))
-                                .hint_text(i18n::t("如 4")),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut p.ram_keep_gib)
+                                    .desired_width(ui.available_width().clamp(80.0, 120.0))
+                                    .hint_text(i18n::t("如 4")),
+                            );
+                            let rk = p.ram_keep_gib.trim();
+                            if !rk.is_empty()
+                                && !rk.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0)
+                            {
+                                ui.colored_label(
+                                    theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                    i18n::t("需为正数"),
+                                );
+                            }
+                        });
+                    },
+                );
+
+                tune_row(
+                    ui,
+                    lw,
+                    i18n::t("思考开关 (--thinking)"),
+                    i18n::t("控制 Qwen4 等支持原生思考链的模型是否启用思考输出（on / off）"),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let cur_th = p.thinking.trim().to_ascii_lowercase();
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("on", "on"),
+                                ("off", "off"),
+                            ] {
+                                if theme::pill(ui, l, cur_th == v).clicked() {
+                                    p.thinking = v.to_string();
+                                }
+                            }
+                        });
+                    },
+                );
+
+                tune_row(
+                    ui,
+                    lw,
+                    i18n::t("推理强度 (--effort)"),
+                    i18n::t("strata launch 原生推理强度档位（off / low / high / xhigh；Strata 0.2.37 不接受 medium）"),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let cur_ef = model_store::normalize_strata_effort_str(&p.effort);
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("off", "off"),
+                                ("low", "low"),
+                                ("high", "high"),
+                                ("xhigh", "xhigh"),
+                            ] {
+                                if theme::pill(ui, l, cur_ef == v).clicked() {
+                                    p.effort = v.to_string();
+                                }
+                            }
+                        });
                     },
                 );
 
@@ -657,15 +721,26 @@ impl App {
         let trim_strata = |mut sp: script::StrataTuneParams| -> script::StrataTuneParams {
             sp.context = sp.context.trim().to_string();
             sp.parallel = sp.parallel.trim().to_string();
+            sp.kv = sp.kv.trim().to_string();
+            sp.drafting = sp.drafting.trim().to_string();
             sp.draft = sp.draft.trim().to_string();
             sp.draft_vocab = sp.draft_vocab.trim().to_string();
-            sp.mtp = sp.mtp.trim().to_string();
+            let mtp_v = sp.mtp.trim().to_ascii_lowercase();
+            sp.mtp = if matches!(mtp_v.as_str(), "on" | "off") {
+                mtp_v
+            } else {
+                String::new()
+            };
+            sp.qwen4_route.clear();
             sp.split_engine = sp.split_engine.trim().to_string();
             sp.gpu = sp.gpu.trim().to_string();
             sp.kv_offload = sp.kv_offload.trim().to_string();
             sp.kv_resident = sp.kv_resident.trim().to_string();
             sp.idle_unload = sp.idle_unload.trim().to_string();
             sp.ram_keep_gib = sp.ram_keep_gib.trim().to_string();
+            sp.turbo = sp.turbo.trim().to_string();
+            sp.thinking = sp.thinking.trim().to_string();
+            sp.effort = model_store::normalize_strata_effort_str(&sp.effort);
             sp
         };
         let p_snapshot = trim_strata(p.clone());
@@ -682,6 +757,10 @@ impl App {
                                 self.strata_extra_saved.env_vars = fresh_extra.env_vars;
                                 self.strata_extra_cfg.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode.clone();
                                 self.strata_extra_saved.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode;
+                                self.strata_extra_cfg.thinking = fresh_extra.thinking.clone();
+                                self.strata_extra_saved.thinking = fresh_extra.thinking;
+                                self.strata_extra_cfg.effort = fresh_extra.effort.clone();
+                                self.strata_extra_saved.effort = fresh_extra.effort;
                                 // 并发槽与高级页的 --batch 是同一个底层参数：同步快照，避免高级页下次保存把刚写的 --batch 当空值清掉
                                 self.strata_extra_cfg.batch = fresh_extra.batch.clone();
                                 self.strata_extra_saved.batch = fresh_extra.batch;
@@ -728,40 +807,59 @@ impl App {
             && self.autosave_ready(ui.ctx())
             && self.tune_autosave_retry_ready(ui.ctx())
         {
-            if let Some(cfg) = self.strata_cfg_path.clone() {
-                match script::save_strata_params_to_config(&cfg, &p_snapshot) {
-                    Ok(_) => {
-                        self.strata_params = Some(p_snapshot.clone());
-                        self.strata_params_saved = Some(p_snapshot);
-                        if let Some(fresh_extra) = script::load_strata_extra_from_config(&cfg) {
-                            self.strata_extra_cfg.env_vars = fresh_extra.env_vars.clone();
-                            self.strata_extra_saved.env_vars = fresh_extra.env_vars;
-                            self.strata_extra_cfg.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode.clone();
-                            self.strata_extra_saved.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode;
-                            // 同上：并发槽写主引擎 --batch 后同步高级页快照，防止被旧的空 batch 覆盖
-                            self.strata_extra_cfg.batch = fresh_extra.batch.clone();
-                            self.strata_extra_saved.batch = fresh_extra.batch;
-                        }
-                        self.clear_tune_autosave_retry();
-                        invalidate_strata_cfg_companions_cache(&cfg);
-                        invalidate_matched_strata_cfg_cache();
-                        invalidate_script_health_cache(&s.path);
-                    }
-                    Err(e) => {
-                        // 保留 dirty 快照差异，并延迟重试，避免失败时每帧刷盘。
-                        self.schedule_tune_autosave_retry(ui.ctx());
-                        strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
-                    }
+            let idle_s = p_snapshot.idle_unload.trim();
+            let idle_ok = idle_s.is_empty() || idle_s.parse::<u64>().is_ok();
+            let rk_s = p_snapshot.ram_keep_gib.trim();
+            let rk_ok = rk_s.is_empty() || rk_s.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0);
+            let mut to_save = p_snapshot.clone();
+            if !idle_ok {
+                to_save.idle_unload = self
+                    .strata_params_saved
+                    .as_ref()
+                    .map(|p| p.idle_unload.clone())
+                    .unwrap_or_default();
+                strata_pending_msg = Some((
+                    i18n::t("空闲自动卸载需为非负整数（分钟），留空为常驻").to_string(),
+                    true,
+                ));
+            }
+            if !rk_ok {
+                to_save.ram_keep_gib = self
+                    .strata_params_saved
+                    .as_ref()
+                    .map(|p| p.ram_keep_gib.clone())
+                    .unwrap_or_default();
+                if strata_pending_msg.is_none() {
+                    strata_pending_msg = Some((
+                        i18n::t("内存预留 GiB 需为正数（如 4），留空为自动").to_string(),
+                        true,
+                    ));
                 }
-            } else if can_write_script_launch {
-                let content = s.read_content();
-                let fresh = script::apply_strata_tune(&content, &p_snapshot);
-                if fresh != content {
-                    match s.write_content(&fresh) {
+            }
+            if self.strata_params_saved.as_ref() != Some(&to_save) {
+                if let Some(cfg) = self.strata_cfg_path.clone() {
+                    match script::save_strata_params_to_config(&cfg, &to_save) {
                         Ok(_) => {
-                            self.strata_params = Some(p_snapshot.clone());
-                            self.strata_params_saved = Some(p_snapshot);
+                            if idle_ok && rk_ok {
+                                self.strata_params = Some(p_snapshot.clone());
+                            }
+                            self.strata_params_saved = Some(to_save);
+                            if let Some(fresh_extra) = script::load_strata_extra_from_config(&cfg) {
+                                self.strata_extra_cfg.env_vars = fresh_extra.env_vars.clone();
+                                self.strata_extra_saved.env_vars = fresh_extra.env_vars;
+                                self.strata_extra_cfg.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode.clone();
+                                self.strata_extra_saved.qwen4_mtp_mode = fresh_extra.qwen4_mtp_mode;
+                                self.strata_extra_cfg.thinking = fresh_extra.thinking.clone();
+                                self.strata_extra_saved.thinking = fresh_extra.thinking;
+                                self.strata_extra_cfg.effort = fresh_extra.effort.clone();
+                                self.strata_extra_saved.effort = fresh_extra.effort;
+                                // 同上：并发槽写主引擎 --batch 后同步高级页快照，防止被旧的空 batch 覆盖
+                                self.strata_extra_cfg.batch = fresh_extra.batch.clone();
+                                self.strata_extra_saved.batch = fresh_extra.batch;
+                            }
                             self.clear_tune_autosave_retry();
+                            invalidate_strata_cfg_companions_cache(&cfg);
+                            invalidate_matched_strata_cfg_cache();
                             invalidate_script_health_cache(&s.path);
                         }
                         Err(e) => {
@@ -770,15 +868,39 @@ impl App {
                             strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
                         }
                     }
+                } else if can_write_script_launch {
+                    let content = s.read_content();
+                    let fresh = script::apply_strata_tune(&content, &to_save);
+                    if fresh != content {
+                        match s.write_content(&fresh) {
+                            Ok(_) => {
+                                if idle_ok && rk_ok {
+                                    self.strata_params = Some(p_snapshot.clone());
+                                }
+                                self.strata_params_saved = Some(to_save);
+                                self.clear_tune_autosave_retry();
+                                invalidate_script_health_cache(&s.path);
+                            }
+                            Err(e) => {
+                                // 保留 dirty 快照差异，并延迟重试，避免失败时每帧刷盘。
+                                self.schedule_tune_autosave_retry(ui.ctx());
+                                strata_pending_msg = Some((crate::tf!("保存失败：{}", e), true));
+                            }
+                        }
+                    } else {
+                        if idle_ok && rk_ok {
+                            self.strata_params = Some(p_snapshot.clone());
+                        }
+                        self.strata_params_saved = Some(to_save);
+                        self.clear_tune_autosave_retry();
+                    }
                 } else {
-                    self.strata_params = Some(p_snapshot.clone());
-                    self.strata_params_saved = Some(p_snapshot);
+                    if idle_ok && rk_ok {
+                        self.strata_params = Some(p_snapshot.clone());
+                    }
+                    self.strata_params_saved = Some(to_save);
                     self.clear_tune_autosave_retry();
                 }
-            } else {
-                self.strata_params = Some(p_snapshot.clone());
-                self.strata_params_saved = Some(p_snapshot);
-                self.clear_tune_autosave_retry();
             }
         }
         if let Some((mname, sp)) = sync_strata_to_model {

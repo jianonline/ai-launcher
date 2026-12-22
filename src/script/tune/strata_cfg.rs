@@ -334,6 +334,24 @@ pub fn load_strata_params_from_config(path: &Path) -> Option<StrataTuneParams> {
             }
         }
     }
+    p.thinking = v
+        .get("thinking")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| flag_value(&eff, "--thinking").map(|s| s.to_ascii_lowercase()))
+        .unwrap_or_default();
+    p.effort = v
+        .get("effort")
+        .and_then(|s| s.as_str())
+        .map(crate::model_store::normalize_strata_effort_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            flag_value(&eff, "--effort")
+                .map(|s| crate::model_store::normalize_strata_effort_str(&s))
+        })
+        .unwrap_or_default();
     Some(p)
 }
 
@@ -697,6 +715,15 @@ pub(crate) fn migrate_legacy_qwen4_config_value(v: &mut serde_json::Value) -> bo
         }
     }
 
+    // 6) Strata 0.2.37 起 effort 仅支持 off / low / high / xhigh，旧版 medium 归一为 high
+    if let Some(ef) = obj.get("effort").and_then(|s| s.as_str()) {
+        let norm = crate::model_store::normalize_strata_effort_str(ef);
+        if !norm.is_empty() && norm != ef.trim() {
+            obj.insert("effort".to_string(), serde_json::Value::String(norm));
+            changed = true;
+        }
+    }
+
     changed
 }
 
@@ -1011,6 +1038,28 @@ pub fn save_strata_params_to_config(
         obj.insert("env".to_string(), serde_json::Value::Object(env_map));
     }
 
+    // 思考开关 & 推理强度（顶层 thinking / effort 字段，同步清理 user_args 中残留的 CLI flag）
+    set_group(&mut groups, "--thinking", None);
+    clear_base(&mut base_groups, &mut base_changed, "--thinking");
+    let th = p.thinking.trim().to_ascii_lowercase();
+    if th.is_empty() {
+        obj.remove("thinking");
+        obj.remove("ui_thinking_written");
+    } else if matches!(th.as_str(), "on" | "off") {
+        obj.insert("thinking".to_string(), serde_json::Value::String(th.clone()));
+        if obj.contains_key("ui_thinking_written") {
+            obj.insert("ui_thinking_written".to_string(), serde_json::Value::String(th));
+        }
+    }
+    set_group(&mut groups, "--effort", None);
+    clear_base(&mut base_groups, &mut base_changed, "--effort");
+    let ef = crate::model_store::normalize_strata_effort_str(&p.effort);
+    if ef.is_empty() {
+        obj.remove("effort");
+    } else {
+        obj.insert("effort".to_string(), serde_json::Value::String(ef));
+    }
+
     // 这些只有 `strata launch` 有，server.py + 运行配置的形态没有对应开关
     for (v, label) in [
         (&p.draft_vocab, "草稿词表 (--draft-vocab)"),
@@ -1199,10 +1248,13 @@ pub fn load_strata_vision_from_config(path: &Path) -> Option<StrataVisionConfig>
         .and_then(|x| x.as_u64())
         .map(|n| n.to_string())
         .unwrap_or_default();
+    let vis_flag_explicit_off = flag_value(&eff, "--vision")
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no"));
     let enabled = v
         .get("ui_vision_enabled")
         .and_then(|b| b.as_bool())
-        .unwrap_or_else(|| flag_present(&eff, "--vision") || !mmproj.is_empty());
+        .unwrap_or_else(|| !vis_flag_explicit_off && (flag_present(&eff, "--vision") || !mmproj.is_empty()));
     Some(StrataVisionConfig {
         enabled,
         mmproj,
@@ -1458,7 +1510,7 @@ pub struct StrataConfigExtra {
     pub mtp_uses_cli_flag: bool,   // true = 配置里使用 CLI `--mtp`（如 strata-engine），而非顶层 qwen4_mtp
     pub ngram: String,             // --ngram / ngram / qwen4_ngram（Qwen4 N-gram 预测表路径）
     pub thinking: String,          // thinking / ui_thinking_written（"" / on / off）
-    pub effort: String,            // effort（"" / low / medium / high）
+    pub effort: String,            // effort（"" / off / low / high / xhigh）
     pub tokenizer: String,         // tokenizer 目录路径
     pub env_vars: String,          // 顶层 env 对象（每行 KEY=VALUE，如 STRATA_ROUTE_TAIL_SKIP=0）
 }
@@ -1835,12 +1887,13 @@ pub fn save_strata_extra_to_config(path: &Path, extra: &StrataConfigExtra) -> st
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let norm_effort = crate::model_store::normalize_strata_effort_str(&extra.effort);
     for (key, val) in [
-        ("qwen4_mtp_mode", &extra.qwen4_mtp_mode),
-        ("qwen4_ple", &extra.qwen4_ple),
-        ("thinking", &extra.thinking),
-        ("effort", &extra.effort),
-        ("tokenizer", &extra.tokenizer),
+        ("qwen4_mtp_mode", extra.qwen4_mtp_mode.as_str()),
+        ("qwen4_ple", extra.qwen4_ple.as_str()),
+        ("thinking", extra.thinking.as_str()),
+        ("effort", norm_effort.as_str()),
+        ("tokenizer", extra.tokenizer.as_str()),
     ] {
         let trimmed = val.trim();
         if trimmed.is_empty() {
@@ -3319,7 +3372,7 @@ pub fn import_strata_json_config(
     let safe_name = if safe_trimmed.is_empty() {
         "strata".to_string()
     } else {
-        let up = safe_trimmed.to_ascii_uppercase();
+        let up = safe_trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
         let reserved = matches!(
             up.as_str(),
             "CON"
@@ -3420,7 +3473,14 @@ pub fn model_params_to_strata_params(p: &crate::model_store::ModelParams) -> Str
         drafting: p.drafting.trim().to_string(),
         draft: p.draft.trim().to_string(),
         draft_vocab: p.draft_vocab.trim().to_string(),
-        mtp: p.mtp.trim().to_string(),
+        mtp: {
+            let v = p.mtp.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "on" | "off") {
+                v
+            } else {
+                String::new()
+            }
+        },
         split_engine: p.split_engine.trim().to_string(),
         gpu: p.gpu.trim().to_string(),
         idle_unload: p.idle_unload.trim().to_string(),
@@ -3436,6 +3496,8 @@ pub fn model_params_to_strata_params(p: &crate::model_store::ModelParams) -> Str
         // 路由自 Strata 0.2.34 起退役：即使模型库 JSON 里残留旧值也不带进脚本参数
         qwen4_route: String::new(),
         ram_keep_gib: p.ram_keep_gib.trim().to_string(),
+        thinking: p.reasoning.trim().to_ascii_lowercase(),
+        effort: crate::model_store::normalize_strata_effort_str(&p.reasoning_effort),
     }
 }
 
@@ -3454,7 +3516,12 @@ pub fn apply_strata_config_to_model(
     params.drafting = sp.drafting;
     params.draft = sp.draft;
     params.draft_vocab = sp.draft_vocab;
-    params.mtp = sp.mtp;
+    let mtp_v = sp.mtp.trim().to_ascii_lowercase();
+    params.mtp = if matches!(mtp_v.as_str(), "on" | "off") {
+        mtp_v
+    } else {
+        String::new()
+    };
     params.split_engine = sp.split_engine;
     params.no_api_key = sp.no_api_key;
     params.turbo = sp.turbo;
@@ -3467,8 +3534,10 @@ pub fn apply_strata_config_to_model(
     params.gpu = sp.gpu;
     params.idle_unload = sp.idle_unload;
     params.lazy_load = sp.lazy_load;
-    params.qwen4_route = sp.qwen4_route;
+    params.qwen4_route.clear();
     params.ram_keep_gib = sp.ram_keep_gib;
+    params.reasoning = sp.thinking.trim().to_ascii_lowercase();
+    params.reasoning_effort = crate::model_store::normalize_strata_effort_str(&sp.effort);
     if let Some(ex) = load_strata_extra_from_config(cfg_path) {
         if !ex.ple_gguf.trim().is_empty() {
             params.ple_gguf = ex.ple_gguf.trim().to_string();
@@ -3486,7 +3555,7 @@ pub fn apply_strata_config_to_model(
         if matches!(th.as_str(), "on" | "off") {
             params.reasoning = th;
         }
-        let ef = ex.effort.trim().to_ascii_lowercase();
+        let ef = crate::model_store::normalize_strata_effort_str(&ex.effort);
         if !ef.is_empty() {
             params.reasoning_effort = ef;
         }
@@ -3870,6 +3939,43 @@ mod strata_034_migration_tests {
         let user = json_arg_list(v.get("user_args"));
         assert_eq!(flag_value(&user, "--parallel").as_deref(), Some("3"), "{user:?}");
         assert!(!flag_present(&user, "--batch"), "非 Qwen4 仍写 --parallel: {user:?}");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_load_strata_vision_treats_explicit_off_flag_as_disabled() {
+        let td = tmp_dir("visoff");
+        let cfg = td.join("strata-visoff.json");
+        std::fs::write(
+            &cfg,
+            r#"{"args":["--model","m.strata","--vision","off"],"user_args":[]}"#,
+        )
+        .unwrap();
+        let vis = load_strata_vision_from_config(&cfg).expect("load vision");
+        assert!(!vis.enabled, "显式 --vision off 不应判定为开启视觉");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_apply_strata_config_to_model_clears_removed_thinking_and_effort() {
+        let td = tmp_dir("clrthink");
+        let cfg = td.join("strata-clrthink.json");
+        std::fs::write(
+            &cfg,
+            "{\"model_name\":\"t\",\"args\":[\"--model\",\"m.strata\"],\"user_args\":[]}",
+        )
+        .unwrap();
+        let mut params = crate::model_store::ModelParams {
+            reasoning: "on".into(),
+            reasoning_effort: "high".into(),
+            qwen4_route: "0".into(),
+            ..Default::default()
+        };
+        let mut mmproj = String::new();
+        assert!(apply_strata_config_to_model(&cfg, &mut params, &mut mmproj));
+        assert!(params.reasoning.is_empty(), "清空 thinking 后应同步清掉模型库旧值");
+        assert!(params.reasoning_effort.is_empty(), "清空 effort 后应同步清掉模型库旧值");
+        assert!(params.qwen4_route.is_empty());
         let _ = std::fs::remove_dir_all(&td);
     }
 }

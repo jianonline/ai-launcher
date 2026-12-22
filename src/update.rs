@@ -220,7 +220,10 @@ pub fn download_asset(
         && url[8..]
             .split(['/', '?', '#'])
             .next()
-            .is_some_and(|h| !h.is_empty() && !h.starts_with(':') && !h.ends_with('@'));
+            .is_some_and(|auth| {
+                let host = auth.rsplit_once('@').map(|(_, h)| h).unwrap_or(auth);
+                !host.is_empty() && !host.starts_with(':')
+            });
     if !https_host_ok {
         return Err(format!("非法下载地址（仅允许 HTTPS）: {url}"));
     }
@@ -749,9 +752,14 @@ mod tests {
     #[test]
     fn download_asset_requires_https() {
         let dest = temp_update_exe("http-reject-test");
-        let bad_url = format!("{}{}", "http://", "localhost/ai-launcher");
-        let err = download_asset(&bad_url, &dest, None, None, None).unwrap_err();
-        assert!(err.contains("HTTPS"));
+        for bad_url in [
+            format!("{}{}", "http://", "localhost/ai-launcher"),
+            format!("{}{}", "https://", "user@:443/ai-launcher"),
+            format!("{}{}", "https://", "user@/ai-launcher"),
+        ] {
+            let err = download_asset(&bad_url, &dest, None, None, None).unwrap_err();
+            assert!(err.contains("HTTPS"), "应拒绝非法 URL: {bad_url}");
+        }
     }
 
     #[test]

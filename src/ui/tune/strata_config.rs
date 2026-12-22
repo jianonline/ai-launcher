@@ -617,18 +617,20 @@ impl App {
                                     ui.horizontal(|ui| {
                                         ui.label(egui::RichText::new("--native").weak().size(11.0));
                                         let was_empty = self.strata_extra_cfg.native_gguf.trim().is_empty();
-                                        let extra_w = if was_empty { 64.0 } else { 114.0 };
+                                        let extra_w = if was_empty { 64.0 } else { 156.0 };
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.strata_extra_cfg.native_gguf)
                                                 .desired_width((ui.available_width() - extra_w).clamp(100.0, 320.0))
                                                 .hint_text(i18n::t("可选，trunk*.gguf / 主权重路径")),
                                         );
-                                        let p = self.strata_extra_cfg.native_gguf.trim();
-                                        if !p.is_empty() {
-                                            if file_exists_cached(p) {
+                                        if !self.strata_extra_cfg.native_gguf.trim().is_empty() {
+                                            if file_exists_cached(self.strata_extra_cfg.native_gguf.trim()) {
                                                 ui.colored_label(ok_col, "✓");
                                             } else {
                                                 ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                            if ui.small_button(i18n::t("清除")).clicked() {
+                                                self.strata_extra_cfg.native_gguf.clear();
                                             }
                                         }
                                     });
@@ -636,18 +638,20 @@ impl App {
                                     ui.horizontal(|ui| {
                                         ui.label(egui::RichText::new("--native-dense-gguf").weak().size(11.0));
                                         let was_empty = self.strata_extra_cfg.native_dense_gguf.trim().is_empty();
-                                        let extra_w = if was_empty { 132.0 } else { 182.0 };
+                                        let extra_w = if was_empty { 132.0 } else { 224.0 };
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.strata_extra_cfg.native_dense_gguf)
                                                 .desired_width((ui.available_width() - extra_w).clamp(90.0, 280.0))
                                                 .hint_text(i18n::t("可选，稠密层 .gguf 路径")),
                                         );
-                                        let p = self.strata_extra_cfg.native_dense_gguf.trim();
-                                        if !p.is_empty() {
-                                            if file_exists_cached(p) {
+                                        if !self.strata_extra_cfg.native_dense_gguf.trim().is_empty() {
+                                            if file_exists_cached(self.strata_extra_cfg.native_dense_gguf.trim()) {
                                                 ui.colored_label(ok_col, "✓");
                                             } else {
                                                 ui.colored_label(err_col, i18n::t("⚠ 缺失"));
+                                            }
+                                            if ui.small_button(i18n::t("清除")).clicked() {
+                                                self.strata_extra_cfg.native_dense_gguf.clear();
                                             }
                                         }
                                     });
@@ -864,8 +868,10 @@ impl App {
                             Ok(_) => {
                                 invalidate_extra_paths(&self.strata_extra_saved, &self.strata_extra_cfg);
                                 self.strata_extra_saved = self.strata_extra_cfg.clone();
+                                self.sync_strata_env_params_from_config(&cfg_path, salt_key);
                                 invalidate_strata_cfg_companions_cache(&cfg_path);
                                 invalidate_matched_strata_cfg_cache();
+                                crate::invalidate_all_companion_caches();
                                 if let Some(sp) = script_path_for_health {
                                     invalidate_script_health_cache(sp);
                                 }
@@ -932,16 +938,20 @@ impl App {
         let Some(reloaded) = script::load_strata_params_from_config(cfg_path) else {
             return;
         };
-        // Strata 0.2.34：路由字段已退役，只同步仍有效的 RAM 预留与投机模式；旧 qwen4_route 残留一律清空
+        // Strata 0.2.34：路由字段已退役，只同步仍有效的 RAM 预留、投机模式与思考/推理强度；旧 qwen4_route 残留一律清空
         if let Some(ref mut sp) = self.strata_params {
             sp.qwen4_route.clear();
             sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
             sp.drafting = reloaded.drafting.clone();
+            sp.thinking = reloaded.thinking.clone();
+            sp.effort = reloaded.effort.clone();
         }
         if let Some(ref mut sp) = self.strata_params_saved {
             sp.qwen4_route.clear();
             sp.ram_keep_gib = reloaded.ram_keep_gib.clone();
             sp.drafting = reloaded.drafting.clone();
+            sp.thinking = reloaded.thinking.clone();
+            sp.effort = reloaded.effort.clone();
         }
         if let Some(mname) = salt_key.strip_prefix("m_") {
             let mkey = format!("m:{}", mname);
@@ -954,6 +964,8 @@ impl App {
                 self.m_edit.qwen4_route.clear();
                 self.m_edit.ram_keep_gib = reloaded.ram_keep_gib.clone();
                 self.m_edit.drafting = reloaded.drafting.clone();
+                self.m_edit.reasoning = reloaded.thinking.clone();
+                self.m_edit.reasoning_effort = reloaded.effort.clone();
             }
             if let Some(idx) = self
                 .model_store
@@ -968,6 +980,14 @@ impl App {
                 );
                 if self.model_store.models[idx].params.drafting != reloaded.drafting {
                     self.model_store.models[idx].params.drafting = reloaded.drafting.clone();
+                    changed = true;
+                }
+                if self.model_store.models[idx].params.reasoning != reloaded.thinking {
+                    self.model_store.models[idx].params.reasoning = reloaded.thinking.clone();
+                    changed = true;
+                }
+                if self.model_store.models[idx].params.reasoning_effort != reloaded.effort {
+                    self.model_store.models[idx].params.reasoning_effort = reloaded.effort.clone();
                     changed = true;
                 }
                 if changed {

@@ -969,10 +969,14 @@ pub(crate) fn download_file_resumable(
         return Err(crate::i18n::t("已取消下载（已保留 .part 断点文件）").to_string());
     }
     let url = url.trim();
-    let url_host = url
+    let url_authority = url
         .get(8..)
         .and_then(|rest| rest.split(['/', '?', '#']).next())
         .unwrap_or("");
+    let url_host = url_authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(url_authority);
     if !url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
         || url_host.is_empty()
@@ -1800,21 +1804,26 @@ mod hub_tests {
         let cancel = AtomicBool::new(false);
         let prog = Arc::new(Mutex::new(HubDownloadProgress::default()));
         let dest = std::env::temp_dir().join(format!("ai_launcher_bad_host_{}.gguf", std::process::id()));
-        let bad_url = format!("{}://:443/foo.gguf", "https");
-        let err = download_file_resumable(
-            &bad_url,
-            &dest,
-            0,
-            None,
-            0,
-            "",
-            "",
-            &cancel,
-            &prog,
-            None,
-        )
-        .unwrap_err();
-        assert!(!err.is_empty());
+        for bad_url in [
+            format!("{}://:443/foo.gguf", "https"),
+            format!("{}://user@:443/foo.gguf", "https"),
+            format!("{}://user@/foo.gguf", "https"),
+        ] {
+            let err = download_file_resumable(
+                &bad_url,
+                &dest,
+                0,
+                None,
+                0,
+                "",
+                "",
+                &cancel,
+                &prog,
+                None,
+            )
+            .unwrap_err();
+            assert!(!err.is_empty(), "应拒绝非法 URL: {bad_url}");
+        }
 
         // Round 2 回归：拒绝非 https 协议与多余路径段，拒绝带尾随空格的 Windows 保留设备名
         assert!(parse_hub_input("ftp://owner/repo", false, HubSource::HuggingFace).is_err());

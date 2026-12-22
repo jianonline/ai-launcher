@@ -865,6 +865,10 @@ pub fn find_all_mmproj_in_dirs(model_path: &str, extra_dirs: &[String]) -> Vec<S
                 if !strata_model && cand_is_strata {
                     continue;
                 }
+                let cand_id = extract_path_identity(p, true);
+                if cross_folder_match_score(&model_id, &cand_id).is_none() {
+                    continue;
+                }
                 let ov = raw_stem_overlap(&model_tokens, p);
                 if ov < 2 {
                     continue;
@@ -1626,6 +1630,28 @@ mod tests {
         assert_eq!(sum.missing, vec![2]);
         assert_eq!(sum.reused, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parent_mmproj_fallback_rejects_size_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "ailauncher_parent_mmproj_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let model = sub.join("Qwen3-8B-Instruct-Q4_K_M.gguf");
+        let wrong_mmproj = dir.join("Qwen3-32B-Instruct-mmproj-BF16.gguf");
+        std::fs::write(&model, b"m").unwrap();
+        std::fs::write(&wrong_mmproj, b"v").unwrap();
+        invalidate_companion_dir_snapshot();
+        let found = find_all_mmproj_in_dirs(&model.display().to_string(), &[]);
+        assert!(found.is_empty(), "8B 模型不应误绑父目录的 32B mmproj: {found:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

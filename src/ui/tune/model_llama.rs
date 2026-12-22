@@ -178,7 +178,7 @@ impl App {
                             &m.shard_overrides,
                             &self.m_edit.shard,
                         );
-                        let (gpu_w, _ram) = estimate_gpu_weight_bytes_with_resolved(
+                        let (gpu_w, ram_tbl) = estimate_gpu_weight_bytes_with_resolved(
                             m,
                             &self.m_edit,
                             eff_sz,
@@ -211,6 +211,16 @@ impl App {
                             self.m_edit.kv.trim()
                         };
                         render_vram_estimate_row(ui, &self.status.vram, w_b, kv_b, tot_b, ctx_tokens, kv_tag);
+                        if ram_tbl > 0 {
+                            ui.label(
+                                egui::RichText::new(crate::tf!(
+                                    "含内存态 PLE/N-gram 表 {}（不占显存）",
+                                    fmt_bytes(ram_tbl)
+                                ))
+                                .weak()
+                                .size(11.0),
+                            );
+                        }
                     }
                 }
 
@@ -778,8 +788,14 @@ impl App {
                             i18n::t("投机解码单步最多预测的草稿 token 数（Qwen4 draft-mtp 推荐 3）"),
                             |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    for v in ["3", "4", "8", "16"] {
-                                        if theme::pill(ui, v, self.m_edit.spec_draft_n_max.trim() == v).clicked() {
+                                    for (v, l) in [
+                                        ("", i18n::t("引擎默认")),
+                                        ("3", "3"),
+                                        ("4", "4"),
+                                        ("8", "8"),
+                                        ("16", "16"),
+                                    ] {
+                                        if theme::pill(ui, l, self.m_edit.spec_draft_n_max.trim() == v).clicked() {
                                             self.m_edit.spec_draft_n_max = v.to_string();
                                             dirty = true;
                                         }
@@ -809,13 +825,6 @@ impl App {
                         path: pick_mmproj_file(),
                     });
                 }
-                if pick_model_cache_disk {
-                    let model_name = m.name.clone();
-                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedCacheDiskForModel {
-                        model_name,
-                        dir: pick_directory(),
-                    });
-                }
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
@@ -843,7 +852,9 @@ impl App {
                     || self.m_edit.mlock
                     || self.m_edit.no_warmup
                     || self.m_edit.moe_cache_fit
-                    || self.m_edit.no_chat_input_special;
+                    || self.m_edit.no_chat_input_special
+                    || self.m_edit.no_kv_offload
+                    || self.m_edit.direct_io;
                 egui::CollapsingHeader::new(i18n::t("高级缓存 / 多卡与内存开关"))
                     .id_salt(format!("llama_model_adv_{}", m.name))
                     .default_open(has_adv_llama)
@@ -1170,9 +1181,30 @@ impl App {
                             {
                                 dirty = true;
                             }
+                            if ui
+                                .checkbox(&mut self.m_edit.no_kv_offload, "--no-kv-offload")
+                                .on_hover_text(i18n::t("禁止将 KV 缓存卸载到 GPU（-nkvo），留在系统内存以节省显存"))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                            if ui
+                                .checkbox(&mut self.m_edit.direct_io, "--direct-io")
+                                .on_hover_text(i18n::t("使用 Direct I/O 绕过系统页缓存加载超大 GGUF，减少双份内存占用"))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
                         });
                     });
                 });
+                if pick_model_cache_disk {
+                    let model_name = m.name.clone();
+                    self.spawn_picker(ui.ctx(), move || BgUiResult::PickedCacheDiskForModel {
+                        model_name,
+                        dir: pick_directory(),
+                    });
+                }
 
                 ui.add_space(10.0);
                 let llama_dir = llama_dir_resolved_cached(&self.config.llama_path);
@@ -1252,6 +1284,11 @@ impl App {
                         || cd_max_s.parse::<i64>().is_ok_and(|n| n == -1 || n > 0);
                     let cd_min_s = candidate.cache_disk_min_tokens.trim();
                     let cd_min_ok = cd_min_s.is_empty() || cd_min_s.parse::<u64>().is_ok();
+                    let rb_s = candidate.reasoning_budget.trim();
+                    let rb_ok = rb_s.is_empty() || rb_s.parse::<i64>().is_ok_and(|n| n >= -1);
+                    let spec_n_s = candidate.spec_draft_n_max.trim();
+                    let spec_n_ok = spec_n_s.is_empty()
+                        || spec_n_s.parse::<u32>().is_ok_and(|n| n > 0);
                     let key_ok = script::valid_api_key(&candidate.api_key);
                     if !key_ok {
                         candidate.api_key = m.params.api_key.clone();
@@ -1261,9 +1298,27 @@ impl App {
                     }
                     if !cd_max_ok {
                         candidate.cache_disk_max_size = m.params.cache_disk_max_size.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("磁盘缓存上限需为正整数（MiB）或 -1，留空为默认"), true);
+                        }
                     }
                     if !cd_min_ok {
                         candidate.cache_disk_min_tokens = m.params.cache_disk_min_tokens.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("落盘最小 token 数需为非负整数，留空为默认"), true);
+                        }
+                    }
+                    if !rb_ok {
+                        candidate.reasoning_budget = m.params.reasoning_budget.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("思考预算需为 -1（不限）、0（关闭）或正整数"), true);
+                        }
+                    }
+                    if !spec_n_ok {
+                        candidate.spec_draft_n_max = m.params.spec_draft_n_max.clone();
+                        if dirty {
+                            self.set_msg(i18n::t("投机最大步数需为正整数（如 4 或 8），留空为默认"), true);
+                        }
                     }
                     if (candidate != m.params || nmmproj != m.mmproj) && self.autosave_ready(ui.ctx()) {
                         if let Some(idx) =
@@ -1285,7 +1340,7 @@ impl App {
                             let saved_params = entry.params.clone();
                             let saved_mmproj = entry.mmproj.clone();
                             if self.save_models() {
-                                if key_ok && cd_max_ok && cd_min_ok {
+                                if key_ok && cd_max_ok && cd_min_ok && rb_ok && spec_n_ok {
                                     self.m_edit = saved_params;
                                 }
                                 self.edit_mmproj = saved_mmproj;

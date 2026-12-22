@@ -209,7 +209,7 @@ impl App {
                         &tmp_model.shard_overrides,
                         &tmp_params.shard,
                     );
-                    let (gpu_w, _ram) = estimate_gpu_weight_bytes_with_resolved(
+                    let (gpu_w, ram_tbl) = estimate_gpu_weight_bytes_with_resolved(
                         &tmp_model,
                         &tmp_params,
                         eff_sz,
@@ -237,7 +237,11 @@ impl App {
                     };
                     let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
                         gpu_w.saturating_add(comp_sz),
-                        if cpu_only { 0 } else { kv_per_tok },
+                        if cpu_only || params.no_kv_offload {
+                            0
+                        } else {
+                            kv_per_tok
+                        },
                         ctx_tokens,
                         kv_raw,
                         parallel,
@@ -249,6 +253,16 @@ impl App {
                         kv_raw.trim()
                     };
                     render_vram_estimate_row(ui, &self.status.vram, w_b, kv_b, tot_b, ctx_tokens, kv_tag);
+                    if ram_tbl > 0 {
+                        ui.label(
+                            egui::RichText::new(crate::tf!(
+                                "含内存态 PLE/N-gram 表 {}（不占显存）",
+                                fmt_bytes(ram_tbl)
+                            ))
+                            .weak()
+                            .size(11.0),
+                        );
+                    }
                 }
             }
         }
@@ -269,7 +283,6 @@ impl App {
         let lw = tune_label_width(ui);
         let fields: Vec<(&str, &str, &mut String, &str)> = vec![
             (i18n::t("上下文 ctx"), i18n::t("单次对话最大上下文长度（token 数），越大越占显存"), &mut params.ctx, &origin.ctx),
-            (i18n::t("KV 缓存 kv"), i18n::t("KV Cache 量化精度（f16/bf16/f8_e4m3/q8_0/q5_0/q4_0），q8_0 / f8_e4m3 省一半 KV 显存"), &mut params.kv, &origin.kv),
             (i18n::t("GPU 层数 ngl"), i18n::t("卸载到 GPU 显存的模型层数；99 表示全放 GPU，0 表示纯 CPU"), &mut params.ngl, &origin.ngl),
             (i18n::t("线程 threads"), i18n::t("CPU 推理线程数，建议设为 CPU 物理核心数"), &mut params.threads, &origin.threads),
             (i18n::t("批大小 batch"), i18n::t("逻辑批处理大小，影响长提示词预填吞吐，常用 2048"), &mut params.batch, &origin.batch),
@@ -284,16 +297,58 @@ impl App {
             let changed = !val.is_empty() && val != origin_val;
             let text_color = if changed { changed_col } else { normal_text };
             tune_row_origin(ui, lw, label, tip, &orig_txt, |ui| {
-                let mut te = egui::TextEdit::singleline(val)
-                    .hint_text(i18n::t("留空=原值"))
-                    .text_color(text_color)
-                    .desired_width(160.0);
-                if label.starts_with("API Key") {
-                    te = te.password(true);
-                }
-                ui.add(te);
+                ui.add(
+                    egui::TextEdit::singleline(val)
+                        .hint_text(i18n::t("留空=原值"))
+                        .text_color(text_color)
+                        .desired_width(160.0),
+                );
             });
         }
+
+        // KV 缓存精度（与模型库对齐：提供 f8_e4m3 等常用快捷 pill，并保留自定义输入框）
+        tune_row_origin(
+            ui,
+            lw,
+            i18n::t("KV 缓存 kv"),
+            i18n::t("KV Cache 量化精度（f16/bf16/f8_e4m3/q8_0/q5_0/q4_0），q8_0 / f8_e4m3 省一半 KV 显存"),
+            &crate::tf!("原值: {}", if origin.kv.is_empty() { none_lbl } else { &origin.kv }),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("f16", "f16"),
+                        ("bf16", "bf16"),
+                        ("f8_e4m3", "f8_e4m3"),
+                        ("q8_0", "q8_0"),
+                        ("q5_0", "q5_0"),
+                        ("q4_0", "q4_0"),
+                    ] {
+                        if theme::pill(ui, l, params.kv.trim().eq_ignore_ascii_case(v)).clicked() {
+                            params.kv = v.to_string();
+                            let fa_t = params.fa.trim();
+                            if !v.is_empty()
+                                && !matches!(v, "f16" | "bf16" | "f32")
+                                && (fa_t.is_empty()
+                                    || fa_t.eq_ignore_ascii_case("off")
+                                    || fa_t == "0"
+                                    || fa_t.eq_ignore_ascii_case("false"))
+                            {
+                                params.fa = "on".to_string();
+                            }
+                        }
+                    }
+                    let changed = !params.kv.is_empty() && params.kv != origin.kv;
+                    let mut te = egui::TextEdit::singleline(&mut params.kv)
+                        .hint_text(i18n::t("留空=原值"))
+                        .desired_width(84.0);
+                    if changed {
+                        te = te.text_color(changed_col);
+                    }
+                    ui.add(te);
+                });
+            },
+        );
 
         // FA 选项（支持 auto / on / off）
         tune_row_origin(
@@ -472,8 +527,14 @@ impl App {
             &crate::tf!("原值: {}", if origin.spec_draft_n_max.is_empty() { none_lbl } else { &origin.spec_draft_n_max }),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for v in ["3", "4", "8", "16"] {
-                        if theme::pill(ui, v, params.spec_draft_n_max.trim() == v).clicked() {
+                    for (v, l) in [
+                        ("", i18n::t("引擎默认")),
+                        ("3", "3"),
+                        ("4", "4"),
+                        ("8", "8"),
+                        ("16", "16"),
+                    ] {
+                        if theme::pill(ui, l, params.spec_draft_n_max.trim() == v).clicked() {
                             params.spec_draft_n_max = v.to_string();
                         }
                     }
@@ -645,7 +706,9 @@ impl App {
             || params.mlock
             || params.no_warmup
             || params.moe_cache_fit
-            || params.no_chat_input_special;
+            || params.no_chat_input_special
+            || params.no_kv_offload
+            || params.direct_io;
         egui::CollapsingHeader::new(i18n::t("高级缓存 / 多卡与内存开关"))
             .id_salt(format!("llama_script_adv_{}", key))
             .default_open(has_adv_script)
@@ -826,8 +889,29 @@ impl App {
                 ui.separator();
                 ui.label(egui::RichText::new(i18n::t("多卡与鉴权")).weak().size(11.0));
                 ui.add_space(2.0);
+                tune_row_origin(
+                    ui,
+                    lw,
+                    i18n::t("多卡切分 (--split-mode)"),
+                    i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"),
+                    &crate::tf!("原值: {}", if origin.split_mode.is_empty() { none_lbl } else { &origin.split_mode }),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (v, l) in [
+                                ("", i18n::t("引擎默认")),
+                                ("none", "none"),
+                                ("layer", "layer"),
+                                ("row", "row"),
+                                ("tensor", "tensor"),
+                            ] {
+                                if theme::pill(ui, l, params.split_mode.trim().eq_ignore_ascii_case(v)).clicked() {
+                                    params.split_mode = v.to_string();
+                                }
+                            }
+                        });
+                    },
+                );
                 let adv_gpu_fields: Vec<(&str, &str, &mut String, &str)> = vec![
-                    (i18n::t("多卡切分 (--split-mode)"), i18n::t("多卡策略：layer 按层切分（推荐）、row 张量并行、none 仅主卡"), &mut params.split_mode, &origin.split_mode),
                     (i18n::t("主卡 (--main-gpu)"), i18n::t("指定主显卡序号（从 0 开始）"), &mut params.main_gpu, &origin.main_gpu),
                     ("API Key (--api-key)", i18n::t("为 OpenAI 兼容接口设置 Bearer 访问密钥，留空不鉴权"), &mut params.api_key, &origin.api_key),
                 ];
@@ -860,6 +944,10 @@ impl App {
                         .on_hover_text(i18n::t("llama.cpp b13559+：按空闲内存和 CPU 自动选择 MoE 缓存参数（--load-mode / threads / batch 等）"));
                     ui.checkbox(&mut params.no_chat_input_special, "--no-chat-input-special")
                         .on_hover_text(i18n::t("实验性：在 chat completions 用户消息中不解析特殊 token（非安全边界，勿依赖防注入）"));
+                    ui.checkbox(&mut params.no_kv_offload, "--no-kv-offload")
+                        .on_hover_text(i18n::t("禁止将 KV 缓存卸载到 GPU（-nkvo），留在系统内存以节省显存"));
+                    ui.checkbox(&mut params.direct_io, "--direct-io")
+                        .on_hover_text(i18n::t("使用 Direct I/O 绕过系统页缓存加载超大 GGUF，减少双份内存占用"));
                 });
             });
         });
@@ -1069,6 +1157,10 @@ impl App {
                 || cd_max_s.parse::<i64>().is_ok_and(|n| n == -1 || n > 0);
             let cd_min_s = params_snapshot.cache_disk_min_tokens.trim();
             let cd_min_ok = cd_min_s.is_empty() || cd_min_s.parse::<u64>().is_ok();
+            let rb_s = params_snapshot.reasoning_budget.trim();
+            let rb_ok = rb_s.is_empty() || rb_s.parse::<i64>().is_ok_and(|n| n >= -1);
+            let spec_n_s = params_snapshot.spec_draft_n_max.trim();
+            let spec_n_ok = spec_n_s.is_empty() || spec_n_s.parse::<u32>().is_ok_and(|n| n > 0);
             let key_ok = script::valid_api_key(&params_snapshot.api_key);
             // 校验失败时保留用户输入草稿（不覆写回旧值），仅拦截非法字段落盘
             let mut to_save = params_snapshot.clone();
@@ -1089,6 +1181,12 @@ impl App {
                     .as_ref()
                     .map(|p| p.cache_disk_max_size.clone())
                     .unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((
+                        i18n::t("磁盘缓存上限需为正整数（MiB）或 -1，留空为默认").to_string(),
+                        true,
+                    ));
+                }
             }
             if !cd_min_ok {
                 to_save.cache_disk_min_tokens = self
@@ -1096,6 +1194,38 @@ impl App {
                     .as_ref()
                     .map(|p| p.cache_disk_min_tokens.clone())
                     .unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((
+                        i18n::t("落盘最小 token 数需为非负整数，留空为默认").to_string(),
+                        true,
+                    ));
+                }
+            }
+            if !rb_ok {
+                to_save.reasoning_budget = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.reasoning_budget.clone())
+                    .unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((
+                        i18n::t("思考预算需为 -1（不限）、0（关闭）或正整数").to_string(),
+                        true,
+                    ));
+                }
+            }
+            if !spec_n_ok {
+                to_save.spec_draft_n_max = self
+                    .tune_saved
+                    .as_ref()
+                    .map(|p| p.spec_draft_n_max.clone())
+                    .unwrap_or_default();
+                if tune_pending_msg.is_none() {
+                    tune_pending_msg = Some((
+                        i18n::t("投机最大步数需为正整数（如 4 或 8），留空为默认").to_string(),
+                        true,
+                    ));
+                }
             }
             let prev_saved = self.tune_saved.clone();
             if prev_saved.as_ref() != Some(&to_save) {
@@ -1118,7 +1248,7 @@ impl App {
                                     invalidate_file_exists_cache(&to_save.cache_disk);
                                 }
                             }
-                            if key_ok && cd_max_ok && cd_min_ok {
+                            if key_ok && cd_max_ok && cd_min_ok && rb_ok && spec_n_ok {
                                 self.tune_params = Some(params_snapshot.clone());
                             }
                             self.tune_saved = Some(to_save);
@@ -1173,9 +1303,11 @@ impl App {
                 let prev_models = self.model_store.models.clone();
                 let old_mmproj = self.model_store.models[idx].mmproj.clone();
                 let old_shard = self.model_store.models[idx].params.shard.clone();
+                let old_cdisk = self.model_store.models[idx].params.cache_disk.clone();
                 script::sync_tune_params_to_model(&mut self.model_store.models[idx], &tp);
                 let new_mmproj = self.model_store.models[idx].mmproj.clone();
                 let new_shard = self.model_store.models[idx].params.shard.clone();
+                let new_cdisk = self.model_store.models[idx].params.cache_disk.clone();
                 if self.save_models() {
                     if old_mmproj != new_mmproj {
                         invalidate_file_exists_cache(&old_mmproj);
@@ -1184,6 +1316,10 @@ impl App {
                     if old_shard != new_shard {
                         invalidate_file_exists_cache(&old_shard);
                         invalidate_file_exists_cache(&new_shard);
+                    }
+                    if old_cdisk != new_cdisk {
+                        invalidate_file_exists_cache(&old_cdisk);
+                        invalidate_file_exists_cache(&new_cdisk);
                     }
                     self.edit_key = None;
                     self.sync_router();

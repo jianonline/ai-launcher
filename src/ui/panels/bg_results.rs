@@ -816,29 +816,43 @@ impl App {
                 BgUiResult::PickedStrataTokenizerDir { dir: None, .. } => {}
                 BgUiResult::PickedChatImage(img) => {
                     if let Some(p) = img {
-                        let fname = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("image")
-                            .to_string();
-                        self.quick_chat_image = Some(p);
-                        if self.quick_chat_prompt.trim().is_empty()
-                            || self.quick_chat_prompt == i18n::t("你好，请用一句话介绍一下你自己。")
-                        {
-                            self.quick_chat_prompt = i18n::t("请简要描述这张图片里的内容。").to_string();
+                        let img_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        if img_len == 0 {
+                            self.set_msg(i18n::t("所选图片无效或为空文件"), true);
+                        } else if img_len > 8 * 1024 * 1024 {
+                            self.set_msg(i18n::t("图片不能超过 8 MB"), true);
+                        } else {
+                            let fname = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image")
+                                .to_string();
+                            self.quick_chat_image = Some(p);
+                            if self.quick_chat_prompt.trim().is_empty()
+                                || self.quick_chat_prompt == i18n::t("你好，请用一句话介绍一下你自己。")
+                            {
+                                self.quick_chat_prompt = i18n::t("请简要描述这张图片里的内容。").to_string();
+                            }
+                            self.set_msg(crate::tf!("已挂载视觉测试图片：{}", fname), false);
                         }
-                        self.set_msg(crate::tf!("已挂载视觉测试图片：{}", fname), false);
                     }
                 }
                 BgUiResult::PickedChatPanelImage(img) => {
                     if let Some(p) = img {
-                        let fname = p
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("image")
-                            .to_string();
-                        self.chat_ui.pending_image = Some(p);
-                        self.set_msg(crate::tf!("已附加图片到当前对话：{}", fname), false);
+                        let img_len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        if img_len == 0 {
+                            self.set_msg(i18n::t("所选图片无效或为空文件"), true);
+                        } else if img_len > 8 * 1024 * 1024 {
+                            self.set_msg(i18n::t("图片不能超过 8 MB"), true);
+                        } else {
+                            let fname = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image")
+                                .to_string();
+                            self.chat_ui.pending_image = Some(p);
+                            self.set_msg(crate::tf!("已附加图片到当前对话：{}", fname), false);
+                        }
                     }
                 }
                 BgUiResult::QuickChatDone { target_key, res } => {
@@ -1241,6 +1255,8 @@ impl App {
                             system::set_strata_hint(&self.config.strata_path);
                             script::set_lan_share(self.config.lan_share);
                             script::set_strata_api_key(&self.config.strata_api_key);
+                            script::set_global_model_dirs(self.config.model_dirs.clone());
+                            crate::invalidate_all_companion_caches();
                             crate::ui::settings::invalidate_strata_engine_exe_cache();
                             script::invalidate_strata_config_match_cache();
                             crate::ui::invalidate_matched_strata_cfg_cache();
@@ -1575,7 +1591,9 @@ impl App {
                 }
                 BgUiResult::PickedDupFileB(None) => {}
                 BgUiResult::PickedDupScanDir(Some(p)) => {
-                    if !self.hardlink_tool.dup_scan_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                    if self.hardlink_tool.dup_dedupe_busy.load(std::sync::atomic::Ordering::SeqCst) {
+                        self.set_msg(i18n::t("正在执行硬链接去重，请等待完成后再扫描"), true);
+                    } else if !self.hardlink_tool.dup_scan_busy.load(std::sync::atomic::Ordering::SeqCst) {
                         let s = p.display().to_string();
                         self.hardlink_tool.dup_scan_dir = s.clone();
                         self.spawn_dup_dir_scan(ctx, vec![p], s);

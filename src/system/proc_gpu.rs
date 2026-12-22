@@ -122,7 +122,8 @@ pub(super) fn probe_macos_memory() -> SystemStatus {
         std::time::Duration::from_secs(3),
     );
     let (util_opt, temp_opt, metal_opt) = parse_macos_gpu_stats(&ioreg_out);
-    let vram = match (macos_memory_mb(), metal_opt) {
+    let mem_mb = macos_memory_mb();
+    let vram = match (mem_mb, metal_opt) {
         (Some((used, total)), Some(metal_bytes)) if metal_bytes >= 10 * 1024 * 1024 => format!(
             "{:.1}/{:.1} GB (Metal {:.1}G)",
             used as f64 / 1024.0,
@@ -133,11 +134,16 @@ pub(super) fn probe_macos_memory() -> SystemStatus {
         (None, Some(metal_bytes)) => format!("Metal {:.1} GB", metal_bytes as f64 / 1_073_741_824.0),
         (None, None) => "-".to_string(),
     };
+    let mut ext = HardwareExtra::default();
+    if let Some((used, total)) = mem_mb {
+        ext.ram_used_gb = Some(used as f32 / 1024.0);
+        ext.ram_total_gb = Some(total as f32 / 1024.0);
+    }
     SystemStatus {
         vram,
         temp: temp_opt.map(|t| format!("{}°C", t)).unwrap_or_else(|| "-".to_string()),
         util: util_opt.map(|u| format!("{}%", u)).unwrap_or_else(|| "-".to_string()),
-        ext: HardwareExtra::default(),
+        ext,
     }
 }
 
@@ -353,7 +359,7 @@ pub(super) fn probe_linux_gpu() -> SystemStatus {
         .unwrap_or_else(|e| e.into_inner())
         .is_some_and(|until| std::time::Instant::now() < until);
     if skip_nv {
-        return SystemStatus::default();
+        return resolve_linux_gpu_status(sysfs, None);
     }
     let out = run_stdout_timeout(
         "nvidia-smi",

@@ -82,7 +82,11 @@ fn estimate_model_runtime_vram(
             };
             let (w_b, kv_b, tot_b) = script::estimate_vram_usage(
                 gpu_w.saturating_add(comp_sz),
-                if cpu_only { 0 } else { kv_per_tok },
+                if cpu_only || (!is_strata && m.params.no_kv_offload) {
+                    0
+                } else {
+                    kv_per_tok
+                },
                 kv_tokens,
                 kv_tag,
                 parallel,

@@ -103,16 +103,12 @@ pub fn parse_extra_args(extra: &str) -> Vec<String> {
 }
 
 
-/// 将单个命令行参数安全加引号（含空格或常见 shell 元字符时加双引号）。
+/// 将单个命令行参数按当前平台 shell 规则安全加引号（Unix 用单引号防 `$`/反引号展开，Windows 用 cmd 双引号）。
 fn shell_quote_arg(arg: &str) -> String {
-    if arg.is_empty()
-        || arg
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '&' | '|' | ';' | '<' | '>' | '(' | ')'))
-    {
-        format!("\"{}\"", arg.replace('"', "\\\""))
+    if is_windows() {
+        bat_quote_arg(arg)
     } else {
-        arg.to_string()
+        sh_quote_arg(arg)
     }
 }
 
@@ -188,9 +184,11 @@ fn detached_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command 
 fn reap_in_background(#[allow(unused_mut)] mut child: std::process::Child) {
     #[cfg(not(target_os = "windows"))]
     {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+        let _ = std::thread::Builder::new()
+            .name("reap-launch".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
     #[cfg(target_os = "windows")]
     {

@@ -551,7 +551,7 @@ fn test_qwen4_strata_config_vision_drafting_and_extra_roundtrip() {
     let v3: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
     assert_eq!(v3["thinking"], "off");
     assert_eq!(v3["ui_thinking_written"], "off");
-    assert_eq!(v3["effort"], "medium");
+    assert_eq!(v3["effort"], "high", "Strata 0.2.37 起 medium 归一为 high");
     assert_eq!(v3["qwen4_mtp_mode"], "on");
 
     let _ = std::fs::remove_dir_all(&td);

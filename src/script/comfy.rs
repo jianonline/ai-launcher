@@ -109,16 +109,22 @@ pub fn ensure_comfy_script(
 /// 和 llama-server 那套完全无关，所以单独一套结构、单独一页 UI。
 #[derive(Clone, Default)]
 pub struct ComfyParams {
-    /// "" | highvram | lowvram | novram | gpu-only | cpu
+    /// "" | normalvram | highvram | lowvram | novram | gpu-only | cpu
     pub vram: String,
     /// 预留显存（GB），空 = 默认
     pub reserve: String,
     /// "" | split | quad | pytorch | sage | flash | ck
     pub attention: String,
-    /// "" | ram | none | high | classic
+    /// "" | ram | none | classic
     pub cache: String,
+    /// LRU 缓存节点数 (--cache-lru <N>)，空 = 默认
+    pub cache_lru: String,
+    /// "" | fp16 | bf16 | fp8_e4m3fn | fp8_e5m2
+    pub unet: String,
     /// "" | fp16 | fp32 | bf16 | cpu
     pub vae: String,
+    /// "" | fp8_e4m3fn | fp8_e5m2 | fp16 | bf16 | fp32
+    pub text_enc: String,
     /// "" | none | auto | latent2rgb | taesd
     pub preview: String,
     /// "" | on | off
@@ -127,14 +133,25 @@ pub struct ComfyParams {
     pub no_smart_memory: bool,
     pub no_auto_launch: bool,
     pub async_offload: bool,
+    pub disable_metadata: bool,
+    pub supports_fp8_compute: bool,
+    pub mmap_torch_files: bool,
     /// 原样追加的其他参数
     pub extra: String,
 }
 
 impl ComfyParams {
     pub fn to_args(&self) -> String {
+        let extra = self.extra.trim();
+        let extra_has = |flag: &str| -> bool {
+            let eq = format!("{}=", flag);
+            extra.split_whitespace().any(|t| {
+                t.eq_ignore_ascii_case(flag) || t.to_ascii_lowercase().starts_with(&eq)
+            })
+        };
         let mut v: Vec<String> = Vec::new();
         match self.vram.as_str() {
+            "normalvram" => v.push("--normalvram".into()),
             "highvram" => v.push("--highvram".into()),
             "lowvram" => v.push("--lowvram".into()),
             "novram" => v.push("--novram".into()),
@@ -155,10 +172,19 @@ impl ComfyParams {
             _ => {}
         }
         match self.cache.as_str() {
-            "ram" => v.push("--cache-ram".into()),
+            "ram" if !extra_has("--cache-ram") => v.push("--cache-ram".into()),
             "none" => v.push("--cache-none".into()),
-            "high" => v.push("--high-ram".into()),
             "classic" => v.push("--cache-classic".into()),
+            _ => {}
+        }
+        if !self.cache_lru.trim().is_empty() && !extra_has("--cache-lru") {
+            v.push(format!("--cache-lru {}", self.cache_lru.trim()));
+        }
+        match self.unet.as_str() {
+            "fp16" => v.push("--fp16-unet".into()),
+            "bf16" => v.push("--bf16-unet".into()),
+            "fp8_e4m3fn" => v.push("--fp8_e4m3fn-unet".into()),
+            "fp8_e5m2" => v.push("--fp8_e5m2-unet".into()),
             _ => {}
         }
         match self.vae.as_str() {
@@ -166,6 +192,14 @@ impl ComfyParams {
             "fp32" => v.push("--fp32-vae".into()),
             "bf16" => v.push("--bf16-vae".into()),
             "cpu" => v.push("--cpu-vae".into()),
+            _ => {}
+        }
+        match self.text_enc.as_str() {
+            "fp8_e4m3fn" => v.push("--fp8_e4m3fn-text-enc".into()),
+            "fp8_e5m2" => v.push("--fp8_e5m2-text-enc".into()),
+            "fp16" => v.push("--fp16-text-enc".into()),
+            "bf16" => v.push("--bf16-text-enc".into()),
+            "fp32" => v.push("--fp32-text-enc".into()),
             _ => {}
         }
         if !self.preview.is_empty() {
@@ -176,7 +210,7 @@ impl ComfyParams {
             "off" => v.push("--disable-cuda-malloc".into()),
             _ => {}
         }
-        if self.fast {
+        if self.fast && !extra_has("--fast") {
             v.push("--fast".into());
         }
         if self.no_smart_memory {
@@ -185,10 +219,18 @@ impl ComfyParams {
         if self.no_auto_launch {
             v.push("--disable-auto-launch".into());
         }
-        if self.async_offload {
+        if self.async_offload && !extra_has("--async-offload") {
             v.push("--async-offload".into());
         }
-        let extra = self.extra.trim();
+        if self.disable_metadata && !extra_has("--disable-metadata") {
+            v.push("--disable-metadata".into());
+        }
+        if self.supports_fp8_compute && !extra_has("--supports-fp8-compute") {
+            v.push("--supports-fp8-compute".into());
+        }
+        if self.mmap_torch_files && !extra_has("--mmap-torch-files") {
+            v.push("--mmap-torch-files".into());
+        }
         if !extra.is_empty() {
             v.push(extra.to_string());
         }
@@ -242,6 +284,7 @@ impl ComfyParams {
         while i < toks.len() {
             let t = toks[i].as_str();
             match t {
+                "--normalvram" => p.vram = "normalvram".into(),
                 "--highvram" => p.vram = "highvram".into(),
                 "--lowvram" => p.vram = "lowvram".into(),
                 "--novram" => p.vram = "novram".into(),
@@ -255,14 +298,43 @@ impl ComfyParams {
                         }
                     }
                 }
-                "--cache-ram" => p.cache = "ram".into(),
+                "--cache-ram" => {
+                    // ComfyUI 支持可选数值 `--cache-ram 16`；带值时原样保进 extra，避免丢弃参数值
+                    if toks.get(i + 1).is_some_and(|next| !is_flag(next)) {
+                        p.extra.push_str(t);
+                        p.extra.push(' ');
+                        p.extra.push_str(&toks[i + 1]);
+                        p.extra.push(' ');
+                        i += 1;
+                    } else {
+                        p.cache = "ram".into();
+                    }
+                }
                 "--cache-none" => p.cache = "none".into(),
-                "--high-ram" => p.cache = "high".into(),
+                // ComfyUI 并无 --high-ram 开关，旧配置残留直接静默清理，避免启动 argparse 报错
+                "--high-ram" => {}
                 "--cache-classic" => p.cache = "classic".into(),
+                "--cache-lru" => {
+                    if let Some(v) = toks.get(i + 1) {
+                        if !is_flag(v) {
+                            p.cache_lru = v.trim_matches('"').trim_matches('\'').to_string();
+                            i += 1;
+                        }
+                    }
+                }
+                "--fp16-unet" => p.unet = "fp16".into(),
+                "--bf16-unet" => p.unet = "bf16".into(),
+                "--fp8_e4m3fn-unet" => p.unet = "fp8_e4m3fn".into(),
+                "--fp8_e5m2-unet" => p.unet = "fp8_e5m2".into(),
                 "--fp16-vae" => p.vae = "fp16".into(),
                 "--fp32-vae" => p.vae = "fp32".into(),
                 "--bf16-vae" => p.vae = "bf16".into(),
                 "--cpu-vae" => p.vae = "cpu".into(),
+                "--fp8_e4m3fn-text-enc" => p.text_enc = "fp8_e4m3fn".into(),
+                "--fp8_e5m2-text-enc" => p.text_enc = "fp8_e5m2".into(),
+                "--fp16-text-enc" => p.text_enc = "fp16".into(),
+                "--bf16-text-enc" => p.text_enc = "bf16".into(),
+                "--fp32-text-enc" => p.text_enc = "fp32".into(),
                 "--preview-method" => {
                     if let Some(v) = toks.get(i + 1) {
                         if !is_flag(v) {
@@ -273,10 +345,40 @@ impl ComfyParams {
                 }
                 "--cuda-malloc" => p.cuda_malloc = "on".into(),
                 "--disable-cuda-malloc" => p.cuda_malloc = "off".into(),
-                "--fast" => p.fast = true,
+                "--fast" => {
+                    // ComfyUI 新版支持 `--fast fp16_accumulation cublas_ops`；带子模式时原样保进 extra
+                    if toks.get(i + 1).is_some_and(|next| !is_flag(next)) {
+                        p.extra.push_str(t);
+                        p.extra.push(' ');
+                        while let Some(next) = toks.get(i + 1) {
+                            if is_flag(next) {
+                                break;
+                            }
+                            p.extra.push_str(next);
+                            p.extra.push(' ');
+                            i += 1;
+                        }
+                    } else {
+                        p.fast = true;
+                    }
+                }
                 "--disable-smart-memory" => p.no_smart_memory = true,
                 "--disable-auto-launch" => p.no_auto_launch = true,
-                "--async-offload" => p.async_offload = true,
+                "--async-offload" => {
+                    // ComfyUI 支持可选流数量 `--async-offload 2`；带值时原样保进 extra
+                    if toks.get(i + 1).is_some_and(|next| !is_flag(next)) {
+                        p.extra.push_str(t);
+                        p.extra.push(' ');
+                        p.extra.push_str(&toks[i + 1]);
+                        p.extra.push(' ');
+                        i += 1;
+                    } else {
+                        p.async_offload = true;
+                    }
+                }
+                "--disable-metadata" => p.disable_metadata = true,
+                "--supports-fp8-compute" => p.supports_fp8_compute = true,
+                "--mmap-torch-files" => p.mmap_torch_files = true,
                 "--port" | "--listen" => {
                     // 端口和监听地址由启动器单独管理，连同其取值 token 一并跳过
                     if let Some(next) = toks.get(i + 1) {
@@ -290,6 +392,8 @@ impl ComfyParams {
                         // 端口和监听地址由启动器单独管理，等号形式一并跳过
                     } else if let Some(v) = other.strip_prefix("--reserve-vram=") {
                         p.reserve = v.trim_matches('"').trim_matches('\'').to_string();
+                    } else if let Some(v) = other.strip_prefix("--cache-lru=") {
+                        p.cache_lru = v.trim_matches('"').trim_matches('\'').to_string();
                     } else if let Some(v) = other.strip_prefix("--preview-method=") {
                         p.preview = v.trim_matches('"').trim_matches('\'').to_string();
                     } else if let Some(a) = other
@@ -868,5 +972,60 @@ pub fn make_workflow_script(
         return Err(e);
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod comfy_round8_tests {
+    use super::ComfyParams;
+
+    #[test]
+    fn test_comfy_normalvram_cache_lru_and_extra_dedup() {
+        let p = ComfyParams::from_args("--normalvram --cache-lru 12 --fast fp16_accumulation --cache-ram 16");
+        assert_eq!(p.vram, "normalvram");
+        assert_eq!(p.cache_lru, "12");
+        assert!(!p.fast);
+        assert!(p.extra.contains("--fast fp16_accumulation"));
+        assert!(p.extra.contains("--cache-ram 16"));
+
+        let mut p2 = p.clone();
+        p2.fast = true;
+        p2.cache = "ram".into();
+        p2.async_offload = true;
+        p2.extra = "--fast fp16_accumulation --cache-ram 16 --async-offload 2 --cache-lru=20".into();
+        let out = p2.to_args();
+        assert!(out.contains("--normalvram"), "{out}");
+        assert_eq!(out.matches("--fast").count(), 1, "不应重复输出裸 --fast: {out}");
+        assert_eq!(out.matches("--cache-ram").count(), 1, "不应重复输出裸 --cache-ram: {out}");
+        assert_eq!(out.matches("--async-offload").count(), 1, "不应重复输出裸 --async-offload: {out}");
+        assert_eq!(out.matches("--cache-lru").count(), 1, "不应重复输出 --cache-lru: {out}");
+
+        let p3 = ComfyParams::from_args("--cache-lru=8");
+        assert_eq!(p3.cache_lru, "8");
+        assert_eq!(p3.to_args(), "--cache-lru 8");
+    }
+
+    #[test]
+    fn test_comfy_text_enc_and_disable_metadata_roundtrip() {
+        let p = ComfyParams::from_args(
+            "--fp8_e4m3fn-text-enc --disable-metadata --supports-fp8-compute --mmap-torch-files",
+        );
+        assert_eq!(p.text_enc, "fp8_e4m3fn");
+        assert!(p.disable_metadata);
+        assert!(p.supports_fp8_compute);
+        assert!(p.mmap_torch_files);
+        assert!(p.extra.is_empty());
+        let out = p.to_args();
+        assert!(out.contains("--fp8_e4m3fn-text-enc"), "{out}");
+        assert!(out.contains("--disable-metadata"), "{out}");
+        assert!(out.contains("--supports-fp8-compute"), "{out}");
+        assert!(out.contains("--mmap-torch-files"), "{out}");
+
+        let mut p_dedup = p.clone();
+        p_dedup.extra = "--disable-metadata --supports-fp8-compute --mmap-torch-files".into();
+        let out_dedup = p_dedup.to_args();
+        assert_eq!(out_dedup.matches("--disable-metadata").count(), 1, "{out_dedup}");
+        assert_eq!(out_dedup.matches("--supports-fp8-compute").count(), 1, "{out_dedup}");
+        assert_eq!(out_dedup.matches("--mmap-torch-files").count(), 1, "{out_dedup}");
+    }
 }
 

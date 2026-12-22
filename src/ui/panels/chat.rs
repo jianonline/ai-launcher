@@ -171,7 +171,8 @@ impl App {
                     (String::new(), String::new(), has_vis)
                 }
             } else {
-                (String::new(), String::new(), false)
+                let sp = script::StrataTuneParams::from_content(&content);
+                (sp.thinking, sp.effort, false)
             }
         } else {
             let tp = TuneParams::from_content_in(&s.read_content(), s.path.parent());
@@ -363,7 +364,9 @@ impl App {
         };
 
         if let Some(res) = finished_res {
-            let st = self.chat_ui.streaming.take().unwrap();
+            let Some(st) = self.chat_ui.streaming.take() else {
+                return;
+            };
             let now_ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -395,6 +398,7 @@ impl App {
                         let g = st.buf.lock().unwrap_or_else(|e| e.into_inner());
                         (g.content.clone(), g.reasoning.clone())
                     };
+                    let mut save_err_msg: Option<String> = None;
                     if !partial_c.trim().is_empty() || !partial_r.trim().is_empty() {
                         self.chat_store.append_message(
                             &st.session_id,
@@ -406,10 +410,16 @@ impl App {
                                 ..Default::default()
                             },
                         );
-                        let _ = self.chat_store.save();
+                        if let Err(e) = self.chat_store.save() {
+                            save_err_msg = Some(crate::tf!("保存对话记录失败：{}", e));
+                        }
                     }
                     if user_cancelled {
-                        self.set_msg(i18n::t("已停止生成"), false);
+                        if let Some(se) = save_err_msg {
+                            self.set_msg(se, true);
+                        } else {
+                            self.set_msg(i18n::t("已停止生成"), false);
+                        }
                     } else {
                         self.set_msg(err, true);
                     }
@@ -1639,11 +1649,10 @@ impl App {
                         "max" => i18n::t("思考：最大").to_string(),
                         _ => i18n::t("思考：跟随引擎").to_string(),
                     };
-                    let strata_opts: [(&str, &str); 6] = [
+                    let strata_opts: [(&str, &str); 5] = [
                         ("", i18n::t("跟随引擎")),
                         ("off", i18n::t("关闭 (off)")),
                         ("low", i18n::t("低 (low)")),
-                        ("medium", i18n::t("中 (medium)")),
                         ("high", i18n::t("高 (high)")),
                         ("xhigh", i18n::t("极高 (xhigh)")),
                     ];

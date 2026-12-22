@@ -82,8 +82,18 @@ impl TelemetryHistory {
         self.samples.back()
     }
 
+    pub(crate) fn has_visible_series(&self) -> bool {
+        self.samples.len() >= 2
+            && self.samples.iter().any(|s| {
+                (s.vram_total_gb.is_finite() && s.vram_total_gb > 0.0)
+                    || (s.vram_used_gb.is_finite() && s.vram_used_gb > 0.0)
+                    || (s.temp_c.is_finite() && s.temp_c > 0.0)
+                    || (s.decode_tps.is_finite() && s.decode_tps > 0.0)
+            })
+    }
+
     pub(crate) fn draw_card(&self, ui: &mut egui::Ui, th: theme::Theme) {
-        if self.samples.len() < 2 {
+        if !self.has_visible_series() {
             return;
         }
         let Some(last) = self.latest() else {
@@ -484,10 +494,21 @@ mod tests {
         assert_eq!(parse_first_f32(".5 tok/s"), Some(0.5));
         assert_eq!(parse_first_f32("-.5°C"), Some(-0.5));
 
-        // Round 8 回归：B 字节单位与设备编号前缀（如 "GPU0: 12.4 / 24.0 GB"）应准确解析
+        // B 字节单位与设备编号前缀（如 "GPU0: 12.4 / 24.0 GB"）应准确解析
         let (b_used, b_tot) = parse_vram_pair("512 B / 24.0 GB");
         assert!(b_used > 0.0 && b_used < 1e-6);
         assert_eq!(b_tot, 24.0);
         assert_eq!(parse_vram_pair("GPU0: 12.4 / 24.0 GB"), (12.4, 24.0));
+
+        // 全零样本不应绘制空白曲线卡片
+        let mut empty_h = TelemetryHistory::default();
+        empty_h.push(TelemetrySample::default());
+        empty_h.push(TelemetrySample::default());
+        assert!(!empty_h.has_visible_series());
+        empty_h.push(TelemetrySample {
+            decode_tps: 42.5,
+            ..Default::default()
+        });
+        assert!(empty_h.has_visible_series());
     }
 }

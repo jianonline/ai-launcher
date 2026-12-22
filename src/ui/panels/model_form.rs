@@ -1038,22 +1038,34 @@ impl App {
                             {
                                 self.m_edit.shard = p.clone();
                                 self.set_msg(i18n::t("已填入 --shard（点「保存修改」生效）"), false);
+                            } else if is_strata
+                                && !engine_switch_busy
+                                && self.m_edit.ple_gguf.trim().is_empty()
+                                && theme::small_soft_accent_button(
+                                    ui,
+                                    egui_phosphor::regular::LINK_SIMPLE,
+                                    i18n::t("设为 --ple-gguf"),
+                                )
+                                .clicked()
+                            {
+                                self.m_edit.ple_gguf = p.clone();
+                                self.set_msg(i18n::t("已填入 --ple-gguf（点「保存修改」生效）"), false);
                             }
                         }
                         if let Some(p) = &comps.mtp {
                             theme::chip(ui, "MTP ✓", ok_col).on_hover_text(p);
                             if is_strata
                                 && !engine_switch_busy
-                                && self.m_edit.mtp.trim().is_empty()
+                                && !self.m_edit.mtp.trim().eq_ignore_ascii_case("on")
                                 && theme::small_soft_accent_button(
                                     ui,
                                     egui_phosphor::regular::LINK_SIMPLE,
-                                    i18n::t("填入 --mtp"),
+                                    i18n::t("开启 --mtp"),
                                 )
                                 .clicked()
                             {
-                                self.m_edit.mtp = p.clone();
-                                self.set_msg(i18n::t("已填入 --mtp（点「保存修改」生效）"), false);
+                                self.m_edit.mtp = "on".to_string();
+                                self.set_msg(i18n::t("已开启 --mtp on（点「保存修改」生效）"), false);
                             }
                         }
                         if let Some(p) = &comps.dflash {
@@ -1322,7 +1334,7 @@ impl App {
                         .hint_text(if is_strata {
                             i18n::t("如 --turbo --kv fp8\n可以换行写，更多 Strata 选项请到「调参」页设置")
                         } else {
-                            i18n::t("如 --jinja --temp 0.7 --no-mmap\n可以换行写，也可以一次填很多个")
+                            i18n::t("如 --jinja --temp 0.7 --load-mode none\n可以换行写，也可以一次填很多个")
                         }),
                 );
             });
@@ -1490,6 +1502,7 @@ impl App {
                             invalidate_model_file_status_cache(&npath);
                             invalidate_gguf_meta_cache(&old_path);
                             invalidate_gguf_meta_cache(&npath);
+                            crate::invalidate_all_companion_caches();
                             crate::ui::invalidate_matched_strata_cfg_cache();
                             let fsz = total_model_file_size(std::path::Path::new(&npath));
                             if fsz > 0 {

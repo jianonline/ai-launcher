@@ -14,9 +14,9 @@ fn sanitize_llama_kv(raw: &str) -> Option<String> {
         "f32" | "f16" | "bf16" | "f8_e4m3" | "q8_0" | "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1" => Some(s),
         "fp16" => Some("f16".to_string()),
         "fp8" => Some("f8_e4m3".to_string()),
-        "int8" => Some("q8_0".to_string()),
+        "int8" | "k8v8" => Some("q8_0".to_string()),
         "k4v4" | "int4" => Some("q4_0".to_string()),
-        "k8v4" | "k8v8" => None,
+        "k8v4" => None,
         _ => Some(s),
     }
 }
@@ -64,6 +64,176 @@ fn strip_cli_api_key_flags(tokens: Vec<String>) -> Vec<String> {
         i += 1;
     }
     filtered
+}
+
+/// 迁移用户 extra 参数中已在 llama.cpp b13559+ 移除的旧 flag：
+/// - `--no-mmap` / `--mlock` 合并为 `--load-mode none|mlock|mmap+mlock`（若 extra 已显式传 `--load-mode`/`-lm` 则仅剥离旧 flag）；
+/// - `--draft` / `--draft-n` / `--draft-max`（含 `=...`）重写为 `--spec-draft-n-max`。
+fn migrate_deprecated_llama_extra_flags(
+    tokens: Vec<String>,
+    struct_no_mmap: bool,
+    struct_mlock: bool,
+) -> Vec<String> {
+    let has_explicit_load_mode = tokens.iter().any(|t| {
+        let low = t.to_ascii_lowercase();
+        low == "--load-mode"
+            || low == "-lm"
+            || low.starts_with("--load-mode=")
+            || low.starts_with("-lm=")
+    });
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len() + 2);
+    let mut saw_no_mmap = struct_no_mmap;
+    let mut saw_mlock = struct_mlock;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        let low = tok.to_ascii_lowercase();
+        if low == "--no-mmap" {
+            saw_no_mmap = true;
+            i += 1;
+            continue;
+        }
+        if low == "--mlock" {
+            saw_mlock = true;
+            i += 1;
+            continue;
+        }
+        if low == "--no-flash-attn" {
+            out.push("-fa".to_string());
+            out.push("off".to_string());
+            i += 1;
+            continue;
+        }
+        if (low == "-fa" || low == "--flash-attn")
+            && tokens.get(i + 1).is_none_or(|n| n.starts_with('-'))
+        {
+            out.push("-fa".to_string());
+            out.push("on".to_string());
+            i += 1;
+            continue;
+        }
+        if matches!(low.as_str(), "--draft" | "--draft-n" | "--draft-max") {
+            out.push("--spec-draft-n-max".to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = tok
+            .get(.."--draft-max=".len())
+            .filter(|p| p.eq_ignore_ascii_case("--draft-max="))
+            .map(|_| &tok["--draft-max=".len()..])
+            .or_else(|| {
+                tok.get(.."--draft-n=".len())
+                    .filter(|p| p.eq_ignore_ascii_case("--draft-n="))
+                    .map(|_| &tok["--draft-n=".len()..])
+            })
+            .or_else(|| {
+                tok.get(.."--draft=".len())
+                    .filter(|p| p.eq_ignore_ascii_case("--draft="))
+                    .map(|_| &tok["--draft=".len()..])
+            })
+        {
+            out.push(format!("--spec-draft-n-max={}", rest));
+            i += 1;
+            continue;
+        }
+        out.push(tok.clone());
+        i += 1;
+    }
+    if !has_explicit_load_mode {
+        match (saw_no_mmap, saw_mlock) {
+            (true, true) => {
+                out.push("--load-mode".to_string());
+                out.push("mlock".to_string());
+            }
+            (true, false) => {
+                out.push("--load-mode".to_string());
+                out.push("none".to_string());
+            }
+            (false, true) => {
+                out.push("--load-mode".to_string());
+                out.push("mmap+mlock".to_string());
+            }
+            (false, false) => {}
+        }
+    }
+    out
+}
+
+/// 清理用户 extra 参数中 Strata 已退役或失效的标志：
+/// - `--set STRATA_QWEN4_ON_MAIN=...`（0.2.34 退役）
+/// - `--effort medium` -> `--effort high`（0.2.37 移除 medium 档位）
+/// - `--vram-reserve <N>`（已由 `--vram-reserve-mib` 取代）
+fn strip_retired_strata_extra_flags(tokens: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let low = tokens[i].to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("--set=") {
+            if rest.starts_with("strata_qwen4_on_main=") || rest == "strata_qwen4_on_main" {
+                i += 1;
+                continue;
+            }
+        }
+        if low == "--set" {
+            if let Some(next) = tokens.get(i + 1) {
+                let nlow = next.to_ascii_lowercase();
+                if nlow.starts_with("strata_qwen4_on_main=") || nlow == "strata_qwen4_on_main" {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(rest) = low.strip_prefix("--effort=") {
+            let mapped = match rest.trim() {
+                "none" => Some("off"),
+                "minimal" => Some("low"),
+                "medium" => Some("high"),
+                "max" => Some("xhigh"),
+                _ => None,
+            };
+            if let Some(ev) = mapped {
+                out.push(format!("--effort={}", ev));
+                i += 1;
+                continue;
+            }
+        }
+        if low == "--effort" {
+            if let Some(next) = tokens.get(i + 1) {
+                let mapped = match next.trim().to_ascii_lowercase().as_str() {
+                    "none" => Some("off"),
+                    "minimal" => Some("low"),
+                    "medium" => Some("high"),
+                    "max" => Some("xhigh"),
+                    _ => None,
+                };
+                if let Some(ev) = mapped {
+                    out.push("--effort".to_string());
+                    out.push(ev.to_string());
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if low.starts_with("--vram-reserve=")
+            || low.starts_with("--ple-gguf=")
+            || low.starts_with("--expert-profile=")
+            || low.starts_with("--ngram=")
+        {
+            i += 1;
+            continue;
+        }
+        if matches!(low.as_str(), "--vram-reserve" | "--ple-gguf" | "--expert-profile" | "--ngram") {
+            if tokens.get(i + 1).is_some_and(|n| !n.starts_with('-')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// 组装模型库 llama.cpp 直启参数（供启动与「复制完整启动命令」共用）。
@@ -207,6 +377,16 @@ pub(in crate::script) fn build_llama_direct_args(
     if p.no_chat_input_special {
         args.push("--no-chat-input-special".into());
     }
+    if p.no_kv_offload {
+        args.push("--no-kv-offload".into());
+    }
+    if p.direct_io
+        && !parse_extra_args(&p.extra)
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("--no-direct-io") || t.eq_ignore_ascii_case("--direct-io"))
+    {
+        args.push("--direct-io".into());
+    }
     if !p.spec_type.trim().is_empty() {
         args.push("--spec-type".into());
         args.push(p.spec_type.trim().to_string());
@@ -247,28 +427,18 @@ pub(in crate::script) fn build_llama_direct_args(
     if p.jinja {
         args.push("--jinja".into());
     }
-    // llama.cpp b13559+ 已移除独立 --no-mmap / --mlock，统一合并为 --load-mode
-    match (p.no_mmap, p.mlock) {
-        (true, true) => {
-            args.push("--load-mode".into());
-            args.push("mlock".into());
-        }
-        (true, false) => {
-            args.push("--load-mode".into());
-            args.push("none".into());
-        }
-        (false, true) => {
-            args.push("--load-mode".into());
-            args.push("mmap+mlock".into());
-        }
-        (false, false) => {}
-    }
     if p.no_warmup {
         args.push("--no-warmup".into());
     }
     // 用户自己加的额外参数，放最后（后面的覆盖前面的，方便临时改行为）；
+    // llama.cpp b13559+ 已移除独立 --no-mmap / --mlock，统一与表单开关合并为单个 --load-mode，
+    // 若用户在 extra 中显式指定了 --load-mode/-lm 则优先以 extra 为准避免重复传入；
     // 若表单明确勾选了无鉴权或填写了 API Key，则剥离 extra 中旧的 --api-key 防止与端口鉴权表失配
-    let mut extra_tokens = parse_extra_args(&p.extra);
+    let mut extra_tokens = migrate_deprecated_llama_extra_flags(
+        parse_extra_args(&p.extra),
+        p.no_mmap,
+        p.mlock,
+    );
     if strip_extra_key {
         extra_tokens = strip_cli_api_key_flags(extra_tokens);
     }
@@ -437,6 +607,20 @@ fn start_llama_direct_inner(
             }
         }
     }
+    let rb = model.params.reasoning_budget.trim();
+    if !rb.is_empty() && !rb.parse::<i64>().is_ok_and(|n| n >= -1) {
+        return Err(crate::tf!(
+            "思考预算无效：{}（请输入 -1、0 或正整数）",
+            rb
+        ));
+    }
+    let spec_n = model.params.spec_draft_n_max.trim();
+    if !spec_n.is_empty() && !spec_n.parse::<u32>().is_ok_and(|n| n > 0) {
+        return Err(crate::tf!(
+            "投机最大步数无效：{}（请输入正整数）",
+            spec_n
+        ));
+    }
 
     // 局域网共享时跑在独立端口上，避免和本机 8080/8081 上的东西撞
     let raw_port = match port_override.map(|p| p.trim()).filter(|p| !p.is_empty()) {
@@ -528,6 +712,7 @@ fn start_llama_direct_inner(
             std::thread::sleep(std::time::Duration::from_millis(400));
             if let Ok(Some(st)) = child.try_wait() {
                 clear_launch_pid(&mkey);
+                clear_launch_mark(&mkey);
                 let tail = read_tail_lines(&log, 3);
                 let last = tail
                     .lines()
@@ -1071,7 +1256,7 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
     ];
 
     let extra_clean = m.params.extra.replace(['\r', '\n'], " ");
-    let mut extra_tokens = parse_extra_args(&extra_clean);
+    let mut extra_tokens = strip_retired_strata_extra_flags(parse_extra_args(&extra_clean));
     let has_user_family = extra_tokens
         .iter()
         .any(|t| t == "--family" || t.starts_with("--family="));
@@ -1107,23 +1292,21 @@ pub(in crate::script) fn build_strata_direct_args_with_key(
     push_opt(&mut args, "--drafting", &m.params.drafting);
     push_opt(&mut args, "--draft", &m.params.draft);
     push_opt(&mut args, "--draft-vocab", &m.params.draft_vocab);
-    push_opt(&mut args, "--mtp", &m.params.mtp);
+    let mtp_v = m.params.mtp.trim().to_ascii_lowercase();
+    if matches!(mtp_v.as_str(), "on" | "off") {
+        args.push("--mtp".into());
+        args.push(mtp_v);
+    }
     // `strata launch` 原生支持 `--thinking on|off` 与 `--effort off|low|high|xhigh`。
     let thinking = m.params.reasoning.trim().to_ascii_lowercase();
     if matches!(thinking.as_str(), "on" | "off") {
         args.push("--thinking".into());
         args.push(thinking);
     }
-    let effort = m.params.reasoning_effort.trim().to_ascii_lowercase();
-    let effort_arg = match effort.as_str() {
-        "off" | "low" | "high" | "xhigh" => Some(effort.as_str()),
-        // Strata 0.2.37 `strata launch --effort` 不接受 medium，旧配置残留按 high 处理避免启动即报错
-        "medium" => Some("high"),
-        _ => None,
-    };
-    if let Some(ev) = effort_arg {
+    let effort_arg = crate::model_store::normalize_strata_effort_str(&m.params.reasoning_effort);
+    if !effort_arg.is_empty() {
         args.push("--effort".into());
-        args.push(ev.to_string());
+        args.push(effort_arg);
     }
     // 注意：`strata launch` CLI 不支持 --ple-gguf / --expert-profile / --ngram（它们是底层引擎 strata-*.json 参数），
     // 传给 strata launch 会直接报错退出；当用户绑定了外部 PLE 权重文件且 extra 未显式指定 --ple 时，
@@ -1549,6 +1732,20 @@ fn start_strata_direct_inner(
             ));
         }
     }
+    let idle_s = m.params.idle_unload.trim();
+    if !idle_s.is_empty() && idle_s.parse::<u64>().is_err() {
+        return Err(crate::tf!(
+            "空闲自动卸载分钟数无效：{}（请输入非负整数）",
+            idle_s
+        ));
+    }
+    let rk_s = m.params.ram_keep_gib.trim();
+    if !rk_s.is_empty() && !rk_s.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) {
+        return Err(crate::tf!(
+            "内存预留 GiB 无效：{}（请输入正数）",
+            rk_s
+        ));
+    }
 
     let raw_port = port_override
         .map(|p| p.trim())
@@ -1766,6 +1963,7 @@ fn start_strata_direct_inner(
             loop {
                 if let Ok(Some(st)) = child.try_wait() {
                     clear_launch_pid(&mkey);
+                    clear_launch_mark(&mkey);
                     let tail = read_tail_lines(&log, 6);
                     let last = tail
                         .lines()
@@ -2003,6 +2201,129 @@ mod launch_direct_tests {
         let args = super::build_llama_direct_args(&m, "8092");
         assert!(args.iter().any(|a| a == "--kv-unified"));
         assert!(args.iter().any(|a| a == "--no-context-shift"));
+    }
+
+    #[test]
+    fn test_deprecated_extra_flags_migrated_for_llama_and_stripped_for_strata() {
+        let mut m = LlamaModel {
+            name: "llama-legacy-extra".into(),
+            path: "/models/test.gguf".into(),
+            engine: "llama".into(),
+            ..Default::default() }
+        ;
+        m.params.kv = "k8v8".into();
+        m.params.extra = "--no-mmap --draft-max 12 --draft-n=8 --temp 0.6".into();
+        let args = super::build_llama_direct_args(&m, "8092");
+        assert!(args.windows(2).any(|w| w[0] == "-ctk" && w[1] == "q8_0"), "k8v8 应映射为 q8_0: {args:?}");
+        assert!(!args.iter().any(|a| a == "--no-mmap" || a == "--draft-max" || a.starts_with("--draft-n")), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "--load-mode" && w[1] == "none"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "--spec-draft-n-max" && w[1] == "12"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--spec-draft-n-max=8"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "--temp" && w[1] == "0.6"), "{args:?}");
+
+        let sm = LlamaModel {
+            name: "strata-legacy-extra".into(),
+            path: "/models/m.strata".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                extra: "--set STRATA_QWEN4_ON_MAIN=1 --set=STRATA_QWEN4_ON_MAIN=0 --set kv-offload=auto".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sargs = build_strata_direct_args_with_key(&sm, "8190", false, "");
+        assert!(!sargs.iter().any(|a| a.to_ascii_lowercase().contains("strata_qwen4_on_main")), "{sargs:?}");
+        assert!(sargs.windows(2).any(|w| w[0] == "--set" && w[1] == "kv-offload=auto"), "{sargs:?}");
+    }
+
+    #[test]
+    fn test_llama_load_mode_dedup_no_flash_attn_and_strata_extra_and_mtp_guards() {
+        let mut m = LlamaModel {
+            name: "llama-dedup".into(),
+            path: "/models/test.gguf".into(),
+            engine: "llama".into(),
+            ..Default::default()
+        };
+        m.params.no_mmap = true;
+        m.params.extra = "--load-mode mmap+mlock --no-flash-attn".into();
+        let args = super::build_llama_direct_args(&m, "8093");
+        let lm_count = args.iter().filter(|a| a.as_str() == "--load-mode").count();
+        assert_eq!(lm_count, 1, "显式 --load-mode 应覆盖结构体开关避免重复: {args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "--load-mode" && w[1] == "mmap+mlock"), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--no-flash-attn"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "-fa" && w[1] == "off"), "{args:?}");
+
+        // 结构体 no_mmap 与 extra --mlock 合并为 --load-mode mlock
+        m.params.extra = "--mlock".into();
+        let args2 = super::build_llama_direct_args(&m, "8093");
+        assert_eq!(args2.iter().filter(|a| a.as_str() == "--load-mode").count(), 1, "{args2:?}");
+        assert!(args2.windows(2).any(|w| w[0] == "--load-mode" && w[1] == "mlock"), "{args2:?}");
+
+        let sm = LlamaModel {
+            name: "strata-extra-clean".into(),
+            path: "/models/m.strata".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                mtp: "/bad/path/qwen4.mtp.gguf".into(),
+                extra: "--effort medium --effort=MEDIUM --vram-reserve 1024 --vram-reserve=512 --vram-reserve-mib 2048".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sargs = build_strata_direct_args_with_key(&sm, "8191", false, "");
+        assert!(!sargs.iter().any(|a| a == "--mtp"), "非法路径不应作为 --mtp 传入: {sargs:?}");
+        assert!(!sargs.iter().any(|a| a.eq_ignore_ascii_case("medium") || a.eq_ignore_ascii_case("--effort=medium")), "{sargs:?}");
+        assert!(sargs.windows(2).any(|w| w[0] == "--effort" && w[1] == "high"), "{sargs:?}");
+        assert!(sargs.iter().any(|a| a == "--effort=high"), "{sargs:?}");
+        assert!(!sargs.iter().any(|a| a == "--vram-reserve" || a.starts_with("--vram-reserve=")), "{sargs:?}");
+        assert!(sargs.windows(2).any(|w| w[0] == "--vram-reserve-mib" && w[1] == "2048"), "{sargs:?}");
+    }
+
+    #[test]
+    fn test_llama_no_kv_offload_direct_io_and_bare_flash_attn_migration() {
+        let mut m = LlamaModel {
+            name: "llama-flags-r6".into(),
+            path: "/models/m.gguf".into(),
+            engine: "llama".into(),
+            params: ModelParams {
+                no_kv_offload: true,
+                direct_io: true,
+                extra: "-fa --ctx-size 8192".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let args = super::build_llama_direct_args(&m, "8094");
+        assert!(args.iter().any(|a| a == "--no-kv-offload"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--direct-io"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "-fa" && w[1] == "on"), "裸 -fa 应迁移为 -fa on: {args:?}");
+
+        // extra 中含 --no-direct-io 时不再重复输出 --direct-io，且尾部裸 --flash-attn 也应迁移为 -fa on
+        m.params.extra = "--no-direct-io --flash-attn".into();
+        let args2 = super::build_llama_direct_args(&m, "8094");
+        assert!(!args2.iter().any(|a| a == "--direct-io"), "extra 有 --no-direct-io 时不应叠加 --direct-io: {args2:?}");
+        assert!(args2.iter().any(|a| a == "--no-direct-io"), "{args2:?}");
+        assert!(args2.windows(2).any(|w| w[0] == "-fa" && w[1] == "on"), "尾部裸 --flash-attn 应迁移为 -fa on: {args2:?}");
+    }
+
+    #[test]
+    fn test_strata_direct_effort_aliases_and_engine_only_flag_stripping() {
+        let sm = LlamaModel {
+            name: "strata-r7".into(),
+            path: "/models/m.strata".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                reasoning_effort: "none".into(),
+                extra: "--effort minimal --effort=max --ple-gguf /a/ple.gguf --expert-profile=fast --ngram /a/n.bin".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sargs = build_strata_direct_args_with_key(&sm, "8192", false, "");
+        assert!(sargs.windows(2).any(|w| w[0] == "--effort" && w[1] == "off"), "{sargs:?}");
+        assert!(sargs.windows(2).any(|w| w[0] == "--effort" && w[1] == "low"), "{sargs:?}");
+        assert!(sargs.iter().any(|a| a == "--effort=xhigh"), "{sargs:?}");
+        assert!(!sargs.iter().any(|a| a.starts_with("--ple-gguf") || a.starts_with("--expert-profile") || a.starts_with("--ngram")), "{sargs:?}");
     }
 }
 

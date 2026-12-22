@@ -204,17 +204,36 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::t("路由 API Key")).weak());
-                let kw = (ui.available_width() - 250.0).clamp(130.0, 280.0);
+                let show_rk_id = egui::Id::new("settings_show_router_api_key");
+                let show_rk = ui.ctx().data(|d| d.get_temp::<bool>(show_rk_id).unwrap_or(false));
+                let kw = (ui.available_width() - 280.0).clamp(130.0, 280.0);
                 let rk = ui.add(
                     egui::TextEdit::singleline(&mut self.router_api_key_buf)
                         .desired_width(kw)
-                        .password(true)
+                        .password(!show_rk)
                         .hint_text(if self.config.lan_share {
                             i18n::t("局域网共享已开启，保存或启用时会自动生成")
                         } else {
                             i18n::t("留空 = 本机监听免鉴权；填写后所有请求须带 Key")
                         }),
                 );
+                if theme::ghost_icon_button(
+                    ui,
+                    if show_rk {
+                        egui_phosphor::regular::EYE_SLASH
+                    } else {
+                        egui_phosphor::regular::EYE
+                    },
+                    if show_rk {
+                        i18n::t("隐藏密钥")
+                    } else {
+                        i18n::t("显示密钥")
+                    },
+                )
+                .clicked()
+                {
+                    ui.ctx().data_mut(|d| d.insert_temp(show_rk_id, !show_rk));
+                }
                 let enter_rk = (rk.lost_focus() || rk.has_focus())
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let mut save_rk = theme::small_soft_accent_button(
@@ -281,6 +300,7 @@ impl App {
                         self.config.router_api_key = cleaned.clone();
                         self.router_api_key_buf = cleaned.clone();
                         if self.save_config() {
+                            self.router_api_key_buf = self.config.router_api_key.clone();
                             if cleaned.is_empty()
                                 && self.config.router_enabled
                                 && self.config.lan_share
@@ -1197,16 +1217,7 @@ impl App {
                     .chars()
                     .filter(|c| !c.is_control())
                     .collect();
-                let v_low = v.to_ascii_lowercase();
-                let proxy_valid = v.is_empty()
-                    || ((v_low.starts_with("http://")
-                        || v_low.starts_with("https://")
-                        || v_low.starts_with("socks5://")
-                        || v_low.starts_with("socks5h://"))
-                        && v.split_once("://").is_some_and(|(_, rest)| {
-                            !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with(':')
-                        })
-                        && !v.chars().any(|c| c.is_whitespace()));
+                let proxy_valid = v.is_empty() || config::is_valid_proxy_url(&v);
                 if !proxy_valid {
                     proxy_saved_ok = false;
                     self.proxy_buf = self.config.proxy.clone();

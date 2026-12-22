@@ -386,14 +386,12 @@ fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std:
     #[cfg(not(unix))]
     let _ = private;
     // create_new 避免跟随预置的同名 symlink；若因上次崩溃残留同 PID 序号 .tmp 碰撞，递增重试。
-    let mut seq = 0u64;
-    let mut tmp = PathBuf::new();
-    let mut f = {
+    let (mut f, tmp, seq) = {
         let mut opened = None;
         let mut last_err = None;
         for _ in 0..16 {
-            seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tmp = path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), seq));
+            let cur_seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let cand = path.with_file_name(format!(".{}.{}.{}.tmp", name, std::process::id(), cur_seq));
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -401,9 +399,9 @@ fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std:
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(if private { 0o600 } else { 0o666 });
             }
-            match options.open(&tmp) {
+            match options.open(&cand) {
                 Ok(file) => {
-                    opened = Some(file);
+                    opened = Some((file, cand, cur_seq));
                     break;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -413,7 +411,7 @@ fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std:
             }
         }
         match opened {
-            Some(file) => file,
+            Some(res) => res,
             None => {
                 return Err(last_err.unwrap_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::AlreadyExists, "tmp file collision")
@@ -421,6 +419,8 @@ fn atomic_write_impl(path: &std::path::Path, data: &[u8], private: bool) -> std:
             }
         }
     };
+    #[cfg(not(target_os = "windows"))]
+    let _ = seq;
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::PermissionsExt;
@@ -681,6 +681,48 @@ pub fn snapshot_before_import(
     snapshot_before_import_in(dir, cfg, models)
 }
 
+/// 严格校验下载代理 URL（支持 `http://`、`https://`、`socks5://`、`socks5h://`），
+/// 要求主机名非空、无空白或控制字符、端口在 `1..=65535`，且 IPv6 方括号成对闭合无非法尾缀。
+pub(crate) fn is_valid_proxy_url(raw: &str) -> bool {
+    let p = raw.trim();
+    if p.is_empty() || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let low = p.to_ascii_lowercase();
+    let Some((scheme, rest)) = low.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return false;
+    }
+    let auth_host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = auth_host.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return false;
+    }
+    if let Some(after_v6) = host_port.strip_prefix('[') {
+        let Some((v6_host, tail)) = after_v6.split_once(']') else {
+            return false;
+        };
+        if v6_host.is_empty() {
+            return false;
+        }
+        if tail.is_empty() {
+            true
+        } else if let Some(port_s) = tail.strip_prefix(':') {
+            port_s.parse::<u16>().is_ok_and(|n| n > 0)
+        } else {
+            false
+        }
+    } else if host_port.contains('[') || host_port.contains(']') {
+        false
+    } else if let Some((host, port_s)) = host_port.rsplit_once(':') {
+        !host.is_empty() && port_s.parse::<u16>().is_ok_and(|n| n > 0)
+    } else {
+        true
+    }
+}
+
 /// 从备份 JSON 文件读取配置与模型库快照（兼容 UTF-8 BOM）。
 pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
     if let Ok(meta) = std::fs::metadata(path) {
@@ -733,29 +775,7 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         _ => String::new(),
     };
     let cleaned_proxy = strip_ctrl(&bak.config.proxy);
-    let proxy_low = cleaned_proxy.to_ascii_lowercase();
-    let proxy_host_ok = proxy_low
-        .split_once("://")
-        .is_some_and(|(scheme, rest)| {
-            let auth_host = rest.split('/').next().unwrap_or("");
-            let host_port = auth_host.rsplit('@').next().unwrap_or("");
-            if !matches!(scheme, "http" | "https" | "socks5" | "socks5h")
-                || host_port.is_empty()
-                || host_port.starts_with(':')
-            {
-                return false;
-            }
-            // 若携带端口，必须为合法 1..=65535，避免空端口或越界端口破坏所有下载/更新请求
-            let port_part = if let Some(after_v6) = host_port.strip_prefix('[') {
-                after_v6.split_once(']').and_then(|(_, tail)| tail.strip_prefix(':'))
-            } else {
-                host_port.rsplit_once(':').map(|(_, p)| p)
-            };
-            port_part.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
-        });
-    bak.config.proxy = if cleaned_proxy.is_empty()
-        || (!cleaned_proxy.chars().any(char::is_whitespace) && proxy_host_ok)
-    {
+    bak.config.proxy = if cleaned_proxy.is_empty() || is_valid_proxy_url(&cleaned_proxy) {
         cleaned_proxy
     } else {
         String::new()
@@ -858,6 +878,12 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         m.params.mtp = strip_ctrl(&m.params.mtp);
         m.params.draft = strip_ctrl(&m.params.draft);
         m.params.draft_vocab = strip_ctrl(&m.params.draft_vocab);
+        m.params.cache_disk = strip_ctrl(&m.params.cache_disk);
+        m.params.qwen4_route.clear();
+        if crate::script::resolve_engine(m) == "strata" {
+            m.params.reasoning_effort =
+                crate::model_store::normalize_strata_effort_str(&m.params.reasoning_effort);
+        }
         for prof in [&mut m.llama_profile, &mut m.strata_profile].into_iter().flatten() {
             prof.port = clean_port(&prof.port);
             prof.params.extra = clean_extra(&prof.params.extra);
@@ -868,6 +894,12 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
             prof.params.mtp = strip_ctrl(&prof.params.mtp);
             prof.params.draft = strip_ctrl(&prof.params.draft);
             prof.params.draft_vocab = strip_ctrl(&prof.params.draft_vocab);
+            prof.params.cache_disk = strip_ctrl(&prof.params.cache_disk);
+            prof.params.qwen4_route.clear();
+        }
+        if let Some(prof) = m.strata_profile.as_mut() {
+            prof.params.reasoning_effort =
+                crate::model_store::normalize_strata_effort_str(&prof.params.reasoning_effort);
         }
         let mut seen_tags = std::collections::HashSet::new();
         m.tags.retain_mut(|t| {
@@ -903,6 +935,12 @@ pub fn import_backup(path: &std::path::Path) -> std::io::Result<AppBackup> {
         p.params.mtp = strip_ctrl(&p.params.mtp);
         p.params.draft = strip_ctrl(&p.params.draft);
         p.params.draft_vocab = strip_ctrl(&p.params.draft_vocab);
+        p.params.cache_disk = strip_ctrl(&p.params.cache_disk);
+        p.params.qwen4_route.clear();
+        if p.engine == "strata" {
+            p.params.reasoning_effort =
+                crate::model_store::normalize_strata_effort_str(&p.params.reasoning_effort);
+        }
         true
     });
     Ok(bak)
@@ -1227,6 +1265,9 @@ mod tests {
             format!("{}://127.0.0.1:0", "http"),
             format!("{}://127.0.0.1:99999", "http"),
             format!("{}://[::1]:99999", "http"),
+            format!("{}://[::1", "http"),
+            format!("{}://[]:7890", "http"),
+            format!("{}://[::1]garbage", "http"),
         ] {
             let p_eh = td.join("empty_host_proxy.json");
             std::fs::write(&p_eh, serde_json::json!({ "config": { "proxy": empty_host } }).to_string()).unwrap();
@@ -1236,6 +1277,41 @@ mod tests {
         let p_v6 = td.join("ok_v6_proxy.json");
         std::fs::write(&p_v6, serde_json::json!({ "config": { "proxy": ok_v6 } }).to_string()).unwrap();
         assert_eq!(import_backup(&p_v6).unwrap().config.proxy, ok_v6);
+
+        // 导入备份时清理已退役的 qwen4_route，并将 Strata 模型/profile/预设的 reasoning_effort=medium 归一化为 high
+        let p_retired = td.join("retired_strata.json");
+        std::fs::write(
+            &p_retired,
+            serde_json::json!({
+                "version": 1,
+                "models": {
+                    "models": [{
+                        "name": "Qwen4",
+                        "path": "/m/qwen4.strata",
+                        "engine": "strata",
+                        "params": { "qwen4_route": "q4_lite", "reasoning_effort": "medium" },
+                        "strata_profile": { "params": { "qwen4_route": "main", "reasoning_effort": "medium" } }
+                    }],
+                    "presets": [{
+                        "name": "StrataLegacy",
+                        "engine": "strata",
+                        "params": { "qwen4_route": "q4_lite", "reasoning_effort": "medium" }
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let san_retired = import_backup(&p_retired).unwrap();
+        let m_ret = &san_retired.models.models[0];
+        assert_eq!(m_ret.params.qwen4_route, "");
+        assert_eq!(m_ret.params.reasoning_effort, "high");
+        let sp_ret = m_ret.strata_profile.as_ref().unwrap();
+        assert_eq!(sp_ret.params.qwen4_route, "");
+        assert_eq!(sp_ret.params.reasoning_effort, "high");
+        let pr_ret = &san_retired.models.presets[0];
+        assert_eq!(pr_ret.params.qwen4_route, "");
+        assert_eq!(pr_ret.params.reasoning_effort, "high");
 
         let _ = std::fs::remove_dir_all(&td);
     }

@@ -211,7 +211,9 @@ impl eframe::App for App {
         if probe_ready || scan_ready {
             self.refresh_from_bg(scan_ready);
             let monitor_paused = self.tab == Tab::Monitor && self.strata_monitor_paused;
-            if probe_ready && !monitor_paused {
+            if monitor_paused {
+                self.monitor_last_energy_at = None;
+            } else if probe_ready {
                 let now = std::time::Instant::now();
                 if let Some(pw) = self.status.ext.power_w.filter(|v| v.is_finite() && *v >= 0.0) {
                     if let Some(prev) = self.monitor_last_energy_at {
@@ -965,7 +967,22 @@ impl App {
         });
         if !raw_dropped.is_empty() {
             if self.tab == Tab::Tools {
+                if self.hardlink_tool.subtab == 2 {
+                    self.set_msg(
+                        i18n::t("指纹反查页请粘贴 MD5 / SHA-256 哈希，拖入文件请切至「硬链接」或「查重」页"),
+                        false,
+                    );
+                    return;
+                }
                 if self.hardlink_tool.subtab == 1 {
+                    if self
+                        .hardlink_tool
+                        .dup_dedupe_busy
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.set_msg(i18n::t("正在执行硬链接去重，请等待完成后再拖入"), true);
+                        return;
+                    }
                     let dirs: Vec<std::path::PathBuf> =
                         raw_dropped.iter().filter(|p| p.is_dir()).cloned().collect();
                     let files: Vec<std::path::PathBuf> =
@@ -1043,7 +1060,12 @@ impl App {
             }
             let has_image = !image_files.is_empty();
             if let Some(img) = image_files.into_iter().next() {
-                if self.tab == Tab::Chat {
+                let img_len = std::fs::metadata(&img).map(|m| m.len()).unwrap_or(0);
+                if img_len == 0 {
+                    self.set_msg(i18n::t("所选图片无效或为空文件"), true);
+                } else if img_len > 8 * 1024 * 1024 {
+                    self.set_msg(i18n::t("图片不能超过 8 MB"), true);
+                } else if self.tab == Tab::Chat {
                     if self.chat_ui.streaming.is_some() {
                         self.set_msg(i18n::t("模型正在回复中，请等待完成后再更换图片"), true);
                     } else {
@@ -1171,7 +1193,9 @@ impl App {
                 center + egui::vec2(0.0, 2.0),
                 egui::Align2::CENTER_CENTER,
                 if self.tab == Tab::Tools {
-                    if self.hardlink_tool.subtab == 1 {
+                    if self.hardlink_tool.subtab == 2 {
+                        i18n::t("指纹反查页不支持文件拖放")
+                    } else if self.hardlink_tool.subtab == 1 {
                         i18n::t("松开即可查重")
                     } else {
                         i18n::t("松开即可查询硬链接")
@@ -1188,7 +1212,9 @@ impl App {
                 center + egui::vec2(0.0, 30.0),
                 egui::Align2::CENTER_CENTER,
                 if self.tab == Tab::Tools {
-                    if self.hardlink_tool.subtab == 1 {
+                    if self.hardlink_tool.subtab == 2 {
+                        i18n::t("请粘贴 MD5 / SHA-256 哈希，或切至「硬链接」/「查重」页再拖入文件")
+                    } else if self.hardlink_tool.subtab == 1 {
                         i18n::t("支持拖入 1~2 个文件进行硬链接与 MD5/SHA-256 比对，或拖入文件夹扫描重复")
                     } else {
                         i18n::t("支持拖入任意文件（查兄弟硬链接）或文件夹（扫描目录内硬链接组）")

@@ -6,25 +6,13 @@ use super::*;
 /// 应在后台线程调用；返回 `(是否成功, 展示文案)`。
 pub fn test_proxy(proxy: &str) -> (bool, String) {
     let p = proxy.trim();
+    #[cfg(target_os = "windows")]
     let p_low = p.to_ascii_lowercase();
-    if !p.is_empty() {
-        let valid_scheme = p_low.starts_with("http://")
-            || p_low.starts_with("https://")
-            || p_low.starts_with("socks5://")
-            || p_low.starts_with("socks5h://");
-        let after_scheme = p.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-        let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
-        let has_host = !host.is_empty() && !host.starts_with(':');
-        if !valid_scheme
-            || !has_host
-            || p.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return (
-                false,
-                crate::i18n::t("代理地址格式无效（示例：http://127.0.0.1:7890）").to_string(),
-            );
-        }
+    if !p.is_empty() && !crate::config::is_valid_proxy_url(p) {
+        return (
+            false,
+            crate::i18n::t("代理地址格式无效（示例：http://127.0.0.1:7890）").to_string(),
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -96,8 +84,13 @@ try { \
             "--max-time",
             "8",
         ]);
+        cmd.env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy");
         if !p.is_empty() {
-            cmd.env_remove("ALL_PROXY").env_remove("all_proxy");
             cmd.args(["-x", p]);
         }
         cmd.arg("https://api.github.com");
@@ -289,8 +282,13 @@ fn fetch_github_json(url: &str, token: Option<&str>) -> Option<String> {
     let body = {
         let mut c = crate::proc::hidden("curl");
         c.args(["-fsSL", "--max-time", "12", "-H", "User-Agent: ai-launcher"]);
+        c.env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy");
         if !proxy.is_empty() {
-            c.env_remove("ALL_PROXY").env_remove("all_proxy");
             c.args(["-x", &proxy]);
         }
         if !tok.is_empty() {

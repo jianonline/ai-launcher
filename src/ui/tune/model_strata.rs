@@ -116,8 +116,25 @@ impl App {
                         trimmed.ple_gguf = trimmed.ple_gguf.trim().to_string();
                         trimmed.ngram = trimmed.ngram.trim().to_string();
                         trimmed.api_key = trimmed.api_key.trim().to_string();
+                        trimmed.reasoning = trimmed.reasoning.trim().to_ascii_lowercase();
+                        trimmed.reasoning_effort =
+                            model_store::normalize_strata_effort_str(&trimmed.reasoning_effort);
+                        let mtp_v = trimmed.mtp.trim().to_ascii_lowercase();
+                        trimmed.mtp = if matches!(mtp_v.as_str(), "on" | "off") {
+                            mtp_v
+                        } else {
+                            String::new()
+                        };
+                        trimmed.qwen4_route.clear();
+                        let rk_ok = trimmed.ram_keep_gib.is_empty()
+                            || trimmed
+                                .ram_keep_gib
+                                .parse::<f64>()
+                                .is_ok_and(|n| n.is_finite() && n > 0.0);
                         if !trimmed.no_api_key && !script::valid_api_key(&trimmed.api_key) {
                             self.set_msg(i18n::t("API Key 不能包含空格、引号或特殊符号"), true);
+                        } else if !rk_ok {
+                            self.set_msg(i18n::t("内存预留需为正数（如 16 或 24），留空为默认"), true);
                         } else {
                             let sp = script::model_params_to_strata_params(&trimmed);
                             match script::save_strata_params_to_config(cfg_path, &sp) {
@@ -239,7 +256,7 @@ impl App {
                             ui.ctx(),
                             &m.path,
                             &m.shard_overrides,
-                            &self.m_edit.shard,
+                            "",
                         );
                         let (gpu_weight, _) = estimate_gpu_weight_bytes_with_resolved(
                             m,
@@ -376,7 +393,7 @@ impl App {
                             ui.ctx(),
                             &m.path,
                             &m.shard_overrides,
-                            &self.m_edit.shard,
+                            "",
                         );
                         let (gpu_w, ram_tbl) = estimate_gpu_weight_bytes_with_resolved(
                             m,
@@ -775,6 +792,13 @@ impl App {
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
                                 }
+                                let idle_s = self.m_edit.idle_unload.trim();
+                                if !idle_s.is_empty() && idle_s.parse::<u64>().is_err() {
+                                    ui.colored_label(
+                                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                        i18n::t("需为非负整数"),
+                                    );
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(i18n::t("空闲超时自动释放显存；留空=常驻"))
@@ -801,6 +825,15 @@ impl App {
                                 );
                                 if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                     dirty = true;
+                                }
+                                let rk_s = self.m_edit.ram_keep_gib.trim();
+                                if !rk_s.is_empty()
+                                    && !rk_s.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0)
+                                {
+                                    ui.colored_label(
+                                        theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                        i18n::t("需为正数"),
+                                    );
                                 }
                                 ui.add(
                                     egui::Label::new(
@@ -839,10 +872,10 @@ impl App {
                             ui,
                             lw,
                             i18n::t("推理强度 (--effort)"),
-                            i18n::t("strata launch 原生推理强度档位（off / low / high / xhigh）"),
+                            i18n::t("strata launch 原生推理强度档位（off / low / high / xhigh；Strata 0.2.37 不接受 medium）"),
                             |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    let cur_ef = self.m_edit.reasoning_effort.trim().to_ascii_lowercase();
+                                    let cur_ef = model_store::normalize_strata_effort_str(&self.m_edit.reasoning_effort);
                                     for (v, l) in [
                                         ("", i18n::t("引擎默认")),
                                         ("off", "off"),
@@ -1124,14 +1157,42 @@ impl App {
                 candidate.ple_gguf = candidate.ple_gguf.trim().to_string();
                 candidate.ngram = candidate.ngram.trim().to_string();
                 candidate.api_key = candidate.api_key.trim().to_string();
+                candidate.reasoning = candidate.reasoning.trim().to_string();
+                candidate.reasoning_effort = model_store::normalize_strata_effort_str(&candidate.reasoning_effort);
+                let mtp_v = candidate.mtp.trim().to_ascii_lowercase();
+                candidate.mtp = if matches!(mtp_v.as_str(), "on" | "off") {
+                    mtp_v
+                } else {
+                    String::new()
+                };
+                candidate.qwen4_route.clear();
+                let idle_ok = candidate.idle_unload.is_empty()
+                    || candidate.idle_unload.parse::<u64>().is_ok();
+                let rk_ok = candidate.ram_keep_gib.is_empty()
+                    || candidate
+                        .ram_keep_gib
+                        .parse::<f64>()
+                        .is_ok_and(|n| n.is_finite() && n > 0.0);
                 let live_params = self
                     .model_store
                     .models
                     .iter()
                     .find(|x| x.name == m.name)
-                    .map(|x| &x.params)
-                    .unwrap_or(&m.params);
-                if &candidate != live_params {
+                    .map(|x| x.params.clone())
+                    .unwrap_or_else(|| m.params.clone());
+                if !idle_ok {
+                    candidate.idle_unload = live_params.idle_unload.clone();
+                    if dirty {
+                        self.set_msg(i18n::t("空闲自动卸载需为非负整数（分钟），留空为常驻"), true);
+                    }
+                }
+                if !rk_ok {
+                    candidate.ram_keep_gib = live_params.ram_keep_gib.clone();
+                    if dirty {
+                        self.set_msg(i18n::t("内存预留 GiB 需为正数（如 4），留空为自动"), true);
+                    }
+                }
+                if candidate != live_params {
                     if !candidate.no_api_key && !script::valid_api_key(&candidate.api_key) {
                         if dirty {
                             self.m_edit.api_key = m.params.api_key.clone();
@@ -1184,7 +1245,9 @@ impl App {
                                         }
                                     }
                                 }
-                                self.m_edit = synced_params;
+                                if idle_ok && rk_ok {
+                                    self.m_edit = synced_params;
+                                }
                                 self.sync_router();
                             } else {
                                 self.m_edit = prev.params.clone();

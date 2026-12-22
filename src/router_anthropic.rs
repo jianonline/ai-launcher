@@ -215,7 +215,9 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
         );
     }
     if let Some(mt) = v.get("max_tokens").and_then(|x| x.as_u64()) {
-        out.insert("max_tokens".into(), serde_json::json!(mt));
+        if mt > 0 {
+            out.insert("max_tokens".into(), serde_json::json!(mt));
+        }
     }
     if let Some(temp) = v.get("temperature").and_then(|x| x.as_f64()) {
         out.insert("temperature".into(), serde_json::json!(temp));
@@ -303,9 +305,11 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
             out.insert("parallel_tool_calls".into(), serde_json::json!(false));
         }
     }
+    let mut thinking_disabled = false;
     if let Some(thinking) = v.get("thinking").and_then(|x| x.as_object()) {
         match thinking.get("type").and_then(|x| x.as_str()) {
             Some("disabled") => {
+                thinking_disabled = true;
                 out.insert("enable_thinking".into(), serde_json::json!(false));
                 out.insert("reasoning_budget".into(), serde_json::json!(0));
                 out.insert("reasoning_effort".into(), serde_json::json!("none"));
@@ -321,6 +325,19 @@ pub(crate) fn anthropic_to_openai_request(body: &[u8]) -> Result<(Vec<u8>, bool,
             _ => {}
         }
     }
+    if !thinking_disabled {
+        if let Some(eff) = v
+            .get("output_config")
+            .and_then(|x| x.as_object())
+            .and_then(|o| o.get("effort"))
+            .and_then(|x| x.as_str())
+        {
+            let norm = eff.trim().to_ascii_lowercase();
+            if matches!(norm.as_str(), "low" | "medium" | "high" | "max") {
+                out.insert("reasoning_effort".into(), serde_json::json!(norm));
+            }
+        }
+    }
 
     let bytes = serde_json::to_vec(&serde_json::Value::Object(out))
         .map_err(|e| format!("Serialize OpenAI request failed: {}", e))?;
@@ -333,6 +350,7 @@ fn anthropic_error_type(status_code: u16) -> &'static str {
         401 => "authentication_error",
         403 => "permission_error",
         404 => "not_found_error",
+        413 => "request_too_large",
         429 => "rate_limit_error",
         503 | 529 => "overloaded_error",
         _ => "api_error",
@@ -1783,6 +1801,17 @@ mod tests {
         assert_eq!(v_on["reasoning_budget"], 2048);
         assert_eq!(v_on["top_k"], 40);
 
+        let req_eff = br#"{"model":"M1","max_tokens":128,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let (out_eff, _, _) = anthropic_to_openai_request(req_eff).unwrap();
+        let v_eff: serde_json::Value = serde_json::from_slice(&out_eff).unwrap();
+        assert_eq!(v_eff["enable_thinking"], true);
+        assert_eq!(v_eff["reasoning_effort"], "high");
+
+        let req_dis_eff = br#"{"model":"M1","max_tokens":128,"thinking":{"type":"disabled"},"output_config":{"effort":"max"},"messages":[{"role":"user","content":"hi"}]}"#;
+        let (out_dis_eff, _, _) = anthropic_to_openai_request(req_dis_eff).unwrap();
+        let v_dis_eff: serde_json::Value = serde_json::from_slice(&out_dis_eff).unwrap();
+        assert_eq!(v_dis_eff["reasoning_effort"], "none");
+
         assert_eq!(anthropic_error_type(400), "invalid_request_error");
         assert_eq!(anthropic_error_type(401), "authentication_error");
         assert_eq!(anthropic_error_type(403), "permission_error");
@@ -1855,5 +1884,18 @@ mod tests {
         // Content-Length 未收满提前 EOF 必须报错，不能返回截断体
         let trunc_res = read_http_body_framed(std::io::Cursor::new(b"hi"), Vec::new(), hdr_only_cl, 1024);
         assert!(trunc_res.is_err());
+    }
+
+    #[test]
+    fn test_anthropic_413_error_type_and_zero_max_tokens_omitted() {
+        assert_eq!(anthropic_error_type(413), "request_too_large");
+        let req = serde_json::json!({
+            "model": "qwen",
+            "max_tokens": 0,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let (oa_bytes, _, _) = anthropic_to_openai_request(&serde_json::to_vec(&req).unwrap()).unwrap();
+        let oa: serde_json::Value = serde_json::from_slice(&oa_bytes).unwrap();
+        assert!(oa.get("max_tokens").is_none());
     }
 }

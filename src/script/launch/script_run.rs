@@ -62,15 +62,18 @@ pub(in crate::script) fn strip_api_key_flags(content: &str) -> String {
         }
         while idx < tokens.len() {
             let low = tokens[idx].3.to_ascii_lowercase();
-            if low == "--no-api-key" || low.starts_with("--api-key=") {
+            if low == "--no-api-key"
+                || low.starts_with("--api-key=")
+                || low.starts_with("--api-key-file=")
+            {
                 drop_flags[idx] = true;
-            } else if low == "--api-key" {
+            } else if low == "--api-key" || low == "--api-key-file" {
                 drop_flags[idx] = true;
                 if let Some(next) = tokens.get(idx + 1) {
                     let nv = next.3.as_str();
                     if nv == "^" || nv == "\\" {
                         *pending_drop_val = true;
-                    } else {
+                    } else if !nv.starts_with("--") {
                         drop_flags[idx + 1] = true;
                         idx += 1;
                     }
@@ -1030,6 +1033,15 @@ mod script_run_tests {
         assert_eq!(
             strip_api_key_flags(crlf_src),
             "rem --api-key keepme\r\n  --port 8080\r\n"
+        );
+        // 4) --api-key-file 与无值悬挂 --api-key 不误吞后续 --port
+        assert_eq!(
+            strip_api_key_flags("llama-server --api-key-file /tmp/k.txt --port 8080"),
+            "llama-server --port 8080"
+        );
+        assert_eq!(
+            strip_api_key_flags("llama-server --api-key --port 8080"),
+            "llama-server --port 8080"
         );
     }
 

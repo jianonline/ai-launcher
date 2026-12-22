@@ -566,6 +566,10 @@ impl App {
         if matches!(&self.selected, Some(SelectedItem::Script(p)) if p == path) {
             self.selected = None;
         }
+        if matches!(&self.editing, Some(SelectedItem::Script(p)) if p == path) {
+            self.editing = None;
+            self.editing_buf.clear();
+        }
         if matches!(&self.sidebar_anchor, Some(SelectedItem::Script(p)) if p == path) {
             self.sidebar_anchor = None;
         }

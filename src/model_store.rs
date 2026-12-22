@@ -224,9 +224,10 @@ fn translate_kv_to_llama(kv: &str) -> String {
     match kv.trim().to_ascii_lowercase().as_str() {
         "int8" | "k8v8" | "q8_0" => "q8_0".to_string(),
         "fp16" | "f16" => "f16".to_string(),
+        "fp8" | "f8_e4m3" => "f8_e4m3".to_string(),
         "bf16" => "bf16".to_string(),
         "q5_0" => "q5_0".to_string(),
-        "q4_0" => "q4_0".to_string(),
+        "q4_0" | "k4v4" | "int4" => "q4_0".to_string(),
         _ => String::new(),
     }
 }
@@ -235,11 +236,27 @@ fn translate_kv_to_strata(kv: &str) -> String {
     match kv.trim().to_ascii_lowercase().as_str() {
         "q8_0" | "int8" | "k8v8" => "int8".to_string(),
         "f16" | "fp16" => "fp16".to_string(),
-        "q4_0" => "q4_0".to_string(),
+        "q4_0" | "k4v4" | "int4" => "q4_0".to_string(),
         "k8v4" => "k8v4".to_string(),
-        "fp8" => "fp8".to_string(),
+        "fp8" | "f8_e4m3" => "fp8".to_string(),
         _ => String::new(),
     }
+}
+
+/// 将 llama.cpp 的 reasoning_effort 规范化为 Strata 0.2.37 `strata launch --effort` 支持的值（off/low/high/xhigh）。
+pub(crate) fn normalize_effort_for_strata(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Some(String::new()),
+        "none" | "off" => Some("off".to_string()),
+        "minimal" | "low" => Some("low".to_string()),
+        "medium" | "high" => Some("high".to_string()),
+        "xhigh" | "max" => Some("xhigh".to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn normalize_strata_effort_str(raw: &str) -> String {
+    normalize_effort_for_strata(raw).unwrap_or_default()
 }
 
 fn normalize_ctx_for_strata(raw: &str) -> String {
@@ -334,8 +351,8 @@ impl LlamaModel {
                 ) {
                     other.reasoning_effort = e;
                 }
-            } else if matches!(e.as_str(), "" | "off" | "low" | "medium" | "high" | "xhigh") {
-                other.reasoning_effort = e;
+            } else if let Some(norm) = normalize_effort_for_strata(&e) {
+                other.reasoning_effort = norm;
             }
         }
         if !is_strata_file {
@@ -598,9 +615,10 @@ impl LlamaModel {
             }
         }
         if np.reasoning_effort.trim().is_empty() {
-            let eff = old.reasoning_effort.trim().to_ascii_lowercase();
-            if matches!(eff.as_str(), "off" | "low" | "medium" | "high" | "xhigh") {
-                np.reasoning_effort = eff;
+            if let Some(norm) = normalize_effort_for_strata(&old.reasoning_effort) {
+                if !norm.is_empty() {
+                    np.reasoning_effort = norm;
+                }
             }
         }
         if np.drafting.trim().is_empty() && old.spec_type.to_ascii_lowercase().contains("mtp") {
@@ -775,10 +793,10 @@ pub struct ModelParams {
     /// llama.cpp 专用：启用 GGUF 内置 Jinja 聊天模板 (--jinja)
     #[serde(deserialize_with = "bool_or_false")]
     pub jinja: bool,
-    /// llama.cpp 专用：禁用 mmap 一次性读入内存 (--no-mmap)
+    /// llama.cpp 专用：禁用 mmap 一次性读入内存 (--load-mode none / mlock，旧 --no-mmap)
     #[serde(deserialize_with = "bool_or_false")]
     pub no_mmap: bool,
-    /// llama.cpp 专用：锁定模型权重在物理内存防换出 (--mlock)
+    /// llama.cpp 专用：锁定模型权重在物理内存防换出 (--load-mode mlock / mmap+mlock，旧 --mlock)
     #[serde(deserialize_with = "bool_or_false")]
     pub mlock: bool,
     /// llama.cpp 专用：跳过启动预热加快冷启动 (--no-warmup)
@@ -896,6 +914,12 @@ pub struct ModelParams {
     /// llama.cpp b13559+ 专用：实验性禁止在 chat completions 用户消息中解析特殊 token (--no-chat-input-special)
     #[serde(deserialize_with = "bool_or_false")]
     pub no_chat_input_special: bool,
+    /// llama.cpp 专用：禁止将 KV 缓存卸载到 GPU，保留在系统内存省显存 (-nkvo / --no-kv-offload)
+    #[serde(deserialize_with = "bool_or_false")]
+    pub no_kv_offload: bool,
+    /// llama.cpp 专用：使用 Direct I/O 绕过系统页缓存加载超大 GGUF (--direct-io)
+    #[serde(deserialize_with = "bool_or_false")]
+    pub direct_io: bool,
 }
 
 /// 用户自定义调参预设（持久化在 models.json，可跨模型一键套用）。
@@ -1008,6 +1032,55 @@ impl ModelStore {
         res.map(|s| (s, dropped))
     }
 
+    /// 加载后自愈历史脏字段（已退役的 qwen4_route、Strata 不再接受的 effort=medium、
+    /// 误写入文件路径的 --mtp、.strata 误配 llama 引擎、以及非标准端口字符串）。
+    fn sanitize_loaded_store(store: &mut Self) {
+        fn sanitize_strata_params(p: &mut ModelParams) {
+            p.qwen4_route.clear();
+            p.reasoning_effort = normalize_strata_effort_str(&p.reasoning_effort);
+            let mtp = p.mtp.trim();
+            if !mtp.is_empty()
+                && !mtp.eq_ignore_ascii_case("on")
+                && !mtp.eq_ignore_ascii_case("off")
+            {
+                p.mtp.clear();
+            }
+        }
+
+        for m in &mut store.models {
+            // 自愈历史异常：.strata 文件不可指定为 llama 引擎
+            if crate::script::is_strata_file(&m.path)
+                && m.engine.trim().eq_ignore_ascii_case("llama")
+            {
+                m.engine = "strata".to_string();
+            }
+            // 自愈手工编辑或历史配置中的脏端口（前导零/空白/非法字符）
+            m.port = crate::script::normalize_port_token(&m.port);
+            for prof in [&mut m.llama_profile, &mut m.strata_profile]
+                .into_iter()
+                .flatten()
+            {
+                prof.port = crate::script::normalize_port_token(&prof.port);
+                prof.params.qwen4_route.clear();
+            }
+            m.params.qwen4_route.clear();
+            m.tuned.qwen4_route.clear();
+            if crate::script::resolve_engine(m) == "strata" {
+                sanitize_strata_params(&mut m.params);
+                sanitize_strata_params(&mut m.tuned);
+            }
+            if let Some(sp) = m.strata_profile.as_mut() {
+                sanitize_strata_params(&mut sp.params);
+            }
+        }
+        for p in &mut store.presets {
+            p.params.qwen4_route.clear();
+            if p.engine.trim().eq_ignore_ascii_case("strata") {
+                sanitize_strata_params(&mut p.params);
+            }
+        }
+    }
+
     pub fn load() -> Self {
         let path = Self::store_path();
         match crate::config::read_to_string_retry(&path) {
@@ -1024,22 +1097,7 @@ impl ModelStore {
                         if dropped {
                             crate::config::backup_corrupt_file(&path);
                         }
-                        for m in &mut store.models {
-                            // 自愈历史异常：.strata 文件不可指定为 llama 引擎
-                            if crate::script::is_strata_file(&m.path)
-                                && m.engine.trim().eq_ignore_ascii_case("llama")
-                            {
-                                m.engine = "strata".to_string();
-                            }
-                            // 自愈手工编辑或历史配置中的脏端口（前导零/空白/非法字符）
-                            m.port = crate::script::normalize_port_token(&m.port);
-                            for prof in [&mut m.llama_profile, &mut m.strata_profile]
-                                .into_iter()
-                                .flatten()
-                            {
-                                prof.port = crate::script::normalize_port_token(&prof.port);
-                            }
-                        }
+                        Self::sanitize_loaded_store(&mut store);
                         return store;
                     }
                 }
@@ -1164,7 +1222,7 @@ mod tests {
     use super::*;
 
     /// ModelParams 全部 60 个 JSON key（含 b13559 新增的 moe_cache_fit / cache_disk* / kv_unified_preempt / cache_idle_slots / no_chat_input_special）。
-    const PARAM_KEYS: [&str; 60] = [
+    const PARAM_KEYS: [&str; 62] = [
         "ctx",
         "ngl",
         "fa",
@@ -1225,6 +1283,8 @@ mod tests {
         "kv_unified_preempt",
         "cache_idle_slots",
         "no_chat_input_special",
+        "no_kv_offload",
+        "direct_io",
     ];
 
     #[test]
@@ -1490,7 +1550,7 @@ mod tests {
         assert_eq!(m.params.parallel, "2");
         assert_eq!(m.params.ngram, "E:/models/ng-new.gguf");
         assert_eq!(m.params.reasoning, "on");
-        assert_eq!(m.params.reasoning_effort, "medium");
+        assert_eq!(m.params.reasoning_effort, "high");
         assert_eq!(m.params.api_key, "sk-shared");
         assert_eq!(m.params.turbo, "turbo");
         assert_eq!(m.params.extra, "--strata-only");
@@ -1793,5 +1853,63 @@ mod tests {
         let dirty_presets_shape = r#"{"models":[{"name":"Good","path":"a.gguf"}],"presets":"oops"}"#;
         let (_, dropped3) = ModelStore::parse_with_drop_flag(dirty_presets_shape).unwrap();
         assert!(dropped3);
+    }
+
+    #[test]
+    fn test_sanitize_loaded_store_cleans_retired_and_invalid_fields() {
+        let mut m = LlamaModel {
+            name: "Qwen4".into(),
+            path: "/tmp/qwen4.strata".into(),
+            engine: "llama".into(),
+            port: "08080".into(),
+            ..Default::default()
+        };
+        m.params.qwen4_route = "0".into();
+        m.params.reasoning_effort = "medium".into();
+        m.params.mtp = "/tmp/qwen4.mtp.gguf".into();
+        m.tuned = m.params.clone();
+        m.tuned.mtp = "on".into();
+        m.strata_profile = Some(EngineProfile {
+            port: "08081".into(),
+            params: ModelParams {
+                qwen4_route: "1".into(),
+                reasoning_effort: "medium".into(),
+                mtp: "/bad/path.gguf".into(),
+                ..ModelParams::default()
+            },
+            ..Default::default()
+        });
+        let preset = TunePreset {
+            name: "StrataOld".into(),
+            engine: "strata".into(),
+            params: ModelParams {
+                qwen4_route: "0".into(),
+                reasoning_effort: "medium".into(),
+                mtp: "/legacy.mtp".into(),
+                ..ModelParams::default()
+            },
+        };
+        let mut store = ModelStore {
+            models: vec![m],
+            presets: vec![preset],
+        };
+        ModelStore::sanitize_loaded_store(&mut store);
+        let m = &store.models[0];
+        assert_eq!(m.engine, "strata");
+        assert_eq!(m.port, "8080");
+        assert!(m.params.qwen4_route.is_empty());
+        assert_eq!(m.params.reasoning_effort, "high");
+        assert!(m.params.mtp.is_empty());
+        assert_eq!(m.tuned.mtp, "on");
+        assert_eq!(m.tuned.reasoning_effort, "high");
+        let sp = m.strata_profile.as_ref().unwrap();
+        assert_eq!(sp.port, "8081");
+        assert!(sp.params.qwen4_route.is_empty());
+        assert_eq!(sp.params.reasoning_effort, "high");
+        assert!(sp.params.mtp.is_empty());
+        let p = &store.presets[0];
+        assert!(p.params.qwen4_route.is_empty());
+        assert_eq!(p.params.reasoning_effort, "high");
+        assert!(p.params.mtp.is_empty());
     }
 }

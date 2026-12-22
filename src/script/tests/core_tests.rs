@@ -381,16 +381,26 @@ strata:drafts_accepted_total 150
     #[test]
     fn test_comfy_from_args_preserves_unknown_values() {
         let p = ComfyParams::from_args(
-            "--lowvram --port 8292 --listen 0.0.0.0 --use-pytorch-cross-attention --custom foo --bar baz qux --fp8_e4m3fn-unet",
+            "--lowvram --port 8292 --listen 0.0.0.0 --use-pytorch-cross-attention --high-ram --custom foo --bar baz qux --fp8_e4m3fn-unet --cache-ram 16 --fast fp16_accumulation cublas_ops --async-offload 2",
         );
         assert_eq!(p.vram, "lowvram");
         assert_eq!(p.attention, "pytorch");
-        assert_eq!(p.extra, "--custom foo --bar baz qux --fp8_e4m3fn-unet");
+        assert_eq!(p.unet, "fp8_e4m3fn");
+        assert!(p.cache.is_empty(), "无效 --high-ram 应被清理，带值 --cache-ram 16 应保留在 extra");
+        assert!(!p.fast, "带子模式的 --fast 应保留在 extra");
+        assert!(!p.async_offload, "带流数的 --async-offload 应保留在 extra");
+        assert_eq!(
+            p.extra,
+            "--custom foo --bar baz qux --cache-ram 16 --fast fp16_accumulation cublas_ops --async-offload 2"
+        );
         let args = p.to_args();
         assert!(args.contains("--lowvram"));
         assert!(args.contains("--use-pytorch-cross-attention"), "got: {args}");
-        assert!(args.contains("--custom foo"));
-        assert!(args.contains("--bar baz qux"));
+        assert!(args.contains("--fp8_e4m3fn-unet"), "got: {args}");
+        assert!(args.contains("--cache-ram 16"), "got: {args}");
+        assert!(args.contains("--fast fp16_accumulation cublas_ops"), "got: {args}");
+        assert!(args.contains("--async-offload 2"), "got: {args}");
+        assert!(!args.contains("--high-ram"), "无效 --high-ram 不得再写出: {args}");
         assert!(!args.contains("8292"));
         assert!(!args.contains("0.0.0.0"));
 
@@ -636,6 +646,7 @@ llamacpp:kv_cache_tokens 3481
         assert_eq!(super::normalize_thinking_effort_for_engine("strata", ""), "");
         assert_eq!(super::normalize_thinking_effort_for_engine("strata", "none"), "off");
         assert_eq!(super::normalize_thinking_effort_for_engine("strata", "minimal"), "low");
+        assert_eq!(super::normalize_thinking_effort_for_engine("strata", "medium"), "high");
         assert_eq!(super::normalize_thinking_effort_for_engine("strata", "MAX"), "xhigh");
         assert_eq!(super::normalize_thinking_effort_for_engine("llama", "minimal"), "minimal");
         assert_eq!(super::normalize_thinking_effort_for_engine("llama", "max"), "max");

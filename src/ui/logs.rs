@@ -326,8 +326,17 @@ impl App {
                 if text.trim().is_empty() {
                     self.set_msg(i18n::t("暂无可复制的日志内容"), false);
                 } else {
+                    let is_filtered = (!self.log_show_launch && self.log_level_filter > 0)
+                        || !self.log_search.trim().is_empty();
                     ui.ctx().copy_text(text);
-                    self.set_msg(i18n::t("已复制全部日志"), false);
+                    self.set_msg(
+                        if is_filtered {
+                            i18n::t("已复制筛选后的日志")
+                        } else {
+                            i18n::t("已复制全部日志")
+                        },
+                        false,
+                    );
                 }
             }
             if theme::small_danger_button(

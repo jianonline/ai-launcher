@@ -66,8 +66,11 @@ pub(crate) fn dir_exists_cached(ctx: &egui::Context, dir: &str) -> bool {
                 let ts = Instant::now();
                 {
                     let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.len() > 128 {
+                    if g.len() >= 128 {
                         g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(120));
+                        if g.len() >= 128 {
+                            g.clear();
+                        }
                     }
                     g.insert(owned, (ts, ok));
                 }
@@ -189,8 +192,11 @@ pub(crate) fn has_mmproj_cached(ctx: &egui::Context, model_path: &str) -> bool {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if HAS_MMPROJ_GEN.load(Ordering::Acquire) == gen {
-                        if g.len() > 256 {
+                        if g.len() >= 256 {
                             g.retain(|_, (t, _)| ts.duration_since(*t) < Duration::from_secs(120));
+                            if g.len() >= 256 {
+                                g.clear();
+                            }
                         }
                         g.insert(path_owned, (ts, found));
                     }

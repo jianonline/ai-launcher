@@ -1344,7 +1344,7 @@ pub(crate) fn compare_two_files(
     let verdict = if digests_a.md5 == digests_b.md5 && digests_a.sha256 == digests_b.sha256 {
         PairCompareVerdict::SameContent {
             digests: digests_a,
-            same_volume: same_filesystem_volume(path_a, path_b).unwrap_or(false),
+            same_volume: !a_sym && !b_sym && same_filesystem_volume(path_a, path_b).unwrap_or(false),
         }
     } else {
         PairCompareVerdict::DifferentContent {
@@ -1437,6 +1437,9 @@ pub(crate) fn scan_duplicate_files(
             if !is_file {
                 continue;
             }
+            if scanned_files >= MAX_WALK_FILES {
+                break;
+            }
             scanned_files += 1;
             if scanned_files.is_multiple_of(128) {
                 update_dup_progress(
@@ -1448,9 +1451,6 @@ pub(crate) fn scan_duplicate_files(
                     scanned_files,
                     0,
                 );
-            }
-            if scanned_files > MAX_WALK_FILES {
-                break;
             }
             let Ok(meta) = std::fs::metadata(&p) else {
                 continue;
@@ -1944,6 +1944,10 @@ impl App {
         targets: Vec<PathBuf>,
         label: String,
     ) {
+        if self.hardlink_tool.dup_dedupe_busy.load(Ordering::SeqCst) {
+            self.set_msg(i18n::t("正在执行硬链接去重，请等待完成后再扫描"), false);
+            return;
+        }
         if self.hardlink_tool.dup_scan_busy.swap(true, Ordering::SeqCst) {
             self.set_msg(i18n::t("正在扫描重复文件，请稍候…"), false);
             return;
@@ -3072,8 +3076,12 @@ impl App {
 
             let dir_w = (ui.available_width() - 256.0).clamp(160.0, 620.0);
             ui.horizontal_wrapped(|ui| {
+                let dedupe_busy_scan = self
+                    .hardlink_tool
+                    .dup_dedupe_busy
+                    .load(std::sync::atomic::Ordering::SeqCst);
                 let te_scan = ui.add_enabled(
-                    !scan_busy,
+                    !scan_busy && !dedupe_busy_scan,
                     egui::TextEdit::singleline(&mut self.hardlink_tool.dup_scan_dir)
                         .desired_width(dir_w)
                         .hint_text(i18n::t("要查重扫描的文件夹路径（也可直接拖拽文件夹到窗口）")),
@@ -3082,12 +3090,13 @@ impl App {
                 if te_scan.lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     && !scan_busy
+                    && !dedupe_busy_scan
                     && !d_trim.is_empty()
                 {
                     start_scan = Some((vec![PathBuf::from(&d_trim)], d_trim.clone()));
                 }
                 if ui
-                    .add_enabled_ui(!picking && !scan_busy, |ui| {
+                    .add_enabled_ui(!picking && !scan_busy && !dedupe_busy_scan, |ui| {
                         theme::small_icon_button(ui, icons::FOLDER_OPEN, i18n::t("选目录…"), false)
                     })
                     .inner
@@ -3095,10 +3104,6 @@ impl App {
                 {
                     self.spawn_picker(ctx, || BgUiResult::PickedDupScanDir(pick_directory()));
                 }
-                let dedupe_busy_scan = self
-                    .hardlink_tool
-                    .dup_dedupe_busy
-                    .load(std::sync::atomic::Ordering::SeqCst);
                 if ui
                     .add_enabled_ui(!scan_busy && !dedupe_busy_scan && !d_trim.is_empty(), |ui| {
                         theme::small_icon_button(
@@ -3735,6 +3740,7 @@ impl App {
                         .weak(),
                     );
                 } else {
+                    let mut remove_missing_path: Option<String> = None;
                     for m in &rep.matches {
                         ui.add_space(6.0);
                         theme::card(ui, |ui| {
@@ -3753,6 +3759,16 @@ impl App {
                                             i18n::t("文件已不存在（可能已被移动或删除）"),
                                             err_col,
                                         );
+                                        if theme::small_icon_button(
+                                            ui,
+                                            icons::TRASH,
+                                            i18n::t("清理失效缓存"),
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            remove_missing_path = Some(m.path.clone());
+                                        }
                                     }
                                 }
                                 theme::chip(ui, &crate::tf!("大小 {}", fmt_bytes(m.size)), th.text_weak);
@@ -3806,6 +3822,13 @@ impl App {
                                 },
                             );
                         });
+                    }
+                    if let Some(rm_p) = remove_missing_path {
+                        invalidate_dup_digest_cache_path(&rm_p);
+                        if let Some(ref mut live_rep) = self.hardlink_tool.rev_report {
+                            live_rep.matches.retain(|m| m.path != rm_p);
+                        }
+                        self.set_msg(i18n::t("已清理失效指纹缓存"), false);
                     }
                 }
             }
@@ -4253,5 +4276,40 @@ mod tests {
         assert!(!is_valid_hex_digest(&"a".repeat(63), 64));
         assert!(!is_valid_hex_digest(&format!("{}g", "a".repeat(31)), 32));
         assert!(!is_valid_hex_digest("", 32));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compare_two_files_symlink_disables_same_volume_hardlink() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "ai_launcher_sym_cmp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let f_a = root.join("real_a.bin");
+        let f_real_b = root.join("real_b.bin");
+        let f_sym_b = root.join("sym_b.bin");
+        std::fs::write(&f_a, b"same content payload").unwrap();
+        std::fs::write(&f_real_b, b"same content payload").unwrap();
+        symlink(&f_real_b, &f_sym_b).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let prog = Arc::new(Mutex::new(DupCheckProgress::default()));
+        let rep = compare_two_files(&f_a, &f_sym_b, &cancel, &prog).unwrap();
+        match rep.verdict {
+            PairCompareVerdict::SameContent { same_volume, .. } => {
+                assert!(!same_volume, "symlink input must not enable same-volume hardlink conversion");
+            }
+            other => panic!("expected SameContent, got {:?}", other),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

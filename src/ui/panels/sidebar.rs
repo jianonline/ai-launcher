@@ -396,10 +396,16 @@ impl App {
                                         && script_health_cached(ctx, &s.path, s.kind).is_some())
                             })
                             .filter(|s| {
-                                search_q.is_empty()
-                                    || s.name.to_ascii_lowercase().contains(&search_q)
+                                if search_q.is_empty() {
+                                    return true;
+                                }
+                                let eff_p = script::port_override_for(&s.path.to_string_lossy());
+                                s.name.to_ascii_lowercase().contains(&search_q)
                                     || s.num.to_ascii_lowercase().contains(&search_q)
                                     || s.port.to_ascii_lowercase().contains(&search_q)
+                                    || eff_p
+                                        .as_deref()
+                                        .is_some_and(|p| p.to_ascii_lowercase().contains(&search_q))
                                     || s.kind.label().to_ascii_lowercase().contains(&search_q)
                                     || s.strata_tag.to_ascii_lowercase().contains(&search_q)
                             })
@@ -454,10 +460,12 @@ impl App {
                                 th.text_weak
                             };
                             let no = format!("{}{}", script::no_prefix(s.kind), s.num);
+                            let eff_port = script::port_override_for(&s.path.to_string_lossy())
+                                .unwrap_or_else(|| s.port.clone());
                             let port_lbl = if broken_reason.is_some() {
-                                format!("⚠ :{}", s.port)
+                                format!("⚠ :{}", eff_port)
                             } else {
-                                format!(":{}", s.port)
+                                format!(":{}", eff_port)
                             };
                             let mut resp = if self.sidebar_multi_mode {
                                 ui.horizontal(|ui| {
@@ -606,7 +614,7 @@ impl App {
                                     ui.close_menu();
                                 }
                                 let api_suffix = if matches!(s.kind, ScriptKind::Sd | ScriptKind::Diffusers) { "/" } else { "/v1" };
-                                let api_url = format!("http://127.0.0.1:{}{}", s.port, api_suffix);
+                                let api_url = format!("http://127.0.0.1:{}{}", eff_port, api_suffix);
                                 if ui.button(i18n::t("复制接口地址")).clicked() {
                                     copy_url_target = Some(api_url);
                                     ui.close_menu();
@@ -812,16 +820,31 @@ impl App {
                                     }
                                     if let Some(ls) = self.find_linked_script_for_model(ctx, &self.model_store.models[*idx]) {
                                         let lno = format!("{}{}", script::no_prefix(ls.kind), ls.num);
+                                        let eff_ls_port = script::port_override_for(&script::script_key(ls))
+                                            .unwrap_or_else(|| ls.port.clone());
                                         if !running && !loading && (ls.running || ls.loading) {
                                             tip_parts.push(crate::tf!(
                                                 "关联脚本：{} · {}（运行中 :{}）",
                                                 lno,
                                                 ls.name,
-                                                ls.port
+                                                eff_ls_port
                                             ));
                                         } else {
                                             tip_parts.push(crate::tf!("关联脚本：{} · {}", lno, ls.name));
                                         }
+                                    }
+                                    let note_one_line: String = self.model_store.models[*idx]
+                                        .note
+                                        .split_whitespace()
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    if !note_one_line.is_empty() {
+                                        let short_note: String = if note_one_line.chars().count() > 60 {
+                                            format!("{}…", note_one_line.chars().take(60).collect::<String>())
+                                        } else {
+                                            note_one_line
+                                        };
+                                        tip_parts.push(crate::tf!("备注：{}", short_note));
                                     }
                                     resp = resp.on_hover_text(tip_parts.join(" · "));
                                 }

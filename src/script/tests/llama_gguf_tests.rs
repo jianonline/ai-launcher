@@ -113,7 +113,12 @@ fn test_format_model_launch_command() {
     m.params.ngl = "99".into();
     let cmd = format_model_launch_command(r"D:\llama", "", &m, None);
     assert!(cmd.contains("llama-server"));
-    assert!(cmd.contains(r#""D:\My Models\qwen.gguf""#));
+    let expected_quoted = if cfg!(windows) {
+        r#""D:\My Models\qwen.gguf""#
+    } else {
+        r#"'D:\My Models\qwen.gguf'"#
+    };
+    assert!(cmd.contains(expected_quoted), "cmd={cmd}");
     assert!(cmd.contains("--mmproj"));
     assert!(cmd.contains("--ctx-size 16384"));
 }

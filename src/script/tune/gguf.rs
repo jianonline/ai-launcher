@@ -1,6 +1,7 @@
 //! GGUF 元数据解析、llama-bench 基准测试、显存估算与模型库自动调优。
 
 use super::*;
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 
 /// 基准测试单组结果。
@@ -291,8 +292,9 @@ impl<R: std::io::Read + std::io::Seek> GgufReader<R> {
     }
     fn string(&mut self) -> Option<String> {
         let n = self.u64()?;
-        // 单个字符串上限 16 MiB，避免损坏文件触发巨额分配
-        if n > 16 * 1024 * 1024 {
+        // 单个字符串上限 16 MiB，且必须在分配前校验不超过文件剩余字节，避免截断文件触发无效巨额分配
+        let pos = self.r.stream_position().ok()?;
+        if n > 16 * 1024 * 1024 || pos.checked_add(n)? > self.file_len {
             return None;
         }
         let mut b = vec![0u8; n as usize];
@@ -428,6 +430,10 @@ pub fn read_gguf_meta(path: &str) -> Option<GgufMeta> {
                     "tokenizer.chat_template" => {
                         has_chat_template = true;
                         let n = c.u64()?;
+                        let pos = c.r.stream_position().ok()?;
+                        if pos.checked_add(n)? > c.file_len {
+                            return None;
+                        }
                         if n <= 65_536 {
                             let mut b = vec![0u8; n as usize];
                             c.take_exact(&mut b)?;

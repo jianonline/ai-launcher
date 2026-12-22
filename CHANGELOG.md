@@ -5,6 +5,53 @@ This document lists notable changes to `ai-launcher` (Chinese & English).
 
 ---
 
+## [v1.5.13] - 2026-12-22
+
+### 简体中文
+
+#### 失效参数清理与新增参数补全 (Deprecated Flag Cleanup & New Parameter Completion)
+- **llama.cpp 现代参数迁移与补全 (`src/model_store.rs`, `src/script/tune/mod.rs`, `src/script/launch/direct.rs`, `src/ui/tune/{model_llama,llama_script}.rs`)**：
+  - 补全 `--no-kv-offload`（兼容解析旧简写 `-nkvo` 并统一写回 `--no-kv-offload`）与 `--direct-io`（`extra` 中含 `--no-direct-io` 时自动避让不冲突），并在模型/脚本调参 UI 中提供对应勾选开关。
+  - 自动迁移旧版无值裸 `-fa` / `--flash-attn` 为 `-fa on`、`--no-flash-attn` 为 `-fa off`、`--no-mmap` / `--mlock` 合并为 `--load-mode`、`--draft` / `--draft-n` / `--draft-max` 统一迁移为 `--spec-draft-n-max`。
+  - 修复模型详情页、健康检查与脚本调参页显存估算未计入 `--no-kv-offload` 的问题（开启后 KV Cache 显存占用正确归零）。
+- **Strata 参数规范化与退役标志清理 (`src/model_store.rs`, `src/script/tune/{mod,strata_cfg}.rs`, `src/script/launch/direct.rs`, `src/router.rs`)**：
+  - 全面清理退役的 `--vram-reserve`（保留 `--vram-reserve-mib`）与 `STRATA_QWEN4_ON_MAIN`；直启 CLI 自动剥离仅属于 `strata-*.json` 底层引擎的 `--ple-gguf`、`--expert-profile`、`--ngram` 以防启动报错。
+  - `strata launch`、`strata-*.json`、`model_store` 与路由器转发四处统一规范化 `reasoning_effort`（`none`→`off`、`minimal`→`low`、`medium`→`high`、`max`→`xhigh`），并清洗非法路径形态的 `--mtp`（仅接受 `on` / `off`）。
+- **ComfyUI 参数补全 (`src/script/comfy.rs`, `src/ui/tune/comfy.rs`)**：
+  - 新增 `Text Encoder 精度`（`--fp8_e4m3fn-text-enc` / `--fp8_e5m2-text-enc` / `--fp16-text-enc` / `--bf16-text-enc` / `--fp32-text-enc`）选择器，以及 `--disable-metadata`、`--supports-fp8-compute`、`--mmap-torch-files` 开关（均支持 `extra` 去重与参数往返解析）。
+
+#### Bug 修复、路由兼容与 UI 校验优化 (Bug Fixes, Router & UI Polish)
+- **Anthropic 协议路由增强 (`src/router_anthropic.rs`, `src/router.rs`)**：支持映射 Anthropic `output_config.effort`（`low`/`medium`/`high`/`max`）到 `reasoning_effort`（尊重 `thinking.type == "disabled"`），转发至 Strata 后端时自动规范化 `reasoning_effort`。
+- **全链路输入防呆校验与 UI 提示统一 (`src/ui/tune/{model_llama,llama_script,model_strata,strata_script,comfy}.rs`, `src/script/launch/direct.rs`)**：
+  - llama.cpp 模型/脚本调参与直启前补齐 `cache_disk_max_size`、`cache_disk_min_tokens`、`reasoning_budget`、`spec_draft_n_max` 校验拦截与错误 Toast，校验失败不覆写用户草稿。
+  - Strata 模型/脚本调参与直启前补齐 `idle_unload`（非负整数）与 `ram_keep_gib`（正数）内联红字提示、保存拦截与启动前防呆校验。
+  - ComfyUI 调参界面为 `预留显存(G)` 与 `LRU 缓存` 增加实时内联红字校验提示。
+- **健康检查精确化 (`src/ui/library/health.rs`)**：修复 Strata `--mtp` 非 `on`/`off` 路径值漏报及一键清理；当 `extra` 已显式指定 `-ngl` / `--gpu-layers` 时不再误报 `EmptyNgl`。
+- **验证**：`lang/en.json`（2,329 键，0 缺失中文键、0 占位符错位）；`cargo clippy --offline --all-targets -- -D warnings` 0 告警；`cargo test --offline`（426 passed / 0 failed，跳过 4 个沙盒网络绑定受限测试）通过。
+
+### English
+
+#### Deprecated Flag Cleanup & New Parameter Completion
+- **llama.cpp modern flag migration & completion (`src/model_store.rs`, `src/script/tune/mod.rs`, `src/script/launch/direct.rs`, `src/ui/tune/{model_llama,llama_script}.rs`)**:
+  - Added `--no-kv-offload` (parsing legacy `-nkvo` and normalizing to `--no-kv-offload`) and `--direct-io` (deferring when `--no-direct-io` is present in `extra`), with checkboxes in both model and script tuning panels.
+  - Migrated bare `-fa` / `--flash-attn` to `-fa on`, `--no-flash-attn` to `-fa off`, `--no-mmap` / `--mlock` into `--load-mode`, and `--draft` / `--draft-n` / `--draft-max` to `--spec-draft-n-max`.
+  - Fixed VRAM estimation in model detail, health audit, and llama script tuning to zero out KV cache VRAM when `--no-kv-offload` is enabled.
+- **Strata normalization & retired flag cleanup (`src/model_store.rs`, `src/script/tune/{mod,strata_cfg}.rs`, `src/script/launch/direct.rs`, `src/router.rs`)**:
+  - Stripped retired `--vram-reserve` (preserving `--vram-reserve-mib`) and `STRATA_QWEN4_ON_MAIN`, and filtered `strata-*.json`-only flags (`--ple-gguf`, `--expert-profile`, `--ngram`) from `strata launch` CLI extra args.
+  - Unified `reasoning_effort` normalization (`none`→`off`, `minimal`→`low`, `medium`→`high`, `max`→`xhigh`) across `model_store`, `strata launch`, `strata-*.json`, and router forwarding; sanitized invalid path values on `--mtp` (allowing only `on` / `off`).
+- **ComfyUI parameter completion (`src/script/comfy.rs`, `src/ui/tune/comfy.rs`)**:
+  - Added `Text Encoder precision` (`--fp8_e4m3fn-text-enc`, `--fp8_e5m2-text-enc`, `--fp16-text-enc`, `--bf16-text-enc`, `--fp32-text-enc`) and toggle flags `--disable-metadata`, `--supports-fp8-compute`, and `--mmap-torch-files` with `extra` deduplication and round-trip parsing.
+
+#### Bug Fixes, Router & UI Polish
+- **Anthropic router enhancements (`src/router_anthropic.rs`, `src/router.rs`)**: Mapped Anthropic `output_config.effort` (`low`/`medium`/`high`/`max`) to `reasoning_effort` (respecting `thinking.type == "disabled"`) and normalized `reasoning_effort` when forwarding JSON requests to Strata backends.
+- **Unified inline/save/pre-launch validation (`src/ui/tune/{model_llama,llama_script,model_strata,strata_script,comfy}.rs`, `src/script/launch/direct.rs`)**:
+  - Aligned save-time & pre-launch validation and error toasts for `cache_disk_max_size`, `cache_disk_min_tokens`, `reasoning_budget`, and `spec_draft_n_max` across llama.cpp panels without overwriting user drafts.
+  - Added inline red warnings, save guards, and pre-launch validation for Strata `idle_unload` (non-negative integer) and `ram_keep_gib` (positive number), plus inline validation for ComfyUI `--reserve-vram` and `--cache-lru`.
+- **Health audit accuracy (`src/ui/library/health.rs`)**: Fixed Strata `--mtp` non-`on`/`off` validation and auto-fix, and avoided false-positive `EmptyNgl` alerts when `-ngl` / `--gpu-layers` is explicitly provided in `extra`.
+- **Verification**: `lang/en.json` (2,329 keys, 0 missing CJK keys, 0 placeholder mismatches); `cargo clippy --offline --all-targets -- -D warnings` (0 warnings); `cargo test --offline` (426 passed / 0 failed; 4 sandbox TCP-bind tests skipped).
+
+---
+
 ## [v1.5.12] - 2026-12-22
 
 ### 简体中文

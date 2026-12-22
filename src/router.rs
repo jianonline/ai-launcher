@@ -593,6 +593,27 @@ pub(crate) fn strip_model_preset_in_json_body(body: &[u8], target_model: &str) -
     serde_json::to_vec(&v).ok()
 }
 
+/// 规范化转发给 Strata 后端的 JSON 请求体中的 `reasoning_effort` 字段：
+/// Strata 仅支持 `off` / `low` / `high` / `xhigh`，自动映射 OpenAI/Anthropic 风格值
+/// （`none`→`off`、`minimal`→`low`、`medium`→`high`、`max`→`xhigh`）。
+fn normalize_strata_request_body(body: &[u8]) -> Option<Vec<u8>> {
+    let mut val: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+    let eff = obj.get("reasoning_effort")?.as_str()?;
+    let mapped = match eff.trim().to_ascii_lowercase().as_str() {
+        "none" => "off",
+        "minimal" => "low",
+        "medium" => "high",
+        "max" => "xhigh",
+        _ => return None,
+    };
+    obj.insert(
+        "reasoning_effort".to_string(),
+        serde_json::Value::String(mapped.to_string()),
+    );
+    serde_json::to_vec(&val).ok()
+}
+
 /// 构造 OpenAI `/v1/models` 响应体。
 pub(crate) fn build_models_list_json(models: &[LlamaModel]) -> String {
     let data: Vec<serde_json::Value> = models
@@ -737,6 +758,57 @@ fn read_http_request_head(
     Some((head, raw_body, deadline))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyReadError {
+    PayloadTooLarge,
+    Overloaded,
+    BadRequest,
+    Disconnected,
+}
+
+fn body_read_error_response(err: BodyReadError, is_anthropic: bool) -> Option<(u16, &'static str, String)> {
+    let (code, status, anth_type, oa_type, oa_code, msg) = match err {
+        BodyReadError::PayloadTooLarge => (
+            413,
+            "413 Payload Too Large",
+            "invalid_request_error",
+            "invalid_request_error",
+            "payload_too_large",
+            format!("Request body exceeds maximum allowed size ({} MiB)", MAX_BODY_BYTES / (1024 * 1024)),
+        ),
+        BodyReadError::Overloaded => (
+            503,
+            "503 Service Unavailable",
+            "overloaded_error",
+            "server_error",
+            "server_overloaded",
+            "Router request buffer capacity temporarily exhausted; please retry".to_string(),
+        ),
+        BodyReadError::BadRequest => (
+            400,
+            "400 Bad Request",
+            "invalid_request_error",
+            "invalid_request_error",
+            "invalid_chunked_body",
+            "Malformed HTTP chunked request body".to_string(),
+        ),
+        BodyReadError::Disconnected => return None,
+    };
+    let json = if is_anthropic {
+        serde_json::json!({
+            "type": "error",
+            "error": {"type": anth_type, "message": msg}
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "error": {"message": msg, "type": oa_type, "code": oa_code}
+        })
+        .to_string()
+    };
+    Some((code, status, json))
+}
+
 fn read_http_request_body(
     stream: &mut TcpStream,
     stop: &AtomicBool,
@@ -744,13 +816,13 @@ fn read_http_request_body(
     head: &ParsedRequestHead,
     raw_body: Vec<u8>,
     deadline: Instant,
-) -> Option<(Vec<u8>, RouterBodyPermit)> {
+) -> Result<(Vec<u8>, RouterBodyPermit), BodyReadError> {
     if !head.is_chunked && head.content_length > MAX_BODY_BYTES {
-        return None;
+        return Err(BodyReadError::PayloadTooLarge);
     }
     let mut body_permit = RouterBodyPermit::new(inner);
     if !head.is_chunked && !body_permit.try_reserve(head.content_length) {
-        return None;
+        return Err(BodyReadError::Overloaded);
     }
     let mut reader = DeadlineTcpReader { stream, stop, deadline };
     let mut tmp = [0u8; 4096];
@@ -769,33 +841,45 @@ fn read_http_request_body(
         let mut chunked = ChunkedReader::new(raw);
         let mut decoded = Vec::new();
         loop {
-            let n = chunked.read(&mut tmp).ok()?;
+            let n = match chunked.read(&mut tmp) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err(BodyReadError::BadRequest);
+                }
+                Err(_) => return Err(BodyReadError::Disconnected),
+            };
             if n == 0 {
                 break;
             }
-            if decoded.len().checked_add(n).is_none_or(|len| len > MAX_BODY_BYTES)
-                || !body_permit.try_reserve(n)
-            {
-                return None;
+            if decoded.len().checked_add(n).is_none_or(|len| len > MAX_BODY_BYTES) {
+                return Err(BodyReadError::PayloadTooLarge);
+            }
+            if !body_permit.try_reserve(n) {
+                return Err(BodyReadError::Overloaded);
             }
             decoded.extend_from_slice(&tmp[..n]);
         }
-        return chunked.is_complete().then_some((decoded, body_permit));
+        if !chunked.is_complete() {
+            return Err(BodyReadError::Disconnected);
+        }
+        return Ok((decoded, body_permit));
     }
     let mut raw_body = raw_body;
     while raw_body.len() < head.content_length {
         let need = (head.content_length - raw_body.len()).min(tmp.len());
-        let n = read_stream_retry(&mut reader, &mut tmp[..need])?;
+        let Some(n) = read_stream_retry(&mut reader, &mut tmp[..need]) else {
+            return Err(BodyReadError::Disconnected);
+        };
         if n == 0 {
             break;
         }
         raw_body.extend_from_slice(&tmp[..n]);
     }
     if raw_body.len() < head.content_length {
-        return None;
+        return Err(BodyReadError::Disconnected);
     }
     raw_body.truncate(head.content_length);
-    Some((raw_body, body_permit))
+    Ok((raw_body, body_permit))
 }
 
 /// HTTP/1.1 `Transfer-Encoding: chunked` 解码状态，区分「数据未收完」与「格式非法/超限」。
@@ -1163,6 +1247,16 @@ pub(crate) fn apply_router_preset(
         if next.mtp.trim().is_empty() {
             next.mtp = m.params.mtp.clone();
         }
+        if is_strata {
+            next.qwen4_route.clear();
+            next.reasoning_effort = crate::model_store::normalize_strata_effort_str(&next.reasoning_effort);
+            let mtp_v = next.mtp.trim().to_ascii_lowercase();
+            next.mtp = if matches!(mtp_v.as_str(), "on" | "off") {
+                mtp_v
+            } else {
+                String::new()
+            };
+        }
         if next.no_api_key {
             next.api_key.clear();
         } else if next.api_key.trim().is_empty() {
@@ -1199,6 +1293,7 @@ pub(crate) fn apply_router_preset(
                 m.params.ctx = "64k".to_string();
                 m.params.kv = "int8".to_string();
                 m.params.reasoning = "on".to_string();
+                m.params.qwen4_route.clear();
             } else {
                 script::LlamaScenePreset::CodeThink.apply_to_model_params(&mut m.params);
             }
@@ -1674,10 +1769,22 @@ fn handle_client(
         return;
     }
 
-    let Some((body, _body_permit)) =
-        read_http_request_body(&mut client, &stop, &inner, &head, initial_body, deadline)
-    else {
-        return;
+    let (body, _body_permit) = match read_http_request_body(
+        &mut client,
+        &stop,
+        &inner,
+        &head,
+        initial_body,
+        deadline,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            if let Some((code, status, err_json)) = body_read_error_response(err, is_anthropic) {
+                send_json_response(&mut client, status, &err_json);
+                push_router_log(&inner, path_only, "-", "-", false, false, code, 0);
+            }
+            return;
+        }
     };
 
     // 转发推理请求（支持 OpenAI `/v1/*` 与 Anthropic `/v1/messages`）
@@ -1835,7 +1942,13 @@ fn handle_client(
         let rewritten_oa = req_preset_tag
             .as_deref()
             .and_then(|_| strip_model_preset_in_json_body(&oa_body, &target.name));
-        let forward_oa = rewritten_oa.as_deref().unwrap_or(&oa_body);
+        let base_oa = rewritten_oa.as_deref().unwrap_or(&oa_body);
+        let strata_oa = if eng_label == "strata" {
+            normalize_strata_request_body(base_oa)
+        } else {
+            None
+        };
+        let forward_oa = strata_oa.as_deref().unwrap_or(base_oa);
         let model_echo = req_model_raw.as_deref().unwrap_or(&target.name);
         let res = if anth_stream {
             crate::router_anthropic::proxy_anthropic_stream(
@@ -1870,7 +1983,13 @@ fn handle_client(
         let rewritten_body = req_preset_tag
             .as_deref()
             .and_then(|_| strip_model_preset_in_json_body(&body, &target.name));
-        let forward_body = rewritten_body.as_deref().unwrap_or(&body);
+        let base_body = rewritten_body.as_deref().unwrap_or(&body);
+        let strata_body = if eng_label == "strata" {
+            normalize_strata_request_body(base_body)
+        } else {
+            None
+        };
+        let forward_body = strata_body.as_deref().unwrap_or(base_body);
         match proxy_to_backend(&mut client, &head, forward_body, &backend_port, bearer.as_deref()) {
             Ok(code) => code,
             Err(e) => {
@@ -2631,6 +2750,28 @@ mod tests {
     }
 
     #[test]
+    fn test_body_read_error_response_formats() {
+        assert!(body_read_error_response(BodyReadError::Disconnected, false).is_none());
+        let (c413, s413, j413) = body_read_error_response(BodyReadError::PayloadTooLarge, false).unwrap();
+        assert_eq!(c413, 413);
+        assert!(s413.starts_with("413 "));
+        let v413: serde_json::Value = serde_json::from_str(&j413).unwrap();
+        assert_eq!(v413["error"]["code"], "payload_too_large");
+
+        let (c503, s503, j503) = body_read_error_response(BodyReadError::Overloaded, true).unwrap();
+        assert_eq!(c503, 503);
+        assert!(s503.starts_with("503 "));
+        let v503: serde_json::Value = serde_json::from_str(&j503).unwrap();
+        assert_eq!(v503["type"], "error");
+        assert_eq!(v503["error"]["type"], "overloaded_error");
+
+        let (c400, _, j400) = body_read_error_response(BodyReadError::BadRequest, false).unwrap();
+        assert_eq!(c400, 400);
+        let v400: serde_json::Value = serde_json::from_str(&j400).unwrap();
+        assert_eq!(v400["error"]["code"], "invalid_chunked_body");
+    }
+
+    #[test]
     fn test_handle_client_inbound_auth_http_roundtrip() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2681,5 +2822,57 @@ mod tests {
         assert!(r_anth.starts_with("HTTP/1.1 401 Unauthorized"), "{r_anth}");
         assert!(r_anth.contains("authentication_error"), "{r_anth}");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_apply_router_preset_sanitizes_strata_retired_and_invalid_fields() {
+        let mut m = LlamaModel {
+            name: "Q4".into(),
+            path: "/tmp/q4.strata".into(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+        m.params.qwen4_route = "0".into();
+        m.params.mtp = "/bad/path/q4.mtp.gguf".into();
+        let custom = vec![TunePreset {
+            name: "LegacyStrata".into(),
+            engine: "strata".into(),
+            params: crate::model_store::ModelParams {
+                ctx: "64k".into(),
+                qwen4_route: "1".into(),
+                reasoning_effort: "medium".into(),
+                ..Default::default()
+            },
+        }];
+        assert!(apply_router_preset(&mut m, "LegacyStrata", &custom));
+        assert!(m.params.qwen4_route.is_empty());
+        assert_eq!(m.params.reasoning_effort, "high");
+        assert!(m.params.mtp.is_empty());
+
+        m.params.qwen4_route = "0".into();
+        assert!(apply_router_preset(&mut m, "think", &[]));
+        assert!(m.params.qwen4_route.is_empty());
+        assert_eq!(m.params.reasoning, "on");
+    }
+
+    #[test]
+    fn test_normalize_strata_request_body_maps_effort_levels() {
+        for (raw, expected) in [
+            ("none", "off"),
+            ("minimal", "low"),
+            ("medium", "high"),
+            ("max", "xhigh"),
+            ("MEDIUM", "high"),
+        ] {
+            let body = serde_json::json!({"model": "q4", "reasoning_effort": raw}).to_string();
+            let out = normalize_strata_request_body(body.as_bytes()).expect("should normalize");
+            let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(v["reasoning_effort"], expected, "raw={raw}");
+        }
+        for keep in ["off", "low", "high", "xhigh"] {
+            let body = serde_json::json!({"model": "q4", "reasoning_effort": keep}).to_string();
+            assert!(normalize_strata_request_body(body.as_bytes()).is_none());
+        }
+        assert!(normalize_strata_request_body(br#"{"model":"q4"}"#).is_none());
     }
 }

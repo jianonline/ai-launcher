@@ -58,6 +58,7 @@ impl App {
                         .width(combo_w)
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.comfy_edit.vram, String::new(), i18n::t("默认（自动）"));
+                            ui.selectable_value(&mut self.comfy_edit.vram, "normalvram".into(), i18n::t("--normalvram 标准显存"));
                             ui.selectable_value(&mut self.comfy_edit.vram, "highvram".into(), i18n::t("--highvram 全进显存"));
                             ui.selectable_value(&mut self.comfy_edit.vram, "lowvram".into(), i18n::t("--lowvram 省显存"));
                             ui.selectable_value(&mut self.comfy_edit.vram, "novram".into(), i18n::t("--novram 几乎全放内存"));
@@ -67,11 +68,22 @@ impl App {
                 });
 
                 tune_row_plain(ui, lw, i18n::t("预留显存(G)"), |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.comfy_edit.reserve)
-                            .hint_text(i18n::t("空=默认，例如 1.5"))
-                            .desired_width(120.0),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.comfy_edit.reserve)
+                                .hint_text(i18n::t("空=默认，例如 1.5"))
+                                .desired_width(120.0),
+                        );
+                        let res_s = self.comfy_edit.reserve.trim();
+                        if !res_s.is_empty()
+                            && !res_s.parse::<f64>().is_ok_and(|v| v.is_finite() && v >= 0.0)
+                        {
+                            ui.colored_label(
+                                theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                i18n::t("需为非负数字"),
+                            );
+                        }
+                    });
                 });
 
                 tune_row_plain(ui, lw, "Attention", |ui| {
@@ -98,7 +110,6 @@ impl App {
                         .selected_text(match p.cache.as_str() {
                             "ram" => "--cache-ram",
                             "none" => "--cache-none",
-                            "high" => "--high-ram",
                             "classic" => "--cache-classic",
                             _ => i18n::t("默认"),
                         })
@@ -106,9 +117,44 @@ impl App {
                         .show_ui(ui, |ui| {
                             ui.selectable_value(&mut self.comfy_edit.cache, String::new(), i18n::t("默认"));
                             ui.selectable_value(&mut self.comfy_edit.cache, "ram".into(), "--cache-ram");
-                            ui.selectable_value(&mut self.comfy_edit.cache, "high".into(), "--high-ram");
                             ui.selectable_value(&mut self.comfy_edit.cache, "none".into(), i18n::t("--cache-none（最省内存）"));
                             ui.selectable_value(&mut self.comfy_edit.cache, "classic".into(), "--cache-classic");
+                        });
+                });
+
+                tune_row_plain(ui, lw, i18n::t("LRU 缓存 (--cache-lru)"), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.comfy_edit.cache_lru)
+                                .hint_text(i18n::t("空=默认，例如 10"))
+                                .desired_width(120.0),
+                        );
+                        let lru_s = self.comfy_edit.cache_lru.trim();
+                        if !lru_s.is_empty() && lru_s.parse::<u64>().is_err() {
+                            ui.colored_label(
+                                theme::readable_accent(theme::ERR, ui.visuals().dark_mode),
+                                i18n::t("需为非负整数"),
+                            );
+                        }
+                    });
+                });
+
+                tune_row_plain(ui, lw, i18n::t("UNet 精度"), |ui| {
+                    egui::ComboBox::from_id_salt("cunet")
+                        .selected_text(match p.unet.as_str() {
+                            "fp16" => "--fp16-unet",
+                            "bf16" => "--bf16-unet",
+                            "fp8_e4m3fn" => "--fp8_e4m3fn-unet",
+                            "fp8_e5m2" => "--fp8_e5m2-unet",
+                            _ => i18n::t("默认"),
+                        })
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.comfy_edit.unet, String::new(), i18n::t("默认"));
+                            ui.selectable_value(&mut self.comfy_edit.unet, "bf16".into(), "--bf16-unet");
+                            ui.selectable_value(&mut self.comfy_edit.unet, "fp16".into(), "--fp16-unet");
+                            ui.selectable_value(&mut self.comfy_edit.unet, "fp8_e4m3fn".into(), i18n::t("--fp8_e4m3fn-unet（省显存）"));
+                            ui.selectable_value(&mut self.comfy_edit.unet, "fp8_e5m2".into(), "--fp8_e5m2-unet");
                         });
                 });
 
@@ -126,6 +172,28 @@ impl App {
                             ui.selectable_value(&mut self.comfy_edit.vae, "bf16".into(), "--bf16-vae");
                             ui.selectable_value(&mut self.comfy_edit.vae, "fp32".into(), i18n::t("--fp32-vae（质量优先）"));
                             ui.selectable_value(&mut self.comfy_edit.vae, "cpu".into(), "--cpu-vae");
+                        });
+                });
+
+                tune_row_plain(ui, lw, i18n::t("Text Encoder 精度"), |ui| {
+                    egui::ComboBox::from_id_salt("ctextenc")
+                        .selected_text(if p.text_enc.is_empty() {
+                            i18n::t("默认")
+                        } else {
+                            p.text_enc.as_str()
+                        })
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.comfy_edit.text_enc, String::new(), i18n::t("默认"));
+                            ui.selectable_value(
+                                &mut self.comfy_edit.text_enc,
+                                "fp8_e4m3fn".into(),
+                                i18n::t("--fp8_e4m3fn-text-enc（省显存）"),
+                            );
+                            ui.selectable_value(&mut self.comfy_edit.text_enc, "fp8_e5m2".into(), "--fp8_e5m2-text-enc");
+                            ui.selectable_value(&mut self.comfy_edit.text_enc, "fp16".into(), "--fp16-text-enc");
+                            ui.selectable_value(&mut self.comfy_edit.text_enc, "bf16".into(), "--bf16-text-enc");
+                            ui.selectable_value(&mut self.comfy_edit.text_enc, "fp32".into(), "--fp32-text-enc");
                         });
                 });
 
@@ -167,13 +235,16 @@ impl App {
                         ui.checkbox(&mut self.comfy_edit.no_smart_memory, "--disable-smart-memory");
                         ui.checkbox(&mut self.comfy_edit.async_offload, "--async-offload");
                         ui.checkbox(&mut self.comfy_edit.no_auto_launch, "--disable-auto-launch");
+                        ui.checkbox(&mut self.comfy_edit.disable_metadata, "--disable-metadata");
+                        ui.checkbox(&mut self.comfy_edit.supports_fp8_compute, "--supports-fp8-compute");
+                        ui.checkbox(&mut self.comfy_edit.mmap_torch_files, "--mmap-torch-files");
                     });
                 });
 
                 tune_row_plain(ui, lw, i18n::t("额外参数"), |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.comfy_edit.extra)
-                            .hint_text(i18n::t("原样追加，例如 --fp8_e4m3fn-unet --enable-triton-backend"))
+                            .hint_text(i18n::t("原样追加，例如 --fast fp16_accumulation --cache-ram 16"))
                             .desired_width(ui.available_width().clamp(80.0, 430.0)),
                     );
                 });
@@ -220,8 +291,12 @@ impl App {
                         .parse::<f64>()
                         .map(|v| v.is_finite() && v >= 0.0)
                         .unwrap_or(false);
+                let lru_trim = self.comfy_edit.cache_lru.trim();
+                let lru_ok = lru_trim.is_empty() || lru_trim.parse::<u64>().is_ok();
                 if !reserve_ok {
                     self.set_msg(i18n::t("预留显存需为非负数字（如 1.5），留空为默认"), true);
+                } else if !lru_ok {
+                    self.set_msg(i18n::t("LRU 缓存数需为非负整数（如 10），留空为默认"), true);
                 } else {
                     let clean_args: String = args
                         .chars()
@@ -270,6 +345,11 @@ impl App {
                 if theme::small_icon_button(ui, icons::ARROWS_CLOCKWISE, i18n::t("扫描工作流"), false).clicked() {
                     self.comfy_wf = script::list_comfy_workflows(&self.config.comfy_path);
                     self.comfy_wf_sel = 0;
+                    if self.comfy_wf.is_empty() {
+                        self.set_msg(i18n::t("未扫描到 ComfyUI 工作流文件"), false);
+                    } else {
+                        self.set_msg(crate::tf!("共扫到 {} 个工作流", self.comfy_wf.len()), false);
+                    }
                 }
                 let cur = self
                     .comfy_wf

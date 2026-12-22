@@ -1150,11 +1150,19 @@ impl App {
                     if np.ngram.trim().is_empty() {
                         np.ngram = m.params.ngram.clone();
                     }
+                    if np.cache_disk.trim().is_empty() {
+                        np.cache_disk = m.params.cache_disk.clone();
+                    }
                     if np.no_api_key {
                         np.api_key.clear();
                     } else if np.api_key.trim().is_empty() {
                         np.api_key = m.params.api_key.clone();
                         np.no_api_key = m.params.no_api_key;
+                    }
+                    if eng.eq_ignore_ascii_case("strata") {
+                        np.qwen4_route.clear();
+                        np.reasoning_effort =
+                            model_store::normalize_strata_effort_str(&np.reasoning_effort);
                     }
                     m.params = np;
                     if m.llama_profile.is_some() || m.strata_profile.is_some() {
@@ -1200,6 +1208,7 @@ impl App {
                 }
                 if linked > 0 || cleared > 0 || comp_linked > 0 {
                     if self.save_models() {
+                        crate::invalidate_all_companion_caches();
                         self.edit_key = None;
                         self.sync_router();
                         self.set_msg(

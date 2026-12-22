@@ -467,6 +467,33 @@ impl App {
                         ui.add(
                             egui::Label::new(egui::RichText::new(summary).weak().size(11.0)).wrap(),
                         );
+                        let note_trimmed = m.note.trim();
+                        if !note_trimmed.is_empty() {
+                            let one_line: String = note_trimmed
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            let truncated = if one_line.chars().count() > 72 {
+                                let head: String = one_line.chars().take(70).collect();
+                                format!("{}…", head)
+                            } else {
+                                one_line
+                            };
+                            let nlbl = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(truncated)
+                                        .italics()
+                                        .color(th.text_weak)
+                                        .size(11.0),
+                                )
+                                .wrap(),
+                            );
+                            if note_trimmed.chars().count() > 72 || note_trimmed.contains('\n') {
+                                nlbl.on_hover_text(note_trimmed);
+                            }
+                        }
 
                         let can_start = file_exists && (is_strata || !llama_dir.is_empty());
                         let bg_locked =

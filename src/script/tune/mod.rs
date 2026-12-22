@@ -62,6 +62,8 @@ pub struct TuneParams {
     pub kv_unified_preempt: String,    // "" | "on" | "off" (b13559+)
     pub cache_idle_slots: String,      // "" | "on" | "off" (b13559+)
     pub no_chat_input_special: bool,   // --no-chat-input-special (b13559+)
+    pub no_kv_offload: bool,           // -nkvo / --no-kv-offload
+    pub direct_io: bool,               // --direct-io
 }
 
 impl TuneParams {
@@ -147,7 +149,14 @@ impl TuneParams {
 
         let ctx = get_num(&["--ctx-size", "-c"]);
         let kv = get_flag(&["-ctk", "-ctv", "--cache-type-k", "--cache-type-v"]);
-        let fa = get_flag(&["-fa", "--flash-attn"]);
+        let mut fa = get_flag(&["-fa", "--flash-attn"]);
+        if fa.is_empty() {
+            if has_bool(&["--no-flash-attn"]) {
+                fa = "off".to_string();
+            } else if has_bool(&["-fa", "--flash-attn"]) {
+                fa = "on".to_string();
+            }
+        }
         let ngl = get_num(&["-ngl", "--gpu-layers"]);
         let threads = get_num(&["-t", "--threads"]);
         let batch = get_num(&["-b", "--batch-size"]);
@@ -159,7 +168,12 @@ impl TuneParams {
         let fit_ctx = get_num(&["--fit-ctx", "-fitc"]);
         let cache_ram = get_num(&["--cache-ram", "-cram"]);
         let cache_reuse = get_num(&["--cache-reuse"]);
-        let cache_disk = get_flag(&["--cache-disk", "-cdisk"]);
+        let raw_cache_disk = get_flag(&["--cache-disk", "-cdisk"]);
+        let cache_disk = if raw_cache_disk.is_empty() {
+            String::new()
+        } else {
+            expand_script_vars(&raw_cache_disk, content, script_dir)
+        };
         let cache_disk_max_size = get_num(&["--cache-disk-max-size"]);
         let cache_disk_min_tokens = get_num(&["--cache-disk-min-tokens"]);
         let kv_unified_preempt = if has_bool(&["--no-kv-unified-preempt"]) {
@@ -178,6 +192,8 @@ impl TuneParams {
         };
         let moe_cache_fit = has_bool(&["--moe-cache-fit"]);
         let no_chat_input_special = has_bool(&["--no-chat-input-special"]);
+        let no_kv_offload = has_bool(&["--no-kv-offload", "-nkvo"]);
+        let direct_io = has_bool(&["--direct-io"]) && !has_bool(&["--no-direct-io"]);
         let kv_unified = if has_bool(&["--no-kv-unified", "-no-kvu"]) {
             "off".to_string()
         } else if has_bool(&["--kv-unified", "-kvu"]) {
@@ -250,7 +266,14 @@ impl TuneParams {
             shard = expand_script_vars(&shard, content, script_dir);
         }
         let spec_type = get_flag(&["--spec-type"]);
-        let spec_draft_n_max = get_num(&["--spec-draft-n-max", "--draft-max", "--draft-n", "--draft"]);
+        let spec_draft_n_max = {
+            let canonical = get_num(&["--spec-draft-n-max"]);
+            if !canonical.is_empty() {
+                canonical
+            } else {
+                get_num(&["--draft-max", "--draft-n", "--draft"])
+            }
+        };
         let no_mmproj_offload = has_bool(&["--no-mmproj-offload"]);
         let vision = if has_mmproj {
             if no_mmproj_offload {
@@ -311,6 +334,8 @@ impl TuneParams {
             kv_unified_preempt,
             cache_idle_slots,
             no_chat_input_special,
+            no_kv_offload,
+            direct_io,
         }
     }
 }
@@ -632,6 +657,8 @@ fn quote_script_path(raw: &str) -> String {
 /// 返回新的脚本内容。
 pub fn apply_tune(content: &str, p: &TuneParams) -> String {
     let mut out = content.to_string();
+    // 清理 llama.cpp 旧版独立 --no-flash-attn，统一交由 -fa on|off|auto 表达
+    out = remove_bool_flag_non_comment(&out, "--no-flash-attn");
 
     // 带「引擎默认」选项的开关：留空时主动移除脚本里已有旧参数；文本框字段留空则保留脚本原值。
     let specs: &[(&[&str], &str, bool)] = &[
@@ -740,9 +767,13 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         }
     }
 
-    // 投机步数：llama.cpp b13559+ 已彻底移除 --draft / --draft-n / --draft-max，统一迁移为 --spec-draft-n-max
+    // 投机步数：llama.cpp b13559+ 已彻底移除 --draft / --draft-n / --draft-max，统一迁移为 --spec-draft-n-max；留空时一并清理旧参数
     let spec_n_max = p.spec_draft_n_max.trim();
-    if !spec_n_max.is_empty() {
+    if spec_n_max.is_empty() {
+        for old_flag in ["--spec-draft-n-max", "--draft-max", "--draft-n", "--draft"] {
+            out = remove_kv_flag_non_comment(&out, old_flag);
+        }
+    } else {
         for old_flag in ["--draft-max", "--draft-n", "--draft"] {
             out = remove_kv_flag_non_comment(&out, old_flag);
         }
@@ -760,7 +791,14 @@ pub fn apply_tune(content: &str, p: &TuneParams) -> String {
         ("--no-warmup", p.no_warmup),
         ("--moe-cache-fit", p.moe_cache_fit),
         ("--no-chat-input-special", p.no_chat_input_special),
+        ("--no-kv-offload", p.no_kv_offload),
+        ("--direct-io", p.direct_io),
     ] {
+        if flag == "--no-kv-offload" {
+            out = remove_bool_flag_non_comment(&out, "-nkvo");
+        } else if flag == "--direct-io" && enabled {
+            out = remove_bool_flag_non_comment(&out, "--no-direct-io");
+        }
         out = remove_bool_flag_non_comment(&out, flag);
         if enabled {
             out = insert_llama_flag(&out, flag);
@@ -936,6 +974,8 @@ pub struct StrataTuneParams {
     pub tune_allow_small: bool, // --tune-allow-small（调参允许轻微改措辞项）
     pub qwen4_route: String,    // 已退役（Strata 0.2.34 移除 STRATA_QWEN4_ON_MAIN 与 strata-q4-lite）；字段仅为旧脚本/旧 JSON 只读兼容保留，恒不写出
     pub ram_keep_gib: String,   // --set STRATA_RAM_KEEP_GIB=<N>（专家卸载时预留系统内存 GiB）
+    pub thinking: String,       // --thinking on|off（空=引擎默认）
+    pub effort: String,         // --effort off|low|high|xhigh（Strata 0.2.37，空=引擎默认）
 }
 
 impl StrataTuneParams {
@@ -1035,6 +1075,8 @@ impl StrataTuneParams {
         // qwen4_route 恒为空；下一次 apply_strata_tune 会把旧键一并清掉。
         let qwen4_route = String::new();
         let ram_keep_gib = get_set("STRATA_RAM_KEEP_GIB");
+        let thinking = get_val("--thinking").to_ascii_lowercase();
+        let effort = crate::model_store::normalize_strata_effort_str(&get_val("--effort"));
 
         StrataTuneParams {
             context: get_val("--context"),
@@ -1043,7 +1085,14 @@ impl StrataTuneParams {
             drafting: get_val("--drafting"),
             draft: get_val("--draft"),
             draft_vocab: get_val("--draft-vocab"),
-            mtp: get_val("--mtp"),
+            mtp: {
+                let v = get_val("--mtp").trim().to_ascii_lowercase();
+                if matches!(v.as_str(), "on" | "off") {
+                    v
+                } else {
+                    String::new()
+                }
+            },
             split_engine: get_val("--split-engine"),
             gpu: get_val("--gpu"),
             idle_unload,
@@ -1058,6 +1107,8 @@ impl StrataTuneParams {
             tune_allow_small: has_flag("--tune-allow-small"),
             qwen4_route,
             ram_keep_gib,
+            thinking,
+            effort,
         }
     }
 }
@@ -1233,6 +1284,17 @@ pub fn has_launch_line(content: &str) -> bool {
 /// 把 Strata 调参写回脚本：跳过注释行，已有参数就替换值，清空则移除旧参数，新增插在 `launch` 后。
 pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
     let mut out = content.to_string();
+    // 清理旧 strata-q4-lite 已失效的 --vram-reserve（不影响 --vram-reserve-mib）
+    out = remove_kv_flag_non_comment(&out, "--vram-reserve");
+    let norm_effort = crate::model_store::normalize_strata_effort_str(&p.effort);
+    let norm_mtp = {
+        let v = p.mtp.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "on" | "off") {
+            v
+        } else {
+            String::new()
+        }
+    };
     for (flag, val) in [
         ("--context", &p.context),
         ("--parallel", &p.parallel),
@@ -1240,9 +1302,11 @@ pub fn apply_strata_tune(content: &str, p: &StrataTuneParams) -> String {
         ("--drafting", &p.drafting),
         ("--draft", &p.draft),
         ("--draft-vocab", &p.draft_vocab),
-        ("--mtp", &p.mtp),
+        ("--mtp", &norm_mtp),
         ("--split-engine", &p.split_engine),
         ("--gpu", &p.gpu),
+        ("--thinking", &p.thinking),
+        ("--effort", &norm_effort),
     ] {
         let v = val.trim();
         if v.is_empty() {
@@ -1769,6 +1833,8 @@ pub fn apply_model_preset_to_tune(params: &mut TuneParams, p: &crate::model_stor
     params.no_warmup = p.no_warmup;
     params.moe_cache_fit = p.moe_cache_fit;
     params.no_chat_input_special = p.no_chat_input_special;
+    params.no_kv_offload = p.no_kv_offload;
+    params.direct_io = p.direct_io;
 }
 
 /// 将模型库自定义 Strata 预设套用到脚本启动参数表单（仅覆盖非空文本项与布尔开关）。
@@ -1783,7 +1849,6 @@ pub fn apply_model_preset_to_strata(
         (&mut params.drafting, &p.drafting),
         (&mut params.draft, &p.draft),
         (&mut params.draft_vocab, &p.draft_vocab),
-        (&mut params.mtp, &p.mtp),
         (&mut params.split_engine, &p.split_engine),
         (&mut params.gpu, &p.gpu),
         (&mut params.idle_unload, &p.idle_unload),
@@ -1791,11 +1856,20 @@ pub fn apply_model_preset_to_strata(
         (&mut params.turbo, &p.turbo),
         (&mut params.kv_offload, &p.kv_offload),
         (&mut params.ram_keep_gib, &p.ram_keep_gib),
+        (&mut params.thinking, &p.reasoning),
     ] {
         let v = src.trim();
         if !v.is_empty() {
             *dst = v.to_string();
         }
+    }
+    let mtp_v = p.mtp.trim().to_ascii_lowercase();
+    if matches!(mtp_v.as_str(), "on" | "off") {
+        params.mtp = mtp_v;
+    }
+    let eff = crate::model_store::normalize_strata_effort_str(&p.reasoning_effort);
+    if !eff.is_empty() {
+        params.effort = eff;
     }
     // 0.2.34 起路由已退役：旧预设里残留的 qwen4_route 不再带入脚本参数
     params.qwen4_route.clear();
@@ -1834,6 +1908,8 @@ pub fn tune_params_to_model_params(p: &TuneParams) -> crate::model_store::ModelP
         cache_idle_slots: p.cache_idle_slots.trim().to_string(),
         moe_cache_fit: p.moe_cache_fit,
         no_chat_input_special: p.no_chat_input_special,
+        no_kv_offload: p.no_kv_offload,
+        direct_io: p.direct_io,
         split_mode: p.split_mode.trim().to_string(),
         main_gpu: p.main_gpu.trim().to_string(),
         reasoning: p.think.trim().to_string(),
@@ -1859,7 +1935,14 @@ pub fn strata_params_to_model_params(p: &StrataTuneParams) -> crate::model_store
         drafting: p.drafting.trim().to_string(),
         draft: p.draft.trim().to_string(),
         draft_vocab: p.draft_vocab.trim().to_string(),
-        mtp: p.mtp.trim().to_string(),
+        mtp: {
+            let v = p.mtp.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "on" | "off") {
+                v
+            } else {
+                String::new()
+            }
+        },
         split_engine: p.split_engine.trim().to_string(),
         gpu: p.gpu.trim().to_string(),
         idle_unload: p.idle_unload.trim().to_string(),
@@ -1875,6 +1958,8 @@ pub fn strata_params_to_model_params(p: &StrataTuneParams) -> crate::model_store
         // 路由已退役（Strata 0.2.34）：新预设不再保存 qwen4_route
         qwen4_route: String::new(),
         ram_keep_gib: p.ram_keep_gib.trim().to_string(),
+        reasoning: p.thinking.trim().to_string(),
+        reasoning_effort: crate::model_store::normalize_strata_effort_str(&p.effort),
         ..Default::default()
     }
 }
@@ -1896,9 +1981,7 @@ fn write_tune_params_into(dst_params: &mut crate::model_store::ModelParams, tp: 
         (&mut dst_params.cache_reuse, &tp.cache_reuse),
         (&mut dst_params.split_mode, &tp.split_mode),
         (&mut dst_params.main_gpu, &tp.main_gpu),
-        (&mut dst_params.reasoning, &tp.think),
         (&mut dst_params.reasoning_budget, &tp.reasoning_budget),
-        (&mut dst_params.spec_draft_n_max, &tp.spec_draft_n_max),
         (&mut dst_params.shard, &tp.shard),
     ] {
         let v = src.trim();
@@ -1918,9 +2001,11 @@ fn write_tune_params_into(dst_params: &mut crate::model_store::ModelParams, tp: 
         (&mut dst_params.kv_unified_preempt, &tp.kv_unified_preempt),
         (&mut dst_params.cache_idle_slots, &tp.cache_idle_slots),
         (&mut dst_params.api_key, &tp.api_key),
+        (&mut dst_params.reasoning, &tp.think),
         (&mut dst_params.reasoning_format, &tp.reasoning_format),
         (&mut dst_params.reasoning_effort, &tp.reasoning_effort),
         (&mut dst_params.spec_type, &tp.spec_type),
+        (&mut dst_params.spec_draft_n_max, &tp.spec_draft_n_max),
     ] {
         *dst = src.trim().to_string();
     }
@@ -1939,6 +2024,8 @@ fn write_tune_params_into(dst_params: &mut crate::model_store::ModelParams, tp: 
     dst_params.no_warmup = tp.no_warmup;
     dst_params.moe_cache_fit = tp.moe_cache_fit;
     dst_params.no_chat_input_special = tp.no_chat_input_special;
+    dst_params.no_kv_offload = tp.no_kv_offload;
+    dst_params.direct_io = tp.direct_io;
 }
 
 /// 将 llama.cpp 脚本调参表单回写到模型库中的同名/同路径模型条目。
@@ -1964,27 +2051,31 @@ fn write_strata_params_into(
     dst_params: &mut crate::model_store::ModelParams,
     sp: &StrataTuneParams,
 ) {
+    // 核心必填/常用字段留空时保留模型库原值，避免脚本未写时误清
     for (dst, src) in [
         (&mut dst_params.ctx, &sp.context),
         (&mut dst_params.parallel, &sp.parallel),
         (&mut dst_params.kv, &sp.kv),
-        (&mut dst_params.drafting, &sp.drafting),
-        (&mut dst_params.draft, &sp.draft),
-        (&mut dst_params.draft_vocab, &sp.draft_vocab),
-        (&mut dst_params.mtp, &sp.mtp),
-        (&mut dst_params.split_engine, &sp.split_engine),
-        (&mut dst_params.gpu, &sp.gpu),
-        (&mut dst_params.idle_unload, &sp.idle_unload),
-        (&mut dst_params.kv_resident, &sp.kv_resident),
-        (&mut dst_params.turbo, &sp.turbo),
-        (&mut dst_params.kv_offload, &sp.kv_offload),
-        (&mut dst_params.ram_keep_gib, &sp.ram_keep_gib),
     ] {
         let v = src.trim();
         if !v.is_empty() {
             *dst = v.to_string();
         }
     }
+    // 可选/三态字段允许置空以恢复引擎默认（与 write_tune_params_into 语义保持一致）
+    dst_params.drafting = sp.drafting.trim().to_string();
+    dst_params.draft = sp.draft.trim().to_string();
+    dst_params.draft_vocab = sp.draft_vocab.trim().to_string();
+    dst_params.mtp = sp.mtp.trim().to_string();
+    dst_params.split_engine = sp.split_engine.trim().to_string();
+    dst_params.gpu = sp.gpu.trim().to_string();
+    dst_params.idle_unload = sp.idle_unload.trim().to_string();
+    dst_params.kv_resident = sp.kv_resident.trim().to_string();
+    dst_params.turbo = sp.turbo.trim().to_string();
+    dst_params.kv_offload = sp.kv_offload.trim().to_string();
+    dst_params.ram_keep_gib = sp.ram_keep_gib.trim().to_string();
+    dst_params.reasoning = sp.thinking.trim().to_string();
+    dst_params.reasoning_effort = crate::model_store::normalize_strata_effort_str(&sp.effort);
     // 0.2.34 起路由已退役：同步脚本参数时顺带清掉模型库里残留的旧 qwen4_route
     dst_params.qwen4_route.clear();
     dst_params.no_api_key = sp.no_api_key;
@@ -2224,6 +2315,99 @@ mod round2_tests {
         };
         let out = apply_strata_tune("strata launch --model m.strata\n", &sp);
         assert!(out.contains("--draft \"/My Models/draft.gguf\""), "{out}");
+    }
+
+    #[test]
+    fn test_apply_tune_clears_obsolete_draft_flags_and_strata_thinking_effort() {
+        let llama_script = "llama-server -m a.gguf --draft-max 8 --draft-n 4 --spec-draft-n-max 6\n";
+        let mut tp = TuneParams::from_content(llama_script);
+        assert_eq!(tp.spec_draft_n_max, "6");
+        tp.spec_draft_n_max.clear();
+        let cleaned = apply_tune(llama_script, &tp);
+        assert!(!cleaned.contains("--draft-max"), "{cleaned}");
+        assert!(!cleaned.contains("--draft-n"), "{cleaned}");
+        assert!(!cleaned.contains("--spec-draft-n-max"), "{cleaned}");
+
+        let strata_script = "strata launch --model qwen4\n";
+        let sp = StrataTuneParams {
+            thinking: "off".into(),
+            effort: "medium".into(),
+            ..Default::default()
+        };
+        let written = apply_strata_tune(strata_script, &sp);
+        assert!(written.contains("--thinking off"), "{written}");
+        assert!(written.contains("--effort high"), "Strata 0.2.37 应将 medium 归一为 high: {written}");
+        let reparsed = StrataTuneParams::from_content(&written);
+        assert_eq!(reparsed.thinking, "off");
+        assert_eq!(reparsed.effort, "high");
+    }
+
+    #[test]
+    fn test_no_flash_attn_migrated_and_strata_optional_fields_cleared() {
+        let script = "llama-server -m a.gguf --no-flash-attn -c 8192\n";
+        let tp = TuneParams::from_content(script);
+        assert_eq!(tp.fa, "off");
+        let out = apply_tune(script, &tp);
+        assert!(!out.contains("--no-flash-attn"), "{out}");
+        assert!(out.contains("-fa off"), "{out}");
+
+        let mut dst = crate::model_store::ModelParams {
+            ctx: "64k".into(),
+            parallel: "2".into(),
+            kv: "int8".into(),
+            mtp: "on".into(),
+            turbo: "on".into(),
+            gpu: "0,1".into(),
+            kv_offload: "cpu".into(),
+            ram_keep_gib: "32".into(),
+            ..Default::default()
+        };
+        let sp = StrataTuneParams::default();
+        write_strata_params_into(&mut dst, &sp);
+        assert_eq!(dst.ctx, "64k");
+        assert_eq!(dst.parallel, "2");
+        assert_eq!(dst.kv, "int8");
+        assert!(dst.mtp.is_empty());
+        assert!(dst.turbo.is_empty());
+        assert!(dst.gpu.is_empty());
+        assert!(dst.kv_offload.is_empty());
+        assert!(dst.ram_keep_gib.is_empty());
+    }
+
+    #[test]
+    fn test_llama_nkvo_direct_io_and_strata_vram_reserve_mtp_guards() {
+        let script = "llama-server -m a.gguf -nkvo --direct-io\n";
+        let tp = TuneParams::from_content(script);
+        assert!(tp.no_kv_offload);
+        assert!(tp.direct_io);
+        let out = apply_tune(script, &tp);
+        assert!(out.contains("--no-kv-offload"), "{out}");
+        assert!(!out.contains("-nkvo"), "{out}");
+        assert!(out.contains("--direct-io"), "{out}");
+
+        let strata_old = "strata launch --model q4 --vram-reserve 2 --vram-reserve-mib 1024 --mtp /bad/path.gguf\n";
+        let sp = StrataTuneParams::from_content(strata_old);
+        assert!(sp.mtp.is_empty(), "非法路径不应被读为 --mtp");
+        let mut sp2 = sp.clone();
+        sp2.mtp = "/still/bad.gguf".into();
+        let cleaned = apply_strata_tune(strata_old, &sp2);
+        assert!(!cleaned.contains("--vram-reserve 2"), "{cleaned}");
+        assert!(cleaned.contains("--vram-reserve-mib 1024"), "{cleaned}");
+        assert!(!cleaned.contains("--mtp"), "{cleaned}");
+    }
+
+    #[test]
+    fn test_bare_flash_attn_parsed_and_upgraded_to_on() {
+        let script = "llama-server -m a.gguf -fa --ctx-size 8192\n";
+        let tp = TuneParams::from_content(script);
+        assert_eq!(tp.fa, "on");
+        let out = apply_tune(script, &tp);
+        assert!(out.contains("-fa on"), "{out}");
+        assert!(out.contains("--ctx-size 8192"), "{out}");
+
+        let tail_script = "llama-server -m a.gguf --flash-attn\n";
+        let tp2 = TuneParams::from_content(tail_script);
+        assert_eq!(tp2.fa, "on");
     }
 }
 

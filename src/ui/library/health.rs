@@ -162,7 +162,11 @@ fn estimate_vram_for_audit(m: &LlamaModel) -> Option<f64> {
             };
             let (_, _, tot_b) = script::estimate_vram_usage(
                 gpu_w.saturating_add(comp_sz),
-                if cpu_only { 0 } else { kv_per_tok },
+                if cpu_only || (!is_strata && m.params.no_kv_offload) {
+                    0
+                } else {
+                    kv_per_tok
+                },
                 kv_tokens,
                 kv_tag,
                 parallel,
@@ -203,9 +207,13 @@ pub(super) fn detect_strata_config_drift(
     let norm_ctx = |s: &str| {
         script::ctx_label_tokens(s).unwrap_or_else(|| s.trim().to_ascii_lowercase())
     };
-    if !m.params.ctx.trim().is_empty()
+    let ctx_trim = m.params.ctx.trim();
+    let ctx_is_default = ctx_trim.is_empty()
+        || ctx_trim == "0"
+        || ctx_trim.eq_ignore_ascii_case("auto");
+    if !ctx_is_default
         && !sp.context.trim().is_empty()
-        && norm_ctx(&m.params.ctx) != norm_ctx(&sp.context)
+        && norm_ctx(ctx_trim) != norm_ctx(&sp.context)
     {
         diffs.push("ctx");
     }
@@ -239,6 +247,17 @@ pub(super) fn detect_strata_config_drift(
         && m.params.parallel.trim() != sp.parallel.trim()
     {
         diffs.push("parallel");
+    }
+    if !m.params.reasoning.trim().is_empty()
+        && !sp.thinking.trim().is_empty()
+        && !m.params.reasoning.trim().eq_ignore_ascii_case(sp.thinking.trim())
+    {
+        diffs.push("thinking");
+    }
+    let norm_m_eff = model_store::normalize_strata_effort_str(&m.params.reasoning_effort);
+    let norm_sp_eff = model_store::normalize_strata_effort_str(&sp.effort);
+    if !norm_m_eff.is_empty() && !norm_sp_eff.is_empty() && norm_m_eff != norm_sp_eff {
+        diffs.push("effort");
     }
     if diffs.is_empty() {
         return None;
@@ -339,9 +358,17 @@ pub fn audit_models(
             });
         }
         let eng = script::resolve_engine(m);
+        let extra_sets_ngl = m.params.extra.split_whitespace().any(|t| {
+            let low = t.to_ascii_lowercase();
+            low == "-ngl"
+                || low == "--gpu-layers"
+                || low.starts_with("-ngl=")
+                || low.starts_with("--gpu-layers=")
+        });
         if eng == "llama"
             && total_vram_gb.is_some_and(|v| v.is_finite() && v > 0.0)
             && (m.params.ngl.trim().is_empty() || m.params.ngl.trim() == "0")
+            && !extra_sets_ngl
         {
             issues.push(ModelHealthIssue {
                 model_name: m.name.clone(),
@@ -361,6 +388,12 @@ pub fn audit_models(
         if eng != "strata" && !m.params.shard.trim().is_empty() && !Path::new(m.params.shard.trim()).is_file() {
             broken_comps.push("--shard");
         }
+        if eng != "strata"
+            && !m.params.cache_disk.trim().is_empty()
+            && !Path::new(m.params.cache_disk.trim()).is_dir()
+        {
+            broken_comps.push("--cache-disk");
+        }
         if eng == "strata" && !m.params.ple_gguf.trim().is_empty() && !Path::new(m.params.ple_gguf.trim()).is_file() {
             broken_comps.push("PLE");
         }
@@ -369,9 +402,9 @@ pub fn audit_models(
         }
         if eng == "strata" {
             let mtp_cur = m.params.mtp.trim();
-            let mtp_is_path = !mtp_cur.is_empty()
-                && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "auto" | "on" | "off" | "none");
-            if mtp_is_path && !Path::new(mtp_cur).exists() {
+            if !mtp_cur.is_empty()
+                && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "on" | "off")
+            {
                 broken_comps.push("MTP");
             }
         }
@@ -525,11 +558,17 @@ pub fn auto_fix_model_issue(
                 m.engine = "strata".to_string();
                 if let Some(saved) = m.strata_profile.clone() {
                     if !saved.port.trim().is_empty() {
+                        let norm_p = script::normalize_port_token(&saved.port);
+                        if !norm_p.is_empty() {
+                            used_ports.insert(norm_p);
+                        }
                         m.port = saved.port;
                     }
                     if saved.params != model_store::ModelParams::default() {
                         m.params = saved.params;
                     }
+                } else if !m.params.shard.is_empty() {
+                    m.params.shard.clear();
                 }
                 changed = true;
             }
@@ -545,6 +584,21 @@ pub fn auto_fix_model_issue(
         ModelHealthKind::MissingCompanion => {
             let (l, c, cl) = rescan_model_companions(m);
             if l > 0 || c > 0 || cl > 0 {
+                changed = true;
+            }
+            if script::resolve_engine(m) == "strata" {
+                let mtp_cur = m.params.mtp.trim();
+                if !mtp_cur.is_empty()
+                    && !matches!(mtp_cur.to_ascii_lowercase().as_str(), "on" | "off")
+                {
+                    m.params.mtp.clear();
+                    changed = true;
+                }
+            } else if !m.params.cache_disk.trim().is_empty()
+                && !Path::new(m.params.cache_disk.trim()).is_dir()
+            {
+                invalidate_file_exists_cache(&m.params.cache_disk);
+                m.params.cache_disk.clear();
                 changed = true;
             }
         }
@@ -740,6 +794,15 @@ mod health_tests {
             "k8v8 与 int8 语义等价，不应误报配置漂移"
         );
 
+        m.params.ctx = "auto".into();
+        assert!(
+            detect_strata_config_drift(&m, &tmp).is_none(),
+            "ctx=auto/0 表示跟随配置默认，不应误报 ctx 漂移"
+        );
+        m.params.ctx = "0".into();
+        assert!(detect_strata_config_drift(&m, &tmp).is_none());
+
+        m.params.ctx = "64k".into();
         m.params.kv = "q4_0".into();
         let iss = detect_strata_config_drift(&m, &tmp).expect("q4_0 与 int8 应检出配置漂移");
         assert_eq!(iss.kind, ModelHealthKind::StrataConfigDrift);
@@ -784,7 +847,7 @@ mod health_tests {
         s_int4.params.kv = "k4v4".into();
         assert!(strata_vram_already_mitigated(&s_int4));
 
-        // Round 7 回归：Strata 失效 MTP 文件路径应检出 MissingCompanion，关键词 auto 不误报
+        // 回归：Strata --mtp 仅接受 on/off，路径或无效关键词均应检出并可一键修复，on/off 不误报
         let mut s_mtp = LlamaModel {
             name: "StrataMtp".into(),
             path: "/tmp/nonexistent-qwen4.gguf".into(),
@@ -793,13 +856,75 @@ mod health_tests {
         };
         s_mtp.params.mtp = "/tmp/definitely-missing-mtp-rt-blk40".into();
         let issues_bad = audit_models(std::slice::from_ref(&s_mtp), &[], None, &[], "");
-        assert!(issues_bad
+        let mtp_iss = issues_bad
             .iter()
-            .any(|i| i.kind == ModelHealthKind::MissingCompanion && i.summary.contains("MTP")));
-        s_mtp.params.mtp = "auto".into();
+            .find(|i| i.kind == ModelHealthKind::MissingCompanion && i.summary.contains("MTP"))
+            .expect("非法 MTP 值应报伴随异常")
+            .clone();
+        let mut mtp_models = vec![s_mtp.clone()];
+        assert!(auto_fix_model_issue(&mut mtp_models, &active, &mut used, &mtp_iss, ""));
+        assert!(mtp_models[0].params.mtp.is_empty(), "一键修复应清空非法 MTP 值");
+        s_mtp.params.mtp = "on".into();
         let issues_ok = audit_models(std::slice::from_ref(&s_mtp), &[], None, &[], "");
         assert!(!issues_ok
             .iter()
             .any(|i| i.kind == ModelHealthKind::MissingCompanion));
+
+        // Round 6 回归：llama --cache-disk 指向不存在目录时检出 MissingCompanion 且自动修复会清空
+        let mut l_cd = LlamaModel {
+            name: "LlamaCacheDisk".into(),
+            path: "/tmp/nonexistent-llama.gguf".into(),
+            engine: "llama".into(),
+            ..Default::default()
+        };
+        l_cd.params.cache_disk = "/tmp/definitely-missing-cache-disk-dir".into();
+        let cd_issues = audit_models(std::slice::from_ref(&l_cd), &[], None, &[], "");
+        let cd_iss = cd_issues
+            .iter()
+            .find(|i| i.kind == ModelHealthKind::MissingCompanion && i.summary.contains("--cache-disk"))
+            .expect("失效 --cache-disk 目录应报伴随失效")
+            .clone();
+        let mut cd_models = vec![l_cd];
+        assert!(auto_fix_model_issue(&mut cd_models, &active, &mut used, &cd_iss, ""));
+        assert!(cd_models[0].params.cache_disk.is_empty());
+
+        // Strata thinking/effort 配置漂移检测
+        let tmp_te = std::env::temp_dir().join(format!(
+            "ai-launcher-health-drift-te-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp_te,
+            r#"{"model_name":"te","thinking":"on","effort":"high","args":["--model","m.strata"]}"#, 
+        )
+        .unwrap();
+        let mut te_m = LlamaModel {
+            name: "DriftTE".into(),
+            path: "/tmp/m.strata".into(),
+            engine: "strata".into(),
+            ..Default::default()
+        };
+        te_m.params.reasoning = "on".into();
+        te_m.params.reasoning_effort = "medium".into();
+        assert!(detect_strata_config_drift(&te_m, &tmp_te).is_none());
+        te_m.params.reasoning = "off".into();
+        te_m.params.reasoning_effort = "low".into();
+        let te_iss = detect_strata_config_drift(&te_m, &tmp_te).expect("应检出 thinking/effort 漂移");
+        assert!(te_iss.summary.contains("thinking") && te_iss.summary.contains("effort"));
+        let _ = std::fs::remove_file(&tmp_te);
+
+        // extra 中已显式设置 -ngl / --gpu-layers 时不应误报 EmptyNgl
+        let mut ngl_extra_m = LlamaModel {
+            name: "ExtraNgl".into(),
+            path: "/tmp/m.gguf".into(),
+            engine: "llama".into(),
+            ..Default::default()
+        };
+        ngl_extra_m.params.extra = "--gpu-layers 99".into();
+        let ngl_issues = audit_models(&[ngl_extra_m], &[], Some(24.0), &[], "");
+        assert!(
+            !ngl_issues.iter().any(|i| i.kind == ModelHealthKind::EmptyNgl),
+            "extra 已传 --gpu-layers 时不应误报 EmptyNgl: {ngl_issues:?}"
+        );
     }
 }

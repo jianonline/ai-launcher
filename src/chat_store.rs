@@ -247,15 +247,17 @@ fn escape_closing_details_tag(s: &str) -> String {
 /// 导出单条对话为完整可读 Markdown。
 pub fn format_session_markdown(session: &ChatSession) -> String {
     let mut out = String::new();
-    let title = if session.title.trim().is_empty() {
+    let title_norm: String = session.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = if title_norm.is_empty() {
         "新对话"
     } else {
-        session.title.trim()
+        title_norm.as_str()
     };
+    let model_norm: String = session.model_name.split_whitespace().collect::<Vec<_>>().join(" ");
     out.push_str(&format!("# {}\n\n", title));
     out.push_str(&format!(
         "- 模型：{}\n- 引擎：{}\n",
-        session.model_name,
+        model_norm,
         if session.engine.is_empty() { "llama" } else { session.engine.as_str() }
     ));
     let sp = session.system_prompt.trim();

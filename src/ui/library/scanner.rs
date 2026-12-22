@@ -433,6 +433,8 @@ impl App {
             self.config.model_dirs.pop();
             return false;
         }
+        super::cache::invalidate_common_model_dirs_cache();
+        crate::invalidate_all_companion_caches();
         true
     }
 
